@@ -82,11 +82,14 @@ Consequences of this rule:
 - No access by default. A principal no grant names gets nothing.
 - The strongest role wins. A deeper folder can never lower a role, except by `inherit: false`,
   which closes a folder: only its own grants and those below it apply.
-- The permission files are content like any other. `D/.permissions` is readable by whoever may
-  read `D`, and changing it requires `admin` on `D`. `.org/` is readable by whoever may read the
-  root folder. Repository admins are the people granted `admin` in the root `.permissions`; only
-  they may change anything under `.org/`. A closed folder is closed to them too unless it grants
-  them access.
+- The permission files are content like any other. `D/.permissions` is readable by whoever may read
+  `D`, and changing it requires `admin` on `D`. `.org/` is readable by whoever may read the root
+  folder. Repository admins are the people granted `admin` in the root `.permissions`; only they
+  may change anything under `.org/`. A closed folder does not grant them access by itself. But they
+  administer the directory and the groups, so they can change who a grant designates: join a group
+  the folder grants, or bind another person's directory entry to their own sign-in account. Such a
+  change is a commit under `.org/`, visible to everyone who reads the root folder: it is traceable,
+  not prevented.
 
 `read` lets a principal clone and fetch a folder with its history. `write` lets them push changes
 to files in it. `admin` adds the right to change the folder's `.permissions`.
@@ -158,15 +161,16 @@ the meaning of each change has to be fixed before anything is computed:
 
 - A path is visible in a commit of a facet if it is readable in that commit's permissions state
   **and in every later state** up to the head of the branch the facet is built for (P-33).
-- A grant therefore makes a path visible from the granting commit onward. It never reveals what
-  the path contained before.
+- A grant therefore makes a path visible from the granting commit onward, with its full content as
+  it stands at that commit. Earlier versions, and the messages of commits that touched only that
+  path before the grant, stay hidden.
 - A revoke removes the path from the whole facet history, past included.
-- A grant after a revoke makes the path visible again from the new grant onward: the content of
-  the earlier access does not come back.
+- A grant after a revoke makes the path visible again from the new grant onward: the content of the
+  earlier access does not come back.
 - An invalid rules state in history never widens visibility. `→ P-08`
 - Git records no renames, only trees. Whether a file moved from a visible path to a hidden one
-  takes its earlier history with it depends on what the design counts as the same file, and that
-  is a decision the design has to make. `→ P-03`
+  takes its earlier history with it depends on what the design counts as the same file, and that is
+  a decision the design has to make. `→ P-03`
 
 ### 3.3 Computing it over a history of rules
 
@@ -238,9 +242,9 @@ on fetch(caller, branch):
 ```
 
 The gateway never rewrites a response from the source. What the client sees is an ordinary
-repository holding only the caller's facet. Every other interface that shows repository content (a web
-file browser, search, an API, an AI assistant connector) has to follow the same path.
-`→ P-15, P-16`
+repository holding only the caller's facet. Every other interface that shows repository content (a
+web file browser, search, an API, an AI assistant connector) has to follow the same path. `→ P-15,
+P-16`
 
 ## 7. The write path
 
@@ -290,7 +294,7 @@ on facets depends on its direction.
 
 | Change | Effect on the facet | Effect on existing clones |
 | --- | --- | --- |
-| Grant: a principal gains read on a path | The path appears from the granting commit onward. Earlier commits are unchanged. | Fast-forward: `git pull` adds commits, nothing is rewritten. |
+| Grant: a principal gains read on a path | The path appears in the granting commit with its content as of that commit, then with its later history. Earlier commits are unchanged, and earlier versions stay hidden. | Fast-forward: `git pull` adds commits, nothing is rewritten. |
 | Revoke: a principal loses read on a path | The path disappears from the whole history. Every facet commit from the first one that contained the path is rewritten; earlier commits keep their identifiers. | Forced update: the client's branch is replaced. Content already received stays on the client's disk. |
 | Move into a folder the reader cannot see | Whether the old path's history disappears depends on what the design counts as the same file (P-03). If it does, as for a revoke. | As for a revoke, when history changes. |
 | Group membership change | Same as a grant or a revoke for each member concerned, all at once. | As above, per member. |
@@ -312,47 +316,49 @@ It does not protect:
 - against anyone with direct access to the source on the Git host, such as its admins, apps and
   CI (P-45);
 - against whoever operates the gateway (P-48);
+- against repository admins, who can give themselves access to any folder through the directory
+  and the groups (section 2, P-31);
+- the message of a commit that touched both visible and hidden paths: it is shown as written to
+  the readers of the visible paths, and can describe the hidden change (P-02, P-22);
 - content already cloned before a revoke, or before the rules were adopted (P-32, P-49);
 - against a reader who copies elsewhere what they may read.
 
-It leaves three signals: the existence of a hidden name, to someone who may write in its parent
-folder (P-14); the existence of a hidden branch, to someone who tries to create a branch with the
-same name (P-13); and the message of a commit that touched both visible and hidden paths, to the
-readers of the visible ones (P-02).
+It leaves two signals: the existence of a hidden name, to someone who may write in its parent
+folder (P-14); and the existence of a hidden branch, to someone who tries to create a branch with
+the same name (P-13).
 
 ## 10. Guarantees a correct implementation must hold
 
 Each guarantee is a requirement for a given source head and a given history of rules. When the
-rules change, what a facet contains changes with them, as section 8 describes. Section 9 lists
-what they leave out.
+rules change, what a facet contains changes with them, as section 8 describes. Section 9 lists what
+they leave out. None of them follows from the mechanism alone: the problems cited after each one
+say what holding it involves.
 
 1. **No object outside the facet.** A reader never receives a blob, tree or commit, a file or
    folder name, or a commit message that is not part of their facet, whatever they ask for and
    however they ask. A write check can still reveal that a hidden name exists to someone who may
-   write in its folder (P-14), and a branch creation that a hidden branch exists (P-13); no
-   content or name is sent. The message of a commit that touched both visible and hidden paths is
-   part of the facet (P-02). `→ P-01 to P-18, P-27`
-2. **Rules are read at the current head.** Every read and every write is decided on the rules
-   of the source head it serves or writes on, never on cached or older rules, and never on rules
+   write in its folder (P-14), and a branch creation that a hidden branch exists (P-13); no content
+   or name is sent. The message of a commit that touched both visible and hidden paths is part of
+   the facet, as written, whatever it says about the hidden change (P-02). `→ P-01 to P-18, P-27`
+2. **Rules are read at the current head.** Every read and every write is decided on the rules of
+   the source head it serves or writes on, never on cached or older rules, and never on rules
    introduced by the commits being pushed. `→ P-19, P-30, P-36, P-39`
 3. **Writes never touch hidden content.** A push changes only paths the pusher may write, and
    leaves every other path exactly as it is in the source. `→ P-20, P-21, P-27`
 4. **All or nothing.** A push is accepted whole or refused whole. `→ P-25, P-26`
-5. **Truthful outcome.** A push reported accepted is in the source; a push reported refused is
-   not. When the outcome cannot be known, the client is told so. `→ P-25`
-6. **The source is the single source of truth.** Facets are derived. Any facet can be deleted
-   and rebuilt from the source without changing what anyone may read. `→ P-41, P-42`
-7. **Determinism.** For a given source history and a given history of rules, a facet has the
-   same commit identifiers whether built in one pass or commit by commit, today or after a
-   rebuild. A change to the projection itself breaks this, and P-44 is about that case.
-   `→ P-05, P-42, P-44`
+5. **Truthful outcome.** A push reported accepted is in the source; a push reported refused is not.
+   When the outcome cannot be known, the client is told so. `→ P-25`
+6. **The source is the single source of truth.** Facets are derived. Any facet can be deleted and
+   rebuilt from the source without changing what anyone may read. `→ P-41, P-42`
+7. **Determinism.** For a given source history and a given history of rules, a facet has the same
+   commit identifiers whether built in one pass or commit by commit, today or after a rebuild. A
+   change to the projection itself breaks this, and P-44 is about that case. `→ P-05, P-42, P-44`
 8. **Grant is a fast-forward.** Gaining access never rewrites history a client already has.
    `→ P-29`
 9. **Revoke takes effect at the next operation.** After a commit that revokes access lands, no
    later read serves the revoked content. `→ P-30, P-31, P-39`
-10. **Fail closed.** When the rules cannot be read, a facet cannot be computed, or its state
-    cannot be verified, the gateway serves nothing rather than serving more.
-    `→ P-08, P-38, P-41`
+10. **Fail closed.** When the rules cannot be read, a facet cannot be computed, or its state cannot
+    be verified, the gateway serves nothing rather than serving more. `→ P-08, P-38, P-41`
 
 Together, guarantees 9 and 10 mean that when the Git host cannot be reached, the gateway refuses
 rather than risk a stale view: an outage of the host becomes an outage of the facets (P-36).

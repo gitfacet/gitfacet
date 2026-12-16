@@ -3,9 +3,9 @@
 [how-it-works.md](how-it-works.md) gives the textbook version of each step. This page lists the
 problems that the textbook version leaves open. Some follow from Git itself; others follow from
 requirements this design takes on, such as revokes that reach into history, a source that stays
-writable on its host, or fresh reads. The [closing section](#reducing-the-scope-what-each-shortcut-gives-up)
-says what relaxing each of those requirements removes and what it costs. The page describes
-problems only: it gives no solution and recommends no approach.
+writable on its host, or fresh reads. The
+[closing section](#reducing-the-scope-what-each-shortcut-gives-up) says what relaxing each of
+those requirements removes and what it costs. The page describes problems, not solutions.
 
 Each problem has a stable identifier, tags, and three parts:
 
@@ -97,12 +97,12 @@ destination folder is closed later; a new, unrelated file is created at the old 
 moved out of a closed folder and back.
 
 **Why it is hard.** Git does not record renames. It infers them when comparing two trees, from
-identical or similar content. A move with edits in the same commit, a delete in one commit
-followed by an add in the next, or a copy followed by a delete cannot be told apart from
-unrelated files, and two files with identical content are not necessarily the same file. Masking the old path's
-history requires walking history and attributing each version to the file that was moved, file
-by file, without masking unrelated files that once used the same path. Every masked path changes
-the earlier commits of the facet.
+identical or similar content. A move with edits in the same commit, a delete in one commit followed
+by an add in the next, or a copy followed by a delete cannot be told apart from unrelated files,
+and two files with identical content are not necessarily the same file. Masking the old path's
+history requires walking history and attributing each version to the file that was moved, file by
+file, without masking unrelated files that once used the same path. Every masked path changes the
+earlier commits of the facet.
 
 **If you get it wrong.** Either the moved file's history stays readable under its old path, or
 unrelated files disappear from history, or identifiers change unpredictably.
@@ -224,10 +224,10 @@ closed folder exists, or the full membership of the company directory.
 Tags: `confidentiality`, `performance`
 
 **Situation.** Bob and Frank, another engineer, both read exactly `docs/` today. Frank was granted
-`docs/` at commit G; Bob has always read it. Their current rules look identical, but their facets differ before G.
-Conversely, two rule sets that are written differently (a direct grant and a group grant) can
-give exactly the same visible history. Later, Frank's sign-in account is reassigned to another
-person whose rights happen to be identical (P-31).
+`docs/` at commit G; Bob has always read it. Their current rules look identical, but their facets
+differ before G. Conversely, two rule sets that are written differently (a direct grant and a group
+grant) can give exactly the same visible history. Later, Frank's sign-in account is reassigned to
+another person whose rights happen to be identical (P-31).
 
 **Why it is hard.** Sharing a facet between principals saves work and storage only if their
 visible histories are identical over the whole history, not only at the head. Comparing the
@@ -361,9 +361,9 @@ clone does not contain; search results reveal hidden content.
 
 Tags: `confidentiality`
 
-**Situation.** Bob and another engineer, Frank, have identical rights on `main`, but only Frank
-can read a feature branch. A response prepared for Frank is reused for Bob. Separately, a corporate proxy between the
-client and the gateway caches HTTP responses.
+**Situation.** Bob and another engineer, Frank, have identical rights on `main`, but only Frank can
+read a feature branch. A response prepared for Frank is reused for Bob. Separately, a corporate
+proxy between the client and the gateway caches HTTP responses.
 
 **Why it is hard.** Caching is the main lever for performance, and any cache keyed on less than
 the full set of inputs to a decision (identity, rules, head, branch) can serve one caller's
@@ -981,8 +981,8 @@ month; secrets in old history are treated as protected.
 ## Reducing the scope: what each shortcut gives up
 
 Many problems above follow from requirements this design takes on, not from Git. A smaller design
-can relax some of them. For each requirement, this section says which problems relaxing it
-removes or shrinks, and what it costs. It recommends neither choice.
+can relax some of them. For each requirement, this section says which problems relaxing it removes
+or shrinks, and what it costs.
 
 ### Grants and revokes over history
 
@@ -1012,11 +1012,12 @@ multiply (P-10, P-35).
 ### Other requirements
 
 **A source that stays writable on its host, or the gateway as the only writer.** If only the
-gateway may write, out-of-band changes disappear: P-23 loses its outside writers, P-28 its
-unchecked edits, P-30 its unannounced revokes, P-36 its need to watch the host, and P-02 and P-04
-their host-made merges. The cost: merge buttons, bots, CI jobs that commit, and admin fixes on the
-host stop working or must go through the gateway; the host must enforce the rule, its admins can
-still lift it, and the gateway's credential becomes the only one that passes it (P-45, P-48).
+gateway may write, out-of-band changes disappear: P-19 and P-23 lose their outside writers, P-28
+its unchecked edits, P-30 its unannounced revokes, P-36 its need to watch the host, P-02 its
+host-made mixed commits and P-04 its host-made merges. The cost: merge buttons, bots, CI jobs that
+commit, and admin fixes on the host stop working or must go through the gateway; the host must
+enforce the rule, its admins can still lift it, and the gateway's credential becomes the only one
+that passes it (P-45, P-48).
 
 **Ordinary histories, or linear history only.** If merge commits are refused, P-04 disappears for
 new commits, but merges already in the history still have to be projected; P-26 and P-33 shrink.
@@ -1025,10 +1026,10 @@ commits produce pushes or source commits that must be refused or rewritten; user
 branch structure is lost.
 
 **Where facet objects are stored.** Each storage option in P-11 removes part of the problem and
-pays elsewhere: a full copy per facet keeps hidden objects out of what each facet serves, and out
-of what a push can resolve (P-27), at the cost of storage that grows with the visible content
-times the number of facets (P-35) and of maintenance that multiplies (P-43). No option removes
-P-11.
+pays elsewhere: a full copy per facet keeps hidden objects out of what each facet serves, out of
+what the protocol negotiation can acknowledge or use as a delta base (P-12), and out of what a push
+can resolve (P-27), at the cost of storage that grows with the visible content times the number of
+facets (P-35) and of maintenance that multiplies (P-43). No option removes P-11.
 
 **Fresh reads, or periodic synchronisation.** If facets are refreshed on a schedule, the round
 trip of P-36 disappears and P-37 and P-39 shrink. The cost: a revoked reader keeps access until
@@ -1049,12 +1050,11 @@ working on their own branches are unavailable (P-46).
 
 **Rules in the repository, or rules held by the gateway.** If the rules leave the repository, they
 stop being content served to readers: P-09 shrinks to keeping them hidden in the gateway's own
-interface, P-08 loses its invalid states in history, P-28 its edits made outside the gateway, and P-33 its
-per-branch rules. The
-cost: a rule change is no longer a commit, so it has no diff to review, no history tied to the
-content's history, and cannot land together with the content it protects; the gateway needs its
-own administration interface, audit trail and backup for them; and visibility over history (P-01)
-still needs to know which rules applied at each commit.
+interface, P-08 loses its invalid states in history, P-28 its edits made outside the gateway, and
+P-33 its per-branch rules. The cost: a rule change is no longer a commit, so it has no diff to
+review, no history tied to the content's history, and cannot land together with the content it
+protects; the gateway needs its own administration interface, audit trail and backup for them; and
+visibility over history (P-01) still needs to know which rules applied at each commit.
 
 **Full visible history, or current state only.** If a facet carries only the state of its paths
 on the day it was created, with no earlier history, P-03 and P-04 mostly disappear, and P-01 and
@@ -1070,17 +1070,16 @@ not covered (P-02).
 
 ### What remains under every shortcut
 
-No entry above removes or shrinks these problems:
+The shortcuts combine, except the three ways to treat history, which exclude each other. The
+problems below are left whole by every entry above, alone or combined. A problem that an entry only
+shrinks also remains, in part.
+
+In every deployment:
 
 - P-05 · Identifiers must never change unless the content does
 - P-06 · Objects that point back to the source
-- P-07 · Symbolic links, submodules and other special entries
-- P-12 · Shallow clones, partial clones and protocol negotiation
 - P-14 · Refusals and timing tell what exists
-- P-15 · Every other read interface
 - P-17 · Logs, telemetry and upstream error text
-- P-18 · Isolation between repositories and tenants
-- P-19 · Which head, and which rules, decide a push
 - P-20 · Replaying without touching hidden content
 - P-21 · Paths that collide with hidden paths
 - P-24 · The pusher must see their own commit
@@ -1091,10 +1090,17 @@ No entry above removes or shrinks these problems:
 - P-43 · Maintenance under live traffic
 - P-44 · Upgrades
 - P-45 · Audit, authorship and the host's own access paths
-- P-46 · Review, CI and search for people who see only a facet
-- P-47 · Large files stored outside Git
 - P-48 · The gateway's own access
-- P-49 · Adopting on an existing repository
+
+Only when the deployment has the feature in question:
+
+- P-07 · Symbolic links, submodules and other special entries: when the repository contains them
+- P-15 · Every other read interface: when there is one besides Git
+- P-18 · Isolation between repositories and tenants: when one deployment serves several
+  repositories or customers
+- P-46 · Review, CI and search for people who see only a facet: when they need them
+- P-47 · Large files stored outside Git: when the repository uses such storage
+- P-49 · Adopting on an existing repository: when the repository already has a history
 
 ---
 

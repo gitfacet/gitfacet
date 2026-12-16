@@ -9,7 +9,7 @@ solutions to those problems are not described here.
 
 Three files:
 
-- this page: the whole idea, and the ways forward, on one page;
+- this page: the whole idea, the alternatives and the ways forward, on one page;
 - [how-it-works.md](how-it-works.md): the mechanism, complete for rules that do not change, and
   what each change of rules must mean;
 - [hard-problems.md](hard-problems.md): the catalogue of problems behind each step, and what
@@ -114,21 +114,21 @@ commit whose identifier equals his `b5`, Alice's facet gets `a5`.
 
 The details, with pseudocode, are in [how-it-works.md](how-it-works.md).
 
-1. Read the permission files (`.org/` and one `.permissions` file per folder) and resolve, for
-   each person, the set of paths they may read and write, at every commit.
-2. Group people whose rights are identical over the whole history, grant dates included; each
-   group gets one facet.
-3. Project the source history for each facet: filter each commit's tree to the visible paths,
-   reuse file contents as they are, rewrite the commits with their original metadata, drop
-   commits with no visible change.
-4. Serve each facet to clients as an ordinary repository of its own. How facets are stored is
-   one of the open problems (P-11, P-34).
-5. Put a gateway in front: it authenticates the client, resolves its rights, and serves the
-   right facet with standard Git.
-6. On push: check every changed path against write rights, replay the commits onto the full
-   source tree, write to the source, update the impacted facets.
-7. When rules change, recompute the affected facets: a grant extends a facet, a revoke rewrites
-   its history.
+1. Read the permission files (`.org/` and one `.permissions` file per folder) and resolve, for each
+   person, the set of paths they may read and write, at every commit.
+2. Group people whose rights are identical over the whole history, grant dates included; each group
+   gets one facet.
+3. Project the source history for each facet: filter each commit's tree to the visible paths, reuse
+   file contents as they are, rewrite the commits with their original metadata, drop commits with
+   no visible change.
+4. Serve each facet to clients as an ordinary repository of its own. How facets are stored is one
+   of the open problems (P-11, P-34).
+5. Put a gateway in front: it authenticates the client, resolves its rights, and serves the right
+   facet with standard Git.
+6. On push: check every changed path against write rights, replay the commits onto the full source
+   tree, write to the source, update the impacted facets.
+7. When rules change, recompute the affected facets: a grant extends a facet with the folder's
+   current content, without its earlier versions; a revoke rewrites its history.
 
 ## What makes it hard
 
@@ -170,40 +170,41 @@ base, documents, agent memory or configuration. A codebase whose build needs the
 gains less from hiding parts of it. Simpler options cover narrower needs.
 
 - **Separate repositories.** Count the distinct sets of readers your folders need: each one is a
-  repository. If that number is small and stable, separate repositories with host permissions
-  are simpler and well understood, and everyone keeps the host's pull requests, CI and search.
-  The count grows with personal folders, per-agent folders and folders shared by two teams, each
-  a set of readers of its own; changing who reads a folder means moving content between
-  repositories; and each person's and agent's access becomes a list of repositories to maintain.
-  Separate repositories also cost atomic cross-folder commits, a single history, and moving a
-  file between audiences without losing its history.
-- **Submodules.** A submodule is a separate repository referenced from a parent repository, so
-  each can have its own host permissions. The parent records the submodule's path and the
-  commit identifier it points to, so readers of the parent learn that the submodule exists and
-  which commit it is at. Each submodule is still all-or-nothing.
-- **Sparse checkout and partial clone.** These reduce what a client writes to disk or downloads
-  by default. They are chosen by the client, so they are not an access control.
+  repository. If that number is small and stable, separate repositories with host permissions are
+  simpler and well understood, and everyone keeps the host's pull requests, CI and search. With a
+  host team synchronised with the company directory, adding or removing a person is a membership
+  change. What costs is the shape of the audiences: a closed folder inside an open one becomes a
+  repository of its own, outside its parent's history; each personal folder, each agent's folder
+  and each folder shared by a different combination of teams needs its own repository; and moving a
+  folder or a file to another audience means moving it to another repository, and its history does
+  not follow by itself. Nobody then has one working tree, one history, or a commit that spans two
+  audiences.
+- **Submodules.** A submodule is a separate repository referenced from a parent repository, so each
+  can have its own host permissions. The parent records the submodule's path and the commit
+  identifier it points to, so readers of the parent learn that the submodule exists and which
+  commit it is at. Each submodule is still all-or-nothing.
+- **Sparse checkout and partial clone.** These reduce what a client writes to disk or downloads by
+  default. They are chosen by the client, so they are not an access control.
 - **CODEOWNERS, branch protection and push rules.** These control who must review or may merge
   changes to which paths, and on GitHub, push rulesets can block pushes that change given file
-  paths in private or internal repositories. They control writes, not reads: everyone who can
-  read the repository can read every path.
+  paths in private or internal repositories. They control writes, not reads: everyone who can read
+  the repository can read every path.
 - **Scoped host tokens for agents.** On GitHub, fine-grained personal access tokens, deploy keys
   and app installation tokens are scoped to repositories and to kinds of permission, not to
   folders: a token that can read a repository's contents can read all of them.
 - **One-way filtered mirrors.** A history-filtering tool such as `git filter-repo`, or a
-  repository-transformation tool such as Copybara, can produce a copy of the repository
-  restricted to some folders, published as a separate repository. This works for a fixed, small
-  number of audiences. Bringing changes back is a separate import step, not a `git push`, and
-  each change of rights means rerunning the filter and republishing a rewritten history.
+  repository-transformation tool such as Copybara, can produce a copy of the repository restricted
+  to some folders, published as a separate repository. This works for a fixed, small number of
+  audiences. Bringing changes back is a separate import step, not a `git push`, and each change of
+  rights means rerunning the filter and republishing a rewritten history.
 - **Filtering proxies.** A proxy can project a repository on the fly and map pushes back to it.
-  [Josh](https://josh-project.dev/docs/) is the open-source example: it offers "repo filtering
-  as a service", its filtered repositories support both fetch and push, and it applies pushed
-  commits back to the right place upstream. A projection tool is one component of this design;
-  who may see which view, how rules change over time and what the server may reveal are decided
-  around it.
-- **Encrypting files in the repository.** File contents become unreadable without a key, but
-  file names, folder structure, sizes, commit messages and history remain visible to everyone,
-  and removing someone's key does not re-encrypt what they already have.
+  [Josh](https://josh-project.dev/docs/) is the open-source example: it offers "repo filtering as a
+  service", its filtered repositories support both fetch and push, and it applies pushed commits
+  back to the right place upstream. A projection tool is one component of this design; who may see
+  which view, how rules change over time and what the server may reveal are decided around it.
+- **Encrypting files in the repository.** File contents become unreadable without a key, but file
+  names, folder structure, sizes, commit messages and history remain visible to everyone, and
+  removing someone's key does not re-encrypt what they already have.
 
 You need facets when the audiences overlap, change over time, and must all be able to commit:
 for example a company knowledge base where every team and every agent reads and writes the
@@ -219,17 +220,20 @@ upgrade, for as long as the repository lives.
 | --- | --- | --- |
 | Separate repositories | The distinct sets of readers are few and stable | One repository per set of readers; content split along those lines; content moved when access changes |
 | A reduced design, built in-house | You can give up some requirements | The costs listed in [the scope-reduction section](hard-problems.md#reducing-the-scope-what-each-shortcut-gives-up); the [problems no shortcut removes](hard-problems.md#what-remains-under-every-shortcut); running a gateway that holds the whole repository |
-| The full design, built in-house | Audiences overlap, change over time, and all must commit with plain Git | Every problem in the catalogue, and a team to operate the result |
+| The full design, built in-house | Audiences overlap, change over time, and all must commit with plain Git | Solving every problem in the catalogue; tests that attack the server as a hostile client would; a team to operate a service that every clone, fetch and push depends on |
 | A hosted service | The same need, without building or operating it | Trusting its operator with read and write access to the repository; checking how it answers the catalogue entries that matter to you |
 
-[GitFacet Cloud](https://gitfacet.com) is a hosted service of this kind, run by the authors of
-this blueprint and built on this approach. Adopting it means connecting a GitHub repository,
-adding `.permissions` files to the folders to restrict, and having people and agents sign in
-once, after which they use plain `git`.
+[GitFacet Cloud](https://gitfacet.com) is a hosted service of this kind, run by the authors of this
+blueprint and built on this approach. Adopting it means connecting a GitHub repository, listing
+people and agents in the repository's directory, adding `.permissions` files to the folders to
+restrict, and having them sign in once, after which they clone, fetch and push with plain `git`.
 
-Whoever runs the gateway, your own team or a hosted provider, holds read and write access to the
-whole source repository, as the Git host already does
-([P-48](hard-problems.md#p-48--the-gateways-own-access)).
-
-The catalogue also works as an evaluation checklist for any implementation of this design,
-GitFacet Cloud included: ask how it answers each entry.
+With a hosted service, solving the catalogue is the operator's work. What stays with you: deciding
+who keeps direct access to the source on the Git host
+([P-45](hard-problems.md#p-45--audit-authorship-and-the-hosts-own-access-paths)), dealing with what
+was cloned before adoption ([P-49](hard-problems.md#p-49--adopting-on-an-existing-repository)),
+trusting the operator, and verifying it. Trust, because whoever runs the gateway, your own team or
+a hosted provider, holds read and write access to the whole source repository, as the Git host
+already does ([P-48](hard-problems.md#p-48--the-gateways-own-access)). Verification, because the
+catalogue works as an evaluation checklist for any implementation of this design, GitFacet Cloud
+included: ask how it answers each entry.
