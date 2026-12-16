@@ -78,6 +78,7 @@ done
 . "$HERE/lib/mock_idp.sh"
 ensure_e2e_work_marker "$HERE/.work"
 mkdir -p "$WORK"
+mkdir -p "$WORK/cache"
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/cd-live.XXXXXX")"
 
 # Git isolated from host configuration.
@@ -112,7 +113,10 @@ cleanup() {
   set +e
   if [ -n "$CONTAINER" ]; then
     docker logs "$CONTAINER" 2>&1 | redact >"$WORK/container.log"
-    if [ -z "${KEEP:-}" ]; then docker rm -f "$CONTAINER" >/dev/null 2>&1; fi
+    if [ -z "${KEEP:-}" ]; then
+      docker exec "$CONTAINER" sh -c 'rm -rf /cache/* /cache/.[!.]* /cache/..?*' >/dev/null 2>&1 || true
+      docker rm -f "$CONTAINER" >/dev/null 2>&1
+    fi
   fi
   if [ -n "$IDP_PID" ]; then
     kill "$IDP_PID" 2>/dev/null
@@ -121,7 +125,7 @@ cleanup() {
   if [ -n "$LOCK_HELD" ]; then release_lock; fi
   if [ -z "${KEEP:-}" ]; then
     # gfct directories contain tokens: never leave them behind (or upload them).
-    rm -rf "$WORK"/gf-* "$WORK/c" "$WORK/idp"
+    rm -rf "$WORK"/gf-* "$WORK/c" "$WORK/idp" "$WORK/cache"
   fi
   rm -rf "$SCRATCH"
   exec 1>&3 2>&4
@@ -233,6 +237,8 @@ if [ -z "$GFCT_BIN" ]; then GFCT_BIN="$REPO_ROOT/cli/target/release/gfct"; fi
 docker image inspect "$GITACL_IMAGE" >/dev/null 2>&1 || die "image $GITACL_IMAGE not found"
 
 rm -rf "${WORK:?}"/*
+mkdir -p "$WORK/cache"
+chmod 0777 "$WORK/cache"
 : >"$WORK/client-output.log"
 
 acquire_lock
@@ -268,6 +274,7 @@ chmod 644 "$TRUST_CONTAINER"
 log "container $GITACL_IMAGE in front of github.com/$CD_E2E_REPO..."
 CONTAINER="cd-e2e-live-$$"
 GITHUB_TOKEN="$CD_E2E_GITHUB_TOKEN" docker run -d --name "$CONTAINER" --network host \
+  -v "$WORK/cache:/cache" \
   -v "$TRUST_CONTAINER:/etc/gitacl-cd-e2e/trust.pem:ro" \
   -e IDENTITY_PROVIDER=oidc \
   -e OIDC_ISSUER="$ISSUER" \
