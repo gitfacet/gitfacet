@@ -2843,6 +2843,8 @@ mod tests {
     const HBAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     /// Tip whose rules include a `.org/users.yaml` directory.
     const HDIR: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    /// Tip whose directory binds `a-b`, the name derived from `a+b@acme.test` (issue #187).
+    const HPLUS: &str = "abababababababababababababababababababab";
     /// Tip whose rules name a folder carrying the telemetry canary marker.
     const HCANARY: &str = "cccccccccccccccccccccccccccccccccccccccc";
     /// Marker that must never appear in exported telemetry.
@@ -3028,6 +3030,21 @@ MemAvailable:    1048576 kB\n";
                         ),
                     ));
                     ("td".into(), r)
+                }
+                HPLUS => {
+                    let mut r = rules("version: 2\ngrants:\n  \"@rh\": write\n");
+                    r.retain(|(p, _)| p != ".org/users.yaml" && p != ".org/groups/rh.yaml");
+                    r.push((
+                        ".org/identities.yaml".into(),
+                        format!(
+                            "version: 3\nidentities:\n  etienne:\n    admin: true\n    iss: {TEST_ISS}\n    sub: user_e\n  a-b:\n    iss: {TEST_ISS}\n    sub: user_ab\n    email: a+b@acme.test\n"
+                        ),
+                    ));
+                    r.push((
+                        ".org/groups/rh.yaml".into(),
+                        "version: 1\nmembers:\n  - a-b\n".into(),
+                    ));
+                    ("tp".into(), r)
                 }
                 _ => anyhow::bail!("unknown"),
             })
@@ -3547,6 +3564,33 @@ MemAvailable:    1048576 kB\n";
         let (status, _, body) = go("zoe", "oidc:user_z:zoe@example.test").await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(String::from_utf8_lossy(&body).contains("account not authorized"));
+    }
+
+    /// Issue #187: `a+b@…` and `a-b@…` derive the same name `a-b`. Only the account bound in the
+    /// directory gets its rights; the other one gets the opaque 403, whatever its domain.
+    #[tokio::test]
+    async fn a_shared_derived_name_never_opens_another_account() {
+        let (app, _) = gateway(false).await;
+        set_head(&app, HPLUS);
+        let path = "/private/depot.git/info/refs?service=git-upload-pack";
+        let go = |local: &'static str, secret: &'static str| {
+            let app = app.clone();
+            let user = gitacl_core::person_id_from_email_local(local);
+            assert_eq!(user, "a-b");
+            async move {
+                snapshot(respond(&app, get(path, Some(&basic_with(&user, secret)))).await).await
+            }
+        };
+        let (status, _, _) = go("a+b", "oidc:user_ab:a+b@acme.test").await;
+        assert_eq!(status, StatusCode::OK);
+        for (local, secret) in [
+            ("a-b", "oidc:user_other:a-b@acme.test"),
+            ("a+b", "oidc:user_x:a+b@other.test"),
+        ] {
+            let (status, _, body) = go(local, secret).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{secret}");
+            assert!(String::from_utf8_lossy(&body).contains("account not authorized"));
+        }
     }
 
     #[tokio::test]
