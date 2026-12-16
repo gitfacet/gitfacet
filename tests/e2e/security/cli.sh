@@ -11,9 +11,7 @@ cli_up() {
   mkdir -p "$WORK/cli-idp"
   python3 "$E2E_DIR/oidc/mock-idp.py" serve "$WORK/cli-idp" "$WORK/cli-idp/ready.json" >"$WORK/cli-idp.log" 2>&1 &
   CLI_IDP_PID=$!; echo "$CLI_IDP_PID" >"$WORK/pid-cli-idp"
-  local _
-  for _ in $(seq 1 100); do [ -s "$WORK/cli-idp/ready.json" ] && return 0; sleep 0.1; done
-  return 1
+  wait_mock_idp "$WORK/cli-idp/ready.json" "$CLI_IDP_PID" "$WORK/cli-idp.log"
 }
 
 sc_T_CLI_01() {

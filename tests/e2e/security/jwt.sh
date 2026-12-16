@@ -9,8 +9,9 @@ jwt_up() {
   python3 "$SEC_DIR/idp.py" serve "$IDP_WORK" "$IDP_WORK/ready.json" >"$WORK/idp.log" 2>&1 &
   # shellcheck disable=SC2034 # stopped by security_down (run-security.sh)
   IDP_PID=$!
-  local _
-  for _ in $(seq 1 100); do [ -s "$IDP_WORK/ready.json" ] && break; sleep 0.1; done
+  wait_mock_idp "$IDP_WORK/ready.json" "$IDP_PID" "$WORK/idp.log" || {
+    kill "$IDP_PID" 2>/dev/null; IDP_PID=""; return 1
+  }
   ISS="$(python3 -c "import json; print(json.load(open('$IDP_WORK/ready.json'))['issuer'])")"
   IDP_CA="$(python3 -c "import json; print(json.load(open('$IDP_WORK/ready.json'))['ca_cert'])")"
   jwt_gateway jwt || return 1
