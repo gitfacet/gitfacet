@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# End-to-end encrypted backup, S3 compatibility, tamper detection, and restore drill.
+# shellcheck shell=bash
+set -euo pipefail
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+pg_image="${PG_BACKUP_IMAGE:-postgres:17-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0}"
+name="gitfacet-pg-backup-test-$$"
+pass="backup-test-$$"
+tmp=$(mktemp -d)
+mock_pid=''
+cleanup() {
+  [[ -z $mock_pid ]] || kill "$mock_pid" 2>/dev/null || true
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+if ! command -v docker >/dev/null 2>&1; then fail 'Docker is required'; fi
+if [[ ! -d "$root/web/node_modules/pg" ]]; then
+  (cd "$root/web" && npm ci --no-audit --no-fund >/dev/null)
+fi
+
+docker run -d --name "$name" -e POSTGRES_PASSWORD="$pass" -e POSTGRES_DB=gitfacet -p 127.0.0.1::5432 "$pg_image" >/dev/null
+port=''
+for _ in $(seq 1 90); do
+  if docker exec "$name" psql -U postgres -d gitfacet -c 'SELECT 1' >/dev/null 2>&1; then
+    port=$(docker port "$name" 5432/tcp | head -1 | sed 's/.*://')
+    break
+  fi
+  sleep 1
+done
+[[ -n $port ]] || { docker logs --tail 80 "$name" >&2 || true; fail 'Postgres did not start'; }
+export DATABASE_URL="postgresql://postgres:${pass}@127.0.0.1:${port}/gitfacet"
+export BACKUP_ENCRYPTION_KEY='test-only-backup-key-change-me'
+psql_q() { PGPASSWORD="$pass" psql --no-psqlrc --tuples-only --no-align --command="$1" --dbname="$DATABASE_URL"; }
+
+(cd "$root/web" && node db/migrate.mjs >"$tmp/migrate.log")
+grep -q 'database up to date\|migration applied: 0005_better_auth' "$tmp/migrate.log" || { cat "$tmp/migrate.log"; fail 'migrations did not complete'; }
+psql_q "INSERT INTO organization (id, name, slug, \"createdAt\") VALUES ('org_backup', 'Backup Org', 'backup-org', now());
+INSERT INTO \"user\" (id, name, email, \"emailVerified\", \"createdAt\", \"updatedAt\") VALUES ('user_backup', 'Backup User', 'backup@example.test', true, now(), now());
+INSERT INTO member (id, \"organizationId\", \"userId\", role, \"createdAt\") VALUES ('member_backup', 'org_backup', 'user_backup', 'owner', now());
+INSERT INTO jwks (id, \"publicKey\", \"privateKey\", \"createdAt\") VALUES ('jwks_backup', 'public-key', 'private-key', now());
+INSERT INTO workspaces (id, org_id, slug, name) VALUES ('00000000-0000-0000-0000-000000000001', 'org_backup', 'backup-org', 'Backup Org');
+INSERT INTO github_installations (installation_id, workspace_id, org_id, account_id, account_login, account_type, repository_selection, html_url, installed_by_user_id, installed_by_github_id, installed_by_github_login) VALUES (9001, '00000000-0000-0000-0000-000000000001', 'org_backup', 9101, 'backup-org', 'Organization', 'selected', 'https://github.com/organizations/backup-org', 'user_backup', 9102, 'backup-user');
+INSERT INTO workspace_repos (id, workspace_id, github_repo, github_repo_id, default_branch, private, enabled, github_app_installation_id) VALUES ('00000000-0000-0000-0000-000000000002', '00000000-0000-0000-0000-000000000001', 'backup-org/repository', 9201, 'main', true, true, 9001);
+INSERT INTO workspace_service_accounts (machine_id, workspace_id, repo_id, client_id) VALUES ('mch_backup123', '00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000002', 'gfc_00000000000000000000000000000001');
+INSERT INTO workspace_service_account_secrets (id, machine_id, name, secret_hash, created_by) VALUES ('00000000-0000-0000-0000-000000000003', 'mch_backup123', 'drill', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'user_backup');" >/dev/null
+
+cat >"$tmp/mock-s3.py" <<'PY'
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, unquote, urlparse
+from xml.sax.saxutils import escape
+import datetime as datetime_module
+import sys
+store = {}
+class Handler(BaseHTTPRequestHandler):
+    def key(self):
+        parts = unquote(urlparse(self.path).path).split('/', 2)
+        return parts[2] if len(parts) > 2 else ''
+    def do_PUT(self):
+        key = self.key(); store[key] = self.rfile.read(int(self.headers.get('Content-Length', '0')))
+        self.send_response(200); self.end_headers()
+    def do_GET(self):
+        parsed = urlparse(self.path); query = parse_qs(parsed.query)
+        if query.get('list-type') == ['2']:
+            prefix = query.get('prefix', [''])[0]
+            rows = []
+            for key, value in sorted(store.items()):
+                if key.startswith(prefix):
+                    stamp = '2000-01-01T00:00:00.000Z' if 'old-object' in key else '2099-01-01T00:00:00.000Z'
+                    rows.append(f'<Contents><Key>{escape(key)}</Key><Size>{len(value)}</Size><LastModified>{stamp}</LastModified></Contents>')
+            body = ('<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">' + ''.join(rows) + '</ListBucketResult>').encode()
+        else:
+            body = store.get(self.key(), b'')
+            if not body and self.key() not in store:
+                self.send_response(404); self.end_headers(); return
+        self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+    def do_DELETE(self):
+        store.pop(self.key(), None); self.send_response(204); self.end_headers()
+    def log_message(self, *_args): pass
+server = HTTPServer(('127.0.0.1', 0), Handler)
+print(server.server_port, flush=True)
+server.serve_forever()
+PY
+python3 "$tmp/mock-s3.py" >"$tmp/mock-port" &
+mock_pid=$!
+for _ in $(seq 1 50); do [[ -s $tmp/mock-port ]] && break; sleep 0.1; done
+mock_port=$(cat "$tmp/mock-port")
+export BACKUP_S3_ENDPOINT="http://127.0.0.1:$mock_port"
+export BACKUP_S3_BUCKET='test-bucket'
+export S3_ACCESS_KEY_ID='test-access'
+export S3_SECRET_ACCESS_KEY='test-secret'
+export BACKUP_S3_PREFIX='drill-backups'
+# Seed an old object so retention pruning has a real deletion to verify.
+curl -fsS -X PUT "$BACKUP_S3_ENDPOINT/$BACKUP_S3_BUCKET/drill-backups/staging/old-object.pgbak" --data-binary old >/dev/null
+
+bash "$root/infra/scripts/pg-backup.sh" --output "$tmp/backup" --env-name staging --upload --retain-days 30
+backup="$tmp/backup.pgbak"
+manifest="$tmp/backup.json"
+[[ -s $backup && -s $manifest ]] || fail 'backup or manifest was not created'
+python3 "$root/infra/scripts/pg-backup-crypto.py" s3-list --prefix drill-backups/staging/ | grep -q 'backup-[0-9][0-9]*T[0-9][0-9]*Z-[0-9][0-9]*\.pgbak' || fail 'uploaded backup missing'
+if python3 "$root/infra/scripts/pg-backup-crypto.py" s3-list --prefix drill-backups/staging/ | grep -q old-object; then fail 'retention pruning did not delete old object'; fi
+latest_key=$(python3 "$root/infra/scripts/pg-backup-crypto.py" s3-latest --prefix drill-backups/staging/)
+grep -q 'backup-[0-9][0-9]*T[0-9][0-9]*Z-[0-9][0-9]*\.pgbak' <<<"$latest_key" || fail 'latest lookup failed'
+python3 "$root/infra/scripts/pg-backup-crypto.py" s3-get --key "$latest_key" --output "$tmp/download.pgbak"
+cmp "$backup" "$tmp/download.pgbak" || fail 'download differs from uploaded backup'
+
+if BACKUP_ENCRYPTION_KEY='wrong-key' python3 "$root/infra/scripts/pg-backup-crypto.py" decrypt --input "$backup" --output "$tmp/wrong.dump" >/dev/null 2>&1; then fail 'wrong key was accepted'; fi
+cp "$backup" "$tmp/tampered.pgbak"
+python3 - "$tmp/tampered.pgbak" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1]); data = bytearray(path.read_bytes()); data[len(data) // 2] ^= 1; path.write_bytes(data)
+PY
+if python3 "$root/infra/scripts/pg-backup-crypto.py" decrypt --input "$tmp/tampered.pgbak" --output "$tmp/tampered.dump" >/dev/null 2>&1; then fail 'tampered backup was accepted'; fi
+
+if bash "$root/infra/scripts/pg-restore.sh" --input "$backup" >/dev/null 2>"$tmp/guard.err"; then fail 'non-empty target guard did not fail'; fi
+grep -q 'yes-overwrite-target' "$tmp/guard.err" || fail 'guard error was not actionable'
+if bash "$root/infra/scripts/pg-restore.sh" --input "$backup" --yes-overwrite-target --expected-db wrong --clean --if-exists >/dev/null 2>"$tmp/mismatch.err"; then fail 'mismatched expected database was accepted'; fi
+grep -q 'does not match target database' "$tmp/mismatch.err" || fail 'mismatch error was not actionable'
+
+docker exec "$name" createdb -U postgres gitfacet_restored
+export DATABASE_URL="postgresql://postgres:${pass}@127.0.0.1:${port}/gitfacet_restored"
+bash "$root/infra/scripts/pg-restore.sh" --input "$tmp/download.pgbak" >"$tmp/restore.log"
+grep -q 'workspaces: 1 rows' "$tmp/restore.log" || fail 'restored workspace count is wrong'
+grep -q 'workspace_service_account_secrets: 1 rows' "$tmp/restore.log" || fail 'restored secret count is wrong'
+[[ $(psql_q "SELECT name FROM organization WHERE id = 'org_backup'") == 'Backup Org' ]] || fail 'organization content mismatch'
+[[ $(psql_q "SELECT github_repo FROM workspace_repos WHERE id = '00000000-0000-0000-0000-000000000002'") == 'backup-org/repository' ]] || fail 'repository content mismatch'
+(cd "$root/web" && node db/migrate.mjs >"$tmp/restored-migrate.log")
+grep -q 'database up to date' "$tmp/restored-migrate.log" || { cat "$tmp/restored-migrate.log"; fail 'restored database was not up to date'; }
+echo 'OK: PostgreSQL backup, authenticated encryption, S3 operations, retention, tamper checks, guards, and restore drill passed'
