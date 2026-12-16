@@ -23,7 +23,7 @@ Everything in [`docs/archive/`](archive/README.md) is historical (kept verbatim 
 | [`permissions.schema.json`](permissions.schema.json) | JSON Schema of a strict-format `.permissions` (for input assistance in an editor) |
 | [`josh-filtres.html`](josh-filtres.html) | How josh filters and two-pass reading work, in diagrams |
 | [`design/agent-load-and-github-throttling.md`](design/agent-load-and-github-throttling.md) | Agent load: why GitFacet stalls at 5 pushes per minute, what GitHub enforces and how it throttles Git, repacking |
-| [`design/materialized-facets.html`](design/materialized-facets.html) | Proposal, not built: one prebuilt filtered repository (facet) per identity, updated when `main` changes; update rules, freshness gate, push checks, whether josh is still needed |
+| [`design/materialized-facets/`](design/materialized-facets/) ([design](design/materialized-facets/materialized-facets.html), [technical specification](design/materialized-facets/spec.md)) | Materialized facets on persistent NVMe with Git alternates (`main.git` + `facets.git`), V1 update-all-impacted on write (with V2 lazy valve), freshness gate, Git-native metadata, push verification at latest `H`, native `gix` engine, and 500-facet Git-only test suite |
 | [`naming.md`](naming.md) | Product name (GitFacet) and competition |
 | [`archive/`](archive/README.md) | Former design documents, with what replaces them |
 | [`server/README.md`](../server/README.md) | Gateway manual: variables, startup, josh hardening |

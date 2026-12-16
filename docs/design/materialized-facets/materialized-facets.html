@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Materialized facets with Git alternates and native gix engine</title>
+<meta name="claude:search" content="A design proposal for GitFacet: native materialized facets in main.git and facets.git on persistent NVMe, linked with Git alternates and served through GIT_NAMESPACE. V1 updates all impacted facets on every write, with optional fan-out lazy catch-up later, a semantic freshness gate, Git-native metadata, verified replayed pushes, GitHub merge handling, and a 500-facet Git-only test suite with Josh as a test oracle.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Literata:opsz,wght@7..72,400;7..72,600;7..72,700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0f1217);--ink:light-dark(#10131a,#e8eaf0);--mute:light-dark(#4a5160,#a3aab8);--line:light-dark(#d9dce3,#2a2f3a);--soft:light-dark(#f3f5f9,#161a22);--red:light-dark(#c1121f,#ff5c66);--blue:light-dark(#0b4f8a,#79b4ef);--redsoft:light-dark(#fbe9ea,#2a1416);--bluesoft:light-dark(#e7f0f8,#122233)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:24px}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.6 Literata,Georgia,serif;overflow-x:clip}
+.band{padding-block:clamp(28px,4vw,56px);padding-left:max(5vw,16px);padding-right:max(5vw,16px)}
+.wrap{max-width:1180px;margin:0 auto}
+.text{max-width:70ch}
+h1{font-size:clamp(34px,5vw,52px);line-height:1.05;font-weight:700;margin:0 0 18px;letter-spacing:-.01em}
+h2{font-size:clamp(24px,3vw,32px);line-height:1.15;font-weight:600;margin:0 0 14px}
+h3{font-size:19px;margin:22px 0 6px}
+p{margin:0 0 14px}
+a{color:var(--blue)}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.88em;background:var(--soft);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+.lede{font-size:clamp(18px,2vw,21px);color:var(--mute);max-width:62ch}
+.hero{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:clamp(20px,4vw,56px);align-items:center}
+@media(max-width:860px){.hero{grid-template-columns:minmax(0,1fr)}}
+.verdict{border-left:4px solid var(--red);padding:4px 0 4px 16px;margin:20px 0 0}
+.verdict p{margin:0 0 8px}
+figure{margin:0}
+figcaption{font-size:14px;color:var(--mute);margin-top:10px;max-width:70ch}
+svg{display:block;width:100%;height:auto;color:var(--ink)}
+.dg text{font-family:Literata,Georgia,serif;font-size:13px;fill:currentColor}
+.dg .s{font-size:11.5px;fill:var(--mute)}
+.dg .b{font-weight:700}
+.dg .box{fill:var(--bg);stroke:currentColor;stroke-width:1.4}
+.dg .boxr{fill:var(--redsoft);stroke:var(--red);stroke-width:1.8}
+.dg .boxb{fill:var(--bluesoft);stroke:var(--blue);stroke-width:1.4}
+.dg .ln{stroke:currentColor;stroke-width:1.4;fill:none}
+.dg .lr{stroke:var(--red);stroke-width:1.8;fill:none}
+.dg .lb{stroke:var(--blue);stroke-width:1.4;fill:none}
+.dg .dash{stroke-dasharray:5 4}
+.dg .tr{fill:var(--red)}
+.dg .tb{fill:var(--blue)}
+.nav{display:flex;gap:18px;flex-wrap:wrap;font-size:15px;border-top:1px solid var(--line);border-bottom:1px solid var(--line);padding-block:10px}
+.nav a{text-decoration:none;flex:none}
+.alt{background:var(--soft)}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(20px,3vw,40px)}
+@media(max-width:760px){.two{grid-template-columns:minmax(0,1fr)}}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:16px}
+th,td{text-align:left;vertical-align:top;padding:10px 12px;border-bottom:1px solid var(--line)}
+th{font-weight:600;border-bottom:2px solid var(--ink)}
+td:first-child{font-weight:600;width:30%}
+.tag{display:inline-block;font-size:13px;font-weight:600;padding:1px 8px;border-radius:999px;white-space:nowrap}
+.inc{background:var(--bluesoft);color:var(--blue)}
+.reb{background:var(--redsoft);color:var(--red)}
+.now{background:var(--ink);color:var(--bg)}
+ol.steps{list-style:none;padding:0;margin:0;counter-reset:s;display:grid;gap:12px}
+ol.steps li{counter-increment:s;display:grid;grid-template-columns:36px minmax(0,1fr);gap:10px;align-items:start}
+ol.steps li::before{content:counter(s);width:30px;height:30px;border-radius:50%;background:var(--blue);color:var(--bg);display:grid;place-items:center;font-weight:700;font-size:15px}
+.opt{border:1px solid var(--line);border-radius:10px;padding:18px 20px;background:var(--bg)}
+.opt.pick{border:2px solid var(--red)}
+.opt h3{margin-top:0}
+ul{padding-left:20px;margin:0 0 14px}
+li{margin-bottom:6px}
+.big{font-size:clamp(28px,3.5vw,40px);font-weight:700;line-height:1.1;color:var(--red)}
+.costs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px;margin-top:10px}
+@media(max-width:760px){.costs{grid-template-columns:minmax(0,1fr)}}
+.costs div p{font-size:15px;color:var(--mute)}
+footer{font-size:14px;color:var(--mute)}
+@media(max-width:600px){table{font-size:14px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--line)}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start;width:auto}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;font-weight:400;color:var(--mute)}.stack td:empty{display:none}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+
+<header class="band">
+<div class="wrap hero">
+<div>
+<h1>Materialized facets on persistent NVMe with Git alternates</h1>
+<p class="lede">A design proposal for GitFacet: move filtering out of every read, store ready-made filtered histories in native Git with zero blob duplication, and update all impacted facets whenever <code>main</code> moves.</p>
+<div class="verdict">
+<p><strong>Recommendation.</strong> Ship a direct clean break to the native Rust <code>gix</code> engine. Reads become plain Git from a caller's facet namespace, while the gateway still verifies and replays pushes onto <code>main</code>.</p>
+<p>In V1, every write updates all impacted facets after a single path diff; a configurable lazy fan-out threshold stays available later behind the same freshness gate. There is no production migration before launch, so the one-time change of facet commit IDs has no user impact.</p>
+</div>
+</div>
+<figure>
+<svg class="dg" viewBox="0 0 640 400" role="img" aria-label="Pushes land on main.git; a native gix builder selectively updates facet namespaces in facets.git; the gateway serves each caller's namespace and checks pushes on main.">
+<defs>
+<marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+<marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="tr"/></marker>
+<marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="tb"/></marker>
+</defs>
+<!-- upstream -->
+<rect class="box" x="10" y="150" width="120" height="70" rx="8"/>
+<text x="70" y="180" text-anchor="middle" class="b">main.git</text>
+<text x="70" y="198" text-anchor="middle" class="s">all blobs once</text>
+<!-- builder -->
+<rect class="boxr" x="180" y="140" width="130" height="90" rx="8"/>
+<text x="245" y="176" text-anchor="middle" class="b">gix builder</text>
+<text x="245" y="194" text-anchor="middle" class="s">1 diff → K impacted</text>
+<text x="245" y="210" text-anchor="middle" class="s">updated on write</text>
+<line class="lr" x1="130" y1="185" x2="176" y2="185" marker-end="url(#a2)"/>
+<text x="155" y="175" text-anchor="middle" class="s">new</text>
+<!-- facets -->
+<g>
+<rect class="boxb" x="360" y="40" width="120" height="56" rx="6"/>
+<text x="420" y="64" text-anchor="middle" class="b">facets.git</text>
+<text x="420" y="81" text-anchor="middle" class="s">alice namespace</text>
+<rect class="boxb" x="360" y="157" width="120" height="56" rx="6"/>
+<text x="420" y="181" text-anchor="middle" class="b">facets.git</text>
+<text x="420" y="198" text-anchor="middle" class="s">bob namespace</text>
+<rect class="boxb" x="360" y="274" width="120" height="56" rx="6"/>
+<text x="420" y="298" text-anchor="middle" class="b">facets.git</text>
+<text x="420" y="315" text-anchor="middle" class="s">carol namespace</text>
+</g>
+<path class="lr" d="M310 170 C335 140 335 80 356 70" marker-end="url(#a2)"/>
+<line class="lr" x1="310" y1="185" x2="356" y2="185" marker-end="url(#a2)"/>
+<path class="lr" d="M310 200 C335 230 335 290 356 300" marker-end="url(#a2)"/>
+<!-- gateway -->
+<rect class="box" x="520" y="30" width="34" height="310" rx="6"/>
+<text transform="translate(542 185) rotate(-90)" text-anchor="middle" class="b">Gateway · freshness + push</text>
+<line class="lb" x1="480" y1="68" x2="516" y2="68" marker-end="url(#a3)"/>
+<line class="lb" x1="480" y1="185" x2="516" y2="185" marker-end="url(#a3)"/>
+<line class="lb" x1="480" y1="302" x2="516" y2="302" marker-end="url(#a3)"/>
+<line class="ln" x1="554" y1="68" x2="626" y2="68" marker-end="url(#a1)"/>
+<line class="ln" x1="554" y1="185" x2="626" y2="185" marker-end="url(#a1)"/>
+<line class="ln" x1="554" y1="302" x2="626" y2="302" marker-end="url(#a1)"/>
+<text x="592" y="58" text-anchor="middle" class="s">fetch</text>
+<text x="592" y="175" text-anchor="middle" class="s">fetch</text>
+<text x="592" y="292" text-anchor="middle" class="s">fetch</text>
+<!-- push path -->
+<path class="ln dash" d="M537 340 L537 375 L70 375 L70 224" marker-end="url(#a1)"/>
+<text x="300" y="366" text-anchor="middle" class="s">push: verify, replay on main, update pusher</text>
+</svg>
+<figcaption>Reads come from caller-scoped namespaces (blue) on persistent NVMe. The builder is the only facet writer (red) and updates all impacted facets when <code>main</code> moves; the freshness gate protects every read meanwhile.</figcaption>
+</figure>
+</div>
+</header>
+
+<nav class="band" style="padding-block:0">
+<div class="wrap nav scroll">
+<a href="#facet">What a facet is</a><a href="#storage">Storage and isolation</a><a href="#change">Read path</a><a href="#update">Selective updates</a><a href="#gate">Freshness gate</a><a href="#push">Push checks</a><a href="#metadata">Git-native metadata</a><a href="#engine">Native engine</a><a href="#costs">Costs</a><a href="#test">Proving it</a><a href="./spec.md"><strong>Full spec →</strong></a>
+</div>
+</nav>
+
+<section class="band" id="facet">
+<div class="wrap two">
+<div class="text">
+<h2>A facet is one person's projection of <code>main</code>, stored as a real Git namespace</h2>
+<p>It is derived from two inputs only: the history of <code>main</code> up to its head, and that person's rights over time, read from the <code>.org/</code> and <code>.permissions</code> files stored in the repository.</p>
+<ul>
+<li><strong>Only readable content.</strong> Hidden folders are absent from its trees, so their files never reach the person.</li>
+<li><strong>A history parallel to <code>main</code>.</strong> A <code>main</code> commit that changes something visible becomes one facet commit with the same author, dates and message. One that changes nothing visible has no counterpart.</li>
+<li><strong>History cut by rights.</strong> A folder appears from the commit that granted it. A revoked folder disappears from the whole history.</li>
+<li><strong>Deterministic commit IDs.</strong> The same inputs always give the same facet. Each facet commit maps to exactly one <code>main</code> commit, which is what lets a push be translated back.</li>
+<li><strong>All branches in one namespace.</strong> <code>refs/namespaces/facets/&lt;filter_hash&gt;/refs/heads/*</code> carries every branch for that facet. There are no facet-by-branch repositories.</li>
+</ul>
+<p>A facet is a cache, not a source of truth. It can be deleted and rebuilt with identical commit IDs. Nobody writes to it directly: facets only change because <code>main</code> changed.</p>
+</div>
+<figure>
+<svg class="dg" viewBox="0 0 520 250" role="img" aria-label="Five main commits map to three facet commits for alice; commits that only touched folders hidden from her have no counterpart.">
+<defs><marker id="a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" class="tb"/></marker></defs>
+<text x="10" y="58" class="b">main</text>
+<text x="10" y="198" class="b">alice</text>
+<line class="ln" x1="80" y1="54" x2="500" y2="54"/>
+<line class="lb" x1="80" y1="194" x2="500" y2="194"/>
+<g>
+<circle cx="110" cy="54" r="15" class="box"/><text x="110" y="58" text-anchor="middle">C1</text>
+<circle cx="190" cy="54" r="15" class="box"/><text x="190" y="58" text-anchor="middle">C2</text>
+<circle cx="270" cy="54" r="15" class="box"/><text x="270" y="58" text-anchor="middle">C3</text>
+<circle cx="350" cy="54" r="15" class="box"/><text x="350" y="58" text-anchor="middle">C4</text>
+<circle cx="430" cy="54" r="15" class="box"/><text x="430" y="58" text-anchor="middle">C5</text>
+<text x="110" y="92" text-anchor="middle" class="s">dev/</text>
+<text x="190" y="92" text-anchor="middle" class="s">finance/</text>
+<text x="270" y="92" text-anchor="middle" class="s">docs/</text>
+<text x="350" y="92" text-anchor="middle" class="s">finance/</text>
+<text x="430" y="92" text-anchor="middle" class="s">dev/</text>
+<circle cx="110" cy="194" r="15" class="boxb"/><text x="110" y="198" text-anchor="middle">F1</text>
+<circle cx="270" cy="194" r="15" class="boxb"/><text x="270" y="198" text-anchor="middle">F3</text>
+<circle cx="430" cy="194" r="15" class="boxb"/><text x="430" y="198" text-anchor="middle">F5</text>
+<line class="lb dash" x1="110" y1="100" x2="110" y2="175" marker-end="url(#a4)"/>
+<line class="lb dash" x1="270" y1="100" x2="270" y2="175" marker-end="url(#a4)"/>
+<line class="lb dash" x1="430" y1="100" x2="430" y2="175" marker-end="url(#a4)"/>
+<text x="190" y="140" text-anchor="middle" class="s">skipped</text>
+<text x="350" y="140" text-anchor="middle" class="s">skipped</text>
+<text x="270" y="236" text-anchor="middle" class="s">alice can read dev/ and docs/, not finance/</text>
+</g>
+</svg>
+<figcaption>Each commit below <code>main</code> is labelled with the folder it changed. C2 and C4 only touched <code>finance/</code>, so alice's facet has no commit for them.</figcaption>
+</figure>
+</div>
+</section>
+
+<section class="band alt" id="storage">
+<div class="wrap two">
+<div class="text">
+<h2>Storage architecture: persistent local NVMe, zero blob duplication</h2>
+<p>Active state lives on a <strong>persistent local block NVMe/SSD volume</strong> mounted at <code>/cache</code> (ext4/xfs) — never S3/FUSE on the hot path (20–100 ms latency and no POSIX locking), never <code>tmpfs</code> in production (cold loss + OOM risk), and never multi-writer NFS.</p>
+<p>Per repository, <code>/cache/&lt;tenant&gt;/&lt;repo&gt;/</code> holds two bare Git repositories:</p>
+<ul>
+<li><code>main.git</code> stores every upstream blob once (0× duplication across 200–500 facets).</li>
+<li><code>facets.git</code> links to <code>../main.git/objects</code> through <code>objects/info/alternates</code> and stores only rewritten commits, modified trees (~500 B per visible commit) and native refs (~40–80 KB total in <code>packed-refs</code> for 500 facets). Running <code>rm -rf facets.git</code> purges all facets cleanly without re-fetching <code>main.git</code>.</li>
+</ul>
+<p><strong>Sizing &amp; DR.</strong> Provision <strong>100 GB NVMe + 16 GB RAM</strong> for launch through month 1 (~10–20 GB used up to 200k commits, keeping &lt;60% headroom for 2× <code>git repack</code>), scaling to <strong>250 GB NVMe + 16–32 GB RAM</strong> at 1 year / 2M commits (500 GB if average visibility reaches 25%). GitHub remains the source of truth for <code>main.git</code>; optional hourly/daily <strong>S3/R2 snapshots</strong> of <code>main.git</code> + <code>facets.git</code> cut cold node hydration to 10–40 s. Multi-node scale-out later uses one Writer replicating packs and refs to <var>K</var> local-NVMe Readers.</p>
+</div>
+<div>
+<h3>Three explicit guards for alternates</h3>
+<ul>
+<li><strong>Namespace guard.</strong> <code>GIT_NAMESPACE=facets/&lt;filter_hash&gt;</code> serves <code>refs/namespaces/facets/&lt;filter_hash&gt;/refs/heads/*</code> (all branches of a facet in one namespace) and hides every other ref, including <code>refs/facets-meta/*</code>.</li>
+<li><strong>Object-want guard.</strong> Set <code>uploadpack.allowAnySHA1InWant=false</code> and <code>uploadpack.allowReachableSHA1InWant=false</code> explicitly.</li>
+<li><strong>Gateway guard.</strong> The gateway checks every advertised SHA. Any want not announced for the caller's facet is refused.</li>
+</ul>
+<h3 style="margin-top:18px">Maintenance &amp; orphan purge</h3>
+<p>Off-path housekeeping runs <code>git commit-graph write --reachable --split --changed-paths</code>, <code>git multi-pack-index write --bitmap</code> and <code>git repack -d -l --cruft</code> without any 32-packfile ceiling. Any <code>&lt;filter_hash&gt;</code> no longer referenced by an active identity in <code>.org/</code> has its namespace and metadata refs pruned automatically.</p>
+</div>
+</div>
+</section>
+
+<section class="band" id="change">
+<div class="wrap">
+<h2>Filtering leaves every read; writes update impacted facets once per change</h2>
+<div class="two">
+<figure>
+<svg class="dg" viewBox="0 0 520 300" role="img" aria-label="Today each pull goes through josh-proxy. Proposed, each pull is plain Git from a namespaced facet; the gix builder uses one main diff and selectively updates small fan-outs or lets broad fan-outs catch up lazily.">
+<defs>
+<marker id="a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+<marker id="a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" class="tr"/></marker>
+</defs>
+<text x="10" y="24" class="b">Today</text>
+<rect class="box" x="10" y="40" width="80" height="44" rx="6"/><text x="50" y="66" text-anchor="middle">client</text>
+<rect class="box" x="130" y="40" width="90" height="44" rx="6"/><text x="175" y="66" text-anchor="middle">gateway</text>
+<rect class="boxr" x="260" y="40" width="110" height="44" rx="6"/><text x="315" y="60" text-anchor="middle" class="b">josh-proxy</text><text x="315" y="76" text-anchor="middle" class="s">filters per pull</text>
+<rect class="box" x="410" y="40" width="100" height="44" rx="6"/><text x="460" y="60" text-anchor="middle">main.git</text><text x="460" y="76" text-anchor="middle" class="s">full history</text>
+<line class="ln" x1="90" y1="62" x2="126" y2="62" marker-end="url(#a5)"/>
+<line class="ln" x1="220" y1="62" x2="256" y2="62" marker-end="url(#a5)"/>
+<line class="ln" x1="370" y1="62" x2="406" y2="62" marker-end="url(#a5)"/>
+<text x="260" y="112" text-anchor="middle" class="s">every pull: pin head, load rules, filter, harden object wants</text>
+
+<text x="10" y="168" class="b">Proposed</text>
+<rect class="box" x="10" y="184" width="80" height="44" rx="6"/><text x="50" y="210" text-anchor="middle">client</text>
+<rect class="box" x="130" y="184" width="90" height="44" rx="6"/><text x="175" y="210" text-anchor="middle">gateway</text>
+<rect class="boxb" x="260" y="184" width="110" height="44" rx="6"/><text x="315" y="204" text-anchor="middle" class="b">facet namespace</text><text x="315" y="220" text-anchor="middle" class="s">plain Git</text>
+<rect class="box" x="410" y="184" width="100" height="44" rx="6"/><text x="460" y="204" text-anchor="middle">main.git</text><text x="460" y="220" text-anchor="middle" class="s">source</text>
+
+<line class="ln" x1="90" y1="206" x2="126" y2="206" marker-end="url(#a5)"/>
+<line class="ln" x1="220" y1="206" x2="256" y2="206" marker-end="url(#a5)"/>
+<path class="lr dash" d="M460 228 L460 262 L315 262 L315 232" marker-end="url(#a6)"/>
+<text x="388" y="278" text-anchor="middle" class="s">V1: 1 diff → update all K impacted (lazy cap in V2)</text>
+</svg>
+<figcaption>The request path is plain Git from the caller's namespace. In V1, the builder updates all <var>K</var> impacted facets when <code>main</code> moves; an optional fan-out cap can defer broad updates lazily in V2.</figcaption>
+</figure>
+<div class="text">
+<h3>Gains</h3>
+<ul>
+<li><strong>Namespace isolation with defense in depth.</strong> Hidden paths are absent from every tree in the facet namespace; <code>GIT_NAMESPACE</code>, <code>uploadpack.allow*SHA1InWant=false</code> and gateway want-validation ensure unadvertised objects in <code>main.git</code> cannot be fetched.</li>
+<li><strong>Reads are plain Git.</strong> No per-request head pinning, filter URLs, rewritten advertisements or process pool on the read path.</li>
+<li><strong>One access model for everything.</strong> The web app, API and MCP integration read from the caller's facet, so the same visibility rule holds by construction.</li>
+<li><strong>Predictable pull latency.</strong> Every impacted facet is updated when <code>main</code> moves in V1 (with bounded concurrency), so pulls read an already-materialized ref; a V2 fan-out cap can switch broad common-folder writes to lazy catch-up without redesign.</li>
+</ul>
+<h3>What stays as hard</h3>
+<ul>
+<li><strong>A filter engine is still needed,</strong> at build time instead of request time.</li>
+<li><strong>Push is unchanged:</strong> commits arrive on top of the facet's history and must still be checked and replayed onto <code>main</code>.</li>
+<li><strong>Narrowing rights still rewrites history,</strong> as it does today.</li>
+</ul>
+</div>
+</div>
+</div>
+</section>
+
+<section class="band alt" id="update">
+<div class="wrap">
+<h2>V1 updates all impacted facets on write, with a clean V2 lazy valve</h2>
+<div class="two">
+<div class="text">
+<p>To keep the V1 mental model and operational behavior simple, every new <code>main</code> commit runs one diff and updates <strong>all <var>K</var> impacted facets on write</strong> (with bounded worker concurrency for other facets after the pusher receives their response). Unaffected facets still do zero Git work.</p>
+<ol class="steps">
+<li><div><strong>Diff once.</strong> Compute changed paths once for all identities. Native changed-path Bloom filters accelerate deep rebuilds.</div></li>
+<li><div><strong>Look up impact.</strong> Use the in-memory inverted path index (built from <code>.org/</code> and <code>.permissions</code>) to resolve only the <var>K</var> unique filter hashes whose rules intersect a changed path.</div></li>
+<li><div><strong>Update all <var>K</var> impacted facets (V1).</strong> Update the pusher's facet synchronously before answering the push, then update all remaining impacted facets with bounded concurrency in the background.</div></li>
+<li><div><strong>Write and advance atomically.</strong> Filter each impacted tree (cached by <code>(rule, tree_id)</code>), write the facet commit in <code>facets.git</code>, update native metadata and advance all refs in one transaction.</div></li>
+<li><div><strong>Optional V2 lazy valve.</strong> If the 500-facet benchmark shows that broad commits touching shared folders (<code>.org/</code>, <code>docs/</code>, <code>README.md</code>) create write pressure, flip a single config threshold (e.g. <code>K ≤ 30</code> proactive, <code>K &gt; 30</code> lazy catch-up behind the freshness gate) with zero architectural change.</div></li>
+</ol>
+<p style="margin-top:16px">Even while background updates are in flight, the freshness gate ensures no reader ever sees narrowed or stale rights.</p>
+</div>
+<div>
+<div class="scroll">
+<table class="stack">
+<thead><tr><th>Change in the push</th><th>Facet update</th></tr></thead>
+<tbody>
+<tr><td>Content change (<var>K</var> impacted facets)</td><td><span class="tag inc">on write (V1)</span> Update all <var>K</var> impacted facets (pusher first, rest with bounded concurrency). Unaffected facets are untouched. <em>(V2 option: lazy above configurable <var>K</var> cap.)</em></td></tr>
+<tr><td>Rights widened (<code>GRANT</code>)</td><td><span class="tag inc">incremental</span> Past commits are unchanged. The granting commit adds the folder's tree as one fast-forward commit on the impacted facets.</td></tr>
+<tr><td>Rights narrowed (<code>REVOKE</code>)</td><td><span class="tag reb">rebuild</span> Freshness gate blocks immediately; impacted facets are rebuilt from commit 0 (accelerated by <code>commit-graph --changed-paths</code>) before being served again.</td></tr>
+<tr><td>File moved from a visible to a hidden folder</td><td><span class="tag reb">rebuild</span> The source path is masked in earlier commits. A content push can trigger this.</td></tr>
+<tr><td>Person removed from the directory</td><td><span class="tag now">immediate</span> Refused at once (403); orphaned namespace and metadata refs are pruned. Never waits for a rebuild.</td></tr>
+<tr><td>Person added</td><td><span class="tag inc">build</span> Facet created on write or on first read if new filter hash.</td></tr>
+<tr><td>Account bound to another person</td><td><span class="tag now">immediate</span> Resolve the account-to-person mapping again on every request.</td></tr>
+<tr><td>Admin rights added</td><td><span class="tag inc">build</span> The facet mirrors the full repository.</td></tr>
+</tbody>
+</table>
+</div>
+<p style="font-size:15px;color:var(--mute);margin-top:12px">Every rights change is authorized under the rules <em>before</em> the push (at exact upstream head <code>H</code>), never the rules it introduces. Invalid rules files are refused at push time.</p>
+</div>
+</div>
+</div>
+</section>
+
+<section class="band" id="gate">
+<div class="wrap two">
+<div class="text">
+<h2>A facet built for out-of-date rights is never served</h2>
+<p>Facets are updated asynchronously. Changes can reach <code>main</code> without going through the gateway, including merges in the GitHub interface and direct pushes picked up by webhook or polling. The gateway therefore never trusts a facet blindly.</p>
+<p>Each facet records its upstream watermark and the rights it was built for. On every request, the gateway resolves the caller against the <strong>current</strong> rules and evaluates the rules semantically on every relevant rule commit through the facet's tip. It never blocks merely because a filter hash changed, since a <code>GRANT</code> can change the hash while leaving the existing history valid.</p>
+<p>Content lag is harmless. A rights mismatch is not. The gateway updates before answering, or answers 503 with a retry. A narrowed right, a removed person or a rebound account is never served from an old facet.</p>
+</div>
+<div>
+<div class="opt"><h3>Serve now</h3><p style="margin:0">The semantic rules test through the facet tip passes. The facet may be a few commits behind on content.</p></div>
+<div class="opt" style="margin-top:12px"><h3>Update first</h3><p style="margin:0">Rights were widened, or content is behind. Update before serving so the caller gets the current allowed view.</p></div>
+<div class="opt pick" style="margin-top:12px"><h3>Never serve</h3><p style="margin:0">Rights were narrowed, the person was removed, or the account was rebound. Rebuild or refuse.</p></div>
+</div>
+</div>
+</section>
+
+<section class="band alt" id="push">
+<div class="wrap two">
+<div class="text">
+<h2>Push checks stay verified and replayed on <code>main</code></h2>
+<p>Facets are read-only. A push goes to the gateway, which checks it against the rules at the current head <code>H</code> of the target branch, under a per-repository write lock:</p>
+<ul>
+<li><strong>Admission:</strong> authenticated, listed in the directory, rate-limited per identity.</li>
+<li><strong>Shape:</strong> branch refs only, fast-forward of the person's current view, no merge commits, no push options, size limits.</li>
+<li><strong>Paths, per commit:</strong> write access to every changed path. A path that is, contains or sits under a hidden path is refused with the same answer as a missing one. Changed rules files must be valid. All paths changed by one commit must have the same readers.</li>
+<li><strong>All or nothing,</strong> with at most one reason per path.</li>
+</ul>
+<p>Accepted commits are replayed onto <code>H</code>, with hidden parts taken from <code>H</code>, and written upstream with a lease on <code>H</code>. The gateway reads the result back before updating any facet.</p>
+</div>
+<div class="text">
+<h3>Invariants and order</h3>
+<ul>
+<li><strong>Concrete base.</strong> The client's old value must equal the tip of their facet. Native metadata maps that facet tip to its upstream commit.</li>
+<li><strong>Pusher invariant.</strong> After the write, the pusher's facet tip equals the exact commit ID the client pushed. The client knows that ID before the upstream replay, so the replay preserves author, committer, dates and message and uses deterministic filtering.</li>
+<li><strong>Strict order.</strong> Write upstream → read back → update the pusher's facet → respond to the client → let other facets catch up.</li>
+<li><strong>Self-inflicted changes.</strong> A push that narrows the pusher's own rights can make the next fetch non-fast-forward. A push that removes access ends in a 403. The upstream write still succeeds.</li>
+</ul>
+</div>
+</div>
+</section>
+
+<section class="band" id="metadata">
+<div class="wrap two">
+<div class="text">
+<h2>Watermarks and commit mappings are Git-native metadata</h2>
+<p>There is no SQL table or external database. In <code>facets.git</code>, outside the namespace exposed to clients, the builder stores metadata in refs updated in the same atomic Git ref transaction as the facet branch:</p>
+<ul>
+<li><code>refs/facets-meta/&lt;filter_hash&gt;/upstream/&lt;branch&gt;</code> is a 40-byte watermark containing the last upstream commit integrated for that branch.</li>
+<li><code>refs/facets-meta/&lt;filter_hash&gt;/periods</code> stores the canonical compiled rights periods used to build the facet, enabling the semantic freshness gate and checkpoint-resume check.</li>
+<li><code>refs/facets-meta/&lt;filter_hash&gt;/f2m</code> and <code>refs/facets-meta/&lt;filter_hash&gt;/m2f</code> are Git-notes-style fan-out trees. Their blobs contain 20-byte binary object IDs for the <code>facet_commit_oid ↔ main_commit_oid</code> mapping.</li>
+</ul>
+<p><code>gix</code> can look up these trees in <var>O</var>(1) without exposing them to a client. A namespace carries every branch, while metadata keeps each branch's upstream watermark separate.</p>
+</div>
+<div>
+<div class="opt"><h3>Why not a commit header or trailer?</h3>
+<ul>
+<li>It would leak full-repository SHAs to the client through the facet commit.</li>
+<li>It would break the push invariant because the pusher cannot know the future <code>main</code> SHA before pushing.</li>
+</ul>
+</div>
+<div class="opt" style="margin-top:12px"><h3>One ref transaction</h3><p style="margin:0">The facet branch ref, upstream watermark and both mapping trees advance together. A crash leaves either the old coherent view or the new coherent view.</p></div>
+</div>
+</div>
+</section>
+
+<section class="band alt" id="engine">
+<div class="wrap">
+<h2>Native <code>gix</code> is a clean break; Josh remains a test oracle</h2>
+<p class="text">There are no production users to migrate. Choose the native Rust engine directly and accept one change of facet SHAs before launch, with no migration compatibility layer.</p>
+<div class="two" style="margin-top:18px">
+<div class="opt pick">
+<h3>Native project contract</h3>
+<p><code>project_facet(main_repo, facets_repo, periods, target_head, checkpoint)</code> is pure and resumable. If <code>last_upstream</code> is an ancestor of <code>target_head</code> and <code>periods</code> is unchanged on <code>[0, last_upstream]</code>, then <code>project(head, Some(checkpoint)) == project(head, None)</code>. This covers normal content and <code>GRANT</code> history.</p>
+<p><code>REVOKE</code> or a retroactive move invalidates the checkpoint and rebuilds from commit 0.</p>
+</div>
+<div class="opt">
+<h3>Deep history and GitHub merges</h3>
+<ul>
+<li>Handle the non-linear <code>main</code> DAG by simplifying empty or redundant merge parents.</li>
+<li>Resolve a lateral branch fork before the checkpoint through <code>m2f</code>, or walk a bounded range to the merge-base.</li>
+<li>Use native <code>git commit-graph write --reachable --changed-paths</code>. <code>gix</code> reads the Bloom filters directly and skips 95–99% of irrelevant commits during a 200k–2M-commit rebuild. Fall back automatically when the graph is absent.</li>
+</ul>
+</div>
+</div>
+<p class="text" style="margin-top:18px"><strong>Runtime boundary.</strong> Remove <code>josh-proxy</code>, <code>josh-pool</code>, the <code>maintenance.rs</code> workaround for 32 packfiles and the 32 KiB URL limit. Keep Josh only as an oracle in the property-test suite. The behavior still matches its filter semantics, but no Josh process serves production reads.</p>
+</div>
+</section>
+
+<section class="band" id="costs">
+<div class="wrap">
+<h2>Selective work makes the disk and fan-out budget explicit</h2>
+<div class="costs">
+<div><div class="big">1 diff</div><p>per new <code>main</code> commit, plus a fast lookup. In V1 all <var>K</var> impacted facets update on write with bounded concurrency; an optional V2 cap switches broad fan-outs to lazy.</p></div>
+<div><div class="big">0× blobs</div><p>With 200–500 facets on a 1+ GiB monorepo, separate repositories reach about 80–200 GiB at 1,000 commits and 400 GiB–1 TiB after a year. Alternates are about 5–20 GB at one month and 75–135 GB at one year, provisioned on a 100–250 GB persistent NVMe volume.</p></div>
+<div><div class="big">Bounded rebuilds</div><p>A revoke or retroactive move can invalidate many facets. Rebuild with bounded concurrency, active people first, and let the freshness gate protect inactive readers.</p></div>
+</div>
+<div class="text" style="margin-top:22px">
+<h3>Keying: one namespace per filter, all branches inside</h3>
+<p>Facets are addressed by the compiled filter hash, with an identity-to-filter mapping in the gateway. Identical views can share one namespace. The storage count is filters, not filters multiplied by branches, because <code>refs/namespaces/facets/&lt;filter_hash&gt;/refs/heads/*</code> carries every branch.</p>
+</div>
+</div>
+</section>
+
+<section class="band alt" id="test">
+<div class="wrap text">
+<h2>One property test carries the design</h2>
+<p>Generate random histories, rights changes, GitHub-style merges and pushes. Three views must agree at every target head:</p>
+<ol class="steps">
+<li><div>the facet updated <strong>incrementally</strong>, including proactive and lazy catch-up;</div></li>
+<li><div>the facet <strong>rebuilt from scratch</strong> with identical commit IDs;</div></li>
+<li><div>the <strong>Josh oracle</strong> for the same filter, with identical trees.</div></li>
+</ol>
+<p style="margin-top:16px">The same suite asserts the push invariant that the pusher's facet tip equals the pushed commit ID, and that a member without rights receives nothing. Merge-parent simplification, checkpoint resume and invalidation are included in the generated cases.</p>
+<p>Alongside the property tests, a dedicated <strong>Git-only synthetic scale suite</strong> exercises a generated 500-facet repository (diverse groups, closed folders, per-file rules, moves and concurrent traffic) across 1-, 10-, 100- and 500-person grants, revokes, folder edits, clones, fetches and adversarial pushes — validating both zero-leak authorization and latency/disk targets before removing <code>josh-proxy</code> (see <a href="./spec.md">the full specification</a>).</p>
+<p>This test harness is also what makes it safe to evolve the native filter engine later.</p>
+</div>
+</section>
+
+<footer class="band">
+<div class="wrap">Design proposal for <a href="https://gitfacet.com">GitFacet</a>. <a href="./spec.md">Full technical specification</a>. The native engine is proposed; Josh remains test-only.</div>
+</footer>
+
+</body>
+</html>
