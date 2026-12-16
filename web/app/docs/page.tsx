@@ -336,8 +336,9 @@ identities:
             </li>
           </ul>
           <Note>
-            Pushing through GitFacet is not available yet: change files and rules directly on GitHub for now. When pushes open, each one
-            will be checked against these same rules before it reaches GitHub.
+            A push through GitFacet is checked against these same rules before it reaches GitHub: it lands only if the pusher may
+            write every path it changes. A change made directly on GitHub skips that check, so protect the <Code>main</Code> branch
+            there.
           </Note>
         </section>
 
