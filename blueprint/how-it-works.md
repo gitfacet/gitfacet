@@ -70,7 +70,7 @@ Resolution of the role of principal U on path P, given one permissions state:
 
 ```text
 role = none
-for each folder F from the root down to the folder containing P:
+for each folder F from the root down to P itself if P is a folder, else to the folder containing P:
     if F has a .permissions file:
         if F.inherit == false: role = none
         role = max(role, strongest grant in F that names U, a group of U, or @all)
