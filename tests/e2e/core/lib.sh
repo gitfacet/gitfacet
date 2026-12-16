@@ -148,9 +148,16 @@ josh_repack() {
 # Gateways (on host): main, 1 MiB file limit (X12), pause relay (X15).
 # ---------------------------------------------------------------------------
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
+# Host processes (gateways, pause relay) are also listed in $WORK/host.pids, so that run-core.sh
+# can stop those of a parallel worker killed before its own clean-up (core_down) could run.
 GW_PIDS=""
-start_gateway() { # start_gateway <name> <josh url> [extra env vars...]
+# start_gateway <name> <josh url> [extra env vars...]: port in GW_STARTED_PORT. Never call it in a
+# command substitution: the gateway's PID would be added to GW_PIDS in that subshell only, so
+# core_down would not stop it and it would outlive the suite.
+GW_STARTED_PORT=""
+start_gateway() {
   local name="$1" josh="$2" port state
+  GW_STARTED_PORT=""
   shift 2
   port="$(free_port)"; state="$WORK/state-$name"
   rm -rf "$state"; mkdir -p "$state"
@@ -161,10 +168,11 @@ start_gateway() { # start_gateway <name> <josh url> [extra env vars...]
     RUST_LOG="${RUST_LOG:-info}" NO_COLOR=1 "$@" \
     "$REPO_ROOT/server/target/debug/git-acl-gateway" >"$WORK/gateway-$name.log" 2>&1 &
   GW_PIDS="$GW_PIDS $!"
+  printf '%s\n' "$!" >>"$WORK/host.pids"
   local i
   for i in $(seq 1 150); do
     if curl -fs -o /dev/null "http://127.0.0.1:$port/ready"; then
-      echo "$port"; return 0
+      GW_STARTED_PORT="$port"; return 0
     fi
     sleep 0.2
   done
@@ -179,6 +187,7 @@ stop_gateways() {
 }
 
 core_up() {
+  : >"$WORK/host.pids"
   echo "Building gateway…"
   (cd "$REPO_ROOT/server" && cargo build -q -p git-acl-gateway) || return 1
   echo "Starting josh-proxy and upstream ($PROJECT)…"
@@ -187,8 +196,10 @@ core_up() {
   JOSH="http://127.0.0.1:$(josh_port)"
   seed_all
   reset_depot
-  GW_PORT="$(start_gateway main "$JOSH")" || return 1
-  GW_SMALL_PORT="$(start_gateway small "$JOSH" GITACL_MAX_FILE_BYTES=1048576)" || return 1
+  start_gateway main "$JOSH" || return 1
+  GW_PORT="$GW_STARTED_PORT"
+  start_gateway small "$JOSH" GITACL_MAX_FILE_BYTES=1048576 || return 1
+  GW_SMALL_PORT="$GW_STARTED_PORT"
   URL="http://127.0.0.1:$GW_PORT/private/depot.git"
   URL_SMALL="http://127.0.0.1:$GW_SMALL_PORT/private/depot.git"
   GW="http://127.0.0.1:$GW_PORT"
@@ -385,8 +396,10 @@ start_pause_gateway() {
   rm -f "$WORK/pause-port"
   python3 "$CORE_DIR/receive-pause.py" "http://127.0.0.1:$(upstream_port)" "$WORK/pause-port" "$WORK/pause-hook" 2>"$WORK/pause.log" &
   PAUSE_PID=$!
+  printf '%s\n' "$PAUSE_PID" >>"$WORK/host.pids"
   local i
   for i in $(seq 1 50); do [ -s "$WORK/pause-port" ] && break; sleep 0.1; done
-  GW_PAUSE_PORT="$(start_gateway pause "$JOSH" JOSH_REMOTE="http://127.0.0.1:$(cat "$WORK/pause-port")")" || return 1
+  start_gateway pause "$JOSH" JOSH_REMOTE="http://127.0.0.1:$(cat "$WORK/pause-port")" || return 1
+  GW_PAUSE_PORT="$GW_STARTED_PORT"
   URL_PAUSE="http://127.0.0.1:$GW_PAUSE_PORT/private/depot.git"
 }
