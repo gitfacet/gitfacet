@@ -9,6 +9,7 @@ import { AuthShell, Divider, Field, FormError, GoogleIcon } from "@/components/a
 import { SignedInNotice } from "@/components/auth/signed-in-notice";
 import { follow } from "@/components/auth/sign-in-form";
 import { authClient } from "@/lib/auth-client";
+import type { SocialProviders } from "@/lib/social-providers";
 import { authMessage, safeRedirect } from "@/lib/auth-redirect";
 
 type Step = "details" | "code";
@@ -18,7 +19,7 @@ type Step = "details" | "code";
  * session: the gateway only trusts verified emails. An invitation link sends people here with
  * `redirect_url=/accept-invitation/<id>`.
  */
-export function SignUpForm() {
+export function SignUpForm({ providers }: { providers: SocialProviders }) {
   const params = useSearchParams();
   const { data: session } = authClient.useSession();
   const origin = typeof window === "undefined" ? "http://localhost" : window.location.origin;
@@ -108,26 +109,31 @@ export function SignUpForm() {
         </>
       }
     >
-      <Button
-        type="button"
-        variant="outline"
-        size="lg"
-        className="w-full"
-        disabled={busy !== null}
-        onClick={async () => {
-          setBusy("google");
-          setError(null);
-          const { data, error } = await authClient.signIn.social({ provider: "google", callbackURL: new URL(target, origin).toString() });
-          if (error) {
-            setError(authMessage(error));
-            setBusy(null);
-          } else follow(data, target);
-        }}
-      >
-        {busy === "google" ? <Loader2 className="animate-spin" /> : <GoogleIcon />}
-        Continue with Google
-      </Button>
-      <Divider label="or" />
+      {/* Only when the server registers Google; otherwise the button would answer "Provider not found". */}
+      {providers.google && (
+        <>
+          <Button
+            type="button"
+            variant="outline"
+            size="lg"
+            className="w-full"
+            disabled={busy !== null}
+            onClick={async () => {
+              setBusy("google");
+              setError(null);
+              const { data, error } = await authClient.signIn.social({ provider: "google", callbackURL: new URL(target, origin).toString() });
+              if (error) {
+                setError(authMessage(error));
+                setBusy(null);
+              } else follow(data, target);
+            }}
+          >
+            {busy === "google" ? <Loader2 className="animate-spin" /> : <GoogleIcon />}
+            Continue with Google
+          </Button>
+          <Divider label="or" />
+        </>
+      )}
       <form onSubmit={submit} className="space-y-4">
         <div className="grid grid-cols-2 gap-3">
           <Field id="firstName" label="First name" autoComplete="given-name" value={firstName} onChange={(e) => setFirstName(e.target.value)} />

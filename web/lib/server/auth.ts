@@ -9,6 +9,7 @@ import { getPool } from "@/lib/server/db";
 import { sendSmtp, smtpEnabled } from "@/lib/server/mailer";
 import { invitationEmail, otpEmail, type EmailMessage } from "@/lib/email";
 import { deliverEmail, emailBackend, emailFailure, type EmailBackend } from "@/lib/email-delivery";
+import { socialProvidersConfig } from "@/lib/social-providers";
 
 // Better Auth runs inside the web app, on the app's Postgres (migration 0005). The app is also the
 // OIDC issuer at <APP_URL>/api/auth for the gateway, gfct and MCP clients (change switch-to-better-auth):
@@ -142,12 +143,6 @@ function plugins() {
   return list;
 }
 
-function google() {
-  const clientId = process.env.GOOGLE_CLIENT_ID;
-  const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
-  return clientId && clientSecret ? { google: { clientId, clientSecret } } : {};
-}
-
 function create() {
   return betterAuth({
     appName: APP_NAME,
@@ -158,7 +153,8 @@ function create() {
     trustedOrigins: [appUrl()],
     emailAndPassword: { enabled: true, minPasswordLength: 10, requireEmailVerification: true },
     emailVerification: { autoSignInAfterVerification: true },
-    socialProviders: google(),
+    // Google only with both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET; the auth pages read the same decision.
+    socialProviders: socialProvidersConfig(),
     account: { accountLinking: { enabled: true, trustedProviders: ["google", "email-otp"] } },
     session: { expiresIn: 7 * 24 * 3600, updateAge: 24 * 3600 },
     // The JWT plugin's /token turns a browser session into a JWT; nothing here needs it.
