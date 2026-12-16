@@ -63,10 +63,10 @@ Tool errors are MCP tool results with `isError: true` and fixed messages: "not f
 
 1. Land the reader, then the session-free core (no behavior change for the reader).
 2. Enable OAuth applications and client registration in the Clerk dashboard, in staging first.
-3. Ship the connector behind `MCP_CONNECTOR_ENABLED`; when it is off, connector and metadata routes answer 404.
+3. Ship the connector behind `MCP_CONNECTOR_ENABLED`; when it is off, connector and metadata routes answer 404. *Update:* the flag was later removed and the connector is always on (see `mcp-natural-language-and-integrations`).
 4. Test end to end from claude.ai against staging, then enable in production.
 
-Rollback: set `MCP_CONNECTOR_ENABLED` off. Connected clients then get 404 and stop calling; nothing else depends on the connector.
+Rollback: redeploy the previous web image (the `MCP_CONNECTOR_ENABLED` switch no longer exists). Nothing else depends on the connector.
 
 ## Open Questions
 

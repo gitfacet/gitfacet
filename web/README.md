@@ -45,7 +45,6 @@ The web repository URL can also be used directly with `git clone`. Its initial `
 | `GITHUB_STATE_SECRET` | yes | signing key for installation `state` and chooser cookie, at least 32 bytes |
 | `GITHUB_API_URL`, `GITHUB_WEB_URL` | no | defaults `https://api.github.com`, `https://github.com` |
 | `GITFACET_MIGRATE_ON_START` | no | `1` by default; `0` skips migrations on container startup |
-| `MCP_CONNECTOR_ENABLED` | no | Set to `1` or `true` to expose the read-only MCP connector and OAuth metadata routes. Unset or any other value keeps them at 404. |
 | `GITFACET_LOG_EMAILS` | no | `1` prints emails instead of sending them in a production build (local Docker harness only) |
 
 A missing required variable stops the affected route with 503 and an error line naming the variable, never its value.
@@ -85,9 +84,9 @@ from `db/migrations/0005_better_auth.sql`.
 
 MCP clients such as Claude register themselves (dynamic client registration) and ask the signed-in
 person for consent at `/oauth/consent`. Access tokens are JWTs whose audience is the workspace's
-MCP resource, checked locally against the issuer's keys. Set `MCP_CONNECTOR_ENABLED=1` to expose
-`/<workspace>/mcp` and `/.well-known/oauth-protected-resource/<workspace>/mcp`, which advertises
-this issuer. People find their connector address and setup steps at `/<workspace>/integrations`.
+MCP resource, checked locally against the issuer's keys. The connector is served at
+`/<workspace>/mcp` for every workspace, and `/.well-known/oauth-protected-resource/<workspace>/mcp`
+advertises this issuer. People find their connector address and setup steps at `/<workspace>/integrations`.
 
 The connector is read-only and serves the latest commit of each repository, filtered by the
 caller's own `.permissions` rights. It sends server instructions (`lib/mcp-text.ts`) telling the
@@ -108,7 +107,7 @@ caller can read, so hidden content never changes a result, and a hidden file is 
 
 ## Security
 
-- All pages and routes go through the session check (`proxy.ts`) and require a session, except the public pages, sign-in and sign-up. Excluded from it, each with its own auth: `/api/auth/*` (Better Auth), `/api/internal/*` (shared secret), `/api/github/webhook` (signature), `/api/health` (public), `/.well-known/oauth-protected-resource/<workspace>/mcp` (public OAuth metadata, gated by `MCP_CONNECTOR_ENABLED`), `/<workspace>/mcp` (OAuth bearer token from this issuer, gated by `MCP_CONNECTOR_ENABLED`).
+- All pages and routes go through the session check (`proxy.ts`) and require a session, except the public pages, sign-in and sign-up. Excluded from it, each with its own auth: `/api/auth/*` (Better Auth), `/api/internal/*` (shared secret), `/api/github/webhook` (signature), `/api/health` (public), `/.well-known/oauth-protected-resource/<workspace>/mcp` (public OAuth metadata), `/<workspace>/mcp` (OAuth bearer token from this issuer).
 - Headers on all responses: `Strict-Transport-Security`, Content-Security-Policy (same origin only, plus avatar hosts), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`.
 - Installation: signed `state` (HMAC) bound to the user and a cookie, proof that the installation belongs to the user's GitHub installations, proof of GitHub account admin, organization role re-verified. A webhook never binds anything.
 - Installation tokens: scoped to a single repository, kept in RAM only (50 minutes max), never stored in DB, on disk, or in logs.

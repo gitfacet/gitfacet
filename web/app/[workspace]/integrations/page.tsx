@@ -5,7 +5,7 @@ import { AssistantTabs } from "@/components/integrations/assistant-tabs";
 import { CopyCommand } from "@/components/dashboard/copy-command";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { ActivateWorkspace } from "@/components/workspace/activate-workspace";
-import { enabled, mcpResource, protectedResourceUrl } from "@/lib/mcp";
+import { mcpResource, protectedResourceUrl } from "@/lib/mcp";
 import { workspaceAccess } from "@/lib/server/workspace";
 
 export const dynamic = "force-dynamic";
@@ -25,7 +25,6 @@ export default async function IntegrationsPage({ params }: { params: Promise<{ w
   if (access.kind === "none") notFound();
   if (access.kind === "switch") return <ActivateWorkspace orgId={access.workspace.orgId} name={access.workspace.name} />;
   const { workspace } = access;
-  const on = enabled();
   const request = await requestLike();
 
   return (
@@ -41,35 +40,24 @@ export default async function IntegrationsPage({ params }: { params: Promise<{ w
         </p>
       </div>
 
-      {!on ? (
-        <Card>
-          <CardHeader>
-            <CardTitle>Not available yet</CardTitle>
-            <CardDescription>Assistant integrations aren&apos;t turned on for this GitFacet yet. Check back soon.</CardDescription>
-          </CardHeader>
-        </Card>
-      ) : (
-        <>
-          <Card>
-            <CardHeader>
-              <CardTitle>Your connector address</CardTitle>
-              <CardDescription>Paste it in your assistant when it asks for a server or connector URL.</CardDescription>
-            </CardHeader>
-            <CardContent>
-              <CopyCommand command={mcpResource(request, workspace.slug)} />
-            </CardContent>
-          </Card>
+      <Card>
+        <CardHeader>
+          <CardTitle>Your connector address</CardTitle>
+          <CardDescription>Paste it in your assistant when it asks for a server or connector URL.</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <CopyCommand command={mcpResource(request, workspace.slug)} />
+        </CardContent>
+      </Card>
 
-          <Card>
-            <CardHeader>
-              <CardTitle>Add it to your assistant</CardTitle>
-            </CardHeader>
-            <CardContent>
-              <AssistantTabs url={mcpResource(request, workspace.slug)} metadataUrl={protectedResourceUrl(request, workspace.slug)} />
-            </CardContent>
-          </Card>
-        </>
-      )}
+      <Card>
+        <CardHeader>
+          <CardTitle>Add it to your assistant</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <AssistantTabs url={mcpResource(request, workspace.slug)} metadataUrl={protectedResourceUrl(request, workspace.slug)} />
+        </CardContent>
+      </Card>
 
       <Card>
         <CardHeader>
