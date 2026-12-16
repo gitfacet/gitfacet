@@ -26,7 +26,6 @@ export type RemovalPlan = {
     /** Service accounts left without an owner. */
     services: string[];
     /** Folders only repository admins can open once the commit is in. */
-    closed: string[];
   };
   /** Identifies the exact result, so what is committed is what was reviewed. */
   digest: string;
@@ -103,12 +102,14 @@ export async function planRemoval(read: (path: string) => Promise<string>, dir: 
     changes.push({ path, before, after });
   });
 
-  const closed: string[] = [];
   perms.forEach((p, i) => {
     const after = dropFromPermissions(p.path, permTexts[i], name);
     const now = parsePermissions(p.dir, p.path, after);
     if (grantsTo(now, name)) throw new IdentityError("invalid", `${p.path} can't be edited here: fix it in Git first.`);
-    if (!now.folder.inherit && now.folder.grants.length === 0 && Object.values(now.files).every((f) => f.grants.length === 0)) closed.push(p.dir);
+    // Repository admins don't see inside a folder that doesn't inherit: the gateway refuses one
+    // left without Full access in its own file, and nobody could open it again.
+    if (!now.folder.inherit && !now.folder.grants.some((g) => g.role === "admin"))
+      throw new IdentityError("last_admin", `Nobody else has Full access to ${p.dir || "/"}, which doesn't inherit: give someone else Full access there first.`);
     changes.push({ path: p.path, before: permTexts[i], after });
   });
 
@@ -122,6 +123,6 @@ export async function planRemoval(read: (path: string) => Promise<string>, dir: 
   const message = [subject.replace(` from ${IDENTITIES_PATH}`, " from the repository"), ...(details.length ? [details.join("\n")] : []), ...rest].join("\n\n");
   const files = [...base.files, ...changes.slice(1).map((c) => ({ path: c.path, text: c.after }))];
   const digest = createHash("sha256").update(JSON.stringify([name, changes])).digest("hex");
-  return { edit: { files, message }, changes, summary: { name, service, groups, emptied, folders, services, closed }, digest };
+  return { edit: { files, message }, changes, summary: { name, service, groups, emptied, folders, services }, digest };
 }
 

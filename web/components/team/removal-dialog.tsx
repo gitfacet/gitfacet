@@ -46,7 +46,7 @@ function Names({ items }: { items: string[] }) {
 }
 
 /** The diff in words: what they lose, and what it leaves behind. */
-function Summary({ name, service, groups, emptied, folders, services, closed }: RemovalPreview["summary"]) {
+function Summary({ name, service, groups, emptied, folders, services }: RemovalPreview["summary"]) {
   return (
     <ul className="list-disc space-y-1 pl-5">
       <li>
@@ -64,12 +64,7 @@ function Summary({ name, service, groups, emptied, folders, services, closed }: 
       )}
       {emptied.length > 0 && (
         <li className="text-amber-700 dark:text-amber-400">
-          Nobody is left in <Names items={emptied.map((g) => `@${g}`)} />: folders only open to {emptied.length === 1 ? "that group" : "those groups"} close for everyone but repository admins.
-        </li>
-      )}
-      {closed.length > 0 && (
-        <li className="text-amber-700 dark:text-amber-400">
-          Nobody else has access to <Names items={closed.map(folder)} />: only repository admins will. The files stay there.
+          Nobody is left in <Names items={emptied.map((g) => `@${g}`)} />: folders only open to {emptied.length === 1 ? "that group" : "those groups"} close to everyone they don't grant by name.
         </li>
       )}
       {services.length > 0 && (

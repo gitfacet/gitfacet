@@ -74,7 +74,7 @@ GitFacet enforces a one-workspace-per-GitHub-installation binding (otherwise red
 - [ ] Enable the toggle (`RepoToggle`) on `<owner>/qa-create-01`. With **Only select repositories**, it is already on: repositories you chose on GitHub are served as soon as they appear (by design, `web/lib/github-sync.ts`).
 - [ ] Click **Set up your access** → complete **Verify my GitHub access** on GitHub if prompted.
 - [ ] In the **Add yourself to `<owner>/qa-create-01`** dialog:
-  - Verify the diff preview (`empty_repo`: `.org/identities.yaml` v3 with `admin: true` and your `email`, root `.permissions` with `"@all": read` and `<your-name>: admin`, and `README.md`).
+  - Verify the diff preview (`empty_repo`: `.org/identities.yaml` v3 with your `sub` and `email`, root `.permissions` with `"@all": read` and `<your-name>: admin`, and `README.md`).
   - Click **Commit**.
 - [ ] **Expected**: Status changes to `You have access as <your-name>`, and three initialization commits appear on `main` in GitHub.
 
@@ -104,7 +104,7 @@ GitFacet enforces a one-workspace-per-GitHub-installation binding (otherwise red
 ### 2.2 Case B — Repository Already Initialized Missing Your Account (`needs_member`)
 - [ ] *(Optional)* Enable a repository that already has `.org/identities.yaml` (or legacy `.org/users.yaml` v2) managed by another admin, without your email/subject.
 - [ ] Click **Set up your access** (or **Add yourself** on `/<workspace>/gh/<owner>/<repo>`).
-- [ ] **Expected**: The preview shows only your own added lines (without disclosing other existing directory entries) and grants `<your-name>: admin` on root `.permissions` (without setting `admin: true` super-admin in the directory); committing preserves existing rules and members.
+- [ ] **Expected**: The preview shows only your own added lines (without disclosing other existing directory entries) and grants `<your-name>: admin` on root `.permissions` (the directory itself marks no admins, ADR-019); committing preserves existing rules and members.
 
 ### 2.3 Web Explorer & Team Settings Verification
 - [ ] Open `/<workspace>/gh/<owner>/qa-link-existing` and browse files via `/read/...`.
@@ -137,8 +137,8 @@ gfct auth whoami
 ### 3.2 Configure Test ACL Zones & a Second Identity
 - [ ] Create the restricted second identity in the web UI first (so its commit to `.org/identities.yaml` lands on `main` before you clone):
   - **Option A — Service Account** *(fastest, single-browser)*: open `/<workspace>/settings/team?tab=services`, select the repository and owner, enter only the suffix `qa` in the **Name** input (the `agent-` prefix is fixed and produces `agent-qa`), submit to commit, then click **Add a secret** and save `GITFACET_CLIENT_ID` and `GITFACET_CLIENT_SECRET`. *(Remember: `@all` excludes `type: service` accounts, so you must explicitly grant `agent-qa: read` at the root and `agent-qa: write` on `dev/`.)*
-  - **Option B — Second human user**: accept the workspace invitation from Step 1.5, then add that person to `.org/identities.yaml` (via `?tab=identities` or Git) as `bob` (without `admin: true`).
-- [ ] Clone as your super-admin profile and configure the ACL zones on `main`:
+  - **Option B — Second human user**: accept the workspace invitation from Step 1.5, then add that person to `.org/identities.yaml` (via `?tab=identities` or Git) as `bob`, without Full access on the root `.permissions`.
+- [ ] Clone as your repository admin profile and configure the ACL zones on `main`:
   ```bash
   git clone "$URL" /tmp/gfct-manual-admin
   cd /tmp/gfct-manual-admin
@@ -198,7 +198,7 @@ Run from `/tmp/gfct-manual-writer` (`qa-writer` active profile):
    - [ ] **Expected**: Tag refused (`branch: only valid refs/heads/<branch> names are accepted`), force-push to `main` refused (`fetch first`). Reset locally: `git reset --hard origin/main`.
 
 ### 3.5 Multi-Branch Lifecycle (`#118`)
-Continuing from `/tmp/gfct-manual-writer` (non-super-admin):
+Continuing from `/tmp/gfct-manual-writer` (not a repository admin):
 
 1. **Feature branch creation by authorized writer**:
    ```bash
@@ -209,7 +209,7 @@ Continuing from `/tmp/gfct-manual-writer` (non-super-admin):
    git ls-remote origin
    ```
    - [ ] **Expected**: Creation accepted; `git ls-remote origin` lists `refs/heads/main` and `refs/heads/feat/qa-branch` (no tags). On GitHub, `direction/secret.md` remains intact on `feat/qa-branch`.
-2. **Branch deletion denied to non-super-admin**:
+2. **Branch deletion denied to someone who isn't a repository admin**:
    ```bash
    git push origin :refs/heads/feat/qa-branch
    ```
@@ -242,7 +242,7 @@ GIT_TERMINAL_PROMPT=0 git -c credential.helper= -C /tmp/gfct-manual-admin ls-rem
 **Goal**: Confirm the public OSS demo works end to end with the production Better Auth issuer (`https://gitfacet.com/api/auth`) against `gitfacet/e2e-tenant-a`.
 
 1. **Production Better Auth account**:
-   - Use a verified maintainer email listed with `admin: true` in `gitfacet/e2e-tenant-a`'s `.org/users.yaml` (so the tester has super-admin rights to create and delete temporary test branches).
+   - Use a verified maintainer email listed in `gitfacet/e2e-tenant-a`'s `.org/users.yaml` whose name has `admin` in the root `.permissions` (so the tester is a repository admin and can create and delete temporary test branches).
    - [ ] Ensure that maintainer email is signed up and verified on `https://gitfacet.com/sign-up` (or `/sign-in`).
 2. **CLI sign-in, filtered clone, and non-destructive multi-branch check**:
    ```bash
@@ -257,7 +257,7 @@ GIT_TERMINAL_PROMPT=0 git -c credential.helper= -C /tmp/gfct-manual-admin ls-rem
    git push origin HEAD:refs/heads/test-demo-qa
    git push origin :refs/heads/test-demo-qa
    ```
-- [ ] **Expected**: Production OIDC login succeeds, clone succeeds, `test-demo-qa` creation and super-admin deletion both succeed, and `main` stays unchanged.
+- [ ] **Expected**: Production OIDC login succeeds, clone succeeds, `test-demo-qa` creation and deletion by the repository admin both succeed, and `main` stays unchanged.
 - [ ] Clean up demo credentials and temporary clone:
   ```bash
   gfct auth logout --url https://demo.gitfacet.com --all

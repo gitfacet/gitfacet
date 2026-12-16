@@ -940,15 +940,14 @@ where
             }
             // A rewrite is replayed onto upstream commits, which only a view of the whole tree
             // shares: since ADR-019 a repository admin may not see folders that don't inherit.
-            match app.gw.policy.view_at(s, &head, &branch_user).await {
-                Ok(Some(view)) if view.bounds.is_empty() && view.filter == acl::ALL => {}
-                _ => {
-                    return Ok(Verdict::Refused(vec![Refusal::with(
-                        branch_ref.clone(),
-                        Code::FastForward,
-                        REWRITE_NEEDS_FULL_VIEW,
-                    )]));
-                }
+            // `filter` is this person's view at H, read above: a history cutoff or a hidden path
+            // makes it anything but `:/`, and a failure to compute it was already answered there.
+            if filter != acl::ALL {
+                return Ok(Verdict::Refused(vec![Refusal::with(
+                    branch_ref.clone(),
+                    Code::FastForward,
+                    REWRITE_NEEDS_FULL_VIEW,
+                )]));
             }
             if let Some(path) = app.gw.policy.reference_path(s) {
                 work.borrow_objects_from_path(&path.join("objects"))?;

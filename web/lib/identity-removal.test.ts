@@ -14,7 +14,7 @@ const FILES: Record<string, string> = {
   ".org/groups/dev.yaml": "version: 1\nmembers:\n  - bob\n",
   ".permissions": 'version: 2\ngrants:\n  "@all": read\n  etienne: admin\n', // etienne is the repository admin
   "dev/.permissions": 'version: 2\n# Developers\ngrants:\n  "@dev": write\n  "alice": admin\n  "alice.b": read\n',
-  "users/alice/.permissions": 'version: 2\ninherit: false\ngrants:\n  "alice": admin\n',
+  "users/alice/.permissions": 'version: 2\ninherit: false\ngrants:\n  "alice": admin\n  bob: admin\n',
   "users/alice/notes.md": "alice was here",
 };
 const modelOf = (files: Record<string, string>) => buildModel(Object.keys(files).map((path) => ({ path, type: "file" as const })), async (p) => files[p]);
@@ -32,19 +32,28 @@ function applied(files: Record<string, string>, edit: { files: { path: string; t
 
 test("one commit clears the directory, groups, grants and ownership, and nothing else", async () => {
   const p = await plan(FILES, "alice");
-  assert.deepEqual(p.summary, { name: "alice", service: false, groups: ["hr", "solo"], emptied: ["solo"], folders: ["dev", "users/alice"], services: ["agent-ci"], closed: ["users/alice"] });
+  assert.deepEqual(p.summary, { name: "alice", service: false, groups: ["hr", "solo"], emptied: ["solo"], folders: ["dev", "users/alice"], services: ["agent-ci"] });
   const after = applied(FILES, p.edit);
   assert.equal(after[".org/identities.yaml"], FILES[".org/identities.yaml"].replace("  alice:\n    email: alice@acme.test\n", "").replace("    owner: alice\n", ""));
   assert.equal(after[".org/groups/hr.yaml"], "version: 1\nowners: []\nmembers:\n  # lead\n  - bob\n");
   assert.equal(after[".org/groups/solo.yaml"], "version: 1\nmembers: []\n");
   assert.equal(after["dev/.permissions"], FILES["dev/.permissions"].replace('  "alice": admin\n', "")); // alice.b is someone else
-  assert.equal(after["users/alice/.permissions"], "version: 2\ninherit: false\ngrants: {}\n");
+  assert.equal(after["users/alice/.permissions"], "version: 2\ninherit: false\ngrants:\n  bob: admin\n");
   assert.equal(after["users/alice/notes.md"], FILES["users/alice/notes.md"]);
   assert.equal(p.edit.files.some((f) => f.path === ".permissions" || f.path === ".org/groups/dev.yaml"), false);
 
   const m = await modelOf(after);
   assert.deepEqual(Object.values(m.perms).flatMap((x) => x.errors), []);
-  for (const dir of ["dev", "users/alice"]) assert.equal(resolve(m, "bob", dir, "dir").role, dir === "dev" ? "write" : "none");
+  for (const dir of ["dev", "users/alice"]) assert.equal(resolve(m, "bob", dir, "dir").role, dir === "dev" ? "write" : "admin");
+});
+
+test("the last Full access of a folder that doesn't inherit can't be removed", async () => {
+  const files = { ...FILES, "users/alice/.permissions": 'version: 2\ninherit: false\ngrants:\n  "alice": admin\n  bob: read\n' };
+  await assert.rejects(plan(files, "alice"), (e: unknown) => (e as { code?: string; message?: string }).code === "last_admin" && /users\/alice/.test((e as Error).message));
+  const { deps, commits } = repo(files);
+  const out = await previewRemoval(deps, { name: "alice", caller: etienne });
+  assert.deepEqual([!out.ok && out.status, !out.ok && out.error], [409, "last_admin"]);
+  assert.equal(commits.length, 0);
 });
 
 test("per-file grants are cleared too, the rest of files: is kept", async () => {
