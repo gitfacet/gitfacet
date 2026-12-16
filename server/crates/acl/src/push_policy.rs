@@ -760,17 +760,22 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
                                 Some(&commit.id),
                                 Refusal::with(directory_in(&rights), Code::Format, msg.clone()),
                             );
-                        } else if let Some(dir) = service_admin_dir(msg) {
+                        } else if let Some((dir, why)) = service_admin_error(msg) {
                             // Needs the directory to tell a service account: refused here.
-                            let p = if dir.is_empty() {
-                                ".permissions".to_string()
+                            // Never name a folder the caller cannot read at base H.
+                            let (p, text) = if acl.dir_role(user, dir).is_some() {
+                                let path = if dir.is_empty() {
+                                    ".permissions".to_string()
+                                } else {
+                                    format!("{dir}/.permissions")
+                                };
+                                (path, msg.clone())
+                            } else if let Some(group) = service_admin_group(why) {
+                                (format!(".org/groups/{group}.yaml"), why.to_string())
                             } else {
-                                format!("{dir}/.permissions")
+                                (directory_in(&rights).to_string(), why.to_string())
                             };
-                            reasons.add(
-                                Some(&commit.id),
-                                Refusal::with(&p, Code::Format, msg.clone()),
-                            );
+                            reasons.add(Some(&commit.id), Refusal::with(&p, Code::Format, text));
                         }
                     }
                     None
@@ -1171,11 +1176,17 @@ fn validate_directory(path: &str, map: &Map) -> Result<(), String> {
     Ok(())
 }
 
-/// Folder of a "service account … cannot have admin" error from `Acl::from_files`.
-fn service_admin_dir(msg: &str) -> Option<&str> {
+/// Folder and explanation of a "service account … cannot have admin" error from `Acl::from_files`.
+fn service_admin_error(msg: &str) -> Option<(&str, &str)> {
     let rest = msg.strip_prefix('/')?;
     let (dir, why) = rest.split_once(": ")?;
-    (why.starts_with("service account") && why.ends_with("cannot have admin")).then_some(dir)
+    (why.starts_with("service account") && why.ends_with("cannot have admin")).then_some((dir, why))
+}
+
+/// Group name referenced by `service account "…" in group "@<name>" cannot have admin`.
+fn service_admin_group(why: &str) -> Option<&str> {
+    let rest = why.split_once(" in group \"@")?.1;
+    rest.split_once('"').map(|(group, _)| group)
 }
 
 /// The directory present in a rights state (the current one when there is none).
@@ -2036,6 +2047,39 @@ mod tests {
             Acl::from_files(updated_rights.iter().map(|(p, t)| (p.as_str(), t.as_str()))).unwrap();
         assert_eq!(resolved.dir_role("agent-ci", ""), Some(Role::Write));
         assert_eq!(resolved.dir_role("bob", ""), Some(Role::Admin));
+    }
+
+    #[test]
+    fn hidden_folder_name_never_leaks_on_group_service_admin_refusal() {
+        let bot = "  agent-ci:\n    type: service\n    owner: etienne\n    sub: mch_1\n";
+        let mut rights = rights();
+        rights.remove(".org/users.yaml");
+        rights.insert(".org/identities.yaml".into(), identities_yaml(bot));
+        let svc_fx = Fx {
+            acl: Acl::from_files(rights.iter().map(|(p, t)| (p.as_str(), t.as_str()))).unwrap(),
+            rights,
+            paths: paths(),
+        };
+        assert_eq!(svc_fx.acl.dir_role("antoine", "rh/direction"), None);
+
+        let r = lines(
+            &svc_fx,
+            "antoine",
+            vec![commit(vec![modify_text(
+                ".org/groups/rh-directors.yaml",
+                "version: 1\nmembers:\n  - carole\n  - agent-ci\n",
+            )])],
+        );
+        assert!(
+            r.iter().any(|l| {
+                l.contains(".org/groups/rh-directors.yaml: format:")
+                    && l.contains("cannot have admin")
+            }),
+            "{r:?}"
+        );
+        for line in &r {
+            assert!(!line.contains("direction"), "{line}");
+        }
     }
 
     #[test]
