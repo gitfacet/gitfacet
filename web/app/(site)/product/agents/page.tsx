@@ -17,7 +17,7 @@ const reasons = [
   {
     label: "Least privilege",
     title: "Each agent is a named principal.",
-    text: "Grant support-bot the support folder and the shared skills, nothing else. Its clone holds exactly that, history and commit messages included.",
+    text: "Grant support-bot the support folder and the shared skills, nothing else. Its clone holds exactly that, with the history of those folders.",
   },
   {
     label: "Not metered",

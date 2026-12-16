@@ -327,7 +327,8 @@ identities:
               A folder they can&apos;t read but that leads to a folder they can read appears only as a path, with no files of its own.
             </li>
             <li>
-              History is filtered too: commits, file contents and messages are limited to what the person can read. A folder shared today
+              History is filtered too: commits and file contents are limited to what the person can read. A commit that touched only
+              hidden folders is absent, message included; one that also changed a readable file keeps its original message. A folder shared today
               shows up from today on; a folder taken away disappears from their history.
             </li>
             <li>

@@ -8,7 +8,7 @@ import { FacetViewer } from "../_components/facet-viewer";
 import { McpConnector } from "../_components/mcp-connector";
 import { PermissionsEditor } from "../_components/permissions-editor";
 import { TypedTerminal, type TerminalLine } from "../_components/typed-terminal";
-import { ClosingCta, OSS_REPO_URL } from "../site-chrome";
+import { BLUEPRINT_URL, ClosingCta } from "../site-chrome";
 
 export const metadata: Metadata = {
   title: "GitFacet — A Git server that enforces permissions per folder, not per repo",
@@ -237,7 +237,7 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
         text="One repository for the whole company, readable by every team and every AI agent within the exact limits of their permissions."
       />
       <p className="gf-container gf-fineprint">
-        Open source: <a href={OSS_REPO_URL}>{OSS_REPO_URL.replace("https://", "")}</a>
+        How it works, and what building it takes: <a href={BLUEPRINT_URL}>the blueprint</a>
       </p>
     </>
   );
