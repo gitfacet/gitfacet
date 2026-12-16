@@ -34,11 +34,33 @@ test("classifyGatewayOutput distinguishes protected branches, conflicts, denials
   assert.equal(conflictOut.status, 409);
   assert.equal(classifyPushFailure(conflictOut.status, conflictOut.message), "conflict");
 
+  const gwFastForwardOut = classifyGatewayOutput(
+    "! [remote rejected] HEAD -> main (git-acl: denied: refs/heads/main: fast-forward: run git pull --rebase and push again)",
+  );
+  assert.equal(gwFastForwardOut.status, 409);
+  assert.equal(classifyPushFailure(gwFastForwardOut.status, gwFastForwardOut.message), "conflict");
+
+  const gwMovedOut = classifyGatewayOutput(
+    "! [remote rejected] HEAD -> main (git-acl: denied: refs/heads/main: upstream: main changed during the push: run git pull --rebase and push again)",
+  );
+  assert.equal(gwMovedOut.status, 409);
+  assert.equal(classifyPushFailure(gwMovedOut.status, gwMovedOut.message), "conflict");
+
+  const gwRateLimitOut = classifyGatewayOutput(
+    "! [remote rejected] HEAD -> main (git-acl: denied: refs/heads/main: rate-limit: too many pushes, retry in one minute)",
+  );
+  assert.equal(gwRateLimitOut.status, 503);
+  assert.equal(classifyPushFailure(gwRateLimitOut.status, gwRateLimitOut.message), "unavailable");
+
   const deniedOut = classifyGatewayOutput(
     "! [remote rejected] HEAD -> main (git-acl: denied: dev/.permissions: unauthorized: write not allowed on this path)",
   );
   assert.equal(deniedOut.status, 403);
   assert.equal(classifyPushFailure(deniedOut.status, deniedOut.message), "no_write");
+
+  const auth401Out = classifyGatewayOutput("fatal: Authentication failed for 'https://git.gitfacet.com/acme/gh/acme/docs.git/'");
+  assert.equal(auth401Out.status, 403);
+  assert.equal(classifyPushFailure(auth401Out.status, auth401Out.message), "no_write");
 
   const netOut = classifyGatewayOutput("fatal: unable to access 'https://git.example/': Could not resolve host");
   assert.equal(netOut.status, 503);

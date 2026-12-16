@@ -33,11 +33,14 @@ export function classifyGatewayOutput(output: string): { status: number; message
   if (/protected branch|rule violation|ruleset|pull request|status check|required review|signed commit|push declined/i.test(output)) {
     return { status: 409, message: "The upstream branch is protected by a branch protection rule or ruleset." };
   }
-  if (/\b(401|403)\b|access denied|not authorized|unauthorized|refused|denied/i.test(output)) {
-    return { status: 403, message: "The GitFacet gateway refused this write." };
-  }
-  if (/\b(409)\b|fetch first|non-fast-forward|stale|conflict/i.test(output)) {
+  if (/\b(409)\b|:\s*fast-forward:|main changed during the push|fetch first|non-fast-forward|stale|conflict/i.test(output)) {
     return { status: 409, message: "The upstream branch changed before the gateway write completed." };
+  }
+  if (/:\s*rate-limit:|rate limit|too many pushes|the upstream repository did not accept the push|\b(5\d\d)\b|unavailable|timed out|could not resolve|connection refused/i.test(output)) {
+    return { status: 503, message: "The GitFacet gateway could not complete the write." };
+  }
+  if (/\b(401|403)\b|authentication failed|invalid username or password|access denied|permission denied|not authorized|unauthorized|refused|denied/i.test(output)) {
+    return { status: 403, message: "The GitFacet gateway refused this write." };
   }
   return { status: 503, message: "The GitFacet gateway could not complete the write." };
 }
