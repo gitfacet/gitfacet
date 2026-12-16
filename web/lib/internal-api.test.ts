@@ -1,7 +1,12 @@
 // Internal route POST /api/internal/repo-token: secret (E1), body (E2), interface I4.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkInternalSecret, handleRepoTokenRequest, resetInternalWarning } from "./internal-api.ts";
+import {
+  checkInternalSecret,
+  handleRepoTokenRequest,
+  parseSigningRequired,
+  resetInternalWarning,
+} from "./internal-api.ts";
 import { createTokenProvider } from "./github-app.ts";
 import { generateKeyPairSync } from "node:crypto";
 import type { RepoRow, RepoTokenDeps } from "./repo-token.ts";
@@ -45,6 +50,13 @@ test("secret shorter than 32 characters: route disabled, single error line", () 
   assert.equal(checkInternalSecret(`Bearer ${short}`, { current: short }, (m) => lines.push(m)), false);
   assert.equal(lines.length, 1);
   assert.ok(!lines[0].includes(short));
+});
+
+test("signing toggle accepts trimmed, case-insensitive false values", () => {
+  for (const value of ["0", " false ", "OFF"]) assert.equal(parseSigningRequired(value), false);
+  for (const value of [undefined, "1", " true ", "on", "unexpected"]) {
+    assert.equal(parseSigningRequired(value), true);
+  }
 });
 
 test("401 without secret or wrong secret, exact body", async () => {
@@ -135,31 +147,69 @@ test("HMAC request signatures accept the canonical request once and reject repla
   const { createHash, createHmac } = await import("node:crypto");
   const signedEnv = { current: SECRET, signingRequired: true };
   const body = JSON.stringify({ user_id: "user_alice", repo: "acme/docs" });
-  const sign = (method: string, url: string, timestamp: number, raw = body) => {
-    const canonical = `${method}\n${new URL(url).pathname}${new URL(url).search}\n${timestamp}\n${createHash("sha256").update(raw).digest("hex")}`;
+  const sign = (method: string, url: string, timestamp: number, nonce: string, raw = body) => {
+    const canonical = `${method}\n${new URL(url).pathname}${new URL(url).search}\n${timestamp}\n${nonce}\n${createHash("sha256").update(raw).digest("hex")}`;
     return `sha256=${createHmac("sha256", SECRET).update(canonical).digest("hex")}`;
   };
   const now = Math.floor(Date.now() / 1000);
-  const make = (url: string, method: string, timestamp = now, raw = body, signature = sign("POST", "http://web.railway.internal:3000/api/internal/repo-token", timestamp, raw)) => new Request(url, {
-    method,
-    headers: {
-      authorization: `Bearer ${SECRET}`,
-      "content-type": "application/json",
-      "x-gitfacet-timestamp": String(timestamp),
-      "x-gitfacet-signature": signature,
-    },
-    body: raw,
-  });
+  const make = (
+    url: string,
+    method: string,
+    timestamp = now,
+    raw = body,
+    nonce = "0123456789abcdef0123456789abcdef",
+    signature = sign("POST", "http://web.railway.internal:3000/api/internal/repo-token", timestamp, nonce, raw),
+  ) =>
+    new Request(url, {
+      method,
+      headers: {
+        authorization: `Bearer ${SECRET}`,
+        "content-type": "application/json",
+        "x-gitfacet-timestamp": String(timestamp),
+        "x-gitfacet-nonce": nonce,
+        "x-gitfacet-signature": signature,
+      },
+      body: raw,
+    });
   const first = await handleRepoTokenRequest(make("http://web.railway.internal:3000/api/internal/repo-token", "POST"), deps, signedEnv);
   assert.equal(first.status, 200);
   const replay = await handleRepoTokenRequest(make("http://web.railway.internal:3000/api/internal/repo-token", "POST"), deps, signedEnv);
   assert.equal(replay.status, 401);
+  const retry = await handleRepoTokenRequest(
+    make(
+      "http://web.railway.internal:3000/api/internal/repo-token",
+      "POST",
+      now,
+      body,
+      "fedcba9876543210fedcba9876543210",
+    ),
+    deps,
+    signedEnv,
+  );
+  assert.equal(retry.status, 200);
   const expired = await handleRepoTokenRequest(make("http://web.railway.internal:3000/api/internal/repo-token", "POST", now - 61), deps, signedEnv);
   assert.equal(expired.status, 401);
   const wrongMethod = await handleRepoTokenRequest(make("http://web.railway.internal:3000/api/internal/repo-token", "PUT"), deps, signedEnv);
   assert.equal(wrongMethod.status, 401);
   const wrongPath = await handleRepoTokenRequest(make("http://web.railway.internal:3000/api/internal/repo-token?x=1", "POST"), deps, signedEnv);
   assert.equal(wrongPath.status, 401);
-  const tampered = await handleRepoTokenRequest(make("http://web.railway.internal:3000/api/internal/repo-token", "POST", now, JSON.stringify({ user_id: "user_alice", repo: "acme/other" }), sign("POST", "http://web.railway.internal:3000/api/internal/repo-token", now, body)), deps, signedEnv);
+  const tampered = await handleRepoTokenRequest(
+    make(
+      "http://web.railway.internal:3000/api/internal/repo-token",
+      "POST",
+      now,
+      JSON.stringify({ user_id: "user_alice", repo: "acme/other" }),
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      sign(
+        "POST",
+        "http://web.railway.internal:3000/api/internal/repo-token",
+        now,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        body,
+      ),
+    ),
+    deps,
+    signedEnv,
+  );
   assert.equal(tampered.status, 401);
 });

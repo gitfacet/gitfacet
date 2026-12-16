@@ -32,6 +32,7 @@ use gitacl_core::{
     TenantContext, TenantError, TenantResolver, UpstreamAccess,
 };
 use hmac::{Hmac, Mac};
+use rand::random;
 use sha2::{Digest, Sha256};
 use tokio::sync::OnceCell;
 
@@ -133,10 +134,16 @@ impl SaasConfig {
                 },
             }
         };
-        let signing_required = match var("INTERNAL_API_SIGNING_REQUIRED").as_deref() {
+        let signing_required = match var("INTERNAL_API_SIGNING_REQUIRED")
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
             None | Some("1") | Some("true") | Some("on") => true,
             Some("0") | Some("false") | Some("off") => false,
-            Some(_) => bail!("invalid configuration: INTERNAL_API_SIGNING_REQUIRED must be 0 or 1"),
+            Some(_) => bail!(
+                "invalid configuration: INTERNAL_API_SIGNING_REQUIRED must be 0, 1, false, true, off, or on"
+            ),
         };
         Ok(SaasConfig {
             control_url,
@@ -597,11 +604,13 @@ impl ControlPlaneResolver {
                 }
             };
             let timestamp = unix_now().to_string();
+            let nonce = format!("{:032x}", random::<u128>());
             let signature = request_signature(
                 self.cfg.secret.expose(),
                 "POST",
                 "/api/internal/repo-token",
                 &timestamp,
+                &nonce,
                 &body_bytes,
             );
             let mut request = self
@@ -616,6 +625,7 @@ impl ControlPlaneResolver {
             if self.cfg.signing_required {
                 request = request
                     .header("x-gitfacet-timestamp", timestamp)
+                    .header("x-gitfacet-nonce", nonce)
                     .header("x-gitfacet-signature", signature);
             }
             let r = request.send().await;
@@ -828,10 +838,11 @@ fn request_signature(
     method: &str,
     path_and_query: &str,
     timestamp: &str,
+    nonce: &str,
     body: &[u8],
 ) -> String {
     let body_sha = hex::encode(Sha256::digest(body));
-    let canonical = format!("{method}\n{path_and_query}\n{timestamp}\n{body_sha}");
+    let canonical = format!("{method}\n{path_and_query}\n{timestamp}\n{nonce}\n{body_sha}");
     let mut mac =
         Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
     mac.update(canonical.as_bytes());

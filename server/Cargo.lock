@@ -771,6 +771,7 @@ dependencies = [
  "gitacl-core",
  "hex",
  "hmac 0.12.1",
+ "rand 0.9.5",
  "reqwest",
  "serde",
  "serde_json",

@@ -7,13 +7,13 @@ export const MAX_BODY_BYTES = 4096;
 export const SIGNATURE_WINDOW_SECONDS = 60;
 const REPLAY_CACHE_LIMIT = 10_000;
 
-const seenSignatures = new Map<string, number>();
+const seenRequests = new Map<string, number>();
 
 const sha = (s: string | Uint8Array) => createHash("sha256").update(s).digest();
 
-function canonicalRequest(req: Request, timestamp: string, body: Uint8Array): string {
+function canonicalRequest(req: Request, timestamp: string, nonce: string, body: Uint8Array): string {
   const url = new URL(req.url);
-  return `${req.method.toUpperCase()}\n${url.pathname}${url.search}\n${timestamp}\n${createHash("sha256").update(body).digest("hex")}`;
+  return `${req.method.toUpperCase()}\n${url.pathname}${url.search}\n${timestamp}\n${nonce}\n${createHash("sha256").update(body).digest("hex")}`;
 }
 
 function macMatches(secret: string, canonical: string, signature: string): boolean {
@@ -25,25 +25,32 @@ function macMatches(secret: string, canonical: string, signature: string): boole
 
 function checkRequestSignature(req: Request, body: Uint8Array, env: InternalApiEnv): boolean {
   const timestamp = req.headers.get("x-gitfacet-timestamp");
+  const nonce = req.headers.get("x-gitfacet-nonce");
   const signature = req.headers.get("x-gitfacet-signature");
-  if (!timestamp && !signature) return !env.signingRequired;
-  if (!timestamp || !signature || !/^[0-9]{1,12}$/.test(timestamp)) return false;
+  if (!timestamp && !nonce && !signature) return !env.signingRequired;
+  if (
+    !timestamp ||
+    !nonce ||
+    !signature ||
+    !/^[0-9]{1,12}$/.test(timestamp) ||
+    !/^[A-Za-z0-9_-]{1,128}$/.test(nonce)
+  ) return false;
   const ts = Number(timestamp);
   const now = Math.floor(Date.now() / 1000);
   if (!Number.isSafeInteger(ts) || Math.abs(now - ts) > SIGNATURE_WINDOW_SECONDS) return false;
-  const canonical = canonicalRequest(req, timestamp, body);
+  const canonical = canonicalRequest(req, timestamp, nonce, body);
   const secrets = [env.current, env.previous].filter((s): s is string => !!s && s.length >= MIN_SECRET_LENGTH);
   const valid = secrets.some((secret) => macMatches(secret, canonical, signature));
   if (!valid) return false;
-  const replayKey = `${timestamp}:${signature}`;
+  const replayKey = `${timestamp}:${nonce}`;
   const cutoff = now - SIGNATURE_WINDOW_SECONDS;
-  for (const [key, seenAt] of seenSignatures) if (seenAt < cutoff) seenSignatures.delete(key);
-  if (seenSignatures.has(replayKey)) return false;
-  if (seenSignatures.size >= REPLAY_CACHE_LIMIT) {
-    const oldest = seenSignatures.keys().next().value;
-    if (oldest) seenSignatures.delete(oldest);
+  for (const [key, seenAt] of seenRequests) if (seenAt < cutoff) seenRequests.delete(key);
+  if (seenRequests.has(replayKey)) return false;
+  if (seenRequests.size >= REPLAY_CACHE_LIMIT) {
+    const oldest = seenRequests.keys().next().value;
+    if (oldest) seenRequests.delete(oldest);
   }
-  seenSignatures.set(replayKey, ts);
+  seenRequests.set(replayKey, ts);
   return true;
 }
 
@@ -80,7 +87,13 @@ export function checkInternalSecret(
 /** For tests: re-arms the "secret too short" warning. */
 export function resetInternalWarning(): void {
   warned = false;
-  seenSignatures.clear();
+  seenRequests.clear();
+}
+
+/** Parses INTERNAL_API_SIGNING_REQUIRED consistently with the Rust gateway. */
+export function parseSigningRequired(value: string | undefined): boolean {
+  const normalized = value?.trim().toLowerCase();
+  return normalized !== "0" && normalized !== "false" && normalized !== "off";
 }
 
 const NO_STORE = { "Cache-Control": "no-store" };
