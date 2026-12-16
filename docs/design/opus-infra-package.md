@@ -119,12 +119,16 @@ create-tfstate-db.sh [--print-only] [--print]
   TFSTATE_SKIP_WAIT=1        never wait for the database (dry run)
   TFSTATE_WAIT=1             wait even when nothing was created (manual recovery)
   TFSTATE_PSQL               psql binary used for the wait, default psql
+  TFSTATE_DOCKER             docker binary for the wait when psql is missing, default docker
+  TFSTATE_CLIENT_IMAGE       psql image for that container, default postgres:17-alpine pinned by digest
 ```
 
 Waiting: the script polls `psql … select 1` for up to 5 minutes only when the run created or first
 deployed something (or `TFSTATE_WAIT=1`). An existing database is not polled: the next step's
 `tofu init` on the pg backend connects to it. Exit codes: 3 (`--print-only`, database missing),
-4 (inconsistent Railway state), 5 (no answer after 5 minutes), 6 (a wait is needed and psql is missing).
+4 (inconsistent Railway state), 5 (no answer after 5 minutes, last probe error printed), 6 (a wait is
+needed and neither psql nor docker is installed). Without psql, the wait runs psql in a throwaway
+container; the password travels in PG* environment variables, never on a command line.
 
 Verifiable requirements:
 

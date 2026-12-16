@@ -3,6 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createVerify, generateKeyPairSync } from "node:crypto";
 import {
+  APP_PERMISSIONS,
   createAppJwt,
   createGitHubClient,
   createTokenProvider,
@@ -167,4 +168,32 @@ test("REST client: Link pagination, headers, timeout", async () => {
   assert.deepEqual(repos.map((r) => r.id), [1, 2]);
   assert.equal(f.log[0].headers.authorization, "token ghs_X");
   assert.equal(f.log[0].headers["x-github-api-version"], "2022-11-28");
+});
+
+test("org membership: admin, not a member (404), App missing Members: read (403), other 403", async () => {
+  const f = fakeFetch({
+    "GET /user/memberships/orgs/acme": () => ({ status: 200, body: { state: "active", role: "admin" } }),
+    "GET /user/memberships/orgs/locked": () => ({
+      status: 403,
+      body: { message: "Resource not accessible by integration", documentation_url: "https://docs.github.com/rest/orgs/members" },
+    }),
+    "GET /user/memberships/orgs/sso": () => ({ status: 403, body: { message: "Resource protected by organization SAML enforcement." } }),
+  });
+  const logs: string[] = [];
+  const c = createGitHubClient({ apiUrl: "https://api.test", webUrl: "https://web.test", fetch: f, log: (m) => void logs.push(m) });
+
+  assert.deepEqual(await c.getOrgMembership("ghu_X", "acme"), { state: "active", role: "admin" });
+  assert.equal(f.log[0].headers.authorization, "Bearer ghu_X");
+  assert.equal(await c.getOrgMembership("ghu_X", "nobody"), null);
+  assert.deepEqual(logs, [], "a plain non-member is not logged");
+
+  assert.equal(await c.getOrgMembership("ghu_X", "locked"), APP_PERMISSIONS);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /locked/);
+  assert.match(logs[0], /Members: read/);
+  assert.ok(!logs[0].includes("ghu_X"), "the token is never logged");
+
+  assert.equal(await c.getOrgMembership("ghu_X", "sso"), null);
+  assert.equal(logs.length, 2);
+  assert.match(logs[1], /SAML/);
 });

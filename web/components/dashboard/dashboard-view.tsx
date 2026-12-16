@@ -14,6 +14,8 @@ const ERRORS: Record<string, string> = {
   not_admin: "You need to be an admin of both this workspace and the chosen GitHub account.",
   already_linked: "This GitHub account is already connected to another workspace. Switch to that workspace, or disconnect the account there first.",
   none_found: "None of the GitHub installations you administer is available for this workspace.",
+  app_permissions:
+    "GitHub didn't let GitFacet check that you administer this organization: the GitFacet app is missing the \"Members: read\" permission, or the organization hasn't accepted it yet. An organization owner can accept it under the organization's Settings > GitHub Apps; then try again.",
   github_unavailable: "GitHub isn't responding. Try again in a moment.",
   no_write_access: "Your own GitHub account can't write to this repository, so you can't add yourself. If you're signed in to GitHub with another account, switch accounts there and verify again.",
   branch_protected: "Your GitHub account can't push directly to this repository's main branch (it is protected). Ask a GitHub admin of the repository, or add yourself through a pull request.",
