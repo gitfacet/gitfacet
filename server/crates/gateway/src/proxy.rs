@@ -5279,7 +5279,7 @@ MemAvailable:    1048576 kB\n";
     }
 
     #[tokio::test]
-    async fn staged_upload_lifetime_cleans_without_polling_the_stream() {
+    async fn staged_upload_idle_timeout_cleans_without_polling_the_stream() {
         let dir = std::env::temp_dir().join(format!(
             "git-acl-upload-stream-timeout-{}-{}",
             std::process::id(),
@@ -5356,6 +5356,60 @@ MemAvailable:    1048576 kB\n";
         })
         .await;
         assert_eq!(start.elapsed(), step * (steps - 1) + idle);
+        assert!(!dir.exists());
+        assert_eq!(stages.available_permits(), 1);
+    }
+
+    /// An upload that keeps producing output is never idle, yet it is stopped and cleaned up
+    /// when its lifetime bound expires. Same paused-clock setup as the idle test above: the
+    /// lifetime bound is the shorter deadline here, and the timeline is exact.
+    #[tokio::test(start_paused = true)]
+    async fn staged_upload_lifetime_bound_stops_a_progressing_upload() {
+        let idle = Duration::from_millis(120);
+        let step = idle * 3 / 4;
+        let max_lifetime = Duration::from_millis(500);
+        let dir = std::env::temp_dir().join(format!(
+            "git-acl-upload-stream-lifetime-{}-{}",
+            std::process::id(),
+            UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let (stream, stages, mut stdin) =
+            test_child_upload_stream_with_stdin(dir.clone(), "exec cat", idle, max_lifetime).await;
+        let mut stream = Box::pin(stream);
+        let start = tokio::time::Instant::now();
+        // One byte every `step` (90 ms, under the idle timeout) until the next step would pass
+        // the lifetime bound: at 0, 90, ..., 450 ms.
+        let last_progress = loop {
+            let item = with_clock_held(async {
+                stdin.write_all(b"x").await.unwrap();
+                stdin.flush().await.unwrap();
+                next_upload_item(&mut stream).await
+            })
+            .await;
+            match item {
+                Some(Ok(bytes)) => assert_eq!(&bytes[..], b"x"),
+                other => panic!("expected one byte of upload output, got {other:?}"),
+            }
+            if start.elapsed() + step > max_lifetime {
+                break tokio::time::Instant::now();
+            }
+            tokio::time::sleep(step).await;
+            assert!(dir.exists());
+            assert_eq!(stages.available_permits(), 0);
+        };
+        // Run up to the lifetime bound: the last progress is more recent than the idle timeout,
+        // so only the lifetime bound can stop the upload now.
+        tokio::time::sleep_until(start + max_lifetime).await;
+        assert!(last_progress.elapsed() < idle);
+        with_clock_held(async {
+            match next_upload_item(&mut stream).await {
+                None => {}
+                Some(Ok(bytes)) => panic!("unexpected upload output after the bound: {bytes:?}"),
+                Some(Err(error)) => panic!("unexpected upload stream error: {error}"),
+            }
+        })
+        .await;
+        assert_eq!(start.elapsed(), max_lifetime);
         assert!(!dir.exists());
         assert_eq!(stages.available_permits(), 1);
     }
