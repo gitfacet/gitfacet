@@ -28,7 +28,6 @@ if [[ ${DRY_RUN_WORKER:-0} != 1 && -z ${DRY_RUN_GROUP:-} ]]; then
   parallel_passed=0
   parallel_failed=0
   parallel_pids=()
-  parallel_started=()
   parallel_names=(A1 A2 A3 A4 B1a B1b B2 B3 B4 B5 C)
   parallel_cache=${TF_PLUGIN_CACHE_DIR:-$parallel_root/plugin-cache}
   mkdir -p "$parallel_cache"
@@ -47,15 +46,20 @@ if [[ ${DRY_RUN_WORKER:-0} != 1 && -z ${DRY_RUN_GROUP:-} ]]; then
   }
   trap cleanup_parallel EXIT
   for parallel_group in "${parallel_names[@]}"; do
-    parallel_started+=("$(date +%s)")
-    DRY_RUN_WORKER=1 DRY_RUN_GROUP=$parallel_group TF_PLUGIN_CACHE_DIR="$parallel_cache" \
-      bash "$0" >"$parallel_root/$parallel_group.log" 2>&1 &
+    (
+      worker_start=$(date +%s)
+      worker_rc=0
+      DRY_RUN_WORKER=1 DRY_RUN_GROUP=$parallel_group TF_PLUGIN_CACHE_DIR="$parallel_cache" \
+        bash "$0" >"$parallel_root/$parallel_group.log" 2>&1 || worker_rc=$?
+      printf '%s\n' "$(( $(date +%s) - worker_start ))" >"$parallel_root/$parallel_group.elapsed"
+      exit "$worker_rc"
+    ) &
     parallel_pids+=("$!")
   done
   for parallel_i in "${!parallel_pids[@]}"; do
     parallel_rc_i=0
     wait "${parallel_pids[$parallel_i]}" || parallel_rc_i=$?
-    parallel_elapsed=$(( $(date +%s) - parallel_started[parallel_i] ))
+    parallel_elapsed=$(cat "$parallel_root/${parallel_names[$parallel_i]}.elapsed" 2>/dev/null || echo '?')
     printf '\n===== dry-run worker %s (rc=%s, elapsed=%ss) =====\n' \
       "${parallel_names[$parallel_i]}" "$parallel_rc_i" "$parallel_elapsed"
     cat "$parallel_root/${parallel_names[$parallel_i]}.log"
@@ -381,11 +385,11 @@ write_prod_state() { # [web_domain JSON | none]: production applied, as infra/en
 }
 local_src() { printf '{"backend": "local", "config": {"path": "%s"}}' "$1"; }
 position() { # [--export]: apex-position.sh on the local states, REQUESTED_APEX_MODE from the caller
-  local requested=${REQUESTED_APEX_MODE:-keep} args="$*" state_key key cache_file output rc
+  local requested=${REQUESTED_APEX_MODE:-keep} apex_dom=${APEX_DOMAIN:-gitfacet.com} args="$*" state_key key cache_file output rc
   mkdir -p "$work/pos-cache"
-  state_key=$(printf '%s\n%s\n%s\n%s\n' \
+  state_key=$(printf '%s\n%s\n%s\n%s\n%s\n' \
     "$(cksum "$ab/terraform.tfstate" 2>/dev/null || echo none)" \
-    "$(cksum "$prod_state" 2>/dev/null || echo none)" "$requested" "$args")
+    "$(cksum "$prod_state" 2>/dev/null || echo none)" "$requested" "$apex_dom" "$args")
   key=$(printf '%s' "$state_key" | str_sha256)
   cache_file=$work/pos-cache/$key
   if [[ -s $cache_file ]]; then
