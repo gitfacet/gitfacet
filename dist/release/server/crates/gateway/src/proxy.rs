@@ -48,7 +48,7 @@ const ANNOUNCES_KEPT: usize = 4096;
 const MAX_CONCURRENT_STAGED_UPLOADS: usize = 4;
 const UPLOAD_STAGE_MAX_LIFETIME: Duration = Duration::from_secs(1800);
 const UPLOAD_STAGE_TOO_LARGE: &str =
-    "git-acl: multi-want upload exceeds staging limit; fetch one branch at a time";
+    "git-acl: upload request exceeds the staging limit; fetch the default branch and retry";
 /// Rewritten advertisements are immutable for a `(repository, head, filter)` tuple and can be
 /// reused by no-op `ls-remote` and fetch requests without another josh call.
 const ADVERTISEMENTS_KEPT: usize = 4096;
@@ -186,7 +186,7 @@ pub struct App<T, I, P, J> {
     pub(crate) branch_creations: Mutex<Bounded<String, Vec<Instant>>>,
     /// Resource limits (concurrent pushes, rate limit).
     pub limits: Limits,
-    /// Concurrent multi-want upload staging repositories.
+    /// Concurrent upload staging repositories.
     upload_stages: Arc<Semaphore>,
     /// Last tip successfully read, per repository, and when: identity names (`person`) and
     /// `/ready`.
@@ -931,9 +931,7 @@ where
             _ => return unavailable(),
         }
 
-        // 5. Reads resolve the directory independently at every branch head.  Pushes retain
-        // the historical default-branch lookup because branch creation/update authorization is
-        // handled by receive-pack and must not be widened by a read-only branch.
+        // 5. V1 serves and writes only the repository default branch.
         match route {
             Route::Advertise => self.advertise(&session, &identity).await,
             Route::Upload => self.upload(session, &identity, req).await,
@@ -2037,8 +2035,9 @@ where
         };
         let mut views = Vec::new();
         let mut listed = 0usize;
-        for (branch, head) in snapshot.heads {
-            match self.branch_view(s, identity, &branch, &head).await {
+        let default = s.tenant.default_branch();
+        if let Some(head) = snapshot.heads.get(default) {
+            match self.branch_view(s, identity, default, head).await {
                 Ok(BranchState::Visible(view)) => {
                     listed += 1;
                     views.push(view);
@@ -2379,6 +2378,9 @@ where
             let mut authorized = None;
             let announced_for_caller = !announcements.is_empty();
             for entry in announcements {
+                if entry.branch != s.tenant.default_branch() {
+                    continue;
+                }
                 let Some(arrival) = snapshot.heads.get(&entry.branch) else {
                     continue;
                 };
@@ -2441,7 +2443,11 @@ where
                 // The caller had a valid announcement, but its authorizing branch moved,
                 // disappeared, or changed permissions.
                 let mut fresh = Vec::new();
-                for (branch, head) in &snapshot.heads {
+                for (branch, head) in snapshot
+                    .heads
+                    .iter()
+                    .filter(|(branch, _)| branch.as_str() == s.tenant.default_branch())
+                {
                     match self.branch_view(&s, identity, branch, head).await {
                         Ok(BranchState::Visible(view)) if view.tip == *want => {
                             fresh.push((branch.clone(), head.clone(), view.filter));
@@ -2457,7 +2463,11 @@ where
                 }
             }
             if authorized.is_none() {
-                for (branch, head) in &snapshot.heads {
+                for (branch, head) in snapshot
+                    .heads
+                    .iter()
+                    .filter(|(branch, _)| branch.as_str() == s.tenant.default_branch())
+                {
                     match self.branch_view(&s, identity, branch, head).await {
                         Ok(BranchState::Visible(view)) if view.tip == *want => {
                             authorized = Some((branch.clone(), head.clone(), view.filter));
@@ -2705,7 +2715,7 @@ where
                 }
                 tracing::error!(
                     error_kind = "upload_staging_failed",
-                    "multi-want upload staging failed"
+                    "upload staging failed"
                 );
                 return bad_gateway();
             }
@@ -4924,7 +4934,7 @@ MemAvailable:    1048576 kB\n";
     }
 
     #[tokio::test]
-    async fn pinned_view_cache_is_branch_independent() {
+    async fn pinned_view_cache_is_default_branch_only() {
         let (app, seen) = gateway(false).await;
         let main_session = session(&app).await;
         let main_adv = app
@@ -5095,7 +5105,8 @@ MemAvailable:    1048576 kB\n";
         );
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains("symref=HEAD:refs/heads/main"));
-        assert!(text.find("refs/heads/feat/z").unwrap() < text.rfind("refs/heads/main").unwrap());
+        assert!(text.contains("refs/heads/main\n"));
+        assert!(!text.contains("refs/heads/feat/z"));
     }
 
     #[tokio::test]
