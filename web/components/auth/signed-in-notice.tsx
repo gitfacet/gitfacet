@@ -5,6 +5,7 @@ import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AuthShell } from "@/components/auth/ui";
 import { authClient } from "@/lib/auth-client";
+import { clearAccessMemory } from "@/lib/access-memory";
 
 /**
  * The browser already holds a session on a sign-in or sign-up page (for example an invitation link
@@ -39,6 +40,7 @@ export function SignedInNotice({ target }: { target: string }) {
         disabled={busy !== null}
         onClick={async () => {
           setBusy("signout");
+          clearAccessMemory();
           await authClient.signOut();
           // Same page (and its redirect or invitation), signed out.
           window.location.reload();

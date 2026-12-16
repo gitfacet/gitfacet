@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { Check, GitBranch, Globe, Loader2, Lock, UserPlus } from "lucide-react";
 import { RepoToggle } from "@/components/dashboard/actions";
 import { Button, buttonVariants } from "@/components/ui/button";
+import { recallAccess, rememberAccess } from "@/lib/access-memory";
 import { AccessDialog, canReview, inspectAccess, type Bootstrap } from "./access-dialog";
 
 type Repo = { id: string; githubRepo: string; defaultBranch: string; private: boolean; enabled: boolean };
@@ -15,28 +16,10 @@ const STATUS: Record<string, string> = {
   needs_member: "You aren't in this repository's directory yet.",
 };
 
-const accessKey = (repoId: string) => `gitfacet:access:${repoId}`;
-
-/** Member name the person last had access as, in this tab (`sessionStorage` may be unavailable). */
-function recall(repoId: string): string | null {
-  try {
-    return window.sessionStorage.getItem(accessKey(repoId));
-  } catch {
-    return null;
-  }
-}
-
-function remember(repoId: string, memberName: string | null) {
-  try {
-    if (memberName) window.sessionStorage.setItem(accessKey(repoId), memberName);
-    else window.sessionStorage.removeItem(accessKey(repoId));
-  } catch {}
-}
-
 const checkUrl = (repoId: string) => `/api/github/access?repo=${encodeURIComponent(repoId)}`;
 
 /** One repository of the onboarding list: served or not, and the signed-in person's own access to it. */
-export function RepoRow({ repo, openSetup }: { repo: Repo; openSetup: boolean }) {
+export function RepoRow({ repo, openSetup, viewer }: { repo: Repo; openSetup: boolean; viewer: { userId: string; workspaceId: string } }) {
   const router = useRouter();
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -66,13 +49,16 @@ export function RepoRow({ repo, openSetup }: { repo: Repo; openSetup: boolean })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openSetup]);
 
-  // After a reload, the row still says the person has access: remembered for this tab when last
-  // checked, rather than one GitHub inspection per repository on every visit. A click re-checks.
+  // After a reload, the row still says the person has access: remembered for this tab, this user and
+  // workspace, for a few minutes (lib/access-memory.ts), rather than one GitHub inspection per
+  // repository on every visit. A click re-checks.
+  const scope = { ...viewer, repoId: repo.id };
   const [remembered, setRemembered] = useState<string | null>(null);
-  useEffect(() => setRemembered(recall(repo.id)), [repo.id]);
+  useEffect(() => setRemembered(recallAccess(scope)), [viewer.userId, viewer.workspaceId, repo.id]);
   useEffect(() => {
-    if (access) remember(repo.id, access.status === "ready" ? access.memberName : null);
-  }, [repo.id, access]);
+    if (access) rememberAccess(scope, access.status === "ready" ? access.memberName : null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewer.userId, viewer.workspaceId, repo.id, access]);
   const readyAs = access ? (access.status === "ready" ? access.memberName : null) : remembered;
 
   return (
