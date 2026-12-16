@@ -117,10 +117,10 @@ The script checks today `permissions.contents == write` on `cd-dist`. Replace it
 **Tests to adapt in the same commit:**
 
 - `tests/ci/verify-dist-and-workflows.sh`: `smoke-clerk` receives `-e OIDC_ORG_ID=org_test`; `smoke-dev` receives `-e GITACL_DEV_ALLOW_REMOTE=1`.
-- `tests/e2e/run-oidc-e2e.sh`: `start_gw` receives `OIDC_ALLOW_ANY_VERIFIED_EMAIL=1` **or** (better) `ORG_DOMAIN=<domain of the emails signed by the suite>`; R2 (24 h accepted) passes `OIDC_MAX_LIFETIME_SECS=86400` explicitly; R4 stays as is.
+- `tests/e2e/run-oidc-e2e.sh`: `start_gw` receives `OIDC_ALLOW_ANY_VERIFIED_EMAIL=1` **or** (better) `ORG_DOMAIN=<domain of the emails signed by the suite>`; any long-lived test token sets an explicit test-only override and is never the V1 production default; R4 stays as is.
 - `tests/e2e/compose.yaml`: `passerelle` service in `dev` in a container → `GITACL_DEV_ALLOW_REMOTE: "1"`.
 - `dist/railway/README.md`, `server/README.md`: `OIDC_ORG_ID` or `ORG_DOMAIN` mandatory; default lifetime 1 h.
-- **Current production**: check before deployment that the Railway service has `OIDC_ORG_ID` or `ORG_DOMAIN`, and `OIDC_MAX_LIFETIME_SECS=86400` if Clerk issues 24 h tokens. Otherwise the gateway no longer starts or refuses all tokens (see § 12).
+- **Current production**: check before deployment that the Railway service has `OIDC_ORG_ID` or `ORG_DOMAIN`, and `OIDC_MAX_LIFETIME_SECS=3600`. Otherwise the gateway no longer starts or refuses tokens outside the V1 ceiling (see § 12).
 
 Unit tests to add (`identity.rs`, `tests` module): startup refused without domain nor organization; future `nbf` refused; JWKS with an EC key or a 1,024-bit RSA key ignored; `exp = i64::MAX` refused without panic.
 
@@ -332,6 +332,12 @@ The six requirements of SEC-10. In practice: `TenantContext.id` (ADR-003) is the
 ### 7.5 Internal route
 
 Replace the secret alone with a signed request (timestamp, unique number, HMAC of the body), or remove the route by issuing the tokens in the gateway. Decision to make before writing `github-token.ts` (§ 12).
+
+### 7.6 V1 gateway boundaries and revocation semantics
+
+The gateway is the configured Git remote. Direct GitHub access, a second remote, or a disabled upstream branch ruleset is a customer-controlled bypass and is outside the gateway guarantee. If an upstream credential leaks, rotate it with GitHub's standard revoke-and-replace procedure. GitHub history and signed commits remain authoritative. GPG/SSH verification and historical GDPR author scrubbing are outside V1. Governance stays in `.permissions` and `.org/` files with no in-product approval workflow. Read and operator audit logs and indirect side-channel leakage follow GitHub's baseline.
+
+Git LFS is unsupported in V1. LFS endpoints return 404 and pointer files are ordinary Git files. Pre-existing symlinks, submodules and unsafe filenames are outside the gateway's historical scope. Service accounts use Git and `gfct`; the MCP connector does not issue or accept service-account tokens in V1. Removing a service-account directory entry revokes access at the next gateway request. Revoking or deleting its database client secret prevents new exchanges and clears cached control-plane credentials, while an already accepted JWT remains valid until its one-hour expiry unless the directory entry is removed.
 
 ---
 
@@ -588,7 +594,7 @@ Wave 2 is done when **all** of this is true, with proof in the PR:
 
 ## 11. Points of attention
 
-1. **Default values that change in production.** B1.1 (domain or organization mandatory), B1.8 (1 h), B2.8 (256 MiB), B4.7 (`PUBLIC_URL` mandatory). The current Railway service may no longer start or may refuse all Clerk tokens (24 h). **Set the Railway variables before merging batch B1** (§ 12).
+1. **Default values that change in production.** B1.1 (domain or organization mandatory), B1.8 (1 h), B2.8 (256 MiB), B4.7 (`PUBLIC_URL` mandatory). The current Railway service may no longer start or may refuse tokens that exceed the V1 one-hour ceiling. **Set the Railway variables before merging batch B1** (§ 12).
 2. **`/tmp` in `noexec` and josh.** josh installs an `update` hook in its internal repositories under `/tmp/josh-data`. If it is a link to `/usr/bin/josh-proxy`, `noexec` does not interfere; if it is a copy or a script, the pushes fail. T-CONT-05 settles it. In case of failure: keep `/tmp` in `noexec` and mount `/tmp/josh-data` on a separate `tmpfs` or volume without `noexec` (`--tmpfs /tmp/josh-data:rw,nosuid,nodev,size=…,uid=2001,gid=2001,mode=0700`), then carry the change over into § 8, C3 and `dist/railway/README.md`.
 3. **The `tmpfs` hides what the image created.** `/tmp/git-acl` and `/tmp/josh-data` of the Dockerfile disappear under the mount; the entrypoint recreates them (C2.1). Without `uid=2001` on the `tmpfs`, the creation fails.
 4. **`git` hardening of josh (C2.2).** The local suite uses an HTTP upstream without redirection: it does not prove the behavior against GitHub. Do a manual trial against a real private GitHub repository before deploying, or keep these three settings on the gateway side only.
@@ -610,7 +616,7 @@ Wave 2 is done when **all** of this is true, with proof in the PR:
 | # | Subject | What is needed |
 |---|---|---|
 | 1 | SEC-01 | In the GitHub settings: create the `production` environment (approval required, `main` branch only) and move `RAILWAY_TOKEN`, `RAILWAY_SERVICE_ID`, `RAILWAY_ENVIRONMENT_ID` into it; protect `main` (PR mandatory, CI mandatory, exception for the `cd-dist` bot); check that "run workflows from fork pull requests" is disabled as long as batch A is not merged. |
-| 2 | SEC-02, 08 | On Railway, **before** batch B1: define `OIDC_ORG_ID` (and `ORG_DOMAIN` if a single domain), `PUBLIC_URL`, and `OIDC_MAX_LIFETIME_SECS=86400` if the Clerk tokens last 24 h. Decide whether to shorten the lifetime on the Clerk side. |
+| 2 | SEC-02, 08 | On Railway, **before** batch B1: define `OIDC_ORG_ID` (and `ORG_DOMAIN` if a single domain), `PUBLIC_URL`, and `OIDC_MAX_LIFETIME_SECS=3600` for the V1 one-hour service-account and user-token ceiling. |
 | 3 | SEC-02 | Settle point 5 of ADR-006: identity = short identifier, full email, or `sub`. Necessary before multi-tenant. |
 | 4 | SEC-07, § 7.5 | Choose: signed internal route, or issuance of the GitHub tokens in the gateway. |
 | 5 | SEC-09 | Validate the linking flow of § 7.1 and the new schema before writing the code of the GitHub App. |

@@ -8,10 +8,11 @@ Clerk parts of ADR-008 for staging and production; ADR-011's generic OIDC gatewa
 
 ## Context
 
-The web app, the gateway and `gfct` relied on Clerk for accounts, organizations, OAuth (the `gfct`
-client and the MCP connector) and machine tokens. Each environment needed its own Clerk instance,
-five DNS records, a bootstrap script and an issuer wait in the deployment. Clerk machines and
-24-hour OAuth tokens also fit service accounts and client credentials (ADR-015) poorly.
+The web app, the gateway and `gfct` relied on Clerk for accounts, organizations, OAuth and machine
+tokens. Each environment needed its own Clerk instance, five DNS records, a bootstrap script and
+an issuer wait in the deployment. Clerk machines and longer-lived OAuth tokens also fit service
+accounts and client credentials (ADR-015) poorly. The V1 MCP connector is for human user sessions
+and does not issue or accept service-account tokens.
 
 ## Decision
 
@@ -28,8 +29,9 @@ five DNS records, a bootstrap script and an issuer wait in the deployment. Clerk
    no consent screen). ID tokens last one hour; refresh tokens rotate.
 5. **Service account tokens are signed by the same keys** (`signJWT`, `sub` = `mch_…`, at most one
    hour), after the client credentials checks of the web app.
-6. **MCP clients register dynamically** and get JWT access tokens whose audience is the
-   workspace's MCP resource, checked locally.
+6. **MCP clients register dynamically for human user sessions** and get JWT access tokens whose
+   audience is the workspace's MCP resource, checked locally. Service accounts are excluded in V1.
+   Autonomous agents use Git and `gfct`.
 7. **Fresh start**: no Clerk user, organization or machine is migrated; migration
    `0005_better_auth.sql` empties the workspaces.
 8. **Infrastructure**: staging and production use Better Auth directly. The open-source demo

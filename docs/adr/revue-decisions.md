@@ -1,6 +1,6 @@
 # Decision review — GitFacet (ADR-001 to ADR-013)
 
-Status as of **December 13, 2026**. This is the coherence audit for issue #48. It compares the accepted records with the current repository and separates implemented facts from decisions that still need a person. The canonical private repository is [`gitfacet/gitfacet`](https://github.com/gitfacet/gitfacet). Historical ADR files are intentionally left unchanged.
+Status as of **December 16, 2026**. This is the coherence audit for issue #48. It compares the accepted records with the current repository and separates implemented facts from decisions that still need a person. The canonical private repository is [`gitfacet/gitfacet`](https://github.com/gitfacet/gitfacet). Historical ADR files are intentionally left unchanged.
 
 ## 1. Decisions and implementation status
 
@@ -20,7 +20,7 @@ Status as of **December 13, 2026**. This is the coherence audit for issue #48. I
 | [ADR-005](ADR-005-authentification-duale.md) | Confirmed. OIDC, dev safeguards, RFC 9728 discovery, PKCE & RFC 8628 device-flow `gfct auth login`, `whoami`, `logout` and the credential helper are implemented on `main`. |
 | [ADR-011](ADR-011-annuaire-identites-oidc.md) | Its optional-directory and no-directory branches are superseded. The current code returns issuer, subject and verified email, then resolves through the required directory. |
 | [ADR-012](ADR-012-annuaire-obligatoire-super-admins.md) | Confirmed. `.org/users.yaml` version 2 is required, `admin: true` supplies super-admins, `.org/admins.yaml` grants nothing, and invalid or deleted directories are refused. |
-| [ADR-013](ADR-013-strict-member-directory.md) | Confirmed. An authenticated OIDC identity absent from `.org/users.yaml` receives 403 even when a permission grants `@all`. `ORG_DOMAIN` and `OIDC_ORG_ID` are provider filters, not membership controls. (`openspec/specs/identite/spec.md` still needs a follow-up sync for the pre-ADR-013 `@all` fallback and `OIDC_MAX_LIFETIME_SECS` default wording.) |
+| [ADR-013](ADR-013-strict-member-directory.md) | Confirmed. An authenticated OIDC identity absent from `.org/users.yaml` receives 403 even when a permission grants `@all`. `ORG_DOMAIN` and `OIDC_ORG_ID` are provider filters, not membership controls. The canonical identity specification now uses the one-hour V1 token ceiling and documents directory-removal revocation. |
 
 ### 1.3 Deployment and security
 
@@ -62,7 +62,39 @@ Status as of **December 13, 2026**. This is the coherence audit for issue #48. I
 | V4 | Closed. The SaaS image installs `su-exec`, hands the volume to UID 2001 and runs the binary as the `git` user. |
 | V5 | Not closed for staging. A local endurance note observed zero mirror pack files over 45 tours, but that is not a production endurance measurement. Record the pack count, disk thresholds and recovery behavior in staging. |
 
-## 5. Ready-to-post summary for issue #48
+## 5. Settled V1 product and operational decisions
+
+The following decisions are the canonical V1 scope. They supersede exploratory wording in older proposals while leaving historical ADR files unchanged.
+
+| Decision | V1 position |
+|---|---|
+| Q-03 | The gateway is the configured Git remote. Direct upstream GitHub access or a second remote is a customer responsibility and bypasses the gateway guarantee. |
+| Q-10, Q-59 | Product priority is SaaS-first and multi-tenant. OVRSEA migration is deferred. |
+| Q-18 | Issue #86 uses the declared load envelope of at most 2 GiB packed repository data, 200,000 files, 200 identities, 500 grants, 100 simultaneous clients and 6 pushes per minute per repository. Outside the envelope the service remains best effort with an alert, while resource shortages return 503. |
+| Q-19 | Pre-production must test GitHub App installation, callback proof validation and long-lived token renewal before production activation. The test plan records the live payload and the revoke or suspend paths. |
+| Q-22 | A leaked upstream secret is rotated with standard GitHub revocation and replacement practice. GitFacet does not invent a separate rotation protocol. |
+| Q-23, Q-32, Q-39 | GitHub history and signed commits are authoritative. GPG/SSH signature verification and historical GDPR author scrubbing are outside V1. |
+| Q-26 | Git LFS is unsupported in V1. LFS endpoints return 404 and pointer files are ordinary Git files. |
+| Q-27 | Service-account and user JWTs have a one-hour V1 ceiling. Removing a directory entry revokes access on the next request. Revoking a database client secret stops future exchanges and clears cached control-plane credentials. |
+| Q-31 | An upstream emergency merge commit is treated as a mixed commit and is filtered by visible paths. |
+| Q-40 | Governance remains in `.permissions` and `.org/` Git files. V1 has no in-product approval-workflow layer. |
+| Q-41, Q-50 | Read and operator audit logs and indirect side-channel leakage follow the GitHub baseline. V1 does not promise elimination of response-size or timing side channels. |
+| Q-44 | The roadmap is Josh view-diff CI, a minimal deployable image and targeted security audits. |
+| Q-45 | GitHub Free CI is non-blocking for now. Required product checks remain the blocking gate. |
+| Q-49 | Keep a note for the weekly-cap reviewer key and its operational owner. Never rotate, print or expose a secret value in documentation or logs. |
+| Q-52 | Pre-existing symlinks, submodules and unsafe filenames in upstream history are outside gateway scope. Newly pushed content remains subject to push checks. |
+| Q-54 | Filtered commit SHAs are view-specific and may differ across identities or views. |
+| Q-55 | Moving a file into a closed folder and later moving it back does not restore the pre-closure history. The later grant starts a new visible period. |
+| Q-56 | Service accounts do not use the MCP connector in V1. Autonomous agents clone, fetch and push through Git and `gfct`. |
+| Q-62 | Losing access revokes file history across Git-tracked renames and moves. The physical limit is a disjoint delete followed by a later recreate, which Git cannot prove is the same file. |
+| Q-63 | Neutral commit messages may remain visible when the commit also changes a visible path. V1 makes no promise that a hidden folder name can never occur in a historical message. |
+| Q-64 | Closing an `@all` folder rewrites the history for every affected reader. Clients must re-fetch or re-clone, and local cleanup remains the client's responsibility. |
+
+### Operational roadmap and staging gates
+
+SaaS-first delivery keeps the multi-tenant gateway, the pre-production GitHub App checks and the declared load envelope ahead of an OVRSEA migration. The Josh view-diff CI, minimal image and targeted audit work are the next V1 hardening items. GitHub Free CI may continue as an advisory signal while the blocking checks remain available. The weekly-cap reviewer key is referenced only as an owned operational note, with no secret value stored here.
+
+## 6. Ready-to-post summary for issue #48
 
 **Confirmed or closed**
 
