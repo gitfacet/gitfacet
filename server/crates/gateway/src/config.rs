@@ -32,6 +32,16 @@ pub struct GatewayConfig {
     pub listen: SocketAddr,
     /// `GITACL_STATE_DIR`: private directory (temporary push repos, rule clones).
     pub state_dir: PathBuf,
+    /// Native facet cache directory (`GITACL_CACHE_DIR`, or the state directory when omitted).
+    pub cache_dir: PathBuf,
+    /// Upstream base URL used by the native policy store.
+    pub upstream_url: String,
+    /// Maximum number of branches advertised for one repository.
+    pub max_branches: usize,
+    /// Native readiness and freshness bounds.
+    pub ready_check: std::time::Duration,
+    pub rules_fail: std::time::Duration,
+    pub head_check: std::time::Duration,
     /// `PUBLIC_URL`: public origin, without trailing `/`. Sole source of the URL advertised
     /// by discovery (never derived from the `Host` header, SEC-13).
     pub public_url: Option<String>,
@@ -82,6 +92,27 @@ impl GatewayConfig {
             state_dir: var("GITACL_STATE_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| std::env::temp_dir().join("git-acl")),
+            cache_dir: var("GITACL_CACHE_DIR")
+                .or_else(|| var("GITACL_STATE_DIR"))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::temp_dir().join("git-acl")),
+            upstream_url: var("GITACL_UPSTREAM_URL")
+                .unwrap_or_else(|| "https://github.com".to_string())
+                .trim()
+                .trim_end_matches('/')
+                .to_string(),
+            max_branches: match var("GITACL_MAX_BRANCHES") {
+                None => 100,
+                Some(value) => value
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| anyhow::anyhow!("invalid GITACL_MAX_BRANCHES: {value:?}"))?,
+            },
+            ready_check: duration_secs(var, "GITACL_READY_CHECK_SECS", 5)?,
+            rules_fail: duration_secs(var, "GITACL_RULES_FAIL_SECS", 30)?,
+            head_check: duration_secs(var, "GITACL_HEAD_CHECK_SECS", 30)?,
             public_url: var("PUBLIC_URL").map(|u| u.trim().trim_end_matches('/').to_string()),
             max_file_bytes: bytes("GITACL_MAX_FILE_BYTES", DEFAULT_MAX_FILE_BYTES)?,
             max_push_bytes: bytes("GITACL_MAX_PUSH_BYTES", DEFAULT_MAX_PUSH_BYTES)?,
@@ -119,6 +150,7 @@ impl GatewayConfig {
     /// removed (SEC-05). Called by [`crate::serve`].
     pub fn prepare_state_dir(&self) -> Result<()> {
         private_dir(&self.state_dir)?;
+        private_dir(&self.cache_dir)?;
         let pushes = self.state_dir.join("pushes");
         if let Ok(meta) = std::fs::symlink_metadata(&pushes) {
             if meta.file_type().is_symlink() {
@@ -145,6 +177,25 @@ impl GatewayConfig {
             r.with_context(|| format!("cleaning {}", uploads.display()))?;
         }
         private_dir(&uploads)
+    }
+}
+
+fn duration_secs(
+    var: impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: u64,
+) -> Result<std::time::Duration> {
+    match var(name) {
+        None => Ok(std::time::Duration::from_secs(default)),
+        Some(value) => value
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|value| *value > 0)
+            .map(std::time::Duration::from_secs)
+            .ok_or_else(|| {
+                anyhow::anyhow!("invalid {name}: {value:?} (positive seconds expected)")
+            }),
     }
 }
 
@@ -176,6 +227,33 @@ mod tests {
         let c = cfg(&[("PUBLIC_URL", " https://git.acme.test/ ")]).unwrap();
         assert_eq!(c.public_url.as_deref(), Some("https://git.acme.test"));
         assert_eq!(cfg(&[]).unwrap().public_url, None);
+    }
+
+    #[test]
+    fn native_engine_settings_have_safe_defaults_and_trim_urls() {
+        let c = cfg(&[]).unwrap();
+        assert_eq!(c.upstream_url, "https://github.com");
+        assert_eq!(c.max_branches, 100);
+        assert_eq!(c.ready_check, std::time::Duration::from_secs(5));
+        assert_eq!(c.rules_fail, std::time::Duration::from_secs(30));
+        assert_eq!(c.head_check, std::time::Duration::from_secs(30));
+        let c = cfg(&[
+            ("GITACL_CACHE_DIR", "/tmp/cache"),
+            ("GITACL_UPSTREAM_URL", " https://git.example/ "),
+            ("GITACL_MAX_BRANCHES", "12"),
+            ("GITACL_READY_CHECK_SECS", "2"),
+            ("GITACL_RULES_FAIL_SECS", "9"),
+            ("GITACL_HEAD_CHECK_SECS", "4"),
+        ])
+        .unwrap();
+        assert_eq!(c.cache_dir, PathBuf::from("/tmp/cache"));
+        assert_eq!(c.upstream_url, "https://git.example");
+        assert_eq!(c.max_branches, 12);
+        assert_eq!(c.ready_check, std::time::Duration::from_secs(2));
+        assert_eq!(c.rules_fail, std::time::Duration::from_secs(9));
+        assert_eq!(c.head_check, std::time::Duration::from_secs(4));
+        assert!(cfg(&[("GITACL_MAX_BRANCHES", "0")]).is_err());
+        assert!(cfg(&[("GITACL_READY_CHECK_SECS", "0")]).is_err());
     }
 
     #[test]

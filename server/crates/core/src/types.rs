@@ -356,9 +356,24 @@ pub struct RepoSession {
 }
 
 impl RepoSession {
+    /// Creates a session for the native facet engine. The legacy lease field remains populated
+    /// for compatibility with policy implementations that still inspect it on write paths.
+    pub fn native(tenant: TenantContext, upstream: UpstreamAccess, upstream_base: String) -> Self {
+        Self {
+            tenant,
+            upstream,
+            josh: JoshLease::new(upstream_base, Arc::default()),
+        }
+    }
+
+    /// Base URL associated with this session, normalized without a trailing slash.
+    pub fn base_url(&self) -> &str {
+        &self.josh.base_url
+    }
+
     /// `{base}/{repo}.git`
     pub fn repo_url(&self) -> String {
-        format!("{}/{}.git", self.josh.base_url, self.tenant.repo)
+        format!("{}/{}.git", self.base_url(), self.tenant.repo)
     }
     /// `{base}/{repo}.git@{head}{filter}.git`
     pub fn pinned_url(&self, head: &str, filter: &str) -> String {

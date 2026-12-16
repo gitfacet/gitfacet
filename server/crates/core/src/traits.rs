@@ -58,6 +58,27 @@ pub trait UpstreamBackend: Send + Sync {
 /// Methods intentionally return `impl Future + Send` so implementations can remain generic and
 /// the core crate does not need an async-trait allocation or runtime dependency.
 pub trait FacetStore: Send + Sync {
+    fn main_repo_path(
+        &self,
+        repo: &crate::types::RepoKey,
+    ) -> impl Future<Output = Result<PathBuf, EngineError>> + Send;
+
+    fn facets_repo_path(
+        &self,
+        repo: &crate::types::RepoKey,
+    ) -> impl Future<Output = Result<PathBuf, EngineError>> + Send;
+
+    fn acquire_reader_guard(
+        &self,
+        repo: &crate::types::RepoKey,
+    ) -> impl Future<Output = Result<Arc<dyn Send + Sync>, EngineError>> + Send;
+
+    fn read_f2m(
+        &self,
+        key: &FacetKey,
+        facet_commit: Oid,
+    ) -> impl Future<Output = Result<Option<Oid>, EngineError>> + Send;
+
     fn main_head(
         &self,
         repo: &crate::types::RepoKey,

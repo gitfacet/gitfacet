@@ -6419,6 +6419,13 @@ Done\n";
             cfg: GatewayConfig {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 state_dir: PathBuf::from("/nonexistent"),
+                cache_dir: std::env::temp_dir()
+                    .join(format!("git-acl-cache-{}", std::process::id())),
+                upstream_url: "https://github.com".into(),
+                max_branches: 100,
+                ready_check: std::time::Duration::from_secs(5),
+                rules_fail: std::time::Duration::from_secs(30),
+                head_check: std::time::Duration::from_secs(30),
                 public_url: None,
                 max_file_bytes: crate::DEFAULT_MAX_FILE_BYTES,
                 max_push_bytes: crate::DEFAULT_MAX_PUSH_BYTES,

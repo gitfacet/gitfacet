@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 
-use acl::{Acl, Move, PeriodError, RightsHistory, RightsState, View};
+use acl::{Acl, Move, NativeView, PeriodError, RightsHistory, RightsState, View};
 use anyhow::Result;
 
 use crate::observe::{self, CacheUse, Probe};
@@ -233,6 +233,7 @@ type Rules = Result<Arc<Acl>, RulesError>;
 
 /// View for an identity at a head: filter and boundaries, no access, or refusal.
 type ViewResult = Result<Option<View>, ViewError>;
+type NativeViewResult = Result<Option<Arc<NativeView>>, ViewError>;
 
 /// Maximum per-repository loading locks retained.
 pub const LOADING_LOCKS_KEPT: usize = 1024;
@@ -251,6 +252,8 @@ pub struct AclStore<P> {
     loading: Mutex<Bounded<RepoKey, Arc<tokio::sync::Mutex<()>>>>,
     /// View by `(repo, head, identity)`; never transient read errors.
     views: Mutex<Bounded<(RepoKey, String, String), ViewResult>>,
+    /// Native path-oriented views by `(repo, head, identity)`.
+    native_views: Mutex<Bounded<(RepoKey, String, String), NativeViewResult>>,
     /// History of permission states by `(repo, head)`.
     histories: Mutex<Bounded<(RepoKey, String), Arc<RightsHistory>>>,
     /// Permission state by `(repo, rights-view commit)` (`None`: invalid).
@@ -285,6 +288,7 @@ impl<P: PolicyStore> AclStore<P> {
             by_tree: Mutex::new(Bounded::new(HEADS_KEPT)),
             loading: Mutex::new(Bounded::new(LOADING_LOCKS_KEPT)),
             views: Mutex::new(Bounded::new(VIEWS_KEPT)),
+            native_views: Mutex::new(Bounded::new(VIEWS_KEPT)),
             histories: Mutex::new(Bounded::new(HISTORIES_KEPT)),
             states: Mutex::new(Bounded::new(STATES_KEPT)),
             chains: Mutex::new(Bounded::new(HISTORIES_KEPT)),
@@ -532,6 +536,68 @@ impl<P: PolicyStore> AclStore<P> {
             }
         }
         Ok(view)
+    }
+
+    async fn compute_native_view(
+        &self,
+        s: &RepoSession,
+        head: &str,
+        user: &str,
+    ) -> Result<Option<Arc<NativeView>>, ViewError> {
+        let acl = self.rules_at(s, head).await.map_err(ViewError::Rules)?;
+        let history = self
+            .history_at(s, head, acl)
+            .await
+            .map_err(ViewError::Rules)?;
+        let view = history.view_native(user).map_err(ViewError::Period)?;
+        if let Some(v) = &view {
+            if !v.bounds.is_empty() {
+                let rights: HashSet<String> = history
+                    .states
+                    .iter()
+                    .map(|state| state.commit.clone())
+                    .chain(history.moves.iter().map(|mv| mv.commit.clone()))
+                    .collect();
+                let chain = self
+                    .chain_at(s, head, &rights)
+                    .await
+                    .map_err(ViewError::Rules)?;
+                if !v.bounds.iter().all(|bound| chain.linear.contains(bound)) {
+                    return Err(ViewError::NonLinear {
+                        periods: v.bounds.len() + 1,
+                    });
+                }
+            }
+        }
+        Ok(view.map(Arc::new))
+    }
+
+    /// Native path-oriented view for an identity at a commit. Unlike [`Self::view_at`], this
+    /// deliberately has no Josh filter URL length limit and caches the native representation.
+    pub async fn view_native_at(
+        &self,
+        s: &RepoSession,
+        head: &str,
+        user: &str,
+    ) -> Result<Option<NativeView>, ViewError> {
+        let started = std::time::Instant::now();
+        let key = (s.cache_key(), head.to_string(), user.to_string());
+        if let Some(value) = self.native_views.lock().unwrap().get(&key) {
+            observe::record(Probe::View(CacheUse::Hit), started);
+            return value.map(|view| view.map(|view| (*view).clone()));
+        }
+        let value = self.compute_native_view(s, head, user).await;
+        observe::record(Probe::View(CacheUse::Miss), started);
+        let keep = !matches!(
+            value,
+            Err(ViewError::Rules(
+                RulesError::Unavailable(_) | RulesError::UpstreamDenied(_)
+            ))
+        );
+        if keep {
+            self.native_views.lock().unwrap().insert(key, value.clone());
+        }
+        value.map(|view| view.map(|view| (*view).clone()))
     }
 
     /// History of permission states on a branch tip up to `head` (whose state is `acl`).

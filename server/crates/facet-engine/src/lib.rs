@@ -19,9 +19,9 @@ pub mod types;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::Mutex as AsyncMutex;
 
 pub use error::EngineError;
 pub use gitacl_core::{
@@ -73,12 +73,12 @@ pub struct FacetEngine {
     gate: freshness::FreshnessGate,
     flights: singleflight::Singleflight,
     fanout: fanout::FanoutIndex,
-    repositories: Arc<Mutex<RepositoryMap>>,
-    registered_periods: Arc<Mutex<HashMap<(FacetKey, String), FacetPeriods>>>,
+    pub(crate) repositories: Arc<std::sync::Mutex<RepositoryMap>>,
+    registered_periods: Arc<AsyncMutex<HashMap<(FacetKey, String), FacetPeriods>>>,
 }
 
-type RepositoryPair = (Arc<layout::MainRepository>, Arc<layout::FacetRepository>);
-type RepositoryMap = HashMap<String, RepositoryPair>;
+pub(crate) type RepositoryPair = (Arc<layout::MainRepository>, Arc<layout::FacetRepository>);
+pub(crate) type RepositoryMap = HashMap<String, RepositoryPair>;
 
 impl FacetEngine {
     pub fn new(config: EngineConfig) -> Self {
@@ -88,7 +88,7 @@ impl FacetEngine {
             flights: singleflight::Singleflight::new(),
             fanout: fanout::FanoutIndex::new(),
             repositories: Arc::new(Mutex::new(HashMap::new())),
-            registered_periods: Arc::new(Mutex::new(HashMap::new())),
+            registered_periods: Arc::new(AsyncMutex::new(HashMap::new())),
         }
     }
 
@@ -115,7 +115,13 @@ impl FacetEngine {
         key: &gitacl_core::RepoKey,
     ) -> Result<(Arc<layout::MainRepository>, Arc<layout::FacetRepository>), EngineError> {
         let key_string = key.as_str().to_string();
-        if let Some(found) = self.repositories.lock().await.get(&key_string).cloned() {
+        if let Some(found) = self
+            .repositories
+            .lock()
+            .expect("repository map poisoned")
+            .get(&key_string)
+            .cloned()
+        {
             return Ok(found);
         }
         let (tenant, repo) = key.as_str().split_once('\0').ok_or(EngineError::Internal)?;
@@ -130,13 +136,74 @@ impl FacetEngine {
         let found = (Arc::new(main), Arc::new(facet));
         self.repositories
             .lock()
-            .await
+            .expect("repository map poisoned")
             .insert(key_string, found.clone());
         Ok(found)
+    }
+
+    /// Creates a policy store backed by this engine's repository registry. Both components then
+    /// use the same main repository fetch lock and reader counter for every repository.
+    pub fn policy_store(
+        &self,
+        upstream_base: Option<String>,
+        sync_options: sync::SyncOptions,
+    ) -> policy_store::NativePolicyStore {
+        policy_store::NativePolicyStore::from_shared(
+            self.config.cache_root.clone(),
+            self.repositories.clone(),
+            upstream_base,
+            sync_options,
+        )
     }
 }
 
 impl gitacl_core::FacetStore for FacetEngine {
+    fn main_repo_path(
+        &self,
+        repo: &gitacl_core::RepoKey,
+    ) -> impl std::future::Future<Output = Result<std::path::PathBuf, EngineError>> + Send {
+        let this = self.clone();
+        let repo = repo.clone();
+        async move { Ok(this.repositories(&repo).await?.0.path().to_path_buf()) }
+    }
+
+    fn facets_repo_path(
+        &self,
+        repo: &gitacl_core::RepoKey,
+    ) -> impl std::future::Future<Output = Result<std::path::PathBuf, EngineError>> + Send {
+        let this = self.clone();
+        let repo = repo.clone();
+        async move { Ok(this.repositories(&repo).await?.1.path().to_path_buf()) }
+    }
+
+    fn acquire_reader_guard(
+        &self,
+        repo: &gitacl_core::RepoKey,
+    ) -> impl std::future::Future<Output = Result<Arc<dyn Send + Sync>, EngineError>> + Send {
+        let this = self.clone();
+        let repo = repo.clone();
+        async move {
+            let (_, facets) = this.repositories(&repo).await?;
+            Ok(Arc::new(facets.reader_guard()) as Arc<dyn Send + Sync>)
+        }
+    }
+
+    fn read_f2m(
+        &self,
+        key: &FacetKey,
+        facet_commit: Oid,
+    ) -> impl std::future::Future<Output = Result<Option<Oid>, EngineError>> + Send {
+        let this = self.clone();
+        let key = key.clone();
+        async move {
+            let (_, facets) = this.repositories(&key.repo).await?;
+            let Some(root) = refs::ref_oid(facets.path(), &refs::f2m_ref(&key.filter_hash))? else {
+                return Ok(None);
+            };
+            mapping::lookup_f2m(facets.path(), root, facet_commit)
+        }
+    }
+
     fn main_head(
         &self,
         repo: &gitacl_core::RepoKey,
@@ -364,7 +431,7 @@ impl gitacl_core::FacetStore for FacetEngine {
     ) -> impl std::future::Future<Output = Result<EngineHealth, EngineError>> + Send {
         let this = self.clone();
         async move {
-            let repos = this.repositories.lock().await;
+            let repos = this.repositories.lock().expect("repository map poisoned");
             let registered = repos
                 .values()
                 .map(|(main, facets)| (main.path().to_path_buf(), facets.path().to_path_buf()))

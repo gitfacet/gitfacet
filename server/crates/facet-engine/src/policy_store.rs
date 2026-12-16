@@ -14,11 +14,13 @@ use crate::sync::SyncOptions;
 #[derive(Clone, Debug)]
 pub struct NativePolicyStore {
     pub root: PathBuf,
-    locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    pub(crate) locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     repos: Arc<Mutex<HashMap<String, Arc<MainRepository>>>>,
+    shared_repositories: Option<Arc<Mutex<crate::RepositoryMap>>>,
     upstream_base: Option<String>,
     sync_options: SyncOptions,
     local_only: bool,
+    max_branches: usize,
 }
 impl NativePolicyStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
@@ -26,10 +28,35 @@ impl NativePolicyStore {
             root: root.into(),
             locks: Arc::new(Mutex::new(HashMap::new())),
             repos: Arc::new(Mutex::new(HashMap::new())),
+            shared_repositories: None,
             upstream_base: None,
             sync_options: SyncOptions::default(),
             local_only: false,
+            max_branches: 100,
         }
+    }
+
+    pub(crate) fn from_shared(
+        root: PathBuf,
+        shared_repositories: Arc<Mutex<crate::RepositoryMap>>,
+        upstream_base: Option<String>,
+        sync_options: SyncOptions,
+    ) -> Self {
+        Self {
+            root,
+            locks: Arc::new(Mutex::new(HashMap::new())),
+            repos: Arc::new(Mutex::new(HashMap::new())),
+            shared_repositories: Some(shared_repositories),
+            upstream_base,
+            sync_options,
+            local_only: false,
+            max_branches: 100,
+        }
+    }
+
+    pub fn with_max_branches(mut self, max_branches: usize) -> Self {
+        self.max_branches = max_branches.max(1);
+        self
     }
     pub fn with_upstream_base(mut self, base: impl Into<String>) -> Self {
         self.upstream_base = Some(base.into());
@@ -62,6 +89,12 @@ impl NativePolicyStore {
     }
     fn main_repository(&self, s: &RepoSession) -> Result<Arc<MainRepository>> {
         let key = s.cache_key().as_str().to_owned();
+        if let Some(shared) = &self.shared_repositories {
+            let repos = shared.lock().expect("repository map poisoned");
+            if let Some((main, _)) = repos.get(&key) {
+                return Ok(main.clone());
+            }
+        }
         let mut repos = self.repos.lock().expect("repository map poisoned");
         if let Some(repo) = repos.get(&key) {
             return Ok(repo.clone());
@@ -71,7 +104,38 @@ impl NativePolicyStore {
                 .map_err(|_| anyhow::anyhow!("main repository unavailable"))?,
         );
         repos.insert(key, repo.clone());
+        if let Some(shared) = &self.shared_repositories {
+            let mut all = shared.lock().expect("repository map poisoned");
+            if let Some((main, _)) = all.get(&s.cache_key().as_str().to_owned()) {
+                return Ok(main.clone());
+            }
+            let facet = crate::layout::FacetRepository::new(&repo)
+                .map_err(|_| anyhow::anyhow!("facet repository unavailable"))?;
+            all.insert(
+                s.cache_key().as_str().to_owned(),
+                (repo.clone(), Arc::new(facet)),
+            );
+        }
         Ok(repo)
+    }
+
+    fn cap_heads(
+        &self,
+        mut heads: BTreeMap<String, String>,
+        default_branch: &str,
+    ) -> BTreeMap<String, String> {
+        if heads.len() <= self.max_branches {
+            return heads;
+        }
+        let default = heads.remove(default_branch);
+        heads = heads
+            .into_iter()
+            .take(self.max_branches.saturating_sub(1))
+            .collect();
+        if let Some(head) = default {
+            heads.insert(default_branch.to_string(), head);
+        }
+        heads
     }
     fn remote(&self, s: &RepoSession) -> String {
         self.upstream_base
@@ -81,6 +145,7 @@ impl NativePolicyStore {
     }
     fn options(&self, s: &RepoSession) -> SyncOptions {
         let mut options = self.sync_options.clone();
+        options.max_branches = options.max_branches.min(self.max_branches);
         options.authorization = s.upstream.authorization.clone();
         options
     }
@@ -249,6 +314,7 @@ impl PolicyStore for NativePolicyStore {
             if !heads.contains_key(tenant.default_branch()) {
                 bail!("default branch missing")
             }
+            heads = me.cap_heads(heads, tenant.default_branch());
             Ok(BranchSnapshot { heads })
         }
     }
@@ -266,6 +332,7 @@ impl PolicyStore for NativePolicyStore {
             if !heads.contains_key(&default_branch) {
                 bail!("default branch missing")
             }
+            let heads = me.cap_heads(heads, &default_branch);
             Ok(BranchSnapshot { heads })
         }
     }
@@ -282,8 +349,9 @@ impl PolicyStore for NativePolicyStore {
                 if !heads.contains_key(s.tenant.default_branch()) {
                     bail!("default branch missing")
                 }
+                let heads = heads.into_iter().map(|(b, o)| (b, o.to_hex())).collect();
                 Ok(BranchSnapshot {
-                    heads: heads.into_iter().map(|(b, o)| (b, o.to_hex())).collect(),
+                    heads: me.cap_heads(heads, s.tenant.default_branch()),
                 })
             }
         }
@@ -562,6 +630,9 @@ impl PolicyStore for NativePolicyStore {
         }
     }
     fn push_lock(&self, s: &RepoSession) -> Arc<tokio::sync::Mutex<()>> {
+        if let Ok(main) = self.main_repository(s) {
+            return main.fetch_lock.clone();
+        }
         let key = s.cache_key().as_str().to_owned();
         let mut locks = self.locks.lock().expect("policy lock map poisoned");
         locks
