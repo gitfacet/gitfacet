@@ -531,6 +531,19 @@ mod tests {
     }
 
     #[test]
+    fn offboarding_commit_keeps_revoked_folder_out_of_all_history() {
+        let before = base(1, DIR_CLAIRE, RHD);
+        let after = base(2, DIR_CLOSED, RHD);
+        let h = hist(vec![before, after]);
+        let v = view(&h, "claire").unwrap();
+        assert_eq!(v.bounds, Vec::<String>::new());
+        assert_eq!(v.filter, ":/:exclude[::rh/direction]");
+        // The filtered history has no closed-folder path or content in either period.
+        assert!(!v.filter.contains("grille-salaires"));
+        assert!(!v.filter.contains("rh/direction/.permissions"));
+    }
+
+    #[test]
     fn two_folders_granted_at_different_commits_oldest_bound_first() {
         let rh = "version: 2\ninherit: false\ngrants:\n  carole: read\n";
         let rh_b = "version: 2\ninherit: false\ngrants:\n  carole: read\n  bob: read\n";

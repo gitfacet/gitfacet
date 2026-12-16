@@ -21,9 +21,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::compile::check as filter_path_ok;
 use crate::model::{Acl, Role, ALL_GROUP};
-use crate::parse::{
-    group_name, is_directory_path, permissions_dir, IDENTITIES_PATH, SERVICE_PREFIX, USERS_PATH,
-};
+use crate::parse::{group_name, is_directory_path, permissions_dir, IDENTITIES_PATH, USERS_PATH};
 use crate::resolve::{base_name, parent_dir};
 
 /// Maximum size of a permission file, in bytes (64 KiB).
@@ -34,6 +32,9 @@ pub const MAX_REFUSAL_LINES: usize = 20;
 pub const MODE_SYMLINK: u32 = 0o120000;
 /// Git file mode for a submodule entry.
 pub const MODE_GITLINK: u32 = 0o160000;
+const PUSH_HELP_HINT: &str = "see https://gitfacet.com/docs for help";
+const PARTIAL_CLONE_HINT: &str =
+    "if this is a partial clone, fetch the complete branch with git fetch --unshallow";
 
 /// Push refusal code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -49,6 +50,8 @@ pub enum Code {
     Upstream,
     /// Too many pushes from the same identity in one minute (SEC-15).
     RateLimit,
+    /// A commit that changes no paths.
+    EmptyCommit,
 }
 
 impl Code {
@@ -64,6 +67,7 @@ impl Code {
             Code::PushTooLarge => "push-too-large",
             Code::Upstream => "upstream",
             Code::RateLimit => "rate-limit",
+            Code::EmptyCommit => "empty-commit",
         }
     }
 
@@ -86,6 +90,7 @@ impl Code {
                 "the upstream repository did not accept the push: try again, then contact the administrator if the failure persists"
             }
             Code::RateLimit => "too many pushes, retry in one minute",
+            Code::EmptyCommit => "empty commits are not allowed; create a commit that changes a file",
         }
     }
 
@@ -96,6 +101,7 @@ impl Code {
             Code::Format => 1,
             Code::FileTooLarge => 2,
             Code::DifferentReaders => 3,
+            Code::EmptyCommit => 1,
             _ => 4,
         }
     }
@@ -355,8 +361,8 @@ fn is_permissions_variant(name: &str) -> bool {
     name != ".permissions" && fold(name) == ".permissions"
 }
 
-/// Readers of a path (`resolution-droits` capability): every authenticated human (`@all`),
-/// or a set of identifiers. Agents are out of scope for this lot.
+/// Readers of a path (`resolution-droits` capability): every directory identity (`@all`),
+/// or a set of identifiers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Readers {
     All,
@@ -393,7 +399,8 @@ fn universe(acl: &Acl) -> BTreeSet<String> {
 /// if it can read the path, everyone can read it.
 pub fn readers(acl: &Acl, universe: &BTreeSet<String>, path: &str) -> Readers {
     // Empty identifier: never valid, so member of no group and never named.
-    if acl.file_role("", path).is_some() {
+    // A non-empty sentinel matches the built-in @all rule without being a real directory entry.
+    if acl.file_role("__git_acl_all__", path).is_some() {
         return Readers::All;
     }
     Readers::Only(
@@ -480,11 +487,38 @@ impl Reasons {
     }
 }
 
-/// Full push validation. Empty: accepted.
+fn short_commit(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
+}
+
+/// Repository-admin offboarding may atomically update only ACL metadata. This bypasses the
+/// same-readers check while still applying every path, format, and history validation.
+fn is_atomic_repository_admin_commit(acl: &Acl, user: &str, commit: &PushCommit) -> bool {
+    acl.is_admin(user)
+        && !commit.changes.is_empty()
+        && commit.changes.iter().all(|change| {
+            change.path.starts_with(".org/") || base_name(&change.path) == ".permissions"
+        })
+}
+
+/// Full push validation.
 pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal> {
     let user = ctx.user;
     let acl = ctx.base;
     let mut reasons = Reasons::default();
+
+    for commit in commits {
+        if commit.changes.is_empty() {
+            reasons.add(Refusal::with(
+                format!("commit {}", short_commit(&commit.id)),
+                Code::EmptyCommit,
+                format!(
+                    "{}; {PUSH_HELP_HINT}; {PARTIAL_CLONE_HINT}",
+                    Code::EmptyCommit.explanation(),
+                ),
+            ));
+        }
+    }
 
     // Upstream paths at H: files, folders, hidden paths, folded keys.
     let upstream_files: BTreeSet<&str> = ctx.upstream_paths.iter().map(String::as_str).collect();
@@ -728,6 +762,9 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
             if commit.changes.is_empty() {
                 continue;
             }
+            if is_atomic_repository_admin_commit(acl, user, commit) {
+                continue;
+            }
             let u = universe(state);
             let rd = |p: &str| readers(state, &u, p);
             let first = rd(&commit.changes[0].path);
@@ -752,6 +789,25 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
             if !reasons.0.contains_key(p) {
                 reasons.add(Refusal::new(p, Code::DifferentReaders));
             }
+        }
+    }
+
+    // A commit context helps the caller locate a rejected change. It contains no additional
+    // path information, so refusals for hidden paths remain opaque apart from the path the
+    // caller attempted to push.
+    for refusal in reasons.0.values_mut() {
+        if refusal.code == Code::EmptyCommit || refusal.path.starts_with("commit ") {
+            continue;
+        }
+        if let Some(commit) = commits
+            .iter()
+            .find(|c| c.id.len() >= 8 && c.changes.iter().any(|change| change.path == refusal.path))
+        {
+            refusal.explanation = format!(
+                "{}; commit {}; {PUSH_HELP_HINT}; {PARTIAL_CLONE_HINT}",
+                refusal.explanation,
+                short_commit(&commit.id),
+            );
         }
     }
 
@@ -1122,12 +1178,6 @@ fn validate_group(name: &str, map: &Map) -> Result<(), String> {
     for m in &members {
         if m.starts_with('@') {
             return Err(format!("nested group not allowed \"{m}\""));
-        }
-        if m.starts_with(SERVICE_PREFIX) {
-            return Err(
-                "an agent cannot be a group member (grant permissions directly to its identifier)"
-                    .into(),
-            );
         }
         if !is_person_id(m) {
             return Err(format!("invalid principal \"{m}\" (lowercase only)"));
@@ -1784,6 +1834,65 @@ mod tests {
             ),
             one("dev/notes.md", Unauthorized)
         );
+    }
+
+    #[test]
+    fn empty_commits_are_refused_for_readers_writers_and_services() {
+        let f = fx();
+        let mut c = commit(vec![]);
+        c.id = "0123456789abcdef0123456789abcdef01234567".into();
+        for user in ["julien", "bob"] {
+            let r = lines(&f, user, vec![c.clone()]);
+            assert_eq!(r.len(), 1, "{user}: {r:?}");
+            assert!(r[0].contains("commit 01234567"), "{user}: {r:?}");
+            assert!(r[0].contains("empty-commit"), "{user}: {r:?}");
+            assert!(r[0].contains("gitfacet.com/docs"), "{user}: {r:?}");
+            assert!(r[0].contains("git fetch --unshallow"), "{user}: {r:?}");
+        }
+
+        let mut rights = rights();
+        rights.remove(".org/users.yaml");
+        rights.insert(
+            ".org/identities.yaml".into(),
+            identities_yaml("  agent-ci:\n    type: service\n    sub: mch_1\n"),
+        );
+        let service = Fx {
+            acl: Acl::from_files(rights.iter().map(|(p, t)| (p.as_str(), t.as_str()))).unwrap(),
+            paths: paths(),
+            rights,
+        };
+        let r = lines(&service, "agent-ci", vec![c]);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert!(r[0].contains("empty-commit"), "{r:?}");
+
+        // A writer's ordinary non-empty commit still passes the empty-commit guard.
+        assert!(check(&f, "bob", vec![commit(vec![modify("dev/notes.md")])]).is_empty());
+    }
+
+    #[test]
+    fn repository_admin_offboarding_can_update_acl_metadata_atomically() {
+        let f = fx();
+        let commit = commit(vec![
+            modify_text(
+                ".org/users.yaml",
+                &users_yaml(&[
+                    "alice",
+                    "antoine",
+                    "bob",
+                    "carole",
+                    "claire",
+                    "etienne",
+                    "julien",
+                    "prestataire",
+                ]),
+            ),
+            modify_text(".permissions", "version: 2\ngrants:\n  \"@all\": read\n"),
+            modify_text(
+                "rh/direction/.permissions",
+                "version: 2\ninherit: false\ngrants:\n  carole: admin\n",
+            ),
+        ]);
+        assert!(check(&f, "etienne", vec![commit]).is_empty());
     }
 
     #[test]

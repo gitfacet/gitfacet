@@ -12,9 +12,9 @@ Agents (CI jobs, coding agents, indexers) need to clone and push with their own 
 
 1. **One directory for every identity.** `.org/users.yaml` becomes `.org/identities.yaml`, `version: 3`, with an `identities:` map. An entry has `type: user` (default) or `type: service`.
 2. **Service accounts** are named `agent-<id>`, have a required `sub` (their Clerk machine id) and an optional `owner` (a person of the directory, accountable for it and allowed to mint its tokens), never an email, never `admin: true`.
-3. **Least privilege.** A service account is not part of `@all`, cannot be a group member, and is never granted `admin` (refused at push; capped at `write` at resolution as a second line). It only gets the folders granted to it by name.
+3. **Uniform identity grants.** A service account is included in `@all` and may be a group member, so it receives the same read and write grants as any directory identity. It is never granted `admin` (refused at push; capped at `write` at resolution as a second line). The optional `owner` is metadata only and never affects its permissions.
 4. **Machine tokens at the gateway.** The `oidc` provider accepts a token whose `sub` starts with `mch_` as a machine identity (`OIDC_MACHINE_TOKENS`, on by default): signature, issuer, expiry and the maximum lifetime (1 h) still apply; `aud`, email and organization checks do not. A machine identity only matches a `type: service` entry by (`iss`, `sub`), and a person's token never matches a service account.
-5. **Created from the app.** Super-admins of a repository's directory add people and service accounts from the team settings. Each change is one commit pushed to the served branch with a compare-and-swap, like folder access. Creating a service account creates the Clerk machine first and deletes it if the commit fails. The owner, if any, or a super-admin mints JWTs valid 15 minutes or 1 hour; the app never stores them.
+5. **Created from the app.** Repository admins add people and service accounts from the team settings. Each change is one commit pushed to the served branch with a compare-and-swap, like folder access. Creating a service account creates the Clerk machine first and deletes it if the commit fails. The owner, if any, or a repository admin mints JWTs valid 15 minutes or 1 hour; the app never stores them.
 6. **Tenant binding.** SaaS records every machine in `workspace_service_accounts`, bound by `(workspace_id, repo_id)` to the repository that declared it. Registration is strict and ownership is checked before minting or deleting a Clerk machine. A machine lookup never consults Clerk organizations and only returns the matching active repository in the requested workspace.
 7. **Compatibility.** A repository with only `.org/users.yaml` (version 2) keeps working; having both files is refused; the first change from the app renames the file in the same commit. `.org/agents.yaml` is refused.
 
@@ -23,7 +23,7 @@ Agents (CI jobs, coding agents, indexers) need to clone and push with their own 
 - Revoking a service account is a commit that removes its entry: it takes effect on the next request, whatever tokens are still alive. Deleting the machine at Clerk only stops new tokens.
 - The database binding prevents a workspace administrator from importing another tenant's machine id into a repository, minting its tokens, or deleting it.
 - Tokens live at most an hour. Long-running agents and CI jobs get theirs through client credentials (change `add-client-credentials`): each service account has a client ID (`gfc_…`) and up to five secrets (`gfcs_…`, stored hashed, revocable one by one) that `POST /api/oauth/token` exchanges for a machine token after checking the account is still in the directory. `gfct` renews it from the credential helper. The Clerk machine secret key is never exposed.
-- The web explorer now treats `@all` as built-in, as the gateway does, minus service accounts.
+- The web explorer now treats `@all` as built-in, as the gateway does, including service accounts. A service account with root read access can read `.org/`.
 
 ## Rejected alternatives
 
