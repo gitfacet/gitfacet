@@ -59,7 +59,7 @@ const groups = (currency: Currency): Group[] => [
     title: "Identity & security",
     rows: [
       { label: "Sign in with Google", cells: { free: true, plus: true, business: true } },
-      { label: "GitHub sign-in", cells: { free: true, plus: true, business: true } },
+      { label: "Git host sign-in", cells: { free: true, plus: true, business: true } },
       { label: "SAML SSO", cells: { free: false, plus: false, business: true } },
       { label: "Enforce SSO only", cells: { free: false, plus: false, business: true } },
       { label: "Max token lifetime policy", cells: { free: false, plus: false, business: true } },

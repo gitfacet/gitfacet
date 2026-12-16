@@ -152,7 +152,7 @@ export default function PermissionsPage() {
 
       <ClosingCta
         title="Write your first .permissions file."
-        text="Connect a GitHub repository, add a .permissions file to one folder, and clone it as someone else."
+        text="Connect a repository from your Git host, add a .permissions file to one folder, and clone it as someone else."
       />
     </>
   );

@@ -6,7 +6,7 @@ const columns: { name: string; examples?: string }[] = [
   { name: "GitFacet", examples: "Hosted service" },
   { name: "Wikis", examples: "Notion, Confluence, Slite" },
   { name: "Enterprise AI search", examples: "Glean, Copilot" },
-  { name: "Plain Git", examples: "GitHub, GitLab" },
+  { name: "Plain Git", examples: "Git hosts" },
 ];
 
 const rows: { label: string; compact?: boolean; cells: Cell[] }[] = [

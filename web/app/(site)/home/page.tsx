@@ -60,8 +60,8 @@ const permissionsAsCode = ["Checked before a commit reaches main", "Versioned in
 const steps = [
   {
     n: "01",
-    title: "Connect GitHub or GitLab",
-    text: "Connect your GitHub or GitLab account. Each repository you pick gets a replica in your workspace.",
+    title: "Connect your Git host",
+    text: "Connect your Git host account. Each repository you pick gets a replica in your workspace.",
   },
   {
     n: "02",
