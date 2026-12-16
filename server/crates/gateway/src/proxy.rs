@@ -5625,11 +5625,12 @@ MemAvailable:    1048576 kB\n";
         let capture = StdoutLogCapture::default();
         let subscriber = tracing_subscriber::Registry::default().with(capture.clone());
 
-        let (app, _, _) = gateway_with(false, Who::default(), None).await;
+        let (app, _, deny) = gateway_with(false, Who::default(), None).await;
         set_head(&app, HCANARY);
         let router = crate::router(app.clone());
         let mut secret_session = session(&app).await;
         secret_session.tenant.repo = format!("{CANARY}_owner/{CANARY}_secret_repo");
+        let mut tip = String::new();
 
         async {
             let unknown = router
@@ -5664,6 +5665,62 @@ MemAvailable:    1048576 kB\n";
                 .await
                 .unwrap();
             assert_eq!(allowed.status(), StatusCode::OK);
+            let adv_bytes = axum::body::to_bytes(allowed.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            tip = String::from_utf8_lossy(
+                &pktline::parse(&adv_bytes)
+                    .unwrap()
+                    .iter()
+                    .find_map(|p| match p {
+                        pktline::Pkt::Data(d) if d.ends_with(b"refs/heads/main\n") => {
+                            Some(d[..40].to_vec())
+                        }
+                        _ => None,
+                    })
+                    .unwrap(),
+            )
+            .into_owned();
+
+            let mut want_body = Vec::new();
+            push_data(
+                &mut want_body,
+                format!("want {tip} side-band-64k\n").as_bytes(),
+            );
+            push_flush(&mut want_body);
+            push_data(&mut want_body, b"done\n");
+            let fetch_req = Request::post("/private/depot.git/git-upload-pack")
+                .header("authorization", basic("claire"))
+                .header("content-type", "application/x-git-upload-pack-request")
+                .body(Body::from(want_body))
+                .unwrap();
+            let fetch_resp = router.clone().oneshot(fetch_req).await.unwrap();
+            assert_eq!(fetch_resp.status(), StatusCode::OK);
+            let _ = axum::body::to_bytes(fetch_resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+
+            let receive_adv = router
+                .clone()
+                .oneshot(get(
+                    "/private/depot.git/info/refs?service=git-receive-pack",
+                    Some(&basic("etienne")),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(receive_adv.status(), StatusCode::OK);
+
+            deny.store(true, Ordering::SeqCst);
+            set_head(&app, H2);
+            let denied_adv = router
+                .clone()
+                .oneshot(get(
+                    "/private/depot.git/info/refs?service=git-upload-pack",
+                    Some(&basic("etienne")),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(denied_adv.status(), StatusCode::BAD_GATEWAY);
 
             app.upstream_read_denied(&secret_session, "claire", 403)
                 .await;
@@ -5672,27 +5729,31 @@ MemAvailable:    1048576 kB\n";
         .await;
 
         let captured = capture.0.lock().unwrap().clone();
-        assert!(captured.contains("authenticated request"), "{captured}");
-        assert!(
-            captured.contains("unknown repository or access denied"),
-            "{captured}"
-        );
-        assert!(
-            captured.contains("access denied: account absent from directory"),
-            "{captured}"
-        );
-        assert!(
-            captured.contains("ALERT upstream configuration"),
-            "{captured}"
-        );
+        for expected in [
+            "authenticated request",
+            "unknown repository or access denied",
+            "access denied: account absent from directory",
+            "fetch",
+            "push: advertise",
+            "ALERT upstream configuration",
+        ] {
+            assert!(
+                captured.contains(expected),
+                "expected event {expected:?} missing from:\n{captured}"
+            );
+        }
         for sensitive in [
             CANARY,
             "claire",
+            "etienne",
             "example.com",
             HCANARY,
-            ":exclude",
-            "rh/direction",
-            "secret_repo",
+            H2,
+            &tip,
+            "SECRET-X",
+            "Permission denied",
+            "private/depot",
+            ":/",
         ] {
             assert!(
                 !captured.contains(sensitive),

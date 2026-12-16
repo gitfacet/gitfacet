@@ -295,14 +295,14 @@ metric gitfacet.gateway.requests.active operation=advertise value=0
 
 ## Existing log lines
 
-Standard output logs are sanitized independently of telemetry. Sensitive identity values are
-represented by per-process keyed HMAC identifiers (`user_id`, `sub_id`, 16 lowercase hexadecimal
-characters via `gitacl_core::log_id`). The key is regenerated on every process start, so values are
-stable only within one process. Repository paths, branch names, filters, raw commit/tree SHAs,
-and upstream response bodies or error text are not logged (checked by
-`stdout_logs_never_leak_sensitive_markers` in `server/crates/gateway/src/proxy.rs`). OpenTelemetry
-export remains the separate mechanism for metrics and traces, and downstream alerting should use
-those exported signals.
+Standard output logs across the gateway, core, OIDC identity, and SaaS tenant modules are sanitized
+independently of telemetry. Sensitive identity values are represented by per-process keyed HMAC
+identifiers (`user_id`, `sub_id`, 16 lowercase hexadecimal characters via `gitacl_core::log_id`). The
+key is regenerated on every process start, so values are stable only within one process. Repository
+paths, branch names, filters, raw commit/tree SHAs, and upstream response bodies or error text are
+not logged in those runtime modules (checked by `stdout_logs_never_leak_sensitive_markers` in
+`server/crates/gateway/src/proxy.rs`). OpenTelemetry export remains the separate mechanism for metrics
+and traces, and downstream alerting should use those exported signals.
 
 | Location | Content |
 |---|---|
@@ -315,6 +315,7 @@ those exported signals.
 | `push.rs`, upstream write, token eviction and validation failures | only fixed `error_kind`, `tenant`, refusal codes and booleans are logged |
 | `core/src/acl_store.rs` | tenant, file counts, limits and fixed alert messages remain; commit/tree details and parse errors are omitted |
 | `modules/identity-oidc/src/lib.rs` | startup warns with `error_kind = "oidc_issuer_unreachable"`; token verification logs keyed `user_id` and `sub_id` without raw names, subjects or e-mail domains |
+| `modules/tenant-saas/src/lib.rs` | control-plane retries/errors and upstream token eviction log fixed `error_kind` / `tenant` without repository paths or HTTP transport details |
 
 ## Overhead
 
