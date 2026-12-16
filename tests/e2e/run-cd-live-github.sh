@@ -74,6 +74,8 @@ done
 
 # shellcheck disable=SC1091
 . "$HERE/lib/work_marker.sh"
+# shellcheck disable=SC1091
+. "$HERE/lib/mock_idp.sh"
 ensure_e2e_work_marker "$HERE/.work"
 mkdir -p "$WORK"
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/cd-live.XXXXXX")"
@@ -240,11 +242,7 @@ log "mock identity provider..."
 mkdir -p "$WORK/idp"
 python3 "$HERE/oidc/mock-idp.py" serve "$WORK/idp" "$WORK/idp/ready.json" >"$WORK/idp.log" 2>&1 &
 IDP_PID=$!
-for _ in $(seq 1 100); do
-  [ -s "$WORK/idp/ready.json" ] && break
-  sleep 0.1
-done
-[ -s "$WORK/idp/ready.json" ] || die "mock identity provider not ready"
+wait_mock_idp "$WORK/idp/ready.json" "$IDP_PID" "$WORK/idp.log" || die "mock identity provider not ready"
 ISSUER="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["issuer"])' "$WORK/idp/ready.json")"
 CA_CERT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["ca_cert"])' "$WORK/idp/ready.json")"
 

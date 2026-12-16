@@ -128,9 +128,9 @@ pub const FALLBACK_PERSON_ID: &str = "member";
 
 /// Readable person identifier derived from the local part of a verified email, already
 /// lowercased. Always satisfies [`is_person_id`], so every address an issuer verifies gets a
-/// name (issue #187: `asauvage2+qa` used to be refused).
+/// name (issue #187: `jdoe2+qa` used to be refused).
 ///
-/// Same rule as the web app (`personIdFromEmail` in `web/lib/identities.ts`), checked on both
+/// Same rule as the web app's `personIdFromEmail`, checked on both
 /// sides against `person_id_vectors.json`: every run of characters outside `[a-z0-9._-]` becomes
 /// `-`, leading `.`, `_` and `-` are dropped, the result is cut to 64 characters, and it is
 /// [`FALLBACK_PERSON_ID`] when empty or when it would start with `agent-`. A valid identifier of
@@ -544,7 +544,7 @@ mod tests {
         assert!(!is_external_subject(&"x".repeat(256)));
     }
 
-    /// Shared with the web app (`web/lib/identities.test.ts`): both sides derive the same name.
+    /// Shared with the web app's tests: both sides derive the same name.
     #[test]
     fn person_id_from_email_matches_the_shared_vectors() {
         let doc: serde_json::Value =

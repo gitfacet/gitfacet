@@ -4,6 +4,8 @@
 
 # shellcheck disable=SC2034 # used by the blocks (jwt.sh, dos.sh)
 SEC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC1091
+. "$SEC_DIR/../lib/mock_idp.sh"
 # Secret markers (§ 8.2).
 MARK_UPSTREAM="SECRET-AMONT-7f3a9c"
 MARK_CLI="SECRET-CLI-5e1b2d"
