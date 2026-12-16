@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { AuthShell, Divider, Field, FormError, GoogleIcon } from "@/components/auth/ui";
 import { SignedInNotice } from "@/components/auth/signed-in-notice";
 import { authClient } from "@/lib/auth-client";
+import type { SocialProviders } from "@/lib/social-providers";
 import { authMessage, safeRedirect } from "@/lib/auth-redirect";
 
 type Step = "password" | "code-email" | "code";
@@ -21,7 +22,7 @@ export function follow(data: unknown, target: string) {
   window.location.href = typeof url === "string" && url ? url : target;
 }
 
-export function SignInForm() {
+export function SignInForm({ providers }: { providers: SocialProviders }) {
   const params = useSearchParams();
   const { data: session } = authClient.useSession();
   const origin = typeof window === "undefined" ? "http://localhost" : window.location.origin;
@@ -102,20 +103,25 @@ export function SignInForm() {
         </>
       }
     >
-      <Button
-        type="button"
-        variant="outline"
-        size="lg"
-        className="w-full"
-        disabled={busy !== null}
-        onClick={() =>
-          void run("google", () => authClient.signIn.social({ provider: "google", callbackURL: new URL(target, origin).toString() }), (d) => follow(d, target))
-        }
-      >
-        {busy === "google" ? <Loader2 className="animate-spin" /> : <GoogleIcon />}
-        Continue with Google
-      </Button>
-      <Divider label="or" />
+      {/* Only when the server registers Google; otherwise the button would answer "Provider not found". */}
+      {providers.google && (
+        <>
+          <Button
+            type="button"
+            variant="outline"
+            size="lg"
+            className="w-full"
+            disabled={busy !== null}
+            onClick={() =>
+              void run("google", () => authClient.signIn.social({ provider: "google", callbackURL: new URL(target, origin).toString() }), (d) => follow(d, target))
+            }
+          >
+            {busy === "google" ? <Loader2 className="animate-spin" /> : <GoogleIcon />}
+            Continue with Google
+          </Button>
+          <Divider label="or" />
+        </>
+      )}
       {step === "password" ? (
         <form
           onSubmit={(e) => {
