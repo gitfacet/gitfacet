@@ -71,6 +71,29 @@ export async function requireWorkspaceSession(): Promise<Session> {
   return s;
 }
 
+/**
+ * Mints the short-lived OIDC token used when the web app writes through the GitFacet gateway.
+ * The token represents the current session user, so the gateway evaluates the repository ACL for
+ * that caller instead of accepting the web service's installation credentials.
+ */
+export async function mintIdentityToken(identity: { sub: string; emails: string[] }): Promise<string> {
+  const now = Math.floor(Date.now() / 1000);
+  const email = identity.emails[0];
+  const { token } = await auth().api.signJWT({
+    body: {
+      payload: {
+        iss: issuerUrl(),
+        sub: identity.sub,
+        ...(email ? { email, email_verified: true } : {}),
+        aud: process.env.GITACL_OIDC_AUDIENCE || "gfct",
+        iat: now,
+        exp: now + 900,
+      },
+    },
+  });
+  return token;
+}
+
 /** All organizations the user belongs to. */
 export async function listUserOrgIds(userId: string): Promise<string[]> {
   const { rows } = await query<{ organizationId: string }>(`SELECT "organizationId" FROM "member" WHERE "userId" = $1 ORDER BY "createdAt"`, [userId]);

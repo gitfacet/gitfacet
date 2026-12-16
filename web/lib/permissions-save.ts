@@ -3,7 +3,7 @@
 // still points there (like `git push --force-with-lease=main:<sha>`). If someone else pushed in
 // between, everything is checked again on the new head; the save only stops when the .permissions
 // file itself changed, or when the branch keeps moving.
-import { directoryName, resolve, rootAdmins, type RepoModel } from "./acl.ts";
+import { dirChain, directoryName, resolve, rootAdmins, type PermFile, type RepoModel } from "./acl.ts";
 import { CHANGED_MESSAGE, commitPreview, digestOf, type CommitPreview, type FileChange } from "./commit-preview.ts";
 import {
   classifyPushFailure,
@@ -40,13 +40,36 @@ export type SaveRequest = {
 };
 
 type Failure = { ok: false; status: number; error: string; message: string };
-export type SaveOutcome = { ok: true; commitSha: string; path: string; attempts: number } | Failure;
+export type SaveOutcome = { ok: true; commitSha: string; path: string; attempts: number; historyRewriteWarning?: string } | Failure;
+
+export const HISTORY_REWRITE_WARNING =
+  "This save closes a folder previously readable by @all. Members must re-fetch or re-clone after the history rewrite.";
+export type PermissionPreview = CommitPreview & { historyRewriteWarning?: string };
 
 const FAILURE_STATUS: Record<PushFailure, number> = { conflict: 409, moved: 409, protected: 409, no_write: 403, not_found: 404, unavailable: 503 };
 const failure = (f: PushFailure): Failure => ({ ok: false, status: FAILURE_STATUS[f], error: f, message: PUSH_FAILURE_TEXT[f] });
 
+function allReadsDir(perms: Record<string, PermFile>, dir: string): boolean {
+  let readable = false;
+  for (const d of dirChain(dir, "dir")) {
+    const p = perms[d];
+    if (!p) continue;
+    if (!p.folder.inherit) readable = false;
+    if (p.folder.grants.some((g) => g.principal === "@all")) readable = true;
+  }
+  return readable;
+}
+
 /** The commit for a folder's access at a head, or why this person can't make it. */
-function planFolderAccess(model: RepoModel, req: SaveRequest): { ok: true; me: string; path: string; text: string; message: string; changes: FileChange[] } | Failure {
+function planFolderAccess(model: RepoModel, req: SaveRequest): {
+  ok: true;
+  me: string;
+  path: string;
+  text: string;
+  message: string;
+  changes: FileChange[];
+  historyRewriteWarning?: string;
+} | Failure {
   const { dir, baseText, identity } = req;
   const path = dir ? `${dir}/.permissions` : ".permissions";
   // Rights and content are checked on the exact commit the new commit will sit on.
@@ -67,12 +90,13 @@ function planFolderAccess(model: RepoModel, req: SaveRequest): { ok: true; me: s
 
   let text: string;
   let desired;
+  let proposed: PermFile;
   try {
     desired = parseDesired(req.body, model.org);
     // Same rules as a push through the gateway (server/crates/acl/src/push_policy.rs).
     if (!desired.inherit && !desired.grants.some((g) => g.role === "admin"))
       throw new EditError("invalid", "A folder that doesn't inherit needs someone with Full access: repository admins don't see inside it.");
-    const proposed = { dir, path, version: 2, files: {}, errors: [], folder: { inherit: desired.inherit, grants: desired.grants.map((g) => ({ ...g, line: 0 })) } };
+    proposed = { dir, path, version: 2, files: {}, errors: [], folder: { inherit: desired.inherit, grants: desired.grants.map((g) => ({ ...g, line: 0 })) } };
     if (dir === "" && rootAdmins(proposed, model.org.groups, model.org.directory ?? []).length === 0)
       throw new EditError("invalid", "Keep at least one person with Full access to the root folder: they are the repository admins.");
     text = renderPermissions(currentText, desired, dir === "");
@@ -83,11 +107,21 @@ function planFolderAccess(model: RepoModel, req: SaveRequest): { ok: true; me: s
 
   const before = { inherit: perm?.folder.inherit ?? true, grants: perm?.folder.grants ?? [] };
   const message = commitMessage(path, before, desired, me);
-  return { ok: true, me, path, text, message, changes: [{ path, before: currentText, after: text }] };
+  const hadAll = allReadsDir(model.perms, dir);
+  const keepsAll = allReadsDir({ ...model.perms, [dir]: proposed }, dir);
+  return {
+    ok: true,
+    me,
+    path,
+    text,
+    message,
+    changes: [{ path, before: currentText, after: text }],
+    ...(hadAll && !keepsAll ? { historyRewriteWarning: HISTORY_REWRITE_WARNING } : {}),
+  };
 }
 
 /** What saving would commit. The file is repository content: only someone who may change it gets the diff. */
-export async function previewFolderAccess(deps: Pick<SaveDeps, "loadHead" | "statusOf">, req: SaveRequest): Promise<{ ok: true; preview: CommitPreview } | Failure> {
+export async function previewFolderAccess(deps: Pick<SaveDeps, "loadHead" | "statusOf">, req: SaveRequest): Promise<{ ok: true; preview: PermissionPreview } | Failure> {
   let head: { sha: string; model: RepoModel };
   try {
     head = await deps.loadHead();
@@ -95,7 +129,9 @@ export async function previewFolderAccess(deps: Pick<SaveDeps, "loadHead" | "sta
     return fromGitHubError(deps, err);
   }
   const plan = planFolderAccess(head.model, req);
-  return plan.ok ? { ok: true, preview: commitPreview(plan.changes, plan.message) } : plan;
+  return plan.ok
+    ? { ok: true, preview: { ...commitPreview(plan.changes, plan.message), ...(plan.historyRewriteWarning ? { historyRewriteWarning: plan.historyRewriteWarning } : {}) } }
+    : plan;
 }
 
 export async function saveFolderAccess(deps: SaveDeps, req: SaveRequest): Promise<SaveOutcome> {
@@ -112,7 +148,7 @@ export async function saveFolderAccess(deps: SaveDeps, req: SaveRequest): Promis
     const plan = planFolderAccess(head.model, req);
     if (!plan.ok) return plan;
     if (req.digest !== undefined && digestOf(plan.changes, plan.message) !== req.digest) return { ok: false, status: 409, error: "changed", message: CHANGED_MESSAGE };
-    const { me, path, text, message } = plan;
+    const { me, path, text, message, historyRewriteWarning } = plan;
 
     const email = identity.emails[0];
     try {
@@ -123,7 +159,7 @@ export async function saveFolderAccess(deps: SaveDeps, req: SaveRequest): Promis
         author: email ? { name: me, email } : undefined,
       });
       await deps.compareAndSwap(head.sha, commit.sha);
-      return { ok: true, commitSha: commit.sha, path, attempts: attempt };
+      return { ok: true, commitSha: commit.sha, path, attempts: attempt, ...(historyRewriteWarning ? { historyRewriteWarning } : {}) };
     } catch (err) {
       if (deps.statusOf(err) === null) throw err;
       // updateRefs doesn't document the error for a failed beforeOid: look at the branch instead.

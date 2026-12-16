@@ -822,7 +822,11 @@ export async function handleBootstrapGet<Repo extends BootstrapRouteRepo>(req: R
   }
 }
 
-/** Handles `POST /api/org/repos/[id]/bootstrap` with exact origin, org-admin, ownership, confirmation, and the caller's own GitHub write access. */
+/**
+ * Handles the one direct GitHub write boundary in the web app. This route is intentionally limited
+ * to initial onboarding, before `.org/identities.yaml` exists, and keeps the matching folder and
+ * reserved-name validation in this module. Every post-bootstrap mutation uses the gateway.
+ */
 export async function handleBootstrapPost<Repo extends BootstrapRouteRepo>(req: Request, id: string, deps: BootstrapRouteDeps<Repo>): Promise<Response> {
   if (req.headers.get("origin") !== deps.appOrigin(req)) return bootstrapFail(403, "bad_origin");
   const body = (await req.json().catch(() => null)) as { confirm?: unknown; username?: unknown; join?: unknown; digest?: unknown } | null;
