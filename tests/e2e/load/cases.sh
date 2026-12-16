@@ -12,9 +12,9 @@
 
 # ---------------------------------------------------------------------------------------------
 # A1 — Fixed cost of a no-op command.
-# Defect A: the gateway calls josh twice per command (`current_head` in
-# server/crates/gateway/src/proxy.rs, then the pinned request) and josh contacts the upstream twice
-# per call, without cache (dist/entrypoint.sh starts josh without upstream caching).
+# Defect A: the gateway calls facet-engine twice per command (`current_head` in
+# server/crates/gateway/src/proxy.rs, then the pinned request) and facet-engine contacts the upstream twice
+# per call, without cache (dist/entrypoint.sh starts facet-engine without upstream caching).
 # Dec 11: ls-remote 2.06 s (p95 2.16 s) and no-op fetch 2.22 s, against 0.7 s directly on GitHub.
 # Requirement "No-op command cost": at most one upstream Git operation per command; p95 < 2 s in
 # front of GitHub, i.e. < 1.0 s here (3 HTTP round trips at 150 ms plus local work).
@@ -43,7 +43,7 @@ ld_A1() {
 
 # ---------------------------------------------------------------------------------------------
 # B1 — Reads served one at a time.
-# Defect B: josh-proxy contacts the upstream one request at a time (single queue) and nothing is
+# Defect B: FacetEngine contacts the upstream one request at a time (single queue) and nothing is
 # cached, so the instance serves a fixed number of commands per minute whatever the number of
 # clients.
 # Dec 11: 31 commands/min at every level; read p95 9.8 s with 5 clients, 19.6 s with 10, 183 s
@@ -95,35 +95,35 @@ ld_B1() {
 # (`all_paths_at`), whatever the size of the commit.
 # Dec 11: a one-commit push took 80-130 s and 3-4 GB of memory on a 1.3 GiB repository,
 # whatever the author's view (0.3 MiB to 1 GiB).
-# Requirement "Push cost": what the gateway reads from josh/upstream for a push is bounded by the
+# Requirement "Push cost": what the gateway reads from facet-engine/upstream for a push is bounded by the
 # author's view and the pushed data, not by the repository; push p95 < 15 s in front of GitHub.
-# Composed mode: the josh relay counts what the gateway reads from josh-proxy.
+# Composed mode: the facet-engine relay counts what the gateway reads from FacetEngine.
 ld_C1() {
   setup_test composed || return
   local me=u01 folder view bytes up bound r mem
   folder="$(first_owned "$me")"
-  relay_reset josh
+  relay_reset facet-engine
   work_clone "$me" c1 || { fail_reason setup "clone failed"; return; }
-  view="$(m josh bytes)"
+  view="$(m facet-engine bytes)"
   relay_config upstream "{\"latency_ms\":$GITHUB_LATENCY_MS}"
   small_commit c1 "$folder" "c1-push-$$" 1024
-  relay_reset josh; relay_reset upstream
+  relay_reset facet-engine; relay_reset upstream
   mem_sampler_start
   r="$WORK/c/$SC/push"
   timed "$r" gx "$me" -C "$(D c1)" push -q origin HEAD:main
   mem="$(mem_sampler_stop)"
-  bytes="$(m josh bytes)"; up="$(m upstream bytes)"
+  bytes="$(m facet-engine bytes)"; up="$(m upstream bytes)"
   bound=$((2 * view + 4 * 1048576))
   measure author_view_clone_bytes "$view" B
-  measure push_bytes_from_josh "$bytes" B
+  measure push_bytes_from_facet_engine "$bytes" B
   measure push_bytes_from_upstream "$up" B
   measure repository_bundle_bytes "$GEN_BUNDLE_BYTES" B
   measure push_seconds "$(res_secs "$r")" s
   measure push_peak_memory "$mem" MiB
-  measure push_josh_requests "$(m josh requests)"
+  measure push_facet_engine_requests "$(m facet-engine requests)"
   [ "$(res_rc "$r")" = 0 ] || { fail_reason push-refused "1 KiB push refused" "$(cat "$r.out")"; return; }
   [ "$bytes" -le "$bound" ] \
-    || fail_reason push-bytes "1 KiB push read $bytes bytes from josh (author's view $view bytes; limit $bound = 2 x view + 4 MiB)"
+    || fail_reason push-bytes "1 KiB push read $bytes bytes from facet-engine (author's view $view bytes; limit $bound = 2 x view + 4 MiB)"
   fcmp "$(res_secs "$r")" le 15 \
     || fail_reason push-slow "1 KiB push took $(res_secs "$r")s with ${GITHUB_LATENCY_MS} ms upstream latency (limit 15 s)"
   if [ "$PROFILE" = large ] && [ "$mem" -gt 4096 ]; then
@@ -133,9 +133,9 @@ ld_C1() {
 
 # ---------------------------------------------------------------------------------------------
 # D1 — Saturation by pushes.
-# Defect D: `receive` (push.rs) reads the head and the rules (josh, upstream) BEFORE taking the
+# Defect D: `receive` (push.rs) reads the head and the rules (facet-engine, upstream) BEFORE taking the
 # non-blocking push permit, so each "too many pushes" refusal queues behind the reads; `/ready`
-# (proxy.rs) goes through the same josh queue.
+# (proxy.rs) goes through the same facet-engine queue.
 # Dec 11, peak at 5 pushes/min: 1 push accepted out of 50 in 10 min, refusals taking 4 to 46 s,
 # reads 15-90 s, `/ready` silent for 6.5 min.
 # Requirement "Push saturation": while pushes are saturated, `/ready` answers in < 1 s, a push
@@ -468,7 +468,7 @@ ld_V1() {
 # Defect F: `run_push` (push.rs) reports `upstream` (refused) whenever the write call fails or the
 # tip cannot be re-read (step 10), even if the upstream already applied the write.
 # Dec 11 (restart): the push of commit a893b47b was written on GitHub then announced refused,
-# with "ALERT: write accepted by josh but pushed commit does not match the view at the new tip".
+# with "ALERT: write accepted by facet-engine but pushed commit does not match the view at the new tip".
 # Requirement "Truthful push outcome" (NEW): if the commit is upstream, the client is told it
 # was accepted (or, if the gateway cannot know, an explicit "outcome unknown" message), never
 # "refused"; if the client is told it failed, the commit is not upstream.
@@ -506,7 +506,7 @@ ld_F1() {
   [ "$(res_rc "$r")" = 0 ] \
     || fail_reason not-accepted "commit written and tip readable but the push was not accepted" \
       "$(grep -E 'git-acl|rejected|error|fatal' "$r.out")"
-  if gw_logs | grep "ALERT: write accepted by josh" >/dev/null; then note "gateway logged the ALERT line"; fi
+  if gw_logs | grep "ALERT: write accepted by facet-engine" >/dev/null; then note "gateway logged the ALERT line"; fi
 }
 # F2: SIGTERM to the container while the upstream holds its answer to an applied write.
 ld_F2() {
@@ -530,8 +530,8 @@ ld_F2() {
 
 # ---------------------------------------------------------------------------------------------
 # G1 — Graceful shutdown.
-# Defect G: on SIGTERM, `stop_all` (dist/entrypoint.sh) stops josh-proxy at the same time as the
-# gateway; the gateway drains its in-flight requests, but they fail because josh is gone.
+# Defect G: on SIGTERM, `stop_all` (dist/entrypoint.sh) stops FacetEngine at the same time as the
+# gateway; the gateway drains its in-flight requests, but they fail because facet-engine is gone.
 # Dec 11 (restart): 3 reads in flight failed with 503 "access rules unavailable" at 13:13:04.8.
 # Requirement "Graceful shutdown": on SIGTERM, requests in flight complete (within 30 s) and new
 # requests are refused immediately (connection refused or 503); the container exits with 0.
@@ -613,10 +613,10 @@ ld_H1() {
 # ---------------------------------------------------------------------------------------------
 # I1 — Reads refused with "access rules unavailable" under load (large profile and manual runs:
 # needs ~2 min of saturation).
-# Defect I: after a new head, reading the head and loading the rules go through josh-proxy, which
+# Defect I: after a new head, reading the head and loading the rules go through FacetEngine, which
 # serves upstream requests one at a time (defect B). With enough clients, a read waits longer
 # than its budget and is refused with 503 "git-acl: access rules unavailable": either the head
-# request to josh times out (GITACL_UPSTREAM_TIMEOUT_SECS, 60 s; what this rig produces) or the
+# request to facet-engine times out (GITACL_UPSTREAM_TIMEOUT_SECS, 60 s; what this rig produces) or the
 # per-repository rules loading lock gives up (`LOADING_WAIT`, 150 s, "rules loading timed out" in
 # server/crates/core/src/acl_store.rs; what the Dec 11 instance logged).
 # Dec 11, peak: two reads refused with "rules loading timed out" at 11:47.
@@ -624,7 +624,7 @@ ld_H1() {
 # behind other requests.
 ld_I1() {
   setup_test aio || return
-  local n="${LOAD_I1_CLIENTS:-60}" i u fails=0 unavailable lock josh_timeout
+  local n="${LOAD_I1_CLIENTS:-60}" i u fails=0 unavailable lock facet_engine_timeout
   for i in $(seq 1 "$GEN_IDS"); do gx "$(printf 'u%02d' "$i")" ls-remote "$URL" >/dev/null 2>&1; done
   relay_config upstream '{"latency_ms":300}'
   up_change "i1: new head" "echo i1 >f-000/i1.txt"
@@ -640,14 +640,14 @@ ld_I1() {
     grep "access rules unavailable" "$WORK/c/$SC/r$i.out" >/dev/null && unavailable=$((unavailable + 1))
   done
   lock="$(gw_logs | grep -c 'rules loading timed out')"
-  josh_timeout="$(gw_logs | grep -c 'josh unreachable (head).*timed out')"
+  facet_engine_timeout="$(gw_logs | grep -c 'facet-engine unreachable (head).*timed out')"
   measure clients "$n"
   measure failed_reads "$fails"
   measure refused_rules_unavailable "$unavailable"
   measure log_rules_loading_timed_out "$lock"
-  measure log_josh_head_timed_out "$josh_timeout"
+  measure log_facet_engine_head_timed_out "$facet_engine_timeout"
   [ "$unavailable" -eq 0 ] || fail_reason rules-unavailable-under-load \
-    "$unavailable of $n concurrent reads refused with 'access rules unavailable' ($lock rules loading timeouts, $josh_timeout josh head timeouts in the log)"
+    "$unavailable of $n concurrent reads refused with 'access rules unavailable' ($lock rules loading timeouts, $facet_engine_timeout facet-engine head timeouts in the log)"
   [ "$fails" -eq "$unavailable" ] || fail_reason read-failed "$((fails - unavailable)) of $n reads failed for another reason"
 }
 
@@ -744,7 +744,7 @@ ld_K1() {
 # ---------------------------------------------------------------------------------------------
 # L1 — Cost independent of history length (non-regression: held on Dec 11).
 # Theoretical risk: `moves_at` (server/crates/core/src/acl_store.rs) walks the history of each new
-# head down to the oldest rights state, 500 commits per josh request.
+# head down to the oldest rights state, 500 commits per facet-engine request.
 # Dec 11: from 47 to 1000 commits since putting into service, ls-remote stayed at 2.1-2.2 s and
 # incremental fetch at 3.2-3.4 s.
 # Requirement "History length": no-op command cost and upstream operations do not grow with the
@@ -818,7 +818,7 @@ ld_M1() {
 
 # ---------------------------------------------------------------------------------------------
 # N1 — Cold start on a big repository (non-regression: held on Dec 11).
-# Dec 11: new instance ready ~1 min 40 s after a restart (josh downloads the whole repository);
+# Dec 11: new instance ready ~1 min 40 s after a restart (facet-engine downloads the whole repository);
 # clone of the largest view (lt-l, 36 folders, 1016 MiB) in 44 s cold, 41 s warm.
 # Requirement "Cold start": a fresh instance answers /ready 200 by itself and serves a first full
 # clone; clone of a ~22-folder view < 2 min in front of GitHub (large profile).
@@ -850,7 +850,6 @@ ld_N1() {
 }
 
 # ---------------------------------------------------------------------------------------------
-# R2 — Managed Josh reads stay on the local reference repository. Head checks may still use the
 # upstream relay, but no upstream fetch operation or meaningful upload-pack payload is generated.
 ld_R2() {
   setup_test aio || return

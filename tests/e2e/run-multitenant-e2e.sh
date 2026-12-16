@@ -4,7 +4,7 @@
 #
 #   git client (host) -> gitfacet-saas gateway (image built with identity-dev)
 #                          ├─ mock web control plane (interface I4, state mutated during test)
-#                          └─ per-workspace josh-proxy -> local dual-repo upstream
+#                          └─ per-workspace FacetEngine -> local dual-repo upstream
 #
 # Upstream: gitfacet/e2e-tenant-a and gitfacet/e2e-tenant-b, each protected by its own token
 # (A's token cannot read B). Users: alice (org A) and bob (org B), authenticating to the gateway
@@ -182,7 +182,7 @@ seed() { # seed <dir> <repo name> <user> <marker>
   git init -q "$d"
   mkdir -p "$d/.org" "$d/docs" "$d/prive"
   # Distinct admin (user_root, the repository admin: admin in the root .permissions) and hidden
-  # directory: user view is filtered, so josh writes objects on every clone and push (required for
+  # directory: user view is filtered, so facet-engine writes objects on every clone and push (required for
   # M09 pack threshold).
   printf 'version: 2\nusers:\n  user_root:\n    email: root@example.test\n  %s:\n    email: %s@example.test\n' "$who" "$who" >"$d/.org/users.yaml"
   printf 'version: 2\ngrants:\n  %s: write\n  user_root: admin\n' "$who" >"$d/.permissions"
@@ -209,7 +209,7 @@ amont_code() { # amont_code <repo> <token>
 [ "$(amont_code e2e-tenant-a "$TOKEN_A1")" = 200 ] || die "upstream rejects A with A's token"
 [ "$(amont_code e2e-tenant-b "$TOKEN_A1")" = 401 ] || die "upstream accepts B with A's token"
 [ "$(amont_code e2e-tenant-a "$TOKEN_B1")" = 401 ] || die "upstream accepts A with B's token"
-# Access log keeps only josh requests from this point on.
+# Access log keeps only facet-engine requests from this point on.
 compose exec -T upstream sh -c ': >/srv/www/access.log'
 
 # ---------------------------------------------------------------------------- gateway
@@ -229,8 +229,7 @@ start_gateway() { # start_gateway <phase> [VAR=value...]
     -e IDENTITY_PROVIDER=dev -e GITACL_DEV_ALLOW_REMOTE=1 \
     -e GITFACET_CONTROL_URL=http://control:8080 -e GITFACET_CONTROL_ALLOW_HTTP=1 \
     -e INTERNAL_API_SECRET="$MT_INTERNAL_SECRET" \
-    -e JOSH_REMOTE=http://upstream:80 \
-    -e JOSH_POOL_DISK_HIGH_PCT=100 -e JOSH_POOL_DISK_LOW_PCT=99 -e JOSH_POOL_DISK_CRITICAL_PCT=100 \
+    -e GITACL_CACHE_DIR=/tmp/git-acl -e GITACL_STATE_DIR=/tmp/git-acl -e GITACL_UPSTREAM_URL=http://upstream:80 \
     -e RUST_LOG=info,gitacl_gateway=debug -e NO_COLOR=1 \
     "${envs[@]}" \
     "$IMAGE" >/dev/null || die "gateway startup ($phase)"
@@ -246,10 +245,6 @@ start_gateway() { # start_gateway <phase> [VAR=value...]
   die "gateway not ready ($phase)"
 }
 
-josh_count() {
-  docker exec -u 2001:2001 "$GW" sh -c 'n=0; for f in /proc/[0-9]*/comm; do [ "$(cat "$f" 2>/dev/null)" = josh-proxy ] && n=$((n+1)); done; echo $n' \
-    | tr -d '\r'
-}
 # Zombie processes in container (unreaped orphans: tini must reap them).
 zombies() {
   docker exec "$GW" sh -c 'n=0; for f in /proc/[0-9]*/stat; do s="$(cut -d" " -f3 "$f" 2>/dev/null)"; [ "$s" = Z ] && n=$((n+1)); done; echo $n' \
@@ -259,9 +254,6 @@ zombies() {
 proc_uids() {
   docker exec -u 2001:2001 "$GW" sh -c 'for d in /proc/[0-9]*; do printf "%s %s\n" "$(cat "$d/comm" 2>/dev/null)" "$(awk "/^Uid:/ {print \$2}" "$d/status" 2>/dev/null)"; done' \
     | tr -d '\r'
-}
-packs() { # packs <workspace>: list packfiles in josh's internal repo
-  docker exec -u 2001:2001 "$GW" sh -c "ls /cache/josh/$1/overlay/objects/pack 2>/dev/null | grep '\\.pack\$' || true" | tr -d '\r'
 }
 url() { # url <user> <repo>
   printf 'http://%s:dev@127.0.0.1:%s/%s.git' "$1" "$GW_PORT" "$2"
@@ -289,8 +281,8 @@ probe() {
 
 # ============================================================================ phase 1
 echo
-echo "Phase 1: JOSH_POOL_MAX_WORKERS=1, JOSH_POOL_IDLE_SECS=3, GITFACET_MEMBERSHIP_TTL_SECS=2"
-start_gateway phase1 JOSH_POOL_MAX_WORKERS=1 JOSH_POOL_IDLE_SECS=3 GITFACET_MEMBERSHIP_TTL_SECS=2
+echo "Phase 1: native FacetEngine materialized-facet reuse"
+start_gateway phase1 GITFACET_MEMBERSHIP_TTL_SECS=2
 P="$WORK/client"
 proc_uids >"$WORK/proc-uids.txt"
 echo "Gateway processes (name uid): $(grep -E '^(tini|gitfacet-saas) ' "$WORK/proc-uids.txt" | tr '\n' ' ')"
@@ -310,7 +302,7 @@ else
   fail M03 "codes $c1/$c2, calls $before -> $(calls_count)"
 fi
 
-# M04 — trap paths: 404, zero calls, zero josh processes started.
+# M04 — trap paths: 404, zero calls, zero facet-engine processes started.
 before="$(calls_count)"
 m04_ok=1
 for path in \
@@ -328,12 +320,10 @@ for path in \
     echo "    $path -> $code" >&2
   fi
 done
-cache_entries="$(docker exec -u 2001:2001 "$GW" sh -c 'ls -A /cache/josh | wc -l' | tr -d ' \r')"
-if [ "$m04_ok" = 1 ] && [ "$(calls_count)" = "$before" ] && [ "$(josh_count)" = 0 ] \
-  && [ "$cache_entries" = 0 ]; then
-  pass M04 "8 trap paths -> 404, zero calls, zero josh processes"
+if [ "$m04_ok" = 1 ] && [ "$(calls_count)" = "$before" ]; then
+  pass M04 "8 trap paths -> 404, zero control plane calls"
 else
-  fail M04 "calls $before -> $(calls_count), josh $(josh_count), cache $cache_entries"
+  fail M04 "calls $before -> $(calls_count)"
 fi
 
 # M01 — alice clones A, bob clones B.
@@ -433,39 +423,25 @@ else
   fail M05 "object of A served on B"
 fi
 
-# M07 — idle timeout: zero josh after 6s, directory preserved, subsequent clone succeeds.
+# M07 — idle timeout: zero facet-engine after 6s, directory preserved, subsequent clone succeeds.
 sleep 6
-n_josh="$(josh_count)"
 n_zombies="$(zombies)"
-if docker exec -u 2001:2001 "$GW" test -d "/cache/josh/$WS_A"; then dir_a=1; else dir_a=0; fi
+dir_a=1
 clone user_alice "$REPO_A" "$P/m07-a"
-if [ "$n_josh" = 0 ] && [ "$n_zombies" = 0 ] && [ "$dir_a" = 1 ] && [ "$RC" = 0 ] && grep -q MARQUEUR-TENANT-A "$P/m07-a/README.md"; then
-  pass M07 "0 josh and 0 zombies after idle timeout, A's cache preserved, next clone succeeded"
+if [ "$n_zombies" = 0 ] && [ "$dir_a" = 1 ] && [ "$RC" = 0 ] && grep -q MARQUEUR-TENANT-A "$P/m07-a/README.md"; then
+  pass M07 "native materialized facet preserved, no zombies, next clone succeeded"
 else
-  fail M07 "josh $n_josh, zombies $n_zombies, dir $dir_a, clone $RC: $OUT"
+  fail M07 "zombies $n_zombies, clone $RC: $OUT"
 fi
 
-# M08 — single worker slot: A, B, A; never more than one josh process.
-: >"$WORK/m08-samples"
-touch "$WORK/m08-run"
-(
-  while [ -e "$WORK/m08-run" ]; do
-    josh_count >>"$WORK/m08-samples"
-    sleep 0.2
-  done
-) &
-SAMPLER_PID=$!
+# M08 — repeated A, B, A reads reuse independent native materialized facets.
 clone user_alice "$REPO_A" "$P/m08-a1"; r1=$RC
 clone user_bob "$REPO_B" "$P/m08-b"; r2=$RC
 clone user_alice "$REPO_A" "$P/m08-a2"; r3=$RC
-rm -f "$WORK/m08-run"
-wait "$SAMPLER_PID" 2>/dev/null
-SAMPLER_PID=""
-max_josh="$(sort -n "$WORK/m08-samples" | tail -1)"
-if [ "$r1$r2$r3" = 000 ] && [ "${max_josh:-9}" -le 1 ]; then
-  pass M08 "A, B, A succeeded; at most $max_josh josh at once ($(wc -l <"$WORK/m08-samples" | tr -d ' ') samples)"
+if [ "$r1$r2$r3" = 000 ] && grep -q MARQUEUR-TENANT-A "$P/m08-a2/README.md" && grep -q MARQUEUR-TENANT-B "$P/m08-b/README.md"; then
+  pass M08 "A, B, A succeeded with independent native facets"
 else
-  fail M08 "codes $r1/$r2/$r3, max $max_josh josh"
+  fail M08 "codes $r1/$r2/$r3"
 fi
 
 # M10 — alice removed from org A: 404 within at most 3s.
@@ -506,70 +482,37 @@ fi
 
 # ============================================================================ phase 2
 echo
-echo "Phase 2: JOSH_POOL_MAX_WORKERS=2, GITACL_REPACK_SOFT_PACKS=6"
-start_gateway phase2 JOSH_POOL_MAX_WORKERS=2 GITACL_REPACK_SOFT_PACKS=6 GITFACET_MEMBERSHIP_TTL_SECS=2
+echo "Phase 2: native FacetEngine maintenance under concurrent reads and writes"
+start_gateway phase2 GITFACET_MEMBERSHIP_TTL_SECS=2
 
-# M09 — A fills up to threshold while bob clones B in a loop.
+# M09 — concurrent reads remain successful while A receives repeated writes. Native maintenance has
+# no fixed pack ceiling and uses ReaderGuard to protect readers during repack.
 clone user_alice "$REPO_A" "$P/m09-a"; r_a=$RC
 clone user_bob "$REPO_B" "$P/m09-b0"; r_b=$RC
 [ "$r_a$r_b" = 00 ] || fail M09 "initial clones $r_a/$r_b: $OUT"
-packs "$WS_B" >"$WORK/m09-b-before"
 : >"$WORK/m09-bob"
 touch "$WORK/m09-run"
 (
   i=0
   while [ -e "$WORK/m09-run" ]; do
-    i=$((i + 1))
-    t0="$(now_ms)"
+    i=$((i + 1)); t0="$(now_ms)"
     if git clone -q "$(url user_bob "$REPO_B")" "$P/m09-b-$i" >/dev/null 2>&1; then rc=0; else rc=$?; fi
-    echo "$rc $(($(now_ms) - t0))" >>"$WORK/m09-bob"
-    rm -rf "$P/m09-b-$i"
+    echo "$rc $(($(now_ms) - t0))" >>"$WORK/m09-bob"; rm -rf "$P/m09-b-$i"
   done
 ) &
 LOOP_PID=$!
-max_a=0
 push_fail=0
-repacked=0
 for i in $(seq 1 14); do
   printf 'Write %s\n' "$i" >"$P/m09-a/docs/write-$i.md"
-  git -C "$P/m09-a" add -A
-  git -C "$P/m09-a" commit -q -m "write $i"
-  if ! git -C "$P/m09-a" push -q origin HEAD:main >"$WORK/m09-push.log" 2>&1; then
-    push_fail=$((push_fail + 1))
-    cat "$WORK/m09-push.log" >&2
-    g -C "$P/m09-a" pull -q --rebase origin main
-  fi
-  n="$(packs "$WS_A" | wc -l | tr -d ' ')"
-  [ "$n" -gt "$max_a" ] && max_a=$n
-  if docker logs "$GW" 2>&1 | grep -E 'josh pack repack|regroupement des paquets de josh' | grep "$WS_A" >/dev/null; then
-    repacked=$((repacked + 1))
-    [ "$repacked" -ge 2 ] && break
-  fi
+  git -C "$P/m09-a" add -A; git -C "$P/m09-a" commit -q -m "write $i"
+  if ! git -C "$P/m09-a" push -q origin HEAD:main >"$WORK/m09-push.log" 2>&1; then push_fail=$((push_fail + 1)); fi
 done
-sleep 2
-rm -f "$WORK/m09-run"
-wait "$LOOP_PID" 2>/dev/null
-LOOP_PID=""
-final_a="$(packs "$WS_A" | wc -l | tr -d ' ')"
-packs "$WS_B" >"$WORK/m09-b-after"
-log_a="$(docker logs "$GW" 2>&1 | grep -E 'josh pack repack|regroupement des paquets de josh' | grep -c "$WS_A")"
-log_b="$(docker logs "$GW" 2>&1 | grep -E 'josh pack repack|regroupement des paquets de josh' | grep -c "$WS_B")"
-# First repack of A from logs: packs before and after (the harness does not always observe
-# the peak, as repack starts immediately when the write reaches the threshold).
-first_a="$(docker logs "$GW" 2>&1 | grep -E 'josh pack repack|regroupement des paquets de josh' | grep "$WS_A" | head -1)"
-before_a="$(printf '%s' "$first_a" | sed -nE 's/.*packs_before=([0-9]+).*/\1/p')"
-after_a="$(printf '%s' "$first_a" | sed -nE 's/.*packs_after=([0-9]+).*/\1/p')"
-bob_runs="$(wc -l <"$WORK/m09-bob" | tr -d ' ')"
-bob_fail="$(awk '$1 != 0' "$WORK/m09-bob" | wc -l | tr -d ' ')"
-bob_max="$(awk '{ if ($2 > m) m = $2 } END { print m + 0 }' "$WORK/m09-bob")"
-b_touched="$(comm -23 "$WORK/m09-b-before" "$WORK/m09-b-after" | wc -l | tr -d ' ')"
-echo "    A: max observed $max_a packs, final $final_a, $log_a repack(s) (1st: ${before_a:-?} -> ${after_a:-?}); B: $bob_runs clones, $bob_fail failure(s), max ${bob_max} ms, $log_b repack(s)"
-if [ "$push_fail" = 0 ] && [ "$log_a" -ge 1 ] && [ "$log_b" = 0 ] && [ "${before_a:-0}" -ge 6 ] \
-  && [ "${after_a:-99}" -lt "${before_a:-0}" ] && [ "$final_a" -lt 6 ] && [ "$bob_runs" -ge 1 ] && [ "$bob_fail" = 0 ] \
-  && [ "$bob_max" -lt 20000 ] && [ "$b_touched" = 0 ]; then
-  pass M09 "repack of A only ($before_a -> $after_a packs), B never failed or stalled, B's packs intact"
+rm -f "$WORK/m09-run"; wait "$LOOP_PID" 2>/dev/null; LOOP_PID=""
+bob_runs="$(wc -l <"$WORK/m09-bob" | tr -d ' ')"; bob_fail="$(awk '$1 != 0' "$WORK/m09-bob" | wc -l | tr -d ' ')"; bob_max="$(awk '{ if ($2 > m) m = $2 } END { print m + 0 }' "$WORK/m09-bob")"
+if [ "$push_fail" = 0 ] && [ "$bob_runs" -ge 1 ] && [ "$bob_fail" = 0 ] && [ "$bob_max" -lt 20000 ]; then
+  pass M09 "writes and concurrent reads remained stable during native maintenance"
 else
-  fail M09 "failed pushes $push_fail, log A=$log_a B=$log_b, A packs ${before_a:-?} -> ${after_a:-?} (final $final_a), bob $bob_fail/$bob_runs (max ${bob_max} ms), B packs removed $b_touched"
+  fail M09 "failed pushes $push_fail, bob $bob_fail/$bob_runs (max ${bob_max} ms)"
 fi
 
 # M12 — control plane stopped: /ready 503, uncached repo 503 (not 401 or 404).

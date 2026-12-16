@@ -1,7 +1,2 @@
-# Override used only by explorations.sh: publishes josh on 127.0.0.1 (Docker-assigned
-# port) to query it directly from the host. The standard harness (run.sh) does not use
-# it: josh is only reachable through the gateway there.
-services:
-  josh:
-    ports:
-      - "127.0.0.1::8000"
+# Override reserved for exploration-specific settings.
+services: {}

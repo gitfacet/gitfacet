@@ -170,13 +170,13 @@ PY
 sc_T_DOS_08() {
   sec_gateway dos08 GITACL_UPSTREAM_TIMEOUT_SECS=5 || { ko "dos08 gateway"; return; }
   local gw out t; gw="http://127.0.0.1:$(cat "$WORK/port-dos08")"
-  compose pause josh >/dev/null 2>&1
+  compose pause upstream >/dev/null 2>&1
   out="$(curl -s -o /dev/null -m 30 -w '%{http_code} %{time_total}' -u alice:alice \
     "$gw/private/depot.git/info/refs?service=git-upload-pack")"
-  compose unpause josh >/dev/null 2>&1
+  compose unpause upstream >/dev/null 2>&1
   t="${out##* }"; t="${t%%.*}"
-  case "${out%% *}" in 502|503) ok ;; *) ko "paused josh: status ${out%% *} (expected 502/503)" ;; esac
-  if [ "${t:-99}" -lt 10 ]; then ok; else ko "paused josh: response in ${t}s (expected < 10s)"; fi
+  case "${out%% *}" in 502|503) ok ;; *) ko "paused facet-engine: status ${out%% *} (expected 502/503)" ;; esac
+  if [ "${t:-99}" -lt 10 ]; then ok; else ko "paused facet-engine: response in ${t}s (expected < 10s)"; fi
   local i c=""
   for i in $(seq 1 40); do
     c="$(curl -s -o /dev/null -m 10 -w '%{http_code}' -u alice:alice "$gw/private/depot.git/info/refs?service=git-upload-pack")"
@@ -187,10 +187,10 @@ sc_T_DOS_08() {
 }
 sc_T_DOS_09() {
   rm -f "$WORK/relay-port"; : >"$WORK/relay.log"
-  python3 "$SEC_DIR/relay.py" "$JOSH" "$WORK/relay-port" "$WORK/relay.log" 2>"$WORK/relay.err" &
+  python3 "$SEC_DIR/relay.py" "$FACET_ENGINE" "$WORK/relay-port" "$WORK/relay.log" 2>"$WORK/relay.err" &
   echo "$!" >"$WORK/pid-relay"
   local i; for i in $(seq 1 50); do [ -s "$WORK/relay-port" ] && break; sleep 0.1; done
-  sec_gateway dos09 GITACL_JOSH_URL="http://127.0.0.1:$(cat "$WORK/relay-port")" || { ko "dos09 gateway"; return; }
+  sec_gateway dos09 GITACL_CACHE_DIR=/tmp/git-acl GITACL_STATE_DIR=/tmp/git-acl GITACL_UPSTREAM_URL="http://127.0.0.1:$(cat "$WORK/relay-port")" || { ko "dos09 gateway"; return; }
   local gw t0 dt n; gw="http://127.0.0.1:$(cat "$WORK/port-dos09")"
   sleep 6 # expire cache populated during startup probe
   : >"$WORK/relay.log"
@@ -200,7 +200,7 @@ sc_T_DOS_09() {
   dt=$(($(now_ms) - t0))
   n="$(grep -c 'graphql' "$WORK/relay.log")"
   if [ "$dt" -le 5000 ]; then ok; else ko "500 /ready in ${dt} ms (target <= 5s)"; fi
-  if [ "$n" -le 3 ]; then ok; else ko "500 /ready: $n josh reads (expected <= 3)"; fi
+  if [ "$n" -le 3 ]; then ok; else ko "500 /ready: $n facet-engine reads (expected <= 3)"; fi
   sec_stop dos09; sec_stop relay
 }
 sc_T_DOS_10() {

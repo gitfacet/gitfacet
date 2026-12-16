@@ -26,9 +26,7 @@ upstream_port() {
   compose port upstream 80 | sed -nE 's/.*:([0-9]+)$/\1/p'
 }
 
-josh_port() {
-  compose port josh 8000 | sed -nE 's/.*:([0-9]+)$/\1/p'
-}
+facet_engine_port() { upstream_port; }
 
 reset_repo() {
   setup_demo || die "upstream reset failed"
@@ -36,21 +34,22 @@ reset_repo() {
 
 up() {
   ensure_demo_bundle || die "unable to prepare demo bundle"
-  COMPOSE_PROGRESS=plain BUILDKIT_PROGRESS=plain compose up -d --build upstream josh || die "Docker startup failed"
+  COMPOSE_PROGRESS=plain BUILDKIT_PROGRESS=plain compose up -d --build upstream || die "Docker startup failed"
   reset_repo
   local port jport
   port=$(upstream_port)
-  jport=$(josh_port)
+  jport=$(upstream_port)
   [[ -n "$port" ]] || die "upstream port not found"
-  [[ -n "$jport" ]] || die "josh port not found"
+  [[ -n "$jport" ]] || die "facet-engine port not found"
   echo "UPSTREAM_PROVIDER=http-token"
   echo "UPSTREAM_REPO_URL=http://127.0.0.1:$port/private/depot.git"
   echo "UPSTREAM_TOKEN=jeton-de-service-amont"
-  echo "JOSH_URL=http://127.0.0.1:$jport"
+  echo "FACET_ENGINE_URL=http://127.0.0.1:$jport"
   echo "IDENTITY_PROVIDER=dev"
   echo "REPO_NAME=depot"
-  echo "GITACL_JOSH_URL=http://127.0.0.1:$jport"
-  echo "JOSH_REMOTE=http://127.0.0.1:$port"
+  echo "GITACL_CACHE_DIR=/tmp/git-acl"
+  echo "GITACL_STATE_DIR=/tmp/git-acl"
+  echo "GITACL_UPSTREAM_URL=http://127.0.0.1:$port"
   echo "GITACL_REPO=private/depot"
   echo "UPSTREAM_BACKEND=local-git"
   echo "GITACL_UPSTREAM_USER=svc"
@@ -104,7 +103,7 @@ start_proxy_command() {
   local command=$1
   local port=$2
   local upstream_url="http://127.0.0.1:$(upstream_port)/private/depot.git"
-  local josh_url="http://127.0.0.1:$(josh_port)"
+  local facet_engine_url="http://127.0.0.1:$(upstream_port)"
   mkdir -p "$E2E_WORK"
   : >"$LOGFILE"
   PORT="$port" \
@@ -112,7 +111,7 @@ start_proxy_command() {
   UPSTREAM_PROVIDER=http-token \
   UPSTREAM_REPO_URL="$upstream_url" \
   UPSTREAM_TOKEN=jeton-de-service-amont \
-  JOSH_URL="$josh_url" \
+  FACET_ENGINE_URL="$facet_engine_url" \
   REPO_NAME=depot \
   sh -c "$command" >"$LOGFILE" 2>&1 &
   echo $! >"$PIDFILE"
@@ -123,10 +122,10 @@ start_proxy_command() {
 }
 
 start_rust_gateway() {
-  local port=$1 josh_port_num upstream_port_num
-  josh_port_num=$(josh_port) || die "josh port not found"
+  local port=$1 facet_engine_port_num upstream_port_num
+  facet_engine_port_num=$(upstream_port) || die "upstream port not found"
   upstream_port_num=$(upstream_port) || die "upstream port not found"
-  local josh_url="http://127.0.0.1:${josh_port_num}"
+  local facet_engine_url="http://127.0.0.1:${facet_engine_port_num}"
   local upstream_url="http://127.0.0.1:${upstream_port_num}"
   local state_dir="$E2E_WORK/gateway-state"
   command -v cargo >/dev/null 2>&1 || die "cargo not found (install Rust or add ~/.cargo/bin to PATH)"
@@ -137,8 +136,9 @@ start_rust_gateway() {
   IDENTITY_PROVIDER=dev \
   UPSTREAM_BACKEND=local-git \
   GITACL_LISTEN="127.0.0.1:$port" \
-  GITACL_JOSH_URL="$josh_url" \
-  JOSH_REMOTE="$upstream_url" \
+  GITACL_CACHE_DIR=/tmp/git-acl \
+  GITACL_STATE_DIR=/tmp/git-acl \
+  GITACL_UPSTREAM_URL="$upstream_url" \
   GITACL_REPO="private/depot" \
   GITACL_BRANCH="main" \
   GITACL_STATE_DIR="$state_dir" \

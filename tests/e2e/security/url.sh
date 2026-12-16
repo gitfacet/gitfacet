@@ -3,13 +3,13 @@
 
 UPLOAD_Q="service=git-upload-pack"
 
-# josh_logs: josh logs since the watermark.
-josh_log_mark() { JOSH_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; }
-josh_logs() { compose logs --no-color --since "$JOSH_SINCE" josh 2>/dev/null; }
+# facet_engine_logs: facet-engine logs since the watermark.
+facet_engine_log_mark() { FACET_ENGINE_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; }
+facet_engine_logs() { compose logs --no-color --since "$FACET_ENGINE_SINCE" passerelle 2>/dev/null; }
 
 sc_T_URL_01() {
   local p logs
-  josh_log_mark
+  facet_engine_log_mark
   for p in "/private/depot.git%2finfo/refs?$UPLOAD_Q" "/private%2fdepot.git/info/refs?$UPLOAD_Q" \
     "/private/depot.git/%2e%2e/other.git/info/refs?$UPLOAD_Q" "/private/depot.git/./info/refs?$UPLOAD_Q" \
     "//private/depot.git/info/refs?$UPLOAD_Q" "/private/depot.git/info/refs/?$UPLOAD_Q" \
@@ -20,10 +20,10 @@ sc_T_URL_01() {
   sleep 1
   # Captured output, not a pipe: with pipefail, `grep -q` exiting on the first match would turn a
   # smuggled URL into "not seen". Unreadable logs prove nothing either.
-  if ! logs="$(josh_logs)"; then
-    ko "josh logs unreadable"
+  if ! logs="$(facet_engine_logs)"; then
+    ko "facet-engine logs unreadable"
   elif grep -a -F -q -e "other.git" -e "%2f" -e "PRIVATE" <<<"$logs"; then
-    ko "josh received a smuggled URL"
+    ko "facet-engine received a smuggled URL"
   else ok; fi
 }
 sc_T_URL_02() {

@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # Core E2E suite (tests/e2e/SCENARIOS.md): git client -> Rust gateway (IDENTITY_PROVIDER=dev,
-# run on host) -> hardened josh-proxy (Docker) -> local upstream Git server (Docker).
+# run on host) -> hardened FacetEngine (Docker) -> local upstream Git server (Docker).
 # Dual oracle: client side (exit code, refusal line, received files & objects) and upstream side
 # (HEAD, branches, linear history, contents, hidden trees unchanged).
 # Compatible with bash 3.2 (macOS).
@@ -42,11 +42,11 @@ compose() {
     --env-file "$PHASE0_DIR/versions.env" --env-file "$E2E_DIR/versions.env" \
     -f "$E2E_DIR/compose.yaml" -f "$E2E_DIR/compose.dev.yaml" "$@"
 }
-josh_port() { compose port josh 8000 | sed -nE 's/.*:([0-9]+)$/\1/p'; }
+
 upstream_port() { compose port upstream 80 | sed -nE 's/.*:([0-9]+)$/\1/p'; }
 
 # ---------------------------------------------------------------------------
-# Upstream (direct access, bypassing josh: simulates "a commit written upstream").
+# Upstream (direct access, bypassing facet-engine: simulates "a commit written upstream").
 # ---------------------------------------------------------------------------
 up_exec() { compose exec -T -u lighttpd upstream "$@"; }
 up_git() { up_exec git -C "$REPO_PATH" "$@"; }
@@ -129,20 +129,20 @@ reset_depot() {
   up_exec sh -c "cat >/tmp/seed.bundle && git -C $REPO_PATH fetch -q /tmp/seed.bundle '+main:refs/heads/main' && rm -f /tmp/seed.bundle" <"$bundle"
   BASE="$(up_head)"
   snap_trees
-  josh_repack
+  facet_engine_maintenance
 }
-# josh-proxy r26.08.28 stops reading its repo past 32 packfiles ("The slotmap turned out to be
 # too small with 32 entries"); its built-in maintenance (--gc) is too infrequent for a suite that
 # writes dozens of times per minute. Between scenarios we repack its packs, keeping unreferenced
-# objects (-k) because josh caches filtered trees not pointed to by any ref.
-josh_repack() {
-  local d n
-  for d in overlay mirror; do
-    n="$(compose exec -T josh sh -c "ls /data/git/$d/objects/pack 2>/dev/null | grep -c '\.pack$'" | tr -d '\r')"
-    if [ "${n:-0}" -gt 8 ]; then
-      compose exec -T -u git josh git -C "/data/git/$d" repack -a -d -k -q >/dev/null 2>&1 \
-        || compose exec -T josh git -C "/data/git/$d" repack -a -d -k -q >/dev/null 2>&1
-    fi
+# objects (-k) because facet-engine caches filtered trees not pointed to by any ref.
+facet_engine_maintenance() {
+  # Native FacetEngine keeps materialized repositories under each gateway state directory.
+  # ReaderGuard permits a full `repack -Adl` while readers are active, with no pack ceiling.
+  local state repo
+  for state in "$WORK"/state-*; do
+    [ -d "$state" ] || continue
+    while IFS= read -r repo; do
+      git -C "$repo" repack -Adl -q >/dev/null 2>&1 || true
+    done < <(find "$state" -type d -name '*.git' 2>/dev/null)
   done
 }
 
@@ -153,19 +153,18 @@ free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",
 # Host processes (gateways, pause relay) are also listed in $WORK/host.pids, so that run-core.sh
 # can stop those of a parallel worker killed before its own clean-up (core_down) could run.
 GW_PIDS=""
-# start_gateway <name> <josh url> [extra env vars...]: port in GW_STARTED_PORT. Never call it in a
+# start_gateway <name> <facet-engine url> [extra env vars...]: port in GW_STARTED_PORT. Never call it in a
 # command substitution: the gateway's PID would be added to GW_PIDS in that subshell only, so
 # core_down would not stop it and it would outlive the suite.
 GW_STARTED_PORT=""
 start_gateway() {
-  local name="$1" josh="$2" port state
+  local name="$1" upstream_url="$2" port state
   GW_STARTED_PORT=""
   shift 2
   port="$(free_port)"; state="$WORK/state-$name"
   rm -rf "$state"; mkdir -p "$state"
-  env IDENTITY_PROVIDER=dev UPSTREAM_BACKEND=local-git GITACL_LISTEN="127.0.0.1:$port" GITACL_JOSH_URL="$josh" \
-    JOSH_REMOTE="http://127.0.0.1:$(upstream_port)" \
-    GITACL_REPO=private/depot GITACL_STATE_DIR="$state" \
+  env IDENTITY_PROVIDER=dev UPSTREAM_BACKEND=local-git GITACL_LISTEN="127.0.0.1:$port" GITACL_CACHE_DIR=/tmp/git-acl GITACL_STATE_DIR=/tmp/git-acl GITACL_UPSTREAM_URL="$upstream_url" \
+        GITACL_REPO=private/depot GITACL_STATE_DIR="$state" \
     GITACL_UPSTREAM_USER=svc GITACL_UPSTREAM_TOKEN=jeton-de-service-amont \
     RUST_LOG="${RUST_LOG:-info}" NO_COLOR=1 "$@" \
     "$REPO_ROOT/server/target/debug/git-acl-gateway" >"$WORK/gateway-$name.log" 2>&1 &
@@ -192,15 +191,15 @@ core_up() {
   : >"$WORK/host.pids"
   echo "Building gateway…"
   (cd "$REPO_ROOT/server" && cargo build -q -p git-acl-gateway) || return 1
-  echo "Starting josh-proxy and upstream ($PROJECT)…"
-  compose up -d --build --quiet-pull upstream josh >"$WORK/compose-up.log" 2>&1 || {
+  echo "Starting FacetEngine and upstream ($PROJECT)…"
+  compose up -d --build --quiet-pull upstream >"$WORK/compose-up.log" 2>&1 || {
     cat "$WORK/compose-up.log" >&2; return 1; }
-  JOSH="http://127.0.0.1:$(josh_port)"
+  FACET_ENGINE="http://127.0.0.1:$(upstream_port)"
   seed_all
   reset_depot
-  start_gateway main "$JOSH" || return 1
+  start_gateway main "$FACET_ENGINE" || return 1
   GW_PORT="$GW_STARTED_PORT"
-  start_gateway small "$JOSH" GITACL_MAX_FILE_BYTES=1048576 || return 1
+  start_gateway small "$FACET_ENGINE" GITACL_MAX_FILE_BYTES=1048576 || return 1
   GW_SMALL_PORT="$GW_STARTED_PORT"
   URL="http://127.0.0.1:$GW_PORT/private/depot.git"
   URL_SMALL="http://127.0.0.1:$GW_SMALL_PORT/private/depot.git"
@@ -392,7 +391,7 @@ refusal_lines() { printf '%s\n' "$OUT" | grep -cE 'git-acl: (denied:|refusé :)'
 # rebase <identity> <dir>: git pull --rebase (conflicts resolved keeping local work).
 rebase() { gi "$1" "$2" pull -q --rebase -X theirs origin main; }
 
-# Pause relay in front of upstream (X15/X16) and gateway using it as JOSH_REMOTE.
+# Pause relay in front of upstream (X15/X16) and gateway using it as GITACL_UPSTREAM_URL.
 start_pause_gateway() {
   : >"$WORK/pause-hook"
   rm -f "$WORK/pause-port"
@@ -401,7 +400,7 @@ start_pause_gateway() {
   printf '%s\n' "$PAUSE_PID" >>"$WORK/host.pids"
   local i
   for i in $(seq 1 50); do [ -s "$WORK/pause-port" ] && break; sleep 0.1; done
-  start_gateway pause "$JOSH" JOSH_REMOTE="http://127.0.0.1:$(cat "$WORK/pause-port")" || return 1
+  start_gateway pause "$FACET_ENGINE" GITACL_UPSTREAM_URL="http://127.0.0.1:$(cat "$WORK/pause-port")" || return 1
   GW_PAUSE_PORT="$GW_STARTED_PORT"
   URL_PAUSE="http://127.0.0.1:$GW_PAUSE_PORT/private/depot.git"
 }

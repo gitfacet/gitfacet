@@ -34,7 +34,7 @@ must "bob: commit message touching only rh/ is absent" "" \
 obs "alice: mixed commit message (visible rh/ + hidden rh/direction/) kept as-is" "MSG-MIXTE-C2" \
   "$(list_markers "$WORK/v-alice" 'MSG-MIXTE-C2' | sed 's/ $//')"
 
-# Hidden object requested by SHA through the gateway (hardened josh).
+# Hidden object requested by SHA through the gateway (hardened facet-engine).
 SECRET="$(up_git rev-parse main:rh/direction/grille.md)"
 run git -C "$WORK/v-alice" fetch -q origin "$SECRET"
 must "alice: hidden blob requested by SHA through gateway -> refused" "refused" \

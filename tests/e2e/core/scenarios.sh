@@ -870,7 +870,7 @@ PY
   expect_out "X09 forged" "ng refs/heads/main"
   check "HEAD unchanged" test "$(up_head)" = "$BASE"
   only_main; trees_unchanged
-  check "no push option forwarded to josh" sh -c "! grep -q 'push-option\\|base=main' '$WORK/gateway-main.log'"
+  check "no push option forwarded to facet-engine" sh -c "! grep -q 'push-option\\|base=main' '$WORK/gateway-main.log'"
 }
 sc_X10() {
   clone bob b

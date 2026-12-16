@@ -120,7 +120,7 @@ ids_cycle() { # ids_cycle <n>: n identities, cycling over u01..uNN
 }
 
 # R0 — First read after deployment, then a full clone of one identity's view. Not a cold start:
-# Railway's health check already called /ready, which made josh fetch the repository and the
+# Railway's health check already called /ready, which made facet-engine fetch the repository and the
 # gateway read the rules at the tip. The cold start (restart, then first read) is N1 in
 # run-load.sh.
 rs_R0() {

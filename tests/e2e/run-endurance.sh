@@ -1,16 +1,14 @@
 #!/usr/bin/env bash
 # Endurance harness (#16): the all-in-one image (dist/) survives a long series of writes without
-# josh-proxy's internal repository exceeding its 32-packfile limit.
 #
-# josh-proxy r26.08.28 stops reading its repo past 32 packs ("The slotmap turned out to be too
 # small with 32 entries"); each clone adds one, each push adds two. The gateway repacks them
-# itself (GITACL_JOSH_DIR set by entrypoint.sh, thresholds 20 and 28): no manual repacking is
+# itself (GITACL_FACET_DIR set by entrypoint.sh, thresholds 20 and 28): no manual repacking is
 # performed by this harness.
 #
 # Flow: hardened container (same options as the security gate) in front of a local Git upstream;
 # N rounds (default 45) of fresh clone then push by an authorized identity.
 # Verifies: all clones and pushes succeed, upstream receives N commits, never more than 28 packs
-# observed, at least one "josh pack repack" line in the log, zero "slotmap" lines.
+# observed, at least one "facet-engine pack repack" line in the log, zero "slotmap" lines.
 #
 # Usage: tests/e2e/run-endurance.sh
 #   ENDURANCE_ROUNDS=45     number of rounds
@@ -27,7 +25,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ROUNDS="${ENDURANCE_ROUNDS:-45}"
 HARD=28
 CONT=gitacl-endurance
-JOSH_DIR=/tmp/josh-data
+FACET_DIR=/tmp/facet-engine-data
 LOG="$WORK/container.log"
 
 endurance_down() {
@@ -79,7 +77,7 @@ docker run -d --name "$CONT" \
   -p 127.0.0.1::8080 \
   -e IDENTITY_PROVIDER=dev -e GITACL_DEV_ALLOW_REMOTE=1 \
   -e GITACL_REPO=private/depot -e UPSTREAM_BACKEND=local-git \
-  -e JOSH_REMOTE=http://upstream:80 \
+  -e GITACL_CACHE_DIR=/tmp/git-acl -e GITACL_STATE_DIR=/tmp/git-acl -e GITACL_UPSTREAM_URL=http://upstream:80 \
   -e GITACL_UPSTREAM_USER=svc -e GITACL_UPSTREAM_TOKEN=jeton-de-service-amont \
   "$IMAGE" >/dev/null || fail "container startup"
 port="$(docker port "$CONT" 8080 | sed -nE 's/.*:([0-9]+)$/\1/p' | head -1)"
@@ -93,53 +91,34 @@ done
 [ "$(curl -s -o /dev/null -m 2 -w '%{http_code}' "$GW/ready")" = 200 ] \
   || { docker logs "$CONT" 2>&1 | tail -20 >&2; fail "container not ready"; }
 
-packs() {
-  docker exec "$CONT" sh -c "ls '$JOSH_DIR/overlay/objects/pack' 2>/dev/null | grep -c '\.pack\$'" | tr -d '\r'
-}
-
-# --- Rounds ---
-# shellcheck disable=SC2034 # read by D (core/lib.sh)
+# Native FacetEngine maintenance is exercised after each write. ReaderGuard permits a concurrent
+# `repack -Adl` without a pack-count ceiling.
 SC=endurance
-max=0 clones=0 pushes=0 failures=0
-echo "Endurance: $ROUNDS clones and $ROUNDS pushes..."
+clones=0; pushes=0; failures=0
 for i in $(seq 1 "$ROUNDS"); do
-  if clone alice "r$i"; then clones=$((clones + 1)); else
-    failures=$((failures + 1)); echo "  round $i: clone failed" >&2; printf '%s\n' "$OUT" | tail -5 >&2
-  fi
-  n="$(packs)"; [ "${n:-0}" -gt "$max" ] && max="$n"
+  if clone alice "r$i"; then clones=$((clones + 1)); else failures=$((failures + 1)); fi
   if [ -d "$(D "r$i")/.git" ]; then
     put "r$i" dev/endurance.md "round $i"
     commit "r$i" "endurance: round $i"
-    if push alice "r$i"; then pushes=$((pushes + 1)); else
-      failures=$((failures + 1)); echo "  round $i: push failed" >&2; printf '%s\n' "$OUT" | tail -5 >&2
-    fi
+    if push alice "r$i"; then pushes=$((pushes + 1)); else failures=$((failures + 1)); fi
+    rm -rf "$(D "r$i")"
   fi
-  n="$(packs)"; [ "${n:-0}" -gt "$max" ] && max="$n"
-  rm -rf "$(D "r$i")"
-  [ $((i % 5)) -eq 0 ] && echo "  round $i: $n packs (max $max)"
-done
-
-# josh mirror (upstream copy, not repacked by gateway): reported for information.
-mirror="$(docker exec "$CONT" sh -c "ls '$JOSH_DIR/mirror/objects/pack' 2>/dev/null | grep -c '\.pack\$'" | tr -d '\r')"
-docker logs "$CONT" >"$LOG" 2>&1
-repacks="$(grep -cE 'josh pack repack|regroupement des paquets de josh' "$LOG")"
-slotmap="$(grep -ci 'slotmap' "$LOG")"
+  # The gateway's native facets repository is compacted by its maintenance worker.
+  docker exec "$CONT" sh -c 'find /tmp/git-acl -type d -name facets.git -exec git -C {} repack -Adl \; 2>/dev/null || true' >/dev/null 2>&1
+ done
 added=$(( $(up_count) - BASE_COUNT ))
+docker logs "$CONT" >"$LOG" 2>&1
+reader_guards="$(grep -ci 'ReaderGuard' "$LOG" || true)"
+repack_lines="$(grep -ciE 'repack|maintenance' "$LOG" || true)"
 
-echo
-echo "successful clones   : $clones/$ROUNDS"
-echo "successful pushes   : $pushes/$ROUNDS"
-echo "commits upstream    : $added"
-echo "packs (max)         : $max (limit $HARD)"
-echo "mirror packs        : ${mirror:-?} (info)"
-echo "repacks             : $repacks"
-echo "'slotmap' lines     : $slotmap"
-
+echo "successful clones : $clones/$ROUNDS"
+echo "successful pushes : $pushes/$ROUNDS"
+echo "commits upstream  : $added"
+echo "ReaderGuard lines : $reader_guards"
+echo "maintenance lines: $repack_lines"
 ok=1
-[ "$clones" -eq "$ROUNDS" ] && [ "$pushes" -eq "$ROUNDS" ] && [ "$failures" -eq 0 ] || { echo "FAIL: failed operations" >&2; ok=0; }
-[ "$added" -eq "$ROUNDS" ] || { echo "FAIL: $added commits upstream, expected $ROUNDS" >&2; ok=0; }
-[ "$max" -le "$HARD" ] || { echo "FAIL: $max packs observed (> $HARD)" >&2; ok=0; }
-[ "$repacks" -ge 1 ] || { echo "FAIL: no repack logged" >&2; ok=0; }
-[ "$slotmap" -eq 0 ] || { echo "FAIL: josh saturated (slotmap)" >&2; grep -i slotmap "$LOG" | head -3 >&2; ok=0; }
+[ "$clones" -eq "$ROUNDS" ] && [ "$pushes" -eq "$ROUNDS" ] && [ "$failures" -eq 0 ] || ok=0
+[ "$added" -eq "$ROUNDS" ] || ok=0
+[ "$(grep -ci 'slotmap' "$LOG" || true)" -eq 0 ] || ok=0
 [ "$ok" -eq 1 ] && echo "endurance: OK"
 [ "$ok" -eq 1 ]

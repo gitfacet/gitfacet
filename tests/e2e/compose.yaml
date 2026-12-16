@@ -1,12 +1,11 @@
-# End-to-end harness: git client -> Rust gateway (server/) -> hardened josh-proxy -> upstream.
+# End-to-end harness: git client -> Rust gateway (server/) -> upstream.
 # Launched by lib/e2e.sh with:
 #   docker compose -p gitacl-e2e --env-file ../phase0/versions.env --env-file versions.env
 # Identity: simulated OpenID Connect provider (idp service, tokens minted by lib/e2e.sh).
-# Only the gateways publish a port (127.0.0.1, Docker-assigned): josh-proxy and upstream
-# are only reachable on the project's internal network.
+# Only the gateway publishes a port (127.0.0.1, Docker-assigned). The upstream is reachable
+# only on the project's internal network.
 name: gitacl-e2e
 
-x-josh-image: &josh-image joshproject/josh-proxy:${JOSH_TAG}@${JOSH_DIGEST}
 x-passerelle: &passerelle
   build:
     context: ../../server
@@ -34,23 +33,6 @@ services:
         APK_LIGHTTPD: ${APK_LIGHTTPD}
     # Project-scoped image: another harness rebuilding it won't recreate our upstream.
     image: ${GITACL_E2E_PROJECT:-gitacl-e2e}-upstream:local
-
-  # Hardened josh-proxy, same settings as tests/phase0 (see its compose.yaml) and the
-  # server/ guide; the gateway verifies this hardening on startup.
-  josh:
-    image: *josh-image
-    environment:
-      JOSH_REMOTE: http://upstream:80
-      JOSH_HTTP_PORT: "8000"
-      GIT_CONFIG_COUNT: "3"
-      GIT_CONFIG_KEY_0: uploadpack.allowAnySHA1InWant
-      GIT_CONFIG_VALUE_0: "false"
-      GIT_CONFIG_KEY_1: uploadpack.allowReachableSHA1InWant
-      GIT_CONFIG_VALUE_1: "false"
-      GIT_CONFIG_KEY_2: uploadpack.allowTipSHA1InWant
-      GIT_CONFIG_VALUE_2: "false"
-    depends_on:
-      - upstream
 
   # Simulated identity provider: lighttpd over HTTPS serves the discovery document and
   # public keys written by idp_files (lib/e2e.sh). Same image as upstream.
@@ -80,7 +62,9 @@ services:
       SSL_CERT_FILE: /idp/tls/ca.pem
       GITACL_REPO: private/depot
       UPSTREAM_BACKEND: local-git
-      GITACL_JOSH_URL: http://josh:8000
+      GITACL_UPSTREAM_URL: http://upstream:80
+      GITACL_CACHE_DIR: /tmp/git-acl
+      GITACL_STATE_DIR: /tmp/git-acl
       GITACL_UPSTREAM_USER: svc
       GITACL_UPSTREAM_TOKEN: jeton-de-service-amont
       # PUBLIC_URL required in OIDC mode (SEC-13); address as seen from the harness network.
@@ -94,41 +78,4 @@ services:
     ports:
       - "127.0.0.1::8080"
     depends_on:
-      - josh
-      - idp
-
-  # Comparison only (scenario 09): same gateway in front of stock josh-proxy without the
-  # three hardening settings. It must refuse to start (exit code 2) once the repo exists.
-  josh-vanilla:
-    image: *josh-image
-    environment:
-      JOSH_REMOTE: http://upstream:80
-      JOSH_HTTP_PORT: "8000"
-    depends_on:
-      - upstream
-  passerelle-vanilla:
-    <<: *passerelle
-    environment:
-      IDENTITY_PROVIDER: oidc
-      OIDC_ISSUER: https://idp:8443
-      OIDC_AUDIENCES: gitacl-web
-      ORG_DOMAIN: acme.test
-      SSL_CERT_FILE: /idp/tls/ca.pem
-      GITACL_REPO: private/depot
-      UPSTREAM_BACKEND: local-git
-      GITACL_JOSH_URL: http://josh-vanilla:8000
-      GITACL_UPSTREAM_USER: svc
-      GITACL_UPSTREAM_TOKEN: jeton-de-service-amont
-      # PUBLIC_URL required in OIDC mode (SEC-13); address as seen from the harness network.
-      PUBLIC_URL: http://passerelle:8080
-      # Containerized gateway: allow non-loopback bind if a scenario switches it to
-      # IDENTITY_PROVIDER=dev (SEC-19).
-      GITACL_DEV_ALLOW_REMOTE: "1"
-      # Plain filter is only logged at debug level (SEC-25); read by last_filter.
-      RUST_LOG: info,gitacl_gateway=debug
-      NO_COLOR: "1"
-    ports:
-      - "127.0.0.1::8080"
-    depends_on:
-      - josh-vanilla
       - idp
