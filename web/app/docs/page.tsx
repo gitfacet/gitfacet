@@ -112,7 +112,7 @@ export default function DocsPage() {
             workspace&apos;s connector address and the steps for each assistant. Access is checked again on every call, so removing a person
             from the workspace takes effect immediately.
           </p>
-          <Note>Repository content is data for Claude to inspect. The connector never accepts writes and never changes your Git host.</Note>
+          <Note>Repository content is data for Claude to inspect. The connector never accepts writes and never changes anything on your Git host.</Note>
           <p>
             The connector exposes <Code>search</Code>, <Code>fetch</Code>, <Code>list_repositories</Code> and <Code>list_files</Code>. Search
             ranks pages by relevance across every repository you can read. Results come from the latest <Code>main</Code> commit and follow
