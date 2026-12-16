@@ -711,7 +711,7 @@
   font-weight: var(--weight-bold);
   cursor: pointer;
 }
-.gf-billing button[aria-checked="true"] { background: var(--color-text); color: var(--color-on-ink); }
+.gf-billing button[aria-pressed="true"] { background: var(--color-text); color: var(--color-on-ink); }
 .gf-billing-save {
   padding: 0 var(--space-2);
   border-radius: var(--radius);
@@ -719,7 +719,7 @@
   color: var(--color-auth-text);
   font-size: var(--text-xs);
 }
-.gf-billing button[aria-checked="true"] .gf-billing-save { background: var(--color-auth); color: var(--color-on-ink); }
+.gf-billing button[aria-pressed="true"] .gf-billing-save { background: var(--color-auth); color: var(--color-on-ink); }
 
 .gf-plans { display: grid; gap: var(--space-6); margin: 0; padding: 0; list-style: none; }
 @media (min-width: 52rem) { .gf-plans { grid-template-columns: repeat(3, minmax(0, 1fr)); } }

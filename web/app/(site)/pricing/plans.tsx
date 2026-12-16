@@ -55,9 +55,10 @@ export function PlanCards({ currency }: { currency: Currency }) {
   const discount = yearlyDiscount(currency);
   return (
     <>
-      <div className="gf-billing" role="radiogroup" aria-label="Billing period">
+      {/* Two toggle buttons (aria-pressed): plain buttons, so Tab and Enter/Space work as they are. */}
+      <div className="gf-billing" role="group" aria-label="Billing period">
         {(["monthly", "yearly"] as const).map((b) => (
-          <button key={b} type="button" role="radio" aria-checked={billing === b} onClick={() => setBilling(b)}>
+          <button key={b} type="button" aria-pressed={billing === b} onClick={() => setBilling(b)}>
             {b === "monthly" ? "Monthly" : "Yearly"}
             {b === "yearly" && <span className="gf-billing-save">Save {discount}%</span>}
           </button>
