@@ -105,26 +105,30 @@ const UNASSIGNED = "mch_assigned-on-commit";
 
 const ROOT_PERMISSIONS = ".permissions";
 
-/** The names a change makes repository admins. */
-function newAdmins(change: DirectoryChange): string[] {
-  if (change.action === "add_users") return change.admin ? change.people.map((p) => p.name) : [];
-  if (change.action === "add_user" || change.action === "add_member") return change.admin ? [change.name] : [];
+/** The root grants a change adds: what each person added gets on the root folder. */
+function newGrants(change: DirectoryChange): DesiredGrant[] {
+  if (change.action === "add_users") return change.access === "none" ? [] : change.people.map((p) => ({ principal: p.name, role: change.access as DesiredGrant["role"] }));
+  if (change.action === "add_user" || change.action === "add_member") return change.access === "none" ? [] : [{ principal: change.name, role: change.access }];
   return [];
 }
 
 /**
- * The root `.permissions` with `admin` granted to `names`: that grant is what makes someone a
- * repository admin, for the gateway (server/crates/acl) as for the app.
+ * The root `.permissions` with `added` granted, keeping every other grant. `admin` there is what makes
+ * someone a repository admin, for the gateway (server/crates/acl) as for the app.
  */
-export function grantRootAdmin(text: string | null, names: string[]): string {
+export function grantRoot(text: string | null, added: DesiredGrant[]): string {
   const blocked = blockedReason(text);
   if (blocked) throw new IdentityError("invalid", blocked);
   const current = parseDocument(text ?? "").toJS() as { inherit?: boolean; grants?: Record<string, DesiredGrant["role"]> | null } | null;
+  const names = added.map((g) => g.principal);
   const grants = Object.entries(current?.grants ?? {})
     .filter(([principal]) => !names.includes(principal))
     .map(([principal, role]) => ({ principal, role }));
-  return renderPermissions(text, { inherit: current?.inherit !== false, grants: [...grants, ...names.map((principal) => ({ principal, role: "admin" as const }))] }, true);
+  return renderPermissions(text, { inherit: current?.inherit !== false, grants: [...grants, ...added] }, true);
 }
+
+/** The root `.permissions` with `admin` granted to `names`. */
+export const grantRootAdmin = (text: string | null, names: string[]) => grantRoot(text, names.map((principal) => ({ principal, role: "admin" as const })));
 
 /** The root `.permissions` at a head, `null` without one. */
 const rootAt = (deps: Pick<IdentityDeps, "readText">, sha: string, model: RepoModel) => (model.perms[""] ? deps.readText(sha, ROOT_PERMISSIONS) : Promise.resolve(null));
@@ -132,8 +136,8 @@ const rootAt = (deps: Pick<IdentityDeps, "readText">, sha: string, model: RepoMo
 /** A change to the directory, plus the root `admin` grant when it makes repository admins. */
 function editFor(dir: DirectoryFile | null, change: DirectoryChange, root: string | null): IdentityEdit {
   const edit = applyChange(dir, change);
-  const admins = newAdmins(change);
-  return admins.length ? { ...edit, files: [...edit.files, { path: ROOT_PERMISSIONS, text: grantRootAdmin(root, admins) }] } : edit;
+  const grants = newGrants(change);
+  return grants.length ? { ...edit, files: [...edit.files, { path: ROOT_PERMISSIONS, text: grantRoot(root, grants) }] } : edit;
 }
 
 /** What a person reviews for a change to the directory (and the root rules, for an admin). */
@@ -156,7 +160,7 @@ export async function previewIdentityChange(deps: IdentityReadDeps, req: { chang
     const head = await deps.loadHead();
     const who = mayEditDirectory(head.model, req.caller);
     if (!who.ok) return who;
-    const [dir, root] = await Promise.all([directoryAt(deps, head.sha, head.model), newAdmins(req.change).length ? rootAt(deps, head.sha, head.model) : null]);
+    const [dir, root] = await Promise.all([directoryAt(deps, head.sha, head.model), newGrants(req.change).length ? rootAt(deps, head.sha, head.model) : null]);
     const { changes, message } = planChange(dir, req.change, root);
     return { ok: true, preview: commitPreview(changes, message) };
   } catch (err) {
@@ -193,7 +197,7 @@ export async function saveIdentityChange(
         if (plan.digest !== req.change.digest) throw new IdentityError("changed", CHANGED_MESSAGE);
         edit = plan.edit;
       } else {
-        const root = newAdmins(req.change).length ? await rootAt(deps, head.sha, head.model) : null;
+        const root = newGrants(req.change).length ? await rootAt(deps, head.sha, head.model) : null;
         if (req.digest !== undefined) {
           const { changes, message } = planChange(dir, req.change, root);
           if (digestOf(changes, message) !== req.digest) throw new IdentityError("changed", CHANGED_MESSAGE);

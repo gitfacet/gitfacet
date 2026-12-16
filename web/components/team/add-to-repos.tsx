@@ -6,18 +6,34 @@ import { Check, Plus } from "lucide-react";
 import { ReviewCommit, type Commit } from "@/components/commit-dialog";
 import { Button } from "@/components/ui/button";
 import { suggestName } from "@/lib/people";
+import type { RootAccess } from "@/lib/identities";
 import { identitiesUrl, inputClass } from "./identity-changes";
 import type { PanelRepo } from "./identities-panel";
 
-/** A repository to add people to, and whether as repository admins. */
-export type RepoPick = { id: string; admin: boolean };
+/** A repository to add people to, and what they get on its root folder. */
+export type RepoPick = { id: string; access: RootAccess };
+
+/** Folder roles keep their usual labels (format-permissions spec); "none" depends on what @all gets. */
+const ACCESS_LABEL: Record<Exclude<RootAccess, "none">, string> = { read: "Can view", write: "Can edit", admin: "Full access (admin)" };
+const noneLabel = (repo: PanelRepo) => (repo.newcomerSees === false ? "No access" : "What everyone gets");
+
+/** Picking a repository starts with access to something: nothing more where @all already gives some. */
+export const defaultAccess = (repo: PanelRepo): RootAccess => (repo.newcomerSees === false ? "read" : "none");
+
+/** " with edit access", for a line of text. */
+function accessText(access: RootAccess): string {
+  return access === "admin" ? " as admin" : access === "write" ? " with edit access" : access === "read" ? " with view access" : "";
+}
 
 /** Someone just invited, and the repositories picked for them. */
 export type Invitee = { email: string; picks: RepoPick[] };
 
 /** What someone added to `repo` will see there once they sign in. */
-function outlook(repo: PanelRepo, admin: boolean): string {
-  if (admin) return "Full access from the root folder down (not inside folders that don't inherit), and can add people.";
+export function outlook(repo: PanelRepo, access: RootAccess): string {
+  const closed = "except folders that don't inherit";
+  if (access === "admin") return `Reads, edits and manages access from the root folder down, ${closed}, and can add people.`;
+  if (access === "write") return `Reads and edits from the root folder down, ${closed}.`;
+  if (access === "read") return `Reads from the root folder down, ${closed}.`;
   if (repo.newcomerSees === false) return "Sees nothing until a rule grants them access: @all has no rights here.";
   return "Sees what @all can see.";
 }
@@ -26,12 +42,24 @@ function outlook(repo: PanelRepo, admin: boolean): string {
 export function describePicks(picks: RepoPick[], repos: PanelRepo[]): string {
   const named = repos.flatMap((r) => {
     const pick = picks.find((p) => p.id === r.id);
-    return pick ? [`${r.name}${pick.admin ? " (admin)" : ""}`] : [];
+    return pick ? [`${r.name}${pick.access === "none" ? "" : ` (${(pick.access === "admin" ? "admin" : ACCESS_LABEL[pick.access]).toLowerCase()})`}`] : [];
   });
   return named.length ? named.join(", ") : "no repository";
 }
 
-/** One checkbox per repository, and an Admin box once it is picked. */
+/** What someone added to `repo` gets on its root folder. */
+export function AccessSelect({ repo, value, onChange }: { repo: PanelRepo; value: RootAccess; onChange: (access: RootAccess) => void }) {
+  return (
+    <select aria-label={`Access to ${repo.name}`} value={value} onChange={(e) => onChange(e.target.value as RootAccess)} className="h-7 rounded-md border bg-background px-2 text-xs">
+      <option value="none">{noneLabel(repo)}</option>
+      <option value="read">{ACCESS_LABEL.read}</option>
+      <option value="write">{ACCESS_LABEL.write}</option>
+      <option value="admin">{ACCESS_LABEL.admin}</option>
+    </select>
+  );
+}
+
+/** One checkbox per repository, and what they get on its root folder once it is picked. */
 export function RepoPicker({ repos, picked, onChange }: { repos: PanelRepo[]; picked: RepoPick[]; onChange: (picked: RepoPick[]) => void }) {
   const set = (id: string, pick: RepoPick | null) => onChange(pick ? [...picked.filter((p) => p.id !== id), pick] : picked.filter((p) => p.id !== id));
   return (
@@ -42,17 +70,12 @@ export function RepoPicker({ repos, picked, onChange }: { repos: PanelRepo[]; pi
           <li key={r.id} className="space-y-0.5">
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
               <label className="flex min-w-0 items-center gap-2 font-mono text-xs">
-                <input type="checkbox" checked={!!pick} onChange={(e) => set(r.id, e.target.checked ? { id: r.id, admin: false } : null)} />
+                <input type="checkbox" checked={!!pick} onChange={(e) => set(r.id, e.target.checked ? { id: r.id, access: defaultAccess(r) } : null)} />
                 <span className="truncate">{r.name}</span>
               </label>
-              {pick && (
-                <label className="flex items-center gap-2 text-xs">
-                  <input type="checkbox" checked={pick.admin} onChange={(e) => set(r.id, { id: r.id, admin: e.target.checked })} />
-                  Admin
-                </label>
-              )}
+              {pick && <AccessSelect repo={r} value={pick.access} onChange={(access) => set(r.id, { id: r.id, access })} />}
             </div>
-            {pick && <p className="pl-6 text-xs text-muted-foreground">{outlook(r, pick.admin)}</p>}
+            {pick && <p className="pl-6 text-xs text-muted-foreground">{outlook(r, pick.access)}</p>}
           </li>
         );
       })}
@@ -60,14 +83,14 @@ export function RepoPicker({ repos, picked, onChange }: { repos: PanelRepo[]; pi
   );
 }
 
-/** One commit: these people, added to this repository, as admins or not. */
-type Group = { key: string; repo: PanelRepo; admin: boolean; emails: string[] };
+/** One commit: these people, added to this repository, with the same access. */
+type Group = { key: string; repo: PanelRepo; access: RootAccess; emails: string[] };
 
 function groupsOf(people: Invitee[], repos: PanelRepo[]): Group[] {
   return repos.flatMap((repo) =>
-    [true, false].flatMap((admin) => {
-      const emails = people.filter((p) => p.picks.some((k) => k.id === repo.id && k.admin === admin)).map((p) => p.email);
-      return emails.length ? [{ key: `${repo.id}:${admin}`, repo, admin, emails }] : [];
+    (["admin", "write", "read", "none"] as RootAccess[]).flatMap((access) => {
+      const emails = people.filter((p) => p.picks.some((k) => k.id === repo.id && k.access === access)).map((p) => p.email);
+      return emails.length ? [{ key: `${repo.id}:${access}`, repo, access, emails }] : [];
     }),
   );
 }
@@ -134,7 +157,7 @@ export function AddToRepos({ people, repos, onClose }: { people: Invitee[]; repo
             <li key={g.key} className={`flex flex-wrap items-center gap-1 ${done ? "text-emerald-700 dark:text-emerald-400" : "text-muted-foreground"}`}>
               {done && <Check className="size-3" />}
               {done ? "Added" : "To add:"} {who(g.emails)} to <span className="font-mono">{g.repo.name}</span>
-              {g.admin ? " as admin" : ""}
+              {accessText(g.access)}
               {done && (
                 <a href={done.commit.commitUrl} target="_blank" rel="noreferrer" className="font-mono underline">
                   {done.commit.commitSha.slice(0, 7)}
@@ -161,12 +184,12 @@ export function AddToRepos({ people, repos, onClose }: { people: Invitee[]; repo
           title={
             <>
               Add {who(current.emails)} to <span className="font-mono">{current.repo.name}</span>
-              {current.admin ? " as admin" : ""}
+              {accessText(current.access)}
             </>
           }
           note={queue.length > 1 ? `Then ${queue.length - 1} more ${queue.length === 2 ? "commit" : "commits"}` : undefined}
           url={identitiesUrl(current.repo.id)}
-          body={{ action: "add_users", people: current.emails.map((email) => ({ name: nameOf(email), email })), admin: current.admin }}
+          body={{ action: "add_users", people: current.emails.map((email) => ({ name: nameOf(email), email })), access: current.access }}
           onClose={() => setQueue([])}
           onCommitted={(commit) => {
             setAdded([...added, { key: current.key, commit }]);

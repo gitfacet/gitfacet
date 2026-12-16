@@ -501,7 +501,7 @@ export function planJoinFiles(input: {
 }): { files: BootstrapChange[]; preview: BootstrapFile[]; diff: FileDiff[] } {
   const iss = normalizeIssuer(input.issuerUrl);
   const { files } = applyChange(input.directory, {
-    action: "add_member", name: input.username, admin: false, sub: input.identity.sub, ...(iss ? { iss } : {}), email: identityEmails(input.identity)[0],
+    action: "add_member", name: input.username, access: "none", sub: input.identity.sub, ...(iss ? { iss } : {}), email: identityEmails(input.identity)[0],
   });
   const blocked = blockedReason(input.permissionsText);
   if (blocked) throw new EditError("unsupported", blocked);

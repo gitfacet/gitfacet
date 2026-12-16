@@ -75,9 +75,9 @@ test("suggested names are valid and free", () => {
 });
 
 test("only a member of the workspace can be added, with their own account and verified email", () => {
-  const req = { action: "add_member" as const, name: "marie", userId: "user_m", admin: false };
+  const req = { action: "add_member" as const, name: "marie", userId: "user_m", access: "none" };
   assert.equal(memberChange(req, [member("user_e", null)], ISS), null);
-  assert.deepEqual(memberChange(req, [member("user_m", "Marie@acme.test")], ISS), { action: "add_member", name: "marie", admin: false, sub: "user_m", iss: ISS, email: "marie@acme.test" });
+  assert.deepEqual(memberChange(req, [member("user_m", "Marie@acme.test")], ISS), { action: "add_member", name: "marie", access: "none", sub: "user_m", iss: ISS, email: "marie@acme.test" });
   assert.equal("email" in memberChange(req, [member("user_m", "marie@acme.test", false)], ISS)!, false);
 });
 

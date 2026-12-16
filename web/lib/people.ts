@@ -104,7 +104,7 @@ export function memberChange(req: Extract<IdentityRequest, { action: "add_member
   return {
     action: "add_member",
     name: req.name,
-    admin: req.admin,
+    access: req.access,
     sub: m.userId,
     ...(issuer ? { iss: issuer } : {}),
     ...(m.email && m.emailVerified ? { email: m.email.toLowerCase() } : {}),

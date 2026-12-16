@@ -44,7 +44,7 @@ function accessOf(rows: Row[], i: number): { role: Role; picks: RepoPick[] } {
 
 /**
  * Invites people to the workspace, one row each: their workspace role, and the repositories to add
- * them to (those the reader is an admin of), as admins or not. A row can take the access of the row
+ * them to (those the reader is an admin of), with what they get on each root folder. A row can take the access of the row
  * above. Each repository then takes one reviewed commit.
  */
 export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {

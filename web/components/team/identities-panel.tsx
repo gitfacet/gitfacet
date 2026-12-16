@@ -7,7 +7,9 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { suggestName, type LinkState, type PersonRow } from "@/lib/people";
 import { identitiesUrl, inputClass, useLanded } from "./identity-changes";
+import { AccessSelect, defaultAccess, outlook } from "./add-to-repos";
 import { Person } from "./person";
+import type { RootAccess } from "@/lib/identities";
 import { RemovalDialog } from "./removal-dialog";
 
 const STATE: Record<LinkState, string> = { linked: "", email: "Recognized by email", waiting: "Waiting for first sign-in" };
@@ -199,17 +201,9 @@ function RepoCell({
   );
 }
 
-function AdminCheckbox({ checked, onChange }: { checked: boolean; onChange: (v: boolean) => void }) {
-  return (
-    <label className="flex items-center gap-2 text-xs text-muted-foreground">
-      <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} /> Admin (Full access to the root folder, can add people)
-    </label>
-  );
-}
-
 function AddPerson({ who, repo, onClose, onCommitted }: { who: NonNullable<ReturnType<typeof addable>>; repo: PanelRepo; onClose: () => void; onCommitted: (commit: Commit) => void }) {
   const [name, setName] = useState(() => suggestName(who, repo.takenNames));
-  const [admin, setAdmin] = useState(false);
+  const [access, setAccess] = useState<RootAccess>(() => defaultAccess(repo));
   return (
     <ReviewCommit
       title={
@@ -218,7 +212,7 @@ function AddPerson({ who, repo, onClose, onCommitted }: { who: NonNullable<Retur
         </>
       }
       url={identitiesUrl(repo.id)}
-      body={{ ...who.request, name, admin }}
+      body={{ ...who.request, name, access }}
       onClose={onClose}
       onCommitted={onCommitted}
     >
@@ -226,7 +220,13 @@ function AddPerson({ who, repo, onClose, onCommitted }: { who: NonNullable<Retur
         <span className="text-xs text-muted-foreground">Name in the repository</span>
         <input autoFocus required value={name} onChange={(e) => setName(e.target.value.toLowerCase())} className={`${inputClass} w-full font-mono`} />
       </label>
-      <AdminCheckbox checked={admin} onChange={setAdmin} />
+      <div className="space-y-1">
+        <label className="flex items-center gap-2 text-xs text-muted-foreground">
+          Access to the root folder
+          <AccessSelect repo={repo} value={access} onChange={setAccess} />
+        </label>
+        <p className="text-xs text-muted-foreground">{outlook(repo, access)}</p>
+      </div>
     </ReviewCommit>
   );
 }
