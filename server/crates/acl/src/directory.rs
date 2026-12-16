@@ -204,24 +204,16 @@ mod tests {
     /// account gets the entry bound to its own subject or exact email, never the other's.
     #[test]
     fn a_shared_derived_name_never_shares_rights() {
-        let dir = "version: 3\nidentities:\n  asauvage2-qa:\n    admin: true\n    iss: https://auth.acme.test\n    sub: user_qa\n    email: asauvage2+qa@gmail.com\n  a-b:\n    email: a-b@other.test\n";
+        let dir = "version: 3\nidentities:\n  jdoe2-qa:\n    admin: true\n    iss: https://auth.acme.test\n    sub: user_qa\n    email: jdoe2+qa@example.com\n  a-b:\n    email: a-b@other.test\n";
         let a = Acl::from_files(vec![(".org/identities.yaml", dir)]).unwrap();
         assert_eq!(
-            a.resolve_person(who(
-                "user_qa",
-                Some("asauvage2+qa@gmail.com"),
-                "asauvage2-qa"
-            )),
-            Ok(Person::Bound("asauvage2-qa".into()))
+            a.resolve_person(who("user_qa", Some("jdoe2+qa@example.com"), "jdoe2-qa")),
+            Ok(Person::Bound("jdoe2-qa".into()))
         );
         // Another account deriving the same name: refused, even with a similar address.
         assert_eq!(
-            a.resolve_person(who(
-                "user_other",
-                Some("asauvage2-qa@gmail.com"),
-                "asauvage2-qa"
-            )),
-            Err(DirectoryError::NameTaken("asauvage2-qa".into()))
+            a.resolve_person(who("user_other", Some("jdoe2-qa@example.com"), "jdoe2-qa")),
+            Err(DirectoryError::NameTaken("jdoe2-qa".into()))
         );
         // `a+b@other.test` derives `a-b` but is not the pending `a-b@other.test`.
         assert_eq!(
@@ -234,12 +226,8 @@ mod tests {
         );
         // Same local part at another domain: a different person, refused.
         assert_eq!(
-            a.resolve_person(who(
-                "user_x",
-                Some("asauvage2+qa@other.test"),
-                "asauvage2-qa"
-            )),
-            Err(DirectoryError::NameTaken("asauvage2-qa".into()))
+            a.resolve_person(who("user_x", Some("jdoe2+qa@other.test"), "jdoe2-qa")),
+            Err(DirectoryError::NameTaken("jdoe2-qa".into()))
         );
     }
 

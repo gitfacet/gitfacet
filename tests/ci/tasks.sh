@@ -375,8 +375,10 @@ task_sbom() {
 # lock (target/debug/.cargo-lock, flock), so it never reads a directory that server-rust or
 # cli-rust is writing; a copy taken before their build is only older, and cargo's fingerprints
 # rebuild what changed.
+# compute runs it as `public_verify … || rc=$?`, where bash ignores `set -e`: the verification's
+# status must be returned explicitly, or a failed check passes once the clean-up succeeds.
 public_verify() {
-  local exp=$1 tgt=$2 c
+  local exp=$1 tgt=$2 c rc=0
   rm -rf "$tgt"
   for c in server cli; do
     mkdir -p "$tgt/$c"
@@ -390,8 +392,9 @@ public_verify() {
   done
   echo "export build directory seeded: $(du -sh "$tgt" | cut -f1), $(df -h "$tgt" | awk 'NR == 2 {print $4}') free"
   PUBLIC_EXPORT_IMAGE=gitfacet-server-public:ci VERIFY_PUBLIC_TARGET_DIR="$tgt" \
-    bash tests/ci/verify-public-export.sh "$exp"
+    bash tests/ci/verify-public-export.sh "$exp" || rc=$?
   rm -rf "$tgt"
+  return "$rc"
 }
 
 task_public-export() {
