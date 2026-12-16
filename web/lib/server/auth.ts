@@ -153,6 +153,19 @@ export async function sendEnrollmentEmail(to: string, link: string, inviter: { n
   );
 }
 
+/** Organization metadata as an object: Better Auth passes it parsed, the column stores JSON text. */
+function metadataObject(raw: unknown): Record<string, unknown> {
+  if (typeof raw === "string") {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+    } catch {
+      return {};
+    }
+  }
+  return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+}
+
 function plugins() {
   const list = [
     organization({
@@ -163,7 +176,7 @@ function plugins() {
       organizationHooks: {
         async beforeCreateOrganization({ organization, user }) {
           // The enrollment marker is ours alone: never taken from the request.
-          const { [ENROLLMENT_METADATA_KEY]: _forged, ...metadata } = (organization.metadata ?? {}) as Record<string, unknown>;
+          const { [ENROLLMENT_METADATA_KEY]: _forged, ...metadata } = metadataObject(organization.metadata);
           if (await isPlatformAdminUser(user.id, user.emailVerified)) return { data: { ...organization, metadata } };
           // Two creations racing on one enrollment: only one claims it.
           const enrollmentId = user.emailVerified ? await claimEnrollment(user.email) : null;
@@ -172,21 +185,13 @@ function plugins() {
           return { data: { ...organization, metadata: { ...metadata, [ENROLLMENT_METADATA_KEY]: enrollmentId } } };
         },
         async afterCreateOrganization({ organization }) {
-          // Better Auth's adapter hands the metadata back parsed; accept the raw JSON text too.
-          const raw: unknown = organization.metadata;
-          let metadata: Record<string, unknown> | undefined;
-          try {
-            metadata = typeof raw === "string" ? JSON.parse(raw) : (raw as Record<string, unknown> | undefined);
-          } catch {
-            metadata = undefined;
-          }
-          const enrollmentId = metadata?.[ENROLLMENT_METADATA_KEY];
+          const enrollmentId = metadataObject(organization.metadata)[ENROLLMENT_METADATA_KEY];
           if (typeof enrollmentId === "string") await recordEnrolledWorkspace(enrollmentId, organization.id);
         },
         // An update replaces the metadata wholesale: keep the enrollment marker as it was stored.
         async beforeUpdateOrganization({ organization, member }) {
           if (!organization.metadata) return;
-          const { [ENROLLMENT_METADATA_KEY]: _forged, ...metadata } = organization.metadata as Record<string, unknown>;
+          const { [ENROLLMENT_METADATA_KEY]: _forged, ...metadata } = metadataObject(organization.metadata);
           const stored = await enrollmentOfWorkspace(member.organizationId);
           return { data: { ...organization, metadata: stored ? { ...metadata, [ENROLLMENT_METADATA_KEY]: stored } : metadata } };
         },
