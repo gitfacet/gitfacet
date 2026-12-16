@@ -17,7 +17,7 @@ export type Invitee = { email: string; picks: RepoPick[] };
 
 /** What someone added to `repo` will see there once they sign in. */
 function outlook(repo: PanelRepo, admin: boolean): string {
-  if (admin) return "Sees and changes everything, and can add people.";
+  if (admin) return "Full access from the root folder down (not inside folders that don't inherit), and can add people.";
   if (repo.newcomerSees === false) return "Sees nothing until a rule grants them access: @all has no rights here.";
   return "Sees what @all can see.";
 }

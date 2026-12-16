@@ -14,12 +14,15 @@ test("renderPermissions keeps comments and order, changes roles, adds and remove
       { principal: "carole", role: "read" },
     ],
   });
-  assert.equal(text, `version: 2\n# The dev team\ngrants:\n  "@dev": write # team\n  "alice": write\n  "carole": read\n`);
+  // Below the root, inherit is always written out (the gateway refuses a file without it).
+  assert.equal(text, `version: 2\ninherit: true\n# The dev team\ngrants:\n  "@dev": write # team\n  "alice": write\n  "carole": read\n`);
 });
 
 test("renderPermissions creates a file and writes inherit: false and an empty grants map", () => {
   assert.equal(renderPermissions(null, { inherit: false, grants: [] }), "version: 2\ninherit: false\ngrants: {}\n");
-  assert.equal(renderPermissions(null, { inherit: true, grants: [{ principal: "@all", role: "read" }] }), 'version: 2\ngrants:\n  "@all": read\n');
+  assert.equal(renderPermissions(null, { inherit: true, grants: [{ principal: "@all", role: "read" }] }), 'version: 2\ninherit: true\ngrants:\n  "@all": read\n');
+  // The root has nothing to inherit from: no key unless it was there.
+  assert.equal(renderPermissions(null, { inherit: true, grants: [{ principal: "@all", role: "read" }] }, true), 'version: 2\ngrants:\n  "@all": read\n');
 });
 
 test("renderPermissions removes keys without effect and refuses files:", () => {
@@ -32,8 +35,12 @@ test("renderPermissions removes keys without effect and refuses files:", () => {
 });
 
 test("renderPermissions reports no change", () => {
-  const old = 'version: 2\ngrants:\n  "@dev": write\n';
+  const old = 'version: 2\ninherit: true\ngrants:\n  "@dev": write\n';
   assert.throws(() => renderPermissions(old, { inherit: true, grants: [{ principal: "@dev", role: "write" }] }), /Nothing changed/);
+  const root = 'version: 2\ngrants:\n  "@dev": write\n';
+  assert.throws(() => renderPermissions(root, { inherit: true, grants: [{ principal: "@dev", role: "write" }] }, true), /Nothing changed/);
+  // A folder's file without the key gets it written: that is a change.
+  assert.match(renderPermissions(root, { inherit: true, grants: [{ principal: "@dev", role: "write" }] }), /^version: 2\ninherit: true\n/);
 });
 
 test("parseDesired validates principals and roles", () => {

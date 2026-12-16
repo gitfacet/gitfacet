@@ -1,9 +1,9 @@
 // Builds the model (tree + .permissions + .org/) from a list of paths
 // and a read function: GitHub in production, disk in tests.
 import type { Entry, PermFile, RepoModel } from "./acl.ts";
-import { parentDir } from "./acl.ts";
+import { parentDir, rootAdmins } from "./acl.ts";
 import { IDENTITIES_PATH, USERS_PATH } from "./identities.ts";
-import { parseAdmins, parseDirectory, parseList, parsePermissions } from "./parse.ts";
+import { parseDirectory, parseList, parsePermissions } from "./parse.ts";
 
 export async function buildModel(entries: Entry[], read: (path: string) => Promise<string>): Promise<RepoModel> {
   const all: Entry[] = [{ path: "", type: "dir" }, ...entries.filter((e) => e.path !== "")];
@@ -39,5 +39,6 @@ export async function buildModel(entries: Entry[], read: (path: string) => Promi
     groups[p.replace(/^\.org\/groups\//, "").replace(/\.ya?ml$/, "")] = parseList(groupTexts[i], "members");
   });
 
-  return { entries: all, perms, org: { admins: parseAdmins(usersText), groups, directory: parseDirectory(usersText), directoryPath } };
+  const directory = parseDirectory(usersText);
+  return { entries: all, perms, org: { admins: rootAdmins(perms[""], groups, directory), groups, directory, directoryPath } };
 }

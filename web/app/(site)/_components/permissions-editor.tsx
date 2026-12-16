@@ -36,7 +36,7 @@ const yamlKey = (principal: string) => (principal.startsWith("@") ? `"${principa
 function fileLines({ inherit, grants }: FolderRules): { id: string; text: string }[] {
   const granted = PRINCIPALS.filter((p) => grants[p]);
   return [
-    ...(inherit ? [] : [{ id: "inherit", text: "inherit: false" }]),
+    { id: "inherit", text: `inherit: ${inherit}` },
     { id: "grants", text: granted.length === 0 ? "grants: {}" : "grants:" },
     ...granted.map((p) => ({ id: p, text: `  ${yamlKey(p)}: ${grants[p]}` })),
   ];

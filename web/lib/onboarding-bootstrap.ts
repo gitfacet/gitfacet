@@ -1,5 +1,6 @@
 import { isMap, isScalar, isSeq, parseDocument, stringify, type YAMLMap } from "yaml";
 import { applyChange, FALLBACK_NAME, IDENTITIES_PATH, IDENTITIES_VERSION, IdentityError, MAX_NAME, NAME_RE, personIdFromEmail, SERVICE_PREFIX, USERS_PATH, type Identity } from "./identities.ts";
+import { grantRootAdmin } from "./identities-save.ts";
 import { blockedReason, classifyPushFailure, EditError, PUSH_FAILURE_TEXT, renderPermissions as editPermissions, type DesiredGrant, type PushFailure } from "./permissions-edit.ts";
 import { lineDiff, ownLinesDiff, type FileDiff } from "./line-diff.ts";
 
@@ -97,7 +98,7 @@ function readBoolean(map: YAMLMap, key: string, defaultValue = false): { ok: tru
 }
 
 /** Validates a directory document with the same rules as `server/crates/acl/src/parse.rs`. */
-function validDirectory(text: string, format: "identities" | "users"): { entries: Identity[]; admins: string[] } | null {
+function validDirectory(text: string, format: "identities" | "users"): { entries: Identity[] } | null {
   const doc = parseDocument(text, { uniqueKeys: true });
   if (doc.errors.length > 0 || !isMap(doc.contents)) return null;
 
@@ -198,7 +199,7 @@ function validDirectory(text: string, format: "identities" | "users"): { entries
     }
   }
 
-  return { entries, admins: entries.filter((e) => e.type === "user" && e.admin).map((e) => e.name) };
+  return { entries };
 }
 
 function matchDirectoryCaller(entries: Identity[], identity: BootstrapIdentity, issuerUrl?: string | null): Identity | null {
@@ -329,6 +330,11 @@ export function existingAclProblems(acl: ExistingRepoAcl): string[] {
       continue;
     }
     checkPermScope(doc.contents, file.path, "folder", validGroups, problems);
+    // Bootstrap adds the caller's admin grant to the root file: it must be one the app can rewrite.
+    if (file.path === ".permissions") {
+      const blocked = blockedReason(file.text);
+      if (blocked) problems.push(`${file.path}: ${blocked}`);
+    }
 
     if (doc.contents.has("files")) {
       const filesNode = doc.contents.get("files", true);
@@ -388,7 +394,8 @@ export function inspectRepoBootstrap(input: {
   }
   const matched = matchDirectoryCaller(parsed.entries, input.identity, input.issuerUrl);
   if (matched) {
-    return { status: "ready", memberName: matched.name, isAdmin: matched.admin, hasRootPermissions: null, directoryPath };
+    // Whether they administer it is said by the root .permissions, not read here.
+    return { status: "ready", memberName: matched.name, isAdmin: false, hasRootPermissions: null, directoryPath };
   }
   return { status: "needs_member", memberName: null, isAdmin: false, hasRootPermissions: null, directoryPath: null };
 }
@@ -407,12 +414,11 @@ export class BootstrapError extends Error {
 const FORBIDDEN_EXISTING_DIRECTORY = "This repository already has a GitFacet directory. Only a repository admin can add members; workspace roles never widen repository rights.";
 const UNVERIFIED = "Verify your own GitHub access to this repository first.";
 
-function renderIdentities(identity: BootstrapIdentity, issuerUrl: string, username: string, admin = true): string {
+function renderIdentities(identity: BootstrapIdentity, issuerUrl: string, username: string): string {
   const doc = parseDocument(`version: ${IDENTITIES_VERSION}\nidentities: {}\n`);
   const root = doc.contents as YAMLMap;
   root.set("version", IDENTITIES_VERSION);
   const value: Record<string, unknown> = {};
-  if (admin) value.admin = true;
   const normIss = normalizeIssuer(issuerUrl);
   if (normIss) value.iss = normIss;
   value.sub = identity.sub;
@@ -434,7 +440,7 @@ function selfValidateDirectory(text: string, identity: BootstrapIdentity, issuer
   const parsed = validDirectory(text, "identities");
   if (!parsed) throw new Error("Generated directory failed validation");
   const matched = matchDirectoryCaller(parsed.entries, identity, issuerUrl);
-  if (!matched || matched.name !== username || !parsed.admins.includes(username)) {
+  if (!matched || matched.name !== username) {
     throw new Error("Generated directory failed validation");
   }
 }
@@ -458,11 +464,17 @@ export function planBootstrapFiles(input: {
     throw new Error("Existing .permissions or .org/groups files conflict with single-user bootstrap.");
   }
 
-  const identities = renderIdentities(input.identity, input.issuerUrl, input.username, true);
+  const identities = renderIdentities(input.identity, input.issuerUrl, input.username);
   selfValidateDirectory(identities, input.identity, input.issuerUrl, input.username);
 
   const files: BootstrapFile[] = [{ path: IDENTITIES_PATH, text: identities }];
+  // Admin on the root folder is what makes them the repository admin.
   if (!input.hasPermissions) files.push({ path: ".permissions", text: renderPermissions(input.username) });
+  else {
+    const root = input.existingAcl?.permFiles.find((f) => f.path === ".permissions")?.text;
+    if (root === undefined) throw new Error("The root .permissions could not be read.");
+    files.push({ path: ".permissions", text: grantRootAdmin(root, [input.username]) });
+  }
   if (status === "empty_repo" || input.isEmptyRepo) files.push({ path: "README.md", text: "# Memory repository\n\nThis repository is ready for your team memory.\n" });
   return files;
 }
@@ -475,7 +487,8 @@ function renderEntry(name: string, value: unknown, key: "identities" | "grants")
 }
 
 /**
- * Adds the caller to an existing directory as a repository admin (`admin: true`), with admin on the root folder.
+ * Adds the caller to an existing directory with admin on the root folder, which makes them a
+ * repository admin.
  * Only for a caller whose own GitHub write access is proven: they could push this change to GitHub
  * themselves. `preview` holds only the lines about the caller, never what the files already contain.
  */
@@ -488,7 +501,7 @@ export function planJoinFiles(input: {
 }): { files: BootstrapChange[]; preview: BootstrapFile[]; diff: FileDiff[] } {
   const iss = normalizeIssuer(input.issuerUrl);
   const { files } = applyChange(input.directory, {
-    action: "add_member", name: input.username, admin: true, sub: input.identity.sub, ...(iss ? { iss } : {}), email: identityEmails(input.identity)[0],
+    action: "add_member", name: input.username, admin: false, sub: input.identity.sub, ...(iss ? { iss } : {}), email: identityEmails(input.identity)[0],
   });
   const blocked = blockedReason(input.permissionsText);
   if (blocked) throw new EditError("unsupported", blocked);
@@ -496,9 +509,9 @@ export function planJoinFiles(input: {
   const grants = Object.entries(current?.grants ?? {}).map(([principal, role]) => ({ principal, role }));
   // A rule left behind for a name nobody holds: taking that name would silently take its rights.
   if (grants.some((g) => g.principal === input.username)) throw new IdentityError("exists", `${input.username} is already used in this repository. Choose another name.`);
-  const permissions = editPermissions(input.permissionsText, { inherit: current?.inherit !== false, grants: [...grants, { principal: input.username, role: "admin" }] });
+  const permissions = editPermissions(input.permissionsText, { inherit: current?.inherit !== false, grants: [...grants, { principal: input.username, role: "admin" }] }, true);
   const preview = [
-    { path: IDENTITIES_PATH, text: renderEntry(input.username, { admin: true, ...(iss ? { iss } : {}), sub: input.identity.sub }, "identities") },
+    { path: IDENTITIES_PATH, text: renderEntry(input.username, { ...(iss ? { iss } : {}), sub: input.identity.sub }, "identities") },
     { path: ".permissions", text: renderEntry(input.username, "admin", "grants") },
   ];
   // Lines of the caller's own entry, plus the keys every such file has.

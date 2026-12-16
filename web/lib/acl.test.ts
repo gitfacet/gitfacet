@@ -48,8 +48,8 @@ test("hidden subfolder and single shared file", () => {
   assert.equal(j.get("direction/strategie-2027.md")!.vis, "hidden");
   assert.equal(j.get("direction/.permissions")!.vis, "hidden");
 });
-test("super-admin sees everything", () => {
-  assert.equal(role("etienne", "users/alice/notes.md"), "admin");
+test("a repository admin doesn't see inside an inherit: false folder that doesn't grant them", () => {
+  assert.equal(role("etienne", "users/alice/notes.md"), "none");
   assert.equal(role("bob", "users/alice/notes.md"), "none");
 });
 test("explain trace with line numbers", () => {
@@ -85,7 +85,10 @@ nodeTest("ACL parity fixture: built-in @all and absent users", async () => {
   assert.equal(resolve(model, "alice", "visible/readme.md", "file").role, "write");
   assert.equal(resolve(model, "alice", "visible/secret.md", "file").role, "admin");
   assert.equal(resolve(model, "bob", "visible/readme.md", "file").role, "none");
-  assert.equal(resolve(model, "admin", "visible/secret.md", "file").role, "admin");
+  // `admin` carries only the legacy `admin: true` directory flag: no repository admin, no right
+  // beyond the rules (same as server/crates/acl/tests/compile.rs, shared_web_parity_fixture).
+  assert.deepEqual(model.org.admins, []);
+  assert.equal(resolve(model, "admin", "visible/secret.md", "file").role, "none");
   assert.equal(resolve(model, "mallory", "hidden.md", "file").role, "read");
   assert.equal(resolve(model, "mallory", "visible/readme.md", "file").role, "none");
   assert.equal(resolve(model, "", "visible", "dir").role, "none");

@@ -3,7 +3,7 @@
 // still points there (like `git push --force-with-lease=main:<sha>`). If someone else pushed in
 // between, everything is checked again on the new head; the save only stops when the .permissions
 // file itself changed, or when the branch keeps moving.
-import { directoryName, resolve, type RepoModel } from "./acl.ts";
+import { directoryName, resolve, rootAdmins, type RepoModel } from "./acl.ts";
 import { CHANGED_MESSAGE, commitPreview, digestOf, type CommitPreview, type FileChange } from "./commit-preview.ts";
 import {
   classifyPushFailure,
@@ -69,7 +69,13 @@ function planFolderAccess(model: RepoModel, req: SaveRequest): { ok: true; me: s
   let desired;
   try {
     desired = parseDesired(req.body, model.org);
-    text = renderPermissions(currentText, desired);
+    // Same rules as a push through the gateway (server/crates/acl/src/push_policy.rs).
+    if (!desired.inherit && !desired.grants.some((g) => g.role === "admin"))
+      throw new EditError("invalid", "A folder that doesn't inherit needs someone with Full access: repository admins don't see inside it.");
+    const proposed = { dir, path, version: 2, files: {}, errors: [], folder: { inherit: desired.inherit, grants: desired.grants.map((g) => ({ ...g, line: 0 })) } };
+    if (dir === "" && rootAdmins(proposed, model.org.groups, model.org.directory ?? []).length === 0)
+      throw new EditError("invalid", "Keep at least one person with Full access to the root folder: they are the repository admins.");
+    text = renderPermissions(currentText, desired, dir === "");
   } catch (err) {
     if (err instanceof EditError) return { ok: false, status: err.code === "no_changes" ? 400 : 422, error: err.code, message: err.message };
     throw err;

@@ -52,7 +52,7 @@ function resolveRole(principal: string, dir: string): Role | null {
   return role;
 }
 
-/** `.org/` (groups and repository admins) is readable by whoever reads the repository root. */
+/** `.org/` (people and groups) is readable by whoever reads the repository root. */
 const ORG = ".org";
 
 export interface TreeRow {
@@ -65,7 +65,7 @@ export interface TreeRow {
 }
 
 export const tree: TreeRow[] = [
-  { name: ".org/", depth: 0, kind: "dir", scope: ORG, note: "groups and repository admins" },
+  { name: ".org/", depth: 0, kind: "dir", scope: ORG, note: "people and groups" },
   { name: ".permissions", depth: 0, kind: "file", scope: "" },
   { name: "leadership/", depth: 0, kind: "dir", scope: "leadership" },
   { name: "strategy-2027.md", depth: 1, kind: "file", scope: "leadership" },

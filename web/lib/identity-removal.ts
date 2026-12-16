@@ -78,7 +78,11 @@ const grantsTo = (p: PermFile, name: string) => [p.folder, ...Object.values(p.fi
 export async function planRemoval(read: (path: string) => Promise<string>, dir: DirectoryFile | null, model: RepoModel, name: string): Promise<RemovalPlan> {
   const identities = dir ? parseIdentities(dir.text) : [];
   const services = identities.filter((i) => i.owner === name).map((i) => i.name);
-  const base = applyChange(dir, { action: "remove", name }); // refuses an unknown name and the last repository admin
+  const base = applyChange(dir, { action: "remove", name }); // refuses an unknown name
+  // Every rule and group naming them goes too: repository admins after this commit are those of
+  // the root .permissions without them. The gateway refuses a state with none.
+  if (model.org.admins.includes(name) && model.org.admins.every((a) => a === name))
+    throw new IdentityError("last_admin", `${name} is the last repository admin: give someone else Full access to the root folder first.`);
   const service = identities.find((i) => i.name === name)?.type === "service";
   const directory = base.files.find((f) => f.path === IDENTITIES_PATH)!.text!;
   const changes: FileChange[] = [{ path: IDENTITIES_PATH, ...(dir!.path === USERS_PATH ? { from: USERS_PATH } : {}), before: dir!.text, after: directory }];

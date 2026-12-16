@@ -9,9 +9,12 @@ import { change as serviceChange, createServiceAccount, mintServiceToken, remove
 import { mayReadDirectory, previewIdentityChange, previewRemoval, saveIdentityChange, type IdentityDeps } from "./identities-save.ts";
 
 const LEGACY = "version: 2\n# Directory of people\nusers:\n  etienne:\n    admin: true\n    sub: user_e\n  alice:\n    email: alice@acme.test\n";
+// Repository admins are granted `admin` in the root `.permissions` (ROOT): etienne here.
 const IDS =
-  "version: 3\nidentities:\n  etienne:\n    admin: true\n    sub: user_e\n  alice:\n    email: alice@acme.test\n  bob:\n    sub: user_b\n  agent-ci:\n    type: service\n    owner: alice\n    sub: mch_ci\n";
-const ROOT = 'version: 2\ngrants:\n  "@all": read\n';
+  "version: 3\nidentities:\n  etienne:\n    sub: user_e\n  alice:\n    email: alice@acme.test\n  bob:\n    sub: user_b\n  agent-ci:\n    type: service\n    owner: alice\n    sub: mch_ci\n";
+const ROOT = 'version: 2\ngrants:\n  "@all": read\n  etienne: admin\n';
+/** IDS with the legacy `admin: true` flag on `name`: still parsed, grants nothing. */
+const withFlag = (name: string) => IDS.replace(`  ${name}:\n`, `  ${name}:\n    admin: true\n`);
 
 // Shared with the gateway (server/crates/core/src/types.rs): an email gives the same name on both
 // sides, so `asauvage2+qa@gmail.com` is `asauvage2-qa` everywhere (issue #187).
@@ -44,7 +47,7 @@ const apply = async (files: Record<string, string>, change: IdentityChange) => a
 const err = (code: string) => (e: unknown) => e instanceof IdentityError && e.code === code;
 
 test("reads people and service accounts, current and legacy format", () => {
-  const ids = parseIdentities(IDS);
+  const ids = parseIdentities(withFlag("etienne"));
   assert.deepEqual(
     ids.map((i) => [i.name, i.type, i.admin, i.owner ?? null]),
     [
@@ -66,6 +69,34 @@ test("the model reads identities.yaml, else users.yaml", async () => {
   assert.deepEqual(m.org.admins, ["etienne"]);
   const legacy = await model({ ".org/users.yaml": LEGACY, ".permissions": ROOT });
   assert.equal(legacy.org.directoryPath, ".org/users.yaml");
+  assert.deepEqual(legacy.org.admins, ["etienne"]);
+});
+
+test("repository admins come from `admin` on the root .permissions, by name, group or @all, never a service account", async () => {
+  const root = (grants: string) => `version: 2\ngrants:\n${grants}`;
+  const admins = async (grants: string, extra: Record<string, string> = {}) =>
+    (await model({ ".org/identities.yaml": IDS, ".permissions": root(grants), ...extra })).org.admins;
+  assert.deepEqual(await admins("  bob: admin\n"), ["bob"]);
+  assert.deepEqual(await admins('  "@leads": admin\n', { ".org/groups/leads.yaml": "version: 1\nmembers: [alice, agent-ci]\n" }), ["alice"]);
+  assert.deepEqual(await admins('  "@all": admin\n'), ["alice", "bob", "etienne"]);
+  assert.deepEqual(await admins("  agent-ci: admin\n"), []);
+  // `admin` elsewhere than the root makes no repository admin.
+  assert.deepEqual(await admins('  "@all": read\n', { "dev/.permissions": "version: 2\ngrants:\n  bob: admin\n" }), []);
+});
+
+test("the legacy `admin: true` flag without a root grant makes no repository admin", async () => {
+  const f = { ".org/identities.yaml": withFlag("bob"), ".permissions": ROOT };
+  const m = await model(f);
+  assert.equal(parseIdentities(f[".org/identities.yaml"]).find((i) => i.name === "bob")?.admin, true);
+  assert.deepEqual(m.org.admins, ["etienne"]);
+  assert.equal(resolve(m, "bob", "", "dir").role, "read");
+  const { deps, log } = fakeRepo(f);
+  const out = await saveIdentityChange(deps, { change: { action: "add_user", name: "zoe", email: "zoe@acme.test", admin: false }, caller: bob });
+  assert.equal(!out.ok && out.status, 403);
+  const preview = await previewIdentityChange(deps, { change: { action: "add_user", name: "zoe", email: "zoe@acme.test", admin: false }, caller: bob });
+  assert.equal(!preview.ok && preview.status, 403);
+  assert.equal(!(await previewRemoval(deps, { name: "alice", caller: bob })).ok, true);
+  assert.deepEqual(log, []);
 });
 
 test("service accounts are not in @all and never more than write", async () => {
@@ -110,7 +141,7 @@ test("invalid changes are refused", async () => {
   const noOwner = await apply(f, { action: "add_service", name: "agent-x", sub: "mch_x" });
   assert.match(noOwner.files[0].text!, /  agent-x:\n    type: service\n    sub: mch_x\n/);
   assert.equal(noOwner.message, "chore(org): add service account agent-x");
-  await assert.rejects(apply(f, { action: "remove", name: "etienne" }), err("last_admin"));
+  // The last repository admin is refused by planRemoval, from the root .permissions (lib/identity-removal.test.ts).
   await assert.rejects(apply(f, { action: "remove", name: "nobody" }), err("not_found"));
   const ok = await apply(f, { action: "remove", name: "bob" });
   assert.doesNotMatch(ok.files[0].text!, /bob/);
@@ -203,14 +234,14 @@ const bob = { sub: "user_b", emails: [] };
 const stranger = { sub: "user_z", emails: ["z@other.test"] };
 const files = { ".org/identities.yaml": IDS, ".permissions": ROOT };
 
-test("a super-admin's change is one commit swapped on the checked head", async () => {
+test("a repository admin's change is one commit swapped on the checked head", async () => {
   const { deps, log } = fakeRepo(files);
   const out = await saveIdentityChange(deps, { change: { action: "add_user", name: "zoe", email: "zoe@acme.test", admin: false }, caller: etienne });
   assert.deepEqual(out, { ok: true, commitSha: "c1", attempts: 1 });
   assert.deepEqual(log, ["commit on h1: .org/identities.yaml", "swap h1 -> c1"]);
 });
 
-test("someone who isn't a super-admin of the repository changes nothing", async () => {
+test("someone who isn't a repository admin changes nothing", async () => {
   for (const caller of [alice, bob, stranger]) {
     const { deps, log } = fakeRepo(files);
     const out = await saveIdentityChange(deps, { change: { action: "add_user", name: "zoe", email: "zoe@acme.test", admin: true }, caller });
@@ -268,7 +299,7 @@ test("machine cleanup rolls back if ownership registration fails", async () => {
   assert.deepEqual(ownership.log, ["register mch_new"]);
 });
 
-/** The digest of the preview a super-admin reviewed. */
+/** The digest of the preview a repository admin reviewed. */
 async function reviewed(deps: IdentityDeps, name: string) {
   const r = await previewRemoval(deps, { name, caller: etienne });
   assert.ok(r.ok);
@@ -297,7 +328,7 @@ test("removeIdentity leaves the machine and ownership untouched for an unowned m
   assert.deepEqual(ownership.log, ["owns mch_ci"]);
 });
 
-test("only the owner or a super-admin mints a token, with a bounded lifetime", async () => {
+test("only the owner or a repository admin mints a token, with a bounded lifetime", async () => {
   const { deps } = fakeRepo(files);
   const { machines, log } = fakeMachines();
   const ownership = fakeOwnership();
@@ -333,7 +364,7 @@ test("mintServiceToken refuses an unowned machine without minting", async () => 
 
 const zoe = { action: "add_user" as const, name: "zoe", email: "zoe@acme.test", admin: false };
 
-test("a preview shows the commit to super-admins only, and writes nothing", async () => {
+test("a preview shows the commit to repository admins only, and writes nothing", async () => {
   for (const caller of [alice, bob, stranger]) {
     const out = await previewIdentityChange(fakeRepo(files).deps, { change: zoe, caller });
     assert.equal(!out.ok && out.status, 403);
@@ -399,9 +430,57 @@ test("invited people can be added as repository admins, and only `admin: true` m
   const people = [{ name: "zoe", email: "zoe@acme.test" }, { name: "max", email: "max@acme.test" }];
   for (const admin of ["yes", 1, null] as unknown[]) assert.equal((parseRequest({ action: "add_users", people, admin }) as { admin: boolean }).admin, false);
   const request = parseRequest({ action: "add_users", people, admin: true });
+  // The directory never says who is admin: no `admin:` key is written.
   const edit = await apply({ ".org/identities.yaml": IDS }, request as IdentityChange);
-  assert.deepEqual(parseIdentities(edit.files[0].text!).slice(-2).map((i) => [i.name, i.admin]), [["zoe", true], ["max", true]]);
+  assert.deepEqual(parseIdentities(edit.files[0].text!).slice(-2).map((i) => [i.name, i.admin]), [["zoe", false], ["max", false]]);
+  assert.doesNotMatch(edit.files[0].text!, /admin/);
   assert.match(edit.message, /^chore\(org\): add 2 people to \.org\/identities\.yaml as repository admins\n/);
+});
+
+/** Files of a commit, as written. */
+function committedFiles(files: Record<string, string>) {
+  const repo = fakeRepo(files);
+  const written: { path: string; text: string | null }[] = [];
+  const deps: IdentityDeps = { ...repo.deps, createCommit: (p, c) => (written.push(...c.files), repo.deps.createCommit(p, c)) };
+  return { deps, log: repo.log, written };
+}
+
+test("adding repository admins is one commit: their directory entries, and `admin` on the root .permissions", async () => {
+  const people = [{ name: "zoe", email: "zoe@acme.test" }, { name: "max", email: "max@acme.test" }];
+  const changes: IdentityChange[] = [
+    { action: "add_users", people, admin: true },
+    { action: "add_user", name: "zoe", email: "zoe@acme.test", admin: true },
+    { action: "add_member", name: "zoe", admin: true, iss: "https://app.test/api/auth", sub: "user_zz" },
+  ];
+  for (const change of changes) {
+    const names = change.action === "add_users" ? ["zoe", "max"] : ["zoe"];
+    const seen = await previewIdentityChange(fakeRepo(files).deps, { change, caller: etienne });
+    assert.ok(seen.ok);
+    assert.deepEqual(seen.preview.files.map((f) => f.path), [".org/identities.yaml", ".permissions"]);
+    const added = (i: number) => seen.preview.files[i].lines.filter((l) => l.kind === "add").map((l) => l.text.trim());
+    assert.ok(!added(0).some((l) => l.startsWith("admin")), "no admin key in the directory");
+    assert.deepEqual(added(1), names.map((n) => `"${n}": admin`));
+
+    const { deps, log, written } = committedFiles(files);
+    assert.equal((await saveIdentityChange(deps, { change, caller: etienne, digest: seen.preview.digest })).ok, true);
+    assert.deepEqual(log, ["commit on h1: .org/identities.yaml, .permissions", "swap h1 -> c1"]);
+    const after = { ...files, ...Object.fromEntries(written.map((f) => [f.path, f.text!])) };
+    assert.doesNotMatch(after[".org/identities.yaml"], /admin/);
+    assert.equal(after[".permissions"], ROOT + names.map((n) => `  "${n}": admin\n`).join(""));
+    assert.deepEqual((await model(after)).org.admins, ["etienne", ...names].sort());
+
+    // What was reviewed is checked again: a root that changed since is refused.
+    const moved = fakeRepo({ ...files, ".permissions": ROOT.replace("read", "write") });
+    const stale = await saveIdentityChange(moved.deps, { change, caller: etienne, digest: seen.preview.digest });
+    assert.equal(!stale.ok && stale.error, "changed");
+    assert.deepEqual(moved.log, []);
+  }
+});
+
+test("without admin, a change touches the directory alone", async () => {
+  const seen = await previewIdentityChange(fakeRepo(files).deps, { change: { action: "add_users", people: [{ name: "zoe", email: "zoe@acme.test" }], admin: false }, caller: etienne });
+  assert.ok(seen.ok);
+  assert.deepEqual(seen.preview.files.map((f) => f.path), [".org/identities.yaml"]);
 });
 
 test("the preview of a change to a legacy directory shows that the old file goes away", async () => {

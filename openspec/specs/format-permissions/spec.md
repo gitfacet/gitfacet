@@ -6,7 +6,7 @@
 
 Define the exact syntax of the permission files that the git-acl gateway accepts: `.org/users.yaml`, `.org/groups/<name>.yaml` and the `.permissions` files of each folder. Principle: everything the MVP does not enforce is refused at push validation, never accepted then ignored. Single, bounded exception: read compatibility with the historical v2 format, for the existing demo repository `etdej/git-acl-demo`.
 
-Terms: YAML is the text format of these files (keys and values, indentation); the MVP follows its version 1.2. An "identifier" is the short name of a person (`alice`). A "principal" is what a right is given to: an identifier, or a group written `@name`. The "upstream repository" is the authoritative Git repository (GitHub in production, local repository in a container in the E2E suite); "the head of `main`" is its latest commit on the `main` branch. A "super-admin" is a name whose entry in `.org/users.yaml` has `admin: true`. A "regular expression" is a pattern that describes the accepted texts; each one comes with a sentence and examples.
+Terms: YAML is the text format of these files (keys and values, indentation); the MVP follows its version 1.2. An "identifier" is the short name of a person (`alice`). A "principal" is what a right is given to: an identifier, or a group written `@name`. The "upstream repository" is the authoritative Git repository (GitHub in production, local repository in a container in the E2E suite); "the head of `main`" is its latest commit on the `main` branch. A "repository admin" is a person granted `admin` in the root `.permissions`, by name, through a group or through `@all` (never a service account; ADR-019). A "regular expression" is a pattern that describes the accepted texts; each one comes with a sentence and examples.
 
 Push refusals follow the format of the `controle-push` capability (`remote: git-acl: refusé : <path> : <code> : <explanation>`). A format error is only reported on a path the person is allowed to write: otherwise the refusal is the single one for unauthorized writes (priority `non-autorise` > `format` > `lecteurs-differents`, `controle-push` capability). The explanations quoted below are the gateway's literal output.
 
@@ -16,7 +16,7 @@ Push refusals follow the format of the `controle-push` capability (`remote: git-
 The gateway SHALL treat as permission files exactly: the required directory `.org/users.yaml` (ADR-011, ADR-012), `.org/groups/<name>.yaml`, and any file named exactly `.permissions` placed in a folder outside `.org/`, including the root. Any other file under `.org/` (including a `.permissions`, `.org/agents.yaml`, agents being out of scope, and the former `.org/admins.yaml`) MUST be refused at push time; deleting a former `.org/admins.yaml` is accepted. A file whose name equals `.permissions` up to case without being exactly `.permissions` MUST be refused everywhere.
 
 #### Scenario: ordinary file under .org refused
-- **GIVEN** etienne, super-admin, has a clone of his view
+- **GIVEN** etienne, repository admin, has a clone of his view
 - **WHEN** he pushes a commit that creates `.org/notes.md` or `.org/agents.yaml`
 - **THEN** the push is refused with `remote: git-acl: refusé : <path> : format : fichier non autorisé dans .org/` ("file not allowed in .org/")
 - **AND** the upstream repository is not modified
@@ -66,20 +66,32 @@ A present key MUST have a value of the expected type. Only `true` and `false` SH
 - **THEN** the push is refused with the `format` code and the message `grants doit être un dictionnaire (écrire grants: {} pour n'en donner aucun)` ("grants must be a map (write grants: {} to give none)")
 
 ### Requirement: Fields of a .permissions file
-A `.permissions` SHALL accept exactly these keys: `version` (integer, mandatory, only value `2`), `inherit` (boolean, optional, default `true`) and `grants` (map principal → role, optional). `grants` absent or equal to `{}` SHALL mean that the folder gives no right of its own: only inheritance (if `inherit` is `true`) and the super-admins apply. Rights apply to a whole folder (folder granularity, ADR-001); to restrict a file, it is placed in a subfolder whose `.permissions` contains `inherit: false`.
+A `.permissions` SHALL accept exactly these keys: `version` (integer, mandatory, only value `2`), `inherit` (boolean) and `grants` (map principal → role, optional). `inherit` MUST be written in every folder's `.permissions` below the root: a pushed file without it is refused with the code `format` and the message `inherit is required: write inherit: true or inherit: false`. Only the root `.permissions`, which has nothing to inherit from, MAY leave it out. On read, a file without `inherit` (written before this rule) is read as `inherit: true`. A file with `inherit: false` MUST grant `admin` to at least one principal, since repository admins don't see inside such a folder and nobody else could change it: otherwise it is refused with the code `format` and the message `inherit: false needs at least one admin in this file: repository admins don't see inside`. `grants` absent or equal to `{}` SHALL mean that the folder gives no right of its own: only inheritance applies. Rights apply to a whole folder (folder granularity, ADR-001); to restrict a file, it is placed in a subfolder whose `.permissions` contains `inherit: false`.
 
 #### Scenario: valid minimal file
-- **GIVEN** the file `dev/.permissions` containing `version: 2` and `grants: {"@dev": write, "alice": admin}`
+- **GIVEN** the file `dev/.permissions` containing `version: 2`, `inherit: true` and `grants: {"@dev": write, "alice": admin}`
 - **WHEN** alice pushes it
-- **THEN** the format validation succeeds, and `inherit` is `true` since it is absent
+- **THEN** the format validation succeeds
+
+#### Scenario: inherit left out below the root
+- **WHEN** alice pushes a `dev/.permissions` containing `version: 2` and `grants: {"@dev": write, "alice": admin}`
+- **THEN** the push is refused with the `format` code and the message `inherit is required: write inherit: true or inherit: false`
+
+#### Scenario: inherit left out at the root
+- **WHEN** etienne, repository admin, pushes a `/.permissions` containing `version: 2` and `grants: {"@all": read, "etienne": admin}`
+- **THEN** the format validation succeeds
 
 #### Scenario: version absent or different from 2
 - **WHEN** carole pushes a `rh/.permissions` without a `version` key, then another one with `version: 1`
 - **THEN** both pushes are refused with the `format` code and the message `version doit valoir 2` ("version must be 2")
 
-#### Scenario: closed folder without own rights
-- **WHEN** etienne pushes an `archives/.permissions` containing `version: 2`, `inherit: false` and `grants: {}`
-- **THEN** the format validation succeeds, and only the super-admins then have access to `archives/`
+#### Scenario: closed folder without an admin of its own
+- **WHEN** etienne pushes an `archives/.permissions` containing `version: 2`, `inherit: false` and `grants: {}`, then one with `grants: {"@managers": read}`
+- **THEN** both pushes are refused with the `format` code and the message `inherit: false needs at least one admin in this file: repository admins don't see inside`
+
+#### Scenario: closed folder kept by one person
+- **WHEN** etienne pushes an `archives/.permissions` containing `version: 2`, `inherit: false` and `grants: {"etienne": admin}`
+- **THEN** the format validation succeeds, and only etienne then has access to `archives/`
 
 ### Requirement: Keys not supported at push time
 The keys `files` (per-file rights), `push_mode` (mandatory routing through a pull request), `history_on_grant` (full history on grant) and `owners` (group owners) MUST be refused at push time in any permission file, whatever their value, including `push_mode: direct` and `history_on_grant: none`. The message SHALL say why and, for `files`, that a file to restrict is placed in a subfolder whose `.permissions` contains `inherit: false`.
@@ -110,21 +122,21 @@ On read only (clone, fetch), the gateway SHALL accept permission files in the hi
 - **THEN** the push is refused with the `format` code (requirement "Keys not supported at push time")
 
 ### Requirement: Directory of people (.org/users.yaml)
-The directory is required: it MUST exist at the head of `main`, and a state of the rules without it is invalid (requirement "Invalid permission files at the head of main"). It SHALL have the form `version: 2` then `users:`, a map name → entry. An entry has the keys `admin` (boolean, optional, default `false`: `true` makes the name a super-admin), `iss` (OIDC issuer, optional: absent, any issuer accepted by the gateway), `sub` (`sub` claim at the issuer) and `email` (verified email, for a pending link), and at least `sub` or `email`. Any other key MUST be refused. At least one entry MUST have `admin: true`. A name MUST follow the rule for names (lowercase, no `agent-` prefix). Two entries MUST NOT share the same (`iss`, `sub`) pair or the same email (case ignored). Every person cited by a group or a `grants` key MUST be declared, `agent-…` names excepted. Only a super-admin writes the directory, like all of `.org/`. A directory error MUST be a push refusal (code `format`), since the pushed head would otherwise make the repository unavailable. There is no `.org/admins.yaml` any more (ADR-012): a leftover one grants nothing.
+The directory is required: it MUST exist at the head of `main`, and a state of the rules without it is invalid (requirement "Invalid permission files at the head of main"). It SHALL have the form `version: 2` then `users:`, a map name → entry. An entry has the keys `admin` (boolean, optional, accepted and ignored: a leftover of the time when it made the name a repository admin; ADR-019), `iss` (OIDC issuer, optional: absent, any issuer accepted by the gateway), `sub` (`sub` claim at the issuer) and `email` (verified email, for a pending link), and at least `sub` or `email`. Any other key MUST be refused. A name MUST follow the rule for names (lowercase, no `agent-` prefix). Two entries MUST NOT share the same (`iss`, `sub`) pair or the same email (case ignored). Every person cited by a group or a `grants` key MUST be declared, `agent-…` names excepted. Only a repository admin writes the directory, like all of `.org/`. A directory error MUST be a push refusal (code `format`), since the pushed head would otherwise make the repository unavailable. There is no `.org/admins.yaml` any more (ADR-012): a leftover one grants nothing.
 
 #### Scenario: deletion refused (S09)
 - **WHEN** antoine pushes `git rm .org/users.yaml`
 - **THEN** the push is refused with `remote: git-acl: refusé : .org/users.yaml : format : .org/users.yaml is required`
 
-#### Scenario: no super-admin left (M14c)
-- **WHEN** antoine pushes a `.org/users.yaml` where no entry has `admin: true`
-- **THEN** the push is refused with the code `format` and the message `users must contain at least one entry with admin: true`
+#### Scenario: no repository admin left (M14c)
+- **WHEN** antoine pushes a `/.permissions` that no longer grants `admin` to anyone, or empties the group that carries the only root `admin` grant
+- **THEN** the push is refused on `.permissions` with the code `format` and the message `the root .permissions must grant admin to at least one person (the repository admins)`
 
 #### Scenario: former format refused
 - **WHEN** etienne pushes a `.org/users.yaml` with `version: 1`, or adds a `.org/admins.yaml`
 - **THEN** the push is refused with the code `format` (`version doit valoir 2`, or `fichier non autorisé dans .org/`)
 
-#### Scenario: typo in a super-admin's name
+#### Scenario: typo in a repository admin's name
 - **GIVEN** etienne renames his own entry `etiene` by mistake
 - **WHEN** he pushes this `.org/users.yaml` while `users/etienne/.permissions` still grants `etienne: admin`
 - **THEN** the push is refused with the code `format` and a message citing `"etienne" absent de .org/users.yaml`
@@ -151,7 +163,7 @@ In `grants`, a key MUST be either an identifier, or `@all`, or `@` followed by a
 - **THEN** the format validation succeeds; in the reverse order, the push is refused with `groupe inconnu « marketing »`
 
 #### Scenario: deletion of a group still in use (S10)
-- **WHEN** etienne, super-admin, pushes the deletion of `.org/groups/dev.yaml`, still cited by `dev/.permissions`
+- **WHEN** etienne, repository admin, pushes the deletion of `.org/groups/dev.yaml`, still cited by `dev/.permissions`
 - **THEN** the push is refused with the `format` code and the message `groupe « dev » encore utilisé par dev/.permissions` ("group "dev" still used by dev/.permissions")
 
 #### Scenario: invalid identifiers
@@ -171,25 +183,25 @@ The role keywords in `.permissions` files SHALL stay `read`, `write` and `admin`
 | `write` | Can edit | Read and edit |
 | `read` | Can view | Read only |
 
-`admin` on a folder means "manage who has access here", as GitHub's Admin does on a repository. It is shown as "Full access" because on a single folder "Admin" reads as control over the whole workspace. The word "Admin" SHALL be kept for the two roles that do not apply to a folder: the super-admin (`admin: true` in `.org/users.yaml`, which overrides every folder) and the workspace administrator role of the web app (`org:admin`). An access explanation SHALL name the source of the role, for example "Full access · via super-admin" or "Full access · via @dev on dev/".
+`admin` on a folder means "manage who has access here", as GitHub's Admin does on a repository. It is shown as "Full access" because on a single folder "Admin" reads as control over the whole workspace. The word "Admin" SHALL be kept for the two roles that are about more than a folder: the repository admin (`admin` on the root `.permissions`, which also lets them change `.org/`) and the workspace administrator role of the web app (`org:admin`). An access explanation SHALL name the source of the role, for example "Full access · via @dev on dev/".
 
-Background (GitHub, for reference): repository roles are Read (`pull` in the API), Triage, Write (`push`), Maintain and Admin; Admin is the only one that can manage access. Organization roles are Owner, Member and specialized roles (Moderator, Billing manager, Security manager), plus outside collaborators who are not members. An organization's base permission gives every member a minimum role on every repository, which teams and individual grants can raise but never lower. If git-acl ever needs a level between `write` and `admin`, GitHub's Maintain ("can change settings, cannot grant access") is the precedent; if the super-admin is renamed, "Owner" is the GitHub equivalent.
+Background (GitHub, for reference): repository roles are Read (`pull` in the API), Triage, Write (`push`), Maintain and Admin; Admin is the only one that can manage access. Organization roles are Owner, Member and specialized roles (Moderator, Billing manager, Security manager), plus outside collaborators who are not members. An organization's base permission gives every member a minimum role on every repository, which teams and individual grants can raise but never lower. If git-acl ever needs a level between `write` and `admin`, GitHub's Maintain ("can change settings, cannot grant access") is the precedent; if the repository admin is renamed, "Owner" is the GitHub equivalent.
 
 #### Scenario: folder role shown with its label
 - **GIVEN** `dev/.permissions` contains `"alice": admin`
 - **WHEN** alice opens `dev/` in the web app
 - **THEN** her access is shown as "Full access" with the description "Read, edit, and manage access", not as "Admin"
 
-#### Scenario: super-admin keeps the word Admin
-- **GIVEN** etienne has `admin: true` in `.org/users.yaml`
-- **WHEN** his access to `rh/direction/` is explained
-- **THEN** the role is shown as "Full access" and its source as "via super-admin"
+#### Scenario: repository admin keeps the word Admin
+- **GIVEN** `/.permissions` grants `etienne: admin`
+- **WHEN** etienne's identity is listed in the team settings
+- **THEN** it carries the badge "Admin", and his access to `/` is shown as "Full access · via etienne on /"
 
 ### Requirement: Built-in @all group
 `@all` SHALL designate any identity authenticated by the identity building block (`identite` capability), without a file and without a list to keep up to date. The file `.org/groups/all.yaml` MUST be refused at push time, since this name is reserved. On read (compatibility, requirement above), a historical `.org/groups/all.yaml` SHALL be ignored: `@all` stays built in.
 
 #### Scenario: all.yaml refused (A15c)
-- **WHEN** antoine, super-admin, pushes a commit that creates `.org/groups/all.yaml`
+- **WHEN** antoine, repository admin, pushes a commit that creates `.org/groups/all.yaml`
 - **THEN** the push is refused with the `format` code and the message `le groupe « all » est intégré, supprimez .org/groups/all.yaml` ("the "all" group is built in, delete .org/groups/all.yaml")
 
 #### Scenario: new employee covered without modification (L09)
@@ -198,7 +210,7 @@ Background (GitHub, for reference): repository roles are Read (`pull` in the API
 - **THEN** she receives the rights granted to `@all`
 
 ### Requirement: Group files
-A `.org/groups/<name>.yaml` file SHALL have a `<name>` matching `^[a-z0-9][a-z0-9-]*$` (lowercase letters, digits, hyphens, no hyphen at the start), other than `all`, and accept exactly `version` (integer, mandatory, only value `1`) and `members` (list of identifiers, optional, default empty). The `owners` key MUST be refused: only super-admins modify `.org/`. Duplicates and nested groups (`@x`) MUST be refused in `members`.
+A `.org/groups/<name>.yaml` file SHALL have a `<name>` matching `^[a-z0-9][a-z0-9-]*$` (lowercase letters, digits, hyphens, no hyphen at the start), other than `all`, and accept exactly `version` (integer, mandatory, only value `1`) and `members` (list of identifiers, optional, default empty). The `owners` key MUST be refused: only repository admins modify `.org/`. Duplicates and nested groups (`@x`) MUST be refused in `members`.
 
 #### Scenario: valid group
 - **WHEN** etienne pushes `.org/groups/rh.yaml` containing `version: 1` and `members: [carole, claire]`
@@ -206,7 +218,7 @@ A `.org/groups/<name>.yaml` file SHALL have a `<name>` matching `^[a-z0-9][a-z0-
 
 #### Scenario: owners refused
 - **WHEN** etienne pushes a `.org/groups/rh.yaml` that contains `owners: [carole]`
-- **THEN** the push is refused with the `format` code and the message `clé « owners » non prise en charge (seuls les super-admins modifient .org/)` ("key "owners" not supported (only super-admins modify .org/)")
+- **THEN** the push is refused with the `format` code and the message `key "owners" is not supported in the MVP (only repository admins modify .org/)`
 
 #### Scenario: nested group refused
 - **WHEN** etienne pushes a `.org/groups/rh.yaml` whose `members` contains `@rh-directors`
@@ -217,7 +229,7 @@ A `.org/groups/<name>.yaml` file SHALL have a `<name>` matching `^[a-z0-9][a-z0-
 - **THEN** the push is refused with the `format` code and the message `nom de groupe invalide` ("invalid group name"), whereas `.org/groups/rh-directors.yaml` is accepted
 
 ### Requirement: Invalid permission files at the head of main
-If an invalid permission file (outside read compatibility), including one of more than 64 KiB, is at the head of `main` (only possible outside the gateway, while the branch rule is lifted or by direct injection into the test suite's upstream), the gateway MUST refuse every Git operation with HTTP code 503, without serving anything, and `GET /ready` MUST answer 503. The message MUST be generic except for the super-admins of the last valid permissions state, who receive the file name and the reason. The service SHALL resume by itself, without a restart, as soon as a commit fixes the file.
+If an invalid permission file (outside read compatibility), including one of more than 64 KiB, is at the head of `main` (only possible outside the gateway, while the branch rule is lifted or by direct injection into the test suite's upstream), the gateway MUST refuse every Git operation with HTTP code 503, without serving anything, and `GET /ready` MUST answer 503. The message MUST be generic except for the repository admins of the last valid permissions state, who receive the file name and the reason. The service SHALL resume by itself, without a restart, as soon as a commit fixes the file.
 
 #### Scenario: broken file injected into the upstream (L14)
 - **GIVEN** a `dev/.permissions` with broken YAML is written directly into the upstream

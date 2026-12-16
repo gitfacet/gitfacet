@@ -239,9 +239,9 @@ The upstream token MUST only be used between the gateway and the upstream reposi
 - **THEN** the upstream token appears in neither
 
 ### Requirement: Branch writes reserved to the gateway
-As an operational prerequisite configured manually by the administrator of each served upstream GitHub repository (not provisioned automatically by the gateway or by `infra/modules/github`, which only manages GitFacet's own source repository), the upstream repository MUST carry an active branch ruleset covering all branches `refs/heads/*` (including `main`) that blocks their update, creation, deletion and forced write, requires a linear history on every branch in `refs/heads/*`, and only exempts the identity with which the gateway writes to the upstream. Any branch in `refs/heads/*` left uncovered allows direct GitHub writes that bypass push control and are served by the gateway as authoritative; without protection on `main`, the guarantees of push control do not hold. Read access to the GitHub repository MUST be restricted separately to the super-admins and to this identity: the rule does not limit reading.
+As an operational prerequisite configured manually by the administrator of each served upstream GitHub repository (not provisioned automatically by the gateway or by `infra/modules/github`, which only manages GitFacet's own source repository), the upstream repository MUST carry an active branch ruleset covering all branches `refs/heads/*` (including `main`) that blocks their update, creation, deletion and forced write, requires a linear history on every branch in `refs/heads/*`, and only exempts the identity with which the gateway writes to the upstream. Any branch in `refs/heads/*` left uncovered allows direct GitHub writes that bypass push control and are served by the gateway as authoritative; without protection on `main`, the guarantees of push control do not hold. Read access to the GitHub repository MUST be restricted separately to the repository admins and to this identity: the rule does not limit reading.
 
-#### Scenario: direct push by a super-admin
+#### Scenario: direct push by a repository admin
 - **GIVEN** the branch rule is active on `refs/heads/*`
 - **WHEN** etienne, administrator of the GitHub repository, pushes a commit on `main` with his own GitHub account, without going through the gateway
 - **THEN** GitHub refuses the push and `main` is unchanged
@@ -262,7 +262,7 @@ As an operational prerequisite configured manually by the administrator of each 
 - **THEN** GitHub refuses the write (to be confirmed by a real test on GitHub.com, which GitHub's documentation does not settle)
 
 ### Requirement: Order of putting into service
-Putting a repository into service SHALL follow this order: (1) a super-admin makes directly on GitHub the migration commit that adds `.org/` and the `.permissions`; (2) an administrator of the served upstream GitHub repository manually configures and enables the branch ruleset covering `refs/heads/*` (including `main`); (3) the gateway starts. After step 2, every branch write (`refs/heads/*`) MUST go through the gateway: no pull request merged on GitHub, no robot or continuous integration that writes directly.
+Putting a repository into service SHALL follow this order: (1) a repository admin makes directly on GitHub the migration commit that adds `.org/` and the `.permissions`; (2) an administrator of the served upstream GitHub repository manually configures and enables the branch ruleset covering `refs/heads/*` (including `main`); (3) the gateway starts. After step 2, every branch write (`refs/heads/*`) MUST go through the gateway: no pull request merged on GitHub, no robot or continuous integration that writes directly.
 
 #### Scenario: robot that wrote directly
 - **GIVEN** a continuous integration pushed every night a generated file on `main` or a feature branch with a GitHub token
@@ -277,10 +277,10 @@ Putting a repository into service SHALL follow this order: (1) a super-admin mak
 ### Requirement: Emergency procedure on the upstream repository
 After putting into service, a direct write on GitHub SHALL remain exceptional and follow this procedure: an administrator of the GitHub repository deliberately disables the branch rule, makes the fix directly on GitHub, then re-enables the rule. What is written in the meantime escapes all the push checks; the documentation MUST say so, with GitHub's means to notice it afterwards (version history of the rule, audit log).
 
-#### Scenario: no real super-admin left
-- **GIVEN** `.org/users.yaml` no longer has any entry that a real person can sign in with as a super-admin (`admin: true` on a wrong `sub` or email)
-- **WHEN** an administrator of the GitHub repository lifts the rule, fixes `.org/users.yaml` on GitHub, then re-enables the rule
-- **THEN** etienne becomes super-admin again at the next operation, and every write goes through the gateway again
+#### Scenario: no real repository admin left
+- **GIVEN** no repository admin can sign in any more: the root `.permissions` grants `admin` only to entries of the directory with a wrong `sub` or email, or (a repository from before ADR-019) only the ignored `admin: true` flag marks them
+- **WHEN** an administrator of the GitHub repository lifts the rule, fixes `.org/` or the root `.permissions` on GitHub, then re-enables the rule
+- **THEN** etienne becomes repository admin again at the next operation, and every write goes through the gateway again
 
 #### Scenario: invalid permission file at the head
 - **GIVEN** the gateway answers HTTP 503 to everyone because an invalid permission file is at the head of `main`, and therefore also refuses every push
@@ -402,18 +402,18 @@ The conditions of `/ready` SHALL be: josh-proxy answers locally with the three h
 - **THEN** the response is HTTP 503 with an empty body
 
 ### Requirement: Operator status
-`GET /status` SHALL list only the repositories of which the authenticated caller is a super-admin, each with its threshold states (`reference-repository`) and its own counters (requests in flight, pushes queued, checks per second, alerts). It MUST contain no path, file name, identity, key or whole-instance figure (those stay in the operator's log and alerts). A caller who is super-admin of none MUST get the same HTTP 404 as an unknown address.
+`GET /status` SHALL list only the repositories of which the authenticated caller is a repository admin, each with its threshold states (`reference-repository`) and its own counters (requests in flight, pushes queued, checks per second, alerts). It MUST contain no path, file name, identity, key or whole-instance figure (those stay in the operator's log and alerts). A caller who is repository admin of none MUST get the same HTTP 404 as an unknown address.
 
-#### Scenario: status refused to a non super-admin
-- **WHEN** bob, who is not a super-admin, or a caller without credentials, calls `GET /status`
+#### Scenario: status refused to a non-repository-admin
+- **WHEN** bob, who is not a repository admin, or a caller without credentials, calls `GET /status`
 - **THEN** the response is HTTP 404, identical to `GET /admin`
 
-#### Scenario: status for a super-admin
+#### Scenario: status for a repository admin
 - **GIVEN** a repository of 2.5 GiB above an envelope limit of 2 GiB
-- **WHEN** antoine, super-admin, calls `GET /status`
+- **WHEN** antoine, repository admin, calls `GET /status`
 - **THEN** the response gives that repository's guarantee threshold as exceeded with 2.5 GiB and 2 GiB and its counters, and contains no path, file name, identity or key
 
 #### Scenario: two workspaces on one hosted instance
-- **GIVEN** workspaces A and B on one instance, B's repository outside the envelope, and zoe super-admin of A only
+- **GIVEN** workspaces A and B on one instance, B's repository outside the envelope, and zoe repository admin of A only
 - **WHEN** zoe calls `GET /status`
 - **THEN** the response lists only A's repository and A's counters, nothing in it reveals that B exists, and a caller with no workspace gets the 404 of an unknown address

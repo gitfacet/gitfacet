@@ -252,7 +252,7 @@ function Rules({ access, draft, repoName, onChange }: { access: Editable; draft:
           Inherit access from parent folders
         </label>
       )}
-      <p className="px-2 py-1 text-xs text-muted-foreground">Repository admins always have full access.</p>
+      <p className="px-2 py-1 text-xs text-muted-foreground">Repository admins are the people with Full access to the root folder.</p>
     </>
   );
 }

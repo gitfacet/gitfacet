@@ -927,7 +927,7 @@ where
         }
 
         // 7. Ancestry and linear history. Rewrites are restricted to branch-local
-        // super-admins on non-default branches and are replayed onto the nearest upstream
+        // repository admins on non-default branches and are replayed onto the nearest upstream
         // anchor, never onto the current branch tip H_B.
         let mut replay_base = base.clone();
         let rewrite = match base.as_deref() {
@@ -1360,7 +1360,7 @@ where
         }
     }
 
-    /// Deletes a non-default branch after branch-local super-admin authorization and a fresh
+    /// Deletes a non-default branch after branch-local repository admin authorization and a fresh
     /// exact lease. Absence, hidden branches, and healthy unauthorized branches intentionally
     /// share the same refusal line.
     async fn run_branch_deletion(

@@ -8,7 +8,7 @@ Define what an identity receives when it reads the repository with `git clone`, 
 
 Terms: a "move" is, in a commit on branch `B`, a file whose path changes without its content changing (exact rename, `git mv` without modification); a moved folder counts as one move per file. A Git "object" is an element stored in a repository (file content, listing of a folder, commit); its "identifier" is a 40-character fingerprint computed on its content. The "view" of an identity is the filtered repository it receives; its commits have identifiers specific to the view. josh-proxy is the software placed behind the gateway that computes the views; a "filter" is the expression that tells it what to keep. The "permissions state" of a commit is the content of its permission files (`.org/` and the `.permissions`); the permissions states of branch `B` are read by following the first parent of each commit, from the root of that branch's history to its head. A "folder with its own permissions" is a folder that carries a `.permissions` in at least one permissions state of this history, even if it no longer carries one at the head. A "period" of an identity's filter starts at each commit where a new path becomes visible to it. A "closed folder" is a folder whose `.permissions` contains `inherit: false`. "Fast-forward": the new version extends the history already received without rewriting it. "Forced update": the received history is replaced. A "Git operation" is a complete `clone`, `fetch` or `push` (`resolution-droits` capability). HTTP codes cited: 403 forbidden, 404 not found, 503 service unavailable.
 
-The numbers in parentheses refer to `tests/phase0/scenarios/NN-…`. Reference set: the one in `tests/e2e/SCENARIOS.md`, section 2 (super-admins `antoine` and `etienne`; built-in `@all`; groups `dev`, `rh`, `rh-directors`, `managers`; folders `company-brain/`, `dev/`, `rh/`, `rh/direction/` closed, `rh/archives/confidentiel/` closed, `users/<name>/`, `juridique/`), also described in the `resolution-droits` capability. Repository address in the examples: `https://git.acme.test/company-brain.git`.
+The numbers in parentheses refer to `tests/phase0/scenarios/NN-…`. Reference set: the one in `tests/e2e/SCENARIOS.md`, section 2 (repository admins `antoine` and `etienne`; built-in `@all`; groups `dev`, `rh`, `rh-directors`, `managers`; folders `company-brain/`, `dev/`, `rh/`, `rh/direction/` closed, `rh/archives/confidentiel/` closed, `users/<name>/`, `juridique/`), also described in the `resolution-droits` capability. Repository address in the examples: `https://git.acme.test/company-brain.git`.
 
 ## Requirements
 
@@ -97,7 +97,7 @@ The view SHALL contain the paths visible according to the visibility rule, at th
 A commit that modifies at least one visible path SHALL appear, reduced to its visible changes, with its original message, author and date. The product MUST NOT promise that such a message reveals nothing: `controle-push` only compares the readers of the moment, so an accepted commit becomes mixed after a later restriction or move; outside the gateway, the branch rule prevents creating them, unless lifted by an administrator of the repository.
 
 #### Scenario: mixed commit made outside the gateway, residual case (03)
-- **GIVEN** an administrator of the GitHub repository lifted the branch rule of `main`, then a super-admin made directly on GitHub a commit "révision salaires et ADR" ("salary revision and ADR") that modifies `rh/direction/grille-salaires.md` and `dev/choix-tech.md`
+- **GIVEN** an administrator of the GitHub repository lifted the branch rule of `main`, then a repository admin made directly on GitHub a commit "révision salaires et ADR" ("salary revision and ADR") that modifies `rh/direction/grille-salaires.md` and `dev/choix-tech.md`
 - **WHEN** bob runs `git log -p`
 - **THEN** he sees the message "révision salaires et ADR", the author, the date, and only the change of `dev/choix-tech.md`
 
@@ -147,7 +147,7 @@ An object request (`POST git-upload-pack` want) MUST equal an exact authorized v
 For the visibility rule, in an invalid permissions state (refused by the `format-permissions` capability) that is not the head, an identity SHALL read a path if and only if it reads it in the previous valid state **and** in the next valid state; without a previous valid state, it reads nothing. This is a second-line defense: such a state can only arise outside the gateway, if the branch rule of the upstream repository is lifted. An invalid head falls under the `format-permissions` capability.
 
 #### Scenario: mistake fixed on GitHub while the rule is lifted
-- **GIVEN** bob reads `dev/` since the first commit; an administrator of the GitHub repository lifts the branch rule, a super-admin pushes on GitHub an invalid `dev/.permissions` at commit X, then fixes it at commit Y
+- **GIVEN** bob reads `dev/` since the first commit; an administrator of the GitHub repository lifts the branch rule, a repository admin pushes on GitHub an invalid `dev/.permissions` at commit X, then fixes it at commit Y
 - **WHEN** bob clones after Y
 - **THEN** his view of `dev/` starts at the first commit and contains the commits X and Y, without a cut
 

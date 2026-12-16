@@ -93,7 +93,7 @@ struct RawIdentity {
 }
 
 /// Path of the directory of identities (people and service accounts). Required: it names every
-/// identity and the super-admins.
+/// identity. Who administers the repository is said by the root `.permissions`, not here.
 pub const IDENTITIES_PATH: &str = ".org/identities.yaml";
 
 /// Version of the `.org/identities.yaml` format (3: `identities:` map, `type: user|service`).
@@ -204,11 +204,6 @@ fn check_entries(
             if entry.email.is_some() {
                 errors.push(format!(
                     "{path}: service account \"{name}\" cannot have an email"
-                ));
-            }
-            if entry.admin {
-                errors.push(format!(
-                    "{path}: service account \"{name}\" cannot be admin"
                 ));
             }
         } else {
@@ -422,13 +417,9 @@ impl Acl {
         acl.directory_path = dir_path;
         let directory_read = users.is_some();
         if let Some(users) = users {
-            acl.admins = users
-                .iter()
-                .filter(|(_, e)| e.admin)
-                .map(|(n, _)| n.clone())
-                .collect();
             acl.users = users;
         }
+        acl.admins = acl.root_admins();
 
         // Principals: valid syntax and existing groups.
         for (dir, p) in &acl.perms {

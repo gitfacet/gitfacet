@@ -55,7 +55,8 @@ async function directoryFor(repo: RepoRecord): Promise<Directory> {
     if (!caller) return { kind: "hidden" };
     const { me, superAdmin } = callerIn(model, caller);
     if (!mayReadDirectory(model, caller)) return { kind: me ? "hidden" : "unlisted" };
-    const identities = await identitiesAt({ readText: (s, p) => rawText(source, s, p) }, sha, model);
+    // Admin: granted Full access to the root folder (the directory's own `admin` flag is legacy).
+    const identities = (await identitiesAt({ readText: (s, p) => rawText(source, s, p) }, sha, model)).map((i) => ({ ...i, admin: model.org.admins.includes(i.name) }));
     const services = await Promise.all(
       identities
         .filter((i) => i.type === "service")

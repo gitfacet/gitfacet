@@ -36,12 +36,20 @@ test("inspects and plans empty and uninitialized repositories with canonical .or
   assert.deepEqual(emptyFiles.map((f) => f.path), [".org/identities.yaml", ".permissions", "README.md"]);
   const doc = parseDocument(emptyFiles[0].text).toJS() as { version: number; identities: Record<string, { admin?: boolean; iss?: string; sub?: string; email?: string }> };
   assert.equal(doc.version, 3);
-  assert.deepEqual(doc.identities.alice, { admin: true, iss: "https://app.example/api/auth", sub: "user_1", email: "a@example.com" });
+  // No `admin:` key: admin on the root .permissions is what makes them the repository admin.
+  assert.deepEqual(doc.identities.alice, { iss: "https://app.example/api/auth", sub: "user_1", email: "a@example.com" });
+  assert.deepEqual(parseDocument(emptyFiles[1].text).toJS(), { version: 2, grants: { "@all": "read", alice: "admin" } });
 
   const needsBootstrap = inspectRepoBootstrap({ hasRootPermissions: true, identity: { sub: "user_1" }, isEmptyRepo: false });
   assert.equal(needsBootstrap.status, "needs_bootstrap");
-  const bootstrapFiles = planBootstrapFiles({ status: needsBootstrap.status, hasPermissions: true, identity: { sub: "user_1" }, issuerUrl: "https://app.example/api/auth/", username: "alice" });
-  assert.deepEqual(bootstrapFiles.map((f) => f.path), [".org/identities.yaml"]);
+  const root = 'version: 2\n# keep\ngrants:\n  "@all": read\n';
+  const bootstrapFiles = planBootstrapFiles({ status: needsBootstrap.status, hasPermissions: true, existingAcl: { permFiles: [{ path: ".permissions", text: root }], groupFiles: [] }, identity: { sub: "user_1" }, issuerUrl: "https://app.example/api/auth/", username: "alice" });
+  // An existing root .permissions gets the admin grant added, and keeps the rest.
+  assert.deepEqual(bootstrapFiles.map((f) => f.path), [".org/identities.yaml", ".permissions"]);
+  assert.doesNotMatch(bootstrapFiles[0].text, /admin/);
+  assert.equal(bootstrapFiles[1].text, root + '  "alice": admin\n');
+  // Its text must be known to be edited.
+  assert.throws(() => planBootstrapFiles({ status: "needs_bootstrap", hasPermissions: true, identity: { sub: "user_1" }, issuerUrl: "https://app.example/api/auth/", username: "alice" }));
 });
 
 test("recognizes canonical .org/identities.yaml (with service accounts) and legacy .org/users.yaml, rejecting both simultaneously", () => {
@@ -59,7 +67,9 @@ test("recognizes canonical .org/identities.yaml (with service accounts) and lega
     "",
   ].join("\n");
   const readyCanonical = inspectRepoBootstrap({ identitiesText: canonical, hasRootPermissions: null, identity: { sub: "user_1" }, issuerUrl: "https://app.example/api/auth", isEmptyRepo: false });
-  assert.deepEqual(readyCanonical, { status: "ready", memberName: "alice", isAdmin: true, hasRootPermissions: null, directoryPath: IDENTITIES_PATH });
+  // The legacy `admin: true` is still accepted, but says nothing: whether they administer the
+  // repository is decided by the root .permissions, which isn't read here.
+  assert.deepEqual(readyCanonical, { status: "ready", memberName: "alice", isAdmin: false, hasRootPermissions: null, directoryPath: IDENTITIES_PATH });
 
   const legacy = "version: 2\nusers:\n  bob:\n    email: bob@example.com\n";
   const readyLegacy = inspectRepoBootstrap({ usersText: legacy, hasRootPermissions: null, identity: { sub: "user_2", emails: ["BOB@example.com"] }, issuerUrl: "https://app.example/api/auth", isEmptyRepo: false });
@@ -204,7 +214,8 @@ test("enforces directory isolation: needs_member fails closed with 403 and discl
 test("validates existing .permissions and .org/groups files before direct bootstrap", async () => {
   const validAcl: ExistingRepoAcl = {
     permFiles: [
-      { path: ".permissions", text: "version: 2\ngrants:\n  \"@all\": read\n  \"@eng\": write\nfiles:\n  README.md:\n    grants:\n      \"@all\": read\n" },
+      { path: ".permissions", text: "version: 2\ngrants:\n  \"@all\": read\n  \"@eng\": write\n" },
+      { path: "docs/.permissions", text: "version: 2\ngrants:\n  \"@all\": read\nfiles:\n  README.md:\n    grants:\n      \"@all\": read\n" },
       { path: "notes/.permissions", text: "version: 2\ninherit: false\ngrants:\n" },
     ],
     groupFiles: [
@@ -222,7 +233,8 @@ test("validates existing .permissions and .org/groups files before direct bootst
   });
   assert.equal(ok.status, "needs_bootstrap");
   assert.equal(ok.canDirectCommit, true);
-  assert.deepEqual(ok.proposedFiles.map((f) => f.path), [".org/identities.yaml"]);
+  assert.deepEqual(ok.proposedFiles.map((f) => f.path), [".org/identities.yaml", ".permissions"]);
+  assert.deepEqual(parseDocument(ok.proposedFiles[1].text).toJS(), { version: 2, grants: { "@all": "read", "@eng": "write", alice: "admin" } });
 
   const conflictingCases: { label: string; acl: ExistingRepoAcl; username?: string }[] = [
     { label: "other principal in root .permissions", acl: { permFiles: [{ path: ".permissions", text: "version: 2\ngrants:\n  bob: write\n" }], groupFiles: [] } },
@@ -599,7 +611,7 @@ test("a verified writer joins an existing directory as repository admin, and see
   assert.equal(seen.status, "needs_member");
   assert.equal(seen.githubLogin, "alice-gh");
   assert.equal(seen.canDirectCommit, true);
-  assert.deepEqual(parseDocument(seen.proposedFiles[0].text).toJS(), { identities: { alice: { admin: true, iss: "https://issuer.example", sub: "sub_1" } } });
+  assert.deepEqual(parseDocument(seen.proposedFiles[0].text).toJS(), { identities: { alice: { iss: "https://issuer.example", sub: "sub_1" } } });
   assert.deepEqual(parseDocument(seen.proposedFiles[1].text).toJS(), { grants: { alice: "admin" } });
 
   const res = await reviewAndCommit(d, { join: true });
@@ -608,12 +620,14 @@ test("a verified writer joins an existing directory as repository admin, and see
   const [directory, permissions] = commits[0].files;
   assert.ok(directory.text!.startsWith("# people\n"));
   const people = (parseDocument(directory.text!).toJS() as { identities: Record<string, unknown> }).identities;
-  assert.equal((people.alice as { admin?: boolean }).admin, true, "a repository admin");
+  // A repository admin through the root grant below, not through the directory.
+  assert.deepEqual(people.alice, { iss: "https://issuer.example", sub: "sub_1" });
   assert.deepEqual(people.owner, { admin: true, iss: "https://issuer.example", sub: "sub_owner", email: "secret-owner@example.com" });
   assert.equal(permissions.path, ".permissions");
   assert.match(permissions.text!, /owner: write # keep/);
   assert.deepEqual(parseDocument(permissions.text!).toJS(), { version: 2, grants: { owner: "write", alice: "admin" } });
   assert.match(commits[0].message, /verified for alice-gh/);
+  assert.match(commits[0].message, /^chore\(org\): add alice as repository admin/);
 });
 
 test("joining keeps inherit: false, creates a missing root file and moves a legacy directory", async () => {
@@ -705,7 +719,7 @@ test("the diff of a join shows the caller's lines only, and counts what it hides
   const { text, diff } = await diffOf({ [IDENTITIES_PATH]: JOIN_DIRECTORY, ".permissions": JOIN_PERMISSIONS });
   for (const secret of ["owner", "# people", "# keep"]) assert.ok(!JSON.stringify(diff).includes(secret), secret);
   assert.ok(!text.includes("sub_owner"));
-  assert.deepEqual(added(diff[0]), ["  alice:", "    admin: true", "    iss: https://issuer.example", "    sub: sub_1"]);
+  assert.deepEqual(added(diff[0]), ["  alice:", "    iss: https://issuer.example", "    sub: sub_1"]);
   assert.deepEqual(added(diff[1]), ['  "alice": admin']);
   assert.deepEqual(diff.map((f) => f.hidden), [0, 0]);
   assert.equal(diff[0].lines[0].kind, "gap");
@@ -724,4 +738,9 @@ test("the diff of a join shows the caller's lines only, and counts what it hides
 test("without a GitHub proof there is no diff of an existing directory", async () => {
   const d = routeDeps({ tryRawText: async (_s, _sha, path) => (path === IDENTITIES_PATH ? JOIN_DIRECTORY : null) });
   assert.deepEqual(((await (await handleBootstrapGet(joinRequest(), "repo_1", d)).json()) as { diff: unknown }).diff, []);
+});
+
+test("a root .permissions the app can't rewrite is a conflict, not a crash", () => {
+  const existingAcl = { permFiles: [{ path: ".permissions", text: 'version: 2\ngrants:\n  "@all": read\nfiles:\n  "a.md":\n    inherit: false\n    grants: {}\n' }], groupFiles: [] };
+  assert.ok(existingAclProblems(existingAcl).some((p) => p.startsWith(".permissions:")));
 });

@@ -83,9 +83,3 @@ export function parseDirectory(text: string): DirectoryEntry[] {
   return parseIdentities(text).map(({ name, type, sub, email, owner }) => ({ name, type, sub, email, owner }));
 }
 
-/** Repository admins of the directory: the people with `admin: true` (never a service account). */
-export function parseAdmins(text: string): string[] {
-  return parseIdentities(text)
-    .filter((i) => i.type === "user" && i.admin)
-    .map((i) => i.name);
-}

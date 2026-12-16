@@ -8,11 +8,11 @@ import { buildModel } from "./model.ts";
 
 const FILES: Record<string, string> = {
   ".org/identities.yaml":
-    "version: 3\nidentities:\n  # People\n  etienne:\n    admin: true\n    sub: user_e\n  alice:\n    email: alice@acme.test\n  bob:\n    sub: user_b\n  # CI\n  agent-ci:\n    type: service\n    owner: alice\n    sub: mch_ci\n",
+    "version: 3\nidentities:\n  # People\n  etienne:\n    sub: user_e\n  alice:\n    email: alice@acme.test\n  bob:\n    sub: user_b\n  # CI\n  agent-ci:\n    type: service\n    owner: alice\n    sub: mch_ci\n",
   ".org/groups/hr.yaml": "version: 1\nowners:\n  - alice\nmembers:\n  # lead\n  - bob\n  - alice\n",
   ".org/groups/solo.yaml": "version: 1\nmembers: [alice]\n",
   ".org/groups/dev.yaml": "version: 1\nmembers:\n  - bob\n",
-  ".permissions": 'version: 2\ngrants:\n  "@all": read\n',
+  ".permissions": 'version: 2\ngrants:\n  "@all": read\n  etienne: admin\n', // etienne is the repository admin
   "dev/.permissions": 'version: 2\n# Developers\ngrants:\n  "@dev": write\n  "alice": admin\n  "alice.b": read\n',
   "users/alice/.permissions": 'version: 2\ninherit: false\ngrants:\n  "alice": admin\n',
   "users/alice/notes.md": "alice was here",
@@ -72,7 +72,7 @@ function repo(files: Record<string, string>) {
   return { deps, commits };
 }
 
-test("only a super-admin of the repository gets the diff, with the same answer whether the name exists", async () => {
+test("only a repository admin gets the diff, with the same answer whether the name exists", async () => {
   const { deps } = repo(FILES);
   for (const caller of [{ sub: "user_b", emails: [] }, { sub: "user_a", emails: ["alice@acme.test"] }, { sub: "user_z", emails: [] }]) {
     const known = await previewRemoval(deps, { name: "alice", caller });
@@ -106,4 +106,18 @@ test("the diff shows changed lines with their context", () => {
     ["g", "se", "df", "aF", "sg", "g"],
   );
   assert.deepEqual(lineDiff(before, before), []);
+});
+
+test("the last repository admin can't be removed; another one can, with their root grant", async () => {
+  const { deps, commits } = repo(FILES);
+  const last = await previewRemoval(deps, { name: "etienne", caller: etienne });
+  assert.deepEqual([!last.ok && last.status, !last.ok && last.error], [409, "last_admin"]);
+  assert.equal(commits.length, 0);
+  await assert.rejects(plan(FILES, "etienne"), (e: unknown) => (e as { code?: string }).code === "last_admin");
+  // With a second admin, etienne can go, and their root grant goes with them.
+  const two = { ...FILES, ".permissions": FILES[".permissions"] + "  bob: admin\n" };
+  const p = await plan(two, "etienne");
+  const after = applied(two, p.edit);
+  assert.doesNotMatch(after[".permissions"], /etienne/);
+  assert.deepEqual((await modelOf(after)).org.admins, ["bob"]);
 });

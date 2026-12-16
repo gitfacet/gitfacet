@@ -26,7 +26,7 @@ Format: each capability has a `spec.md` with `## Purpose`, then `### Requirement
 
 1. Folder granularity only: the `files:` key is refused at push time (`format` code), read for compatibility ([ADR-001](../../docs/adr/ADR-001-modele-acl.md)).
 2. `git rm -r` of a visible folder that contains a hidden subfolder: the visible content is deleted, the hidden subfolder is kept as is (S07, [ADR-002](../../docs/adr/ADR-002-controle-push.md)).
-3. Built-in `@all` = any authenticated person; `.org/groups/all.yaml` refused at push time; `.org/` modifiable by super-admins only ([ADR-001](../../docs/adr/ADR-001-modele-acl.md)).
+3. Built-in `@all` = any authenticated person; `.org/groups/all.yaml` refused at push time; `.org/` modifiable by repository admins only (`admin` on the root `.permissions`, ADR-019) ([ADR-001](../../docs/adr/ADR-001-modele-acl.md)).
 4. Agents (`agent-*`, `.org/agents.yaml`) out of scope.
 5. Refusals: `remote: git-acl: denied: <path>: <code>: <explanation>`, priority `unauthorized` > `format` > `file-too-large` > `different-readers`, no leak ([ADR-002](../../docs/adr/ADR-002-controle-push.md)).
 6. Sign-in through the `gfct` CLI and the `/.well-known/oauth-protected-resource` discovery ([ADR-005](../../docs/adr/ADR-005-authentification-duale.md)).

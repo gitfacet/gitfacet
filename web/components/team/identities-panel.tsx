@@ -202,7 +202,7 @@ function RepoCell({
 function AdminCheckbox({ checked, onChange }: { checked: boolean; onChange: (v: boolean) => void }) {
   return (
     <label className="flex items-center gap-2 text-xs text-muted-foreground">
-      <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} /> Repository admin (every right, edits .org/)
+      <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} /> Admin (Full access to the root folder, can add people)
     </label>
   );
 }

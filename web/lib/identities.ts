@@ -59,6 +59,7 @@ export function parseIdentities(text: string): Identity[] {
   return Object.entries(map).map(([name, e]) => ({
     name,
     type: e?.type === "service" ? "service" : "user",
+    /** Legacy `admin: true` flag: grants nothing, repository admins come from the root `.permissions`. */
     admin: e?.admin === true,
     iss: str(e?.iss),
     sub: str(e?.sub),
@@ -181,7 +182,8 @@ export function applyChange(dir: DirectoryFile | null, change: IdentityChange): 
       if (!EMAIL_RE.test(change.email) || change.email.length > 254) throw new IdentityError("invalid", "Enter a valid email address.");
       const taken = current.find((i) => i.email === change.email);
       if (taken) throw new IdentityError("exists", `${change.email} is already used by ${taken.name}.`);
-      entries.set(change.name, doc.createNode(change.admin ? { admin: true, email: change.email } : { email: change.email }));
+      // Admin or not is said by the root .permissions (lib/identities-save.ts), never here.
+      entries.set(change.name, doc.createNode({ email: change.email }));
       message = `chore(org): add ${change.name} to ${IDENTITIES_PATH}${change.admin ? " as repository admin" : ""}`;
       break;
     }
@@ -192,7 +194,7 @@ export function applyChange(dir: DirectoryFile | null, change: IdentityChange): 
         (i) => i.type === "user" && (!i.iss || i.iss.replace(/\/+$/, "") === change.iss) && (i.sub ? i.sub === change.sub : !!change.email && i.email === change.email),
       );
       if (taken) throw new IdentityError("exists", `This person is already in the directory as ${taken.name}.`);
-      entries.set(change.name, doc.createNode({ ...(change.admin ? { admin: true } : {}), ...(change.iss ? { iss: change.iss } : {}), sub: change.sub }));
+      entries.set(change.name, doc.createNode({ ...(change.iss ? { iss: change.iss } : {}), sub: change.sub }));
       message = `chore(org): add ${change.name} to ${IDENTITIES_PATH}${change.admin ? " as repository admin" : ""}`;
       break;
     }
@@ -218,8 +220,6 @@ export function applyChange(dir: DirectoryFile | null, change: IdentityChange): 
     case "remove": {
       const target = byName.get(change.name);
       if (!target) throw new IdentityError("not_found", `${change.name} isn't in the directory.`);
-      if (target.type === "user" && target.admin && current.filter((i) => i.type === "user" && i.admin).length === 1)
-        throw new IdentityError("last_admin", `${change.name} is the last repository admin: make someone else a repository admin first.`);
       for (const item of entries.items) if (isMap(item.value) && item.value.get("owner") === change.name) item.value.delete("owner");
       keepComment(entries, change.name);
       entries.delete(change.name);

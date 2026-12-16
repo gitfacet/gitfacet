@@ -88,7 +88,7 @@ Budgets and behavior of an instance under load, restart and long operations. Ter
 #### Scenario: restart after pushes (M1)
 - **GIVEN** three accepted pushes
 - **WHEN** the container is restarted
-- **THEN** `/ready` answers 200 within 120 s, the three commits are upstream, the super-admin's clone has the upstream head and tree, and u01's clone has its three files
+- **THEN** `/ready` answers 200 within 120 s, the three commits are upstream, the repository admin's clone has the upstream head and tree, and u01's clone has its three files
 
 ### Requirement: Cold start
 [EXISTING] (`image-deployable`, "Readiness check endpoint") with [NEW] budgets. A fresh instance SHALL answer `/ready` 200 by itself and serve a first full clone; the first clone of a ~22-folder view MUST take less than 2 min in front of GitHub.
@@ -96,4 +96,4 @@ Budgets and behavior of an instance under load, restart and long operations. Ter
 #### Scenario: fresh instance (N1)
 - **GIVEN** a new container, small (64 MiB) or large (1.2 GiB) repository
 - **WHEN** it starts
-- **THEN** `/ready` answers 200 within 60 s (small) or 600 s (large), the first clone of the `wide` view takes at most 30 s (small) or 120 s (large), and the super-admin's full clone matches the upstream tree
+- **THEN** `/ready` answers 200 within 60 s (small) or 600 s (large), the first clone of the `wide` view takes at most 30 s (small) or 120 s (large), and the repository admin's full clone matches the upstream tree

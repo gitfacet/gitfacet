@@ -21,13 +21,14 @@ This index was audited against the repository at **December 13, 2026**. The cano
 | [ADR-009](ADR-009-securite-durcissement-et-saas-pool.md) | Security: hardening from the audit and the SaaS josh pool | Accepted and implemented for the hardening and pool code. Remaining product/security choices are tracked in #26 | December 10, 2026 |
 | [ADR-010](ADR-010-publication-oss-publique-anti-pwn-request.md) | Open source publishing in `gitfacet/gitfacet-server`, protected against booby-trapped pull requests | Accepted; the public repository, export checks, sync PR workflow, daily sync check and public `ci.yml`/`publish.yml` exist. Release-governance and registry settings still need a human check | December 10, 2026 |
 | [ADR-011](ADR-011-annuaire-identites-oidc.md) | Directory of people: readable names in the rules, identity by (`iss`, `sub`) | Accepted; optional-directory behavior is superseded by ADR-012, and closed membership is completed by ADR-013 | December 10, 2026 |
-| [ADR-012](ADR-012-annuaire-obligatoire-super-admins.md) | Required directory `.org/users.yaml`, which also names the super-admins (`admins.yaml` removed) | Accepted and implemented; version 2, required administrators and push-time checks are enforced | December 10, 2026 |
+| [ADR-012](ADR-012-annuaire-obligatoire-super-admins.md) | Required directory `.org/users.yaml`, which also names the super-admins (`admins.yaml` removed) | Accepted and implemented; its `admin: true` is superseded by ADR-019 | December 10, 2026 |
 | [ADR-013](ADR-013-strict-member-directory.md) | Strict member directory | Accepted and implemented; `.org/users.yaml` is a closed repository allowlist, with optional OIDC provider filters | December 10, 2026 |
 | [ADR-014](ADR-014-josh-pool-oss.md) | JoshPool in the single-tenant OSS image and public export | Accepted and implemented in the single-tenant gateway and public export allowlist | December 13, 2026 |
 | [ADR-015](ADR-015-identities-and-service-accounts.md) | `.org/identities.yaml` and service accounts for agents (Clerk machines) | Accepted and implemented with workspace/repository ownership binding | December 13, 2026 |
 | [ADR-016](ADR-016-multi-branch.md) | Multi-branch support with branch-carried permissions | Implemented (PR #158, PR #162, PR #169) | December 15, 2026 |
 | [ADR-017](ADR-017-railway-scaling-topology.md) | Railway scaling topology with reconstructible repository caches | Proposed; Stage 1 implemented, Stage 2 designed for OpenTofu rollout | December 14, 2026 |
 | [ADR-018](ADR-018-better-auth.md) | Sign-in with Better Auth, the web app as OIDC issuer | Accepted | December 14, 2026 |
+| [ADR-019](ADR-019-repository-admins-from-root-permissions.md) | Repository admins come from the root `.permissions`; `inherit` written out below the root | Accepted; replaces ADR-012's `admin: true` | December 16, 2026 |
 
 ## Questions still open
 

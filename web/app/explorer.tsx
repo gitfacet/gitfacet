@@ -469,7 +469,6 @@ function SourceLink({ href, children }: { href: string; children: React.ReactNod
 }
 
 const STEP_ICON: Record<Step["kind"], { icon: typeof Plus; cls: string }> = {
-  superadmin: { icon: ShieldCheck, cls: "bg-violet-100 text-violet-700 dark:bg-violet-500/20 dark:text-violet-300" },
   reset: { icon: RotateCcw, cls: "bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300" },
   grant: { icon: Plus, cls: "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300" },
 };
@@ -724,7 +723,7 @@ function AccessPanel({
           {cutLayer &&
             (cutLayer.own ? (
               <Notice icon={Lock} tone="rose" title="Only people listed here have access">
-                This {here} doesn&apos;t inherit access from its parent folders (inherit: false). Repository admins keep full access.
+                This {here} doesn&apos;t inherit access from its parent folders (inherit: false): only the people listed here have access, repository admins included.
               </Notice>
             ) : (
               <Notice icon={Lock} tone="rose" title={`Restricted at ${cutLayer.where}`}>
@@ -830,24 +829,6 @@ function AccessPanel({
               Inherited access is changed on the folder it comes from. To take it away here, untick &ldquo;Inherit access from parent folders&rdquo;.
             </p>
           )}
-        </div>
-      )}
-
-      {model.org.admins.length > 0 && (
-        <div>
-          <SectionTitle>Repository admins</SectionTitle>
-          <ul>
-            {model.org.admins.map((a) => (
-              <AccessRow
-                key={a}
-                avatar={<PrincipalAvatar principal={a} />}
-                name={a}
-                control={<RoleSelectLabel role="admin" />}
-                source={`Repository admin: full access everywhere (${model.org.directoryPath ?? ".org/identities.yaml"})`}
-                href={link(model.org.directoryPath ?? ".org/identities.yaml")()}
-              />
-            ))}
-          </ul>
         </div>
       )}
 
@@ -1387,7 +1368,7 @@ function Details({
             </TableHeader>
             <TableBody>
               {audience.map((a) => {
-                const decisive = a.steps[0]?.kind === "superadmin" ? a.steps[0] : a.steps[a.steps.length - 1];
+                const decisive = a.steps[a.steps.length - 1];
                 return (
                   <TableRow
                     key={a.user}

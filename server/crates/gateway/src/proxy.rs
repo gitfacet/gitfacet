@@ -2966,15 +2966,16 @@ MemAvailable:    1048576 kB\n";
         vec![
             (
                 ".org/users.yaml".into(),
-                "version: 2\nusers:\n  etienne:\n    admin: true\n    email: etienne@acme.test\n  claire:\n    email: claire@acme.test\n".into(),
+                "version: 2\nusers:\n  etienne:\n    email: etienne@acme.test\n  claire:\n    email: claire@acme.test\n".into(),
             ),
             (
                 ".org/groups/rh.yaml".into(),
                 "version: 1\nmembers:\n  - claire\n".into(),
             ),
+            // etienne is the repository admin.
             (
                 ".permissions".into(),
-                "version: 2\ngrants:\n  \"@rh\": read\n".into(),
+                "version: 2\ngrants:\n  \"@rh\": read\n  etienne: admin\n".into(),
             ),
             ("rh/.permissions".into(), rh.into()),
         ]
@@ -3026,7 +3027,7 @@ MemAvailable:    1048576 kB\n";
                     r.push((
                         ".org/users.yaml".into(),
                         format!(
-                            "version: 2\nusers:\n  etienne:\n    admin: true\n    iss: {TEST_ISS}\n    sub: user_e\n  claire:\n    email: claire@acme.test\n"
+                            "version: 2\nusers:\n  etienne:\n    iss: {TEST_ISS}\n    sub: user_e\n  claire:\n    email: claire@acme.test\n"
                         ),
                     ));
                     ("td".into(), r)
@@ -3037,7 +3038,7 @@ MemAvailable:    1048576 kB\n";
                     r.push((
                         ".org/identities.yaml".into(),
                         format!(
-                            "version: 3\nidentities:\n  etienne:\n    admin: true\n    iss: {TEST_ISS}\n    sub: user_e\n  a-b:\n    iss: {TEST_ISS}\n    sub: user_ab\n    email: a+b@acme.test\n"
+                            "version: 3\nidentities:\n  etienne:\n    iss: {TEST_ISS}\n    sub: user_e\n  a-b:\n    iss: {TEST_ISS}\n    sub: user_ab\n    email: a+b@acme.test\n"
                         ),
                     ));
                     r.push((
@@ -3550,7 +3551,7 @@ MemAvailable:    1048576 kB\n";
                 snapshot(respond(&app, get(path, Some(&basic_with(user, secret)))).await).await
             }
         };
-        // Right subject regardless of provider-derived name: etienne (super-admin).
+        // Right subject regardless of provider-derived name: etienne (repository admin).
         let (status, _, _) = go("et", "oidc:user_e:et@example.test").await;
         assert_eq!(status, StatusCode::OK);
         // Another account whose derived name is "etienne": refused, never gets etienne's rights.
@@ -4733,11 +4734,12 @@ MemAvailable:    1048576 kB\n";
                     vec![
                         (
                             ".org/users.yaml".into(),
-                            "version: 2\nusers:\n  zoe:\n    admin: true\n    email: zoe@acme.test\n  alice:\n    email: alice@acme.test\n".into(),
+                            "version: 2\nusers:\n  zoe:\n    email: zoe@acme.test\n  alice:\n    email: alice@acme.test\n".into(),
                         ),
+                        // zoe is the repository admin.
                         (
                             ".permissions".into(),
-                            "version: 2\ngrants:\n  \"@all\": read\n".into(),
+                            "version: 2\ngrants:\n  \"@all\": read\n  zoe: admin\n".into(),
                         ),
                     ],
                 ))
