@@ -5134,6 +5134,24 @@ MemAvailable:    1048576 kB\n";
         idle_timeout: Duration,
         max_lifetime: Duration,
     ) -> (ChildUploadStream, Arc<Semaphore>) {
+        let (stream, stages, stdin) =
+            test_child_upload_stream_with_stdin(dir, script, idle_timeout, max_lifetime).await;
+        drop(stdin);
+        (stream, stages)
+    }
+
+    /// Like `test_child_upload_stream`, but hands the child's stdin to the test so it decides
+    /// when the child produces output.
+    async fn test_child_upload_stream_with_stdin(
+        dir: PathBuf,
+        script: &str,
+        idle_timeout: Duration,
+        max_lifetime: Duration,
+    ) -> (
+        ChildUploadStream,
+        Arc<Semaphore>,
+        tokio::process::ChildStdin,
+    ) {
         std::fs::create_dir(&dir).unwrap();
         let mut child = tokio::process::Command::new("sh")
             .args(["-c", script])
@@ -5144,9 +5162,7 @@ MemAvailable:    1048576 kB\n";
             .spawn()
             .unwrap();
         let stdin = child.stdin.take().unwrap();
-        let stdin_task = tokio::spawn(async move {
-            drop(stdin);
-        });
+        let stdin_task = tokio::spawn(async {});
         let stdout = child.stdout.take().unwrap();
         let stages = Arc::new(Semaphore::new(1));
         let permit = Arc::clone(&stages).try_acquire_owned().unwrap();
@@ -5173,7 +5189,35 @@ MemAvailable:    1048576 kB\n";
                 done: false,
             },
             stages,
+            stdin,
         )
+    }
+
+    /// Upper bound, in real time, for waits that only depend on the operating system (a child
+    /// writing to a pipe, a killed child being reaped). It only turns a hang into a failure:
+    /// the waits below end as soon as the awaited event happens.
+    const OS_WAIT_BOUND: Duration = Duration::from_secs(30);
+
+    /// Runs `future` while the paused test clock is held still. Tokio does not auto-advance a
+    /// paused clock while a `spawn_blocking` task runs, so waiting here on a child process
+    /// cannot fire unrelated timers however slow the machine is. Past `OS_WAIT_BOUND` the hold
+    /// is released, the clock moves again, and the test fails on its timing assertions instead
+    /// of hanging.
+    async fn with_clock_held<F: Future>(future: F) -> F::Output {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let hold = tokio::task::spawn_blocking(move || {
+            let _ = released.recv_timeout(OS_WAIT_BOUND);
+        });
+        let output = future.await;
+        drop(release);
+        hold.await.unwrap();
+        output
+    }
+
+    async fn next_upload_item(
+        stream: &mut Pin<Box<ChildUploadStream>>,
+    ) -> Option<Result<axum::body::Bytes, std::io::Error>> {
+        std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await
     }
 
     #[tokio::test]
@@ -5215,20 +5259,21 @@ MemAvailable:    1048576 kB\n";
             std::process::id(),
             UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
         ));
-        let (stream, stages) = test_child_upload_stream(
+        // Deadlines far beyond the wait bound: only the cancellation sent on drop can end the
+        // supervisor in time.
+        let (mut stream, stages) = test_child_upload_stream(
             dir.clone(),
-            "sleep 30",
-            Duration::from_secs(2),
-            Duration::from_secs(2),
+            "sleep 3600",
+            Duration::from_secs(3600),
+            Duration::from_secs(3600),
         )
         .await;
+        let supervisor = std::mem::replace(&mut stream.supervisor, tokio::spawn(async {}));
         drop(stream);
-        for _ in 0..100 {
-            if !dir.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        tokio::time::timeout(OS_WAIT_BOUND, supervisor)
+            .await
+            .expect("dropping the stream must stop the upload")
+            .unwrap();
         assert!(!dir.exists());
         assert_eq!(stages.available_permits(), 1);
     }
@@ -5240,53 +5285,77 @@ MemAvailable:    1048576 kB\n";
             std::process::id(),
             UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
         ));
-        let (_stream, stages) = test_child_upload_stream(
+        // The lifetime bound sits far beyond the wait bound: only the idle deadline can end
+        // the silent child in time. The stream itself is never polled; the test waits on the
+        // supervisor task directly.
+        let (mut stream, stages) = test_child_upload_stream(
             dir.clone(),
-            "sleep 30",
+            "sleep 3600",
             Duration::from_millis(50),
-            Duration::from_secs(20),
+            Duration::from_secs(3600),
         )
         .await;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        loop {
-            if !dir.exists() && stages.available_permits() == 1 {
-                break;
-            }
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        tokio::time::timeout(OS_WAIT_BOUND, &mut stream.supervisor)
+            .await
+            .expect("an idle upload must be stopped without polling the stream")
+            .unwrap();
+        assert!(!dir.exists());
+        assert_eq!(stages.available_permits(), 1);
     }
 
-    #[tokio::test]
+    /// Each chunk read from the child pushes the idle deadline back, so an upload that keeps
+    /// producing output outlives its idle timeout, and the deadline fires once output stops.
+    ///
+    /// The clock is paused and the test decides when the child writes (the child is `cat`,
+    /// fed byte by byte). Waits on the child run with the clock held, so the timeline below is
+    /// exact whatever the machine's speed: it does not depend on how fast a process starts.
+    #[tokio::test(start_paused = true)]
     async fn staged_upload_progress_resets_idle_timeout() {
+        let idle = Duration::from_millis(120);
+        let max_lifetime = Duration::from_secs(3600);
+        let step = idle * 3 / 4;
+        let steps = 6u32;
         let dir = std::env::temp_dir().join(format!(
             "git-acl-upload-stream-progress-{}-{}",
             std::process::id(),
             UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
         ));
-        let (stream, stages) = test_child_upload_stream(
-            dir.clone(),
-            "for i in $(seq 1 6); do printf x; sleep 0.04; done",
-            Duration::from_millis(120),
-            Duration::from_secs(2),
-        )
-        .await;
+        let (stream, stages, mut stdin) =
+            test_child_upload_stream_with_stdin(dir.clone(), "exec cat", idle, max_lifetime).await;
         let mut stream = Box::pin(stream);
-        let mut chunks = 0;
-        loop {
-            let item = tokio::time::timeout(
-                Duration::from_secs(2),
-                std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)),
-            )
-            .await
-            .unwrap();
+        let start = tokio::time::Instant::now();
+        for _ in 0..steps {
+            let item = with_clock_held(async {
+                stdin.write_all(b"x").await.unwrap();
+                stdin.flush().await.unwrap();
+                next_upload_item(&mut stream).await
+            })
+            .await;
             match item {
-                Some(Ok(bytes)) => chunks += bytes.len(),
-                Some(Err(error)) => panic!("unexpected upload stream error: {error}"),
-                None => break,
+                Some(Ok(bytes)) => assert_eq!(&bytes[..], b"x"),
+                other => panic!("expected one byte of upload output, got {other:?}"),
             }
+            tokio::time::sleep(step).await;
+            // Still running: the stage permit is held until the supervisor cleans up.
+            assert!(dir.exists());
+            assert_eq!(stages.available_permits(), 0);
         }
-        assert!(chunks >= 6);
+        // Without the resets, the idle deadline would have fired long ago.
+        assert_eq!(start.elapsed(), step * steps);
+        assert!(start.elapsed() > idle * 4);
+
+        // Output stops: the deadline, last reset `step` ago, fires once the rest of `idle` has
+        // elapsed, and the upload is stopped and cleaned up well before its lifetime bound.
+        tokio::time::sleep(idle - step).await;
+        with_clock_held(async {
+            match next_upload_item(&mut stream).await {
+                None => {}
+                Some(Ok(bytes)) => panic!("unexpected upload output after idling: {bytes:?}"),
+                Some(Err(error)) => panic!("unexpected upload stream error: {error}"),
+            }
+        })
+        .await;
+        assert_eq!(start.elapsed(), step * (steps - 1) + idle);
         assert!(!dir.exists());
         assert_eq!(stages.available_permits(), 1);
     }
