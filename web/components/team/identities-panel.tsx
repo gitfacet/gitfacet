@@ -39,7 +39,7 @@ type Props = {
 };
 
 const rowClass = "[&>*]:border-b last:[&>*]:border-b-0";
-const stickyCell = "bg-card sm:sticky sm:left-0 sm:z-10";
+const stickyCell = "bg-card sm:sticky sm:left-0 sm:z-20";
 const nameCell = `px-3 py-2.5 font-normal ${stickyCell}`;
 const repoCell = "border-l px-3 py-2.5";
 
@@ -105,7 +105,7 @@ export function IdentitiesPanel({ people, agents, me, repos }: Props) {
                       <Bot className="size-4" />
                     </span>
                     <div className="min-w-0">
-                      <p className="truncate font-mono">{agent.name}</p>
+                      <p className="truncate font-mono text-xs font-medium">{agent.name}</p>
                       <p className="text-xs text-muted-foreground">Service account</p>
                     </div>
                   </div>
@@ -115,7 +115,7 @@ export function IdentitiesPanel({ people, agents, me, repos }: Props) {
                     {r.id === agent.repoId ? (
                       <div className="group/cell flex items-center justify-between gap-2">
                         <div className="min-w-0">
-                          <p className="font-mono">{agent.name}</p>
+                          <p className="font-mono text-xs font-medium">{agent.name}</p>
                           <p className="text-xs text-muted-foreground">{agent.owner ? `Owned by ${agent.owner}` : "No owner"}</p>
                         </div>
                         {r.superAdmin && <Remove name={agent.name} repo={r} onClick={() => setRemoving({ repo: r, name: agent.name })} />}
@@ -212,7 +212,7 @@ function RepoCell({
     <div className="group/cell flex items-center justify-between gap-2">
       <div className="min-w-0">
         <p className="flex flex-wrap items-center gap-x-2 gap-y-1">
-          <span className="font-mono">{identity.name}</span>
+          <span className="font-mono text-xs font-medium">{identity.name}</span>
           {identity.admin && (
             <Badge variant="secondary" title="Full access to the root folder: a repository admin, who can add people">
               Full access
