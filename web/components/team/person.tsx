@@ -7,8 +7,8 @@ function initials(name: string): string {
   return parts.slice(0, 2).map((p) => p[0]!.toUpperCase()).join("") || "?";
 }
 
-/** Avatar, name and email of a member or an invited person. */
-export function Person({ row, me }: { row: PersonRow; me: string }) {
+/** Avatar, name and email of a member or an invited person; `showSub` adds their account ID (the `sub` in identities). */
+export function Person({ row, me, showSub = false }: { row: PersonRow; me: string; showSub?: boolean }) {
   const { member, invitation } = row;
   const title = member?.name ?? invitation?.email ?? "";
   const detail = member && member.email !== member.name ? member.email : null;
@@ -31,6 +31,11 @@ export function Person({ row, me }: { row: PersonRow; me: string }) {
           {member && <CopyUserId id={member.userId} name={member.name} />}
         </div>
         {detail && <p className="truncate text-xs text-muted-foreground">{detail}</p>}
+        {showSub && member && (
+          <p className="truncate font-mono text-[11px] text-muted-foreground" title="Account ID: the sub written in .org/identities.yaml">
+            {member.userId}
+          </p>
+        )}
       </div>
     </div>
   );

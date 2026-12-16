@@ -79,7 +79,7 @@ export function IdentitiesPanel({ people, agents, me, repos }: Props) {
             {people.map((row) => (
               <tr key={row.key} className={rowClass}>
                 <th scope="row" className={nameCell}>
-                  <Person row={row} me={me} />
+                  <Person row={row} me={me} showSub />
                 </th>
                 {repos.map((r) => (
                   <td key={r.id} className={repoCell}>
