@@ -830,7 +830,10 @@ iac_auth_cleanup_invariants() {
       grep -Eq 'GITHUB_OAUTH_CLIENT_SECRET[[:space:]]*= var\.github_oauth_client_secret' "$root/infra/envs/$env/main.tf" || return 1
   done
   [[ $(grep -Fc 'GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}' "$wf/cd-saas.yml") == 4 ]] &&
+    [[ $(grep -Fc 'GITHUB_OAUTH_CLIENT_SECRET: ${{ secrets.GH_OAUTH_CLIENT_SECRET }}' "$wf/cd-saas.yml") == 4 ]] &&
     grep -Fq 'GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}' "$wf/infra-ci.yml" &&
+    grep -Fq 'GITHUB_OAUTH_CLIENT_ID: ${{ vars.GH_OAUTH_CLIENT_ID }}' "$wf/infra-ci.yml" &&
+    grep -Fq 'GITHUB_OAUTH_CLIENT_SECRET: ${{ secrets.GH_OAUTH_CLIENT_SECRET }}' "$wf/infra-ci.yml" &&
     grep -Fq 'if [[ -n "${TF_VAR_otel_exporter_otlp_endpoint:-}" && -z "${TF_VAR_otel_exporter_otlp_headers:-}" ]]' "$wf/infra-ci.yml" &&
     grep -Fq 'export TF_VAR_otel_exporter_otlp_headers=plan' "$wf/infra-ci.yml" &&
     grep -Fq 'from = module.dns.restapi_object.record' "$root/infra/envs/staging/main.tf" &&

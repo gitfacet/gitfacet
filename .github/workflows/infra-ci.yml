@@ -197,6 +197,8 @@ jobs:
       RESEND_REGION: ${{ vars.RESEND_REGION }}
       GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
       GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+      GITHUB_OAUTH_CLIENT_ID: ${{ vars.GH_OAUTH_CLIENT_ID }}
+      GITHUB_OAUTH_CLIENT_SECRET: ${{ secrets.GH_OAUTH_CLIENT_SECRET }}
       # Optional Grafana Cloud settings are supplied by staging/production when configured.
       # Terraform defaults keep oss-demo and unset environments fail-safe.
       TF_VAR_otel_exporter_otlp_endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}
