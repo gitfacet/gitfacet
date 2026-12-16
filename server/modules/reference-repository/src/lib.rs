@@ -1,7 +1,7 @@
 //! Local bare reference repositories used by the gateway.
 //!
 //! The repository is deliberately a small, private implementation detail. It contains only the
-//! upstream branch and is never exposed as a client-facing Git endpoint. Credentials are supplied
+//! upstream default branch and is never exposed as a client-facing Git endpoint. Credentials are supplied
 //! to Git through its environment and are never included in command arguments or logs.
 
 use std::collections::BTreeMap;
@@ -799,7 +799,7 @@ impl ReferenceRepository {
         self.remote_head(remote_url, auth.as_ref()).await
     }
 
-    /// Check every upstream head and validate the default branch before returning any state.
+    /// Check the upstream default branch before returning any state.
     pub async fn check_branches(
         &self,
         remote_url: &str,
@@ -809,7 +809,7 @@ impl ReferenceRepository {
         self.remote_snapshot(remote_url, auth.as_ref()).await
     }
 
-    /// Synchronize all validated heads and atomically publish the resulting snapshot.
+    /// Synchronize the validated default branch and atomically publish the resulting snapshot.
     pub async fn fetch_snapshot_if_needed(
         &self,
         remote_url: &str,
@@ -977,10 +977,20 @@ impl ReferenceRepository {
             "--no-tags",
             "--quiet",
             remote_url,
-            "+refs/heads/*:refs/heads/*",
+            &format!(
+                "+refs/heads/{}:refs/heads/{}",
+                self.default_branch(),
+                self.default_branch()
+            ),
         ]))
         .await
         .map_err(|_| anyhow::anyhow!("reference synchronization failed"))?;
+        run(self.git(None).args([
+            "symbolic-ref",
+            "HEAD",
+            &format!("refs/heads/{}", self.default_branch()),
+        ]))
+        .await?;
         let refs = run(self
             .git(None)
             .args(["for-each-ref", "--format=%(refname)", "refs/heads"]))
@@ -989,7 +999,7 @@ impl ReferenceRepository {
             let Some(branch) = reference.strip_prefix("refs/heads/") else {
                 continue;
             };
-            if !snapshot.heads.contains_key(branch) {
+            if branch != self.default_branch() || !snapshot.heads.contains_key(branch) {
                 run(self.git(None).args(["update-ref", "-d", reference])).await?;
             }
         }
@@ -1075,11 +1085,21 @@ impl ReferenceRepository {
             "--no-tags",
             "--quiet",
             remote_url,
-            "+refs/heads/*:refs/heads/*",
+            &format!(
+                "+refs/heads/{}:refs/heads/{}",
+                self.default_branch(),
+                self.default_branch()
+            ),
         ]);
         run(&mut cmd)
             .await
             .map_err(|_| anyhow::anyhow!("reference synchronization failed"))?;
+        run(self.git(None).args([
+            "symbolic-ref",
+            "HEAD",
+            &format!("refs/heads/{}", self.default_branch()),
+        ]))
+        .await?;
         let bytes_after = self.object_bytes().await.unwrap_or(bytes_before);
         let after_s = self.read_head().await?;
         let after = parse_oid(&after_s).context("invalid synchronized head")?;
@@ -1201,9 +1221,14 @@ impl ReferenceRepository {
         }
         let mut cmd = self.git(auth);
         cmd.env("GIT_PROTOCOL", "version=2");
-        let out = run(cmd.args(["ls-remote", "--refs", remote_url, "refs/heads/*"]))
-            .await
-            .context("checking upstream head")?;
+        let out = run(cmd.args([
+            "ls-remote",
+            "--refs",
+            remote_url,
+            &format!("refs/heads/{}", self.default_branch()),
+        ]))
+        .await
+        .context("checking upstream head")?;
         parse_ls_remote_branch_snapshot(&out, self.default_branch(), self.config.max_branches)
     }
 
@@ -1314,7 +1339,7 @@ impl ReferenceRepository {
         let mut heads = BTreeMap::new();
         for line in String::from_utf8(out)?.lines() {
             let (branch, oid) = line.split_once(' ').context("invalid local branch ref")?;
-            if !valid_branch(branch) {
+            if !valid_branch(branch) || branch != self.default_branch() {
                 continue;
             }
             validate_oid(oid)?;
@@ -1654,13 +1679,15 @@ fn pkt_line(value: &[u8]) -> Vec<u8> {
     line
 }
 
-pub fn ls_refs_request_body(_default_branch: &str) -> Vec<u8> {
+pub fn ls_refs_request_body(default_branch: &str) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend(pkt_line(b"command=ls-refs\n"));
     body.extend_from_slice(b"0001");
     body.extend(pkt_line(b"peel\n"));
     body.extend(pkt_line(b"symrefs\n"));
-    body.extend(pkt_line(b"ref-prefix refs/heads/\n"));
+    body.extend(pkt_line(
+        format!("ref-prefix refs/heads/{default_branch}\n").as_bytes(),
+    ));
     body.extend_from_slice(b"0000");
     body
 }
@@ -1721,6 +1748,9 @@ pub fn parse_pktline_branch_snapshot(
             tracing::debug!("ignoring unsupported upstream branch name");
             continue;
         }
+        if branch != default_branch {
+            continue;
+        }
         let oid = oid.to_ascii_lowercase();
         if let Some(previous) = heads.get(branch) {
             if previous != &oid {
@@ -1758,6 +1788,9 @@ pub fn parse_ls_remote_branch_snapshot(
         let Some(branch) = reference.strip_prefix("refs/heads/") else {
             continue;
         };
+        if branch != default_branch {
+            continue;
+        }
         if branch.is_empty() {
             bail!("invalid branch name in upstream response")
         }
@@ -2424,9 +2457,7 @@ mod tests {
         ]
         .concat();
         let snapshot = parse_branch_snapshot(&body, "main").unwrap();
-        assert_eq!(snapshot.heads.len(), 2);
-        assert_eq!(snapshot.heads["feature"], b);
-        assert_eq!(snapshot.heads["main"], a);
+        assert_eq!(snapshot.heads, BTreeMap::from([("main".into(), a.into())]));
     }
 
     #[test]
@@ -2452,9 +2483,8 @@ mod tests {
         assert_eq!(
             parse_ls_remote_branch_snapshot(plain.as_bytes(), "main", DEFAULT_MAX_BRANCHES)
                 .unwrap()
-                .heads
-                .len(),
-            2
+                .heads,
+            BTreeMap::from([("main".into(), a.into())])
         );
     }
     #[tokio::test]
@@ -3241,7 +3271,6 @@ mod tests {
         let source = root.join("source");
         let upstream_root = root.join("upstream-ref");
         let local_root_1 = root.join("gateway-ref-1");
-        let local_root_2 = root.join("gateway-ref-2");
         std::fs::create_dir_all(&source).unwrap();
         command(
             &root,
@@ -3306,17 +3335,13 @@ mod tests {
             .check_branches(&remote_url, Some(&auth))
             .await
             .unwrap();
-        assert_eq!(
-            snap1.heads,
-            BTreeMap::from([("main".into(), v1.clone()), ("feat".into(), f1.clone())])
-        );
+        assert_eq!(snap1.heads, BTreeMap::from([("main".into(), v1.clone())]));
         gateway
             .fetch_snapshot_if_needed(&remote_url, Some(&auth), &snap1, "action")
             .await
             .unwrap();
         assert_eq!(gateway.read_heads().await.unwrap(), snap1.heads);
-        assert_eq!(gateway.branch_head("feat").await.unwrap(), f1);
-        assert!(gateway.contains_commit(&f1).await.unwrap());
+        assert!(gateway.branch_head("feat").await.is_err());
 
         // Subsequent unchanged snapshot syncs take the lock-free cached fast path even if
         // `fetch_lock` is contended.
@@ -3332,64 +3357,48 @@ mod tests {
         assert_eq!(fast_report.bytes, 0);
         drop(held_fetch);
 
-        // Upstream fast-forwards `feat` to `f2` before a stale snapshot `{main: v1, feat: f1}` syncs.
-        command(&upstream_repo, &["update-ref", "refs/heads/feat", &f2]);
-        let gateway2 = ReferenceRepository::new(
-            local_root_2,
-            TenantContext {
-                id: "gateway".into(),
-                repo: "org/repo".into(),
-                branch: "main".into(),
-            },
-        )
-        .unwrap();
-        gateway2
-            .fetch_snapshot_if_needed(&remote_url, Some(&auth), &snap1, "action")
-            .await
-            .unwrap();
-        assert!(gateway2.contains_commit(&f1).await.unwrap());
-        assert_eq!(gateway2.branch_head("feat").await.unwrap(), f2);
-
-        // Upstream deletes `feat`: mirror prunes `refs/heads/feat`.
-        command(&upstream_repo, &["update-ref", "-d", "refs/heads/feat"]);
-        let snap_after_delete = gateway
+        // A later default-branch check still synchronizes only `main`.
+        command(&upstream_repo, &["update-ref", "refs/heads/main", &f2]);
+        let snap_after = gateway
             .check_branches(&remote_url, Some(&auth))
             .await
             .unwrap();
         assert_eq!(
-            snap_after_delete.heads,
-            BTreeMap::from([("main".into(), v1.clone())])
+            snap_after.heads,
+            BTreeMap::from([("main".into(), f2.clone())])
         );
         gateway
-            .fetch_snapshot_if_needed(&remote_url, Some(&auth), &snap_after_delete, "action")
+            .fetch_snapshot_if_needed(&remote_url, Some(&auth), &snap_after, "action")
             .await
             .unwrap();
-        assert_eq!(gateway.read_heads().await.unwrap(), snap_after_delete.heads);
-        assert!(gateway.branch_head("feat").await.is_err());
+        assert_eq!(gateway.branch_head("main").await.unwrap(), f2);
 
-        // `max_branches` ceiling rejects snapshots exceeding the bound.
+        // Non-default refs are ignored even with a one-branch ceiling.
         let pkt = |line: &str| format!("{:04x}{line}", line.len() + 4);
         let pkt_body = format!(
             "{}{}0000",
             pkt(&format!("{v1} refs/heads/main\n")),
             pkt(&format!("{f1} refs/heads/feat\n"))
         );
-        let pkt_err = parse_pktline_branch_snapshot(
-            pkt_body.as_bytes(),
-            "main",
-            1,
-            BRANCH_RESPONSE_MAX_BYTES,
-        )
-        .unwrap_err();
-        assert!(
-            pkt_err.to_string().contains("ALERT branches ceiling"),
-            "{pkt_err:#}"
+        assert_eq!(
+            parse_pktline_branch_snapshot(
+                pkt_body.as_bytes(),
+                "main",
+                1,
+                BRANCH_RESPONSE_MAX_BYTES
+            )
+            .unwrap()
+            .heads
+            .len(),
+            1
         );
         let ls_body = format!("{v1}\trefs/heads/main\n{f1}\trefs/heads/feat\n");
-        let ls_err = parse_ls_remote_branch_snapshot(ls_body.as_bytes(), "main", 1).unwrap_err();
-        assert!(
-            ls_err.to_string().contains("ALERT branches ceiling"),
-            "{ls_err:#}"
+        assert_eq!(
+            parse_ls_remote_branch_snapshot(ls_body.as_bytes(), "main", 1)
+                .unwrap()
+                .heads
+                .len(),
+            1
         );
 
         let _ = std::fs::remove_dir_all(root);
@@ -3409,10 +3418,7 @@ mod tests {
         ]
         .concat();
         let pkt_snap = parse_branch_snapshot(&pkt_body, "main").unwrap();
-        assert_eq!(
-            pkt_snap.heads,
-            BTreeMap::from([("main".into(), a.into()), ("feature".into(), b.into())])
-        );
+        assert_eq!(pkt_snap.heads, BTreeMap::from([("main".into(), a.into())]));
 
         let ls_body = format!(
             "{a}\trefs/heads/main\n{b}\trefs/heads/_deploy\n{c}\trefs/heads/renovate/pkg@1\n{b}\trefs/heads/feature\n"
@@ -3430,7 +3436,7 @@ mod tests {
         .concat();
         assert!(parse_branch_snapshot(&bad_oid_pkt, "main").is_err());
 
-        let bad_oid_ls = format!("{a}\trefs/heads/main\nnot-an-oid\trefs/heads/_deploy\n");
+        let bad_oid_ls = format!("not-an-oid\trefs/heads/main\n");
         assert!(parse_ls_remote_branch_snapshot(
             bad_oid_ls.as_bytes(),
             "main",

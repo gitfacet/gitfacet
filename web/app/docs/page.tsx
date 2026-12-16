@@ -75,7 +75,7 @@ export default function DocsPage() {
           <h1 className="text-3xl font-semibold tracking-tight">The permissions language</h1>
           <p className="text-muted-foreground">
             GitFacet gives every person a filtered clone of one repository. Who sees what is decided by small YAML files that live in the
-            repository itself, versioned and reviewed like any other change.
+            repository itself, versioned and checked before it reaches the main branch.
           </p>
         </header>
 
@@ -459,7 +459,7 @@ grants:
             </span>
           </H2>
           <p>
-            Want an assistant (Claude, ChatGPT, Copilot…) to write or review your rules? Paste the instructions below into the conversation,
+            Want an assistant (Claude, ChatGPT, Copilot…) to write or check your rules? Paste the instructions below into the conversation,
             or point a tool at{" "}
             <Link href="/llms.txt" className="inline-flex items-center gap-1 font-medium underline-offset-4 hover:underline">
               /llms.txt <ExternalLink className="size-3" />

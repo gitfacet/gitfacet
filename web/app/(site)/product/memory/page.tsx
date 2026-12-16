@@ -40,7 +40,7 @@ const loop = [
   {
     n: "03",
     title: "A person promotes the best of it",
-    text: "A useful lesson moves into the knowledge base through a pull request, reviewed like any other page.",
+    text: "A useful lesson moves into the knowledge base through a commit on main, checked by GitFacet before it is accepted.",
   },
 ];
 

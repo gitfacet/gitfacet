@@ -107,9 +107,8 @@ pub struct Advertisement {
     pub tip: Option<String>,
 }
 
-/// Build a protocol-v0 upload advertisement from caller-visible branch tips. Empty views are
-/// omitted. Branches are emitted in bytewise order and `HEAD` is emitted only when the configured
-/// default branch is present and visible.
+/// Build a protocol-v0 upload advertisement from caller-visible branch tips. V1 exposes only the
+/// configured default branch. Tags and every other branch are deliberately omitted.
 pub fn build_upload_advertisement(
     default_branch: &str,
     caps: &str,
@@ -120,15 +119,15 @@ pub fn build_upload_advertisement(
         .filter(|cap| !cap.starts_with("symref=") && !UNSAFE_CAPS.contains(cap))
         .collect::<Vec<_>>()
         .join(" ");
-    let mut refs: Vec<(&str, &str)> = visible
+    let refs: Vec<(&str, &str)> = visible
         .iter()
         .filter(|(branch, tip)| {
-            valid_branch(branch) && tip.as_ref().is_some_and(|tip| is_hex40(tip))
+            *branch == default_branch
+                && valid_branch(branch)
+                && tip.as_ref().is_some_and(|tip| is_hex40(tip))
         })
         .map(|(branch, tip)| (*branch, tip.expect("tip checked above")))
         .collect();
-    refs.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-    refs.dedup_by(|a, b| a.0 == b.0);
     let default_tip = refs
         .iter()
         .find(|(branch, _)| *branch == default_branch)
@@ -148,13 +147,9 @@ pub fn build_upload_advertisement(
             .as_bytes(),
         );
     }
-    for (index, (branch, tip)) in refs.into_iter().enumerate() {
-        let suffix = if default_tip.is_none() && index == 0 {
-            if filtered_caps.is_empty() {
-                "".to_string()
-            } else {
-                format!("\0{filtered_caps}")
-            }
+    if let Some((branch, tip)) = refs.first().copied() {
+        let suffix = if default_tip.is_none() && !filtered_caps.is_empty() {
+            format!("\0{filtered_caps}")
         } else {
             String::new()
         };
@@ -360,28 +355,26 @@ pub fn build_receive_advertisement(branch: &str, tip: Option<&str>) -> Vec<u8> {
     out
 }
 
-/// Multi-branch receive advertisement. The legacy single-branch builder above remains for the
-/// default v0 flow. This variant accepts the caller's visible `(branch, view tip)` pairs and
-/// never emits tags or hidden names.
+/// Receive advertisement restricted to the configured default branch.
 pub fn build_receive_advertisement_for_branches(branches: &[(&str, Option<&str>)]) -> Vec<u8> {
     build_receive_advertisement_for_branches_with_default("main", branches)
 }
 
-/// Multi-branch receive advertisement with an explicit default branch. `HEAD` is emitted only
-/// when that branch is visible, followed by bytewise-sorted branch refs.
+/// Receive advertisement with an explicit default branch. `HEAD` and that branch are emitted
+/// only when the default branch is visible.
 pub fn build_receive_advertisement_for_branches_with_default(
     default_branch: &str,
     branches: &[(&str, Option<&str>)],
 ) -> Vec<u8> {
-    let mut visible: Vec<(&str, &str)> = branches
+    let visible: Vec<(&str, &str)> = branches
         .iter()
         .filter(|(branch, tip)| {
-            valid_branch(branch) && tip.as_ref().is_some_and(|tip| is_hex40(tip))
+            *branch == default_branch
+                && valid_branch(branch)
+                && tip.as_ref().is_some_and(|tip| is_hex40(tip))
         })
         .map(|(branch, tip)| (*branch, tip.expect("tip checked above")))
         .collect();
-    visible.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-    visible.dedup_by(|a, b| a.0 == b.0);
     let mut out = Vec::new();
     push_data(&mut out, b"# service=git-receive-pack\n");
     push_flush(&mut out);
@@ -391,30 +384,16 @@ pub fn build_receive_advertisement_for_branches_with_default(
             format!("{ZERO_ID} capabilities^{{}}\0{RECEIVE_CAPS}\n").as_bytes(),
         );
     } else {
-        let default_tip = visible
-            .iter()
-            .find(|(branch, _)| *branch == default_branch)
-            .map(|(_, tip)| *tip);
-        if let Some(tip) = default_tip {
+        if let Some((_, tip)) = visible.first() {
             push_data(
                 &mut out,
                 format!("{tip} HEAD\0{RECEIVE_CAPS} symref=HEAD:refs/heads/{default_branch}\n")
                     .as_bytes(),
             );
-        } else {
-            let (branch, tip) = visible[0];
             push_data(
                 &mut out,
-                format!("{tip} refs/heads/{branch}\0{RECEIVE_CAPS}\n").as_bytes(),
+                format!("{tip} refs/heads/{default_branch}\n").as_bytes(),
             );
-        }
-        let refs = if default_tip.is_none() {
-            visible.into_iter().skip(1).collect::<Vec<_>>()
-        } else {
-            visible
-        };
-        for (branch, tip) in refs {
-            push_data(&mut out, format!("{tip} refs/heads/{branch}\n").as_bytes());
         }
     }
     push_flush(&mut out);
@@ -724,7 +703,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_branch_builders_sort_and_place_capabilities_once() {
+    fn advertisements_expose_only_the_default_branch() {
         let a = "0123456789012345678901234567890123456789";
         let b = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
         let upload = build_upload_advertisement(
@@ -734,25 +713,25 @@ mod tests {
         );
         let refs = refs_of(&upload);
         assert!(refs[1].starts_with(&format!("{a} HEAD\0symref=HEAD:refs/heads/main caps")));
-        assert!(refs[2].starts_with(&format!("{b} refs/heads/alpha\n")));
-        assert!(!refs[2].contains('\0'));
+        assert_eq!(refs.len(), 3);
+        assert!(refs[2].starts_with(&format!("{a} refs/heads/main\n")));
         let hidden = build_upload_advertisement("main", "caps", &[("alpha", Some(a))]);
         let hidden_refs = refs_of(&hidden);
-        assert!(hidden_refs[1].contains("refs/heads/alpha\0caps"));
+        assert!(hidden_refs[1].contains("capabilities^{}"));
         let receive =
-            build_receive_advertisement_for_branches(&[("zeta", Some(b)), ("alpha", Some(a))]);
+            build_receive_advertisement_for_branches(&[("zeta", Some(b)), ("main", Some(a))]);
         let receive_refs = refs_of(&receive);
-        assert!(receive_refs[1].contains('\0'));
-        assert!(!receive_refs[2].contains('\0'));
+        assert_eq!(receive_refs.len(), 3);
+        assert!(receive_refs[1].contains("HEAD\0"));
+        assert!(receive_refs[2].contains("refs/heads/main\n"));
 
         let hidden_default = build_receive_advertisement_for_branches_with_default(
             "main",
             &[("alpha", Some(a)), ("zeta", Some(b))],
         );
         let hidden_default_refs = refs_of(&hidden_default);
-        assert_eq!(hidden_default_refs.len(), 3);
-        assert!(hidden_default_refs[1].contains("refs/heads/alpha\0"));
-        assert!(hidden_default_refs[2].contains("refs/heads/zeta\n"));
+        assert_eq!(hidden_default_refs.len(), 2);
+        assert!(hidden_default_refs[1].contains("capabilities^{}"));
     }
 
     #[test]

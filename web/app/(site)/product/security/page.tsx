@@ -44,7 +44,7 @@ const controls: { id: string; need: string; gitfacet: string; fit: Fit }[] = [
   {
     id: "CC8.1",
     need: "Changes are authorized, reviewed and traceable",
-    gitfacet: "Each permission change is a commit by a folder admin, reviewable as a pull request",
+    gitfacet: "Each permission change is a commit by a folder admin, checked on main",
     fit: "partial",
   },
   {

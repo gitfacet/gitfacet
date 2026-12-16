@@ -48,13 +48,13 @@ const knowledgeAndMemory = [
     href: "/product/memory",
     label: "The loop",
     title: "Memory becomes knowledge.",
-    text: "A useful lesson moves from an agent's memory into the knowledge base through a pull request, reviewed like any other page.",
+    text: "A useful lesson moves from an agent's memory into the knowledge base through a commit on main, checked by GitFacet before it is accepted.",
   },
 ];
 
 
 /** Why .permissions files beat an admin console. */
-const permissionsAsCode = ["Reviewed in pull requests", "Versioned in git log", "Checked on every push"];
+const permissionsAsCode = ["Checked before a commit reaches main", "Versioned in git log", "Checked on every push"];
 
 const steps = [
   {
