@@ -192,7 +192,11 @@ function RepoCell({
       <div className="min-w-0">
         <p className="flex flex-wrap items-center gap-x-2 gap-y-1">
           <span className="font-mono">{identity.name}</span>
-          {identity.admin && <Badge variant="secondary">Admin</Badge>}
+          {identity.admin && (
+            <Badge variant="secondary" title="Full access to the root folder: a repository admin, who can add people">
+              Full access
+            </Badge>
+          )}
         </p>
         {STATE[identity.state] && <p className="text-xs text-muted-foreground">{STATE[identity.state]}</p>}
       </div>

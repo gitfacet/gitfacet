@@ -183,7 +183,7 @@ The role keywords in `.permissions` files SHALL stay `read`, `write` and `admin`
 | `write` | Can edit | Read and edit |
 | `read` | Can view | Read only |
 
-`admin` on a folder means "manage who has access here", as GitHub's Admin does on a repository. It is shown as "Full access" because on a single folder "Admin" reads as control over the whole workspace. The word "Admin" SHALL be kept for the two roles that are about more than a folder: the repository admin (`admin` on the root `.permissions`, which also lets them change `.org/`) and the workspace administrator role of the web app (`org:admin`). An access explanation SHALL name the source of the role, for example "Full access · via @dev on dev/".
+`admin` on a folder means "manage who has access here", as GitHub's Admin does on a repository. It is shown as "Full access" because on a single folder "Admin" reads as control over the whole workspace. The word "Admin" SHALL be kept for the workspace administrator role of the web app (`org:admin`). A repository admin (`admin` on the root `.permissions`, which also lets them change `.org/`) is shown with the folder label, "Full access"; the text around it may call them a repository admin. An access explanation SHALL name the source of the role, for example "Full access · via @dev on dev/".
 
 Background (GitHub, for reference): repository roles are Read (`pull` in the API), Triage, Write (`push`), Maintain and Admin; Admin is the only one that can manage access. Organization roles are Owner, Member and specialized roles (Moderator, Billing manager, Security manager), plus outside collaborators who are not members. An organization's base permission gives every member a minimum role on every repository, which teams and individual grants can raise but never lower. If git-acl ever needs a level between `write` and `admin`, GitHub's Maintain ("can change settings, cannot grant access") is the precedent; if the repository admin is renamed, "Owner" is the GitHub equivalent.
 
@@ -192,10 +192,10 @@ Background (GitHub, for reference): repository roles are Read (`pull` in the API
 - **WHEN** alice opens `dev/` in the web app
 - **THEN** her access is shown as "Full access" with the description "Read, edit, and manage access", not as "Admin"
 
-#### Scenario: repository admin keeps the word Admin
+#### Scenario: repository admin shown with Full access
 - **GIVEN** `/.permissions` grants `etienne: admin`
 - **WHEN** etienne's identity is listed in the team settings
-- **THEN** it carries the badge "Admin", and his access to `/` is shown as "Full access · via etienne on /"
+- **THEN** it carries the badge "Full access", and his access to `/` is shown as "Full access · via etienne on /"
 
 ### Requirement: Built-in @all group
 `@all` SHALL designate any identity authenticated by the identity building block (`identite` capability), without a file and without a list to keep up to date. The file `.org/groups/all.yaml` MUST be refused at push time, since this name is reserved. On read (compatibility, requirement above), a historical `.org/groups/all.yaml` SHALL be ignored: `@all` stays built in.
