@@ -1,3 +1,4 @@
+# Automatic publication suspended on 2026-12-16 by owner decision: manual workflow_dispatch only.
 # Daily check: do the public repository gitfacet/gitfacet-server and its published image match the
 # open-source code on `main`? Runs tests/ci/verify-public-sync.sh in strict mode and fails on:
 #   PR_OPEN      a sync PR is still waiting for human review;
@@ -10,9 +11,9 @@
 name: cd-public-verify
 
 on:
-  schedule:
-    # Daily at 05:17 UTC (off-minute to avoid top-of-the-hour load).
-    - cron: "17 5 * * *"
+  # The daily schedule is suspended (see first line). To resume, restore:
+  #   schedule:
+  #     - cron: "17 5 * * *"  # daily at 05:17 UTC
   workflow_dispatch:
     inputs:
       mode:
