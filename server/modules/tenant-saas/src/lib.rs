@@ -655,10 +655,12 @@ impl ControlPlaneResolver {
             }
             401 => {
                 tracing::error!(
-                    "ALERT configuration: control plane rejected the shared secret (401); \
-                     INTERNAL_API_SECRET differs between gateway and web"
+                    "ALERT configuration: control plane rejected the internal API request (401); \
+                     check INTERNAL_API_SECRET, request signature, clock skew, or nonce replay"
                 );
-                return Outcome::Unavailable("control plane: shared secret rejected (401)".into());
+                return Outcome::Unavailable(
+                    "control plane: internal API request rejected (401)".into(),
+                );
             }
             other => {
                 return Outcome::Unavailable(format!("control plane: response {other}"));

@@ -14,6 +14,7 @@ import type { RepoRow, RepoTokenDeps } from "./repo-token.ts";
 const SECRET = "test-secret-0123456789abcdef0123456789";
 const OLD = "old-secret-0123456789abcdef0123456789ab";
 const ENV = { current: SECRET };
+const ENV_UNSIGNED = { current: SECRET, signingRequired: false };
 const ROW: RepoRow = { workspaceId: "ws-uuid", workspaceSlug: "acme", githubRepo: "acme/docs", githubRepoId: 42, installationId: 7, defaultBranch: "main" };
 
 const deps: RepoTokenDeps = {
@@ -43,7 +44,13 @@ test("secret: missing, wrong, prefix, too short -> refused; current and previous
 });
 
 test("secret shorter than 32 characters: route disabled, single error line", () => {
-  resetInternalWarning();
+  test("omitted signingRequired fails closed for unsigned requests", async () => {
+  const res = await handleRepoTokenRequest(req({ user_id: "user_alice", repo: "acme/docs" }), deps, ENV);
+  assert.equal(res.status, 401);
+  assert.deepEqual(await res.json(), { error: "unauthorized" });
+});
+
+resetInternalWarning();
   const lines: string[] = [];
   const short = "x".repeat(31);
   assert.equal(checkInternalSecret(`Bearer ${short}`, { current: short }, (m) => lines.push(m)), false);
@@ -61,7 +68,7 @@ test("signing toggle accepts trimmed, case-insensitive false values", () => {
 
 test("401 without secret or wrong secret, exact body", async () => {
   for (const auth of [undefined, "Bearer wrong", `Basic ${SECRET}`]) {
-    const r = await handleRepoTokenRequest(req({ user_id: "user_alice", repo: "acme/docs" }, auth ? { authorization: auth } : { authorization: "" }), deps, ENV);
+    const r = await handleRepoTokenRequest(req({ user_id: "user_alice", repo: "acme/docs" }, auth ? { authorization: auth } : { authorization: "" }), deps, ENV_UNSIGNED);
     assert.equal(r.status, 401);
     assert.deepEqual(await r.json(), { error: "unauthorized" });
     assert.equal(r.headers.get("cache-control"), "no-store");
@@ -69,7 +76,7 @@ test("401 without secret or wrong secret, exact body", async () => {
 });
 
 test("200: exact fields and Cache-Control: no-store", async () => {
-  const r = await handleRepoTokenRequest(req({ user_id: "user_alice", repo: "acme/docs", refresh: false }), deps, ENV);
+  const r = await handleRepoTokenRequest(req({ user_id: "user_alice", repo: "acme/docs", refresh: false }), deps, ENV_UNSIGNED);
   assert.equal(r.status, 200);
   assert.equal(r.headers.get("cache-control"), "no-store");
   assert.deepEqual(await r.json(), {
@@ -92,11 +99,11 @@ test("400: non-JSON Content-Type, body > 4 KiB, invalid JSON, malformed inputs",
     req({ user_id: "user_alice", repo: "acme/.." }),
   ];
   for (const r of bad) {
-    const res = await handleRepoTokenRequest(r, deps, ENV);
+    const res = await handleRepoTokenRequest(r, deps, ENV_UNSIGNED);
     assert.equal(res.status, 400);
     assert.equal(((await res.json()) as { error: string }).error, "invalid_request");
   }
-  const ok = await handleRepoTokenRequest(req({ user_id: "user_alice", repo: "acme/docs" }, { "content-type": "application/json; charset=utf-8" }), deps, ENV);
+  const ok = await handleRepoTokenRequest(req({ user_id: "user_alice", repo: "acme/docs" }, { "content-type": "application/json; charset=utf-8" }), deps, ENV_UNSIGNED);
   assert.equal(ok.status, 200);
 });
 
@@ -106,7 +113,7 @@ test("identical 403 for all denials; 503 if a dependency fails", async () => {
     ["user_alice", "acme/other"],
     ["user_mallory", "acme/docs"],
   ]) {
-    const r = await handleRepoTokenRequest(req({ user_id: user, repo }), deps, ENV);
+    const r = await handleRepoTokenRequest(req({ user_id: user, repo }), deps, ENV_UNSIGNED);
     assert.equal(r.status, 403);
     bodies.add(await r.text());
   }
@@ -114,7 +121,7 @@ test("identical 403 for all denials; 503 if a dependency fails", async () => {
   const down = await handleRepoTokenRequest(
     req({ user_id: "user_alice", repo: "acme/docs" }),
     { ...deps, listUserOrgIds: async () => Promise.reject(new Error("auth store down")) },
-    ENV,
+    ENV_UNSIGNED,
   );
   assert.equal(down.status, 503);
   assert.deepEqual(await down.json(), { error: "unavailable" });
@@ -133,13 +140,19 @@ test("refresh: true bypasses installation token cache", async () => {
     },
   });
   const d: RepoTokenDeps = { ...deps, getRepoToken: (row, o) => provider.repoToken(row, o) };
-  const t1 = await (await handleRepoTokenRequest(req({ user_id: "user_alice", repo: "acme/docs" }), d, ENV)).json();
-  const t2 = await (await handleRepoTokenRequest(req({ user_id: "user_alice", repo: "acme/docs" }), d, ENV)).json();
-  const t3 = await (await handleRepoTokenRequest(req({ user_id: "user_alice", repo: "acme/docs", refresh: true }), d, ENV)).json();
+  const t1 = await (await handleRepoTokenRequest(req({ user_id: "user_alice", repo: "acme/docs" }), d, ENV_UNSIGNED)).json();
+  const t2 = await (await handleRepoTokenRequest(req({ user_id: "user_alice", repo: "acme/docs" }), d, ENV_UNSIGNED)).json();
+  const t3 = await (await handleRepoTokenRequest(req({ user_id: "user_alice", repo: "acme/docs", refresh: true }), d, ENV_UNSIGNED)).json();
   assert.equal(t1.token, "ghs_T1");
   assert.equal(t2.token, "ghs_T1");
   assert.equal(t3.token, "ghs_T2");
   assert.equal(n, 2);
+});
+
+test("omitted signingRequired fails closed for unsigned requests", async () => {
+  const res = await handleRepoTokenRequest(req({ user_id: "user_alice", repo: "acme/docs" }), deps, ENV);
+  assert.equal(res.status, 401);
+  assert.deepEqual(await res.json(), { error: "unauthorized" });
 });
 
 resetInternalWarning();

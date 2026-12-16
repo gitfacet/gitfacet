@@ -27,7 +27,7 @@ function checkRequestSignature(req: Request, body: Uint8Array, env: InternalApiE
   const timestamp = req.headers.get("x-gitfacet-timestamp");
   const nonce = req.headers.get("x-gitfacet-nonce");
   const signature = req.headers.get("x-gitfacet-signature");
-  if (!timestamp && !nonce && !signature) return !env.signingRequired;
+  if (!timestamp && !nonce && !signature) return env.signingRequired === false;
   if (
     !timestamp ||
     !nonce ||
