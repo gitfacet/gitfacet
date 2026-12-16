@@ -1,5 +1,5 @@
 version: 2
-# Hidden folder: only etienne (and super-admins) see it…
+# Hidden folder: only etienne sees it…
 inherit: false
 grants:
   "etienne": admin

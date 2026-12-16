@@ -413,19 +413,14 @@ fn render_rev(items: &[Item]) -> String {
 mod tests {
     use super::*;
 
-    /// Directory: every name the tests cite, etienne super-admin.
-    fn users_with(admins: &[&str]) -> String {
+    /// Directory: every name the tests cite.
+    static USERS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         let mut out = String::from("version: 2\nusers:\n");
         for n in ["alice", "bob", "carl", "carole", "claire", "etienne"] {
             out.push_str(&format!("  {n}:\n    email: {n}@example.test\n"));
-            if admins.contains(&n) {
-                out.push_str("    admin: true\n");
-            }
         }
         out
-    }
-    static USERS: std::sync::LazyLock<String> =
-        std::sync::LazyLock::new(|| users_with(&["etienne"]));
+    });
 
     /// Permission state from `(path, content)`; `rh` and `dev` groups in free text.
     fn state(commit: &str, files: &[(&str, &str)]) -> RightsState {
@@ -463,19 +458,22 @@ mod tests {
     }
 
     const ROOT_ALL: &str = "version: 2\ngrants:\n  \"@all\": read\n";
+    /// `ROOT_ALL` with etienne repository admin.
+    const ROOT_ADMIN: &str = "version: 2\ngrants:\n  \"@all\": read\n  etienne: admin\n";
     const DIR_CLOSED: &str = "version: 2\ninherit: false\ngrants:\n  \"@rh-directors\": admin\n";
     const DIR_CLAIRE: &str =
         "version: 2\ninherit: false\ngrants:\n  \"@rh-directors\": admin\n  claire: read\n";
     const RHD: &str = "version: 1\nmembers:\n  - carole\n";
     const RHD_CLAIRE: &str = "version: 1\nmembers:\n  - carole\n  - claire\n";
 
-    /// Root open to @all, rh/direction/ closed; `dir` is its .permissions, `rhd` the group.
+    /// Root open to @all (etienne repository admin), rh/direction/ closed; `dir` is its
+    /// .permissions, `rhd` the group.
     fn base(commit: u8, dir: &str, rhd: &str) -> RightsState {
         state(
             &c(commit),
             &[
                 (".org/groups/rh-directors.yaml", rhd),
-                (".permissions", ROOT_ALL),
+                (".permissions", ROOT_ADMIN),
                 ("rh/direction/.permissions", dir),
             ],
         )
@@ -637,7 +635,8 @@ mod tests {
         let at_head = h.states[1].acl.as_ref().unwrap().compile("alice").unwrap();
         assert_eq!(filter(&h, "alice"), at_head.unwrap());
         assert_eq!(filter(&h, "alice"), ":/:exclude[::rh/direction]");
-        assert_eq!(filter(&h, "etienne"), ":/");
+        // A repository admin only sees what the rules grant: rh/direction/ stays closed.
+        assert_eq!(filter(&h, "etienne"), ":/:exclude[::rh/direction]");
         // Built-in @all: an identity mentioned nowhere reads what @all reads.
         assert_eq!(filter(&h, "mallory"), ":/:exclude[::rh/direction]");
     }
@@ -761,31 +760,32 @@ mod tests {
                 c(6)
             ))
         );
+        // The repository admin is cut like everyone, and does not see rh/direction/.
         assert_eq!(
             filter(&h, "etienne"),
-            nsp(&format!("<{}:empty,_:nop", c(5)))
+            nsp(&format!("<{}:empty,_:exclude[::rh/direction]", c(5)))
         );
     }
 
     #[test]
-    fn admin_since_later_commit() {
-        let s = |n, admins: &[&str]| RightsState {
-            commit: c(n),
-            acl: Some(Arc::new(
-                Acl::from_files([
-                    (".org/users.yaml", users_with(admins).as_str()),
-                    (".permissions", ROOT_ALL),
+    fn becoming_repository_admin_later_opens_no_closed_folder() {
+        let alice_admin =
+            "version: 2\ngrants:\n  \"@all\": read\n  etienne: admin\n  alice: admin\n";
+        let s = |n, root| {
+            state(
+                &c(n),
+                &[
+                    (".permissions", root),
                     ("rh/direction/.permissions", DIR_CLOSED),
                     (".org/groups/rh-directors.yaml", RHD),
-                ])
-                .unwrap(),
-            )),
+                ],
+            )
         };
-        let h = hist(vec![s(1, &["etienne"]), s(2, &["etienne", "alice"])]);
-        assert_eq!(
-            filter(&h, "alice"),
-            nsp(&format!("<{}:exclude[::rh/direction],_:nop", c(2)))
-        );
+        let h = hist(vec![s(1, ROOT_ADMIN), s(2, alice_admin)]);
+        assert!(h.states[1].acl.as_ref().unwrap().is_admin("alice"));
+        // Repository admin from commit 2, but rh/direction/ (inherit: false) stays closed.
+        assert_eq!(filter(&h, "alice"), ":/:exclude[::rh/direction]");
+        assert!(view(&h, "alice").unwrap().bounds.is_empty());
     }
 
     #[test]
@@ -883,7 +883,8 @@ mod tests {
         );
         // carole reads the destination: move not retained, simple filter.
         assert_eq!(filter(&h, "carole"), ":/");
-        assert_eq!(filter(&h, "etienne"), ":/");
+        // The repository admin does not read rh/direction/: masked like bob.
+        assert_eq!(filter(&h, "etienne"), v.filter);
     }
 
     #[test]

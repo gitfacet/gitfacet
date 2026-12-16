@@ -832,7 +832,7 @@ mod tests {
     const H3: &str = "3333333333333333333333333333333333333333";
     const H4: &str = "4444444444444444444444444444444444444444";
 
-    const USERS: &str = "version: 2\nusers:\n  etienne:\n    admin: true\n    email: etienne@acme.test\n  alice:\n    email: alice@acme.test\n  bob:\n    email: bob@acme.test\n  claire:\n    email: claire@acme.test\n";
+    const USERS: &str = "version: 2\nusers:\n  etienne:\n    email: etienne@acme.test\n  alice:\n    email: alice@acme.test\n  bob:\n    email: bob@acme.test\n  claire:\n    email: claire@acme.test\n";
     const RH: &str = "version: 1\nmembers:\n  - claire\n";
     const ROOT_OPEN: &str = "version: 2\ngrants:\n  \"@rh\": read\n";
     const RH_OPEN: &str = "version: 2\ngrants:\n  \"@rh\": write\n";

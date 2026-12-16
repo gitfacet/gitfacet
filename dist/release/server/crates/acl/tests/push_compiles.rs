@@ -45,7 +45,7 @@ fn accepted_rights_pushes_always_compile() {
         .collect();
     let paths: Vec<String> = all.keys().cloned().collect();
     let base = Acl::from_files(rights.iter().map(|(p, t)| (p.as_str(), t.as_str()))).unwrap();
-    let mut users: Vec<String> = base.admins.iter().cloned().collect();
+    let mut users: Vec<String> = base.users.keys().cloned().collect();
     for m in base.groups.values() {
         users.extend(m.iter().cloned());
     }
@@ -74,8 +74,9 @@ fn accepted_rights_pushes_always_compile() {
         "..",
     ];
     let bodies = [
-        "version: 2\ngrants:\n  \"@all\": read\n",
-        "version: 2\ninherit: false\ngrants:\n  \"@all\": write\n",
+        "version: 2\ninherit: true\ngrants:\n  \"@all\": read\n",
+        // A closed folder names an admin of its own.
+        "version: 2\ninherit: false\ngrants:\n  \"@all\": admin\n",
     ];
     let mut accepted = 0;
     for user in &users {
