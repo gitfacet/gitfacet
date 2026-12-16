@@ -72,6 +72,7 @@ export async function SiteHeader() {
           <Link className="gf-nav-section" href="/manifesto">Manifesto</Link>
           <NavMenu label="Product" pages={PRODUCT_PAGES} />
           <NavMenu label="Solutions" pages={SOLUTION_PAGES} />
+          <Link className="gf-nav-section" href="/pricing">Pricing</Link>
           <Link className="gf-nav-section" href="/docs">Docs</Link>
         </nav>
         <div className="gf-header-actions">
@@ -99,7 +100,7 @@ export function SiteFooter() {
               <Link href={p.href}>{p.title}</Link> ·{" "}
             </span>
           ))}
-          <Link href="/manifesto">Manifesto</Link> ·{" "}
+          <Link href="/manifesto">Manifesto</Link> · <Link href="/pricing">Pricing</Link> ·{" "}
           <Link href="/docs">Docs</Link> · <a href={`${SITE_URL}/brand`}>Brand</a> ·{" "}
           <a href={OSS_REPO_URL} rel="noopener">
             GitHub

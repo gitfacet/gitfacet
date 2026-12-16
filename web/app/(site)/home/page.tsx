@@ -5,6 +5,7 @@ import { redirect } from "next/navigation";
 import { DittoLogo } from "../_components/ditto-logo";
 import { CloneTerminal } from "../_components/clone-terminal";
 import { FacetViewer } from "../_components/facet-viewer";
+import { McpConnector } from "../_components/mcp-connector";
 import { PermissionsEditor } from "../_components/permissions-editor";
 import { TypedTerminal, type TerminalLine } from "../_components/typed-terminal";
 import { ClosingCta, OSS_REPO_URL } from "../site-chrome";
@@ -124,6 +125,26 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
         </section>
       )}
 
+      <section className="gf-section" aria-labelledby="perms-title">
+        <div className="gf-container gf-split">
+          <div>
+            <p className="gf-label">Permissions as code</p>
+            <h2 id="perms-title">Access rules live in the repo.</h2>
+            <p className="gf-lead">
+              One <code>.permissions</code> file per folder. Changed like code, reviewed like code.
+            </p>
+            <ul className="gf-proofs">
+              {permissionsAsCode.map((p) => (
+                <li key={p}>{p}</li>
+              ))}
+            </ul>
+          </div>
+          <PermissionsEditor />
+        </div>
+      </section>
+
+      <McpConnector />
+
       <section className="gf-section" aria-labelledby="git-server-title">
         <div className="gf-container gf-split">
           <div>
@@ -152,25 +173,7 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
         </div>
       </section>
 
-      <section className="gf-section gf-section-alt" aria-labelledby="perms-title">
-        <div className="gf-container gf-split">
-          <div>
-            <p className="gf-label">Permissions as code</p>
-            <h2 id="perms-title">Access rules live in the repo.</h2>
-            <p className="gf-lead">
-              One <code>.permissions</code> file per folder. Changed like code, reviewed like code.
-            </p>
-            <ul className="gf-proofs">
-              {permissionsAsCode.map((p) => (
-                <li key={p}>{p}</li>
-              ))}
-            </ul>
-          </div>
-          <PermissionsEditor />
-        </div>
-      </section>
-
-      <section className="gf-section" aria-labelledby="facets-title">
+      <section className="gf-section gf-section-alt" aria-labelledby="facets-title">
         <div className="gf-container">
           <div className="gf-section-head">
             <div>
@@ -186,7 +189,7 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
         </div>
       </section>
 
-      <section className="gf-section gf-section-alt" aria-labelledby="memory-title">
+      <section className="gf-section" aria-labelledby="memory-title">
         <div className="gf-container">
           <div className="gf-section-head">
             <div>
@@ -213,7 +216,7 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
         </div>
       </section>
 
-      <section className="gf-section" aria-labelledby="how-title">
+      <section className="gf-section gf-section-alt" aria-labelledby="how-title">
         <div className="gf-container">
           <p className="gf-label">How it works</p>
           <h2 id="how-title">Live in three steps.</h2>
