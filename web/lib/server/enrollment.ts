@@ -107,16 +107,49 @@ export async function revokeEnrollment(id: string): Promise<boolean> {
 }
 
 /**
- * Gives an enrollment without a workspace a fresh validity period (for a resend). An incomplete
- * one (claimed, then the workspace creation failed) becomes usable again.
+ * A workspace the enrollment's email owns, created after the claim (`e` is the enrollment row). A
+ * few minutes of slack: Better Auth stamps the organization with the app's clock, the claim uses
+ * the database's.
  */
-export async function renewEnrollment(id: string): Promise<Enrollment | null> {
+const WORKSPACE_AFTER_CLAIM = `SELECT o.id FROM "organization" o
+     JOIN "member" m ON m."organizationId" = o.id AND m.role LIKE '%owner%'
+     JOIN "user" u ON u.id = m."userId"
+    WHERE lower(u.email) = lower(e.email) AND o."createdAt" >= e.used_at - interval '5 minutes'
+    ORDER BY o."createdAt" LIMIT 1`;
+
+/** A claim this recent may belong to a workspace creation still running: never re-armed. */
+const CLAIM_SETTLED = `(e.used_at IS NULL OR e.used_at < now() - interval '1 minute')`;
+
+export type RenewResult =
+  | { status: "renewed"; enrollment: Enrollment }
+  /** It did produce a workspace, which is now recorded: nothing to resend. */
+  | { status: "recorded" }
+  /** Claimed less than a minute ago: a workspace creation may still be running. */
+  | { status: "in_progress" }
+  /** Revoked, unknown, or it has a workspace. */
+  | { status: "unavailable" };
+
+/**
+ * Gives an enrollment without a workspace a fresh validity period (for a resend). A claimed one
+ * ("incomplete") becomes usable again only when no workspace came out of the claim: if one did
+ * (the creation succeeded but recording it failed), it is recorded instead, so one enrollment never
+ * yields two workspaces.
+ */
+export async function renewEnrollment(id: string): Promise<RenewResult> {
+  const recorded = await query(
+    `UPDATE workspace_enrollments e SET organization_id = (${WORKSPACE_AFTER_CLAIM})
+      WHERE e.id = $1 AND e.organization_id IS NULL AND e.used_at IS NOT NULL AND EXISTS (${WORKSPACE_AFTER_CLAIM})`,
+    [id],
+  );
+  if (recorded.rowCount) return { status: "recorded" };
   const { rows } = await query<Row>(
-    `UPDATE workspace_enrollments SET expires_at = now() + make_interval(days => $2), used_at = NULL
-      WHERE id = $1 AND revoked_at IS NULL AND organization_id IS NULL RETURNING *`,
+    `UPDATE workspace_enrollments e SET expires_at = now() + make_interval(days => $2), used_at = NULL
+      WHERE e.id = $1 AND e.revoked_at IS NULL AND e.organization_id IS NULL AND ${CLAIM_SETTLED} RETURNING *`,
     [id, ENROLLMENT_DAYS],
   );
-  return rows[0] ? toEnrollment(rows[0]) : null;
+  if (rows[0]) return { status: "renewed", enrollment: toEnrollment(rows[0]) };
+  const { rows: recent } = await query(`SELECT 1 FROM workspace_enrollments e WHERE e.id = $1 AND e.revoked_at IS NULL AND e.organization_id IS NULL AND NOT ${CLAIM_SETTLED}`, [id]);
+  return recent.length ? { status: "in_progress" } : { status: "unavailable" };
 }
 
 export type WorkspaceSummary = { id: string; name: string; slug: string | null; createdAt: Date; members: number; owners: string[] };

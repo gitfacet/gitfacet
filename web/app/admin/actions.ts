@@ -45,8 +45,14 @@ export type RowResult = { ok: true; message?: string } | { ok: false; error: str
 export async function resendEnrollment(id: string): Promise<RowResult> {
   const admin = await currentPlatformAdmin();
   if (!admin) return { ok: false, error: FORBIDDEN };
-  const enrollment = await renewEnrollment(id);
-  if (!enrollment) return { ok: false, error: "This enrollment was used or revoked." };
+  const renewed = await renewEnrollment(id);
+  if (renewed.status === "recorded") {
+    revalidatePath("/admin");
+    return { ok: true, message: "Its workspace was created after all: nothing to resend." };
+  }
+  if (renewed.status === "in_progress") return { ok: false, error: "A workspace is being created with it. Try again in a minute." };
+  if (renewed.status !== "renewed") return { ok: false, error: "This enrollment was used or revoked." };
+  const { enrollment } = renewed;
   const emailed = await email(enrollment.email, await enrollmentLink(enrollment.id), admin);
   revalidatePath("/admin");
   return emailed ? { ok: true, message: "Sent." } : { ok: false, error: "Email failed: copy the link instead." };
