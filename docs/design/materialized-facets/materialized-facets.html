@@ -204,7 +204,7 @@ footer{font-size:14px;color:var(--mute)}
 <li><code>main.git</code> stores every upstream blob once (0× duplication across 200–500 facets).</li>
 <li><code>facets.git</code> links to <code>../main.git/objects</code> through <code>objects/info/alternates</code> and stores only rewritten commits, modified trees (~500 B per visible commit) and native refs (~40–80 KB total in <code>packed-refs</code> for 500 facets). Running <code>rm -rf facets.git</code> purges all facets cleanly without re-fetching <code>main.git</code>.</li>
 </ul>
-<p><strong>Sizing &amp; DR.</strong> Provision <strong>100 GB NVMe + 16 GB RAM</strong> for launch through month 1 (~10–20 GB used up to 200k commits, keeping &lt;60% headroom for 2× <code>git repack</code>), scaling to <strong>250 GB NVMe + 16–32 GB RAM</strong> at 1 year / 2M commits (500 GB if average visibility reaches 25%). GitHub remains the source of truth for <code>main.git</code>; optional hourly/daily <strong>S3/R2 snapshots</strong> of <code>main.git</code> + <code>facets.git</code> cut cold node hydration to 10–40 s. Multi-node scale-out later uses one Writer replicating packs and refs to <var>K</var> local-NVMe Readers.</p>
+<p><strong>Sizing &amp; DR.</strong> Start lean on Railway (the existing <strong>20 GB persistent volume + 4–8 GB RAM</strong> — without Josh's duplicate <code>mirror/</code> and <code>sled</code>, initial usage is only ~3–4 GB on a 1.3 GiB repo) and resize strictly from measurements of the 500-facet synthetic benchmark. Projected scale-up tiers: <strong>50–100 GB NVMe + 8–16 GB RAM</strong> toward 200k commits (~10–20 GB used, keeping &lt;60% headroom for 2× <code>git repack</code>), and <strong>250 GB NVMe + 16–32 GB RAM</strong> at 1 year / 2M commits (500 GB if average visibility reaches 25%). GitHub remains the source of truth for <code>main.git</code>; optional hourly/daily <strong>S3/R2 snapshots</strong> of <code>main.git</code> + <code>facets.git</code> cut cold node hydration to 10–40 s. Multi-node scale-out later uses one Writer replicating packs and refs to <var>K</var> local-NVMe Readers.</p>
 </div>
 <div>
 <h3>Three explicit guards for alternates</h3>
@@ -401,7 +401,7 @@ footer{font-size:14px;color:var(--mute)}
 <h2>Selective work makes the disk and fan-out budget explicit</h2>
 <div class="costs">
 <div><div class="big">1 diff</div><p>per new <code>main</code> commit, plus a fast lookup. In V1 all <var>K</var> impacted facets update on write with bounded concurrency; an optional V2 cap switches broad fan-outs to lazy.</p></div>
-<div><div class="big">0× blobs</div><p>With 200–500 facets on a 1+ GiB monorepo, separate repositories reach about 80–200 GiB at 1,000 commits and 400 GiB–1 TiB after a year. Alternates are about 5–20 GB at one month and 75–135 GB at one year, provisioned on a 100–250 GB persistent NVMe volume.</p></div>
+<div><div class="big">0× blobs</div><p>With 200–500 facets on a 1+ GiB monorepo, separate repositories reach about 80–200 GiB at 1,000 commits and 400 GiB–1 TiB after a year. Alternates start comfortably on a lean <strong>20 GB Railway volume</strong> (~3–4 GB used without Josh's duplicate <code>mirror/</code>), then scale on measured growth to 50–100 GB at 200k commits and 250 GB at 2M commits.</p></div>
 <div><div class="big">Bounded rebuilds</div><p>A revoke or retroactive move can invalidate many facets. Rebuild with bounded concurrency, active people first, and let the freshness gate protect inactive readers.</p></div>
 </div>
 <div class="text" style="margin-top:22px">

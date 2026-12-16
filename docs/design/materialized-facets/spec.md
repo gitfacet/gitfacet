@@ -339,12 +339,19 @@ Run separate disk gauges for `main.git`, `facets.git`, staged objects, and graph
 
 ### 3.7 Concrete sizing and durability budget
 
-The initial volume is **100 GiB NVMe and 16 GiB RAM** for 200–500 facets and up to 200,000 commits
-in one month. Expected use is 10–20 GiB. Keep below 60% before repack because a safe repack can
-briefly require roughly 2x the packed working set.
+Start lean on Railway with the existing **20 GiB persistent volume and 4–8 GiB RAM** (removing Josh's
+duplicate `mirror/`, `sled`, and per-handle caches reduces launch disk use to ~3–4 GiB on a 1.3 GiB
+repository) and calibrate scale-up strictly from the 500-facet synthetic benchmark measurements.
 
-For one year and 2,000,000 commits with 5% mean visibility, budget **250 GiB NVMe** and 16–32 GiB
-RAM. At 25% visibility, budget **500 GiB**. These are capacity targets, not correctness assumptions.
+Projected scale-up tiers once real commit volume grows:
+
+* **200,000 commits (~1 month at 10k/day, 200–500 facets):** expected use 10–20 GiB; budget
+  **50–100 GiB NVMe and 8–16 GiB RAM**, keeping below 60% before repack because a safe repack can
+  briefly require roughly 2x the packed working set.
+* **2,000,000 commits (~1 year, 5% mean visibility):** budget **250 GiB NVMe and 16–32 GiB RAM**
+  (**500 GiB** at 25% visibility).
+
+These are capacity targets, not correctness assumptions.
 The engine must expose actual counters and fail readiness before the volume reaches the configured
 reserve.
 
