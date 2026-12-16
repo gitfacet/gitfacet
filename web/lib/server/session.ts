@@ -90,6 +90,17 @@ export function orgNamer(): OrgNamer {
 // Team (members and invitations).
 // ---------------------------------------------------------------------------
 
+/**
+ * SQL condition on `u`: an account made at invite time (reserveAccount) that nobody took over. Signing in
+ * proves the email (code or Google) and verifies it; a password sign-up adds an account row; either makes
+ * it a real account. Kept while any pending invitation, in any workspace, still names the email.
+ */
+export const RESERVED_ACCOUNT = `u."emailVerified" = false
+   AND NOT EXISTS (SELECT 1 FROM "account" a WHERE a."userId" = u.id)
+   AND NOT EXISTS (SELECT 1 FROM "session" s WHERE s."userId" = u.id)
+   AND NOT EXISTS (SELECT 1 FROM "member" m WHERE m."userId" = u.id)
+   AND NOT EXISTS (SELECT 1 FROM "invitation" i WHERE lower(i.email) = u.email AND i.status = 'pending' AND i."expiresAt" > now())`;
+
 export function teamClient(): TeamClient {
   return {
     async listMembers(orgId) {
@@ -113,13 +124,21 @@ export function teamClient(): TeamClient {
       );
     },
     async listInvitations(orgId) {
-      const { rows } = await query<{ id: string; email: string; role: string | null; createdAt: Date }>(
-        `SELECT id, email, role, "createdAt" FROM "invitation"
-          WHERE "organizationId" = $1 AND status = 'pending' AND "expiresAt" > now()
-          ORDER BY "createdAt" LIMIT 100`,
+      // The account of the invited email (made by reserveAccount, or one they already had).
+      const { rows } = await query<{ id: string; email: string; role: string | null; createdAt: Date; userId: string | null }>(
+        `SELECT i.id, i.email, i.role, i."createdAt", u.id AS "userId"
+           FROM "invitation" i LEFT JOIN "user" u ON u.email = lower(i.email)
+          WHERE i."organizationId" = $1 AND i.status = 'pending' AND i."expiresAt" > now()
+          ORDER BY i."createdAt" LIMIT 100`,
         [orgId],
       );
-      return rows.map((r) => ({ id: r.id, email: r.email, role: appRole(r.role) ?? "org:member", createdAt: new Date(r.createdAt).getTime() }));
+      return rows.map((r) => ({
+        id: r.id,
+        email: r.email,
+        role: appRole(r.role) ?? "org:member",
+        createdAt: new Date(r.createdAt).getTime(),
+        ...(r.userId ? { userId: r.userId } : {}),
+      }));
     },
     async invite(orgId, _inviterUserId, email, role) {
       try {
@@ -131,11 +150,29 @@ export function teamClient(): TeamClient {
         throw err;
       }
     },
+    async reserveAccount(email) {
+      const ctx = await auth().$context;
+      const address = email.toLowerCase();
+      if (await ctx.internalAdapter.findUserByEmail(address)) return;
+      try {
+        // No name, no sign-in method, email not verified: see RESERVED_ACCOUNT.
+        await ctx.internalAdapter.createUser({ email: address, name: "", emailVerified: false }, { method: "admin" });
+      } catch (err) {
+        // Invited twice at the same moment: the other request made it.
+        if (!(await ctx.internalAdapter.findUserByEmail(address))) throw err;
+      }
+    },
     async revoke(orgId, invitationId) {
       // Scoped to the organization: an id from another workspace is treated as missing.
-      const { rowCount } = await query(`SELECT 1 FROM "invitation" WHERE id = $1 AND "organizationId" = $2`, [invitationId, orgId]);
-      if (!rowCount) return;
+      const { rows } = await query<{ email: string }>(`SELECT email FROM "invitation" WHERE id = $1 AND "organizationId" = $2`, [invitationId, orgId]);
+      if (!rows[0]) return;
       await auth().api.cancelInvitation({ headers: await headers(), body: { invitationId } });
+      // The account made for this invitation goes too, if nobody ever used it and no other invitation names it.
+      try {
+        await query(`DELETE FROM "user" u WHERE u.email = lower($1) AND ${RESERVED_ACCOUNT}`, [rows[0].email]);
+      } catch (err) {
+        console.error("team: keeping a reserved account:", (err as Error).message);
+      }
     },
     async setRole(orgId, userId, role) {
       // Better Auth takes the membership's own id; looked up within the organization only.

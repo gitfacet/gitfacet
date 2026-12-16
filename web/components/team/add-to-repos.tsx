@@ -107,7 +107,7 @@ export function AddToRepos({ people, repos, onClose }: { people: Invitee[]; repo
     >
       <div>
         <p className="font-medium">Add them to repositories</p>
-        <p className="text-xs text-muted-foreground">Check each name, then review one commit per repository. They&apos;re recognized by email when they sign in.</p>
+        <p className="text-xs text-muted-foreground">Check each name, then review one commit per repository. Each person is written with the account made for their invitation, which becomes theirs when they first sign in with that email.</p>
       </div>
       <ul className="space-y-2">
         {people.map(({ email, picks }, i) => (

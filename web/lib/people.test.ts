@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseIdentities } from "./identities.ts";
-import { identityOf, memberChange, mergePeople, suggestName } from "./people.ts";
-import type { Member } from "./team.ts";
+import { bindAccounts, identityOf, memberChange, mergePeople, suggestName } from "./people.ts";
+import type { Invitation, Member } from "./team.ts";
 
 const ISS = "https://app.test/api/auth";
 const member = (userId: string, email: string | null, emailVerified = true): Member => ({ userId, name: userId, email, emailVerified, role: "org:member", imageUrl: null });
@@ -79,4 +79,40 @@ test("only a member of the workspace can be added, with their own account and ve
   assert.equal(memberChange(req, [member("user_e", null)], ISS), null);
   assert.deepEqual(memberChange(req, [member("user_m", "Marie@acme.test")], ISS), { action: "add_member", name: "marie", admin: false, sub: "user_m", iss: ISS, email: "marie@acme.test" });
   assert.equal("email" in memberChange(req, [member("user_m", "marie@acme.test", false)], ISS)!, false);
+});
+
+test("people added by email get the account the workspace knows, never one from the request", () => {
+  const members = [member("user_al", "alice@acme.io"), member("user_un", "unverified@acme.io", false)];
+  const invitations: Invitation[] = [{ id: "inv1", email: "Dana@acme.io", role: "org:member", createdAt: 1, userId: "user_da" }, { id: "inv2", email: "old@acme.io", role: "org:member", createdAt: 1 }];
+  const change = bindAccounts(
+    {
+      action: "add_users",
+      admin: false,
+      people: [
+        { name: "alice", email: "alice@acme.io" },
+        { name: "dana", email: "dana@acme.io" },
+        { name: "un", email: "unverified@acme.io" },
+        { name: "old", email: "old@acme.io" },
+        // Not of this workspace: an account claimed in the request is dropped.
+        { name: "zed", email: "zed@else.io", account: { sub: "user_forged" } },
+      ],
+    },
+    { members, invitations },
+    ISS,
+  );
+  assert.deepEqual(
+    change.people.map((p) => [p.name, p.account?.sub ?? null]),
+    [["alice", "user_al"], ["dana", "user_da"], ["un", null], ["old", null], ["zed", null]],
+  );
+  assert.equal(change.people[1].account?.iss, ISS);
+});
+
+test("an invited person's entry, written with their account id, shows as waiting", () => {
+  const dir = parseIdentities(`version: 3\nidentities:\n  dana:\n    iss: ${ISS}\n    sub: user_da\n`);
+  const invitation: Invitation = { id: "inv1", email: "dana@acme.io", role: "org:member", createdAt: 1, userId: "user_da" };
+  const rows = mergePeople({ members: [], invitations: [invitation] }, [{ id: "r1", identities: dir } as never], ISS);
+  assert.deepEqual(shape(rows), [["inv1", { r1: "dana/waiting" }]]);
+  // Once they accept, the same account is a member: the entry is linked.
+  const joined = mergePeople({ members: [member("user_da", "dana@acme.io")], invitations: [] }, [{ id: "r1", identities: dir } as never], ISS);
+  assert.deepEqual(shape(joined), [["user_da", { r1: "dana/linked" }]]);
 });

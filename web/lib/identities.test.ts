@@ -495,3 +495,16 @@ test("a newly listed person sees something only where @all is granted a right", 
   assert.equal(allSeesSomething(await model({ ".org/identities.yaml": IDS, ".permissions": ROOT })), true);
   assert.equal(allSeesSomething(await model({ ".org/identities.yaml": IDS, ".permissions": PRIVATE })), false);
 });
+
+test("an account in the request is never read; a server-found one is written as sub, without the email", () => {
+  const req = parseRequest({ action: "add_users", people: [{ name: "dana", email: "dana@acme.io", account: { sub: "user_forged" } }] });
+  assert.deepEqual(req, { action: "add_users", people: [{ name: "dana", email: "dana@acme.io" }], admin: false });
+  const one = parseRequest({ action: "add_user", name: "dana", email: "dana@acme.io", account: { sub: "user_forged" } });
+  assert.equal((one as { account?: unknown }).account, undefined);
+  const dir = { path: ".org/identities.yaml", text: "version: 3\nidentities:\n  ada:\n    sub: user_ad\n" };
+  const edit = applyChange(dir, { action: "add_user", name: "dana", email: "dana@acme.io", admin: false, account: { sub: "user_da", iss: "https://app.test/api/auth" } });
+  assert.match(edit.files[0].text!, /  dana:\n    iss: https:\/\/app.test\/api\/auth\n    sub: user_da\n/);
+  assert.doesNotMatch(edit.files[0].text!, /dana@acme.io/);
+  // The same account can't be named twice.
+  assert.throws(() => applyChange(dir, { action: "add_user", name: "ada2", email: "x@acme.io", admin: false, account: { sub: "user_ad" } }), /already in the directory/);
+});

@@ -7,7 +7,8 @@ export const ROLES: Role[] = ["org:member", "org:admin"];
 
 /** `owner`: the workspace's owner (Better Auth's creator role), shown as an admin; their role can't be changed here. */
 export type Member = { userId: string; name: string; email: string | null; emailVerified?: boolean; role: string; owner?: boolean; imageUrl: string | null };
-export type Invitation = { id: string; email: string; role: string; createdAt: number };
+/** `userId`: the account made for this email when it was invited, or the one it already had. */
+export type Invitation = { id: string; email: string; role: string; createdAt: number; userId?: string };
 export type Team = { members: Member[]; invitations: Invitation[] };
 
 export interface TeamClient {
@@ -15,6 +16,11 @@ export interface TeamClient {
   /** Pending invitations only. */
   listInvitations(orgId: string): Promise<Invitation[]>;
   invite(orgId: string, inviterUserId: string, email: string, role: Role): Promise<"ok" | "duplicate">;
+  /**
+   * Makes sure `email` has an account, so the repositories can name its id (`sub`) from the start. A new one
+   * is empty and unverified: whoever proves the email at sign-in (code or Google) takes it over.
+   */
+  reserveAccount(email: string): Promise<void>;
   revoke(orgId: string, invitationId: string, requestingUserId: string): Promise<void>;
   /** Sets a member's workspace role. The member must belong to `orgId`. */
   setRole(orgId: string, userId: string, role: Role): Promise<void>;
@@ -79,7 +85,10 @@ export async function inviteMembers(ctx: TeamCtx, body: unknown, client: TeamCli
     if (memberEmails.has(email)) out.skipped.push({ email, reason: "member" });
     else if (pendingEmails.has(email)) out.skipped.push({ email, reason: "pending" });
     else if ((await client.invite(orgId!, userId, email, role as Role)) === "duplicate") out.skipped.push({ email, reason: "duplicate" });
-    else out.sent.push(email);
+    else {
+      await client.reserveAccount(email);
+      out.sent.push(email);
+    }
   }
   return { status: 200, body: out };
 }

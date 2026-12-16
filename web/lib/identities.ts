@@ -82,13 +82,19 @@ export class IdentityError extends Error {
  * member's `userId` is only looked up among the workspace's members.
  */
 export type IdentityRequest =
-  | { action: "add_user"; name: string; email: string; admin: boolean }
+  | { action: "add_user"; name: string; email: string; admin: boolean; account?: Account }
   | { action: "add_member"; name: string; userId: string; admin: boolean }
   | { action: "add_service"; name: string; owner?: string }
   /** Several invited people in one commit; `admin` makes all of them repository admins. */
-  | { action: "add_users"; people: { name: string; email: string }[]; admin: boolean }
+  | { action: "add_users"; people: { name: string; email: string; account?: Account }[]; admin: boolean }
   /** `digest` is the one of the preview the person reviewed (lib/identity-removal.ts). */
   | { action: "remove"; name: string; digest: string };
+
+/**
+ * The GitFacet account an email belongs to, looked up by the server (lib/people.ts `bindAccounts`), never
+ * taken from a request: written as `sub` instead of the email.
+ */
+export type Account = { sub: string; iss?: string };
 
 /** A change to apply: a request, with the account or machine identity filled in by the server. */
 export type IdentityChange =
@@ -182,8 +188,10 @@ export function applyChange(dir: DirectoryFile | null, change: IdentityChange): 
       if (!EMAIL_RE.test(change.email) || change.email.length > 254) throw new IdentityError("invalid", "Enter a valid email address.");
       const taken = current.find((i) => i.email === change.email);
       if (taken) throw new IdentityError("exists", `${change.email} is already used by ${taken.name}.`);
+      const { account } = change;
+      if (account && current.some((i) => i.sub === account.sub)) throw new IdentityError("exists", `${change.email} is already in the directory under another name.`);
       // Admin or not is said by the root .permissions (lib/identities-save.ts), never here.
-      entries.set(change.name, doc.createNode({ email: change.email }));
+      entries.set(change.name, doc.createNode(account ? { ...(account.iss ? { iss: account.iss } : {}), sub: account.sub } : { email: change.email }));
       message = `chore(org): add ${change.name} to ${IDENTITIES_PATH}${change.admin ? " as repository admin" : ""}`;
       break;
     }
