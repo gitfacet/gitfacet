@@ -591,7 +591,7 @@ test("the proof is asked for this person, workspace and repository", async () =>
   assert.deepEqual(target, { userId: "usr_1", orgId: "org_1", repoId: "repo_1", installationId: 100 });
 });
 
-test("a verified writer joins an existing directory with admin on the root, and sees only their own lines", async () => {
+test("a verified writer joins an existing directory as repository admin, and sees only their own lines", async () => {
   const { d, commits } = joinDeps({ [IDENTITIES_PATH]: JOIN_DIRECTORY, ".permissions": JOIN_PERMISSIONS });
   const text = await (await handleBootstrapGet(joinRequest(), "repo_1", d)).text();
   for (const secret of ["sub_owner", "secret-owner@example.com", "# people", "# keep"]) assert.ok(!text.includes(secret), secret);
@@ -599,7 +599,7 @@ test("a verified writer joins an existing directory with admin on the root, and 
   assert.equal(seen.status, "needs_member");
   assert.equal(seen.githubLogin, "alice-gh");
   assert.equal(seen.canDirectCommit, true);
-  assert.deepEqual(parseDocument(seen.proposedFiles[0].text).toJS(), { identities: { alice: { iss: "https://issuer.example", sub: "sub_1" } } });
+  assert.deepEqual(parseDocument(seen.proposedFiles[0].text).toJS(), { identities: { alice: { admin: true, iss: "https://issuer.example", sub: "sub_1" } } });
   assert.deepEqual(parseDocument(seen.proposedFiles[1].text).toJS(), { grants: { alice: "admin" } });
 
   const res = await reviewAndCommit(d, { join: true });
@@ -608,7 +608,7 @@ test("a verified writer joins an existing directory with admin on the root, and 
   const [directory, permissions] = commits[0].files;
   assert.ok(directory.text!.startsWith("# people\n"));
   const people = (parseDocument(directory.text!).toJS() as { identities: Record<string, unknown> }).identities;
-  assert.deepEqual(people.alice, { iss: "https://issuer.example", sub: "sub_1" }, "not a super-admin");
+  assert.equal((people.alice as { admin?: boolean }).admin, true, "a repository admin");
   assert.deepEqual(people.owner, { admin: true, iss: "https://issuer.example", sub: "sub_owner", email: "secret-owner@example.com" });
   assert.equal(permissions.path, ".permissions");
   assert.match(permissions.text!, /owner: write # keep/);
@@ -648,7 +648,7 @@ test("what is committed is what was reviewed: creating and joining never swap", 
   const gone = joinDeps({});
   const res = await handleBootstrapPost(joinRequest({ confirm: true, join: true }), "repo_1", gone.d);
   assert.equal(res.status, 409);
-  assert.equal(gone.commits.length, 0, "nobody becomes super-admin by joining");
+  assert.equal(gone.commits.length, 0, "nothing is committed once the directory is gone");
 });
 
 test("a commit carries the digest of what was reviewed, hidden lines included", async () => {
@@ -705,7 +705,7 @@ test("the diff of a join shows the caller's lines only, and counts what it hides
   const { text, diff } = await diffOf({ [IDENTITIES_PATH]: JOIN_DIRECTORY, ".permissions": JOIN_PERMISSIONS });
   for (const secret of ["owner", "# people", "# keep"]) assert.ok(!JSON.stringify(diff).includes(secret), secret);
   assert.ok(!text.includes("sub_owner"));
-  assert.deepEqual(added(diff[0]), ["  alice:", "    iss: https://issuer.example", "    sub: sub_1"]);
+  assert.deepEqual(added(diff[0]), ["  alice:", "    admin: true", "    iss: https://issuer.example", "    sub: sub_1"]);
   assert.deepEqual(added(diff[1]), ['  "alice": admin']);
   assert.deepEqual(diff.map((f) => f.hidden), [0, 0]);
   assert.equal(diff[0].lines[0].kind, "gap");

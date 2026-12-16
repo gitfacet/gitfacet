@@ -475,7 +475,7 @@ function renderEntry(name: string, value: unknown, key: "identities" | "grants")
 }
 
 /**
- * Adds the caller to an existing directory, with admin on the root folder and no super-admin flag.
+ * Adds the caller to an existing directory as a repository admin (`admin: true`), with admin on the root folder.
  * Only for a caller whose own GitHub write access is proven: they could push this change to GitHub
  * themselves. `preview` holds only the lines about the caller, never what the files already contain.
  */
@@ -488,7 +488,7 @@ export function planJoinFiles(input: {
 }): { files: BootstrapChange[]; preview: BootstrapFile[]; diff: FileDiff[] } {
   const iss = normalizeIssuer(input.issuerUrl);
   const { files } = applyChange(input.directory, {
-    action: "add_member", name: input.username, admin: false, sub: input.identity.sub, ...(iss ? { iss } : {}), email: identityEmails(input.identity)[0],
+    action: "add_member", name: input.username, admin: true, sub: input.identity.sub, ...(iss ? { iss } : {}), email: identityEmails(input.identity)[0],
   });
   const blocked = blockedReason(input.permissionsText);
   if (blocked) throw new EditError("unsupported", blocked);
@@ -498,7 +498,7 @@ export function planJoinFiles(input: {
   if (grants.some((g) => g.principal === input.username)) throw new IdentityError("exists", `${input.username} is already used in this repository. Choose another name.`);
   const permissions = editPermissions(input.permissionsText, { inherit: current?.inherit !== false, grants: [...grants, { principal: input.username, role: "admin" }] });
   const preview = [
-    { path: IDENTITIES_PATH, text: renderEntry(input.username, { ...(iss ? { iss } : {}), sub: input.identity.sub }, "identities") },
+    { path: IDENTITIES_PATH, text: renderEntry(input.username, { admin: true, ...(iss ? { iss } : {}), sub: input.identity.sub }, "identities") },
     { path: ".permissions", text: renderEntry(input.username, "admin", "grants") },
   ];
   // Lines of the caller's own entry, plus the keys every such file has.
@@ -595,7 +595,7 @@ function joinInspection(input: Parameters<typeof buildBootstrapInspection>[0], r
       proposedFiles: plan.preview,
       diff: plan.diff,
       commitFiles: plan.files,
-      commitMessage: `chore(org): add ${username} with admin on the root folder\n\nGitHub write access verified for ${input.verified!.login}.`,
+      commitMessage: `chore(org): add ${username} as repository admin\n\nGitHub write access verified for ${input.verified!.login}.`,
     };
   } catch (err) {
     if (!(err instanceof IdentityError || err instanceof EditError)) throw err;
