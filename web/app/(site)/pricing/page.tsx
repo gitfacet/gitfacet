@@ -30,7 +30,7 @@ const groups = (currency: Currency): Group[] => [
     rows: [
       { label: "Monthly billing", cells: { free: formatPrice(0, currency), plus: `${formatPrice(PLUS_PRICE[currency].monthly, currency)}/seat`, business: "talk" } },
       { label: "Yearly billing", cells: { free: formatPrice(0, currency), plus: `${formatPrice(PLUS_PRICE[currency].yearly, currency)}/seat`, business: "talk" } },
-      { label: "Minimum seats", cells: { free: false, plus: false, business: false } },
+      { label: "Minimum seats", cells: { free: "None", plus: "None", business: "None" } },
     ],
   },
   {

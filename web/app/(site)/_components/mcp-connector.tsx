@@ -24,7 +24,7 @@ const CONVERSATION: Step[] = [
   { kind: "tool", name: "fetch", arg: "finance/salary-bands.md", result: "not found", denied: true },
   {
     kind: "assistant",
-    text: "Day one: IT hands over a laptop from the approved list in the laptop policy. I can't see any salary bands: that folder isn't shared with you.",
+    text: "Day one: IT hands over a laptop from the approved list in the laptop policy. I couldn't find any salary bands you have access to.",
   },
 ];
 
