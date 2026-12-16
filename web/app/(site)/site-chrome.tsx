@@ -3,48 +3,10 @@ import { NavMenu } from "./product-menu";
 import { PRODUCT_PAGES, SOLUTION_PAGES } from "./product-pages";
 
 export const SITE_URL = "https://gitfacet.com";
-const OSS_REPO = "gitfacet/gitfacet-server";
-export const OSS_REPO_URL = `https://github.com/${OSS_REPO}`;
-
-/** Star count of the open-source repository, refreshed at most once an hour; null when GitHub is unreachable. */
-async function getStarCount(): Promise<number | null> {
-  try {
-    const res = await fetch(`https://api.github.com/repos/${OSS_REPO}`, {
-      headers: { Accept: "application/vnd.github+json" },
-      next: { revalidate: 3600 },
-      signal: AbortSignal.timeout(3000),
-    });
-    if (!res.ok) return null;
-    const { stargazers_count } = (await res.json()) as { stargazers_count?: unknown };
-    return typeof stargazers_count === "number" ? stargazers_count : null;
-  } catch {
-    return null;
-  }
-}
-
-function formatStars(n: number): string {
-  return new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(n);
-}
-
-/** GitHub link to the open-source server, with its live star count. */
-function GitHubStars({ stars }: { stars: number | null }) {
-  return (
-    <a
-      className="gf-github"
-      href={OSS_REPO_URL}
-      rel="noopener"
-      aria-label={stars === null ? "GitFacet on GitHub" : `GitFacet on GitHub, ${stars} stars`}
-    >
-      <svg viewBox="0 0 16 16" aria-hidden focusable="false">
-        <path
-          fill="currentColor"
-          d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"
-        />
-      </svg>
-      <span className="gf-github-stars">{stars === null ? "GitHub" : formatStars(stars)}</span>
-    </a>
-  );
-}
+/** The public blueprint: how GitFacet works and the hard problems a correct implementation must solve. */
+export const BLUEPRINT_URL = "https://github.com/gitfacet/gitfacet-server";
+/** How GitFacet Cloud answers each entry of the blueprint's hard problems. */
+export const CLOUD_ANSWERS_URL = `${BLUEPRINT_URL}/blob/main/gitfacet-cloud.md`;
 
 /** The facet mark (see site/brand/README.md): the core of three circles, cut into three facets. */
 function Mark({ className }: { className?: string }) {
@@ -59,8 +21,7 @@ function Mark({ className }: { className?: string }) {
   );
 }
 
-export async function SiteHeader() {
-  const stars = await getStarCount();
+export function SiteHeader() {
   return (
     <header className="gf-header">
       <div className="gf-container">
@@ -74,9 +35,11 @@ export async function SiteHeader() {
           <NavMenu label="Solutions" pages={SOLUTION_PAGES} />
           <Link className="gf-nav-section" href="/pricing">Pricing</Link>
           <Link className="gf-nav-section" href="/docs">Docs</Link>
+          <a className="gf-nav-section" href={BLUEPRINT_URL} rel="noopener">
+            Blueprint
+          </a>
         </nav>
         <div className="gf-header-actions">
-          <GitHubStars stars={stars} />
           <Link className="gf-header-button" href="/sign-in">
             Sign in
           </Link>
@@ -102,8 +65,8 @@ export function SiteFooter() {
           ))}
           <Link href="/manifesto">Manifesto</Link> · <Link href="/pricing">Pricing</Link> ·{" "}
           <Link href="/docs">Docs</Link> · <a href={`${SITE_URL}/brand`}>Brand</a> ·{" "}
-          <a href={OSS_REPO_URL} rel="noopener">
-            GitHub
+          <a href={BLUEPRINT_URL} rel="noopener">
+            Blueprint
           </a>
         </p>
       </div>
@@ -124,8 +87,8 @@ export function ClosingCta({ title, text }: { title: string; text: string }) {
           <Link className="gf-button gf-button-primary" href="/request-access">
             Create a workspace
           </Link>
-          <a className="gf-button" href={OSS_REPO_URL} rel="noopener">
-            Source on GitHub
+          <a className="gf-button" href={BLUEPRINT_URL} rel="noopener">
+            Read the blueprint
           </a>
         </div>
       </div>

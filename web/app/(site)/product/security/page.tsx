@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { ClosingCta, OSS_REPO_URL, PageHero } from "../../site-chrome";
+import { BLUEPRINT_URL, CLOUD_ANSWERS_URL, ClosingCta, PageHero } from "../../site-chrome";
 
 export const metadata: Metadata = {
   title: "GitFacet security — SOC 2-ready knowledge management",
@@ -7,10 +7,10 @@ export const metadata: Metadata = {
     "How GitFacet enforces read permissions at clone time, how it helps you meet and evidence SOC 2 access controls, and what it does not do.",
 };
 
-const enforced = [
+const enforced: { title: string; text: React.ReactNode }[] = [
   {
     title: "Forbidden content is never sent",
-    text: "A clone contains only the folders its principal may read. Other folders are absent from the tree, the history and the commit messages, with commit ids rewritten per facet.",
+    text: "A clone contains only the folders its principal may read. Other folders are absent from the tree and the history, with commit ids rewritten per facet. A commit that touched only hidden folders is absent, message included; one that also changed a readable file keeps its original message.",
   },
   {
     title: "Every push is checked",
@@ -21,8 +21,16 @@ const enforced = [
     text: "People and agents sign in through OpenID Connect. Each agent is a named principal with its own grants.",
   },
   {
-    title: "Self-host or hosted",
-    text: "The server is open source. Run it in your own infrastructure when your data must not leave it.",
+    title: "A public blueprint",
+    text: (
+      <>
+        How the design works, and every problem a correct implementation has to solve,{" "}
+        <a href={BLUEPRINT_URL} rel="noopener">
+          are published
+        </a>
+        .
+      </>
+    ),
   },
 ];
 
@@ -187,8 +195,9 @@ export default function SecurityPage() {
             <p className="gf-label gf-on-ink">Limits</p>
             <h2 id="limits-title">What a facet does not do.</h2>
             <p>
-              We would rather you hear these from us. The server is open source, so you can check every claim on this
-              page: <a href={OSS_REPO_URL}>read the code</a>.
+              We would rather you hear these from us. The <a href={BLUEPRINT_URL}>design is public</a>, and so
+              is <a href={CLOUD_ANSWERS_URL}>how GitFacet Cloud answers each of its hard problems</a>, including what it
+              refuses and what it does not offer yet.
             </p>
           </div>
           <ul className="gf-limits">

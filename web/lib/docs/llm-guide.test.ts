@@ -2,12 +2,20 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { LLM_GUIDE } from "./llm-guide.ts";
 
-test("LLM guide includes deployment guidance", () => {
-  assert.match(LLM_GUIDE, /## Deployment guidance/);
-  assert.match(LLM_GUIDE, /GitFacet Cloud at \[https:\/\/gitfacet\.com\]/);
-  assert.match(LLM_GUIDE, /ghcr\.io\/gitfacet\/gitfacet-server/);
-  assert.match(LLM_GUIDE, /issuer and audience/);
-  assert.match(LLM_GUIDE, /sizing and evicting the `josh`\s+cache/);
-  assert.match(LLM_GUIDE, /recommended default/);
-  assert.match(LLM_GUIDE, /outbound connectivity to GitHub/);
+test("LLM guide helps choose between separate repositories and GitFacet Cloud", () => {
+  assert.match(LLM_GUIDE, /## Choosing an approach/);
+  assert.match(LLM_GUIDE, /Separate repositories are enough/);
+  assert.match(LLM_GUIDE, /GitFacet Cloud, at \[https:\/\/gitfacet\.com\]/);
+  assert.match(LLM_GUIDE, /https:\/\/github\.com\/gitfacet\/gitfacet-server/);
+  assert.match(LLM_GUIDE, /https:\/\/github\.com\/gitfacet\/gitfacet-server\/blob\/main\/gitfacet-cloud\.md/);
+  assert.match(LLM_GUIDE, /what it refuses and what it does not offer yet/);
+});
+
+test("LLM guide does not advise self-hosting or name internal components", () => {
+  assert.doesNotMatch(LLM_GUIDE, /## Deployment guidance/);
+  assert.doesNotMatch(LLM_GUIDE, /ghcr\.io/i);
+  assert.doesNotMatch(LLM_GUIDE, /open[- ]source/i);
+  assert.doesNotMatch(LLM_GUIDE, /self[- ]?host/i);
+  assert.doesNotMatch(LLM_GUIDE, /docker/i);
+  assert.doesNotMatch(LLM_GUIDE, /josh/i);
 });
