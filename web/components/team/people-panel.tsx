@@ -2,6 +2,7 @@ import { Badge } from "@/components/ui/badge";
 import type { PersonRow } from "@/lib/people";
 import { MemberRole } from "./member-role";
 import { Person } from "./person";
+import { RoleHint } from "./role-hint";
 import { RevokeInvitation } from "./revoke-invitation";
 
 /** Members and pending invitations of the workspace. Who they are in repositories is in IdentitiesPanel. */
@@ -45,11 +46,15 @@ function Workspace({ row, admin, me }: { row: PersonRow; admin: boolean; me: str
       {row.member && editable ? (
         <MemberRole userId={row.member.userId} name={row.member.name} role={row.member.role} />
       ) : row.member ? (
-        <Badge variant={role === "org:admin" ? "secondary" : "outline"}>{row.member.owner ? "Workspace owner" : role === "org:admin" ? "Workspace admin" : "Member"}</Badge>
+        <RoleHint role={role} owner={row.member.owner}>
+          <Badge variant={role === "org:admin" ? "secondary" : "outline"}>
+            {row.member.owner ? "Workspace owner" : role === "org:admin" ? "Workspace admin" : "Workspace member"}
+          </Badge>
+        </RoleHint>
       ) : (
         row.invitation && (
           <>
-            <span className="text-muted-foreground" title={role === "org:admin" ? "Invited as workspace admin" : "Invited as member"}>
+            <span className="text-muted-foreground" title={role === "org:admin" ? "Invited as workspace admin" : "Invited as workspace member"}>
               Invited
             </span>
             {admin && <RevokeInvitation id={row.invitation.id} email={row.invitation.email} />}
