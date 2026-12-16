@@ -1,7 +1,7 @@
 // In-memory store for tests: same uniqueness rules as the SQL schema (0001, 0002).
 import { randomBytes, randomUUID } from "node:crypto";
 import type { ClientSecretInfo } from "../client-credentials.ts";
-import type { InstallationRow, RepoRecord, ServiceAccountKey, Store, WorkspaceRow } from "../store.ts";
+import type { InstallationDetachImpact, InstallationRow, RepoRecord, ServiceAccountKey, Store, WorkspaceRow } from "../store.ts";
 
 export type MemoryState = {
   workspaces: WorkspaceRow[];
@@ -61,6 +61,36 @@ export function memoryStore(s: MemoryState = memoryState()): Store & { state: Me
       count("getInstallation");
       return s.installations.find((i) => i.installationId === id) ?? null;
     },
+    async getInstallationDetachImpact(id) {
+      count("getInstallationDetachImpact");
+      const inst = s.installations.find((i) => i.installationId === id && i.status !== "deleted");
+      if (!inst) return null;
+      const repos = s.repos
+        .filter((r) => r.installationId === id)
+        .sort((a, b) => a.githubRepo.localeCompare(b.githubRepo))
+        .map((r) => ({ id: r.id, githubRepo: r.githubRepo, enabled: r.enabled }));
+      const repoIds = new Set(repos.map((r) => r.id));
+      const serviceAccounts: InstallationDetachImpact["serviceAccounts"] = [];
+      for (const account of s.serviceAccounts
+        .filter((a) => a.workspaceId === inst.workspaceId && repoIds.has(a.repoId))
+        .sort((a, b) => {
+          const repoA = repos.find((r) => r.id === a.repoId)?.githubRepo ?? "";
+          const repoB = repos.find((r) => r.id === b.repoId)?.githubRepo ?? "";
+          return repoA.localeCompare(repoB) || a.machineId.localeCompare(b.machineId);
+        })) {
+        serviceAccounts.push({
+          machineId: account.machineId,
+          clientId: account.clientId,
+          repoId: account.repoId,
+          githubRepo: repos.find((r) => r.id === account.repoId)!.githubRepo,
+          secrets: s.clientSecrets
+            .filter((secret) => secret.machineId === account.machineId)
+            .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+            .map(({ id, name, createdAt, lastUsedAt }) => ({ id, name, createdAt, lastUsedAt })),
+        });
+      }
+      return { installationId: inst.installationId, accountLogin: inst.accountLogin, repos, serviceAccounts };
+    },
     async listInstallations(ws) {
       return s.installations.filter((i) => i.workspaceId === ws);
     },
@@ -99,12 +129,20 @@ export function memoryStore(s: MemoryState = memoryState()): Store & { state: Me
     },
     async markInstallationDeleted(id) {
       write();
+      const repoIds = new Set(s.repos.filter((r) => r.installationId === id).map((r) => r.id));
+      const machineIds = new Set(s.serviceAccounts.filter((a) => repoIds.has(a.repoId)).map((a) => a.machineId));
+      s.clientSecrets = s.clientSecrets.filter((secret) => !machineIds.has(secret.machineId));
+      s.serviceAccounts = s.serviceAccounts.filter((account) => !repoIds.has(account.repoId));
       s.repos = s.repos.filter((r) => r.installationId !== id);
       const i = s.installations.find((x) => x.installationId === id);
       if (i) i.status = "deleted";
     },
     async detachInstallation(id) {
       write();
+      const repoIds = new Set(s.repos.filter((r) => r.installationId === id).map((r) => r.id));
+      const machineIds = new Set(s.serviceAccounts.filter((a) => repoIds.has(a.repoId)).map((a) => a.machineId));
+      s.clientSecrets = s.clientSecrets.filter((secret) => !machineIds.has(secret.machineId));
+      s.serviceAccounts = s.serviceAccounts.filter((account) => !repoIds.has(account.repoId));
       s.repos = s.repos.filter((r) => r.installationId !== id);
       s.installations = s.installations.filter((x) => x.installationId !== id);
     },
@@ -138,6 +176,10 @@ export function memoryStore(s: MemoryState = memoryState()): Store & { state: Me
     },
     async deleteRepos(ids) {
       write();
+      const deleted = new Set(ids);
+      const machineIds = new Set(s.serviceAccounts.filter((account) => deleted.has(account.repoId)).map((account) => account.machineId));
+      s.clientSecrets = s.clientSecrets.filter((secret) => !machineIds.has(secret.machineId));
+      s.serviceAccounts = s.serviceAccounts.filter((account) => !deleted.has(account.repoId));
       s.repos = s.repos.filter((r) => !ids.includes(r.id));
     },
     async setRepoEnabled(id, enabled) {
