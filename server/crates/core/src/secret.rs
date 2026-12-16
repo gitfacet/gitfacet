@@ -2,6 +2,27 @@
 //! `Display` (SEC-25). The value only comes out through [`Secret::expose`], at the point
 //! where it is sent.
 
+use std::fmt::Write;
+use std::sync::OnceLock;
+
+/// Returns a process-local pseudonymous identifier for a sensitive log value.
+///
+/// The key is generated once per process, so identifiers are stable within one process while
+/// remaining unlinkable across restarts. Only the first 64 bits of the keyed HMAC are logged.
+pub fn log_id(value: &str) -> String {
+    static KEY: OnceLock<ring::hmac::Key> = OnceLock::new();
+    let key = KEY.get_or_init(|| {
+        ring::hmac::Key::generate(ring::hmac::HMAC_SHA256, &ring::rand::SystemRandom::new())
+            .expect("system random source unavailable")
+    });
+    let tag = ring::hmac::sign(key, value.as_bytes());
+    let mut id = String::with_capacity(16);
+    for byte in tag.as_ref().iter().take(8) {
+        write!(&mut id, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    id
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(String);
 
@@ -104,5 +125,26 @@ mod tests {
             mask_credentials("https://github.com/o/r"),
             "https://github.com/o/r"
         );
+    }
+
+    #[test]
+    fn log_id_is_process_stable_keyed_and_fixed_width() {
+        let value = "identity@example.test/secret-folder";
+        let first = log_id(value);
+        assert_eq!(first, log_id(value));
+        assert_eq!(first.len(), 16);
+        assert!(first
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_ne!(first, log_id("other@example.test/secret-folder"));
+        assert_ne!(first, value);
+        let unkeyed = ring::digest::digest(&ring::digest::SHA256, value.as_bytes());
+        let unkeyed_hex: String = unkeyed
+            .as_ref()
+            .iter()
+            .take(8)
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_ne!(first, unkeyed_hex);
     }
 }

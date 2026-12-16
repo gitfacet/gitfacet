@@ -7,7 +7,10 @@ or a hosted service. Export is **off by default**. The telemetry describes how a
 file content, file name or path, branch or ref name, commit message, permission filter, request
 path or query string, credential, e-mail address or user name.
 
-Standard output logging is unchanged and separate (see [Existing log lines](#existing-log-lines)).
+Standard output logging is separate from telemetry and is sanitized. Sensitive identity values in
+stdout use a per-process keyed HMAC `user_id`; filters, unknown repository paths, raw commit/tree
+SHAs and upstream error excerpts are omitted. OpenTelemetry export remains the separate mechanism
+for metrics and traces, with downstream alerting built from those signals.
 
 ## Build boundary
 
@@ -267,7 +270,7 @@ metric gitfacet.gateway.requests.active operation=advertise value=0
    `gitacl_core::observe`, whose only payload is a closed enum (`Probe`) and two instants. The
    gateway installs an observer per request (a task-local); outside it, probes are no-ops.
 3. **Logs are never exported.** The generic `tracing` log stream is not bridged to OTLP, and
-   must not be: existing log lines contain user data (below). The telemetry module's own log
+   must remain separate from telemetry. Standard output is sanitized independently (below). The telemetry module's own log
    lines are built from fixed text, numbers, and the names of configuration variables: whether
    export is enabled (with the sampling ratio and compression), why a setting was refused, the
    flush deadline, and lost telemetry (see [Delivery](#delivery)). They never contain a header
@@ -292,23 +295,27 @@ metric gitfacet.gateway.requests.active operation=advertise value=0
 
 ## Existing log lines
 
-Standard output logs predate this telemetry and are **not** covered by the boundary above. Several
-carry user data; nothing exports standard output today, but a generic log-to-OTLP bridge or a log
-shipper would send them. Fixing them is a separate change:
+Standard output logs across the gateway, core, OIDC identity, and SaaS tenant modules are sanitized
+independently of telemetry. Sensitive identity values are represented by per-process keyed HMAC
+identifiers (`user_id`, `sub_id`, 16 lowercase hexadecimal characters via `gitacl_core::log_id`). The
+key is regenerated on every process start, so values are stable only within one process. Repository
+paths, branch names, filters, raw commit/tree SHAs, and upstream response bodies or error text are
+not logged in those runtime modules (checked by `stdout_logs_never_leak_sensitive_markers` in
+`server/crates/gateway/src/proxy.rs`). OpenTelemetry export remains the separate mechanism for metrics
+and traces, and downstream alerting should use those exported signals.
 
 | Location | Content |
 |---|---|
-| `proxy.rs`, `advertise` and `upload`, `tracing::debug!(…, %filter, "fetch: filter")` | the josh filter, which contains file and folder paths (debug level) |
-| `proxy.rs`, `handle`, "unknown repository or access denied" | the requested repository path, even when unknown or forbidden |
-| `proxy.rs`, `person` (three `warn!` lines) | `user` (directory name) and `sub` (identity-provider subject) |
-| `proxy.rs` and `push.rs`, most `info!`/`warn!`/`error!` lines | `%user` (directory name), `%head` (commit SHA) |
-| `proxy.rs`, "josh rejected advertisement" / "josh rejected upload-pack request" | up to 300 characters of josh's response body |
-| `push.rs`, `run_push`, "write rejected by josh" | `upstream_summary(&stderr)`: an excerpt of josh/GitHub's error output |
-| `push.rs`, "push failed", "pack rejected", "unreadable push" | interpolated error messages (`{e:#}`), which can name paths |
-| `core/src/acl_store.rs`, "rules loaded" | commit and tree SHAs |
-
-Follow-up: remove `%filter` and the repository path from these lines, replace `user`/`sub` by a
-keyed hash, and log only error kinds instead of upstream excerpts.
+| `main.rs`, startup probes and wiring | fixed `error_kind` tags (`upstream_probe_unavailable`, `rules_unavailable`) and module kinds; no repository paths, branch names, commit SHAs or parse errors |
+| `proxy.rs`, `advertise` and `upload` | filter text and raw commit or repository details are omitted; `filter_len` and a filter digest remain where useful |
+| `proxy.rs`, `handle`, "authenticated request" / "unknown repository or access denied" | keyed `user_id` (plus optional `secret_id` for service accounts) without usernames or repository paths |
+| `proxy.rs`, `person`, `upstream_read_denied`, and `push.rs` | keyed `user_id` without usernames, `sub`, or repository paths |
+| `proxy.rs` and `push.rs` | raw commit/tree SHAs, branch tips and paths are omitted |
+| `proxy.rs`, upstream rejection lines | only fixed error kinds and HTTP status codes are logged |
+| `push.rs`, upstream write, token eviction and validation failures | only fixed `error_kind`, `tenant`, refusal codes and booleans are logged |
+| `core/src/acl_store.rs` | tenant, file counts, limits and fixed alert messages remain; commit/tree details and parse errors are omitted |
+| `modules/identity-oidc/src/lib.rs` | startup warns with `error_kind = "oidc_issuer_unreachable"`; token verification logs keyed `user_id` and `sub_id` without raw names, subjects or e-mail domains |
+| `modules/tenant-saas/src/lib.rs` | control-plane retries/errors and upstream token eviction log fixed `error_kind` / `tenant` without repository paths or HTTP transport details |
 
 ## Overhead
 
