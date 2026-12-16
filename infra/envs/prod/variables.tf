@@ -175,13 +175,13 @@ variable "google_client_secret" {
 }
 
 variable "github_oauth_client_id" {
-  description = "GitHub OAuth App client ID for \"Continue with GitHub\" (variable GITHUB_OAUTH_CLIENT_ID). Empty (or without the secret) hides the button."
+  description = "GitHub OAuth App client ID for \"Continue with GitHub\" (GitHub variable GH_OAUTH_CLIENT_ID). Empty (or without the secret) hides the button."
   type        = string
   default     = ""
 }
 
 variable "github_oauth_client_secret" {
-  description = "GitHub OAuth App client secret (secret GITHUB_OAUTH_CLIENT_SECRET), separate from the GitHub App credentials."
+  description = "GitHub OAuth App client secret (GitHub secret GH_OAUTH_CLIENT_SECRET), separate from the GitHub App credentials."
   type        = string
   sensitive   = true
   default     = ""
