@@ -113,11 +113,12 @@ export async function planRemoval(read: (path: string) => Promise<string>, dir: 
   // Repository admins don't see inside a folder that doesn't inherit: one left without anybody
   // holding Full access in its own file, directly or through a group this removal doesn't empty,
   // could never be opened again from GitFacet.
+  const gone = (principal: string) => principal === name || (principal.startsWith("@") && emptied.includes(principal.slice(1)));
   for (const p of Object.values(model.perms)) {
     const now = changedPerms.get(p.path) ?? p;
     if (now.folder.inherit) continue;
-    const before = p.folder.grants.some((g) => g.role === "admin" && (g.principal === name || emptied.includes(g.principal.replace(/^@/, ""))));
-    const after = now.folder.grants.some((g) => g.role === "admin" && g.principal !== name && !emptied.includes(g.principal.replace(/^@/, "")));
+    const before = p.folder.grants.some((g) => g.role === "admin" && gone(g.principal));
+    const after = now.folder.grants.some((g) => g.role === "admin" && !gone(g.principal));
     if (before && !after)
       throw new IdentityError("last_admin", `Nobody else has Full access to ${p.dir || "/"}, which doesn't inherit: give someone else Full access there first.`);
   }

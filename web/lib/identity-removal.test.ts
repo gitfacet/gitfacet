@@ -62,6 +62,8 @@ test("emptying the only admin group of a folder that doesn't inherit is refused"
   // Another admin there, or a group that keeps members, lets the removal through.
   await plan({ ...files, "vault/.permissions": 'version: 2\ninherit: false\ngrants:\n  "@lead": admin\n  bob: admin\n' }, "alice");
   await plan({ ...files, ".org/groups/lead.yaml": "version: 1\nmembers: [alice, bob]\n" }, "alice");
+  // A person who shares the emptied group's name still holds their own grant.
+  await plan({ ...files, "vault/.permissions": 'version: 2\ninherit: false\ngrants:\n  "@lead": admin\n  lead: admin\n' }, "alice");
 });
 
 test("per-file grants are cleared too, the rest of files: is kept", async () => {
