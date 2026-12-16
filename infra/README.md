@@ -448,7 +448,7 @@ provider, so the domain itself is added in Resend; OpenTofu owns its DNS records
    `production-plan`. Bump `secrets_version` of that root in the same change: Railway secrets are
    write-only and are only re-sent on a bump.
 4. Deploy. `envs/prod` publishes, relative to the zone and DNS only (not proxied):
-   `resend._domainkey` (TXT, DKIM) in `module.dns`, then `send` (CNAME `send.forge.rmta.net`) and
+   `resend._domainkey` (TXT, DKIM) and `_dmarc` (TXT) in `module.dns`, then `send` (CNAME `send.forge.rmta.net`) and
    `rsend` (CNAME `rsend-euw1.forge.rmta.net`) in `module.dns_resend`. A CNAME must be alone on its
    name and Cloudflare refuses to create one while another record exists there, so
    `module.dns_resend` depends on `module.dns`: records that sat on `send` before (the MX and TXT of
@@ -464,8 +464,10 @@ relay is only a warning. The web app logs every email it could not send (`[email
 …`, with the reason, the recipient masked and never the code), whether Resend or Better Auth
 Infrastructure refused it, and never falls back from a Resend failure to Better Auth.
 
-No DMARC record is managed: a second `_dmarc` record would invalidate the first, so add one only
-where none exists (for example `v=DMARC1; p=none;` on `_dmarc.gitfacet.com`).
+`envs/prod` also publishes `_dmarc` (TXT `v=DMARC1; p=none;`) with the DKIM record, only when Resend
+is configured. `p=none` only observes: it asks mailbox providers not to act on mail that fails the
+check, and can be tightened later. A second `_dmarc` record on the name invalidates both, so keep
+this the only one.
 
 Both roots also give the gateway `GITFACET_TOKEN_ENDPOINT` (`https://<web domain>/api/oauth/token`),
 which `gfct` reads from discovery to sign service accounts in.

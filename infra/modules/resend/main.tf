@@ -7,8 +7,10 @@
 # The two CNAMEs are a separate output so that the caller can apply them in a second modules/dns
 # instance that depends on the first one: a CNAME must be alone on its name, and Cloudflare refuses
 # to create it while an older record (the former MX and TXT on `send`) still exists there.
-# No DMARC record here: a second _dmarc record on the same name invalidates both, so DMARC stays
-# with whoever owns the domain's mail policy.
+# DMARC (tells mailbox providers what to do with mail that claims this domain without coming from it)
+# is published with the DKIM record, in dns_records, as an observe-only policy (p=none):
+#   _dmarc.<domain>             TXT    v=DMARC1; p=none;                                -> dns_records
+# A second _dmarc record on the same name invalidates both: keep this the only one on the domain.
 locals {
   domain = lower(trimsuffix(trimspace(var.domain), "."))
   zone   = lower(trimsuffix(trimspace(var.zone), "."))
@@ -21,7 +23,8 @@ locals {
   region_code = { "eu-west-1" = "euw1" }[var.region]
   # Same attributes on every record, so each map has a single object type. DNS only (not proxied).
   dkim_records = {
-    resend-dkim = { name = "resend._domainkey${local.under}", type = "TXT", data = local.dkim, priority = null }
+    resend-dkim  = { name = "resend._domainkey${local.under}", type = "TXT", data = local.dkim, priority = null }
+    resend-dmarc = { name = "_dmarc${local.under}", type = "TXT", data = "v=DMARC1; p=none;", priority = null }
   }
   return_path_records = {
     resend-send  = { name = "send${local.under}", type = "CNAME", data = "send.forge.rmta.net", priority = null }
