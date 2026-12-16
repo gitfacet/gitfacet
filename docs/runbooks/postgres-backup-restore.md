@@ -90,9 +90,10 @@ The restore command authenticates the tag before invoking OpenSSL. It refuses a 
    bash infra/scripts/pg-restore.sh --from-s3 --key 'postgres-backups/prod/<timestamp>.pgbak' --env-name prod
    ```
 
-5. Prefer restoring into a new empty recovery database (Steps 3–4). If reusing a populated target is unavoidable, stop and verify the database name before using the explicit overwrite guard (`pg-restore.sh` runs `DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;` before restoring so tables added by post-backup migrations are cleared cleanly and Step 6's `migrate.mjs` can re-apply them idempotently). With the same environment variables exported from Step 4:
+5. Prefer restoring into a new empty recovery database (Steps 3–4). If reusing a populated target is unavoidable, stop and verify the database name before using the explicit overwrite guard (`pg-restore.sh` runs `DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;` before restoring so tables added by post-backup migrations are cleared cleanly and Step 6's `migrate.mjs` can re-apply them idempotently). With the encryption and S3 variables exported from Step 4, point `DATABASE_URL` at the target database (`gitfacet` here) so it matches `--expected-db`:
 
    ```bash
+   export DATABASE_URL='postgresql://…/gitfacet'
    bash infra/scripts/pg-restore.sh --from-s3 --key 'postgres-backups/prod/<timestamp>.pgbak' \
      --env-name prod --yes-overwrite-target --expected-db gitfacet --clean --if-exists
    ```
