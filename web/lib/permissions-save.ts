@@ -3,7 +3,7 @@
 // still points there (like `git push --force-with-lease=main:<sha>`). If someone else pushed in
 // between, everything is checked again on the new head; the save only stops when the .permissions
 // file itself changed, or when the branch keeps moving.
-import { directoryName, resolve, rootAdmins, type RepoModel } from "./acl.ts";
+import { dirChain, directoryName, resolve, rootAdmins, type PermFile, type RepoModel } from "./acl.ts";
 import { CHANGED_MESSAGE, commitPreview, digestOf, type CommitPreview, type FileChange } from "./commit-preview.ts";
 import {
   classifyPushFailure,
@@ -49,6 +49,17 @@ export type PermissionPreview = CommitPreview & { historyRewriteWarning?: string
 const FAILURE_STATUS: Record<PushFailure, number> = { conflict: 409, moved: 409, protected: 409, no_write: 403, not_found: 404, unavailable: 503 };
 const failure = (f: PushFailure): Failure => ({ ok: false, status: FAILURE_STATUS[f], error: f, message: PUSH_FAILURE_TEXT[f] });
 
+function allReadsDir(perms: Record<string, PermFile>, dir: string): boolean {
+  let readable = false;
+  for (const d of dirChain(dir, "dir")) {
+    const p = perms[d];
+    if (!p) continue;
+    if (!p.folder.inherit) readable = false;
+    if (p.folder.grants.some((g) => g.principal === "@all")) readable = true;
+  }
+  return readable;
+}
+
 /** The commit for a folder's access at a head, or why this person can't make it. */
 function planFolderAccess(model: RepoModel, req: SaveRequest): {
   ok: true;
@@ -79,12 +90,13 @@ function planFolderAccess(model: RepoModel, req: SaveRequest): {
 
   let text: string;
   let desired;
+  let proposed: PermFile;
   try {
     desired = parseDesired(req.body, model.org);
     // Same rules as a push through the gateway (server/crates/acl/src/push_policy.rs).
     if (!desired.inherit && !desired.grants.some((g) => g.role === "admin"))
       throw new EditError("invalid", "A folder that doesn't inherit needs someone with Full access: repository admins don't see inside it.");
-    const proposed = { dir, path, version: 2, files: {}, errors: [], folder: { inherit: desired.inherit, grants: desired.grants.map((g) => ({ ...g, line: 0 })) } };
+    proposed = { dir, path, version: 2, files: {}, errors: [], folder: { inherit: desired.inherit, grants: desired.grants.map((g) => ({ ...g, line: 0 })) } };
     if (dir === "" && rootAdmins(proposed, model.org.groups, model.org.directory ?? []).length === 0)
       throw new EditError("invalid", "Keep at least one person with Full access to the root folder: they are the repository admins.");
     text = renderPermissions(currentText, desired, dir === "");
@@ -95,8 +107,8 @@ function planFolderAccess(model: RepoModel, req: SaveRequest): {
 
   const before = { inherit: perm?.folder.inherit ?? true, grants: perm?.folder.grants ?? [] };
   const message = commitMessage(path, before, desired, me);
-  const hadAll = before.grants.some((grant) => grant.principal === "@all");
-  const keepsAll = desired.grants.some((grant) => grant.principal === "@all");
+  const hadAll = allReadsDir(model.perms, dir);
+  const keepsAll = allReadsDir({ ...model.perms, [dir]: proposed }, dir);
   return {
     ok: true,
     me,

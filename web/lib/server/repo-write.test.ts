@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ensureGatewayParent, gitEnvironment } from "./repo-write-git.ts";
+import { classifyPushFailure } from "../permissions-edit.ts";
+import { classifyGatewayOutput, ensureGatewayParent, gitEnvironment } from "./repo-write-git.ts";
 
 test("authenticated Git commands receive the configured http.extraHeader", () => {
   const auth = "Authorization: Basic Z2l0ZmFjZXQtd2ViOnRva2Vu";
@@ -20,4 +21,24 @@ test("gateway writes reject a branch that moved after the checked parent", () =>
 
 test("equal gateway parents are accepted", () => {
   assert.doesNotThrow(() => ensureGatewayParent("same-sha", "same-sha"));
+});
+
+test("classifyGatewayOutput distinguishes protected branches, conflicts, denials, and 503", () => {
+  const protectedOut = classifyGatewayOutput(
+    "remote: git-acl: denied: refs/heads/main: upstream: rule violation (protected branch, required status check)",
+  );
+  assert.equal(protectedOut.status, 409);
+  assert.equal(classifyPushFailure(protectedOut.status, protectedOut.message), "protected");
+
+  const conflictOut = classifyGatewayOutput("! [rejected] HEAD -> main (non-fast-forward)");
+  assert.equal(conflictOut.status, 409);
+  assert.equal(classifyPushFailure(conflictOut.status, conflictOut.message), "conflict");
+
+  const deniedOut = classifyGatewayOutput("remote: git-acl: denied: you don't have write access");
+  assert.equal(deniedOut.status, 403);
+  assert.equal(classifyPushFailure(deniedOut.status, deniedOut.message), "no_write");
+
+  const netOut = classifyGatewayOutput("fatal: unable to access 'https://git.example/': Could not resolve host");
+  assert.equal(netOut.status, 503);
+  assert.equal(classifyPushFailure(netOut.status, netOut.message), "unavailable");
 });

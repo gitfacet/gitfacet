@@ -186,3 +186,18 @@ test("the root keeps at least one repository admin", async () => {
   const handed = await saveFolderAccess(deps, req({ dir: "", baseText: ROOT, identity: etienne, body: { inherit: true, grants: [{ principal: "@all", role: "read" }, { principal: "alice", role: "admin" }] } }));
   assert.equal(handed.ok, true);
 });
+
+test("closing a subfolder that inherited @all emits historyRewriteWarning", async () => {
+  const { deps } = fakeRepo([{ sha: "h1", files: base }]);
+  const out = await saveFolderAccess(deps, req({ body: { inherit: false, grants: [{ principal: "alice", role: "admin" }] } }));
+  assert.equal(out.ok, true);
+  assert.ok(out.ok && out.historyRewriteWarning);
+});
+
+test("removing a redundant local @all while still inheriting @all emits no warning", async () => {
+  const devWithAll = 'version: 2\ngrants:\n  "@all": read\n  "alice": admin\n  "bob": read\n';
+  const { deps } = fakeRepo([{ sha: "h1", files: { ...base, "dev/.permissions": devWithAll } }]);
+  const out = await saveFolderAccess(deps, req({ baseText: devWithAll, body: { inherit: true, grants: [{ principal: "alice", role: "admin" }, { principal: "bob", role: "read" }] } }));
+  assert.equal(out.ok, true);
+  assert.equal(out.ok ? out.historyRewriteWarning : "unexpected", undefined);
+});

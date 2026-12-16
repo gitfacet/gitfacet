@@ -1,9 +1,9 @@
 import "server-only";
 import { promisify } from "node:util";
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { InstallationTokenError } from "@/lib/github-app";
 import { GitHubWriteError, headSha, loadRepo, rawText, type RepoSource } from "@/lib/github";
 import type { ClientSecretStore } from "@/lib/client-credentials";
@@ -17,16 +17,9 @@ import { findOrgRepoById } from "./repo-access";
 import { store } from "./store";
 import { mintIdentityToken } from "./session";
 import { replicaName } from "../workspace-paths";
-import { ensureGatewayParent, GatewayWriteError, gitEnvironment } from "./repo-write-git";
+import { classifyGatewayOutput, ensureGatewayParent, GatewayWriteError, gitEnvironment } from "./repo-write-git";
 
 const execFileAsync = promisify(execFile);
-
-function gatewayStatus(output: string): number {
-  if (/\b(401|403)\b|access denied|not authorized|refused|denied/i.test(output)) return 403;
-  if (/\b(409)\b|fetch first|non-fast-forward|stale|conflict|rejected/i.test(output)) return 409;
-  if (/\b(5\d\d)\b|unavailable|timed out|could not resolve|connection refused/i.test(output)) return 503;
-  return 503;
-}
 
 function basicHeader(token: string): string {
   return `Authorization: Basic ${Buffer.from(`gitfacet-web:${token}`, "utf8").toString("base64")}`;
@@ -44,7 +37,8 @@ async function runGit(args: string[], cwd?: string, auth?: string): Promise<{ st
   } catch (err) {
     const e = err as { stdout?: string; stderr?: string; message?: string };
     const output = `${e.stderr ?? ""}\n${e.stdout ?? ""}\n${e.message ?? ""}`;
-    throw new GatewayWriteError(gatewayStatus(output), "The GitFacet gateway refused or could not complete the write.");
+    const classified = classifyGatewayOutput(output);
+    throw new GatewayWriteError(classified.status, classified.message);
   }
 }
 
@@ -82,6 +76,7 @@ export async function gatewayCommit(
       if (change.text === null) {
         await rm(path, { force: true });
       } else {
+        await mkdir(dirname(path), { recursive: true });
         await writeFile(path, change.text, "utf8");
       }
     }
@@ -114,6 +109,9 @@ export async function writableRepo(orgId: string, id: string, caller: { sub: str
   if (!repo || !repo.enabled) return fail(404, "not_found", "Not found");
   const workspace = await store.getWorkspaceByOrg(orgId).catch(() => null);
   if (!workspace) return fail(404, "not_found", "Not found");
+  if (caller.emails.length === 0) {
+    return fail(403, "forbidden", "Verify your email address before saving changes through the gateway.");
+  }
   let src: RepoSource;
   try {
     const token = await tokens().readToken(repo);
