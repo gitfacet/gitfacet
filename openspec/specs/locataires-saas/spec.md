@@ -3,6 +3,13 @@
 ## Purpose
 Define multi-organization SaaS repository resolution, caching and workspace isolation.
 
+The SaaS gateway serves service accounts through Git and `gfct`. The MCP connector is not a
+service-account transport in V1 and does not mint machine tokens. Removing a service-account
+directory entry revokes access on the next gateway request. Revoking or deleting its database
+client secret deletes its database row. Each token exchange queries the current database store,
+so future exchanges fail, while an already accepted one-hour JWT remains valid until expiry
+unless the directory entry is removed.
+
 ## Requirements
 
 ### Requirement: Resolution by the control plane

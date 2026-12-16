@@ -55,6 +55,8 @@ git clone http://claire:claire@127.0.0.1:8080/etdej/git-acl-demo.git
 
 With `IDENTITY_PROVIDER=dev`, the identity is the user name in the address, **without any verification**: reserved for local development and the E2E suite, never exposed.
 
+V1 boundaries are explicit. Service accounts and autonomous agents use Git and `gfct`, not the MCP connector. Git LFS is unsupported: LFS endpoints return 404 and a pointer committed through ordinary Git is treated as a normal file. GitHub remains the upstream source of truth, and direct upstream access is the customer's responsibility.
+
 For a self-contained Docker manual harness covering Sandbox, OIDC, and SaaS wiring, run `bash scripts/local-env/up.sh`. See [`scripts/local-env/README.md`](scripts/local-env/README.md) for modes, personas, reset, and teardown.
 
 ## End-to-end tests

@@ -72,14 +72,14 @@ The six Google-facing variables are `OIDC_ISSUER`, `ORG_DOMAIN`, `PUBLIC_URL`, `
 
 - `OIDC_ISSUER` is exactly `https://accounts.google.com`.
 - `ORG_DOMAIN` is the lower-case Workspace domain used for human accounts and Google's `hd` claim. It is defense in depth. Membership still comes from `.org/users.yaml`.
-- `PUBLIC_URL` is the canonical HTTPS origin with no path. It is advertised by discovery and is the agent-token audience.
-- `OIDC_AUDIENCES` is a comma-separated allowlist. Include the gateway audience used by agent tokens and the CLI client ID. Each accepted token still carries one audience.
+- `PUBLIC_URL` is the canonical HTTPS origin with no path. It is the resource URL advertised by OIDC discovery for human ID-token flows. It is not a service-account token audience.
+- `OIDC_AUDIENCES` is a comma-separated allowlist checked for human ID tokens, including the CLI client ID. Together with `PUBLIC_URL`, it configures the human ID-token and OIDC-discovery flow. Machine tokens (`sub` beginning with `mch_`) return before the audience check, and the JWTs minted for them do not carry an `aud` claim. Service accounts do not use the MCP connector in V1.
 - `OIDC_CLI_CLIENT_ID` is the public OAuth client used by `gfct auth login` with PKCE and a loopback callback.
 - `OIDC_CLI_CLIENT_SECRET` is only for a Google desktop client whose secret is non-confidential. The gateway publishes it in RFC 9728 discovery. Do not put a confidential web-client secret here.
 - `OIDC_MAX_LIFETIME_SECS` defaults to 3,600 seconds in the current OIDC module. Longer test lifetimes must be explicit and documented.
 - `OIDC_ORG_ID` is not used for Google Workspace and should remain unset.
 
-The current variable names and endpoint behavior are implemented in [`server/modules/identity-oidc/src/lib.rs`](../../server/modules/identity-oidc/src/lib.rs) and documented in [`dist/git-acl.example.env`](../../dist/git-acl.example.env) and [`dist/railway/README.md`](../../dist/railway/README.md). Note that the canonical [`identite` specification](../../openspec/specs/identite/spec.md) still contains stale pre-ADR-013 wording (`OIDC_MAX_LIFETIME_SECS` default 86,400 s and `@all` fallback for unlisted identities) to sync in a follow-up.
+The current variable names and endpoint behavior are implemented in [`server/modules/identity-oidc/src/lib.rs`](../../server/modules/identity-oidc/src/lib.rs) and documented in [`dist/git-acl.example.env`](../../dist/git-acl.example.env) and [`dist/railway/README.md`](../../dist/railway/README.md). The canonical [`identite` specification](../../openspec/specs/identite/spec.md) uses the required directory and the one-hour V1 lifetime.
 
 ### 3.2 RFC 9728 discovery
 

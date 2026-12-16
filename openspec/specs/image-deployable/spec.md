@@ -10,6 +10,8 @@ A "branch rule" (*ruleset* at GitHub) is a setting of the GitHub repository that
 
 Terms: an "image" is the package that is deployed; an "instance" is a running copy. The "digest" of an image is its fingerprint, which designates an exact and immutable version. amd64 and arm64 are the two targeted processor families (Intel/AMD servers, and ARM chips such as recent Macs). An "unprivileged process" runs without the system's administrator rights. The "liveness check endpoint" says whether the process answers; the "readiness check endpoint" says whether it can serve Git operations. josh-proxy is the software placed behind the gateway that computes the filtered views. The "upstream token" is the service token that gives access to the GitHub repository. A "pack file" is a file in which Git stores compressed objects. HTTP codes cited: 200 success, 503 service unavailable.
 
+V1 is a thin gateway in front of the configured Git remote. GitHub remains the source of truth for upstream history and signed commits. Direct GitHub access, a second remote, or an upstream branch-ruleset bypass is the customer's responsibility and is outside the gateway guarantee. Secret rotation follows GitHub's standard revoke-and-replace practice. GPG/SSH signature verification, historical GDPR author scrubbing and an in-product approval workflow are outside V1. Governance is kept in `.permissions` and `.org/` files. Read and operator audit logs and indirect side-channel leakage follow the GitHub baseline. Pre-existing upstream symlinks, submodules and unsafe filenames are outside the gateway's historical scope.
+
 ## Requirements
 
 ### Requirement: Content of the image
@@ -381,12 +383,27 @@ The deployment MUST give the instance at least `GITACL_DRAIN_SECS` plus a few se
 - **THEN** Railway waits 40 s after SIGTERM before killing it, more than the 30 s drain
 
 ### Requirement: Discovery address with oidc
-With `oidc` only, the gateway SHALL also serve `GET /.well-known/oauth-protected-resource` (discovery for the CLI, `identite` capability). No web sign-in page is served: sign-in goes through the `gfct` CLI.
+With `oidc` only, the gateway SHALL also serve `GET /.well-known/oauth-protected-resource` (discovery for the CLI, `identite` capability). No web sign-in page is served: sign-in goes through the `gfct` CLI. Service accounts do not use the MCP connector in V1; autonomous agents clone, fetch and push through Git and `gfct`.
 
 #### Scenario: discovery with oidc
 - **GIVEN** the `oidc` provider is active
 - **WHEN** one calls `GET /.well-known/oauth-protected-resource`
 - **THEN** the response is HTTP 200
+
+### Requirement: Git LFS is unsupported in V1
+The image MUST return HTTP 404 for Git LFS endpoints. It MUST treat an LFS pointer committed through ordinary Git as a normal file and MUST enforce GitHub's 100 MiB file limit without implementing an object-storage service.
+
+#### Scenario: LFS request
+- **WHEN** a client requests `/<repository>.git/info/lfs/objects/batch`
+- **THEN** the image returns HTTP 404 and does not contact an LFS object store
+
+### Requirement: V1 operational roadmap and pre-production gates
+The V1 roadmap SHALL include Josh view-diff CI, a minimal deployable image and targeted security audits. GitHub Free CI is advisory and non-blocking for now. Before production activation, pre-production SHALL exercise GitHub App installation, callback proof validation and long-lived token renewal or revocation. The weekly-cap reviewer key may be documented with its owner and rotation procedure, but no secret value SHALL be stored, printed or exposed in this repository.
+
+#### Scenario: pre-production GitHub App plan
+- **GIVEN** the staging GitHub App and its callback are configured
+- **WHEN** the pre-production plan runs installation, callback, token renewal and revocation tests
+- **THEN** it records the live callback payload and proves that a revoked or suspended installation cannot serve the repository before production activation
 
 ### Requirement: Readiness conditions
 The conditions of `/ready` SHALL be: josh-proxy answers locally with the three hardened settings; with `oidc`, the issuer's discovery and keys are loaded; the reference repository is filled and the served head has its rules loaded; the upstream repository answers with the upstream token and contains `main`, per requirements `"Readiness answered from memory"` and `"Readiness refresh time limit"`.

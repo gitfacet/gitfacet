@@ -5,6 +5,19 @@ Budgets and behavior of an instance under load, restart and long operations. Ter
 
 ## Requirements
 
+### Requirement: Declared V1 load envelope (issue #86)
+The V1 performance guarantees apply inside a declared per-repository envelope of at most 2 GiB of packed Git data, 200,000 files, 200 identities, 500 grants, 100 simultaneous clients and 6 pushes per minute. The gateway MUST expose an alert and operator status when a repository or workload exceeds the envelope. It SHALL continue serving while resources are sufficient, but durations outside the envelope are best effort. If the instance lacks the disk or memory required for a repository, requests for that repository MUST receive the fixed capacity `503` response and other repositories MUST remain isolated and available.
+
+#### Scenario: repository above the declared envelope
+- **GIVEN** a repository exceeds one of the 2 GiB, 200,000-file, 200-identity, 500-grant or 6-pushes-per-minute thresholds while the instance still has resources
+- **WHEN** a client reads or pushes
+- **THEN** the operation remains available, the operator status and log carry an envelope alert, and no latency guarantee is claimed
+
+#### Scenario: capacity shortage at the envelope boundary
+- **GIVEN** the instance cannot reserve the disk or memory required by an authorized repository
+- **WHEN** a member requests that repository
+- **THEN** the gateway returns the fixed capacity `503` response without revealing repository details to unauthorized callers, and unrelated repositories continue to serve
+
 ### Requirement: No-op command cost
 [NEW] A no-op command SHALL cause at most one upstream operation, and its p95 duration MUST stay under 2 s in front of GitHub (incremental fetch: p95 under 5 s).
 
@@ -64,7 +77,7 @@ Budgets and behavior of an instance under load, restart and long operations. Ter
 #### Scenario: concurrent pushes and reads (J1)
 - **GIVEN** 3 identities pushing in their folders and 7 identities fetching in a loop for 30 s
 - **WHEN** each fetch, then a fresh clone by 13 identities, is inspected
-- **THEN** no top-level folder outside the identity's view is present, and no marker or pushed token of another folder appears in any commit message or file of any commit
+- **THEN** no top-level folder outside the identity's view is present, and no marker or pushed token of another folder appears in any commit message or file of any commit.
 
 ### Requirement: Propagation
 [NEW] (budget) An accepted commit SHALL be received by another reader of the folder on its next fetch, within 10 s of the end of the push in front of GitHub.

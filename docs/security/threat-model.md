@@ -29,7 +29,7 @@ This document says what must be protected, against whom, and where the trust bou
 | A1 | Hidden content of the repository (files, folder names, history outside the access period) | Upstream; josh cache (`/tmp/josh-data`); temporary push repositories (`<state_dir>/pushes/*`); rules repository (`<state_dir>/acl.git`) | Leak of confidential data: this is the product's promise. |
 | A2 | Integrity of `main` and of the rules (`.permissions`, `.org/`) | Upstream | Privilege escalation, overwriting of hidden folders, sabotage. |
 | A3 | Upstream service token (`GITACL_UPSTREAM_TOKEN`, tomorrow GitHub App installation tokens) | Environment variables of the gateway and of josh; RAM | Read and write of the whole repository, outside any control. |
-| A4 | User tokens (identity token, refresh token) | `~/.config/gitfacet/hosts.json` on the workstation; `Authorization` header on the gateway | Impersonation of a person until expiry (24 h today), longer with the refresh token. |
+| A4 | User tokens (identity token, refresh token) | `~/.config/gitfacet/hosts.json` on the workstation; `Authorization` header on the gateway | Impersonation of a person until expiry (one hour in V1), longer with the refresh token. |
 | A5 | Deployment pipeline secrets (`RAILWAY_TOKEN`, `GITHUB_TOKEN` token with write access to `main`) | GitHub Actions | Takeover of production and of all the other assets. |
 | A6 | Web secrets (`INTERNAL_API_SECRET`, Clerk secret key, Postgres database URL, tomorrow the GitHub App private key and webhook secret) | Vercel and Railway variables | Issuance of GitHub tokens for all tenants. |
 | A7 | Identity verification key (issuer JWKS) and identity configuration (`OIDC_*`, `ORG_DOMAIN`) | Gateway memory; environment variables | Acceptance of fake tokens. |
@@ -71,11 +71,17 @@ Not considered attackers: the instance operator (they already have all the secre
 |---|---|---|
 | F1 client → gateway | URL path, headers, Git body (advertisement, object request, pushed pack), token | **Everything is hostile.** Nothing the client sends may enter the josh address, a command argument or a file name. |
 | F2 gateway → josh | Address `/<repository>.git@<H><filter>.git`, service token | The gateway is josh's only legitimate client. josh has no access control of its own: anyone who talks to it with the service token reads everything. |
-| F3 josh → upstream | Service token | Outbound only, to the configured host, without redirects. |
-| F4 gateway → `git` | Git objects received from a client, trees, path names | Pushed objects are hostile: path names, symbolic links, identifiers of objects absent from the pack, sizes. |
+| F3 josh → upstream | Service token | Outbound only, to the configured host, without redirects. GitHub remains authoritative for history and accepted writes. |
+| F4 gateway → `git` | Git objects received from a client, trees, path names | Pushed objects are hostile: path names, symbolic links, identifiers of objects absent from the pack, sizes. Pre-existing upstream symlinks, submodules and unsafe filenames are outside gateway scope. |
 | F5 → OIDC issuer | Discovery, JWKS | HTTPS required; responses bounded in size and time; the issuer is trusted to say *who*, never to say *which rights*. |
 
 Point of attention: in all-in-one mode, josh listens on **all** the container's interfaces (`[::]:18000`, measured), not only locally. F2 is therefore an internal boundary only if the container network is closed (SEC-16).
+
+### 4.1.1 Thin-gateway boundary and upstream source of truth
+
+The configured Git remote is the gateway. A customer who leaves a direct GitHub remote, grants a user direct GitHub access, or disables the upstream branch ruleset has chosen to bypass the gateway and is responsible for the resulting exposure. The gateway does not claim to control GitHub access outside its configured remote. When an upstream secret is exposed, rotation follows the standard GitHub practice for that credential type, including revocation and replacement of the affected token or installation secret.
+
+GitHub's upstream history and its signed commits are the source of truth. Verification of GPG or SSH signatures, historical GDPR author scrubbing, and any attempt to rewrite upstream history for those purposes are outside V1. Governance is expressed by Git files (`.permissions` and `.org/`); V1 has no in-product approval-workflow layer. Operator and read audit logs, response metadata, and indirect side-channel leakage follow the GitHub baseline rather than a stronger product-specific guarantee.
 
 ### 4.2 Multi-tenant SaaS (target, partly unwritten)
 
@@ -152,7 +158,7 @@ Each property is testable; the right-hand column refers to the planned test in `
 | F1 | Request for a hidden object by its identifier | **Upheld** on the read side (hardened josh, checked at startup and on each advertisement). **Not upheld on the push side**: SEC-03. |
 | F1 | Fake token (`alg: none`, HS256, unknown key) | **Upheld.** |
 | F1 | Valid token of a person outside the organization | **Not upheld** in the default Clerk profile: SEC-02. |
-| F1 | Stolen then replayed token | 24 h window, token not bound to the gateway: SEC-08. |
+| F1 | Stolen then replayed token | One-hour window, token not bound to the gateway: SEC-08. |
 | F1 | Memory exhaustion, slow connections, burst of pushes | **Not upheld**: SEC-04, 05, 15. |
 | F2 | Direct access to josh | Depends on the network: SEC-16. |
 | F4 | Symbolic link, submodule, `.gitmodules` in a push | **Upheld.** |
@@ -184,8 +190,10 @@ If one of them falls, the model must be revisited.
 | Topic | Position |
 |---|---|
 | A member keeps what they have already cloned after a revocation | Accepted: inherent to Git. Only new content is protected. |
-| A token stays valid until its expiry after someone leaves | Accepted if the duration is short; 24 h today, to be reduced (SEC-08). |
+| A token stays valid until its expiry after someone leaves | Accepted if the duration is short; one hour in V1. Removing the identity from `.org/` or revoking its service-account directory entry takes effect on the next request. |
 | Identifier of a hidden file guessable by whoever knows its exact content | Accepted on read (confirming content one already has teaches nothing else); **refused** when it allows obtaining the file (SEC-03). |
-| Fine side channels (response size, view computation time) | Out of scope for Wave 2; to be reassessed for the SaaS. |
+| Fine side channels (response size, view computation time) | Baseline follows GitHub behavior; V1 does not promise elimination of indirect side channels. |
+| Git LFS | Unsupported in V1. LFS endpoints return 404 and pointer files are ordinary Git files. |
+| Pre-existing symlinks, submodules and unsafe filenames | Outside gateway scope for content already present in the upstream history. Newly pushed instances remain subject to the push checks. |
 | Compromise of GitHub, Clerk, Railway or Vercel | Out of scope. |
 | Internal defects of josh-proxy | Tracked through version monitoring and image scanning (CI gates), not by auditing its code. |

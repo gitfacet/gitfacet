@@ -10,7 +10,7 @@ This index was audited against the repository at **December 13, 2026**. The cano
 
 | No. | Title | Status at the audit date | Date |
 |---|---|---|---|
-| [ADR-001](ADR-001-modele-acl.md) | Permission model: folder granularity, built-in `@all`, reserved `.org/`, no agents | Accepted; strict parsing and push validation are implemented in `server/crates/acl` | December 9, 2026 |
+| [ADR-001](ADR-001-modele-acl.md) | Permission model: folder granularity, built-in `@all`, reserved `.org/`, reserved `agent-` namespace | Accepted for the base permission model; service-account identities are defined by superseding [ADR-015](ADR-015-identities-and-service-accounts.md) | December 9, 2026 |
 | [ADR-002](ADR-002-controle-push.md) | Push control: refusals without leaks, code priority, hidden subfolder preserved | Accepted; gateway push replay, refusal ordering and hidden-tree preservation are implemented and covered by server tests | December 9, 2026 |
 | [ADR-003](ADR-003-architecture-modulaire.md) | Modular architecture: core and pluggable modules | Accepted and implemented in the pass-2 crates and modules | December 9, 2026 |
 | [ADR-004](ADR-004-packaging-docker-railway.md) | Private Docker image, Railway deployment, separate E2E suite | Accepted and implemented for the private Railway image; the open-source image path is superseded by ADR-010 | December 9, 2026 |

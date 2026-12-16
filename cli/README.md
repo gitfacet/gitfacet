@@ -25,7 +25,9 @@ git clone https://git.acme.test/acme/brain.git
 
 When a repository is copied from `gitfacet.com`, pass the gateway origin shown by the web page to `gfct`, such as `https://git.gitfacet.com`. The web URL redirects Git's initial `info/refs` request, while `gfct` discovery and credentials are intentionally bound to the gateway origin and do not follow web redirects.
 
-### Service accounts and CI (client credentials)
+### Service accounts and CI (client credentials, Git and `gfct` only)
+
+Autonomous service accounts use Git and `gfct` for clone, fetch and push. The MCP connector does not issue or accept service-account tokens in V1.
 
 When `gfct auth login` finds a service account's client ID and secret, it signs in as that account with no browser: the client ID from `--client-id`, else `GITFACET_CLIENT_ID`; the secret from `--client-secret`, else `GITFACET_CLIENT_SECRET`. With neither, it signs in through the browser; with only one, it fails. Create the client ID and secrets in the web app, under **Settings → Team → Identities → Client secrets**.
 
@@ -36,8 +38,9 @@ gfct auth login --url https://git.gitfacet.com
 git clone https://git.gitfacet.com/acme/brain.git
 ```
 
-- The token endpoint comes from the gateway's discovery document (`gitfacet_token_endpoint`). Each exchange returns a machine token valid at most an hour.
+- The token endpoint comes from the gateway's discovery document (`gitfacet_token_endpoint`). Each exchange returns a machine token valid at most one hour.
 - The credential helper exchanges again when the token has under two minutes left, so long jobs keep working.
+- Removing the service account from the repository directory revokes it at the next gateway request. Revoking or deleting the database client secret deletes its database row, and each token exchange queries the current database store, so future exchanges fail. A JWT already accepted by the stateless gateway remains valid until its one-hour expiry unless the directory entry is removed.
 - A secret read from `GITFACET_CLIENT_SECRET` is never written to disk: renewal reads the variable again. A secret passed with `--client-secret` is kept in `hosts.json` (0600) so renewal works, with a warning that the command line can leak through shell history and process lists. `gfct auth logout` removes it.
 - `gfct auth whoami` shows `mode: client_credentials` and the client ID.
 

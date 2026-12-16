@@ -6,7 +6,7 @@
 
 Define what an identity receives when it reads the repository with `git clone`, `git fetch` or `git pull` through the gateway: which branch references, which files, which commits, which objects, since when, and what happens when a right is granted or removed. Also state what the product cannot guarantee on the person's workstation.
 
-Terms: a "move" is, in a commit on branch `B`, a file whose path changes without its content changing (exact rename, `git mv` without modification); a moved folder counts as one move per file. A Git "object" is an element stored in a repository (file content, listing of a folder, commit); its "identifier" is a 40-character fingerprint computed on its content. The "view" of an identity is the filtered repository it receives; its commits have identifiers specific to the view. josh-proxy is the software placed behind the gateway that computes the views; a "filter" is the expression that tells it what to keep. The "permissions state" of a commit is the content of its permission files (`.org/` and the `.permissions`); the permissions states of branch `B` are read by following the first parent of each commit, from the root of that branch's history to its head. A "folder with its own permissions" is a folder that carries a `.permissions` in at least one permissions state of this history, even if it no longer carries one at the head. A "period" of an identity's filter starts at each commit where a new path becomes visible to it. A "closed folder" is a folder whose `.permissions` contains `inherit: false`. "Fast-forward": the new version extends the history already received without rewriting it. "Forced update": the received history is replaced. A "Git operation" is a complete `clone`, `fetch` or `push` (`resolution-droits` capability). HTTP codes cited: 403 forbidden, 404 not found, 503 service unavailable.
+Terms: a "move" is, in a commit on branch `B`, a file whose path changes without its content changing (exact rename, `git mv` without modification); a moved folder counts as one move per file. A Git "object" is an element stored in a repository (file content, listing of a folder, commit); its "identifier" is a 40-character fingerprint computed on its content. The "view" of an identity is the filtered repository it receives; its commits have identifiers specific to the view and may differ from the identifiers in every other view. josh-proxy is the software placed behind the gateway that computes the views; a "filter" is the expression that tells it what to keep. The "permissions state" of a commit is the content of its permission files (`.org/` and the `.permissions`); the permissions states of branch `B` are read by following the first parent of each commit, from the root of that branch's history to its head. A "folder with its own permissions" is a folder that carries a `.permissions` in at least one permissions state of this history, even if it no longer carries one at the head. A "period" of an identity's filter starts at each commit where a new path becomes visible to it. A "closed folder" is a folder whose `.permissions` contains `inherit: false`. "Fast-forward": the new version extends the history already received without rewriting it. "Forced update": the received history is replaced. A "Git operation" is a complete `clone`, `fetch` or `push` (`resolution-droits` capability). HTTP codes cited: 403 forbidden, 404 not found, 503 service unavailable.
 
 The numbers in parentheses refer to `tests/phase0/scenarios/NN-…`. Reference set: the one in `tests/e2e/SCENARIOS.md`, section 2 (repository admins `antoine` and `etienne`; built-in `@all`; groups `dev`, `rh`, `rh-directors`, `managers`; folders `company-brain/`, `dev/`, `rh/`, `rh/direction/` closed, `rh/archives/confidentiel/` closed, `users/<name>/`, `juridique/`), also described in the `resolution-droits` capability. Repository address in the examples: `https://git.acme.test/company-brain.git`.
 
@@ -18,6 +18,13 @@ The gateway SHALL serve the repository at the single address `/<repository>.git`
 #### Scenario: filter chosen in the address (10)
 - **WHEN** alice runs `git clone https://git.acme.test/company-brain.git:/.git` with a valid token
 - **THEN** the gateway answers HTTP 404 and `git` displays `repository not found`
+
+### Requirement: Git LFS is unavailable in V1
+The gateway MUST NOT implement Git LFS in V1. Requests below `/<repository>.git/info/lfs/` MUST receive HTTP 404. A Git LFS pointer committed through ordinary Git is treated as a normal text file and follows the same visibility and history rules as every other file.
+
+#### Scenario: LFS endpoint refused
+- **WHEN** bob requests `/<repository>.git/info/lfs/objects/batch` with a valid token
+- **THEN** the gateway answers HTTP 404 and does not contact an object store
 
 ### Requirement: Branch refs only (refs/heads/*)
 The gateway SHALL build its reference list from authorized `refs/heads/*` heads rather than exposing the upstream namespace. It SHALL emit `HEAD` with `symref=HEAD:refs/heads/<default_branch>` only when the default branch is visible, followed by lexicographically sorted visible `refs/heads/<B>` lines. Tags and every non-head reference MUST remain invisible and impossible to request. The default branch remains `main` unless tenant configuration supplies another validated default.
@@ -94,7 +101,7 @@ The view SHALL contain the paths visible according to the visibility rule, at th
 - **THEN** this commit and its message do not appear
 
 ### Requirement: Mixed commit visible in full
-A commit that modifies at least one visible path SHALL appear, reduced to its visible changes, with its original message, author and date. The product MUST NOT promise that such a message reveals nothing: `controle-push` only compares the readers of the moment, so an accepted commit becomes mixed after a later restriction or move; outside the gateway, the branch rule prevents creating them, unless lifted by an administrator of the repository.
+A commit that modifies at least one visible path SHALL appear, reduced to its visible changes, with its original message, author and date. The product MUST NOT promise that such a message reveals nothing: `controle-push` only compares the readers of the moment, so an accepted commit becomes mixed after a later restriction or move; outside the gateway, the branch rule prevents creating them, unless lifted by an administrator of the repository. When an identity's filter has no temporal access bound crossed by the merge commit, an upstream emergency merge commit is treated as a mixed commit and is filtered by the paths visible in the resulting view; when a merge commit is later than the oldest bound of an identity's filter, the gateway fails closed with HTTP 503 per `"Linear history required for the cut"`. A neutral message may therefore remain visible when the same commit also changes a visible path; V1 does not promise that a hidden folder name can never appear in a historical commit message.
 
 #### Scenario: mixed commit made outside the gateway, residual case (03)
 - **GIVEN** an administrator of the GitHub repository lifted the branch rule of `main`, then a repository admin made directly on GitHub a commit "révision salaires et ADR" ("salary revision and ADR") that modifies `rh/direction/grille-salaires.md` and `dev/choix-tech.md`
@@ -105,6 +112,11 @@ A commit that modifies at least one visible path SHALL appear, reduced to its vi
 - **GIVEN** a commit "secret v3 et autre" ("secret v3 and other"), accepted at push time because `dev/secret.md` and `dev/autre.md` had the same readers, then the move of `dev/secret.md` to `rh/direction/` at commit C
 - **WHEN** bob, who does not read `rh/direction/`, runs `git log -p`
 - **THEN** he sees this commit with its message "secret v3 et autre", reduced to the change of `dev/autre.md`
+
+#### Scenario: upstream emergency merge is mixed
+- **GIVEN** an administrator temporarily bypasses the upstream branch rule and creates a merge commit that changes one visible file and one hidden file, and `bob` has no temporal access bound crossed by that merge commit
+- **WHEN** bob reads the resulting view
+- **THEN** the merge commit remains as a mixed commit with its original message and metadata, and only the visible change is present
 
 ### Requirement: Served view consistent with the permissions computation
 The view served by a request MUST be the view of the exact branch head `H_B` whose rules and filter were computed for that branch. The gateway SHALL request it through the pinned Josh address `<repository>.git@<H_B in 40 characters><filter>.git`. A branch may advance after its advertisement, but a pack request MUST revalidate its wants against the fresh branch snapshot and either serve the still-authorized pinned view or return HTTP 503 `git-acl: view changed, retry the command`. It MUST NOT serve a newer branch head with a filter computed at an older head.
@@ -178,7 +190,7 @@ When an identity receives a right on a path it was not reading, an existing clon
 - **THEN** the command succeeds, the old head of her clone becomes the parent of commit G of her view, and her clone has the same head as a fresh clone
 
 ### Requirement: Revocation
-When a read right is removed, including by the person themselves in a push, the path MUST disappear from the view in the whole history; the commits prior to their former access period keep their identifiers. An existing clone SHALL receive a forced update of `origin/main` (`git pull --ff-only` fails there); a fresh clone contains no object of the removed path. Restricting a folder open to `@all` therefore rewrites the history for each of its readers.
+When a read right is removed, including by the person themselves in a push, the path MUST disappear from the view in the whole history, including history reachable through Git-tracked renames and moves; the commits prior to their former access period keep their identifiers. An existing clone SHALL receive a forced update of `origin/main` (`git pull --ff-only` fails there); a fresh clone contains no object of the removed path. Restricting a folder open to `@all` therefore rewrites the history for each of its readers. Git cannot prove continuity across a disjoint delete followed by a later recreate, which is the physical limit of the rename guarantee.
 
 #### Scenario: carole leaves HR management (08)
 - **GIVEN** carole has a clone that contains `rh/direction/`
@@ -190,6 +202,11 @@ When a read right is removed, including by the person themselves in a push, the 
 - **GIVEN** `rh/` is readable by `@all` and zoé has a clone of it
 - **WHEN** an admin of `rh/` sets `inherit: false` there then zoé runs `git fetch`
 - **THEN** `git fetch` displays `(forced update)` for `origin/main`, as for anyone who read `rh/`
+
+#### Scenario: closing an @all folder requires a new fetch
+- **GIVEN** `rh/` is readable through `@all` and bob has already cloned it
+- **WHEN** an administrator closes `rh/` by setting `inherit: false`
+- **THEN** bob's next fetch reports a forced update and he must re-fetch and realign or re-clone before using the rewritten history
 
 #### Scenario: volume received when the restricted folder existed from the start (22)
 - **GIVEN** a repository of 47 MiB (about 50 MB) and 250 commits in which a folder present since the first commit carries about 10% of the content, and an existing copy of the full view
@@ -229,6 +246,19 @@ After a new grant, a clone made during an earlier access period SHALL NOT be abl
 - **GIVEN** carole cloned during a first access period to `rh/direction/`, was removed, then put back
 - **WHEN** she runs `git pull --ff-only`
 - **THEN** the command fails ("Diverging branches"), and a fresh clone succeeds
+
+#### Scenario: moving out of and back into a closed folder does not restore history
+- **GIVEN** a file is visible at `dev/note.md`, is moved into closed `rh/private/`, and is later moved back to `dev/note.md`
+- **WHEN** bob reads the view after the final move
+- **THEN** the final file is visible from the return move, but the history from before the closure is not restored and the earlier hidden period remains absent
+
+### Requirement: View-specific commit identifiers
+For the same upstream state, commit identifiers are computed from the filtered tree and are therefore specific to each view. The gateway MUST NOT promise that two identities, or two views of the same identity across different permission histories, receive the same commit SHA.
+
+#### Scenario: different views have different commit identifiers
+- **GIVEN** alice can read a folder that bob cannot read at the same upstream head
+- **WHEN** both fetch the branch
+- **THEN** their filtered commits may have different SHAs, even when the visible file content of a later commit is identical
 
 ### Requirement: Limit of revocation on the client workstation
 The product MUST NOT claim to erase content already received: after revocation, this content stays on the workstation as long as the person does not purge it themselves, and the server can neither force them to nor check it. The documentation SHALL give the purge command.
