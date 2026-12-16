@@ -1,7 +1,8 @@
 import "server-only";
+import { DEFAULT_REQUEST_ACCESS_CHANNEL } from "@/lib/request-access";
 
 /** Slack channel that receives website form submissions (#form-submissions). */
-export const FORM_SUBMISSIONS_CHANNEL = "C0CU24RH2P2";
+export const FORM_SUBMISSIONS_CHANNEL = DEFAULT_REQUEST_ACCESS_CHANNEL;
 
 /** True when SLACK_BOT_TOKEN is set: form submissions can be posted to Slack. */
 export const slackEnabled = () => !!process.env.SLACK_BOT_TOKEN;

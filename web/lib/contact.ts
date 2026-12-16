@@ -1,6 +1,8 @@
 // "Talk to us" requests from the pricing page (Business plan): input checks and the email the
 // team receives in Slack. Pure module, no network: app/(site)/pricing/actions.ts posts it.
 
+import { escapeSlack } from "./request-access.ts";
+
 export const CONTACT_MESSAGE_MAX = 5000;
 const EMAIL_MAX = 254;
 // One "@", a dot in the domain, no spaces or angle brackets: enough to reply, the SMTP relay does the rest.
@@ -30,13 +32,8 @@ export function parseContactForm(form: FormData): ContactParse {
   return { ok: true, request: { email, message } };
 }
 
-/**
- * Escapes text for Slack mrkdwn: `&`, `<` and `>` are the only control characters, and escaping
- * them keeps a visitor from writing `<!channel>` or a disguised link into the message.
- */
-export function escapeSlack(text: string): string {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
+/** Slack mrkdwn escaping, shared with the request-access form. */
+export { escapeSlack };
 
 /** The Slack message the GitFacet team receives for one request. */
 export function contactSlackMessage(req: ContactRequest): string {
