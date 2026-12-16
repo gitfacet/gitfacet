@@ -1,5 +1,5 @@
 import "server-only";
-import type { InstallationRow, RepoRecord, Store, WorkspaceRow } from "@/lib/store";
+import type { InstallationDetachImpact, InstallationRow, RepoRecord, Store, WorkspaceRow } from "@/lib/store";
 import type { RepoRow } from "@/lib/repo-token";
 import type { ClientSecretInfo } from "@/lib/client-credentials";
 import { query, withTransaction, type Queryable } from "./db";
@@ -101,6 +101,63 @@ function makeStore(db: Queryable, inTx: boolean): Store {
     async getInstallation(id) {
       const [r] = await q(`SELECT ${instCols} FROM github_installations WHERE installation_id = $1`, [id]);
       return r ? toInst(r) : null;
+    },
+
+    async getInstallationDetachImpact(id) {
+      const rows = await q(
+        `SELECT i.installation_id, i.account_login,
+                r.id AS repo_id, r.github_repo, r.enabled,
+                s.machine_id, s.client_id,
+                c.id AS secret_id, c.name AS secret_name, c.created_at AS secret_created_at,
+                c.last_used_at AS secret_last_used_at
+           FROM github_installations i
+           LEFT JOIN workspace_repos r
+             ON r.github_app_installation_id = i.installation_id AND r.workspace_id = i.workspace_id
+           LEFT JOIN workspace_service_accounts s
+             ON s.repo_id = r.id AND s.workspace_id = r.workspace_id
+           LEFT JOIN workspace_service_account_secrets c ON c.machine_id = s.machine_id
+          WHERE i.installation_id = $1 AND i.status <> 'deleted'
+          ORDER BY r.github_repo, s.machine_id, c.created_at, c.id`,
+        [id],
+      );
+      if (!rows.length) return null;
+
+      const first = rows[0];
+      const repos = new Map<string, { id: string; githubRepo: string; enabled: boolean }>();
+      const serviceAccounts = new Map<string, InstallationDetachImpact["serviceAccounts"][number]>();
+      for (const row of rows) {
+        if (row.repo_id != null) {
+          const repoId = String(row.repo_id);
+          if (!repos.has(repoId)) repos.set(repoId, { id: repoId, githubRepo: String(row.github_repo), enabled: Boolean(row.enabled) });
+        }
+        if (row.machine_id == null || row.repo_id == null) continue;
+        const machineId = String(row.machine_id);
+        let account = serviceAccounts.get(machineId);
+        if (!account) {
+          account = {
+            machineId,
+            clientId: String(row.client_id),
+            repoId: String(row.repo_id),
+            githubRepo: String(row.github_repo),
+            secrets: [],
+          };
+          serviceAccounts.set(machineId, account);
+        }
+        if (row.secret_id != null) {
+          account.secrets.push({
+            id: String(row.secret_id),
+            name: String(row.secret_name),
+            createdAt: new Date(row.secret_created_at as string).toISOString(),
+            lastUsedAt: row.secret_last_used_at ? new Date(row.secret_last_used_at as string).toISOString() : null,
+          });
+        }
+      }
+      return {
+        installationId: Number(first.installation_id),
+        accountLogin: String(first.account_login),
+        repos: [...repos.values()],
+        serviceAccounts: [...serviceAccounts.values()],
+      };
     },
 
     async listInstallations(workspaceId) {

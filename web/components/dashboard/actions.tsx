@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { Loader2, RefreshCw, Unlink } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { DetachInstallationDialog } from "./detach-installation-dialog";
 
 export const MESSAGES: Record<string, string> = {
   not_admin: "Only workspace admins can do this.",
@@ -49,8 +50,7 @@ export function useAction() {
 
 export function InstallationActions({ installationId, account }: { installationId: number; account: string }) {
   const sync = useAction();
-  const detach = useAction();
-  const [confirming, setConfirming] = useState(false);
+  const [detachOpen, setDetachOpen] = useState(false);
   return (
     <div className="flex flex-col items-start gap-2 sm:items-end">
       <div className="flex flex-wrap gap-2">
@@ -63,30 +63,13 @@ export function InstallationActions({ installationId, account }: { installationI
           {sync.busy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
           Sync
         </Button>
-        {!confirming ? (
-          <Button variant="ghost" size="sm" onClick={() => setConfirming(true)}>
-            <Unlink />
-            Disconnect
-          </Button>
-        ) : (
-          <span className="flex items-center gap-2 text-xs">
-            <span>Disconnect {account}?</span>
-            <Button
-              variant="destructive"
-              size="sm"
-              disabled={detach.busy}
-              onClick={() => detach.run(() => call(`/api/org/installations/${installationId}`, "DELETE"))}
-            >
-              {detach.busy && <Loader2 className="animate-spin" />}
-              Confirm
-            </Button>
-            <Button variant="ghost" size="sm" onClick={() => setConfirming(false)}>
-              Cancel
-            </Button>
-          </span>
-        )}
+        <Button variant="ghost" size="sm" onClick={() => setDetachOpen(true)}>
+          <Unlink />
+          Disconnect
+        </Button>
       </div>
-      {(sync.error || detach.error) && <p className="text-xs text-destructive">{sync.error ?? detach.error}</p>}
+      {sync.error && <p className="text-xs text-destructive">{sync.error}</p>}
+      <DetachInstallationDialog installationId={installationId} account={account} open={detachOpen} onClose={() => setDetachOpen(false)} />
     </div>
   );
 }
