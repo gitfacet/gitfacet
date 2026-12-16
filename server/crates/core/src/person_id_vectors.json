@@ -1,13 +1,13 @@
 {
-  "description": "Name derived from a verified email (issue #187). The gateway (person_id_from_email_local in server/crates/core/src/types.rs) and the web app (personIdFromEmail in web/lib/identities.ts) must both produce `name` for `email`: lowercase, local part = text before the first @.",
+  "description": "Name derived from a verified email (issue #187). The gateway (person_id_from_email_local in server/crates/core/src/types.rs) and the web app (personIdFromEmail) must both produce `name` for `email`: lowercase, local part = text before the first @.",
   "cases": [
     { "email": "alice@acme.test", "name": "alice" },
     { "email": "Alice@acme.test", "name": "alice" },
     { "email": "j.dupont-2@acme.test", "name": "j.dupont-2" },
     { "email": "first..last_1@acme.test", "name": "first..last_1" },
     { "email": "agent@acme.test", "name": "agent" },
-    { "email": "asauvage2+qa@gmail.com", "name": "asauvage2-qa" },
-    { "email": "ASauvage2+QA@gmail.com", "name": "asauvage2-qa" },
+    { "email": "jdoe2+qa@example.com", "name": "jdoe2-qa" },
+    { "email": "JDoe2+QA@example.com", "name": "jdoe2-qa" },
     { "email": "alice+team@example.com", "name": "alice-team" },
     { "email": "a+b@example.com", "name": "a-b" },
     { "email": "a-b@example.com", "name": "a-b" },
