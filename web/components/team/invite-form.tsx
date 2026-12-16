@@ -28,7 +28,7 @@ const ERRORS: Record<string, string> = {
   unavailable: "The invitation service isn't responding. Try again in a moment.",
 };
 
-const ROLES: Record<Role, string> = { "org:member": "Member", "org:admin": "Workspace admin" };
+const ROLES: Record<Role, string> = { "org:member": "Workspace member", "org:admin": "Workspace admin" };
 
 const selectClass =
   "block h-8 rounded-lg border border-input bg-transparent px-2 text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30";
@@ -128,7 +128,7 @@ export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {
                 />
                 {!(i > 0 && row.same) && (
                   <select aria-label={`Workspace role of person ${i + 1}`} value={row.role} onChange={(e) => update(row.key, { role: e.target.value as Role })} className={selectClass}>
-                    <option value="org:member">Member</option>
+                    <option value="org:member">Workspace member</option>
                     <option value="org:admin">Workspace admin</option>
                   </select>
                 )}
@@ -155,7 +155,12 @@ export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {
                   )}
                 </label>
               )}
-              {!(i > 0 && row.same) && repos.length > 0 && <RepoPicker repos={repos} picked={row.picks} onChange={(picks) => update(row.key, { picks })} />}
+              {!(i > 0 && row.same) && repos.length > 0 && (
+                <div className="space-y-1.5">
+                  <p className="text-xs font-medium text-muted-foreground">Repository access:</p>
+                  <RepoPicker repos={repos} picked={row.picks} onChange={(picks) => update(row.key, { picks })} />
+                </div>
+              )}
             </li>
           ))}
         </ul>
