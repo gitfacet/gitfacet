@@ -7,7 +7,7 @@ hosted service built on this approach, [GitFacet Cloud](https://gitfacet.com). I
 mechanism and catalogues the problems a correct implementation has to solve; GitFacet's own
 solutions to those problems are not described here.
 
-Four files:
+Four documents:
 
 - this page: the whole idea, the alternatives and the ways forward, on one page;
 - [how-it-works.md](how-it-works.md): the mechanism, complete for rules that do not change, and
@@ -255,7 +255,7 @@ upgrade, for as long as the repository lives.
 | Separate repositories | The distinct sets of readers are few and stable | One repository per set of readers; content split along those lines; content moved when access changes |
 | A reduced design, built in-house | You can give up some requirements | The costs listed in [the scope-reduction section](hard-problems.md#reducing-the-scope-what-each-shortcut-gives-up); the [problems no shortcut removes](hard-problems.md#what-remains-under-every-shortcut); running a gateway that holds the whole repository |
 | The full design, built in-house | Audiences overlap, change over time, and all must commit with plain Git | Solving every problem in the catalogue; tests that attack the server as a hostile client would; a team to operate a service that every clone, fetch and push depends on |
-| A hosted service | The same need, without building or operating it | Trusting its operator with read and write access to the repository; checking how it answers the catalogue entries that matter to you |
+| A hosted service | The same need, without building or operating it | Trusting its operator with read and write access to the repository; accepting the limits it states; checking how it answers the catalogue entries that matter to you |
 
 [GitFacet Cloud](https://gitfacet.com) is a hosted service of this kind, run by the authors of this
 blueprint and built on this approach. Adopting it means connecting a GitHub repository, listing

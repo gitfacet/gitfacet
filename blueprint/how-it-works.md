@@ -3,9 +3,9 @@
 This page describes the mechanism: the vocabulary, the permission model, how a facet is computed,
 how reads and writes flow, and what a correct implementation must guarantee. The projection is
 given in full for rules that do not change; for rules that change over history, this page says what
-a grant and a revoke must mean, and leaves how to compute it to the catalogue. Each step is
-annotated with the identifiers of the problems it hides, for example `→ P-05`; they are described
-in [hard-problems.md](hard-problems.md).
+a grant and a revoke must mean; the problems of computing it are listed in the catalogue. Each
+step is annotated with the identifiers of the problems it hides, for example `→ P-05`; they are
+described in [hard-problems.md](hard-problems.md).
 
 ## 1. Vocabulary
 

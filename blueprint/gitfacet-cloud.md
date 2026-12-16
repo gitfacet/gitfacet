@@ -4,12 +4,14 @@ This page is GitFacet Cloud's answer to each entry of [hard-problems.md](hard-pr
 For every entry it states what the service holds, what it refuses, and what it does not offer.
 It says what, not how.
 
+A workspace, below, is one customer organisation on GitFacet Cloud. Each connected repository belongs to one workspace.
+
 ## Status legend
 
 | Status | Meaning |
 |---|---|
 | **Guaranteed** | Held by the service and covered by automated tests. |
-| **Refused** | The feature is not offered. The operation is refused rather than risking the guarantee; the answer says what you see. |
+| **Refused** | The service does not handle this case: it refuses the operation rather than risk the guarantee. The answer says what you see. |
 | **Partial** | Part of the problem is held. The answer says exactly which part, and what is not covered by a guarantee today. |
 | **Not yet** | Not offered today. |
 
@@ -58,7 +60,7 @@ GitFacet Cloud serves a repository through three interfaces. All three read the 
 |---|---|---|---|
 | What you read | Your facet, with its filtered history | Current state of the default branch, filtered | Current state of the default branch, filtered |
 | History | Yes, filtered | No | No |
-| Writes | Push, checked | Changes to folder access and to identities, sent as pushes and checked the same way, except the first setup of a repository | None: read-only |
+| Writes | Push, checked | Changes to folder access and to identities, sent as pushes and checked the same way. The first setup of a repository is the exception: it writes the first rule files directly to the host | None: read-only |
 | Who uses it | People, CI jobs, agents (service accounts) | People | People, through their assistant |
 | A hidden path | Absent | Same page as a missing path | Same answer as a missing path |
 
@@ -66,7 +68,7 @@ Unless an answer below names the web reader or the connector, it describes Git.
 
 ## What you see when something is refused
 
-GitFacet refuses rather than serve or write something it cannot stand behind. The table lists what you see and what to do.
+When the service cannot serve or write something within the rules, it refuses. The table lists what you see and what to do.
 
 | Situation | What you see | What to do |
 |---|---|---|
@@ -109,7 +111,7 @@ See [family B](hard-problems.md#b-confidentiality-at-the-storage-and-protocol-le
 | Entry | Status | Answer |
 |---|---|---|
 | [P-11 · Where hidden objects live, and what can reach them](hard-problems.md#p-11--where-hidden-objects-live-and-what-can-reach-them) | Guaranteed | A hidden file, folder or source commit is never sent, even when requested directly by its identifier. Only the tip of your own facet, as just advertised to you, can be requested. |
-| [P-12 · Shallow clones, partial clones and protocol negotiation](hard-problems.md#p-12--shallow-clones-partial-clones-and-protocol-negotiation) | Partial | Full and shallow clones and fetches work with standard Git clients, whichever protocol version they are set to use. Partial clones (`--filter`) are not a supported feature. What is sent is covered by P-11; what the exchange before sending could reveal is not covered by a guarantee today. |
+| [P-12 · Shallow clones, partial clones and protocol negotiation](hard-problems.md#p-12--shallow-clones-partial-clones-and-protocol-negotiation) | Partial | Full and shallow clones and fetches work with standard Git clients, whichever protocol version they are set to use. A partial clone request (`--filter`) is not honoured: the client receives a full clone of its facet. What is sent is covered by P-11; what the exchange before sending could reveal is not covered by a guarantee today. |
 | [P-13 · Branch names, tags and the reference list](hard-problems.md#p-13--branch-names-tags-and-the-reference-list) | Refused | Only the default branch is listed and served. Other branch names and tags are never listed, and pushes that create, delete or update them are refused. |
 | [P-14 · Refusals and timing tell what exists](hard-problems.md#p-14--refusals-and-timing-tell-what-exists) | Partial | An unknown repository and a repository you may not see get the same answer, and a refused write gets one uniform message. A person who may write in a folder can still learn whether a hidden name exists there, and response times are not covered by a guarantee. |
 | [P-15 · Every other read interface](hard-problems.md#p-15--every-other-read-interface) | Partial | The web reader and the AI assistant connector show only the current state of the default branch that the current rules let you read, with no history; a hidden page and a missing page look the same. Both show the identifier of the repository's latest commit, which changes when any folder changes, including folders you cannot see. |
@@ -128,7 +130,7 @@ See [family C](hard-problems.md#c-the-write-path).
 | [P-19 · Which head, and which rules, decide a push](hard-problems.md#p-19--which-head-and-which-rules-decide-a-push) | Guaranteed | A push is judged against the latest state of the default branch and its rules, and written only if that state has not moved in the meantime. A commit cannot grant its own author the right to write it. |
 | [P-20 · Replaying without touching hidden content](hard-problems.md#p-20--replaying-without-touching-hidden-content) | Guaranteed | Your push changes only the paths you changed. Hidden files next to them, including inside a folder you delete, are left intact. |
 | [P-21 · Paths that collide with hidden paths](hard-problems.md#p-21--paths-that-collide-with-hidden-paths) | Partial | Writing a path that equals, contains or differs only by case or Unicode form from an existing path you cannot see is refused, and the hidden content stays intact. The refusal itself tells a writer of that folder that the name exists. |
-| [P-22 · A commit's message reaches every reader of every path it touches](hard-problems.md#p-22--a-commits-message-reaches-every-reader-of-every-path-it-touches) | Refused | A pushed commit whose changed files do not all have the same readers is refused, with a request to split it by folder. Two narrow cases are allowed: a commit made only of plain renames toward an equal or smaller audience, and a repository admin's commit that changes only permission files and the directory of people and groups. |
+| [P-22 · A commit's message reaches every reader of every path it touches](hard-problems.md#p-22--a-commits-message-reaches-every-reader-of-every-path-it-touches) | Refused | A pushed commit whose changed files do not all have the same readers is refused, with a request to split it by folder. Two narrow cases are allowed: a commit made only of plain renames toward an equal or smaller audience, and a repository admin's commit that changes only permission files and the directory of people and groups. The message of such an admin commit is shown to the readers of every folder it changes. |
 | [P-23 · The source keeps moving during a push](hard-problems.md#p-23--the-source-keeps-moving-during-a-push) | Guaranteed | If the default branch moves or rolls back between the check of your push and its write, nothing is written and you are asked to fetch first. Simultaneous pushes are processed one after the other, and none overwrites another. |
 | [P-24 · The pusher must see their own commit](hard-problems.md#p-24--the-pusher-must-see-their-own-commit) | Partial | After an accepted push, your next fetch serves your commit. If rights changed at the same moment so that your view of it differs, the push still succeeds and you get a warning line; that warning is not covered by an automated test today. |
 | [P-25 · Knowing whether a push landed](hard-problems.md#p-25--knowing-whether-a-push-landed) | Guaranteed | You are never told a push failed when it landed, nor that it landed when it did not. When the service cannot know, it says "push outcome unknown". |
@@ -144,8 +146,8 @@ See [family D](hard-problems.md#d-permission-changes-over-time).
 | Entry | Status | Answer |
 |---|---|---|
 | [P-28 · Rule changes have to be valid before they land](hard-problems.md#p-28--rule-changes-have-to-be-valid-before-they-land) | Guaranteed | A push with an invalid rule file, a missing directory, an unknown group or a group still in use is refused with the reason. Only an admin of a folder can change its rules. An invalid change made directly on the host makes the repository unavailable through Git (see P-08). |
-| [P-29 · A grant must extend history, not rewrite it](hard-problems.md#p-29--a-grant-must-extend-history-not-rewrite-it) | Guaranteed | After a grant, your next fetch is a plain fast-forward: the newly shared folder appears from the grant onward, and none of your existing commits change. A grant that follows a revocation of the same folder does not bring back the earlier period; a clone made before that revocation must be realigned (see P-32). |
-| [P-30 · A revoke must take effect before the next read](hard-problems.md#p-30--a-revoke-must-take-effect-before-the-next-read) | Guaranteed | Once a revocation is on the default branch, the next clone, fetch or push no longer serves or accepts that folder, history included. What was already cloned stays on the device. |
+| [P-29 · A grant must extend history, not rewrite it](hard-problems.md#p-29--a-grant-must-extend-history-not-rewrite-it) | Guaranteed | After a grant, your next fetch is a plain fast-forward: the newly shared folder appears from the grant onward, and none of your existing commits change, unless the history cap described in P-38 is reached. A grant that follows a revocation of the same folder does not bring back the earlier period; a clone made before that revocation must be realigned (see P-32). |
+| [P-30 · A revoke must take effect before the next read](hard-problems.md#p-30--a-revoke-must-take-effect-before-the-next-read) | Guaranteed | Once a revocation is on the default branch, the next clone, fetch or push no longer serves or accepts that folder, history included. What was already cloned stays on the device. Removing a person from the workspace is covered in P-31. |
 | [P-31 · Identity changes: removal, reassignment, pending entries, service accounts](hard-problems.md#p-31--identity-changes-removal-reassignment-pending-entries-service-accounts) | Partial | Rights are recomputed on every operation; removing someone from the repository's directory takes effect at their next operation, and an identity absent from the directory is refused. Removal from the workspace takes effect after a short delay, and an entry declared by email only is matched to whoever holds that verified address until it is bound to an account. |
 | [P-32 · Users and agents must survive a rewritten history](hard-problems.md#p-32--users-and-agents-must-survive-a-rewritten-history) | Partial | After a revocation, fetch reports a forced update and a fresh clone is clean; a push from the old history is refused with "fetch first". Existing clones must be realigned by hand, and their old content stays on the device. |
 | [P-33 · Rules that differ between branches](hard-problems.md#p-33--rules-that-differ-between-branches) | Refused | Only the default branch is served, so only its rules apply. |
@@ -175,7 +177,7 @@ See [family F](hard-problems.md#f-operations).
 | Entry | Status | Answer |
 |---|---|---|
 | [P-41 · Crashes in the middle of an update](hard-problems.md#p-41--crashes-in-the-middle-of-an-update) | Partial | A push is acknowledged only once it is on the host, and after a restart the service serves the host's state with no accepted commit lost. Behaviour after an abrupt crash in the middle of an update is not covered by an automated test today. |
-| [P-42 · Rebuilding from the source](hard-problems.md#p-42--rebuilding-from-the-source) | Guaranteed | Repository content and rules are taken from the host: after a restart or a loss of its working data, the service rebuilds its copies from the host, and the facets' commit identifiers are unchanged. Accounts, workspaces and access credentials are kept in the service's own database. |
+| [P-42 · Rebuilding from the source](hard-problems.md#p-42--rebuilding-from-the-source) | Guaranteed | Repository content and rules are taken from the host: after a restart or a loss of its working data, the service rebuilds its copies from the host, and the facets' commit identifiers are unchanged. Upgrades are covered in P-44. Accounts, workspaces and access credentials are kept in the service's own database. |
 | [P-43 · Maintenance under live traffic](hard-problems.md#p-43--maintenance-under-live-traffic) | Guaranteed | Routine maintenance runs while clones and pushes continue, without making them fail and without changing any commit identifier. |
 | [P-44 · Upgrades](hard-problems.md#p-44--upgrades) | Partial | The service refuses to start if its protections are not in place, and component versions are fixed and tested before release. Commit identifiers staying the same across an upgrade of the filtering engine are not covered by a guarantee today. |
 | [P-45 · Audit, authorship and the host's own access paths](hard-problems.md#p-45--audit-authorship-and-the-hosts-own-access-paths) | Partial | The service records each push and each refusal with the pusher's identity and the outcome, without paths or contents. It does not verify commit authors or signatures, does not offer you a log of reads, and cannot see writes made directly on the host: protecting the default branch there is your responsibility. |
@@ -206,7 +208,7 @@ GitFacet Cloud answers for what it serves and what it writes. These points remai
 
 ## About this page
 
-- It describes GitFacet Cloud only, as of December 2026. It does not describe a self-hosted installation.
+- It describes GitFacet Cloud, the hosted service, as of December 2026.
 - It states what the service does today. It does not describe how, and it makes no promise about future versions.
 - Where a fixed cap exists but its value is not published, the page says what happens beyond it, not the value.
 - When a status is uncertain, the page uses the lower one.
