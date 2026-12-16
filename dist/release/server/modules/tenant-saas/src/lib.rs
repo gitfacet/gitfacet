@@ -31,6 +31,9 @@ use gitacl_core::{
     valid_branch, valid_tenant_id, AuthenticatedIdentity, RequestTarget, Resolution, Secret,
     TenantContext, TenantError, TenantResolver, UpstreamAccess,
 };
+use hmac::{Hmac, Mac};
+use rand::random;
+use sha2::{Digest, Sha256};
 use tokio::sync::OnceCell;
 
 /// Default TTL of a positive membership (`GITFACET_MEMBERSHIP_TTL_SECS`).
@@ -49,6 +52,8 @@ pub const MAX_MEMBERSHIPS: usize = 10_000;
 pub const MAX_TOKENS: usize = 2_000;
 /// Minimum length of the shared secret with `web`.
 pub const MIN_SECRET_LEN: usize = 32;
+/// Maximum clock skew accepted by the control-plane request signature.
+pub const SIGNATURE_WINDOW: i64 = 60;
 /// HTTP Basic username for GitHub installation tokens.
 pub const TOKEN_USER: &str = "x-access-token";
 
@@ -67,6 +72,8 @@ pub struct SaasConfig {
     pub token_ttl: Duration,
     /// `GITFACET_CONTROL_TIMEOUT_MS` (default 3000).
     pub timeout: Duration,
+    /// Whether HMAC request signatures are sent (`INTERNAL_API_SIGNING_REQUIRED`).
+    pub signing_required: bool,
 }
 
 impl std::fmt::Debug for SaasConfig {
@@ -77,6 +84,7 @@ impl std::fmt::Debug for SaasConfig {
             .field("membership_ttl", &self.membership_ttl)
             .field("token_ttl", &self.token_ttl)
             .field("timeout", &self.timeout)
+            .field("signing_required", &self.signing_required)
             .finish()
     }
 }
@@ -126,9 +134,21 @@ impl SaasConfig {
                 },
             }
         };
+        let signing_required = match var("INTERNAL_API_SIGNING_REQUIRED")
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            None | Some("1") | Some("true") | Some("on") => true,
+            Some("0") | Some("false") | Some("off") => false,
+            Some(_) => bail!(
+                "invalid configuration: INTERNAL_API_SIGNING_REQUIRED must be 0, 1, false, true, off, or on"
+            ),
+        };
         Ok(SaasConfig {
             control_url,
             secret,
+            signing_required,
             membership_ttl: Duration::from_secs(bounded(
                 "GITFACET_MEMBERSHIP_TTL_SECS",
                 DEFAULT_MEMBERSHIP_TTL.as_secs(),
@@ -575,16 +595,40 @@ impl ControlPlaneResolver {
         let mut attempt = 0;
         let resp = loop {
             attempt += 1;
-            let r = self
+            let body_bytes = match serde_json::to_vec(&body) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    return Outcome::Unavailable(format!(
+                        "control plane: cannot encode request: {err}"
+                    ))
+                }
+            };
+            let timestamp = unix_now().to_string();
+            let nonce = format!("{:032x}", random::<u128>());
+            let signature = request_signature(
+                self.cfg.secret.expose(),
+                "POST",
+                "/api/internal/repo-token",
+                &timestamp,
+                &nonce,
+                &body_bytes,
+            );
+            let mut request = self
                 .http
                 .post(&url)
                 .header(
                     reqwest::header::AUTHORIZATION,
                     format!("Bearer {}", self.cfg.secret.expose()),
                 )
-                .json(&body)
-                .send()
-                .await;
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body_bytes);
+            if self.cfg.signing_required {
+                request = request
+                    .header("x-gitfacet-timestamp", timestamp)
+                    .header("x-gitfacet-nonce", nonce)
+                    .header("x-gitfacet-signature", signature);
+            }
+            let r = request.send().await;
             match r {
                 Ok(resp) => break resp,
                 Err(e) if attempt < 2 => {
@@ -611,10 +655,12 @@ impl ControlPlaneResolver {
             }
             401 => {
                 tracing::error!(
-                    "ALERT configuration: control plane rejected the shared secret (401); \
-                     INTERNAL_API_SECRET differs between gateway and web"
+                    "ALERT configuration: control plane rejected the internal API request (401); \
+                     check INTERNAL_API_SECRET, request signature, clock skew, or nonce replay"
                 );
-                return Outcome::Unavailable("control plane: shared secret rejected (401)".into());
+                return Outcome::Unavailable(
+                    "control plane: internal API request rejected (401)".into(),
+                );
             }
             other => {
                 return Outcome::Unavailable(format!("control plane: response {other}"));
@@ -789,6 +835,22 @@ fn resolution(ws: &str, repo: &str, branch: &str, token: &UpstreamToken) -> Reso
 }
 
 /// Network error without the full URL or any headers.
+fn request_signature(
+    secret: &str,
+    method: &str,
+    path_and_query: &str,
+    timestamp: &str,
+    nonce: &str,
+    body: &[u8],
+) -> String {
+    let body_sha = hex::encode(Sha256::digest(body));
+    let canonical = format!("{method}\n{path_and_query}\n{timestamp}\n{nonce}\n{body_sha}");
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(canonical.as_bytes());
+    format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+}
+
 fn describe(e: &reqwest::Error) -> String {
     if e.is_timeout() {
         "timeout".into()

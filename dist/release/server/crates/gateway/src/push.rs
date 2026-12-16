@@ -6352,6 +6352,7 @@ Done\n";
                     issuer: None,
                     email: None,
                     machine: false,
+                    secret_id: None,
                 })
             }
             async fn is_ready(&self) -> bool {
@@ -6458,6 +6459,7 @@ Done\n";
             issuer: Some("https://iss.test".into()),
             email: Some("bob@acme.test".into()),
             machine: false,
+            secret_id: None,
         };
         let alice = AuthenticatedIdentity {
             person: "alice".into(),
@@ -6465,6 +6467,7 @@ Done\n";
             issuer: None,
             email: None,
             machine: false,
+            secret_id: None,
         };
 
         // Populate cache for BASE (main) and TIP (feat); keep H3 uncached.

@@ -25,6 +25,7 @@ struct FakeState {
     health: u16,
     delay: Duration,
     requests: Vec<(Option<String>, serde_json::Value)>,
+    signed_headers: Vec<(Option<String>, Option<String>, Option<String>)>,
 }
 
 fn grant_body(repo: &str, expires_at: &str) -> serde_json::Value {
@@ -72,6 +73,7 @@ async fn start(status: u16, body: serde_json::Value) -> (Fake, String) {
             health: 200,
             delay: Duration::ZERO,
             requests: vec![],
+            signed_headers: vec![],
         })),
         calls: Arc::new(AtomicUsize::new(0)),
     };
@@ -88,9 +90,24 @@ async fn start(status: u16, body: serde_json::Value) -> (Fake, String) {
                             .get("authorization")
                             .and_then(|h| h.to_str().ok())
                             .map(str::to_string);
+                        let signed_headers = (
+                            headers
+                                .get("x-gitfacet-timestamp")
+                                .and_then(|h| h.to_str().ok())
+                                .map(str::to_string),
+                            headers
+                                .get("x-gitfacet-nonce")
+                                .and_then(|h| h.to_str().ok())
+                                .map(str::to_string),
+                            headers
+                                .get("x-gitfacet-signature")
+                                .and_then(|h| h.to_str().ok())
+                                .map(str::to_string),
+                        );
                         let (status, body, delay) = {
                             let mut s = f.inner.lock().unwrap();
                             s.requests.push((auth, v));
+                            s.signed_headers.push(signed_headers);
                             (s.status, s.body.clone(), s.delay)
                         };
                         tokio::time::sleep(delay).await;
@@ -119,6 +136,7 @@ fn cfg(url: &str) -> SaasConfig {
         membership_ttl: DEFAULT_MEMBERSHIP_TTL,
         token_ttl: DEFAULT_TOKEN_TTL,
         timeout: Duration::from_millis(1500),
+        signing_required: true,
     }
 }
 
@@ -133,6 +151,7 @@ fn identity_with(subject: &str, machine: bool) -> AuthenticatedIdentity {
         issuer: None,
         email: None,
         machine,
+        secret_id: None,
     }
 }
 
@@ -205,6 +224,32 @@ fn configuration_defaults_and_bounds() {
         Duration::from_secs(60)
     );
     assert!(with(("GITFACET_CONTROL_TIMEOUT_MS", "x")).is_err());
+}
+
+#[test]
+fn signing_toggle_accepts_trimmed_case_insensitive_values() {
+    let base = [
+        ("GITFACET_CONTROL_URL", "http://web.railway.internal:3000"),
+        ("INTERNAL_API_SECRET", SECRET),
+    ];
+    for value in ["0", " false ", "OFF"] {
+        let mut vars = base.to_vec();
+        vars.push(("INTERNAL_API_SIGNING_REQUIRED", value));
+        assert!(
+            !SaasConfig::from_lookup(lookup(&vars))
+                .unwrap()
+                .signing_required
+        );
+    }
+    for value in ["1", " true ", "ON"] {
+        let mut vars = base.to_vec();
+        vars.push(("INTERNAL_API_SIGNING_REQUIRED", value));
+        assert!(
+            SaasConfig::from_lookup(lookup(&vars))
+                .unwrap()
+                .signing_required
+        );
+    }
 }
 
 #[test]
@@ -409,6 +454,34 @@ async fn ok_200_gives_resolution_with_basic_token() {
         body,
         &serde_json::json!({"user_id": "user_2abc", "repo": "acme/brain", "refresh": false})
     );
+}
+
+#[tokio::test]
+async fn signed_headers_match_the_typescript_canonical_request() {
+    let (fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
+    resolve(&r, "acme/brain", "user_1").await.unwrap();
+
+    let s = fake.inner.lock().unwrap();
+    let (timestamp, nonce, signature) = s.signed_headers[0].clone();
+    let timestamp = timestamp.expect("timestamp header");
+    let nonce = nonce.expect("nonce header");
+    let signature = signature.expect("signature header");
+    let timestamp_value = timestamp.parse::<i64>().expect("numeric timestamp");
+    assert!((unix_now() - timestamp_value).abs() <= SIGNATURE_WINDOW);
+    assert!(
+        nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{nonce}"
+    );
+    let body = br#"{"user_id":"user_1","repo":"acme/brain","refresh":false}"#;
+    let canonical = format!(
+        "POST\n/api/internal/repo-token\n{timestamp}\n{nonce}\n{}",
+        hex::encode(Sha256::digest(body))
+    );
+    let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
+    mac.update(canonical.as_bytes());
+    let expected = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+    assert_eq!(signature, expected);
 }
 
 #[tokio::test]

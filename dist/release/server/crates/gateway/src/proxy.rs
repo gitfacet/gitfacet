@@ -804,6 +804,7 @@ where
             }
         };
         let user = identity.person.clone();
+        tracing::info!(%user, secret_id = identity.secret_id.as_deref().unwrap_or(""), "authenticated request");
 
         // 3. Tenant.
         let host = req
@@ -3074,6 +3075,7 @@ MemAvailable:    1048576 kB\n";
                         issuer: None,
                         email: None,
                         machine: false,
+                        secret_id: None,
                     })
                 }
                 // `oidc-iss:<issuer host>:<sub>:<email>`: every identity field chosen by the
@@ -3089,6 +3091,7 @@ MemAvailable:    1048576 kB\n";
                         issuer: Some(format!("https://{iss}")),
                         email: Some(email.into()),
                         machine: false,
+                        secret_id: None,
                     })
                 }
                 // `oidc:<sub>:<email>`: identity with issuer, like an OIDC token.
@@ -3102,6 +3105,7 @@ MemAvailable:    1048576 kB\n";
                         issuer: Some(TEST_ISS.into()),
                         email: email.map(str::to_string),
                         machine: false,
+                        secret_id: None,
                     })
                 }
                 _ => Verdict::Person(AuthenticatedIdentity {
@@ -3110,6 +3114,7 @@ MemAvailable:    1048576 kB\n";
                     issuer: None,
                     email: None,
                     machine: false,
+                    secret_id: None,
                 }),
             }
         }
@@ -5005,6 +5010,7 @@ MemAvailable:    1048576 kB\n";
             issuer: None,
             email: None,
             machine: false,
+            secret_id: None,
         };
         let view = app.branch_view(&s, &identity, "main", H1).await.unwrap();
         assert!(matches!(view, BranchState::Visible(_)));
@@ -5028,6 +5034,7 @@ MemAvailable:    1048576 kB\n";
             issuer: Some(TEST_ISS.into()),
             email: None,
             machine: false,
+            secret_id: None,
         };
         let state = app.branch_view(&s, &identity, "secret", H1).await.unwrap();
         assert!(matches!(state, BranchState::Hidden));
@@ -5044,6 +5051,7 @@ MemAvailable:    1048576 kB\n";
             issuer: None,
             email: None,
             machine: false,
+            secret_id: None,
         };
         assert!(matches!(
             app.branch_view(&s, &identity, "feature/broken", HBAD)
@@ -5065,6 +5073,7 @@ MemAvailable:    1048576 kB\n";
             issuer: None,
             email: None,
             machine: false,
+            secret_id: None,
         };
         let response = app
             .branch_view(
