@@ -158,6 +158,7 @@ jobs:
       - name: Dry run against mock services
         env:
           DRY_RUN_CACHE_WARMED: "1"
+          DRY_RUN_REQUIRE_DOCKER: "1"
         run: bash infra/tests/dry-run.sh
 
   plan:
