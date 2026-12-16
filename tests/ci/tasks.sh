@@ -269,7 +269,11 @@ task_e2e-phase0() { tests/phase0/run.sh; }
 task_e2e-core() {
   host_binaries
   : "${E2E_CORE_JOBS:=$([ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && echo 4 || echo 2)}"
-  E2E_CORE_JOBS="$E2E_CORE_JOBS" GITACL_E2E_PROJECT=gitacl-core bash tests/e2e/run-core.sh
+  # The workers' logs stay in .ci-out/e2e-core on the runner (not uploaded): the run's own log only
+  # shows the end of a failed worker's.
+  rm -rf "$OUT/e2e-core"
+  E2E_CORE_JOBS="$E2E_CORE_JOBS" E2E_CORE_LOG_DIR="$OUT/e2e-core" GITACL_E2E_PROJECT=gitacl-core \
+    bash tests/e2e/run-core.sh
 }
 task_e2e-oidc() {
   host_binaries

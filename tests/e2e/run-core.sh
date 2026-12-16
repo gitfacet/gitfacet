@@ -5,6 +5,8 @@
 # Usage: tests/e2e/run-core.sh [ID…]      e.g. tests/e2e/run-core.sh L05 X04
 #   KEEP=1        keep josh and upstream running on exit (Docker project gitacl-core)
 #   RUST_LOG=…    gateway log level (.work/core/gateway-*.log)
+#   E2E_CORE_JOBS=N  run the scenarios in N parallel workers (own Docker project each)
+#   E2E_CORE_LOG_DIR=…  with E2E_CORE_JOBS>1, keep the workers' logs there
 # shellcheck disable=SC2153,SC2329
 set -u -o pipefail
 
@@ -22,17 +24,44 @@ if [ "$jobs" -gt 1 ] && [ "$(wc -w <<<"$ids" | tr -d ' ')" -gt 1 ]; then
   parallel_project="${GITACL_CORE_PROJECT:-gitacl-core}"
   mkdir -p "$parallel_root"
   pids=""; logs=""
+  # Keeps the workers' logs (CI: .ci-out/e2e-core, on the runner only) before the clean-up below
+  # deletes them, so that a worker that died can still be read after the run.
+  keep_worker_logs() {
+    [ -n "${E2E_CORE_LOG_DIR:-}" ] || return 0
+    mkdir -p "$E2E_CORE_LOG_DIR" && cp "$parallel_root"/worker-*.log "$E2E_CORE_LOG_DIR"/ 2>/dev/null
+    return 0
+  }
+  # reap_worker <bucket>: what a worker killed outright (SIGKILL, out of memory) leaves behind, since
+  # its own clean-up never ran: its host processes (listed in host.pids, checked by name in case
+  # the PID was reused) and its Docker project.
+  reap_worker() {
+    local w="$parallel_root/w$1" p
+    if [ -f "$w/host.pids" ]; then
+      while IFS= read -r p; do
+        case "$(ps -p "$p" -o command= 2>/dev/null)" in
+          *git-acl-gateway*|*receive-pause.py*) kill "$p" 2>/dev/null || true ;;
+        esac
+      done <"$w/host.pids"
+    fi
+    # shellcheck disable=SC2034 # PROJECT is read by compose (core/lib.sh)
+    if [ -z "${KEEP:-}" ]; then (PROJECT="${parallel_project}-w$1"; compose down -v -t 3 >/dev/null 2>&1) || true; fi
+  }
   cleanup_parallel() {
     local pid
     for pid in $pids; do kill -TERM "$pid" 2>/dev/null || true; done
     for pid in $pids; do wait "$pid" 2>/dev/null || true; done
+    keep_worker_logs
     rm -rf "$parallel_root"
   }
-  trap cleanup_parallel EXIT INT TERM
+  # Interrupted: clean up (EXIT trap) and stop, rather than go on to a summary of stopped workers.
+  trap cleanup_parallel EXIT
+  trap 'exit 143' INT TERM
   i=0
   for SC in $ids; do
     bucket=$((i % jobs)); printf '%s\n' "$SC" >>"$parallel_root/bucket-$bucket"; i=$((i + 1))
   done
+  expected=$i
+  buckets=""
   for bucket in $(seq 0 $((jobs - 1))); do
     bucket_file="$parallel_root/bucket-$bucket"; [ -s "$bucket_file" ] || continue
     log="$parallel_root/worker-$bucket.log"; logs="$logs $log"
@@ -42,24 +71,51 @@ if [ "$jobs" -gt 1 ] && [ "$(wc -w <<<"$ids" | tr -d ' ')" -gt 1 ]; then
     done <"$bucket_file"
     E2E_CORE_JOBS=1 GITACL_CORE_PROJECT="${parallel_project}-w${bucket}" CORE_WORK="$parallel_root/w${bucket}" \
       bash "$0" "${worker_ids[@]}" >"$log" 2>&1 &
-    pids="$pids $!"
+    pids="$pids $!"; buckets="$buckets $bucket"
   done
+  # A worker that exits non-zero is named, with its exit code and the end of its log: the log is
+  # otherwise deleted with $parallel_root, and a worker that dies before its summary leaves nothing.
   failed_workers=0
-  for pid in $pids; do wait "$pid" || failed_workers=$((failed_workers + 1)); done
+  # shellcheck disable=SC2086 # the list, split on purpose
+  set -- $buckets
+  for pid in $pids; do
+    bucket=$1; shift
+    rc=0; wait "$pid" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      failed_workers=$((failed_workers + 1))
+      echo
+      echo "core: worker $bucket ($(wc -l <"$parallel_root/bucket-$bucket" | tr -d ' ') scenarios: $(tr '\n' ' ' <"$parallel_root/bucket-$bucket" | sed 's/ $//')) exited with code $rc; last 80 lines of its log:"
+      tail -n 80 "$parallel_root/worker-$bucket.log" | sed "s/^/  [worker $bucket] /"
+      reap_worker "$bucket"
+    fi
+  done
   echo
   for log in $logs; do sed -nE '/^[A-Za-z0-9-]+ +(PASS|FAIL) /p' "$log"; done
-  passed=0; total=0; checks=0; fails=0
+  passed=0; checks=0; fails=0
   for log in $logs; do
     summary=$(grep -E '^core: ' "$log" | tail -n 1 || true)
     [ -n "$summary" ] || continue
-    read -r p1 t1 c1 f1 <<EOF
-$(printf '%s' "$summary" | sed -E 's/^core: ([0-9]+)\/([0-9]+) scenarios OK \(([0-9]+) checks, ([0-9]+) failed\)$/\1 \2 \3 \4/')
+    read -r p1 c1 f1 <<EOF
+$(printf '%s' "$summary" | sed -E 's/^core: ([0-9]+)\/[0-9]+ scenarios OK \(([0-9]+) checks, ([0-9]+) failed\)$/\1 \2 \3/')
 EOF
-    passed=$((passed + ${p1:-0})); total=$((total + ${t1:-0})); checks=$((checks + ${c1:-0})); fails=$((fails + ${f1:-0}))
+    passed=$((passed + ${p1:-0})); checks=$((checks + ${c1:-0})); fails=$((fails + ${f1:-0}))
   done
-  echo; echo "core: $passed/$total scenarios OK ($checks checks, $fails failed)"
-  if [ "$failed_workers" -ne 0 ] || [ "$fails" -ne 0 ]; then exit 1; fi
-  exit 0
+  # Scenarios with neither a PASS nor a FAIL line: their worker died before its results table.
+  missing=""
+  for SC in $ids; do
+    # shellcheck disable=SC2086 # the list of logs, split on purpose
+    grep -qE "^$SC +(PASS|FAIL) " $logs 2>/dev/null || missing="$missing $SC"
+  done
+  echo
+  if [ "$failed_workers" -eq 0 ] && [ "$fails" -eq 0 ] && [ -z "$missing" ] && [ "$passed" -eq "$expected" ]; then
+    echo "core: $passed/$expected scenarios OK ($checks checks, $fails failed)"
+    exit 0
+  fi
+  echo "core: $passed/$expected scenarios passed ($checks checks, $fails failed, $failed_workers failed worker(s))"
+  if [ -n "$missing" ]; then
+    echo "core: $(wc -w <<<"$missing" | tr -d ' ') scenario(s) without result:$missing"
+  fi
+  exit 1
 fi
 trap core_down EXIT
 core_up || { echo "core suite: startup failed" >&2; exit 1; }
