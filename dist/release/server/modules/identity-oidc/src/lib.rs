@@ -19,8 +19,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context, Result};
 use gitacl_core::observe::{self, KeyCache, Probe};
 use gitacl_core::{
-    is_external_subject, is_person_id, loggable, AuthenticatedIdentity, IdentityProvider,
-    ProtectedResourceMetadata, Verdict,
+    is_external_subject, is_person_id, loggable, person_id_from_email_local, AuthenticatedIdentity,
+    IdentityProvider, ProtectedResourceMetadata, Verdict,
 };
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
@@ -373,14 +373,14 @@ pub fn check_claims(
             ));
         }
     }
+    if local.is_empty() {
+        return Err("email without local part".into());
+    }
+    // Readable name only: rights come from the directory entry matching (`iss`, `sub`) or the
+    // verified email, so every verified address gets a valid name instead of a 401 (#187).
     let person = match &cfg.user_claim {
         Some(claim) => claim_person(c, claim)?,
-        None => {
-            if !is_person_id(local) {
-                return Err(format!("invalid identifier: {}", loggable(local, 200)));
-            }
-            local.to_string()
-        }
+        None => person_id_from_email_local(local),
     };
     Ok(AuthenticatedIdentity {
         person,
@@ -960,14 +960,15 @@ mod tests {
         assert!(refused(check(without("email_verified"))));
         assert!(refused(check(with("email_verified", json!(false)))));
         assert!(refused(check(with("email", json!("alice@acme-labs.test")))));
-        assert!(refused(check(with(
-            "email",
-            json!("agent-brain@acme.test")
-        ))));
-        assert!(refused(check(with(
-            "email",
-            json!("\u{00e9}lodie@acme.test")
-        ))));
+        // A local part that is not an identifier is no reason to refuse (#187): it gets a name.
+        assert_eq!(
+            check(with("email", json!("agent-brain@acme.test"))),
+            person("member")
+        );
+        assert_eq!(
+            check(with("email", json!("\u{00e9}lodie@acme.test"))),
+            person("lodie")
+        );
         assert!(refused(check(with("hd", json!("evil.test")))));
         assert!(refused(check(without("sub"))));
     }
@@ -1133,13 +1134,46 @@ mod tests {
             &c,
             with("email_verified", json!(false))
         )));
-        assert!(refused(check_with(
-            &c,
-            with("email", json!("agent-x@acme.test"))
-        )));
+        // A person never gets a service account name (`agent-…` is reserved).
+        assert_eq!(
+            check_with(&c, with("email", json!("agent-x@acme.test"))),
+            person("member")
+        );
         assert!(refused(check_with(&c, with("email", json!("alice@")))));
         // With ORG_DOMAIN: strict check.
         assert!(refused(check(with("email", json!("alice@elsewhere.test")))));
+    }
+
+    /// Issue #187: a verified email whose local part is not a valid identifier (`+`, other
+    /// punctuation, `agent-…`) used to be refused with 401 on every repository. It is accepted;
+    /// its readable name follows the web app's rule, and the directory decides the rights.
+    #[test]
+    fn any_verified_email_is_accepted_with_a_valid_name() {
+        let mut c = cfg();
+        c.org_domain = None;
+        for (email, name) in [
+            ("ASauvage2+QA@gmail.com", "asauvage2-qa"),
+            ("o'brien@elsewhere.test", "o-brien"),
+            ("+tag@elsewhere.test", "tag"),
+            ("agent-x@elsewhere.test", "member"),
+            ("!!!@elsewhere.test", "member"),
+        ] {
+            match check_full(&c, with("email", json!(email))) {
+                Verdict::Person(id) => {
+                    assert_eq!(id.person, name, "{email}");
+                    assert!(is_person_id(&id.person), "{email}");
+                    assert_eq!(id.email.as_deref(), Some(email.to_lowercase().as_str()));
+                    assert_eq!(id.external_subject, "user_2abc");
+                    assert!(!id.machine);
+                }
+                v => panic!("{email}: {v:?}"),
+            }
+        }
+        // An address without a local part is still refused.
+        assert!(refused(check_with(
+            &c,
+            with("email", json!("@elsewhere.test"))
+        )));
     }
 
     #[test]

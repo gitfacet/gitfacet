@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { AuthShell, Divider, Field, FormError, GoogleIcon } from "@/components/auth/ui";
+import { AuthShell, Divider, Field, FormError, FormNotice, GoogleIcon } from "@/components/auth/ui";
 import { SignedInNotice } from "@/components/auth/signed-in-notice";
 import { follow } from "@/components/auth/sign-in-form";
 import { authClient } from "@/lib/auth-client";
@@ -34,6 +34,7 @@ export function SignUpForm({ providers }: { providers: SocialProviders }) {
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState<null | "form" | "google" | "code" | "send">(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [finishing, setFinishing] = useState(false);
 
   async function submit(e: React.FormEvent) {
@@ -52,6 +53,7 @@ export function SignUpForm({ providers }: { providers: SocialProviders }) {
     e.preventDefault();
     setBusy("code");
     setError(null);
+    setNotice(null);
     const { data, error } = await authClient.emailOtp.verifyEmail({ email: email.trim(), otp: code.trim() });
     if (error) {
       setError(authMessage(error));
@@ -70,6 +72,7 @@ export function SignUpForm({ providers }: { providers: SocialProviders }) {
         <form onSubmit={submitCode} className="space-y-4">
           <Field id="code" label="Verification code" inputMode="numeric" autoComplete="one-time-code" autoFocus required value={code} onChange={(e) => setCode(e.target.value)} />
           <FormError message={error} />
+          <FormNotice message={notice} />
           <Button type="submit" size="lg" className="w-full" disabled={busy !== null || !code.trim()}>
             {busy === "code" && <Loader2 className="animate-spin" />}
             Verify and continue
@@ -82,11 +85,15 @@ export function SignUpForm({ providers }: { providers: SocialProviders }) {
             disabled={busy !== null}
             onClick={async () => {
               setBusy("send");
+              setError(null);
+              setNotice(null);
               const { error } = await authClient.emailOtp.sendVerificationOtp({ email: email.trim(), type: "email-verification" });
               setBusy(null);
               if (error) setError(authMessage(error));
+              else setNotice(`We sent a new code to ${email.trim()}.`);
             }}
           >
+            {busy === "send" && <Loader2 className="animate-spin" />}
             Resend code
           </Button>
         </form>

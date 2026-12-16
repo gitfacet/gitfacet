@@ -357,16 +357,29 @@ pub fn logout(args: LogoutArgs) -> Result<()> {
     let mut dirty = false;
     let mut unset = Vec::new();
     let mut notices = Vec::new();
+    // What was removed, for the confirmation: (origin, profiles), or why nothing was.
+    let mut removed: Vec<(String, Vec<String>)> = Vec::new();
+    let mut nothing = None;
     if args.all && args.url.is_none() {
-        if !st.hosts.is_empty() {
+        if st.hosts.is_empty() {
+            nothing = Some("not logged in to any gateway".to_string());
+        } else {
             dirty = true;
             unset.extend(st.hosts.keys().cloned());
+            removed.extend(
+                st.hosts
+                    .iter()
+                    .map(|(o, e)| (o.clone(), e.profiles.keys().cloned().collect())),
+            );
             st.hosts.clear();
         }
     } else if args.all {
         let o = store::origin(args.url.as_deref().unwrap())?;
-        if st.hosts.remove(&o).is_some() {
+        if let Some(e) = st.hosts.remove(&o) {
             dirty = true;
+            removed.push((o.clone(), e.profiles.keys().cloned().collect()));
+        } else {
+            nothing = Some(format!("not logged in to {o}"));
         }
         unset.push(o);
     } else {
@@ -379,6 +392,9 @@ pub fn logout(args: LogoutArgs) -> Result<()> {
             if let Some(p) = args.profile.as_deref() {
                 if e.profiles.remove(p).is_some() {
                     dirty = true;
+                    removed.push((o.clone(), vec![p.to_string()]));
+                } else {
+                    nothing = Some(format!("no profile {p} for {o}"));
                 }
             } else if let Some(target) = e
                 .active
@@ -387,6 +403,7 @@ pub fn logout(args: LogoutArgs) -> Result<()> {
             {
                 if e.profiles.remove(&target).is_some() {
                     dirty = true;
+                    removed.push((o.clone(), vec![target]));
                 }
             }
             if e.profiles.is_empty() {
@@ -403,8 +420,11 @@ pub fn logout(args: LogoutArgs) -> Result<()> {
                 dirty = true;
                 notices.push(format!("active profile for {o} is now {n}"));
             }
-        } else if args.profile.is_none() {
-            unset.push(o)
+        } else {
+            nothing = Some(format!("not logged in to {o}"));
+            if args.profile.is_none() {
+                unset.push(o)
+            }
         }
     }
     if !args.skip_git_config {
@@ -415,10 +435,32 @@ pub fn logout(args: LogoutArgs) -> Result<()> {
     if dirty {
         st.save()?
     }
+    for (o, profiles) in &removed {
+        eprintln!("{}", logged_out_message(o, profiles));
+    }
+    if removed.is_empty() {
+        if let Some(why) = nothing {
+            eprintln!("gfct: {}; nothing to log out", sanitize(&why));
+        }
+    }
     for n in notices {
-        eprintln!("gfct: {n}")
+        eprintln!("gfct: {}", sanitize(&n))
     }
     Ok(())
+}
+
+/// Confirmation line of `gfct auth logout`.
+fn logged_out_message(origin: &str, profiles: &[String]) -> String {
+    let names = profiles
+        .iter()
+        .map(|p| sanitize(p))
+        .collect::<Vec<_>>()
+        .join(", ");
+    match profiles.len() {
+        0 => format!("✓ Logged out of {}", sanitize(origin)),
+        1 => format!("✓ Logged out of {} (profile {names})", sanitize(origin)),
+        _ => format!("✓ Logged out of {} (profiles {names})", sanitize(origin)),
+    }
 }
 
 #[cfg(test)]

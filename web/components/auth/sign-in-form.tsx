@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { AuthShell, Divider, Field, FormError, GoogleIcon } from "@/components/auth/ui";
+import { AuthShell, Divider, Field, FormError, FormNotice, GoogleIcon } from "@/components/auth/ui";
 import { SignedInNotice } from "@/components/auth/signed-in-notice";
 import { authClient } from "@/lib/auth-client";
 import type { SocialProviders } from "@/lib/social-providers";
@@ -36,11 +36,13 @@ export function SignInForm({ providers }: { providers: SocialProviders }) {
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState<null | "password" | "google" | "send" | "code">(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [finishing, setFinishing] = useState(false);
 
   async function run(kind: NonNullable<typeof busy>, fn: () => Promise<{ data: unknown; error: unknown }>, onOk: (data: unknown) => void) {
     setBusy(kind);
     setError(null);
+    setNotice(null);
     const { data, error } = await fn();
     if (error) {
       setError(authMessage(error));
@@ -71,6 +73,7 @@ export function SignInForm({ providers }: { providers: SocialProviders }) {
         >
           <Field id="code" label="Sign-in code" inputMode="numeric" autoComplete="one-time-code" autoFocus required value={code} onChange={(e) => setCode(e.target.value)} />
           <FormError message={error} />
+          <FormNotice message={notice} />
           <Button type="submit" size="lg" className="w-full" disabled={busy !== null || !code.trim()}>
             {busy === "code" && <Loader2 className="animate-spin" />}
             Continue
@@ -81,8 +84,14 @@ export function SignInForm({ providers }: { providers: SocialProviders }) {
             size="sm"
             className="w-full"
             disabled={busy !== null}
-            onClick={() => void run("send", () => authClient.emailOtp.sendVerificationOtp({ email: email.trim(), type: "sign-in" }), () => setBusy(null))}
+            onClick={() =>
+              void run("send", () => authClient.emailOtp.sendVerificationOtp({ email: email.trim(), type: "sign-in" }), () => {
+                setBusy(null);
+                setNotice(`We sent a new code to ${email.trim()}.`);
+              })
+            }
           >
+            {busy === "send" && <Loader2 className="animate-spin" />}
             Resend code
           </Button>
         </form>

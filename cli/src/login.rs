@@ -168,6 +168,18 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// Success line of a browser or device login. The profile is named after the email by default:
+/// it is only mentioned when it differs, so the line doesn't say the same address twice.
+pub fn logged_in_message(origin: &str, profile: &str, email: Option<&str>) -> String {
+    let origin = sanitize(origin);
+    let profile = sanitize(profile);
+    match email.map(sanitize) {
+        Some(e) if e == profile => format!("✓ Logged in to {origin} as {e}"),
+        Some(e) => format!("✓ Logged in to {origin} as {e} (profile {profile})"),
+        None => format!("✓ Logged in to {origin} (profile {profile})"),
+    }
+}
+
 /// External text (browser, issuer) made safe for terminal output:
 /// control characters stripped, truncated to at most 200 characters.
 pub fn sanitize(s: &str) -> String {
@@ -617,13 +629,8 @@ fn run_device_flow(
         configure_git(origin)?;
     }
     eprintln!(
-        "✓ Logged in to {} as profile {}{}",
-        sanitize(origin),
-        sanitize(&name),
-        claims
-            .email
-            .map(|e| format!(" as {}", sanitize(&e)))
-            .unwrap_or_default()
+        "{}",
+        logged_in_message(origin, &name, claims.email.as_deref())
     );
     if !args.skip_git_config {
         eprintln!("✓ git uses gfct for {} credentials", sanitize(origin));
@@ -891,12 +898,8 @@ pub fn run(args: LoginArgs) -> Result<()> {
         configure_git(&origin)?;
     }
     eprintln!(
-        "✓ Logged in to {origin} as profile {}{}",
-        sanitize(&name),
-        claims
-            .email
-            .map(|e| format!(" as {}", sanitize(&e)))
-            .unwrap_or_default()
+        "{}",
+        logged_in_message(&origin, &name, claims.email.as_deref())
     );
     if !args.skip_git_config {
         eprintln!("✓ git uses gfct for {} credentials", sanitize(&origin));
@@ -1087,6 +1090,23 @@ fn git(args: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_message_names_the_profile_only_when_it_differs_from_the_email() {
+        let o = "https://git.example.test";
+        assert_eq!(
+            logged_in_message(o, "alice@example.test", Some("alice@example.test")),
+            "✓ Logged in to https://git.example.test as alice@example.test"
+        );
+        assert_eq!(
+            logged_in_message(o, "work", Some("alice@example.test")),
+            "✓ Logged in to https://git.example.test as alice@example.test (profile work)"
+        );
+        assert_eq!(
+            logged_in_message(o, "default", None),
+            "✓ Logged in to https://git.example.test (profile default)"
+        );
+    }
 
     fn claims(json: &str) -> IdClaims {
         let payload = URL_SAFE_NO_PAD.encode(json);

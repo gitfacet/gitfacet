@@ -20,7 +20,7 @@ export function orgSlug(name: string): string {
  */
 export function CreateWorkspace({ showExisting }: { showExisting: boolean }) {
   const router = useRouter();
-  const { data: organizations, isPending } = authClient.useListOrganizations();
+  const { data: organizations } = authClient.useListOrganizations();
   const [name, setName] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -91,10 +91,11 @@ export function CreateWorkspace({ showExisting }: { showExisting: boolean }) {
           onChange={(e) => setName(e.target.value)}
         />
         <FormError message={error} />
-        <Button type="submit" size="lg" disabled={isPending || busy !== null || name.trim().length < 2}>
-          {busy === "create" ? <Loader2 className="animate-spin" /> : null}
-          Create workspace
-          <ArrowRight />
+        {/* Not held back while the list of existing workspaces loads: that list is only a shortcut. */}
+        <Button type="submit" size="lg" disabled={busy !== null || name.trim().length < 2}>
+          {busy === "create" && <Loader2 className="animate-spin" />}
+          {busy === "create" ? "Creating workspace…" : "Create workspace"}
+          {busy !== "create" && <ArrowRight />}
         </Button>
       </form>
     </div>

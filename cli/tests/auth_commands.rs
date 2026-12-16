@@ -121,6 +121,8 @@ fn logout_url_is_idempotent_and_removes_git_helper() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("✓ Logged out of https://git.example.test (profile default)"));
     let out = run(
         &["auth", "logout", "--url", "https://git.example.test"],
         &dir,
@@ -131,6 +133,8 @@ fn logout_url_is_idempotent_and_removes_git_helper() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("not logged in to https://git.example.test; nothing to log out"));
     let check = Command::new("git")
         .args(["config", "--global", "--get-all", key])
         .env("GIT_CONFIG_GLOBAL", &git_config)
@@ -171,6 +175,17 @@ fn logout_url_is_idempotent_and_removes_git_helper() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("✓ Logged out of https://one.example.test (profile default)"));
+    assert!(said.contains("✓ Logged out of https://two.example.test (profile default)"));
+    let out = run(
+        &["auth", "logout", "--all", "--skip-git-config"],
+        &dir,
+        &git_config,
+    );
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("not logged in to any gateway; nothing to log out"));
     let all_remaining: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("hosts.json")).unwrap()).unwrap();
     assert!(all_remaining["hosts"].as_object().unwrap().is_empty());

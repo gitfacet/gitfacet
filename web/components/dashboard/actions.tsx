@@ -120,6 +120,12 @@ export function RepoToggle({ repoId, enabled, name }: { repoId: string; enabled:
           )}
         />
       </button>
+      {action.busy && (
+        <span role="status" className="flex items-center gap-1 text-xs text-muted-foreground">
+          <Loader2 className="size-3 animate-spin" />
+          Saving…
+        </span>
+      )}
       {action.error && <span className="text-xs text-destructive">{action.error}</span>}
     </span>
   );

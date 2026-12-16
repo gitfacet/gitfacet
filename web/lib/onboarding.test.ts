@@ -36,3 +36,9 @@ test("statuses: done, current, upcoming", () => {
     ],
   );
 });
+
+test("back from a GitHub install whose chosen repositories are already enabled: the GitHub step, not Team", () => {
+  const facts = { hasOrg: true, installations: 1, enabledRepos: 1, teamSize: 1 };
+  assert.equal(onboarding(facts).current, "team");
+  assert.equal(onboarding(facts, "github").current, "github");
+});
