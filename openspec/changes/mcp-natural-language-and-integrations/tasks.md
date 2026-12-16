@@ -31,7 +31,7 @@
 ## 5. Integrations page
 
 - [x] 5.1 Reserve `integrations` under a workspace in `web/lib/workspace-paths.ts` (with `settings`) and add `workspaceIntegrationsPath`. Verify with a unit test.
-- [x] 5.2 `web/app/[workspace]/integrations/page.tsx`: membership through `workspaceAccess` (non-member gets the same 404 as an unknown workspace), connector URL from `publicOrigin` + slug with `CopyCommand`, a "not available yet" state when `enabled()` is false, and a "what your assistant can see" section. Verify by opening the page as a member, as a non-member and with the flag off, on the local setup.
+- [x] 5.2 `web/app/[workspace]/integrations/page.tsx`: membership through `workspaceAccess` (non-member gets the same 404 as an unknown workspace), connector URL from `publicOrigin` + slug with `CopyCommand`, a "not available yet" state when `enabled()` is false (later removed with the flag), and a "what your assistant can see" section. Verify by opening the page as a member, as a non-member and with the flag off, on the local setup.
 - [ ] 5.3 Tabs for Claude, ChatGPT and other MCP clients, with the steps from design.md decision 8, a "last checked" date, links to each vendor's help page, and a `claude mcp add --transport http` example plus a JSON config. Check each vendor's current help page before writing the text. Verify by following the Claude steps on staging (group 8).
 - [x] 5.4 Discovery links: an "Integrations" item in the workspace menu for every member, "Use with your AI assistant" in the reader sidebar footer, and a link in `web/app/docs/page.tsx` in place of the `<your-web-host>/<workspace>` placeholder. Verify each link opens `/<workspace>/integrations` in the browser.
 
@@ -45,8 +45,8 @@
 
 ## 8. Rollout
 
-- [ ] 8.1 Enable `MCP_CONNECTOR_ENABLED` on staging. Connect claude.ai and ChatGPT (developer mode) as two people with different rights. Ask the same natural questions in both and check that answers come only from documents each person can read, matching `git clone` through the gateway. Then run a ChatGPT deep research query against the connector. Record the results in the PR.
-- [ ] 8.2 Enable `MCP_CONNECTOR_ENABLED` in production after 8.1, and verify `/.well-known/oauth-protected-resource/<workspace>/mcp` answers 200 and the integrations page shows the URL.
+- [ ] 8.1 ~~Enable `MCP_CONNECTOR_ENABLED` on staging.~~ The flag was removed and the connector is on for every workspace in staging and production. Still to do on staging: Connect claude.ai and ChatGPT (developer mode) as two people with different rights. Ask the same natural questions in both and check that answers come only from documents each person can read, matching `git clone` through the gateway. Then run a ChatGPT deep research query against the connector. Record the results in the PR.
+- [ ] 8.2 ~~Enable `MCP_CONNECTOR_ENABLED` in production after 8.1~~ (flag removed, on everywhere). Verify in production `/.well-known/oauth-protected-resource/<workspace>/mcp` answers 200 and the integrations page shows the URL.
 
 ## Workflow follow-up
 

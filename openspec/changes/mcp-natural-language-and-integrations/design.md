@@ -70,7 +70,7 @@ The `instructions` string and the tool and parameter descriptions live together 
 
 ### 8. Integrations page is per person, outside settings
 - **Location:** the page lives at `/<workspace>/integrations`, not under `/settings`. Settings is the admins' area, and this page is for every member, since each person connects their own assistant. `integrations` joins `settings` as a reserved name under a workspace.
-- **Rendering:** it is a server component. It resolves membership with `workspaceAccess`, so a non-member gets the same 404 as an unknown workspace. It builds the URL from `publicOrigin` + slug, as the metadata route does, and reads `enabled()` from `web/lib/mcp.ts`.
+- **Rendering:** it is a server component. It resolves membership with `workspaceAccess`, so a non-member gets the same 404 as an unknown workspace. It builds the URL from `publicOrigin` + slug, as the metadata route does, and, before the flag was removed, read `enabled()` from `web/lib/mcp.ts`.
 - **Layout:** three tabs (Claude, ChatGPT, Other MCP clients), the connector URL with a copy button (reusing `CopyCommand`), and a short "what your assistant can see" section.
 
 Content of each tab:
@@ -98,11 +98,10 @@ Vendor menus change often, so the text carries a "last checked" date and a link 
 ## Migration Plan
 
 1. In `add-mcp-connector`, replace the stale Clerk task 2.1 (Better Auth already allows dynamic client registration) and archive it, so `mcp-connector` exists in `openspec/specs/`.
-2. Ship the tools, search and integrations page behind the existing `MCP_CONNECTOR_ENABLED` flag. With the flag off, the page says it isn't available yet.
-3. Enable the flag on staging. Connect Claude and ChatGPT as two people with different rights, and check each tool against what `git clone` gives them.
-4. Enable the flag in production.
+2. Ship the tools, search and integrations page. *Update:* the `MCP_CONNECTOR_ENABLED` flag was removed before the staging check; the connector is on for every workspace in every environment.
+3. On staging, connect Claude and ChatGPT as two people with different rights, and check each tool against what `git clone` gives them.
 
-Rollback is turning the flag off. The connector and its metadata answer 404 again, and the integrations page switches to "not available yet".
+Rollback is redeploying the previous web image; there is no longer a switch for the connector alone.
 
 ## Open Questions
 

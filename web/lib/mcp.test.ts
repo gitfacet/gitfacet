@@ -11,7 +11,6 @@ import {
   BlobCache,
   createServerMcpCaller,
   createToolCaller,
-  enabled,
   handleMcpRequest,
   issuer,
   MCP_TOOL_ANNOTATIONS,
@@ -74,20 +73,18 @@ function harness(opts: { repos?: typeof record[]; user?: string | null; extra?: 
 const logs: unknown[] = [];
 const json = (result: { content: [{ text: string }] }) => JSON.parse(result.content[0].text) as Record<string, unknown>;
 
-test("feature flag and protected-resource metadata", () => {
-  assert.equal(enabled({ MCP_CONNECTOR_ENABLED: "0" }), false);
-  assert.equal(enabled({ MCP_CONNECTOR_ENABLED: "true" }), true);
+test("protected-resource metadata", () => {
   assert.equal(issuer({ BETTER_AUTH_URL: "https://app.example.com/" }), "https://app.example.com/api/auth");
   assert.equal(issuer({ APP_URL: "https://app.example.com" }), "https://app.example.com/api/auth");
   assert.equal(issuer({ APP_URL: "https://app.example.com/sub" }), "");
   process.env.APP_URL = "https://app.gitfacet.test/";
-  const response = metadataResponse(new Request("http://0.0.0.0/.well-known/oauth-protected-resource/acme/mcp"), "acme", { MCP_CONNECTOR_ENABLED: "1", APP_URL: process.env.APP_URL });
+  const response = metadataResponse(new Request("http://0.0.0.0/.well-known/oauth-protected-resource/acme/mcp"), "acme", { APP_URL: process.env.APP_URL });
   assert.equal(response.status, 200);
   return response.json().then((body) => {
     assert.deepEqual(body, { resource: "https://app.gitfacet.test/acme/mcp", authorization_servers: ["https://app.gitfacet.test/api/auth"], bearer_methods_supported: ["header"] });
     assert.equal(publicOrigin(new Request("https://public.test/x"), {}), "https://public.test");
     assert.equal(publicOrigin(new Request("http://0.0.0.0/x"), { APP_URL: "https://app.gitfacet.test/sub/path" }), "https://app.gitfacet.test");
-    assert.equal(metadataResponse(new Request("https://public.test/x"), "acme", { MCP_CONNECTOR_ENABLED: "1" }).status, 503);
+    assert.equal(metadataResponse(new Request("https://public.test/x"), "acme", {}).status, 503);
   });
 });
 
@@ -452,11 +449,7 @@ test("HTTP connector route: auth, membership, workspace repo scoping, MCP SDK JS
     },
   });
 
-  const envEnabled: NodeJS.ProcessEnv = {
-    MCP_CONNECTOR_ENABLED: "1",
-    APP_URL: "https://app.gitfacet.test",
-  };
-  const envDisabled: NodeJS.ProcessEnv = { ...envEnabled, MCP_CONNECTOR_ENABLED: "0" };
+  const envEnabled: NodeJS.ProcessEnv = { APP_URL: "https://app.gitfacet.test" };
 
   const callRoute = (slug: string, options: { token?: string; body?: unknown; env?: NodeJS.ProcessEnv; method?: string } = {}) =>
     handleMcpRequest(
@@ -485,11 +478,6 @@ test("HTTP connector route: auth, membership, workspace repo scoping, MCP SDK JS
         callTool: toolCaller,
       },
     );
-
-  // 1. Flag off -> 404 on both connector and metadata routes.
-  const disabledRes = await callRoute("acme", { token: "tok-alice", body: { jsonrpc: "2.0", id: 1, method: "initialize" }, env: envDisabled });
-  assert.equal(disabledRes.status, 404);
-  assert.equal(metadataResponse(new Request("https://app.gitfacet.test/.well-known/oauth-protected-resource/acme/mcp"), "acme", envDisabled).status, 404);
 
   // 2. Missing token or session token -> 401 with resource_metadata; auth/infra outage -> 503 without WWW-Authenticate.
   for (const token of [undefined, "tok-session"]) {

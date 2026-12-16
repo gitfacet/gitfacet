@@ -51,10 +51,6 @@ export type McpDeps = {
 export const MCP_TOOL_ANNOTATIONS = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
 export const MCP_TOOL_NAMES = ["list_repositories", "search", "fetch", "list_files"] as const;
 
-export function enabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env.MCP_CONNECTOR_ENABLED === "1" || env.MCP_CONNECTOR_ENABLED?.toLowerCase() === "true";
-}
-
 export { publicOrigin };
 
 export function protectedResourceUrl(request: Request, workspace: string, env: NodeJS.ProcessEnv = process.env): string {
@@ -74,7 +70,6 @@ export function authUnavailable(): Response {
 }
 
 export function metadataResponse(request: Request, workspace: string, env: NodeJS.ProcessEnv = process.env): Response {
-  if (!enabled(env)) return new Response(null, { status: 404 });
   if (!/^[a-z0-9][a-z0-9-]{0,62}$/i.test(workspace) || isReservedWorkspaceSlug(workspace)) return new Response(null, { status: 404 });
   const authIssuer = issuer(env);
   if (!authIssuer) return new Response(null, { status: 503 });
@@ -168,7 +163,6 @@ export async function handleMcpRequest<W extends McpWorkspace>(
     env?: NodeJS.ProcessEnv;
   },
 ): Promise<Response> {
-  if (!enabled(deps.env)) return new Response(null, { status: 404 });
   const access = await deps.authenticate(request, workspaceSlug);
   if (access instanceof Response) return access;
   const call: CallContext = { origin: publicOrigin(request, deps.env) };
