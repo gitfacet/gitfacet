@@ -14,7 +14,7 @@ import type { PanelRepo } from "./identities-panel";
 export type RepoPick = { id: string; access: RootAccess };
 
 /** Folder roles keep their usual labels (format-permissions spec); "none" depends on what @all gets. */
-const ACCESS_LABEL: Record<Exclude<RootAccess, "none">, string> = { read: "Can view", write: "Can edit", admin: "Full access (admin)" };
+const ACCESS_LABEL: Record<Exclude<RootAccess, "none">, string> = { read: "Can view", write: "Can edit", admin: "Full access" };
 const noneLabel = (repo: PanelRepo) => (repo.newcomerSees === false ? "No access" : "What everyone gets");
 
 /** Picking a repository starts with access to something: nothing more where @all already gives some. */
@@ -42,7 +42,7 @@ export function outlook(repo: PanelRepo, access: RootAccess): string {
 export function describePicks(picks: RepoPick[], repos: PanelRepo[]): string {
   const named = repos.flatMap((r) => {
     const pick = picks.find((p) => p.id === r.id);
-    return pick ? [`${r.name}${pick.access === "none" ? "" : ` (${(pick.access === "admin" ? "admin" : ACCESS_LABEL[pick.access]).toLowerCase()})`}`] : [];
+    return pick ? [`${r.name}${pick.access === "none" ? "" : ` (${ACCESS_LABEL[pick.access].toLowerCase()})`}`] : [];
   });
   return named.length ? named.join(", ") : "no repository";
 }
