@@ -476,7 +476,7 @@ async fn signed_headers_match_the_typescript_canonical_request() {
     let body = br#"{"user_id":"user_1","repo":"acme/brain","refresh":false}"#;
     let canonical = format!(
         "POST\n/api/internal/repo-token\n{timestamp}\n{nonce}\n{}",
-        hex::encode(Sha256::digest(&body))
+        hex::encode(Sha256::digest(body))
     );
     let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
     mac.update(canonical.as_bytes());
