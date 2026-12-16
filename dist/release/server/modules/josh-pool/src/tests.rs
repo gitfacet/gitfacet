@@ -2,6 +2,7 @@
 //! and environment, then listens on its port) and a fake disk probe.
 
 use super::*;
+use std::io::Write;
 use std::sync::atomic::AtomicUsize;
 
 use gitacl_core::MaintenanceConfig;
@@ -27,6 +28,30 @@ while True:
     c, _ = s.accept()
     c.close()
 "#;
+
+/// Writes an executable script (mode 0755) at `path`, from a child process.
+///
+/// The test process must never hold a writable descriptor on a file that it then executes. Tests
+/// run on parallel threads: when another thread starts a process while this one writes the script,
+/// the new process inherits the descriptor until its own exec, and executing the script during
+/// that window fails with ETXTBSY ("Text file busy"). Written by `cat` in a child shell, the
+/// descriptor only ever exists in that short-lived process, which has exited when this returns.
+fn write_script(path: &Path, body: &str) {
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(body.as_bytes()).unwrap();
+    drop(stdin);
+    assert!(
+        child.wait().unwrap().success(),
+        "writing {}",
+        path.display()
+    );
+}
 
 /// Fake disk: usage = base + step * number of workspace directories.
 struct FakeDisk {
@@ -99,8 +124,7 @@ fn fixture(max_workers: usize) -> Fixture {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let bin = root.join("fake-josh-proxy");
-    std::fs::write(&bin, FAKE_JOSH).unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(&bin, FAKE_JOSH);
     let cache = root.join("cache");
     let (base_port, ports) = free_base(8);
     let cfg = PoolConfig {
@@ -670,12 +694,10 @@ async fn write_lease_holds_maintenance_and_triggers_maintain() {
     let f = fixture(1);
     let git = f.root.join("fake-git");
     let log = f.root.join("git.log");
-    std::fs::write(
+    write_script(
         &git,
-        format!("#!/bin/sh\necho \"$@\" >> '{}'\n", log.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\necho \"$@\" >> '{}'\n", log.display()),
+    );
     let m = PackMaintenance::new(MaintenanceConfig {
         soft_packs: 2,
         hard_packs: 28,

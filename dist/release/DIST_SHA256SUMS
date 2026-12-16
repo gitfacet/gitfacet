@@ -1,5 +1,5 @@
 b0f66c69c09b1f771f70bec75427481e97d51346bab2fefaa46ca136b8dba7ec  ./.dockerignore
-529396cdff4aed21b50c4f47bb2382247ed1cfd16ba9535879b86ea8da1a0224  ./DIST_MANIFEST.txt
+0430dc5f4ad558a82a6f5a2f6e81951304619781bb346aac95240fb003ae4f14  ./DIST_MANIFEST.txt
 3d6c5ad254af184b73be671e50e8af6a3f48bb083899597e1cc42003d8de9a37  ./Dockerfile
 d8ff08044ffe053fd05f5bbd64450e099b2d7922596c44434bb079467521657c  ./README.md
 076f3b720d021b9e7b7b3ffc522f6be62bdfb78094297ae5f881d11e887da542  ./docker-compose.yml
@@ -56,7 +56,7 @@ c443c03221b028c7e9c9ae5d5c90461579a994ad43cb5ae4a0c18e43909e96cb  ./server/crate
 2ef0b3a00c70a1590b073fc8db69e93e62b1b28be18f95f898896db1bbb33d20  ./server/crates/core/src/fsutil.rs
 e40a70bbe678bfe560f0f1cab19020bd1e823b3d952deb967f0288b1b3a12e6f  ./server/crates/core/src/gitcmd.rs
 76e384aca585a36f75cd667eb2ef1d2d3d940622d24eb1747a6aca0e65070b01  ./server/crates/core/src/lib.rs
-a065de17e88e87a0cc399169689e615daebc831e66fb825d623822df1e59a111  ./server/crates/core/src/maintenance.rs
+827f3d2b89541642023f873b7e60a8c2de4d505391208ac4e8204787e64159ff  ./server/crates/core/src/maintenance.rs
 e57a55f8e808215000c7b95b36501aa5790bfe1749cd4b08e925a38b97f70b71  ./server/crates/core/src/observe.rs
 0e8dbcc13136de99274c9054e7adbf755238951b1c88d89bf095687b88e16dee  ./server/crates/core/src/person_id_vectors.json
 0b5218d3c49e2e47e8bbb558a555c81dbbe179a6cb5e6fe3a4960a6071c8a50a  ./server/crates/core/src/secret.rs
@@ -68,7 +68,7 @@ eff1e71277811a00a35ca2834f7657ffbd816a6faa18777d5331f48910bafdbe  ./server/crate
 09a43d080aa1fe1092665ed39dae27bcd1d7563bb8010e30af91b9c3a1afee1a  ./server/crates/gateway/src/limits.rs
 327199b751cc03d2e99c3a3b6d49bcaab2275f49b9dbe4ba5ef6ea3b8b0b7f19  ./server/crates/gateway/src/main.rs
 f197fdfabb852e93418bc88ce0d02816b39afda648992ef2df281a9471af0d50  ./server/crates/gateway/src/pktline.rs
-eb5a1821f545b5a4a65173298776d8343f0ace608360e9efa6dcd7665f2ee204  ./server/crates/gateway/src/proxy.rs
+74de74d1dc78d3331921b05a6b3b8e52b4918f91bfb0a1ec925414efe06fbbbe  ./server/crates/gateway/src/proxy.rs
 68a5dc6614a87da056038319af6f08c3237f3cf4dc80c17b204d99394bc9912b  ./server/crates/gateway/src/push.rs
 8ca3ca9e11ec3458f8bb4c286db2fac104edbdb424f85fe6865145c1dda3788e  ./server/crates/gateway/src/readiness.rs
 c728a52e497420e2ba21ed4cce4c0b0105c4ddb45d6300e32ca96dac8eca022f  ./server/crates/gateway/src/static_josh.rs
@@ -84,7 +84,7 @@ aa553a0b093b6657f99edb74518d1c337438299bc4aa14908ed74a7c570ae0da  ./server/crate
 8d440f01e56661b75e063039188b47500dba6c577793b97919c424761d13a89b  ./server/modules/identity-oidc/src/lib.rs
 252e3ab1a0d76f89655d26eb22b21ef5450e339d84ced2248d6c7843c7b8f560  ./server/modules/josh-pool/Cargo.toml
 a57ac78daf018e1479648fb64c579b9c4ef01b42771741a470d71db86b218fb3  ./server/modules/josh-pool/src/lib.rs
-637548fe737decd1618b30c5dcd22e69f7d08a68eddd7bcbf5055f4ddd44ba91  ./server/modules/josh-pool/src/tests.rs
+38497cf0ff5226c075d6ae0779a5d45ff705809c217a24fc3032284523f76378  ./server/modules/josh-pool/src/tests.rs
 c489ea93639cb1825cfadc12ef8b0719b11ae16361371fdab542cb962d07b485  ./server/modules/policy-josh/Cargo.toml
 b16ce11b70f923c46636c97db738f2a6baac6042c906f4d220813073e61a0c58  ./server/modules/policy-josh/src/lib.rs
 359149119a06e4b2e82687c8a53ae1af22a14b08cb176570a209d9e690c75918  ./server/modules/reference-repository/Cargo.toml
