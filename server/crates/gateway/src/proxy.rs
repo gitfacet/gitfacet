@@ -20,10 +20,10 @@ use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderName, Method, Request, Response, StatusCode};
 use base64::Engine;
 use gitacl_core::{
-    gitcmd, loggable, parse_git_path, private_dir, AuthenticatedIdentity, Bounded,
-    IdentityProvider, JoshError, JoshOp, JoshRuntime, PolicyStore, RepoKey, RepoPath, RepoSession,
-    RequestTarget, RulesError, Secret, TenantError, TenantResolver, Verdict, ViewError,
-    JOSH_HARDENED, JOSH_UNKNOWN, JOSH_UNSAFE,
+    gitcmd, parse_git_path, private_dir, AuthenticatedIdentity, Bounded, IdentityProvider,
+    JoshError, JoshOp, JoshRuntime, PolicyStore, RepoKey, RepoPath, RepoSession, RequestTarget,
+    RulesError, Secret, TenantError, TenantResolver, Verdict, ViewError, JOSH_HARDENED,
+    JOSH_UNKNOWN, JOSH_UNSAFE,
 };
 use gitacl_reference_repository::BranchSnapshot;
 
@@ -31,7 +31,7 @@ use crate::limits::Limits;
 use crate::pktline::{self, PktError, UploadRequest};
 use crate::readiness::{self, Probe, Readiness, Tip};
 use crate::telemetry::{self, of_result, Phase, PhaseOutcome, RepoIds};
-use crate::Gateway;
+use crate::{log_id, Gateway};
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 use tokio::process::{Child, ChildStdout};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
@@ -431,11 +431,10 @@ pub(crate) fn busy() -> Response<Body> {
     r
 }
 
-/// Filter identifier for info logs: prefix of its SHA-256 digest (the filter text contains
-/// paths and is only logged at `debug` level).
+/// Process-keyed filter identifier for cache keys and info logs. The filter text can contain
+/// paths, so an unkeyed digest would permit dictionary attacks against low-entropy names.
 pub(crate) fn filter_id(filter: &str) -> String {
-    let d = ring::digest::digest(&ring::digest::SHA256, filter.as_bytes());
-    d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    crate::log_id(filter)
 }
 
 pub(crate) fn advertisement_caps(body: &[u8]) -> String {
@@ -782,20 +781,20 @@ where
         .await;
         let identity = match verdict {
             Verdict::Person(id) => id,
-            Verdict::Refused(why) => {
+            Verdict::Refused(_why) => {
                 tracing::info!(
                     provider = self.gw.identity.name(),
-                    "token refused: {}",
-                    loggable(&why, 200)
+                    error_kind = "token_refused",
+                    "token refused"
                 );
                 return unauthorized();
             }
-            Verdict::Unavailable(why) => {
+            Verdict::Unavailable(_why) => {
                 // No WWW-Authenticate: git must not erase the saved token.
                 tracing::error!(
                     provider = self.gw.identity.name(),
-                    "identity unavailable: {}",
-                    loggable(&why, 200)
+                    error_kind = "identity_provider_unavailable",
+                    "identity unavailable"
                 );
                 return text(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -833,14 +832,14 @@ where
                 r
             }
             Err(TenantError::Unknown) => {
-                tracing::info!(%user, repo = %repo_path.as_str(), "unknown repository or access denied");
+                tracing::info!(user_id = %log_id(&user), "unknown repository or access denied");
                 return text(StatusCode::NOT_FOUND, UNKNOWN_REPO);
             }
-            Err(TenantError::Unavailable(why)) => {
+            Err(TenantError::Unavailable(_why)) => {
                 tracing::error!(
                     tenants = self.gw.tenants.name(),
-                    "tenants unavailable: {}",
-                    loggable(&why, 300)
+                    error_kind = "tenant_resolver_unavailable",
+                    "tenants unavailable"
                 );
                 return text(StatusCode::SERVICE_UNAVAILABLE, TENANTS_UNAVAILABLE);
             }
@@ -897,8 +896,12 @@ where
                 tracing::warn!(tenant = %resolution.tenant.id, "josh busy (pool saturated or pack maintenance)");
                 return busy();
             }
-            Err(JoshError::Unavailable(why)) => {
-                tracing::error!(tenant = %resolution.tenant.id, "josh unavailable: {}", loggable(&why, 300));
+            Err(JoshError::Unavailable(_why)) => {
+                tracing::error!(
+                    tenant = %resolution.tenant.id,
+                    error_kind = "josh_unavailable",
+                    "josh unavailable"
+                );
                 return unavailable();
             }
         };
@@ -911,8 +914,13 @@ where
             JOSH_HARDENED => {}
             JOSH_UNKNOWN => {
                 // First use of this josh instance: nothing is relayed before verification.
-                if let Err(e) = self.check_josh(&session).await {
-                    tracing::warn!(%user, tenant = %session.tenant.id, "josh hardening unverified: {e}");
+                if let Err(_e) = self.check_josh(&session).await {
+                    tracing::warn!(
+                        user_id = %log_id(&user),
+                        tenant = %session.tenant.id,
+                        error_kind = "josh_hardening_unverified",
+                        "josh hardening unverified"
+                    );
                     return unavailable();
                 }
             }
@@ -1385,16 +1393,25 @@ where
         };
         match acl.resolve_person(claimed) {
             Ok(acl::Person::Pending(name)) => {
-                tracing::warn!(user = %name, "pending binding: add this sub to .org/identities.yaml");
+                tracing::warn!(
+                    user_id = %log_id(&name),
+                    "pending binding: add this sub to .org/identities.yaml"
+                );
                 Ok(name)
             }
             Ok(person) => Ok(person.name().to_string()),
             Err(acl::DirectoryError::Unlisted) => {
-                tracing::warn!(user = %identity.person, "access denied: account absent from directory");
+                tracing::warn!(
+                    user_id = %log_id(&identity.person),
+                    "access denied: account absent from directory"
+                );
                 Err(text(StatusCode::FORBIDDEN, ACCESS_DENIED))
             }
             Err(acl::DirectoryError::NameTaken(_)) => {
-                tracing::warn!(user = %identity.person, "access denied: account name already bound");
+                tracing::warn!(
+                    user_id = %log_id(&identity.person),
+                    "access denied: account name already bound"
+                );
                 Err(text(StatusCode::FORBIDDEN, ACCESS_DENIED))
             }
         }
@@ -1641,8 +1658,12 @@ where
             JOSH_HARDENED => {}
             JOSH_UNKNOWN => {
                 // Re-verify a freshly spawned josh worker (e.g. after JoshPool idle eviction).
-                if let Err(e) = self.check_josh(&session).await {
-                    tracing::warn!(tenant = %session.tenant.id, "josh hardening unverified on /ready: {e}");
+                if let Err(_e) = self.check_josh(&session).await {
+                    tracing::warn!(
+                        tenant = %session.tenant.id,
+                        error_kind = "josh_hardening_unverified",
+                        "josh hardening unverified on /ready"
+                    );
                     return failed("not ready");
                 }
                 if session.josh.hardening.load(Ordering::SeqCst) != JOSH_HARDENED {
@@ -1698,13 +1719,19 @@ where
                     tracing::info!("hardened josh-proxy: verified");
                     return;
                 }
-                Err(e @ PktError::NotHardened(_)) => {
-                    tracing::error!("{e}; gateway refusing to start");
+                Err(PktError::NotHardened(_)) => {
+                    tracing::error!(
+                        error_kind = "josh_not_hardened",
+                        "gateway refusing to start"
+                    );
                     std::process::exit(2);
                 }
-                Err(e) => {
+                Err(_e) => {
                     if !warned {
-                        tracing::warn!("josh not yet verified (retrying every second): {e}");
+                        tracing::warn!(
+                            error_kind = "josh_verification_pending",
+                            "josh not yet verified (retrying every second)"
+                        );
                         warned = true;
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1807,7 +1834,7 @@ where
     /// Upstream refused a read with the supplied credentials.
     pub(crate) async fn upstream_read_denied(&self, s: &RepoSession, user: &str, code: u16) {
         tracing::error!(
-            %user, tenant = %s.tenant.id, repo = %s.tenant.repo, status = code,
+            user_id = %log_id(user), tenant = %s.tenant.id, repo = %s.tenant.repo, status = code,
             "ALERT upstream configuration: upstream refused read with service credentials"
         );
         self.gw.tenants.upstream_denied(&s.tenant).await;
@@ -1902,8 +1929,8 @@ where
                 if !matches!(error, RulesError::UpstreamDenied(_)) {
                     tracing::error!(
                         tenant = %s.tenant.id,
-                        "tip of {} unreadable: {error}",
-                        s.tenant.default_branch()
+                        error_kind = "tip_unreadable",
+                        "tip unreadable"
                     );
                 }
                 self.readiness.fail(match &error {
@@ -1969,11 +1996,15 @@ where
                     "git-acl: rules not compilable",
                 ))
             }
-            Err(ViewError::Period(error)) => {
+            Err(ViewError::Period(_error)) => {
                 if default {
                     self.readiness.fail("rules unavailable");
                 }
-                tracing::error!(%user, %head, "view unavailable: {error}");
+                tracing::error!(
+                    user_id = %log_id(user),
+                    error_kind = "view_unavailable",
+                    "view unavailable"
+                );
                 Err(text(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "git-acl: view unavailable: contact a repository admin",
@@ -2193,8 +2224,8 @@ where
         }
         let resp = match out.send().await {
             Ok(r) => r,
-            Err(e) => {
-                tracing::error!(%user, "josh-proxy unreachable: {e:#}");
+            Err(_e) => {
+                tracing::error!(user_id = %log_id(user), error_kind = "josh_unreachable", "josh-proxy unreachable");
                 return Err(bad_gateway());
             }
         };
@@ -2210,14 +2241,21 @@ where
             .map(str::to_string);
         let raw = match resp.bytes().await {
             Ok(b) => b,
-            Err(e) => {
-                tracing::error!(%user, "josh advertisement interrupted: {e:#}");
+            Err(_e) => {
+                tracing::error!(
+                    user_id = %log_id(user),
+                    error_kind = "josh_advertisement_interrupted",
+                    "josh advertisement interrupted"
+                );
                 return Err(bad_gateway());
             }
         };
         if !status.is_success() {
-            tracing::error!(%user, %head, %status, "josh rejected advertisement: {}",
-                loggable(&String::from_utf8_lossy(&raw), 300));
+            tracing::error!(
+                user_id = %log_id(user),
+                status = status.as_u16(),
+                "josh rejected advertisement"
+            );
             return Err(bad_gateway());
         }
         let rewritten = pktline::decode_body(&raw, encoding.as_deref(), MAX_ADVERTISEMENT)
@@ -2237,12 +2275,20 @@ where
                 );
                 Ok(a)
             }
-            Err(e @ PktError::NotHardened(_)) => {
-                tracing::error!(%user, "{e}");
+            Err(PktError::NotHardened(_)) => {
+                tracing::error!(
+                    user_id = %log_id(user),
+                    error_kind = "josh_not_hardened",
+                    "josh advertisement rejected"
+                );
                 Err(unavailable())
             }
-            Err(e) => {
-                tracing::error!(%user, %head, "josh advertisement rejected: {e}");
+            Err(_e) => {
+                tracing::error!(
+                    user_id = %log_id(user),
+                    error_kind = "josh_advertisement_rejected",
+                    "josh advertisement rejected"
+                );
                 Err(bad_gateway())
             }
         }
@@ -2290,8 +2336,8 @@ where
             .and_then(|v| v.to_str().ok());
         let plain = match pktline::decode_body(&raw, encoding, MAX_REQUEST_BODY) {
             Ok(b) => b,
-            Err(e) => {
-                tracing::info!(%user, "unreadable upload-pack request: {e}");
+            Err(_e) => {
+                tracing::info!(user_id = %log_id(user), error_kind = "request_unreadable", "unreadable upload-pack request");
                 return text(StatusCode::BAD_REQUEST, "git-acl: unreadable request");
             }
         };
@@ -2303,8 +2349,8 @@ where
                     "git-acl: protocol v2 not advertised, use v0",
                 )
             }
-            Err(e) => {
-                tracing::info!(%user, "unreadable upload-pack request: {e}");
+            Err(_e) => {
+                tracing::info!(user_id = %log_id(user), error_kind = "request_unreadable", "unreadable upload-pack request");
                 return text(StatusCode::BAD_REQUEST, "git-acl: unreadable request");
             }
         };
@@ -2419,7 +2465,7 @@ where
                 }
             }
             let Some((branch, head, filter)) = authorized else {
-                tracing::warn!(%user, "request for unadvertised objects refused");
+                tracing::warn!(user_id = %log_id(user), "request for unadvertised objects refused");
                 return text(StatusCode::FORBIDDEN, "git-acl: unadvertised object");
             };
             pairs.push((head, filter, want.clone(), branch));
@@ -2428,7 +2474,7 @@ where
             (a.0.as_bytes(), a.1.as_bytes()).cmp(&(b.0.as_bytes(), b.1.as_bytes()))
         });
         pairs.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
-        let (head, filter, pinned) = match pairs.as_slice() {
+        let (head, filter, _pinned) = match pairs.as_slice() {
             [(head, filter, pinned, _)] => (head.clone(), filter.clone(), pinned.clone()),
             _ => {
                 return telemetry::timed_response(
@@ -2439,8 +2485,14 @@ where
             }
         };
         let url = format!("{}/git-upload-pack", s.pinned_url(&head, &filter));
-        tracing::info!(%user, tenant = %s.tenant.id, %head, filter_len = filter.len(), filter_sha = %filter_id(&filter), rest = %"git-upload-pack", commit = %pinned, "fetch");
-        tracing::debug!(%user, %head, %filter, "fetch: filter");
+        tracing::info!(
+            user_id = %log_id(user),
+            tenant = %s.tenant.id,
+            filter_len = filter.len(),
+            filter_sha = %filter_id(&filter),
+            rest = %"git-upload-pack",
+            "fetch"
+        );
 
         let mut out = self.gw.http.post(&url);
         for name in REQUEST_HEADERS {
@@ -2459,8 +2511,8 @@ where
         .await;
         let resp = match sent {
             Ok(r) => r,
-            Err(e) => {
-                tracing::error!(%user, "josh-proxy unreachable: {e:#}");
+            Err(_e) => {
+                tracing::error!(user_id = %log_id(user), error_kind = "josh_unreachable", "josh-proxy unreachable");
                 return bad_gateway();
             }
         };
@@ -2470,9 +2522,12 @@ where
                 self.upstream_read_denied(&s, user, status.as_u16()).await;
                 return bad_gateway();
             }
-            let body = resp.bytes().await.unwrap_or_default();
-            tracing::error!(%user, %head, %status, "josh rejected upload-pack request: {}",
-                loggable(&String::from_utf8_lossy(&body), 300));
+            let _ = resp.bytes().await;
+            tracing::error!(
+                user_id = %log_id(user),
+                status = status.as_u16(),
+                "josh rejected upload-pack request"
+            );
             return bad_gateway();
         }
         let mut builder = Response::builder().status(resp.status().as_u16());
@@ -2500,8 +2555,11 @@ where
             Err(_) => return staged_capacity(),
         };
         let root = self.gw.cfg.state_dir.join("uploads");
-        if let Err(error) = private_dir(&root) {
-            tracing::error!("upload staging unavailable: {error:#}");
+        if let Err(_error) = private_dir(&root) {
+            tracing::error!(
+                error_kind = "upload_staging_unavailable",
+                "upload staging unavailable"
+            );
             return bad_gateway();
         }
         let nanos = std::time::SystemTime::now()
@@ -2516,14 +2574,20 @@ where
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            if let Err(error) = std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-                tracing::error!("upload staging unavailable: {error:#}");
+            if let Err(_error) = std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                tracing::error!(
+                    error_kind = "upload_staging_unavailable",
+                    "upload staging unavailable"
+                );
                 return bad_gateway();
             }
         }
         #[cfg(not(unix))]
-        if let Err(error) = std::fs::create_dir(&dir) {
-            tracing::error!("upload staging unavailable: {error:#}");
+        if let Err(_error) = std::fs::create_dir(&dir) {
+            tracing::error!(
+                error_kind = "upload_staging_unavailable",
+                "upload staging unavailable"
+            );
             return bad_gateway();
         }
         let staging = StagingDir(Some(dir.clone()));
@@ -2635,7 +2699,10 @@ where
                     drop(stage_permit);
                     return stage_too_large();
                 }
-                tracing::error!(?error, "multi-want upload staging failed");
+                tracing::error!(
+                    error_kind = "upload_staging_failed",
+                    "multi-want upload staging failed"
+                );
                 return bad_gateway();
             }
         };
@@ -2814,9 +2881,12 @@ fn josh_checked(s: &RepoSession, r: &Result<(), PktError>) {
                 Ordering::SeqCst,
             );
         }
-        Err(e @ PktError::NotHardened(_)) => {
+        Err(PktError::NotHardened(_)) => {
             if s.josh.hardening.swap(JOSH_UNSAFE, Ordering::SeqCst) != JOSH_UNSAFE {
-                tracing::error!("{e}; service halted");
+                tracing::error!(
+                    error_kind = "josh_not_hardened",
+                    "josh hardening failed; service halted"
+                );
             }
         }
         Err(_) => {}
@@ -2857,6 +2927,27 @@ mod tests {
     fn duplicate_service_is_not_routed() {
         let q = Some("service=git-upload-pack&service=git-receive-pack");
         assert_eq!(route(&Method::GET, "/info/refs", q), Route::NotFound);
+    }
+
+    #[test]
+    fn log_id_is_process_stable_keyed_and_fixed_width() {
+        let value = "identity@example.test/secret-folder";
+        let first = crate::log_id(value);
+        assert_eq!(first, crate::log_id(value));
+        assert_eq!(first.len(), 16);
+        assert!(first
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_ne!(first, crate::log_id("other@example.test/secret-folder"));
+        assert_ne!(first, value);
+        let unkeyed = ring::digest::digest(&ring::digest::SHA256, value.as_bytes());
+        let unkeyed_hex: String = unkeyed
+            .as_ref()
+            .iter()
+            .take(8)
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_ne!(first, unkeyed_hex);
     }
 
     #[test]
