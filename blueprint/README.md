@@ -39,6 +39,38 @@ may read. The rest of this design follows from that one fact.
 
 ## The concept
 
+One source repository, projected into one facet per set of rights (folders and people from the
+example below):
+
+```mermaid
+flowchart TB
+    subgraph git_host["Git host"]
+        source_repository["Source repository<br/>docs/, hr/, finance/<br/>and their permission rules"]
+    end
+
+    subgraph facets["Facets: one per set of rights"]
+        facet_docs_hr["Facet {docs/, hr/}<br/>for Alice"]
+        facet_docs["Facet {docs/}<br/>for Bob and Erin"]
+    end
+
+    gateway["Gateway: the only way in"]
+
+    subgraph people_and_agents["People and agents, with plain git"]
+        alice["Alice"]
+        bob["Bob"]
+        erin["Erin"]
+    end
+
+    source_repository -- "read: projected" --> facet_docs_hr
+    source_repository -- "read: projected" --> facet_docs
+    facet_docs_hr --> gateway
+    facet_docs --> gateway
+    gateway <-- "clone, fetch, push" --> alice
+    gateway <-- "clone, fetch, push" --> bob
+    gateway <-- "clone, fetch, push" --> erin
+    gateway -. "write: push replayed" .-> source_repository
+```
+
 - **One source repository.** The company keeps a single repository on its existing Git host. It
   remains the single source of truth.
 - **Permission rules live in the repository.** Plain text files next to the content say who may
