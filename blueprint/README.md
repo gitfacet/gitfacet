@@ -7,13 +7,15 @@ hosted service built on this approach, [GitFacet Cloud](https://gitfacet.com). I
 mechanism and catalogues the problems a correct implementation has to solve; GitFacet's own
 solutions to those problems are not described here.
 
-Three files:
+Four files:
 
 - this page: the whole idea, the alternatives and the ways forward, on one page;
 - [how-it-works.md](how-it-works.md): the mechanism, complete for rules that do not change, and
   what each change of rules must mean;
 - [hard-problems.md](hard-problems.md): the catalogue of problems behind each step, and what
-  giving up each requirement costs.
+  giving up each requirement costs;
+- [gitfacet-cloud.md](gitfacet-cloud.md): how GitFacet Cloud answers each entry of the catalogue:
+  what it guarantees, what it refuses and what it does not offer yet.
 
 ## Why Git has no read permissions
 
@@ -268,7 +270,8 @@ trusting the operator, and verifying it. Trust, because whoever runs the gateway
 a hosted provider, holds read and write access to the whole source repository, as the Git host
 already does ([P-48](hard-problems.md#p-48--the-gateways-own-access)). Verification, because the
 catalogue works as an evaluation checklist for any implementation of this design, GitFacet Cloud
-included: ask how it answers each entry.
+included: its answer to each entry, including what it refuses and what it does not offer yet, is in
+[gitfacet-cloud.md](gitfacet-cloud.md).
 
 ## License
 
