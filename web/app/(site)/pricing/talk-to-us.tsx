@@ -9,6 +9,8 @@ export function TalkToUs({ className = "gf-button gf-button-primary" }: { classN
   const dialog = useRef<HTMLDialogElement>(null);
   // A new key after each close gives a fresh form (and a fresh action state) on the next open.
   const [round, setRound] = useState(0);
+  // One id per instance: the page renders several dialogs, and each must name itself.
+  const titleId = useId();
   return (
     <>
       <button type="button" className={className} onClick={() => dialog.current?.showModal()}>
@@ -17,19 +19,19 @@ export function TalkToUs({ className = "gf-button gf-button-primary" }: { classN
       <dialog
         ref={dialog}
         className="gf-dialog"
-        aria-labelledby={`talk-title-${round}`}
+        aria-labelledby={titleId}
         onClose={() => setRound((r) => r + 1)}
         onClick={(e) => {
           if (e.target === e.currentTarget) e.currentTarget.close();
         }}
       >
-        <ContactForm key={round} round={round} onDone={() => dialog.current?.close()} />
+        <ContactForm key={round} titleId={titleId} onDone={() => dialog.current?.close()} />
       </dialog>
     </>
   );
 }
 
-function ContactForm({ round, onDone }: { round: number; onDone: () => void }) {
+function ContactForm({ titleId, onDone }: { titleId: string; onDone: () => void }) {
   const [state, action, pending] = useActionState<ContactState, FormData>(requestBusinessContact, { status: "idle" });
   const id = useId();
   const done = useRef<HTMLButtonElement>(null);
@@ -41,7 +43,7 @@ function ContactForm({ round, onDone }: { round: number; onDone: () => void }) {
     return (
       <div className="gf-dialog-body" role="status">
         <p className="gf-label">Business plan</p>
-        <h2 id={`talk-title-${round}`}>Thanks, we got it.</h2>
+        <h2 id={titleId}>Thanks, we got it.</h2>
         <p className="gf-dialog-lead">We will reply by email in under 24 hours to schedule a call.</p>
         <div className="gf-dialog-actions">
           <button ref={done} type="button" className="gf-button gf-button-primary" onClick={onDone}>
@@ -56,7 +58,7 @@ function ContactForm({ round, onDone }: { round: number; onDone: () => void }) {
   return (
     <form className="gf-dialog-body" action={action} noValidate>
       <p className="gf-label">Business plan</p>
-      <h2 id={`talk-title-${round}`}>Talk to us</h2>
+      <h2 id={titleId}>Talk to us</h2>
       <p className="gf-dialog-lead">We will be back to you in under 24 hours to schedule a call.</p>
 
       <label className="gf-field" htmlFor={`${id}-email`}>

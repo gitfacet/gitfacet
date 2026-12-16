@@ -5,9 +5,9 @@ const CLIENTS = ["Claude", "ChatGPT", "Cursor", "Any MCP client"];
 
 /** Why the connector is safe to hand to an assistant. */
 const PROOFS = [
-  "Reads and writes as you: your permissions, nothing more",
+  "Reads as you: your permissions, nothing more",
   "Sign in once with OAuth, no shared API key",
-  "Every write is a commit, checked like a push",
+  "Read-only: it never changes the repository",
 ];
 
 type Step =
@@ -15,16 +15,16 @@ type Step =
   | { kind: "tool"; name: string; arg: string; result: string; denied?: boolean }
   | { kind: "assistant"; text: string };
 
-/** One conversation: a read, a write, and a folder the person cannot see. */
+/** One conversation: a search, two reads, and a folder the person cannot see. */
 const CONVERSATION: Step[] = [
-  { kind: "user", text: "Add the new laptop policy to the onboarding checklist, and check the salary bands for the new hire." },
+  { kind: "user", text: "What does the onboarding checklist say about laptops, and what are the salary bands for the new hire?" },
   { kind: "tool", name: "search", arg: "laptop policy", result: "hr/policies/laptops.md" },
   { kind: "tool", name: "fetch", arg: "hr/onboarding/checklist.md", result: "42 lines" },
-  { kind: "tool", name: "write", arg: "hr/onboarding/checklist.md", result: "committed as alice" },
+  { kind: "tool", name: "fetch", arg: "hr/policies/laptops.md", result: "18 lines" },
   { kind: "tool", name: "fetch", arg: "finance/salary-bands.md", result: "not found", denied: true },
   {
     kind: "assistant",
-    text: "Done: the checklist now links the laptop policy. I can't see any salary bands: that folder isn't shared with you.",
+    text: "Day one: IT hands over a laptop from the approved list in the laptop policy. I can't see any salary bands: that folder isn't shared with you.",
   },
 ];
 
@@ -37,8 +37,8 @@ export function McpConnector() {
           <p className="gf-label">MCP connector</p>
           <h2 id="mcp-title">Your repository, inside Claude and ChatGPT.</h2>
           <p className="gf-lead">
-            Add GitFacet as a connector and your assistant can search, read and edit the company&apos;s files. It
-            signs in as you, so it sees only the folders you may read and writes only where you may write.
+            Add GitFacet as a connector and your assistant can search and read the company&apos;s files. It signs
+            in as you, so it sees only the folders you may read.
           </p>
           <ul className="gf-proofs">
             {PROOFS.map((p) => (

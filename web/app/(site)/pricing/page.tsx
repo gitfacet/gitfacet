@@ -16,6 +16,13 @@ type Cell = string | boolean | "talk";
 type Row = { label: React.ReactNode; cells: Record<Plan, Cell> };
 type Group = { title: string; rows: Row[] };
 
+/** A feature on the roadmap, not shipped yet. */
+const soon = (label: string) => (
+  <>
+    {label} <span className="gf-soon">Coming soon</span>
+  </>
+);
+
 /** The comparison table, in the visitor's currency. */
 const groups = (currency: Currency): Group[] => [
   {
@@ -56,11 +63,11 @@ const groups = (currency: Currency): Group[] => [
     title: "Identity & security",
     rows: [
       { label: "GitHub sign-in", cells: { free: true, plus: true, business: true } },
-      { label: "Google / Microsoft / OIDC sign-in", cells: { free: false, plus: true, business: true } },
-      { label: "SAML SSO", cells: { free: false, plus: false, business: true } },
-      { label: "Enforce SSO only", cells: { free: false, plus: false, business: true } },
-      { label: "Max token lifetime policy", cells: { free: false, plus: false, business: true } },
-      { label: "Revoke all sessions for one person", cells: { free: false, plus: false, business: true } },
+      { label: soon("Microsoft / OIDC sign-in"), cells: { free: false, plus: true, business: true } },
+      { label: soon("SAML SSO"), cells: { free: false, plus: false, business: true } },
+      { label: soon("Enforce SSO only"), cells: { free: false, plus: false, business: true } },
+      { label: soon("Max token lifetime policy"), cells: { free: false, plus: false, business: true } },
+      { label: soon("Revoke all sessions for one person"), cells: { free: false, plus: false, business: true } },
     ],
   },
   {
@@ -99,7 +106,7 @@ function Mark({ value }: { value: Cell }) {
 }
 
 /**
- * /pricing: the three plans, then every feature side by side. Prices are per workspace, in euros
+ * /pricing: the three plans, then every feature side by side. Paid plans are billed per active seat, in euros
  * for visitors in a euro country (Cloudflare's CF-IPCountry, else the browser language's region)
  * and in dollars for everyone else.
  */
@@ -111,7 +118,7 @@ export default async function PricingPage() {
       <PageHero
         label="Pricing"
         title="Same permissions on every plan."
-        lead="Folder-level access, filtered history and view-as come with every workspace, free included. Plans differ by team size, sign-in options and support. Prices are per workspace."
+        lead="Folder-level access, filtered history and view-as come with every workspace, free included. Plans differ by team size, sign-in options and support. Paid plans are billed per active seat."
       />
 
       <section className="gf-section" aria-label="Plans">
@@ -175,7 +182,7 @@ export default async function PricingPage() {
 
       <ClosingCta
         title="Start with three people and an agent."
-        text="Create a free workspace, connect a repository and write your first .permissions file in minutes."
+        text="Request access, connect a repository and write your first .permissions file in minutes."
       />
     </>
   );

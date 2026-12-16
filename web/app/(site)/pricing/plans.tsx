@@ -18,13 +18,13 @@ const PLANS: { id: Plan; name: string; blurb: string; points: string[] }[] = [
     id: "plus",
     name: "Plus",
     blurb: "For a growing team sharing a few repositories with people and agents.",
-    points: ["Up to 50 people", "Unlimited agents and CI, free", "3 repositories", "Google, Microsoft and OIDC sign-in"],
+    points: ["Up to 50 people", "Unlimited agents and CI, free", "3 repositories", "Microsoft and OIDC sign-in (coming soon)"],
   },
   {
     id: "business",
     name: "Business",
     blurb: "For companies that need SSO, security policies and a direct line to the team.",
-    points: ["Unlimited people", "Unlimited repositories", "SAML SSO, enforced", "Shared support channel"],
+    points: ["Unlimited people", "Unlimited repositories", "SAML SSO, enforced (coming soon)", "Shared support channel"],
   },
 ];
 
@@ -81,8 +81,8 @@ export function PlanCards({ currency }: { currency: Currency }) {
               {p.id === "business" ? (
                 <TalkToUs />
               ) : (
-                <Link className={`gf-button${p.id === "plus" ? " gf-button-primary" : ""}`} href="/sign-up">
-                  {p.id === "free" ? "Start for free" : "Create a workspace"}
+                <Link className={`gf-button${p.id === "plus" ? " gf-button-primary" : ""}`} href="/request-access">
+                  Request access
                 </Link>
               )}
             </div>
