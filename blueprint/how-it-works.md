@@ -1,23 +1,25 @@
 # How it works
 
 This page describes the mechanism: the vocabulary, the permission model, how a facet is computed,
-how reads and writes flow, and what a correct implementation guarantees. It gives the textbook
-version of each step. Each step is annotated with the identifiers of the problems it hides, for
-example `→ P-05`; they are described in [hard-problems.md](hard-problems.md).
+how reads and writes flow, and what a correct implementation must guarantee. The projection is
+given in full for rules that do not change; for rules that change over history, this page says what
+a grant and a revoke must mean, and leaves how to compute it to the catalogue. Each step is
+annotated with the identifiers of the problems it hides, for example `→ P-05`; they are described
+in [hard-problems.md](hard-problems.md).
 
 ## 1. Vocabulary
 
 | Term | Meaning |
-|---|---|
+| --- | --- |
 | Source repository | The one authoritative repository, hosted on the company's existing Git host. Every path, every commit. |
-| Object | An item stored by Git: a blob (file content), a tree (the listing of one folder), or a commit. Each object is named by the hash of its content. |
+| Object | An item stored by Git: a blob (file content), a tree (the listing of one folder), a commit, or an annotated tag (a named, dated pointer to another object, with its own message). Each object is named by the hash of its content. |
 | Tree | The listing of a folder: names, modes and hashes of the files and subfolders it contains. A commit points to one root tree. |
 | Principal | Who a right is given to: a person, a service account (for example an AI agent), or a group. |
 | Role | `read`, `write` or `admin`, each including the ones before it. |
 | Permissions state | The content of all permission files at a given commit. Each commit of the source has one. |
 | Readable set | The paths a principal may read in a given permissions state. |
-| Projection | The operation that turns the source history into a history restricted to a readable set. |
-| Facet | The result of projecting the source for one set of rights: a repository of its own, with its own commits and identifiers. |
+| Projection | The operation that turns the source history into a history restricted to what one set of rights may see. |
+| Facet | The result of projecting the source for one set of rights: a derived repository, or sub-repo, with its own commits and identifiers. |
 | Gateway | The server clients talk to. It authenticates them, resolves their rights, serves their facet and receives their pushes. |
 | Head | The latest commit of a branch. |
 
@@ -26,21 +28,42 @@ example `→ P-05`; they are described in [hard-problems.md](hard-problems.md).
 Rules live in the source repository as plain YAML files (a simple key-value text format).
 
 ```text
-.org/users.yaml          directory of people and service accounts, mapping each name
+.org/identities.yaml     directory of people and service accounts, mapping each name
                          to its sign-in identity
 .org/groups/<name>.yaml  one file per group: a list of member names
 <folder>/.permissions    who may read, write or administer this folder and below
 ```
 
+The directory:
+
+```yaml
+version: 3                # format version of this file
+identities:
+  alice:
+    sub: user_1xyz        # the account's identifier at the company's sign-in provider
+  bob:
+    email: bob@acme.io    # not signed in yet: linked at first sign-in with this verified email
+  agent-docs:
+    type: service         # a service account, for example an AI agent; its name starts with agent-
+    sub: mch_3def
+```
+
+A group, `.org/groups/engineering.yaml`:
+
+```yaml
+version: 1                # format version of this file
+members: [alice, agent-docs]
+```
+
 A `.permissions` file:
 
 ```yaml
-version: 2
-inherit: true        # false: ignore the rights inherited from parent folders
+version: 2                # format version of this file
+inherit: true             # false: ignore the rights inherited from parent folders
 grants:
   "@engineering": write
   alice: admin
-  "@all": read       # built-in group: every signed-in principal in the directory
+  "@all": read            # built-in group: every signed-in principal in the directory
 ```
 
 Resolution of the role of principal U on path P, given one permissions state:
@@ -61,8 +84,9 @@ Consequences of this rule:
   which closes a folder: only its own grants and those below it apply.
 - The permission files are content like any other. `D/.permissions` is readable by whoever may
   read `D`, and changing it requires `admin` on `D`. `.org/` is readable by whoever may read the
-  root folder. Repository admins are the principals granted `admin` in the root `.permissions`;
-  only they may change `.org/`.
+  root folder. Repository admins are the people granted `admin` in the root `.permissions`; only
+  they may change anything under `.org/`. A closed folder is closed to them too unless it grants
+  them access.
 
 `read` lets a principal clone and fetch a folder with its history. `write` lets them push changes
 to files in it. `admin` adds the right to change the folder's `.permissions`.
@@ -70,33 +94,23 @@ to files in it. `admin` adds the right to change the folder's `.permissions`.
 
 ## 3. Projecting a commit and a history
 
-### Visibility over time
+### 3.1 With rules that never change
 
-Rights change over history, so "readable" has to be defined per commit, not once for the whole
-history:
+Start with the simple case: the permission files never change over the history. A principal then
+has one readable set R, the same at every commit, and the projection is fully determined.
 
-- A path is visible in a commit of a facet if it is readable in that commit's permissions state
-  **and in every later state** up to the head the facet is built for.
-- A grant therefore makes a path visible from the granting commit onward. It never reveals what
-  the path contained before.
-- A revoke removes the path from the whole facet history, past included.
-- A file renamed from a readable path to a path the reader may not see takes its old path's
-  history with it: the old path must disappear from the earlier commits too.
-
-`→ P-01, P-03, P-35`
-
-### Filtering a tree
+Filtering one tree:
 
 ```text
-filter_tree(tree, prefix, visible):
+filter_tree(tree, prefix, R):
     entries = []
     for entry in tree, in Git's canonical order:
         path = prefix + entry.name
         if entry is a folder:
-            if visible covers path or something below it:
-                sub = filter_tree(entry.tree, path + "/", visible)
+            if R covers path or something below it:
+                sub = filter_tree(entry.tree, path + "/", R)
                 if sub is not empty: entries.append(entry with tree = sub)
-        else if visible(path):
+        else if R contains path:
             entries.append(entry)            # same blob hash, same mode
     if entries == tree.entries: return tree  # unchanged subtree keeps its hash
     return write_tree(entries)
@@ -104,19 +118,16 @@ filter_tree(tree, prefix, visible):
 
 File contents are never rewritten: a visible file keeps its blob hash, so the same file has the
 same hash in the source and in every facet that can read it. Empty folders vanish, as in Git
-itself. `→ P-07, P-11, P-31`
+itself. `→ P-07`
 
-### Rewriting the history
-
-The textbook projection walks the source commits from oldest to newest and keeps a map from
-source commit to facet commit.
+Rewriting the history: walk the source commits from oldest to newest and keep a map from source
+commit to facet commit.
 
 ```text
-project(source_commits_oldest_first, rules_history):
+project(source_commits_oldest_first, R):
     facet_of = {}                                    # source commit -> facet commit or none
     for c in source_commits_oldest_first:
-        visible = visible_paths_at(c, rules_history) # section "Visibility over time"
-        tree    = filter_tree(c.tree, "", visible)
+        tree    = filter_tree(c.tree, "", R)
         parents = dedupe([facet_of[p] for p in c.parents if facet_of[p] exists])  # → P-04
         if tree is empty and parents is empty:
             facet_of[c] = none                       # nothing visible yet
@@ -134,31 +145,60 @@ project(source_commits_oldest_first, rules_history):
 
 Each surviving commit keeps its author, committer, dates and message. A commit that changed
 only hidden paths disappears, message included. A commit that changed both visible and hidden
-paths survives, reduced to its visible changes. `→ P-01, P-02, P-04, P-05, P-06, P-10`
+paths survives, reduced to its visible changes. `→ P-02, P-04, P-05, P-06`
 
 The facet's branch head is `facet_of[source head]`. Running `project` twice on the same inputs
 must produce the same objects with the same hashes, and so must updating a facet commit by
 commit as the source grows. `→ P-05, P-36, P-37`
 
+### 3.2 What a change of rules must mean
+
+Rules do change, and each change is a commit. A path's visibility then depends on the commit, and
+the meaning of each change has to be fixed before anything is computed:
+
+- A path is visible in a commit of a facet if it is readable in that commit's permissions state
+  **and in every later state** up to the head the facet is built for.
+- A grant therefore makes a path visible from the granting commit onward. It never reveals what
+  the path contained before.
+- A revoke removes the path from the whole facet history, past included.
+- A grant after a revoke starts a new visible period: the content of the earlier period does not
+  come back.
+- An invalid rules state in history never widens visibility. `→ P-08`
+- Git records no renames, only trees. Whether a file moved from a visible path to a hidden one
+  takes its earlier history with it depends on what the design counts as the same file, and that
+  is a decision the design has to make. `→ P-03`
+
+### 3.3 Computing it over a history of rules
+
+With these meanings, the readable set is no longer one set R but a function of the commit: in
+`project`, `filter_tree(c.tree, "", R)` becomes a filter by what is visible at `c`. Computing that,
+for every commit of a long history, given every later change of rules, group membership and
+directory, is problem `P-01`, and the rest of the projection inherits its difficulty.
+`→ P-01, P-03, P-10, P-35`
+
 ## 4. One derived repository per facet
 
-Each distinct set of rights gets its own facet, stored as its own Git repository. To the client
-it is an ordinary repository: `git clone`, `git fetch`, `git log`, `git blame`, `git push` behave
+Each distinct set of rights gets its own facet: a derived repository, or sub-repo, that clients
+see as an ordinary repository. `git clone`, `git fetch`, `git log`, `git blame`, `git push` behave
 as usual. Commit identifiers differ from the source and from other facets, because trees differ.
+How facets are stored is not part of the concept, and each option brings its own problems.
+`→ P-11, P-31`
 
-Principals whose rights produce the same projection share one facet. In the example of the
-[README](README.md), Bob and Erin both read only `docs/`, so they clone the same repository and
-see the same identifiers. `→ P-10, P-11, P-32`
+Principals share one facet only if their projections are identical over the whole history, which
+requires identical rights at every commit, grant dates included: two people who read the same
+folders today, but were granted one of them at different commits, get different facets. In the
+example of the [README](README.md), Bob and Erin have always read only `docs/`, so they clone the
+same facet and see the same identifiers. `→ P-10, P-32`
 
 ## 5. Architecture
 
 ```text
-   people, agents, CI                 gateway                          storage
+   people, agents, CI                 gateway
   +--------------+  HTTPS   +--------------------------+      +-----------------------+
-  | git clone    | -------> | 1. authenticate          |      | facet repositories    |
+  | git clone    | -------> | 1. authenticate          |      | facets                |
   | git fetch    |          | 2. resolve identity in   | ---> |  {docs/}              |
   | git push     | <------- |    the directory         |      |  {docs/, hr/}         |
-  +--------------+          | 3. resolve rights        |      |  {docs/, finance/} …  |
+  +--------------+          | 3. resolve rights        |      |  {docs/, finance/} ...|
                             | 4. route to the facet    |      +----------+------------+
                             | 5. serve / check & replay|                 | derived from
                             +------------+-------------+                 |
@@ -174,12 +214,13 @@ see the same identifiers. `→ P-10, P-11, P-32`
   sign-in provider. `→ P-29`
 - **Gateway**: speaks the Git smart HTTP protocol. It authenticates, maps the sign-in identity
   to a directory entry, resolves rights from the rules at the source head, and serves or
-  receives on behalf of the caller. `→ P-11, P-12, P-14, P-33`
-- **Facet repositories**: derived state. They can be deleted and rebuilt from the source.
+  receives on behalf of the caller. It holds read and write access to the whole source.
+  `→ P-11, P-12, P-14, P-33, P-48`
+- **Facets**: derived state. They can be deleted and rebuilt from the source.
   `→ P-31, P-37, P-38`
-- **Source repository**: stays on the existing host. Pull requests, CI and admin access keep
-  working there. Changes made directly on the host are picked up like any other commit.
-  `→ P-22, P-40`
+- **Source repository**: stays on the existing host, with the host's own tools (pull requests,
+  CI, admin access), which show the whole repository. Changes made directly on the host are
+  picked up like any other commit. `→ P-22, P-40, P-46`
 
 ## 6. The read path
 
@@ -187,7 +228,7 @@ see the same identifiers. `→ P-10, P-11, P-32`
 on fetch(caller, branch):
     principal = directory_lookup(authenticate(caller))   → P-29
     H         = source.head(branch)                      → P-33
-    rules     = rules_at(H)                              → P-08
+    rules     = rules_at(H)                              → P-08, P-43
     facet     = facet_for(rights(principal, rules))      → P-10
     bring facet up to date with H and rules              → P-28, P-32, P-33
     serve facet with standard git upload-pack            → P-11, P-12, P-13
@@ -205,15 +246,17 @@ on push(caller, branch, old, new, pack):
     principal = directory_lookup(authenticate(caller))
     H         = source.head(branch)                      → P-18
     rules     = rules_at(H)                              # never the pushed commits' rules
-    require new descends from the caller's facet head    → P-22
+    require new descends from the caller's facet head    → P-22, P-25
+    require pack resolves without objects outside it and the caller's facet   → P-42
     for c in commits(old..new), oldest first:
-        require c has exactly one parent                 → P-25
         for path in changed_paths(c):
             require role(principal, path, rules) >= write   → P-20
-            if path is a permission file:
+            if path is under .org/:
+                require role(principal, root folder, rules) == admin
+            if path is a .permissions file:
                 require role(principal, folder(path), rules) == admin
+            if path is under .org/ or is a .permissions file:
                 require the resulting rules are valid    → P-26
-        require all changed paths of c have the same readers → P-21
     if any check failed: refuse everything, write nothing  → P-14
 
     base = H
@@ -221,11 +264,14 @@ on push(caller, branch, old, new, pack):
         tree = full_tree(base) with c's visible changes applied   → P-19
         base = write_commit(tree, parent = base,
                             author = c.author, committer = c.committer,
-                            message = c.message)
+                            message = c.message)         → P-02, P-21
     write base to the source branch                      → P-22, P-24
     update the caller's facet and every impacted facet   → P-23, P-32
     report the outcome to the client                     → P-24
 ```
+
+Files under `.org/` (the directory and the groups) are permission files: changing any of them
+requires `admin` on the root folder, because they affect every folder.
 
 The replay is what makes writes safe for hidden content. The client's tree lacks every path it
 cannot read; applying only its changes onto the full source tree keeps those paths intact.
@@ -240,42 +286,48 @@ A change of rules is an ordinary commit that edits `.org/` or a `.permissions` f
 on facets depends on its direction.
 
 | Change | Effect on the facet | Effect on existing clones |
-|---|---|---|
+| --- | --- | --- |
 | Grant: a principal gains read on a path | The path appears from the granting commit onward. Earlier commits are unchanged. | Fast-forward: `git pull` adds commits, nothing is rewritten. |
-| Revoke: a principal loses read on a path | The path disappears from the whole history. Every commit from the first one that touched it is rewritten. | Forced update: the client's branch is replaced. Content already received stays on the client's disk. |
-| Rename into a folder the reader cannot see | The old path's history disappears for that reader, as for a revoke. | Forced update. |
+| Revoke: a principal loses read on a path | The path disappears from the whole history. Every facet commit from the first one that contained the path is rewritten; earlier commits keep their identifiers. | Forced update: the client's branch is replaced. Content already received stays on the client's disk. |
+| Move into a folder the reader cannot see | Whether the old path's history disappears depends on what the design counts as the same file (P-03). If it does, as for a revoke. | As for a revoke, when history changes. |
 | Group membership change | Same as a grant or a revoke for each member concerned, all at once. | As above, per member. |
 | Principal removed from the directory | No facet is served to them any more. | Nothing new is received. |
 
-A grant after a revoke starts a new visible period: the content of the earlier period does not
-come back. `→ P-27, P-28, P-29, P-30, P-32`
+`→ P-27, P-28, P-29, P-30, P-32`
 
-## 9. Guarantees a correct implementation holds
+## 9. Guarantees a correct implementation must hold
+
+Each guarantee is a requirement for a given source head and a given history of rules. When the
+rules change, what a facet contains changes with them, as section 8 describes.
 
 1. **No object outside the facet.** A reader never receives a blob, tree or commit, a file or
    folder name, or a commit message that is not part of their facet, whatever they ask for and
-   however they ask. `→ P-01 to P-17`
+   however they ask. A write check can still reveal that a hidden name exists to someone who may
+   write in its folder (P-14); no content or name is sent. `→ P-01 to P-17, P-41, P-42`
 2. **Rules are read at the current head.** Every read and every write is decided on the rules
    of the source head it serves or writes on, never on cached or older rules, and never on rules
-   introduced by the commits being pushed. `→ P-18, P-28, P-33`
+   introduced by the commits being pushed. `→ P-18, P-28, P-33, P-44`
 3. **Writes never touch hidden content.** A push changes only paths the pusher may write, and
-   leaves every other path exactly as it is in the source. `→ P-19, P-20`
+   leaves every other path exactly as it is in the source. `→ P-19, P-20, P-42`
 4. **All or nothing.** A push is accepted whole or refused whole. `→ P-24, P-25`
 5. **Truthful outcome.** A push reported accepted is in the source; a push reported refused is
    not. When the outcome cannot be known, the client is told so. `→ P-24`
 6. **The source is the single source of truth.** Facets are derived. Any facet can be deleted
    and rebuilt from the source without changing what anyone may read. `→ P-36, P-37`
-7. **Determinism.** The same source history and the same rights produce the same facet commit
-   identifiers, whether built in one pass or commit by commit, today or after a rebuild.
+7. **Determinism.** For a given source history and a given history of rules, a facet has the
+   same commit identifiers whether built in one pass or commit by commit, today or after a
+   rebuild. A change to the projection itself breaks this, and P-39 is about that case.
    `→ P-05, P-37, P-39`
 8. **Grant is a fast-forward.** Gaining access never rewrites history a client already has.
    `→ P-27`
 9. **Revoke takes effect at the next operation.** After a commit that revokes access lands, no
-   later read serves the revoked content. `→ P-28, P-29`
+   later read serves the revoked content. `→ P-28, P-29, P-44`
 10. **Fail closed.** When the rules cannot be read, a facet cannot be computed, or its state
     cannot be verified, the gateway serves nothing rather than serving more.
     `→ P-08, P-35, P-36`
 
-Each guarantee is easy to state. [hard-problems.md](hard-problems.md) describes what it takes
-to hold each of them while the source moves, rules change, and many clients read and write at
-once.
+Together, guarantees 9 and 10 mean that when the Git host cannot be reached, the gateway must
+choose between refusing and risking a stale view (P-33).
+
+[hard-problems.md](hard-problems.md) describes what it takes to hold each of these while the
+source moves, rules change, and many clients read and write at once.

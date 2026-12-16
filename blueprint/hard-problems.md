@@ -1,9 +1,11 @@
 # Hard problems
 
 [how-it-works.md](how-it-works.md) gives the textbook version of each step. This page lists the
-problems that the textbook version leaves open. Each one is grounded in a property of Git or in a
-scenario that a real deployment meets. The page describes problems only: it gives no solution
-and recommends no approach.
+problems that the textbook version leaves open. Some follow from Git itself; others follow from
+requirements this design takes on, such as revokes that reach into history, a source that stays
+writable on its host, or fresh reads. The [closing section](#reducing-the-scope-what-each-shortcut-gives-up)
+says what relaxing each of those requirements removes and what it costs. The page describes
+problems only: it gives no solution and recommends no approach.
 
 Each problem has a stable identifier, tags, and three parts:
 
@@ -11,23 +13,28 @@ Each problem has a stable identifier, tags, and three parts:
 - **Why it is hard**: the requirements that pull against each other;
 - **If you get it wrong**: what users observe.
 
+A few problems end with **Questions your design must answer**, where the problem is easier to
+miss than to state.
+
 Tags: `confidentiality` (something leaks), `integrity` (history or content becomes wrong),
 `availability` (the service stops answering), `performance` (it answers too slowly),
 `usability` (users cannot work normally).
 
 Running example: the source repository contains `docs/` (readable by everyone), `hr/` (read and
 written by the HR group: Carol, Claire and Dave), `hr/salaries/` (a closed folder,
-`inherit: false`, readable by Carol only), `finance/` (administered by Alice) and
+`inherit: false`, read and administered by Carol only), `finance/` (administered by Alice) and
 `users/<name>/` (one private folder per person). Bob is an engineer who reads `docs/` only.
 
 Families:
 
 - [A. Projection correctness](#a-projection-correctness): P-01 to P-10
-- [B. Confidentiality at the storage and protocol level](#b-confidentiality-at-the-storage-and-protocol-level): P-11 to P-17
-- [C. The write path](#c-the-write-path): P-18 to P-25
-- [D. Permission changes over time](#d-permission-changes-over-time): P-26 to P-30
-- [E. Scale](#e-scale): P-31 to P-35
+- [B. Confidentiality at the storage and protocol level](#b-confidentiality-at-the-storage-and-protocol-level): P-11 to P-17, P-41
+- [C. The write path](#c-the-write-path): P-18 to P-25, P-42
+- [D. Permission changes over time](#d-permission-changes-over-time): P-26 to P-30, P-43
+- [E. Scale](#e-scale): P-31 to P-35, P-44, P-45
 - [F. Operations](#f-operations): P-36 to P-40
+- [G. Around the repository](#g-around-the-repository): P-46 to P-49
+- [Reducing the scope: what each shortcut gives up](#reducing-the-scope-what-each-shortcut-gives-up)
 - [Checklist](#checklist)
 
 ---
@@ -38,10 +45,10 @@ Families:
 
 Tags: `confidentiality`, `integrity`
 
-**Situation.** `hr/salaries/grid.md` has three versions. At commit G, Dave is added to the group
-that reads `hr/salaries/`. Dave clones. He must see the folder from G onward, in its state at G,
-and nothing of the two earlier versions: not their content, not the messages of commits that only
-touched that folder before G. Later, at commit R, Dave is removed; at commit G2 he is added back.
+**Situation.** `hr/salaries/grid.md` has three versions. At commit G, Dave is granted read on
+`hr/salaries/`. Dave clones. He must see the folder from G onward, in its state at G, and nothing
+of the two earlier versions: not their content, not the messages of commits that only touched
+that folder before G. Later, at commit R, Dave's grant is removed; at commit G2 it is given back.
 His facet must show the folder from G2 only, and a file written between R and G2 appears only in
 its state at G2.
 
@@ -62,19 +69,18 @@ commits between a revoke and a re-grant?
 
 Tags: `confidentiality`
 
-**Situation.** A repository admin commits "Salary review and new onboarding doc", touching
-`hr/salaries/grid.md` and `docs/onboarding.md`. Bob reads `docs/` only. The commit survives in
-his facet, reduced to the `docs/` change, with its original message. In another case, a commit
-was accepted when `docs/a.md` and `docs/b.md` had the same readers; later `docs/b.md` is moved
-into `hr/salaries/`. The old commit now mixes a visible path and a hidden one, and its message
-mentions both. Merge commits created on the Git host typically carry messages that name the
-merged branch and the pull request number.
+**Situation.** Carol commits, directly on the Git host, "Salary review and new onboarding doc",
+touching `hr/salaries/grid.md` and `docs/onboarding.md`. Bob reads `docs/` only. The commit
+survives in his facet, reduced to the `docs/` change, with its original message. In another case,
+a commit was accepted when `docs/a.md` and `docs/b.md` had the same readers; later `docs/b.md` is
+moved into `hr/salaries/`. The old commit now mixes a visible path and a hidden one, and its
+message mentions both. Merge commits created on the Git host typically carry messages that name
+the merged branch and the pull request number.
 
 **Why it is hard.** A commit has one message for all its paths. Dropping the commit loses a
 visible change; keeping it keeps the message. Rewriting messages breaks the identity of the
-commit for users who already have it, and cannot be done reliably on free text. Preventing mixed
-commits at write time does not cover commits made directly on the host, nor commits that become
-mixed after a later move or restriction.
+commit for users who already have it, and cannot be done reliably on free text. The same tension
+exists at write time (P-21).
 
 **If you get it wrong.** A hidden folder name, a person's name, or the subject of a confidential
 change is readable in `git log` by people who may not read the folder.
@@ -114,11 +120,9 @@ the Git host with a merge commit M. In Dave's facet, the folder must start at G.
 parents, and the second parent's line of history contains versions of the folder from before G.
 
 **Why it is hard.** A merge joins two lines of history whose commits were made under different
-permissions states. Projecting each parent independently can bring pre-grant or revoked content
-back through the side branch. Simplifying the parents (dropping those with no visible change,
-those that become duplicates, those that become ancestors of each other) changes the shape of the
-history and must still be deterministic. Rights over time are naturally defined along one line
-of history, while the content history is a graph.
+permission states. Projecting each parent independently can bring pre-grant or revoked content
+back through the side branch. Whatever shape the projected merge takes must be the same on every
+rebuild.
 
 **If you get it wrong.** Hidden or pre-grant content arrives through the second parent of a
 merge; or the facet history takes a different shape on each rebuild; or a merge on the host makes
@@ -128,8 +132,8 @@ a facet impossible to serve.
 
 Tags: `integrity`, `usability`, `availability`
 
-**Situation.** Bob's facet is built incrementally as commits arrive. One night the facet store is
-lost and rebuilt from the source in one pass. If a single byte differs in one rebuilt commit, its
+**Situation.** Bob's facet is built incrementally as commits arrive. One night the facets are lost
+and rebuilt from the source in one pass. If a single byte differs in one rebuilt commit, its
 identifier differs, and so does the identifier of every commit after it. Bob's next `git fetch`
 reports a forced update; his local commits no longer apply; every clone of that facet breaks
 the same way.
@@ -191,6 +195,8 @@ carries an invalid file.
 or "invalid rules" as "no restriction" leaks; treating it as "nothing readable" can cut history
 for everyone or make the whole repository unavailable. An invalid state at the head affects every
 read and every write at once, and the people able to fix it must still be able to see why.
+Validating changes before they land (P-26) does not cover states already in history or written
+outside the gateway.
 
 **If you get it wrong.** History from before the adoption is served to everyone; or one bad file
 takes the repository offline with no way for its admins to find the cause; or the service
@@ -201,9 +207,9 @@ silently falls back to older rules.
 Tags: `confidentiality`
 
 **Situation.** `hr/salaries/.permissions` lists who reads the salary folder. Claire, who reads
-`hr/` but not `hr/salaries/`, must not see that file. `.org/users.yaml` lists every person and
-service account; `.org/groups/` lists group members. To compute Claire's facet, the system must
-read all of these files, including those Claire may not see.
+`hr/` but not `hr/salaries/`, must not see that file. `.org/identities.yaml` lists every person
+and service account; `.org/groups/` lists group members. To compute Claire's facet, the system
+must read all of these files, including those Claire may not see.
 
 **Why it is hard.** The projection reads the full rules to decide what each reader sees, and the
 rule files are themselves filtered by the rules they define. Group files and the directory are
@@ -217,11 +223,11 @@ closed folder exists, or the full membership of the company directory.
 
 Tags: `confidentiality`, `performance`
 
-**Situation.** Bob and Eve both read exactly `docs/` today. Eve was granted `docs/` at commit G;
+**Situation.** Bob and Erin both read exactly `docs/` today. Erin was granted `docs/` at commit G;
 Bob has always read it. Their current rules look identical, but their facets differ before G.
 Conversely, two rule sets that are written differently (a direct grant and a group grant) can
-give exactly the same visible history. Later, Eve's sign-in account is reassigned to another
-person whose rights happen to be identical.
+give exactly the same visible history. Later, Erin's sign-in account is reassigned to another
+person whose rights happen to be identical (P-29).
 
 **Why it is hard.** Sharing a facet between principals saves work and storage only if their
 visible histories are identical over the whole history, not only at the head. Comparing the
@@ -230,27 +236,41 @@ mix up who a principal is.
 
 **If you get it wrong.** Two principals with different histories of rights share a facet and one
 of them sees the other's earlier period; or every principal gets a separate facet and work
-multiplies with headcount.
+multiplies with headcount (P-32).
 
 ---
 
 ## B. Confidentiality at the storage and protocol level
 
-### P-11 · Shared object storage opens a path to hidden objects
+### P-11 · Where hidden objects live, and what can reach them
 
-Tags: `confidentiality`
+Tags: `confidentiality`, `performance`
 
 **Situation.** Bob knows the hash of an old version of `hr/salaries/grid.md`, read from a log
-line, a screenshot or a former role. He runs `git fetch origin <hash>`. He also tries the hash of
-a source commit, the hash of a commit that is an ancestor of his facet head but not its tip, an
-abbreviated hash, and a request that asks for several objects at once.
+line, a screenshot or a former role. He runs `git fetch origin <hash>`, or builds the request by
+hand. He also tries the hash of a source commit, of a tree, of a commit that is an ancestor of
+his facet head but not its tip, an abbreviated hash, and a request that asks for several objects
+at once.
 
-**Why it is hard.** Storing a separate full copy of every object per facet multiplies storage by
-the number of facets. Any scheme that shares objects between repositories places hidden objects
-where the serving process can reach them. Git servers can be configured to accept requests for
-objects that no advertised branch points to, and some features need that. A request is refused
-only if every layer that can read the shared storage refuses it, including after upgrades and
-configuration changes.
+**Why it is hard.** Git itself says that its transfer protocols are not an access control. The
+SECURITY section of [gitnamespaces(7)](https://git-scm.com/docs/gitnamespaces#_security),
+repeated in the manuals of `git fetch` and `git push`, states: "The fetch and push protocols are
+not designed to prevent one side from stealing data from the other repository that was not
+intended to be shared." Whether a stock Git server refuses a request for an object that no
+advertised branch points to depends on the protocol version, the transport and the type of
+object, not only on its configuration. A stock `git` client may refuse to send such a request,
+but that is a client-side check: a hand-built request skips it. Every storage option has its own
+problem:
+
+- **A full copy per facet**: hidden objects are absent from what is served, but each file
+  version is stored once per facet that can see it, and the number of facets grows (P-31,
+  P-32).
+- **Objects shared between the source and the facets**: each object is stored once, but hidden
+  objects sit where the serving process can reach them, and a request is refused only if every
+  layer that can read the shared store refuses it, including after upgrades and configuration
+  changes (P-39).
+- **Computing the facet on demand**: nothing derived is stored, but every request reads the full
+  source, so the process that answers Bob holds every hidden object while it answers.
 
 **If you get it wrong.** A reader downloads a hidden object by its hash. Nothing in the normal
 use of Git shows the leak.
@@ -269,13 +289,15 @@ answers which of them it shares.
 
 **Why it is hard.** Each feature changes which objects are sent and how they are named in the
 request. A partial clone legitimately asks for objects by hash, the kind of request that P-11
-must refuse for hidden objects. Git has more than one protocol version, each with its own
-capabilities. Refusing these features breaks common tools; accepting them widens what a request
-can express.
+must refuse for hidden objects. The negotiation answers from the objects the server process can
+reach: a stock Git server acknowledges a hidden commit that the client claims to have, and does
+not acknowledge an unknown one, so the answer tells the client whether a hidden object exists.
+Git has more than one protocol version, each with its own capabilities. Refusing these features
+breaks common tools; accepting them widens what a request can express.
 
-**If you get it wrong.** A filtered or shallow request returns hidden objects; or the
-negotiation reveals whether the server stores a given object; or common agent tooling fails
-because a feature is refused.
+**If you get it wrong.** A filtered or shallow request returns hidden objects; the negotiation
+confirms that a hidden object exists; or common agent tooling fails because a feature is
+refused.
 
 **Questions your design must answer.** Does any answer of your server depend on objects outside
 the caller's facet?
@@ -290,9 +312,9 @@ tags, a default branch pointer, and references created by the Git host for pull 
 
 **Why it is hard.** Reference names are not inside any folder, so folder rules do not cover them.
 A branch exists for everyone who can read any of its content, but its name was chosen by one
-author. Each branch has its own head and therefore its own rules, which can differ from the
-default branch. A branch that contains nothing visible for a reader must disappear without the
-reader being able to tell it exists.
+author. A branch that contains nothing visible for a reader must disappear without the reader
+being able to tell it exists, including when the reader tries to create a branch of the same
+name. Which rules apply on each branch is P-43.
 
 **If you get it wrong.** A branch name discloses a confidential project; a tag or host-created
 reference points to unfiltered history; a reader learns that a hidden branch exists.
@@ -337,8 +359,8 @@ clone does not contain; search results reveal hidden content.
 
 Tags: `confidentiality`
 
-**Situation.** Alice and Bob share a facet on `main`, but Alice can also see a feature branch.
-A response prepared for Alice is reused for Bob. Separately, a corporate proxy between the
+**Situation.** Alice and Bob have identical rights on `main`, but only Alice can read a feature
+branch. A response prepared for Alice is reused for Bob. Separately, a corporate proxy between the
 client and the gateway caches HTTP responses.
 
 **Why it is hard.** Caching is the main lever for performance, and any cache keyed on less than
@@ -361,6 +383,24 @@ them through to the client or the logs leaks them.
 
 **If you get it wrong.** Hidden paths, group names or rules appear in client output or in logs
 read by people outside the folder.
+
+### P-41 · Isolation between repositories and tenants
+
+Tags: `confidentiality`, `integrity`
+
+**Situation.** One gateway serves several repositories, possibly for several companies (tenants).
+Two companies each have a person named `alice` and a folder `hr/`. A client requests a repository
+path containing `..`, an encoded slash, or a name that differs from another repository's only by
+case. Another client probes repository names to learn which companies use the service.
+
+**Why it is hard.** Every piece of per-repository state (paths on disk, locks, caches, facets,
+mappings, the directory of identities) has to be keyed by repository, and a single shared key
+mixes two companies' data. Names in one repository's directory say nothing about the same names in
+another. An unknown repository and a forbidden one must be indistinguishable, so the answer to an
+unauthenticated or unauthorized caller cannot depend on whether the repository exists.
+
+**If you get it wrong.** A user of one repository is served a facet of another; a lock or cache
+entry crosses repositories; repository names, and so customers, can be enumerated.
 
 ---
 
@@ -426,11 +466,10 @@ Tags: `confidentiality`, `usability`
 moves `hr/notes.md` into `hr/salaries/` and edits it in the same commit; Carol moves two files
 into two folders with different readers in one commit.
 
-**Why it is hard.** Preventing this at write time means comparing the readers of every path in a
-commit, in the permissions state the commit produces, and refusing commits that mix audiences.
-Refusals must not reveal readers of paths the pusher cannot see (P-14). Moves are a special case:
-a move changes two paths with different readers by nature. Users have to understand and follow
-the rule.
+**Why it is hard.** A commit carries one message for all its paths, and the pusher cannot see who
+reads the other paths. Any check at write time has to compare audiences the pusher may not see
+without telling them (P-14), and a move changes two paths with different readers by nature. The
+same message problem exists for commits already in history or made on the host (P-02).
 
 **If you get it wrong.** Confidential context leaks through messages; or ordinary commits are
 refused with no clear way to fix them.
@@ -480,8 +519,9 @@ Bob's client is waiting for a status.
 
 **Why it is hard.** A write to a remote system can succeed while its acknowledgement is lost.
 Reporting failure for a write that landed leads users to push again; reporting success for a
-write that did not land loses work. Reading the result back takes time, the head may already
-have moved past the commit, and the client connection may close while the gateway waits.
+write that did not land loses work. Any later check of what happened is itself a remote call
+that can fail, and the branch may already have moved past the commit. The client connection may
+close while the gateway waits.
 
 **If you get it wrong.** A push is reported refused although it is in the source, or reported
 accepted although it is not; duplicate commits appear after retries.
@@ -490,18 +530,38 @@ accepted although it is not; duplicate commits appear after retries.
 
 Tags: `integrity`, `confidentiality`
 
-**Situation.** Bob runs `git pull` without `--rebase`, which creates a merge commit, then pushes.
-Another user force-pushes after amending a commit. An agent pushes a new branch, deletes one, or
-pushes a tag. A client sends push options (`git push -o …`) that the Git host interprets.
+**Situation.** Bob runs `git pull --no-rebase` on a diverged branch, which creates a merge
+commit, then pushes. Another user force-pushes after amending a commit. An agent pushes a new
+branch, deletes one, or pushes a tag. A client sends push options (`git push -o …`) that the Git
+host interprets.
 
 **Why it is hard.** A merge pushed from a facet joins histories whose hidden parts the client
 never saw, and can splice content from before a grant (P-04). A force push from a facet rewrites
 commits that also carry hidden changes. Branch creation needs a base that the creator can see.
 Every operation the gateway forwards with its own credentials inherits the gateway's power over
-the source.
+the source (P-48).
 
 **If you get it wrong.** A force push erases hidden commits; a merge brings back revoked
 content; an option forwarded to the host bypasses the checks.
+
+### P-42 · Pushes that reference hidden objects by hash
+
+Tags: `confidentiality`
+
+**Situation.** Claire read `hr/salaries/grid.md` during a former role and knows the hash of one
+of its versions. She pushes a commit whose tree contains a new file `hr/copy.md` with that hash,
+without sending the content. In another push, she sends a thin pack, the compact form Git uses to
+send only differences: a new file `hr/notes.md` is sent as a delta, a list of changes against a
+base object the receiver is assumed to have, and the base she names is the hidden version.
+
+**Why it is hard.** A Git server receiving a push resolves missing objects and delta bases
+against everything it stores, and its usual completeness check passes if the object is there.
+The content never travelled from the client, so a check of what the client sent sees nothing
+wrong. The gitnamespaces(7) security note cited in P-11 describes this attack. Even a refusal
+can confirm that the hash exists (P-14).
+
+**If you get it wrong.** Hidden content is copied under a visible path by someone who only knew
+its hash, and every reader of that path receives it.
 
 ---
 
@@ -545,35 +605,39 @@ pre-grant history.
 
 Tags: `confidentiality`, `availability`, `performance`
 
-**Situation.** At 10:00, an admin removes Carol from the group that reads `hr/salaries/`, by a
-commit pushed directly on the Git host. At 10:00 and a few seconds, Carol runs `git fetch`. Her
-facet on the gateway still contains the folder. Separately, a folder readable by everyone is
-closed: every facet that read it has to be rewritten.
+**Situation.** Dave was granted read on `hr/salaries/` (P-01). At 10:00, Carol, who administers
+the folder, removes Dave's grant by a commit pushed directly on the Git host. At 10:00 and a few
+seconds, Dave runs `git fetch`. His facet on the gateway still contains the folder. Separately, a
+folder readable by everyone is closed: every facet that read it has to be rewritten.
 
-**Why it is hard.** A revoke rewrites the whole history of every affected facet. Until the new
-facet exists, the old one must not be served, and the new one may take time to compute. The
-change may arrive from the host without notice. A facet that becomes empty must be served as
-empty, never replaced by its previous state.
+**Why it is hard.** A revoke rewrites the history of every affected facet. Until the new facet
+exists, the old one must not be served, and the new one may take time to compute. The change may
+arrive from the host without notice, so the gateway has to know the current head before each read
+(P-33). A facet that becomes empty must be served as empty, never replaced by its previous state.
 
 **If you get it wrong.** A revoked person keeps fetching new content of the folder; or every
 revoke makes the repository unavailable for everyone it touches while facets are recomputed.
 
-### P-29 · Identity changes: removal, reassignment, service accounts
+### P-29 · Identity changes: removal, reassignment, pending entries, service accounts
 
 Tags: `confidentiality`, `usability`
 
-**Situation.** Eve leaves the company and is removed from `.org/users.yaml`. Her email address is
-later reassigned to a new hire. An AI agent runs under a service account whose token was issued
-before a revoke and has not expired. A person who owns several agents changes team.
+**Situation.** Erin leaves the company and is removed from `.org/identities.yaml`. Her email
+address is later reassigned to a new hire. A directory entry for a newcomer names only an email
+address, so the first person who signs in with that verified address is bound to the entry and
+its rights. An AI agent runs under a service account whose token was issued before a revoke and
+has not expired. A person who owns several agents changes team.
 
 **Why it is hard.** The gateway receives a sign-in token and must map it to a directory entry at
 the current head, on every operation. Email addresses get reused; stable identifiers from the
-sign-in provider differ per provider. Tokens already issued remain valid until they expire unless
+sign-in provider differ per provider. An entry waiting for its first sign-in trusts whoever
+controls the address at that moment. Tokens already issued remain valid until they expire unless
 something checks the directory again. Group changes alter the rights of many principals in one
-commit.
+commit. A facet shared between principals must never let one identity inherit another's (P-10).
 
-**If you get it wrong.** A new account inherits a former employee's access; a removed principal
-keeps reading until its token expires; a reassigned identity reuses another person's facet.
+**If you get it wrong.** A new account inherits a former employee's access; a pending entry is
+claimed by the wrong person; a removed principal keeps reading until its token expires; a
+reassigned identity reuses another person's facet.
 
 ### P-30 · Users and agents must survive a rewritten history
 
@@ -586,13 +650,33 @@ every object of the old history.
 
 **Why it is hard.** Rewriting is the only way to remove content from a facet's history, and Git
 clients treat a rewrite as a conflict. Local work has to be moved onto the new history, and work
-on now-hidden files cannot be pushed. A rewritten history shares no commit with the old one, so
-the next fetch transfers about as much as a fresh clone. Content already received cannot be
-erased from a client by the server; it stays until the user expires their reflog and runs garbage
-collection.
+on now-hidden files cannot be pushed. A rewrite replaces every commit from the start of the
+revoked period; depending on how far back that is, the next fetch can approach the size of a
+fresh clone. Content already received cannot be erased from a client by the server; it stays
+until the user expires their reflog and runs garbage collection.
 
 **If you get it wrong.** Users lose local work, agents get stuck on fetch errors, or people
 believe that revoked content was removed from their machines when it was not.
+
+### P-43 · Rules that differ between branches
+
+Tags: `confidentiality`, `integrity`
+
+**Situation.** The rules are files in the repository, so every branch carries its own. Carol
+creates a branch `reorg` from `main`. On `main`, Dave's grant on `hr/salaries/` is then removed,
+and Erin is removed from the directory; on `reorg`, neither change exists. Later, `reorg` is
+merged into `main`, bringing its own version of the rules with it.
+
+**Why it is hard.** If each branch is decided by the rules at its own head, a revoke on `main`
+does not revoke anything on a branch that still grants the access, and removing someone from the
+directory on `main` does not remove them from older branches. If one branch's rules decide for
+all, a branch cannot carry the rule change it proposes. The same source commit, shared by two
+branches, can be projected differently on each, so a reader's facet branches can stop sharing
+history, and merging or rebasing between them fails. Merging a branch changes the rules of the
+target branch, which is a write to permission files (P-18, P-26).
+
+**If you get it wrong.** A revoke on `main` leaves the access open on another branch; a reader's
+two branches have no common history; a merge applies rule changes nobody reviewed as such.
 
 ---
 
@@ -608,10 +692,11 @@ commit forces a facet to be recomputed from the start.
 
 **Why it is hard.** A first projection walks the whole history and builds new trees and commits
 for every commit with a visible change. A clone then has to pack and send the facet's objects;
-for large facets, producing and transferring the pack takes longer than filtering. Storing each
-facet as a full copy multiplies the storage of the source by the number of facets; sharing
-storage brings back P-11. Git servers rely on per-repository data structures and object layouts
-to answer clones quickly, and each facet is a separate repository.
+for large facets, producing and transferring the pack takes longer than filtering. Each storage
+option of P-11 has a cost here: a full copy per facet stores each file version once per facet
+that can see it; shared objects keep one copy but bring back P-11; computing on demand repeats the
+filtering on every request. Git servers rely on per-repository data structures and object layouts
+to answer clones quickly, and each facet is served as a separate repository.
 
 **If you get it wrong.** The first clone of a facet, or the first fetch after a revoke, takes
 long enough that clients time out; storage grows with the number of facets.
@@ -621,15 +706,17 @@ long enough that clients time out; storage grows with the number of facets.
 Tags: `performance`, `availability`
 
 **Situation.** The company has many teams, many personal folders and many agents with narrow
-grants, so the number of distinct facets is large. Someone commits to `docs/`, which everyone
-reads: every facet changes. Someone adds a person to a group: every facet of that group's members
-changes. Someone closes a folder that everyone could read: every facet is rewritten.
+grants. Each person and each agent was granted their folders at different commits. Someone commits
+to `docs/`, which everyone reads: every facet changes. Someone adds a person to a group: every
+facet of that group's members changes. Someone closes a folder that everyone could read: every
+facet is rewritten.
 
-**Why it is hard.** The cost of a commit is not proportional to its size but to the number of
-facets that can see it. Updating every impacted facet when the commit lands makes writes slower
-as the company grows; leaving facets behind moves the cost and the correctness risk to the next
-read. Unaffected facets must cost nothing, which requires knowing which facets a change touches
-without computing them.
+**Why it is hard.** Two people share a facet only if their rights were identical over the whole
+visible history, grant timing included (P-10). Every individually timed grant therefore tends to
+create a new facet, and the number of facets drifts towards one per person or agent. The work for
+each source commit grows with the number of facets that can see it, and someone waits for it:
+the pusher, if facets are updated when the commit lands, or the next reader of each facet, if they
+are updated later.
 
 **If you get it wrong.** Pushes to shared folders get slower with every new facet; or the first
 reader after each commit waits; or a common change saturates the service.
@@ -645,9 +732,8 @@ change notifications that can be late or lost.
 
 **Why it is hard.** Confirming the current head and rules costs a round trip to the host on every
 operation. Skipping it serves stale and possibly revoked content; doing it naively makes every
-no-op fetch slow and multiplies load on the host. Notifications from the host are hints, not
-proof. When the host is unreachable, the gateway has to choose between serving possibly stale
-data and refusing.
+no-op fetch slow and multiplies load on the host. When the host is unreachable, the gateway has
+to choose between serving possibly stale data and refusing.
 
 **If you get it wrong.** Revoked content is served after a revoke; or no-op fetches are slow; or
 the host throttles the repository; or an outage of the host becomes an outage of every facet.
@@ -659,11 +745,11 @@ Tags: `performance`, `availability`, `usability`
 **Situation.** At 9:00, many coding agents start their tasks, clone their facets, and push their
 results at roughly the same time, mostly to `main`. Each push that fails is retried.
 
-**Why it is hard.** Pushes to one branch are serialized at the source: each is checked and
-replayed against the head left by the previous one. A slow push holds others in line; a queue
-that refuses work generates retries that cost as much as the work. Refusing must be cheaper than
-accepting, or refusals alone saturate the service. Long operations hit idle timeouts in proxies
-and load balancers if nothing is sent. Reads must keep working while writes queue.
+**Why it is hard.** Two pushes to the same branch cannot both be replayed on the same head. A slow
+push holds others in line; a queue that refuses work generates retries that cost as much as the
+work. Refusing must be cheaper than accepting, or refusals alone saturate the service. Long
+operations hit idle timeouts in proxies and load balancers if nothing is sent. Reads must keep
+working while writes wait.
 
 **If you get it wrong.** Pushes take minutes; a burst makes the whole service unavailable,
 health checks included; connections are cut mid-push and the outcome is unknown (P-24).
@@ -673,17 +759,49 @@ health checks included; connections are cut mid-push and the outcome is unknown 
 Tags: `performance`, `availability`, `confidentiality`
 
 **Situation.** The repository gains commits every day. Each grant adds a new period to someone's
-visibility, each exact rename into a closed folder adds a mask on an old path, and rename
-detection needs to look back through history. After a year, one principal has received rights on
-many folders at many different commits.
+visibility, each move into a closed folder can add a mask on an old path, and finding moves
+requires looking back through history. After a year, one principal has received rights on many
+folders at many different commits.
 
-**Why it is hard.** Work that depends on history length (rename detection, rules history, a
-revoke's rewrite) grows without bound. Every bound you put on that work is a point where the
-system must stop, and stopping must fail closed, never by serving a wider view or ignoring an old
-rule.
+**Why it is hard.** Work that depends on history length (finding moves, rules history, a revoke's
+rewrite) grows without bound. Every bound you put on that work is a point where the system must
+stop, and stopping must fail closed, never by serving a wider view or ignoring an old rule.
 
 **If you get it wrong.** Operations get slower month after month; or a limit is reached and the
 system either stops serving a repository or silently drops a restriction.
+
+### P-44 · Several machines serving reads
+
+Tags: `confidentiality`, `availability`
+
+**Situation.** To serve more readers, facets are copied to several machines that answer fetches.
+Dave's grant on `hr/salaries/` is removed (P-28). The machine that computes facets rebuilds Dave's
+facet; a read copy that has not yet received the update answers Dave's next fetch.
+
+**Why it is hard.** Copies lag behind the machine that computes facets, by an amount that varies
+with load and network. Before serving, each copy has to know whether its state is current for the
+source head and the rules, without asking for everything again, and fail closed when it cannot
+tell. Caches (P-16) exist on each machine. Pushes must still go through one place per branch
+(P-34).
+
+**If you get it wrong.** A lagging copy serves a revoked view; or readers alternate between two
+states of their facet and see forced updates back and forth.
+
+### P-45 · Abuse before authorization
+
+Tags: `availability`, `performance`
+
+**Situation.** A caller with no write right anywhere sends a push of several gigabytes. Another
+sends a small compressed body that expands to a huge one, or a pack whose objects are chains of
+deltas against each other. Another opens many pushes and never finishes sending them.
+
+**Why it is hard.** Path-level write rights are known only after the pack is read and decoded,
+so the gateway has to accept bytes before it can decide anything. Limits must apply before
+reading, at each decoding step, and per caller, without refusing legitimate large pushes and
+without each refusal costing as much as the work (P-34).
+
+**If you get it wrong.** Callers who may not write exhaust disk, memory or processing time, and
+the service stops answering everyone.
 
 ---
 
@@ -693,15 +811,12 @@ system either stops serving a repository or silently drops a restriction.
 
 Tags: `integrity`, `confidentiality`, `availability`
 
-**Situation.** The gateway is updating Bob's facet after a push: it has written new objects and
-is moving the facet's branch, along with whatever records which source commit the facet
-reflects. The process is killed. On restart, the facet branch may point to the new commit while
-the record says the old one, or the reverse.
+**Situation.** The gateway is updating Bob's facet after a push and has written part of the new
+state. The process is killed.
 
-**Why it is hard.** A facet update involves several pieces of state that must change together.
-Git updates each reference atomically, but a set of related changes is only consistent if the
-design makes it so. After a crash, the system must detect inconsistent facets before serving
-them, without trusting the state it is checking.
+**Why it is hard.** A facet update changes several pieces of state. After a crash, the system
+must tell a complete facet from a partial one before serving it, without trusting the state it is
+checking.
 
 **If you get it wrong.** A facet is served in a state that matches neither the old rules nor the
 new; a crash after a revoke leaves the old facet in service.
@@ -714,7 +829,7 @@ Tags: `availability`, `integrity`
 every facet must be recomputed. A backup of the facets exists, from last night.
 
 **Why it is hard.** Facets are derived state, so they can be rebuilt, but a rebuild must give the
-same identifiers (P-05), take long enough to matter at scale (P-31, P-32), and must not serve
+same identifiers (P-05), takes long enough at scale to matter (P-31, P-32), and must not serve
 anything until each facet is verified. A restored backup reflects old rules; it cannot be trusted
 until checked against the current source and rules.
 
@@ -741,9 +856,9 @@ up.
 
 Tags: `integrity`, `usability`, `availability`
 
-**Situation.** A new version of the projection fixes a corner case in rename handling. Deploying
-it changes the projection of some commits. The Git version on the server is upgraded too, with
-new defaults.
+**Situation.** A new version of the projection fixes a corner case in the handling of moves.
+Deploying it changes the projection of some commits. The Git version on the server is upgraded
+too, with new defaults.
 
 **Why it is hard.** Any change to the projection that alters even one facet commit changes the
 identifiers of every later commit in that facet (P-05). Correctness fixes and stable identifiers
@@ -771,10 +886,138 @@ access review; a direct write on the host bypasses every check described in this
 
 ---
 
+## G. Around the repository
+
+### P-46 · Review, CI and search for people who see only a facet
+
+Tags: `usability`, `confidentiality`
+
+**Situation.** Bob, who reads `docs/` only, wants his change reviewed before it lands, and wants
+the documentation build to run on it. Pull requests, review comments, CI runs and their logs, and
+code search all live on the Git host, which shows the whole repository to anyone it lets in.
+
+**Why it is hard.** Host features are granted per repository: giving Bob a host account on the
+source to open a pull request gives him every folder. A review flow on the facet side needs
+branches (P-13, P-43), a place for comments that only the right people see, and a merge, which is
+a push that is not a fast-forward (P-25). A reviewer with wider rights can quote hidden content in
+a comment the author reads. CI that builds a facet change runs with some identity's rights and
+prints logs; whoever reads the logs reads what that identity could read.
+
+**If you get it wrong.** People who see only a facet cannot get review or CI and push straight to
+the shared branch; or review happens on the host and every participant needs full access, which
+defeats the facets; or CI logs and review comments leak hidden content.
+
+### P-47 · Large files stored outside Git
+
+Tags: `confidentiality`, `availability`
+
+**Situation.** The repository uses Git LFS (Large File Storage): large files are replaced in the
+repository by small pointer files holding the hash of the real content, which lives in a separate
+store reached through a separate API. `hr/salaries/scans.pdf` is such a file. Bob's facet has no
+pointer to it, but Bob may know its hash.
+
+**Why it is hard.** The projection filters pointers like any file, but the store holds the content
+and has its own authorization, usually per repository. Serving the store through facets means
+deciding, for each hash, whether one of the caller's visible pointers names it, at the current
+head and with the same history rules. A pointer pushed into a visible folder with a hidden file's
+hash is the same attack as P-42. Refusing large file storage altogether breaks repositories that
+already use it.
+
+**If you get it wrong.** Large files are unavailable to facet users; or the store serves hidden
+content to anyone who knows its hash.
+
+### P-48 · The gateway's own access
+
+Tags: `confidentiality`, `integrity`
+
+**Situation.** To project every facet and replay every push, the gateway reads and writes the
+whole source repository with its own credential. If the host is configured so that only the
+gateway may write, that credential is also the one that passes those host rules.
+
+**Why it is hard.** A bug or a compromise in the gateway reaches every folder of every repository
+it serves, for reading and for writing. The credential has to be stored, rotated and scoped as
+narrowly as the host allows, which is per repository (see the README's alternatives). Whoever
+operates the gateway, an internal team or a hosted provider, holds that access, and the people
+reading facets have to trust them with all of it.
+
+**If you get it wrong.** One leaked credential or one gateway flaw exposes everything the facets
+were meant to separate, or lets someone write anywhere in the source.
+
+### P-49 · Adopting on an existing repository
+
+Tags: `confidentiality`, `usability`
+
+**Situation.** A repository has been used for years with host permissions: everyone with access
+has cloned all of it. It adopts folder permissions today, and `hr/salaries/` becomes closed.
+Earlier history contains an API key committed by mistake.
+
+**Why it is hard.** Everything cloned before adoption stays where it is: on laptops, in forks, in
+CI caches, in backups. Closing a folder only controls what is served from now on. History from
+before the first rules has no permissions state (P-08). A secret in history is exposed to everyone
+who cloned it, whatever the facets later show, and only rotating it removes the risk.
+
+**If you get it wrong.** People believe a folder became private although everyone cloned it last
+month; secrets in old history are treated as protected.
+
+---
+
+## Reducing the scope: what each shortcut gives up
+
+Many problems above follow from requirements this design takes on, not from Git. A smaller design
+can relax some of them. For each requirement, this section says which problems relaxing it
+removes or shrinks, and what it costs. It recommends neither choice.
+
+**Revokes that reach into history, or revokes that only apply forward.** If a revoke only removes
+the folder in a new commit, no history is rewritten: P-30 disappears and P-28, P-32 and P-37 shrink
+to adding a commit. The cost: the server keeps serving every earlier version of the folder to the
+revoked people, on every fresh clone, and their facet never converges with the facet of people
+who never had access, so facets multiply (P-10, P-32).
+
+**Grants that leave history untouched, or grants that reveal the folder's whole past.** If a
+grant reveals everything the folder ever contained, visibility depends only on current rights:
+P-01 shrinks to revokes, and facets can be shared by current rights (P-10, P-32). The cost: a
+grant exposes content written when the folder was meant to be private, and becomes a rewrite of
+the grantee's history, so P-27 is lost and P-30 applies to grants too.
+
+**A source that stays writable on its host, or the gateway as the only writer.** If only the
+gateway may write, out-of-band changes disappear: P-22 loses its outside writers, P-26 its
+unchecked edits, P-28 its unannounced revokes, P-33 its need to watch the host, and P-02 and P-04
+their host-made merges. The cost: merge buttons, bots, CI jobs that commit, and admin fixes on the
+host stop working or must go through the gateway; the host must enforce the rule, its admins can
+still lift it, and the gateway's credential becomes the only one that passes it (P-40, P-48).
+
+**Ordinary histories, or linear history only.** If merge commits are refused, P-04 disappears and
+P-25 and P-43 shrink. The cost: clients configured to merge on `git pull` and host merge buttons
+that create merge commits produce pushes or source commits that must be refused or rewritten;
+users rebase, and branch structure is lost.
+
+**Shared storage, or one full copy per facet.** If each facet has its own complete copy, hidden
+objects are absent from what each facet serves: the storage part of P-11 and of P-42 disappears.
+The cost: storage and transfer grow with the visible content times the number of facets, and the
+number of facets grows as described in P-32; maintenance multiplies too (P-38).
+
+**Fresh reads, or periodic synchronisation.** If facets are refreshed on a schedule, the round
+trip of P-33 disappears and P-34 and P-44 shrink. The cost: a revoked reader keeps access until
+the next synchronisation and rebuild, so guarantee 9 of
+[how-it-works.md](how-it-works.md#9-guarantees-a-correct-implementation-must-hold) no longer holds,
+and pushes decided on stale rules bring back P-18.
+
+**A synchronous push, or a queue or a bot.** If `git push` only drops the change in a queue that a
+separate process applies later, P-24 leaves the client connection and P-34 stops holding
+connections open. The cost: an agent cannot tell from `git push` whether its change landed or was
+refused, and has to look elsewhere; its local branch differs from its facet until the change is
+processed (P-23).
+
+**Several branches, or one.** If only one branch is served, P-43 disappears and P-13 and P-16
+shrink. The cost: no feature branches through the gateway, so branch-based review and agents
+working on their own branches are unavailable (P-46).
+
+---
+
 ## Checklist
 
 | ID | Title | Failure class |
-|---|---|---|
+| --- | --- | --- |
 | P-01 | Visibility is a property of the whole history | Leak of pre-grant or revoked content |
 | P-02 | Commit messages and metadata cross folder boundaries | Leak through messages |
 | P-03 | Renames carry history across a boundary | Leak of moved files' history; wrong history |
@@ -785,13 +1028,14 @@ access review; a direct write on the host bypasses every check described in this
 | P-08 | Invalid or missing rules in history and at the head | Leak or repository outage |
 | P-09 | The rules are content too | Leak of who has access |
 | P-10 | When are two sets of rights the same facet? | Leak between principals; cost multiplied |
-| P-11 | Shared object storage opens a path to hidden objects | Hidden object fetched by hash |
+| P-11 | Where hidden objects live, and what can reach them | Hidden object fetched by hash |
 | P-12 | Shallow clones, partial clones and protocol negotiation | Leak through protocol features |
 | P-13 | Branch names, tags and the reference list | Leak through names |
 | P-14 | Refusals and timing tell what exists | Leak of existence; unusable errors |
 | P-15 | Every other read interface | Leak through web, search or assistants |
 | P-16 | Caches shared between callers | One caller served another's answer |
 | P-17 | Logs, telemetry and upstream error text | Leak through logs and errors |
+| P-41 | Isolation between repositories and tenants | One repository served to another's users |
 | P-18 | Which head, and which rules, decide a push | Write authorized by stale or self-granted rules |
 | P-19 | Replaying without touching hidden content | Hidden content deleted |
 | P-20 | Paths that collide with hidden paths | Hidden content overwritten; broken clones |
@@ -800,18 +1044,26 @@ access review; a direct write on the host bypasses every check described in this
 | P-23 | The pusher must see their own commit | Diverged branch after every push |
 | P-24 | Knowing whether a push landed | Wrong push outcome |
 | P-25 | Pushes that are not a plain fast-forward | Hidden commits erased; checks bypassed |
+| P-42 | Pushes that reference hidden objects by hash | Hidden content copied into a visible path |
 | P-26 | Rule changes have to be valid before they land | Repository outage |
 | P-27 | A grant must extend history, not rewrite it | Needless rewrites; leak of pre-grant history |
 | P-28 | A revoke must take effect before the next read | Revoked content served; outage on revoke |
-| P-29 | Identity changes: removal, reassignment, service accounts | Access inherited or kept |
+| P-29 | Identity changes: removal, reassignment, pending entries, service accounts | Access inherited, claimed or kept |
 | P-30 | Users and agents must survive a rewritten history | Lost work; false sense of erasure |
+| P-43 | Rules that differ between branches | Revoke bypassed on another branch |
 | P-31 | Large repositories | Slow first clone; storage growth |
 | P-32 | Many facets | Writes slow with growth; saturation |
 | P-33 | Every read has to be fresh | Stale reads or host throttling |
 | P-34 | Bursts of agent activity | Pushes take minutes; outage |
 | P-35 | Histories and rule histories keep growing | Slowdown; dropped restriction |
+| P-44 | Several machines serving reads | Revoked view served by a lagging copy |
+| P-45 | Abuse before authorization | Outage caused by callers who may not write |
 | P-36 | Crashes in the middle of an update | Inconsistent facet served |
 | P-37 | Rebuilding from the source | Forced updates; long outage; stale backup served |
 | P-38 | Maintenance under live traffic | Failed clones; stalled pushes |
 | P-39 | Upgrades | Mass rewrite; reopened leak |
 | P-40 | Audit, authorship and the host's own access paths | Wrong attribution; checks bypassed |
+| P-46 | Review, CI and search for people who see only a facet | No review; or full access handed out |
+| P-47 | Large files stored outside Git | Hidden large files served by hash |
+| P-48 | The gateway's own access | Everything exposed by one credential |
+| P-49 | Adopting on an existing repository | False sense of privacy; exposed secrets |
