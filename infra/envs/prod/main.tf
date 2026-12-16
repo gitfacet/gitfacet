@@ -91,7 +91,7 @@ module "dns" {
   source  = "../../modules/dns"
   zone_id = var.cloudflare_zone_id
   zone    = var.zone
-  # The Resend DKIM record sits on resend._domainkey, a name apex-bridge does not own.
+  # The Resend DKIM and DMARC records sit on resend._domainkey and _dmarc, names apex-bridge does not own.
   records = merge(
     { for k, r in module.railway.dns_records : k => r if startswith(k, "gateway-") },
     module.resend.dns_records,

@@ -1,5 +1,5 @@
 output "dns_records" {
-  description = "DKIM record for modules/dns (empty when no DKIM key is given). Key \"resend-dkim\"."
+  description = "DKIM and DMARC records for modules/dns (empty when no DKIM key is given). Keys \"resend-dkim\" and \"resend-dmarc\"."
   value       = local.dkim == "" ? {} : local.dkim_records
 }
 
