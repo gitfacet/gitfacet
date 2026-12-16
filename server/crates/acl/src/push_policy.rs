@@ -717,7 +717,7 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
             changed.push(c);
         }
         for c in changed {
-            if let Err(msg) = validate_change(&c.path, c.new.is_some(), &rights) {
+            if let Err(msg) = validate_change(acl, user, &c.path, c.new.is_some(), &rights) {
                 reasons.add(Some(&commit.id), Refusal::with(&c.path, Code::Format, msg));
             }
         }
@@ -853,6 +853,8 @@ enum RightsText {
 /// Validates a created, modified, or deleted permission file in the `rights` state produced
 /// by its commit.
 fn validate_change(
+    acl: &Acl,
+    user: &str,
     path: &str,
     present: bool,
     rights: &BTreeMap<String, RightsText>,
@@ -871,15 +873,27 @@ fn validate_change(
             }
             Some(RightsKind::Group(name)) => {
                 let needle = format!("@{name}");
+                let mut hidden_use = false;
                 for (p, t) in rights {
-                    if permissions_dir(p).is_none() || p.starts_with(".org/") {
+                    let Some(dir) = permissions_dir(p) else {
+                        continue;
+                    };
+                    if p.starts_with(".org/") {
                         continue;
                     }
                     if let RightsText::Text(t) = t {
                         if grants_mention(t, &needle) {
-                            return Err(format!("group \"{name}\" is still used by {p}"));
+                            if acl.dir_role(user, dir).is_some() {
+                                return Err(format!("group \"{name}\" is still used by {p}"));
+                            }
+                            hidden_use = true;
                         }
                     }
+                }
+                if hidden_use {
+                    return Err(format!(
+                        "group \"{name}\" is still used by a permissions file"
+                    ));
                 }
                 Ok(())
             }
@@ -2141,6 +2155,43 @@ mod tests {
         );
         for line in &r {
             assert!(!line.contains("users/alice"), "{line}");
+        }
+    }
+
+    #[test]
+    fn hidden_folder_name_never_leaks_on_group_deletion_refusal() {
+        let mut rights = rights();
+        rights.insert(
+            ".org/groups/secret-ops.yaml".into(),
+            "version: 1\nmembers:\n  - carole\n".into(),
+        );
+        rights.insert(
+            "rh/direction/.permissions".into(),
+            "version: 2\ninherit: false\ngrants:\n  \"@secret-ops\": admin\n".into(),
+        );
+        let mut all_paths = paths();
+        all_paths.push(".org/groups/secret-ops.yaml".into());
+        let fx = Fx {
+            acl: Acl::from_files(rights.iter().map(|(p, t)| (p.as_str(), t.as_str()))).unwrap(),
+            rights,
+            paths: all_paths,
+        };
+        assert_eq!(fx.acl.dir_role("antoine", "rh/direction"), None);
+
+        let r = lines(
+            &fx,
+            "antoine",
+            vec![commit(vec![del(".org/groups/secret-ops.yaml", "a")])],
+        );
+        assert!(
+            r.iter().any(|l| {
+                l.contains(".org/groups/secret-ops.yaml: format:")
+                    && l.contains("group \"secret-ops\" is still used by a permissions file")
+            }),
+            "{r:?}"
+        );
+        for line in &r {
+            assert!(!line.contains("direction"), "{line}");
         }
     }
 
