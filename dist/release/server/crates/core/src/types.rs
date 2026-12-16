@@ -120,6 +120,49 @@ pub fn is_person_id(s: &str) -> bool {
         && !s.starts_with("agent-")
 }
 
+/// Longest name derived by [`person_id_from_email_local`] (the web app's `MAX_NAME`).
+pub const MAX_DERIVED_PERSON_ID: usize = 64;
+
+/// Name used when nothing usable is left of an email's local part (the web app's default).
+pub const FALLBACK_PERSON_ID: &str = "member";
+
+/// Readable person identifier derived from the local part of a verified email, already
+/// lowercased. Always satisfies [`is_person_id`], so every address an issuer verifies gets a
+/// name (issue #187: `asauvage2+qa` used to be refused).
+///
+/// Same rule as the web app (`personIdFromEmail` in `web/lib/identities.ts`), checked on both
+/// sides against `person_id_vectors.json`: every run of characters outside `[a-z0-9._-]` becomes
+/// `-`, leading `.`, `_` and `-` are dropped, the result is cut to 64 characters, and it is
+/// [`FALLBACK_PERSON_ID`] when empty or when it would start with `agent-`. A valid identifier of
+/// at most 64 characters is returned unchanged, so existing names keep working.
+///
+/// The name is not unique (`a+b` and `a-b` both give `a-b`), and it never grants anything on its
+/// own: an issuer-bound identity gets its rights from the directory entry matching its (`iss`,
+/// `sub`) pair or its exact verified email. The derived name only feeds logs and the guard that
+/// refuses an unlisted account whose name belongs to someone else.
+pub fn person_id_from_email_local(local: &str) -> String {
+    let mut out = String::with_capacity(local.len());
+    let mut in_run = false;
+    for c in local.chars() {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-') {
+            out.push(c);
+            in_run = false;
+        } else if !in_run {
+            out.push('-');
+            in_run = true;
+        }
+    }
+    let mut name: String = out
+        .trim_start_matches(['.', '_', '-'])
+        .chars()
+        .take(MAX_DERIVED_PERSON_ID)
+        .collect();
+    if name.is_empty() || name.starts_with("agent-") {
+        name = FALLBACK_PERSON_ID.to_string();
+    }
+    name
+}
+
 /// Valid external subject: non-empty, at most 255 bytes, no control characters.
 pub fn is_external_subject(s: &str) -> bool {
     !s.is_empty() && s.len() <= 255 && !s.chars().any(char::is_control)
@@ -499,5 +542,35 @@ mod tests {
         assert!(!is_external_subject(""));
         assert!(!is_external_subject("a\nb"));
         assert!(!is_external_subject(&"x".repeat(256)));
+    }
+
+    /// Shared with the web app (`web/lib/identities.test.ts`): both sides derive the same name.
+    #[test]
+    fn person_id_from_email_matches_the_shared_vectors() {
+        let doc: serde_json::Value =
+            serde_json::from_str(include_str!("person_id_vectors.json")).unwrap();
+        let cases = doc["cases"].as_array().unwrap();
+        assert!(cases.len() > 20);
+        for case in cases {
+            let email = case["email"].as_str().unwrap().trim().to_lowercase();
+            let (local, _) = email.split_once('@').unwrap();
+            let name = person_id_from_email_local(local);
+            assert_eq!(name, case["name"].as_str().unwrap(), "{email}");
+            assert!(is_person_id(&name), "{email} → {name}");
+            assert!(name.len() <= MAX_DERIVED_PERSON_ID, "{email}");
+        }
+    }
+
+    #[test]
+    fn person_id_from_email_keeps_valid_names_and_always_gives_one() {
+        for valid in ["alice", "j.dupont-2", "a-", "0", "x_y.z", "agent"] {
+            assert_eq!(person_id_from_email_local(valid), valid);
+        }
+        for raw in [
+            "", "+", "agent-", "agent-ci", "-agent-x", "é", "a b\tc", "\u{0}x",
+        ] {
+            let name = person_id_from_email_local(raw);
+            assert!(is_person_id(&name), "{raw:?} → {name}");
+        }
     }
 }
