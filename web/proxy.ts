@@ -3,11 +3,11 @@ import { getSessionCookie } from "better-auth/cookies";
 import { isGitInfoRefsPath } from "@/lib/git-info-refs-redirect";
 
 // Fail closed (SEC-24.1): every page and route needs a session, except sign-in, sign-up, request
-// access (invite-only beta) and the public pages: marketing (/home, /product/*, /manifesto), documentation, and the entry point (/),
+// access (invite-only beta) and the public pages: marketing (/home, /product/*, /manifesto, /pricing), documentation, and the entry point (/),
 // which sends signed-out visitors to /home and signed-in users to their workspace (app/page.tsx).
 // The cookie check here is optimistic (it only sees that a session cookie exists); every page and
 // route still checks the session on the server (lib/server/session.ts), which is authoritative.
-const PUBLIC = [/^\/$/, /^\/home$/, /^\/product\/.+/, /^\/manifesto$/, /^\/sign-in(?:\/.*)?$/, /^\/sign-up(?:\/.*)?$/, /^\/request-access$/, /^\/docs(?:\/.*)?$/, /^\/llms\.txt$/];
+const PUBLIC = [/^\/$/, /^\/home$/, /^\/product\/.+/, /^\/manifesto$/, /^\/pricing$/, /^\/sign-in(?:\/.*)?$/, /^\/sign-up(?:\/.*)?$/, /^\/request-access$/, /^\/docs(?:\/.*)?$/, /^\/llms\.txt$/];
 
 // The first Git request must be able to receive a redirect before any session check. The handler
 // validates every segment and returns 404 for invalid shapes, so this exact path exception does

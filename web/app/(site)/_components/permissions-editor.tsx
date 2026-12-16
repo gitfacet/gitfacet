@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Bot, ChevronDown, Plus } from "lucide-react";
 import type { Role } from "@/lib/acl";
 import { displayName, PrincipalAvatar, RoleSelect } from "@/components/access";
@@ -57,13 +57,25 @@ function ShareMenu({
   dir,
   rules,
   onChange,
+  open,
+  onOpenChange,
+  demo,
+  triggerRef,
 }: {
   dir: string;
   rules: FolderRules;
   onChange: (changed: string, next: FolderRules) => void;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  /** Opened by the demo cursor, not by the visitor: leave focus (and the page's scroll) alone. */
+  demo: boolean;
+  triggerRef: React.RefObject<HTMLButtonElement | null>;
 }) {
   /** Keeps the file in view: the menu fits beside the code on a wide screen, above the box on a phone. */
   const [side, setSide] = useState<"top" | "bottom">("bottom");
+  useLayoutEffect(() => {
+    if (open) setSide(window.innerWidth < 640 ? "top" : "bottom");
+  }, [open]);
   const granted = PRINCIPALS.filter((p) => rules.grants[p]);
   const missing = DIRECTORY.map((d) => ({ ...d, principals: d.principals.filter((p) => !rules.grants[p]) })).filter(
     (d) => d.principals.length > 0,
@@ -72,12 +84,12 @@ function ShareMenu({
     onChange(p, { ...rules, grants: { ...rules.grants, [p]: role ?? undefined } });
 
   return (
-    <Popover onOpenChange={(open) => open && setSide(window.innerWidth < 640 ? "top" : "bottom")}>
-      <PopoverTrigger className="gf-pe-share" aria-label={`Share ${dir}/`}>
+    <Popover open={open} onOpenChange={onOpenChange}>
+      <PopoverTrigger ref={triggerRef} className="gf-pe-share" aria-label={`Share ${dir}/`}>
         Share
         <ChevronDown />
       </PopoverTrigger>
-      <PopoverContent side={side} align="end" className="w-76 font-sans">
+      <PopoverContent side={side} align="end" className="w-76 font-sans" initialFocus={!demo} finalFocus={!demo}>
         <PopoverTitle className="px-2 py-1.5 text-xs text-muted-foreground">Who can access {dir}/</PopoverTitle>
         <ul className="max-h-48 overflow-y-auto">
           {granted.map((p) => (
@@ -135,20 +147,108 @@ function ShareMenu({
 const DIR = "hr";
 const INITIAL: FolderRules = { inherit: true, grants: { "@all": "read", "@hr": "write", alice: "admin", "agent-onboarding": "read" } };
 
+type Cursor = { phase: "idle" | "start" | "move" | "click" | "gone"; x: number; y: number };
+
+/**
+ * The first time the box scrolls into view, a fake cursor moves to "Share" and clicks it, so the
+ * menu that writes the file is seen without looking for it. Skipped with reduced motion, and as
+ * soon as the visitor touches the box themselves.
+ */
+function useShareDemo(
+  box: React.RefObject<HTMLElement | null>,
+  trigger: React.RefObject<HTMLElement | null>,
+  openMenu: () => void,
+) {
+  const [cursor, setCursor] = useState<Cursor>({ phase: "idle", x: 0, y: 0 });
+  const openRef = useRef(openMenu);
+  useEffect(() => {
+    openRef.current = openMenu;
+  });
+
+  useEffect(() => {
+    const el = box.current;
+    if (!el || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const timers: number[] = [];
+    const later = (ms: number, f: () => void) => timers.push(window.setTimeout(f, ms));
+    const play = () => {
+      const b = el.getBoundingClientRect();
+      const t = trigger.current?.getBoundingClientRect();
+      if (!t) return;
+      // The arrow's tip sits at the cursor's (x, y): aim a little inside the button.
+      const target = { x: t.left - b.left + t.width * 0.55, y: t.top - b.top + t.height * 0.6 };
+      setCursor({ phase: "start", x: b.width * 0.3, y: b.height * 0.8 });
+      later(400, () => setCursor({ phase: "move", ...target }));
+      later(1500, () => setCursor({ phase: "click", ...target }));
+      later(1700, () => openRef.current());
+      later(2300, () => setCursor({ phase: "gone", ...target }));
+    };
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (!entry.isIntersecting) return;
+        observer.disconnect();
+        play();
+      },
+      { threshold: 0.7 },
+    );
+    const cancel = () => {
+      observer.disconnect();
+      timers.forEach(clearTimeout);
+      setCursor((c) => (c.phase === "idle" ? c : { ...c, phase: "gone" }));
+    };
+    observer.observe(el);
+    el.addEventListener("pointerdown", cancel, { once: true });
+    el.addEventListener("keydown", cancel, { once: true });
+    return () => {
+      observer.disconnect();
+      timers.forEach(clearTimeout);
+      el.removeEventListener("pointerdown", cancel);
+      el.removeEventListener("keydown", cancel);
+    };
+  }, [box, trigger]);
+
+  return cursor;
+}
+
 /** Share a folder as in the app, and see the `.permissions` file it writes. */
 export function PermissionsEditor() {
   const [rules, setRules] = useState(INITIAL);
   /** Id of the line the last choice wrote: the one to highlight. */
   const [changed, setChanged] = useState<string | null>(null);
+  const [open, setOpen] = useState(false);
+  /** The menu was opened by the demo cursor (focus stays where it is). */
+  const [demo, setDemo] = useState(false);
+  const box = useRef<HTMLElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const cursor = useShareDemo(box, trigger, () => {
+    setDemo(true);
+    setOpen(true);
+  });
   const lines = fileLines(rules);
 
+  // The menu floats above the page: close it once the box has scrolled out of view.
+  useEffect(() => {
+    if (!open || !box.current) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) setOpen(false);
+    });
+    observer.observe(box.current);
+    return () => observer.disconnect();
+  }, [open]);
+
   return (
-    <figure className="gf-terminal" aria-label={`Example .permissions file for the ${DIR} folder`}>
+    <figure ref={box} className="gf-terminal gf-pe" aria-label={`Example .permissions file for the ${DIR} folder`}>
       <div className="gf-pe-head">
         <span>{DIR}/.permissions</span>
         <ShareMenu
           dir={DIR}
           rules={rules}
+          open={open}
+          demo={demo}
+          triggerRef={trigger}
+          onOpenChange={(next) => {
+            setOpen(next);
+            if (next) setDemo(false);
+          }}
           onChange={(id, next) => {
             setChanged(id);
             setRules(next);
@@ -167,6 +267,18 @@ export function PermissionsEditor() {
           {"\n".repeat(MAX_LINES - lines.length)}
         </code>
       </pre>
+      {cursor.phase !== "idle" && (
+        <span
+          className="gf-pe-cursor"
+          data-phase={cursor.phase}
+          style={{ transform: `translate(${cursor.x}px, ${cursor.y}px)` }}
+          aria-hidden
+        >
+          <svg viewBox="0 0 16 20" focusable="false">
+            <path d="M1 1v15.5l4.2-4 2.9 6.6 2.6-1.1-2.9-6.5H14z" />
+          </svg>
+        </span>
+      )}
     </figure>
   );
 }
