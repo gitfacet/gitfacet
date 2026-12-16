@@ -269,3 +269,9 @@ a hosted provider, holds read and write access to the whole source repository, a
 already does ([P-48](hard-problems.md#p-48--the-gateways-own-access)). Verification, because the
 catalogue works as an evaluation checklist for any implementation of this design, GitFacet Cloud
 included: ask how it answers each entry.
+
+## License
+
+This blueprint is published under the Creative Commons Attribution 4.0 International license
+(CC BY 4.0). You may copy, adapt and redistribute it, including commercially, provided you credit
+GitFacet and link to the license. See [LICENSE](LICENSE).
