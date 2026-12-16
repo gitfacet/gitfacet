@@ -68,6 +68,7 @@ bash infra/bootstrap/create-tfstate-db.sh --print-only --print   # connection st
 | `RESEND_API_KEY` (environment secret, one key per environment) | `TF_VAR_resend_api_key` → `SMTP_PASSWORD` of `web` (Resend SMTP relay), plus `EMAIL_FROM` = `GitFacet <no-reply@gitfacet.com>` (production) or `GitFacet Staging <no-reply@gitfacet.com>` (staging) |
 | `RESEND_DKIM_PUBLIC_KEY` / `RESEND_REGION` (production environment variables) | `TF_VAR_resend_dkim_public_key` / `TF_VAR_resend_region` (default `eu-west-1`) → Resend DNS records in Cloudflare (`modules/resend`, production only) |
 | `GOOGLE_CLIENT_ID` (environment variable) / `GOOGLE_CLIENT_SECRET` (environment secret) | `TF_VAR_google_client_id` / `TF_VAR_google_client_secret` |
+| `GH_OAUTH_CLIENT_ID` (environment variable) / `GH_OAUTH_CLIENT_SECRET` (environment secret; GitHub Actions forbids names starting with `GITHUB_`) | `TF_VAR_github_oauth_client_id` / `TF_VAR_github_oauth_client_secret` → `GITHUB_OAUTH_CLIENT_ID` / `GITHUB_OAUTH_CLIENT_SECRET` of `web` |
 | `CLOUDFLARE_API_TOKEN` (secret) | `TF_VAR_cloudflare_api_token` (Cloudflare provider; token scoped to the `gitfacet.com` zone) |
 | `CLOUDFLARE_ZONE_ID` (repository variable) | `TF_VAR_cloudflare_zone_id` |
 | `CLOUDFLARE_ACCOUNT_ID` (repository variable) | `TF_VAR_cloudflare_account_id`, set directly by `infra-ci.yml` (`envs/apex-bridge` only) |
@@ -428,6 +429,8 @@ Set in each GitHub environment (`staging` and `production`), never at repository
   `eu-west-1`, the only region `modules/resend` knows.
 - `GOOGLE_CLIENT_ID` (variable) and `GOOGLE_CLIENT_SECRET` (secret), optional: a Google OAuth web
   client with redirect URI `https://<web domain>/api/auth/callback/google`.
+- `GH_OAUTH_CLIENT_ID` (variable) and `GH_OAUTH_CLIENT_SECRET` (secret), optional: a GitHub OAuth
+  App (separate from the GitHub App) with callback URL `https://<web domain>/api/auth/callback/github`.
 
 ### Resend
 

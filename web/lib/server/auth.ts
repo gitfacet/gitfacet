@@ -1,15 +1,17 @@
 import "server-only";
 import { randomBytes } from "node:crypto";
 import { betterAuth } from "better-auth";
+import { APIError, createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
 import { nextCookies } from "better-auth/next-js";
 import { emailOTP, jwt, organization } from "better-auth/plugins";
 import { oauthDeviceAuthorization, oauthProvider } from "@better-auth/oauth-provider";
 import { dash, sendEmail } from "@better-auth/infra";
-import { getPool } from "@/lib/server/db";
+import { getPool, query } from "@/lib/server/db";
 import { sendSmtp, smtpEnabled } from "@/lib/server/mailer";
 import { invitationEmail, otpEmail, type EmailMessage } from "@/lib/email";
 import { deliverEmail, emailBackend, emailFailure, type EmailBackend } from "@/lib/email-delivery";
 import { socialProvidersConfig } from "@/lib/social-providers";
+import { oidcIdTokenClaims, requireActiveWorkspaceMembership, trustedAccountLinkingProviders } from "@/lib/oauth-membership";
 
 // Better Auth runs inside the web app, on the app's Postgres (migration 0005). The app is also the
 // OIDC issuer at <APP_URL>/api/auth for the gateway, gfct and MCP clients (change switch-to-better-auth):
@@ -29,6 +31,35 @@ export const issuerUrl = () => `${appUrl()}/api/auth`;
 
 /** Public OAuth client id of the gfct CLI, seeded by migration 0005 as a trusted native client. */
 export const GFCT_CLIENT_ID = "gfct";
+
+/** Whether Better Auth still has an active workspace membership for this user. */
+export async function hasActiveWorkspaceMembership(userId: string): Promise<boolean> {
+  const { rows } = await query<{ id: string }>(`SELECT id FROM "member" WHERE "userId" = $1 LIMIT 1`, [userId]);
+  return rows.length > 0;
+}
+
+/** Better Auth hook guarding the browser consent endpoint, including direct API calls. */
+function workspaceMembershipGuard() {
+  return {
+    id: "workspace-membership-guard",
+    hooks: {
+      before: [
+        {
+          matcher: (context: { path?: string }) => context.path === "/oauth2/consent",
+          handler: createAuthMiddleware(async (ctx) => {
+            const session = await getSessionFromCtx(ctx);
+            if (!session) throw APIError.fromStatus("UNAUTHORIZED", { message: "A signed-in session is required" });
+            try {
+              await requireActiveWorkspaceMembership(session.user.id, hasActiveWorkspaceMembership);
+            } catch {
+              throw APIError.fromStatus("FORBIDDEN", { message: "Active workspace membership required" });
+            }
+          }),
+        },
+      ],
+    },
+  };
+}
 
 const ID_PREFIX: Record<string, string> = { user: "user_", organization: "org_" };
 
@@ -122,6 +153,7 @@ function plugins() {
       },
     }),
     jwt({ jwks: { keyPairConfig: { alg: "RS256", modulusLength: 2048 } } }),
+    workspaceMembershipGuard(),
     oauthProvider({
       loginPage: "/sign-in",
       consentPage: "/oauth/consent",
@@ -133,7 +165,7 @@ function plugins() {
       allowDynamicClientRegistration: true,
       allowUnauthenticatedClientRegistration: true,
       // The gateway reads the person from the ID token: email and email_verified must be in it.
-      customIdTokenClaims: ({ user }) => (user ? { email: user.email, email_verified: user.emailVerified } : {}),
+      customIdTokenClaims: ({ user }) => (user ? oidcIdTokenClaims(user, hasActiveWorkspaceMembership) : {}),
     }),
     // gfct --device: the person types the code shown in the terminal at /device.
     oauthDeviceAuthorization({ verificationUri: "/device" }),
@@ -167,9 +199,13 @@ function create() {
       },
     },
     emailVerification: { autoSignInAfterVerification: true },
-    // Google only with both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET; the auth pages read the same decision.
+    // Social providers are registered only when their own client credentials are complete. GitHub
+    // OAuth credentials are deliberately separate from the GitHub App credentials used for repos.
     socialProviders: socialProvidersConfig(),
-    account: { accountLinking: { enabled: true, trustedProviders: ["google", "email-otp"] } },
+    // Better Auth's GitHub adapter verifies the selected email by querying /user/emails, but its
+    // trusted-provider bypass would allow an unverified GitHub email to link to an existing local
+    // account. Keep GitHub out of trustedProviders so the verified-email guard remains active.
+    account: { accountLinking: { enabled: true, trustedProviders: [...trustedAccountLinkingProviders] } },
     session: { expiresIn: 7 * 24 * 3600, updateAge: 24 * 3600 },
     // The JWT plugin's /token turns a browser session into a JWT; nothing here needs it.
     disabledPaths: ["/token"],

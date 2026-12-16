@@ -17,6 +17,8 @@ if [[ -n ${RESEND_DKIM_PUBLIC_KEY:-} ]]; then export TF_VAR_resend_dkim_public_k
 if [[ -n ${RESEND_REGION:-} ]]; then export TF_VAR_resend_region=$RESEND_REGION; fi
 if [[ -n ${GOOGLE_CLIENT_ID:-} ]]; then export TF_VAR_google_client_id=$GOOGLE_CLIENT_ID; fi
 if [[ -n ${GOOGLE_CLIENT_SECRET:-} ]]; then export TF_VAR_google_client_secret=$GOOGLE_CLIENT_SECRET; fi
+if [[ -n ${GITHUB_OAUTH_CLIENT_ID:-} ]]; then export TF_VAR_github_oauth_client_id=$GITHUB_OAUTH_CLIENT_ID; fi
+if [[ -n ${GITHUB_OAUTH_CLIENT_SECRET:-} ]]; then export TF_VAR_github_oauth_client_secret=$GITHUB_OAUTH_CLIENT_SECRET; fi
 if [[ -n ${CLOUDFLARE_API_TOKEN:-} ]]; then export TF_VAR_cloudflare_api_token=$CLOUDFLARE_API_TOKEN; fi
 if [[ -n ${CLOUDFLARE_ZONE_ID:-} ]]; then export TF_VAR_cloudflare_zone_id=$CLOUDFLARE_ZONE_ID; fi
 if [[ -n ${GHCR_PULL_TOKEN:-} ]]; then export TF_VAR_ghcr_pull_token=$GHCR_PULL_TOKEN; fi

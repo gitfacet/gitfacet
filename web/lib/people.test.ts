@@ -68,6 +68,12 @@ test("same rule as the gateway: another issuer or an unverified email doesn't ma
   assert.equal(identityOf(member("mch_ci", null), DIR, ISS), null);
 });
 
+test("email reassignment never inherits an identity already bound to another subject", () => {
+  const bound = parseIdentities(`version: 3\nidentities:\n  alice:\n    iss: ${ISS}\n    sub: user_old\n    email: alice@acme.test\n`);
+  assert.equal(identityOf(member("user_new", "alice@acme.test"), bound, ISS), null);
+  assert.equal(identityOf(member("user_old", "alice@acme.test"), bound, ISS)?.name, "alice");
+});
+
 test("suggested names are valid and free", () => {
   assert.equal(suggestName({ name: "x", email: "Élodie.Martin+git@acme.test" }, []), "elodie.martin-git");
   assert.equal(suggestName({ name: "x", email: "bob@acme.test" }, ["bob", "bob-2"]), "bob-3");

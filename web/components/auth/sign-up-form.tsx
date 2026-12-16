@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { AuthShell, Divider, Field, FormError, FormNotice, GoogleIcon } from "@/components/auth/ui";
+import { AuthShell, Divider, Field, FormError, FormNotice, GithubIcon, GoogleIcon } from "@/components/auth/ui";
 import { SignedInNotice } from "@/components/auth/signed-in-notice";
 import { follow } from "@/components/auth/sign-in-form";
 import { authClient } from "@/lib/auth-client";
@@ -32,7 +32,7 @@ export function SignUpForm({ providers }: { providers: SocialProviders }) {
   const [email, setEmail] = useState(params.get("email") ?? "");
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
-  const [busy, setBusy] = useState<null | "form" | "google" | "code" | "send">(null);
+  const [busy, setBusy] = useState<null | "form" | "google" | "github" | "code" | "send">(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [finishing, setFinishing] = useState(false);
@@ -116,28 +116,23 @@ export function SignUpForm({ providers }: { providers: SocialProviders }) {
         </>
       }
     >
-      {/* Only when the server registers Google; otherwise the button would answer "Provider not found". */}
-      {providers.google && (
+      {/* Only providers registered by the server are rendered. */}
+      {(providers.google || providers.github) && (
         <>
-          <Button
-            type="button"
-            variant="outline"
-            size="lg"
-            className="w-full"
-            disabled={busy !== null}
-            onClick={async () => {
-              setBusy("google");
-              setError(null);
-              const { data, error } = await authClient.signIn.social({ provider: "google", callbackURL: new URL(target, origin).toString() });
-              if (error) {
-                setError(authMessage(error));
-                setBusy(null);
-              } else follow(data, target);
-            }}
-          >
-            {busy === "google" ? <Loader2 className="animate-spin" /> : <GoogleIcon />}
-            Continue with Google
-          </Button>
+          {providers.google && <Button type="button" variant="outline" size="lg" className="w-full" disabled={busy !== null} onClick={async () => {
+            setBusy("google"); setError(null);
+            const { data, error } = await authClient.signIn.social({ provider: "google", callbackURL: new URL(target, origin).toString() });
+            if (error) { setError(authMessage(error)); setBusy(null); } else follow(data, target);
+          }}>
+            {busy === "google" ? <Loader2 className="animate-spin" /> : <GoogleIcon />} Continue with Google
+          </Button>}
+          {providers.github && <Button type="button" variant="outline" size="lg" className="w-full" disabled={busy !== null} onClick={async () => {
+            setBusy("github"); setError(null);
+            const { data, error } = await authClient.signIn.social({ provider: "github", callbackURL: new URL(target, origin).toString() });
+            if (error) { setError(authMessage(error)); setBusy(null); } else follow(data, target);
+          }}>
+            {busy === "github" ? <Loader2 className="animate-spin" /> : <GithubIcon />} Continue with GitHub
+          </Button>}
           <Divider label="or" />
         </>
       )}

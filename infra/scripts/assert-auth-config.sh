@@ -22,6 +22,7 @@
 #                         warning, so an outage at Resend does not block a deploy.
 #   RESEND_SMTP_URL       relay checked by AUTH_CHECK_LIVE (default smtps://smtp.resend.com:465).
 #   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET  both or neither ("Continue with Google").
+#   GITHUB_OAUTH_CLIENT_ID, GITHUB_OAUTH_CLIENT_SECRET  both or neither ("Continue with GitHub").
 #   production only: GH_APP_ID, GH_APP_SLUG, GH_APP_PRIVATE_KEY, GH_APP_WEBHOOK_SECRET,
 #   GH_APP_CLIENT_ID, GH_APP_CLIENT_SECRET.
 #   AUTH_GITHUB_ENVIRONMENT  GitHub environment named in the failure message (default: the env).
@@ -78,6 +79,9 @@ if [[ ${AUTH_CHECK_LIVE:-0} == 1 && -n ${RESEND_API_KEY:-} ]]; then
 fi
 if [[ -n ${GOOGLE_CLIENT_ID:-} && -z ${GOOGLE_CLIENT_SECRET:-} ]] || [[ -z ${GOOGLE_CLIENT_ID:-} && -n ${GOOGLE_CLIENT_SECRET:-} ]]; then
   problems+=("GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be set together")
+fi
+if [[ -n ${GITHUB_OAUTH_CLIENT_ID:-} && -z ${GITHUB_OAUTH_CLIENT_SECRET:-} ]] || [[ -z ${GITHUB_OAUTH_CLIENT_ID:-} && -n ${GITHUB_OAUTH_CLIENT_SECRET:-} ]]; then
+  problems+=("GITHUB_OAUTH_CLIENT_ID and GITHUB_OAUTH_CLIENT_SECRET must be set together")
 fi
 if [[ $env_name == production ]]; then
   for v in GH_APP_ID GH_APP_SLUG GH_APP_PRIVATE_KEY GH_APP_WEBHOOK_SECRET GH_APP_CLIENT_ID GH_APP_CLIENT_SECRET; do

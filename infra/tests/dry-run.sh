@@ -904,11 +904,16 @@ iac_auth_cleanup_invariants() {
   local wf="$root/.github/workflows"
   local env
   for env in staging prod; do
-    grep -Fq 'GOOGLE_CLIENT_ID  = var.google_client_id' "$root/infra/envs/$env/main.tf" &&
-      grep -Fq 'GOOGLE_CLIENT_SECRET     = var.google_client_secret' "$root/infra/envs/$env/main.tf" || return 1
+    grep -Eq 'GOOGLE_CLIENT_ID[[:space:]]*= var\.google_client_id' "$root/infra/envs/$env/main.tf" &&
+      grep -Eq 'GOOGLE_CLIENT_SECRET[[:space:]]*= var\.google_client_secret' "$root/infra/envs/$env/main.tf" &&
+      grep -Eq 'GITHUB_OAUTH_CLIENT_ID[[:space:]]*= var\.github_oauth_client_id' "$root/infra/envs/$env/main.tf" &&
+      grep -Eq 'GITHUB_OAUTH_CLIENT_SECRET[[:space:]]*= var\.github_oauth_client_secret' "$root/infra/envs/$env/main.tf" || return 1
   done
   [[ $(grep -Fc 'GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}' "$wf/cd-saas.yml") == 4 ]] &&
+    [[ $(grep -Fc 'GITHUB_OAUTH_CLIENT_SECRET: ${{ secrets.GH_OAUTH_CLIENT_SECRET }}' "$wf/cd-saas.yml") == 4 ]] &&
     grep -Fq 'GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}' "$wf/infra-ci.yml" &&
+    grep -Fq 'GITHUB_OAUTH_CLIENT_ID: ${{ vars.GH_OAUTH_CLIENT_ID }}' "$wf/infra-ci.yml" &&
+    grep -Fq 'GITHUB_OAUTH_CLIENT_SECRET: ${{ secrets.GH_OAUTH_CLIENT_SECRET }}' "$wf/infra-ci.yml" &&
     grep -Fq 'if [[ -n "${TF_VAR_otel_exporter_otlp_endpoint:-}" && -z "${TF_VAR_otel_exporter_otlp_headers:-}" ]]' "$wf/infra-ci.yml" &&
     grep -Fq 'export TF_VAR_otel_exporter_otlp_headers=plan' "$wf/infra-ci.yml" &&
     grep -Fq 'from = module.dns.restapi_object.record' "$root/infra/envs/staging/main.tf" &&
@@ -1078,11 +1083,13 @@ check "oss-demo: Better Auth issuer and no legacy provider" demo_better_auth_con
 # shellcheck disable=SC2016 # variables are evaluated inside the subshell
 tofu_env_maps_auth_vars() {
   env -i PATH="$PATH" HOME="${HOME:-/tmp}" BETTER_AUTH_SECRET=s1 BETTER_AUTH_API_KEY=k1 CLERK_SECRET_KEY=legacy \
-    GOOGLE_CLIENT_ID=g1 GOOGLE_CLIENT_SECRET=gs1 RESEND_API_KEY=r1 RESEND_DKIM_PUBLIC_KEY=p=d1 RESEND_REGION=eu-west-1 bash -c '
+    GOOGLE_CLIENT_ID=g1 GOOGLE_CLIENT_SECRET=gs1 GITHUB_OAUTH_CLIENT_ID=gh1 GITHUB_OAUTH_CLIENT_SECRET=ghs1 \
+    RESEND_API_KEY=r1 RESEND_DKIM_PUBLIC_KEY=p=d1 RESEND_REGION=eu-west-1 bash -c '
     source "$1"
     [[ "$TF_VAR_better_auth_secret $TF_VAR_better_auth_api_key" == "s1 k1" ]] &&
       [[ "$TF_VAR_resend_api_key $TF_VAR_resend_dkim_public_key $TF_VAR_resend_region" == "r1 p=d1 eu-west-1" ]] &&
       [[ "$TF_VAR_google_client_id $TF_VAR_google_client_secret" == "g1 gs1" ]] &&
+      [[ "$TF_VAR_github_oauth_client_id $TF_VAR_github_oauth_client_secret" == "gh1 ghs1" ]] &&
       [[ -z "${TF_VAR_clerk_secret_key:-}" && -z "${CLERK_API_KEY:-}" ]]
   ' _ "$root/infra/scripts/tofu-env.sh"
 }
@@ -1418,6 +1425,12 @@ auth_google_pair() {
     [[ $(auth_cfg staging "${auth_values[@]}" GOOGLE_CLIENT_ID=g GOOGLE_CLIENT_SECRET=g) == 0 ]]
 }
 check "assert-auth-config.sh: Google client ID and secret only together" auth_google_pair
+auth_github_oauth_pair() {
+  [[ $(auth_cfg staging "${auth_values[@]}" GITHUB_OAUTH_CLIENT_ID=g) == 1 ]] &&
+    [[ $(auth_cfg staging "${auth_values[@]}" GITHUB_OAUTH_CLIENT_SECRET=g) == 1 ]] &&
+    [[ $(auth_cfg staging "${auth_values[@]}" GITHUB_OAUTH_CLIENT_ID=g GITHUB_OAUTH_CLIENT_SECRET=g) == 0 ]]
+}
+check "assert-auth-config.sh: GitHub OAuth client ID and secret only together" auth_github_oauth_pair
 auth_names_plan_env() {
   [[ $(auth_cfg staging AUTH_GITHUB_ENVIRONMENT=custom-env) == 1 ]] &&
     grep -Fq 'in the GitHub environment "custom-env"' "$work/auth.out"
