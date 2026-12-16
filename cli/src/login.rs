@@ -168,8 +168,6 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// External text (browser, issuer) made safe for terminal output:
-/// control characters stripped, truncated to at most 200 characters.
 /// Success line of a browser or device login. The profile is named after the email by default:
 /// it is only mentioned when it differs, so the line doesn't say the same address twice.
 pub fn logged_in_message(origin: &str, profile: &str, email: Option<&str>) -> String {
@@ -182,6 +180,8 @@ pub fn logged_in_message(origin: &str, profile: &str, email: Option<&str>) -> St
     }
 }
 
+/// External text (browser, issuer) made safe for terminal output:
+/// control characters stripped, truncated to at most 200 characters.
 pub fn sanitize(s: &str) -> String {
     let mut out: String = s
         .chars()
