@@ -92,15 +92,23 @@ values = {
 query = urllib.parse.parse_qs(parsed.query)
 if query.get("sslmode"):
     values["PGSSLMODE"] = query["sslmode"][0]
+docker_values = dict(values)
+if sys.platform == "darwin" and values["PGHOST"] in ("127.0.0.1", "localhost", "::1"):
+    docker_values["PGHOST"] = "host.docker.internal"
 with open(sys.argv[1], "w", encoding="utf-8") as shell_file:
     for key, value in values.items(): shell_file.write(f"export {key}={shlex.quote(value)}\n")
 with open(sys.argv[2], "w", encoding="utf-8") as docker_file:
-    for key, value in values.items(): docker_file.write(f"{key}={value}\n")
+    for key, value in docker_values.items(): docker_file.write(f"{key}={value}\n")
 PY
 # shellcheck disable=SC1091
 source "$tmp/pg.env"
 chmod 600 "$tmp/pg.env" "$tmp/docker.env"
 [[ -n $PGDATABASE ]] || { echo 'pg-restore.sh: target database is empty' >&2; exit 1; }
+
+docker_net_args=()
+if [[ $(uname -s) != Darwin ]]; then
+  docker_net_args=(--network host)
+fi
 
 major=0
 if command -v pg_restore >/dev/null 2>&1; then
@@ -112,7 +120,7 @@ run_query() {
   if command -v psql >/dev/null 2>&1 && ((major >= 17)); then
     psql --no-psqlrc --tuples-only --no-align --command="$sql" --dbname="$PGDATABASE"
   else
-    docker run --rm --network host --env-file "$tmp/docker.env" "$pg_image" \
+    docker run --rm "${docker_net_args[@]}" --env-file "$tmp/docker.env" "$pg_image" \
       psql --no-psqlrc --tuples-only --no-align --command="$sql" --dbname="$PGDATABASE"
   fi
 }
@@ -124,7 +132,7 @@ run_restore() {
   if ((major >= 17)); then
     pg_restore "${flags[@]}" --dbname="$PGDATABASE" "$dump"
   else
-    docker run --rm -i --network host --env-file "$tmp/docker.env" "$pg_image" \
+    docker run --rm -i "${docker_net_args[@]}" --env-file "$tmp/docker.env" "$pg_image" \
       pg_restore "${flags[@]}" --dbname="$PGDATABASE" <"$dump"
   fi
 }
@@ -173,6 +181,7 @@ if ((yes_overwrite == 1)); then
     echo 'pg-restore.sh: overwriting requires both --clean and --if-exists' >&2
     exit 64
   }
+  run_query "DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;" >/dev/null
 fi
 run_restore "$decrypted"
 

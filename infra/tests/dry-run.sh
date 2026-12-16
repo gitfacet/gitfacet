@@ -2936,6 +2936,19 @@ elif [[ ! -f $mig ]]; then
 else
   check "web/scripts/test-migrations.sh" bash "$mig"
 fi
+echo "== 7b. Postgres backup & restore drill"
+pg_drill=$root/infra/tests/test-pg-backup-restore.sh
+if [[ ${DRY_RUN_SKIP_DOCKER:-0} == 1 ]]; then
+  if [[ ${DRY_RUN_REQUIRE_DOCKER:-0} == 1 ]]; then
+    ko "pg-backup-restore: Docker is required but DRY_RUN_SKIP_DOCKER=1"
+  else
+    echo "SKIP   pg-backup-restore (DRY_RUN_SKIP_DOCKER=1)"
+  fi
+elif [[ ! -f $pg_drill ]]; then
+  ko "pg-backup-restore: infra/tests/test-pg-backup-restore.sh is missing"
+else
+  check "infra/tests/test-pg-backup-restore.sh" bash "$pg_drill"
+fi
 fi
 
 echo

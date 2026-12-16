@@ -19,7 +19,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 
 if ! command -v docker >/dev/null 2>&1; then fail 'Docker is required'; fi
 if [[ ! -d "$root/web/node_modules/pg" ]]; then
-  (cd "$root/web" && npm ci --no-audit --no-fund >/dev/null)
+  (cd "$root/web" && npm ci --ignore-scripts --no-audit --no-fund >/dev/null)
 fi
 
 docker run -d --name "$name" -e POSTGRES_PASSWORD="$pass" -e POSTGRES_DB=gitfacet -p 127.0.0.1::5432 "$pg_image" >/dev/null
@@ -35,7 +35,7 @@ done
 [[ -n $port ]] || { docker logs --tail 80 "$name" >&2 || true; fail 'Postgres did not start'; }
 export DATABASE_URL="postgresql://postgres:${pass}@127.0.0.1:${port}/gitfacet"
 export BACKUP_ENCRYPTION_KEY='test-only-backup-key-change-me'
-psql_q() { PGPASSWORD="$pass" psql --no-psqlrc --tuples-only --no-align --command="$1" --dbname="$DATABASE_URL"; }
+psql_q() { docker exec "$name" psql -U postgres -d "${2:-gitfacet}" --no-psqlrc --tuples-only --no-align --command="$1"; }
 
 (cd "$root/web" && node db/migrate.mjs >"$tmp/migrate.log")
 grep -q 'database up to date\|migration applied: 0005_better_auth' "$tmp/migrate.log" || { cat "$tmp/migrate.log"; fail 'migrations did not complete'; }
@@ -191,10 +191,23 @@ export DATABASE_URL="postgresql://postgres:${pass}@127.0.0.1:${port}/gitfacet_re
 bash "$root/infra/scripts/pg-restore.sh" --input "$tmp/download.pgbak" >"$tmp/restore.log"
 grep -q 'workspaces: 1 rows' "$tmp/restore.log" || fail 'restored workspace count is wrong'
 grep -q 'workspace_service_account_secrets: 1 rows' "$tmp/restore.log" || fail 'restored secret count is wrong'
-[[ $(psql_q "SELECT name FROM organization WHERE id = 'org_backup'") == 'Backup Org' ]] || fail 'organization content mismatch'
-[[ $(psql_q "SELECT github_repo FROM workspace_repos WHERE id = '00000000-0000-0000-0000-000000000002'") == 'backup-org/repository' ]] || fail 'repository content mismatch'
+[[ $(psql_q "SELECT name FROM organization WHERE id = 'org_backup'" gitfacet_restored) == 'Backup Org' ]] || fail 'organization content mismatch'
+[[ $(psql_q "SELECT github_repo FROM workspace_repos WHERE id = '00000000-0000-0000-0000-000000000002'" gitfacet_restored) == 'backup-org/repository' ]] || fail 'repository content mismatch'
 (cd "$root/web" && node db/migrate.mjs >"$tmp/restored-migrate.log")
 grep -q 'database up to date' "$tmp/restored-migrate.log" || { cat "$tmp/restored-migrate.log"; fail 'restored database was not up to date'; }
+
+# Regression: overwrite restore drops post-backup tables so subsequent migrations stay valid.
+psql_q "CREATE TABLE public.post_backup_extra (id int PRIMARY KEY);" gitfacet_restored >/dev/null
+bash "$root/infra/scripts/pg-restore.sh" --input "$tmp/download.pgbak" \
+  --yes-overwrite-target --expected-db gitfacet_restored --clean --if-exists >"$tmp/overwrite-restore.log"
+[[ $(psql_q "SELECT to_regclass('public.post_backup_extra') IS NULL" gitfacet_restored | tr -d '[:space:]') == t ]] || fail 'overwrite restore kept post_backup_extra table'
+(cd "$root/web" && node db/migrate.mjs >"$tmp/overwrite-migrate.log")
+grep -q 'database up to date' "$tmp/overwrite-migrate.log" || { cat "$tmp/overwrite-migrate.log"; fail 'overwrite-restored database was not up to date'; }
+
+# Regression: S3_* / BACKUP_S3_* credentials and region take precedence over AWS_*.
+AWS_ACCESS_KEY_ID='wrong-aws' AWS_SECRET_ACCESS_KEY='wrong-aws' AWS_REGION='us-east-1' \
+  python3 "$root/infra/scripts/pg-backup-crypto.py" s3-list --prefix 'drill-backups/staging/' | grep -q 'backup-' \
+  || fail 'AWS_* env vars overrode explicit S3_* credentials'
 
 # Regression: hex-encoded OpenSSL passphrases ignore NUL/newline in raw key bytes and never truncate.
 python3 - "$root/infra/scripts/pg-backup-crypto.py" "$tmp" <<'PY'

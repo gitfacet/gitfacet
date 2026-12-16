@@ -70,16 +70,25 @@ values = {
 query = urllib.parse.parse_qs(parsed.query)
 if query.get("sslmode"):
     values["PGSSLMODE"] = query["sslmode"][0]
+host = values["PGHOST"]
+docker_values = dict(values)
+if sys.platform == "darwin" and host in ("127.0.0.1", "localhost", "::1"):
+    docker_values["PGHOST"] = "host.docker.internal"
 with open(sys.argv[1], "w", encoding="utf-8") as shell_file:
     for key, value in values.items():
         shell_file.write(f"export {key}={shlex.quote(value)}\n")
 with open(sys.argv[2], "w", encoding="utf-8") as docker_file:
-    for key, value in values.items():
+    for key, value in docker_values.items():
         docker_file.write(f"{key}={value}\n")
 PY
 # shellcheck disable=SC1091
 source "$tmp/pg.env"
 chmod 600 "$tmp/pg.env" "$tmp/docker.env"
+
+docker_net_args=()
+if [[ $(uname -s) != Darwin ]]; then
+  docker_net_args=(--network host)
+fi
 
 major=0
 if command -v pg_dump >/dev/null 2>&1; then
@@ -92,7 +101,7 @@ run_dump() {
     pg_dump --format=custom --compress=6 --no-owner --no-privileges --file="$destination" --dbname="$PGDATABASE"
   else
     # Docker's container filesystem is isolated, so stream the custom dump to stdout.
-    docker run --rm --network host --env-file "$tmp/docker.env" "$pg_image" \
+    docker run --rm "${docker_net_args[@]}" --env-file "$tmp/docker.env" "$pg_image" \
       pg_dump --format=custom --compress=6 --no-owner --no-privileges --dbname="$PGDATABASE" >"$destination"
   fi
 }
@@ -101,7 +110,7 @@ run_query() {
   if command -v psql >/dev/null 2>&1 && ((major >= 17)); then
     psql --no-psqlrc --tuples-only --no-align --command="$sql" --dbname="$PGDATABASE"
   else
-    docker run --rm --network host --env-file "$tmp/docker.env" "$pg_image" \
+    docker run --rm "${docker_net_args[@]}" --env-file "$tmp/docker.env" "$pg_image" \
       psql --no-psqlrc --tuples-only --no-align --command="$sql" --dbname="$PGDATABASE"
   fi
 }

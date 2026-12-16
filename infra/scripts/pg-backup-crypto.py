@@ -224,16 +224,23 @@ class S3Client:
     def __init__(self) -> None:
         endpoint = env_first("BACKUP_S3_ENDPOINT", "S3_ENDPOINT", "R2_ENDPOINT")
         bucket = env_first("BACKUP_S3_BUCKET", "S3_BUCKET", "R2_BUCKET")
-        access = env_first("AWS_ACCESS_KEY_ID", "S3_ACCESS_KEY_ID", "R2_ACCESS_KEY_ID")
-        secret = env_first("AWS_SECRET_ACCESS_KEY", "S3_SECRET_ACCESS_KEY", "R2_SECRET_ACCESS_KEY")
+        explicit_access = env_first("BACKUP_S3_ACCESS_KEY_ID", "S3_ACCESS_KEY_ID", "R2_ACCESS_KEY_ID")
+        explicit_secret = env_first("BACKUP_S3_SECRET_ACCESS_KEY", "S3_SECRET_ACCESS_KEY", "R2_SECRET_ACCESS_KEY")
+        using_explicit_creds = bool(explicit_access or explicit_secret)
+        access = explicit_access or env_first("AWS_ACCESS_KEY_ID")
+        secret = explicit_secret or env_first("AWS_SECRET_ACCESS_KEY")
         if not endpoint or not bucket or not access or not secret:
             fail("S3 endpoint, bucket, access key, and secret key are required")
         self.endpoint = endpoint.rstrip("/")
         self.bucket = bucket
         self.access = access
         self.secret = secret
-        self.region = env_first("AWS_REGION", "S3_REGION", "R2_REGION", default="auto")
-        self.service = env_first("S3_SERVICE", "R2_SERVICE", default="s3")
+        self.region = (
+            env_first("BACKUP_S3_REGION", "S3_REGION", "R2_REGION", default="auto")
+            if using_explicit_creds
+            else env_first("BACKUP_S3_REGION", "S3_REGION", "R2_REGION", "AWS_REGION", default="auto")
+        )
+        self.service = env_first("BACKUP_S3_SERVICE", "S3_SERVICE", "R2_SERVICE", default="s3")
 
     def _url(self, key: str = "", query: str = "") -> str:
         path = "/" + urllib.parse.quote(self.bucket, safe="")
