@@ -10,9 +10,11 @@ import { getPool, query } from "@/lib/server/db";
 import { mcpResourceWorkspace } from "@/lib/mcp";
 import { publicOrigin } from "@/lib/origin";
 import { sendSmtp, smtpEnabled } from "@/lib/server/mailer";
-import { invitationEmail, otpEmail, type EmailMessage } from "@/lib/email";
+import { enrollmentEmail, invitationEmail, otpEmail, type EmailMessage } from "@/lib/email";
 import { deliverEmail, emailBackend, emailFailure, type EmailBackend } from "@/lib/email-delivery";
 import { socialProvidersConfig } from "@/lib/social-providers";
+import { ENROLLMENT_DAYS, INVITE_ONLY_CODE, INVITE_ONLY_MESSAGE, mayCreateAccount, mayCreateWorkspace } from "@/lib/enrollment";
+import { claimEnrollment, hasPendingEnrollment, hasPendingOrgInvitation, isPlatformAdminUser, recordEnrolledWorkspace } from "@/lib/server/enrollment";
 import { oidcIdTokenClaims, requireActiveWorkspaceMembership, trustedAccountLinkingProviders } from "@/lib/oauth-membership";
 
 // Better Auth runs inside the web app, on the app's Postgres (migration 0005). The app is also the
@@ -131,11 +133,43 @@ async function deliver(what: string, to: string, message: EmailMessage, sendInfr
   );
 }
 
+/**
+ * Emails a GitFacet enrollment: the link lets `to` create an account and one workspace. Without
+ * an email service (development) the link is logged; the admin console shows it too.
+ */
+export async function sendEnrollmentEmail(to: string, link: string, inviter: { name: string; email: string }): Promise<void> {
+  const inviterName = inviter.name || inviter.email;
+  await deliver(
+    "enrollment",
+    to,
+    enrollmentEmail(APP_NAME, { link, inviter: inviterName, expiresDays: ENROLLMENT_DAYS }),
+    () =>
+      sendEmail({
+        template: "application-invite",
+        to,
+        variables: { inviteLink: link, inviterName, inviterEmail: inviter.email, inviteeEmail: to, appName: APP_NAME, expirationDays: String(ENROLLMENT_DAYS) },
+      }),
+    link,
+  );
+}
+
 function plugins() {
   const list = [
     organization({
-      // Any signed-in person may create a workspace (the onboarding flow does it).
-      allowUserToCreateOrganization: true,
+      // Invite-only beta: a workspace needs a GitFacet enrollment (or a GitFacet admin). The
+      // enrollment is used up in beforeCreateOrganization, atomically.
+      allowUserToCreateOrganization: async (user) =>
+        mayCreateWorkspace({ emailVerified: user.emailVerified, platformAdmin: await isPlatformAdminUser(user.id, user.emailVerified), pendingEnrollment: await hasPendingEnrollment(user.email) }),
+      organizationHooks: {
+        async beforeCreateOrganization({ user }) {
+          if (await isPlatformAdminUser(user.id, user.emailVerified)) return;
+          // Two creations racing on one enrollment: only one claims it.
+          if (!user.emailVerified || !(await claimEnrollment(user.email))) throw new APIError("FORBIDDEN", { message: INVITE_ONLY_MESSAGE });
+        },
+        async afterCreateOrganization({ organization, user }) {
+          await recordEnrolledWorkspace(user.email, organization.id);
+        },
+      },
       creatorRole: "owner",
       invitationExpiresIn: 7 * 24 * 3600,
       async sendInvitationEmail(data) {
@@ -256,6 +290,24 @@ function create() {
       cookiePrefix: "gitfacet",
     },
     plugins: plugins(),
+    // Invite-only beta: every way of creating an account (email and password, email code, Google,
+    // GitHub) goes through this hook. Accounts made at invite time (reserveAccount) are created after
+    // their invitation, so they pass. Without an invitation or an enrollment: refused.
+    databaseHooks: {
+      user: {
+        create: {
+          async before(user) {
+            const email = String(user.email ?? "");
+            const [pendingInvitation, pendingEnrollment] = await Promise.all([hasPendingOrgInvitation(email), hasPendingEnrollment(email)]);
+            if (!mayCreateAccount({ pendingInvitation, pendingEnrollment })) {
+              throw new APIError("FORBIDDEN", { code: INVITE_ONLY_CODE, message: INVITE_ONLY_MESSAGE });
+            }
+          },
+        },
+      },
+    },
+    // A refused Google or GitHub sign-in comes back to the sign-in screen with ?error=<code>.
+    onAPIError: { errorURL: `${appUrl()}/sign-in` },
   });
 }
 

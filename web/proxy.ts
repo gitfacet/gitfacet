@@ -2,12 +2,12 @@ import { NextResponse, type NextRequest } from "next/server";
 import { getSessionCookie } from "better-auth/cookies";
 import { isGitInfoRefsPath } from "@/lib/git-info-refs-redirect";
 
-// Fail closed (SEC-24.1): every page and route needs a session, except sign-in, sign-up and the
-// public pages: marketing (/home, /product/*, /manifesto), documentation, and the entry point (/),
+// Fail closed (SEC-24.1): every page and route needs a session, except sign-in, sign-up, request
+// access (invite-only beta) and the public pages: marketing (/home, /product/*, /manifesto), documentation, and the entry point (/),
 // which sends signed-out visitors to /home and signed-in users to their workspace (app/page.tsx).
 // The cookie check here is optimistic (it only sees that a session cookie exists); every page and
 // route still checks the session on the server (lib/server/session.ts), which is authoritative.
-const PUBLIC = [/^\/$/, /^\/home$/, /^\/product\/.+/, /^\/manifesto$/, /^\/sign-in(?:\/.*)?$/, /^\/sign-up(?:\/.*)?$/, /^\/docs(?:\/.*)?$/, /^\/llms\.txt$/];
+const PUBLIC = [/^\/$/, /^\/home$/, /^\/product\/.+/, /^\/manifesto$/, /^\/sign-in(?:\/.*)?$/, /^\/sign-up(?:\/.*)?$/, /^\/request-access$/, /^\/docs(?:\/.*)?$/, /^\/llms\.txt$/];
 
 // The first Git request must be able to receive a redirect before any session check. The handler
 // validates every segment and returns 404 for invalid shapes, so this exact path exception does
@@ -41,5 +41,5 @@ export default function proxy(req: NextRequest) {
 // Never exclude by file extension: reader URLs (/<workspace>/gh/<owner>/<repo>/read/<path>) and
 // repository names (next.js) end in ".js", ".png", ".csv"... and must go through the session check.
 export const config = {
-  matcher: ["/((?!_next/|api/internal(?:/|$)|api/github/webhook(?:/|$)|api/health(?:/|$)|api/oauth/token(?:/|$)|api/auth(?:/|$)|\\.well-known/(?:oauth-authorization-server|openid-configuration)/api/auth$|\\.well-known/oauth-protected-resource/(?!(?:home|docs|team|onboarding|connect|repos|sign-in|sign-up|sso-callback|llms-txt|accept-invitation|oauth|device|brand|settings|integrations|new|gh|favicon-ico|robots-txt|sitemap-xml|product|security|compare|manifesto|pricing|customers|about|blog|company|legal|privacy|terms|solutions|changelog|api|healthz|ready|well-known|admin|login|static|git|www|next)/)[A-Za-z0-9][A-Za-z0-9-]{0,62}/mcp/?$|(?!(?:home|docs|team|onboarding|connect|repos|sign-in|sign-up|sso-callback|llms-txt|accept-invitation|oauth|device|brand|settings|integrations|new|gh|favicon-ico|robots-txt|sitemap-xml|product|security|compare|manifesto|pricing|customers|about|blog|company|legal|privacy|terms|solutions|changelog|api|healthz|ready|well-known|admin|login|static|git|www|next)/)[A-Za-z0-9][A-Za-z0-9-]{0,62}/mcp/?$).*)"],
+  matcher: ["/((?!_next/|api/internal(?:/|$)|api/github/webhook(?:/|$)|api/health(?:/|$)|api/oauth/token(?:/|$)|api/auth(?:/|$)|\\.well-known/(?:oauth-authorization-server|openid-configuration)/api/auth$|\\.well-known/oauth-protected-resource/(?!(?:home|docs|team|onboarding|connect|repos|sign-in|sign-up|sso-callback|llms-txt|request-access|enroll|accept-invitation|oauth|device|brand|settings|integrations|new|gh|favicon-ico|robots-txt|sitemap-xml|product|security|compare|manifesto|pricing|customers|about|blog|company|legal|privacy|terms|solutions|changelog|api|healthz|ready|well-known|admin|login|static|git|www|next)/)[A-Za-z0-9][A-Za-z0-9-]{0,62}/mcp/?$|(?!(?:home|docs|team|onboarding|connect|repos|sign-in|sign-up|sso-callback|llms-txt|request-access|enroll|accept-invitation|oauth|device|brand|settings|integrations|new|gh|favicon-ico|robots-txt|sitemap-xml|product|security|compare|manifesto|pricing|customers|about|blog|company|legal|privacy|terms|solutions|changelog|api|healthz|ready|well-known|admin|login|static|git|www|next)/)[A-Za-z0-9][A-Za-z0-9-]{0,62}/mcp/?$).*)"],
 };

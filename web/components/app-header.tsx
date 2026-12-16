@@ -1,11 +1,13 @@
 import Link from "next/link";
 import { currentSession } from "@/lib/server/session";
+import { currentPlatformAdmin } from "@/lib/server/admin";
 import { UserMenu, WorkspaceSwitcher } from "@/components/workspace/workspace-menu";
 import { RememberWorkspace } from "@/components/workspace/remember-workspace";
 
 export async function AppHeader() {
   const session = await currentSession();
   if (!session) return null;
+  const admin = await currentPlatformAdmin();
   return (
     <header className="flex items-center justify-between gap-2 border-b px-4 py-2">
       {session.orgId && <RememberWorkspace orgId={session.orgId} />}
@@ -23,6 +25,11 @@ export async function AppHeader() {
         <Link href="/docs" className="text-muted-foreground hover:text-foreground">
           Docs
         </Link>
+        {admin && (
+          <Link href="/admin" className="text-muted-foreground hover:text-foreground">
+            Admin
+          </Link>
+        )}
       </nav>
       <div className="flex min-w-0 items-center gap-3">
         <WorkspaceSwitcher />

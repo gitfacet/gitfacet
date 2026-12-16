@@ -99,7 +99,7 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
               <Link href="/manifesto">Read the manifesto →</Link>
             </p>
             <div className="gf-actions">
-              <Link className="gf-button gf-button-primary" href="/sign-up">
+              <Link className="gf-button gf-button-primary" href="/request-access">
                 Create a workspace
               </Link>
             </div>

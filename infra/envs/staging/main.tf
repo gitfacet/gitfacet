@@ -27,8 +27,13 @@ locals {
     for k, v in { EMAIL_FROM = coalesce(var.email_from, "GitFacet Staging <no-reply@${var.zone}>") } : k => v if local.smtp_enabled
   }
 
+  # Invite-only beta: the admins of this workspace are the GitFacet admins (/admin).
+  web_admin_variables = {
+    for k, v in { GITFACET_ADMIN_ORG_ID = var.gitfacet_admin_org_id } : k => v if v != ""
+  }
+
   web_optional_secrets = {
-    for k, v in { BETTER_AUTH_API_KEY = var.better_auth_api_key, SMTP_PASSWORD = var.resend_api_key } : k => v if v != ""
+    for k, v in { BETTER_AUTH_API_KEY = var.better_auth_api_key, SMTP_PASSWORD = var.resend_api_key, SLACK_BOT_TOKEN = var.slack_bot_token } : k => v if v != ""
   }
 }
 
@@ -69,7 +74,7 @@ module "railway" {
     GITHUB_APP_SLUG        = var.github_app.slug
     GOOGLE_CLIENT_ID       = var.google_client_id
     GITHUB_OAUTH_CLIENT_ID = var.github_oauth_client_id
-  }, local.web_email_variables)
+  }, local.web_email_variables, local.web_admin_variables)
   web_secret_variables = merge({
     BETTER_AUTH_SECRET         = var.better_auth_secret
     GOOGLE_CLIENT_SECRET       = var.google_client_secret

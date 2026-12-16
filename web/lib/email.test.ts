@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { invitationEmail, otpEmail, smtpConfig } from "./email.ts";
+import { enrollmentEmail, invitationEmail, otpEmail, smtpConfig } from "./email.ts";
 
 test("smtpConfig: disabled without SMTP_PASSWORD", () => {
   assert.equal(smtpConfig({}), null);
@@ -52,4 +52,12 @@ test("invitationEmail: link present, user-controlled names escaped in HTML", () 
   assert.ok(m.html.includes('href="https://gitfacet.com/accept-invitation/inv_1"'));
   assert.ok(!m.html.includes("<script>"));
   assert.ok(m.html.includes("Eve &lt;script&gt;") && m.html.includes("Acme &quot;&amp;&quot; Co"));
+});
+
+test("enrollmentEmail: link present, inviter name escaped in HTML", () => {
+  const m = enrollmentEmail("GitFacet", { link: "https://gitfacet.com/enroll/abc", inviter: "<b>Ops</b>", expiresDays: 14 });
+  assert.match(m.text, /https:\/\/gitfacet\.com\/enroll\/abc/);
+  assert.match(m.html, /href="https:\/\/gitfacet\.com\/enroll\/abc"/);
+  assert.ok(!m.html.includes("<b>Ops</b>"));
+  assert.match(m.text, /14 days/);
 });

@@ -13,7 +13,7 @@
 export const RESERVED_WORKSPACE_SLUGS: ReadonlySet<string> = new Set([
   // app routes
   "home", "docs", "team", "onboarding", "connect", "repos", "sign-in", "sign-up", "sso-callback", "llms-txt",
-  "accept-invitation", "oauth", "device",
+  "request-access", "enroll", "accept-invitation", "oauth", "device",
   "brand", "settings", "integrations", "new", "gh", "favicon-ico", "robots-txt", "sitemap-xml",
   // public website, including pages planned but not built yet
   "product", "security", "compare",
