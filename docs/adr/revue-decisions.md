@@ -75,7 +75,7 @@ The following decisions are the canonical V1 scope. They supersede exploratory w
 | Q-22 | A leaked upstream secret is rotated with standard GitHub revocation and replacement practice. GitFacet does not invent a separate rotation protocol. |
 | Q-23, Q-32, Q-39 | GitHub history and signed commits are authoritative. GPG/SSH signature verification and historical GDPR author scrubbing are outside V1. |
 | Q-26 | Git LFS is unsupported in V1. LFS endpoints return 404 and pointer files are ordinary Git files. |
-| Q-27 | Service-account and user JWTs have a one-hour V1 ceiling. Removing a directory entry revokes access on the next request. Revoking a database client secret stops future exchanges and clears cached control-plane credentials. |
+| Q-27 | Service-account and user JWTs have a one-hour V1 ceiling. Removing a directory entry revokes access on the next request. Revoking a database client secret deletes its database row, and each token exchange queries the current database store, so future exchanges fail. |
 | Q-31 | An upstream emergency merge commit is treated as a mixed commit and is filtered by visible paths. |
 | Q-40 | Governance remains in `.permissions` and `.org/` Git files. V1 has no in-product approval-workflow layer. |
 | Q-41, Q-50 | Read and operator audit logs and indirect side-channel leakage follow the GitHub baseline. V1 does not promise elimination of response-size or timing side channels. |

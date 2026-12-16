@@ -77,7 +77,7 @@ The V1 performance guarantees apply inside a declared per-repository envelope of
 #### Scenario: concurrent pushes and reads (J1)
 - **GIVEN** 3 identities pushing in their folders and 7 identities fetching in a loop for 30 s
 - **WHEN** each fetch, then a fresh clone by 13 identities, is inspected
-- **THEN** no top-level folder outside the identity's view is present, no marker or pushed token of another folder appears in any file, and commits that touch only hidden paths are absent. A message on a mixed commit may remain visible under `vue-filtree`.
+- **THEN** no top-level folder outside the identity's view is present, and no marker or pushed token of another folder appears in any commit message or file of any commit.
 
 ### Requirement: Propagation
 [NEW] (budget) An accepted commit SHALL be received by another reader of the folder on its next fetch, within 10 s of the end of the push in front of GitHub.

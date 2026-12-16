@@ -40,7 +40,7 @@ git clone https://git.gitfacet.com/acme/brain.git
 
 - The token endpoint comes from the gateway's discovery document (`gitfacet_token_endpoint`). Each exchange returns a machine token valid at most one hour.
 - The credential helper exchanges again when the token has under two minutes left, so long jobs keep working.
-- Removing the service account from the repository directory revokes it at the next gateway request. Revoking or deleting the database client secret stops future exchanges and clears cached control-plane credentials. A JWT already accepted by the stateless gateway remains valid until its one-hour expiry unless the directory entry is removed.
+- Removing the service account from the repository directory revokes it at the next gateway request. Revoking or deleting the database client secret deletes its database row, and each token exchange queries the current database store, so future exchanges fail. A JWT already accepted by the stateless gateway remains valid until its one-hour expiry unless the directory entry is removed.
 - A secret read from `GITFACET_CLIENT_SECRET` is never written to disk: renewal reads the variable again. A secret passed with `--client-secret` is kept in `hosts.json` (0600) so renewal works, with a warning that the command line can leak through shell history and process lists. `gfct auth logout` removes it.
 - `gfct auth whoami` shows `mode: client_credentials` and the client ID.
 
