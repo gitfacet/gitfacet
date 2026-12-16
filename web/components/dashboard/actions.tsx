@@ -10,6 +10,9 @@ export const MESSAGES: Record<string, string> = {
   not_admin: "Only workspace admins can do this.",
   bad_origin: "Request refused (unexpected origin).",
   not_found: "Not found. Reload the page.",
+  invalid_role: "Unknown role.",
+  own_role: "You can't change your own role. Ask another workspace admin.",
+  owner: "Only the workspace owner can change the owner's role.",
   github_unavailable: "GitHub isn't responding. Try again in a moment.",
 };
 

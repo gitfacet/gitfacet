@@ -1,5 +1,6 @@
 import { Badge } from "@/components/ui/badge";
 import type { PersonRow } from "@/lib/people";
+import { MemberRole } from "./member-role";
 import { Person } from "./person";
 import { RevokeInvitation } from "./revoke-invitation";
 
@@ -25,7 +26,7 @@ export function PeoplePanel({ rows, me, workspaceAdmin }: { rows: PersonRow[]; m
                 <Person row={row} me={me} />
               </th>
               <td className="px-3 py-2.5">
-                <Workspace row={row} admin={workspaceAdmin} />
+                <Workspace row={row} admin={workspaceAdmin} me={me} />
               </td>
             </tr>
           ))}
@@ -35,12 +36,16 @@ export function PeoplePanel({ rows, me, workspaceAdmin }: { rows: PersonRow[]; m
   );
 }
 
-function Workspace({ row, admin }: { row: PersonRow; admin: boolean }) {
+function Workspace({ row, admin, me }: { row: PersonRow; admin: boolean; me: string }) {
   const role = row.member?.role ?? row.invitation?.role;
+  // The server refuses the same cases: your own role, and the owner's.
+  const editable = admin && row.member && row.member.userId !== me && !row.member.owner;
   return (
     <div className="flex items-center gap-2">
-      {row.member ? (
-        <Badge variant={role === "org:admin" ? "secondary" : "outline"}>{role === "org:admin" ? "Workspace admin" : "Member"}</Badge>
+      {row.member && editable ? (
+        <MemberRole userId={row.member.userId} name={row.member.name} role={row.member.role} />
+      ) : row.member ? (
+        <Badge variant={role === "org:admin" ? "secondary" : "outline"}>{row.member.owner ? "Workspace owner" : role === "org:admin" ? "Workspace admin" : "Member"}</Badge>
       ) : (
         row.invitation && (
           <>
