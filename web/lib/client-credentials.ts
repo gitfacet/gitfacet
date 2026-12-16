@@ -47,7 +47,7 @@ function sameHash(a: string, b: string): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// Managing secrets: the account's owner or a super-admin of the head, like minting a token.
+// Managing secrets: the account's owner or a repository admin of the head, like minting a token.
 // ---------------------------------------------------------------------------
 
 type Allowed = { ok: true; machineId: string; me: string };

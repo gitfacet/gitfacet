@@ -3,7 +3,7 @@
 // decides what it may do, like for a person. Creating one creates the machine, then commits the
 // entry; if the commit fails the machine is deleted, so there are never machines the directory
 // doesn't know. Tokens are short-lived JWTs (at most an hour, the gateway's limit), minted for the
-// account's owner (if it has one) or a super-admin.
+// account's owner (if it has one) or a repository admin.
 import type { RepoModel } from "./acl.ts";
 import { applyChange, IdentityError, type DirectoryChange } from "./identities.ts";
 import {

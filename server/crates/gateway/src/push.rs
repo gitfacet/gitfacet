@@ -4213,9 +4213,9 @@ mod tests {
             (
                 text(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "git-acl: view unavailable: contact a super-admin",
+                    "git-acl: view unavailable: contact a repository admin",
                 ),
-                "git-acl: view unavailable: contact a super-admin",
+                "git-acl: view unavailable: contact a repository admin",
                 PhaseOutcome::Error,
             ),
             (

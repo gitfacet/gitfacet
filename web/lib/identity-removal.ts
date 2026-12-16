@@ -25,7 +25,7 @@ export type RemovalPlan = {
     folders: string[];
     /** Service accounts left without an owner. */
     services: string[];
-    /** Folders only super-admins can open once the commit is in. */
+    /** Folders only repository admins can open once the commit is in. */
     closed: string[];
   };
   /** Identifies the exact result, so what is committed is what was reviewed. */
@@ -78,7 +78,7 @@ const grantsTo = (p: PermFile, name: string) => [p.folder, ...Object.values(p.fi
 export async function planRemoval(read: (path: string) => Promise<string>, dir: DirectoryFile | null, model: RepoModel, name: string): Promise<RemovalPlan> {
   const identities = dir ? parseIdentities(dir.text) : [];
   const services = identities.filter((i) => i.owner === name).map((i) => i.name);
-  const base = applyChange(dir, { action: "remove", name }); // refuses an unknown name and the last super-admin
+  const base = applyChange(dir, { action: "remove", name }); // refuses an unknown name and the last repository admin
   const service = identities.find((i) => i.name === name)?.type === "service";
   const directory = base.files.find((f) => f.path === IDENTITIES_PATH)!.text!;
   const changes: FileChange[] = [{ path: IDENTITIES_PATH, ...(dir!.path === USERS_PATH ? { from: USERS_PATH } : {}), before: dir!.text, after: directory }];

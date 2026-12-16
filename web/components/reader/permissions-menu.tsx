@@ -77,7 +77,7 @@ export function PermissionsMenu({ access, repoName, url, explorerHref }: { acces
                 {access.kind === "blocked"
                   ? access.reason
                   : access.role === "admin"
-                    ? "The .org folder is only for super-admins. It can't be shared."
+                    ? "The .org folder is only for repository admins. It can't be shared."
                     : "Only people with Full access here can see and change who has access."}
               </p>
             </div>
@@ -252,7 +252,7 @@ function Rules({ access, draft, repoName, onChange }: { access: Editable; draft:
           Inherit access from parent folders
         </label>
       )}
-      <p className="px-2 py-1 text-xs text-muted-foreground">Super-admins always have full access.</p>
+      <p className="px-2 py-1 text-xs text-muted-foreground">Repository admins always have full access.</p>
     </>
   );
 }

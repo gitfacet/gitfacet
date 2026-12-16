@@ -1,6 +1,6 @@
 // POST /api/org/repos/[id]/identities/token — mints a short-lived machine JWT for a service
 // account of the repository's directory. Body: { name, seconds } (900 or 3600). Only the account's
-// owner or a super-admin of the head may mint one; anyone else gets the same 404 as for an unknown
+// owner or a repository admin of the head may mint one; anyone else gets the same 404 as for an unknown
 // account. The token is returned once and never stored nor logged.
 import { checkOrigin } from "@/lib/org";
 import { PUSH_FAILURE_TEXT } from "@/lib/permissions-edit";

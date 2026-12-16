@@ -64,17 +64,17 @@ function Summary({ name, service, groups, emptied, folders, services, closed }: 
       )}
       {emptied.length > 0 && (
         <li className="text-amber-700 dark:text-amber-400">
-          Nobody is left in <Names items={emptied.map((g) => `@${g}`)} />: folders only open to {emptied.length === 1 ? "that group" : "those groups"} close for everyone but super-admins.
+          Nobody is left in <Names items={emptied.map((g) => `@${g}`)} />: folders only open to {emptied.length === 1 ? "that group" : "those groups"} close for everyone but repository admins.
         </li>
       )}
       {closed.length > 0 && (
         <li className="text-amber-700 dark:text-amber-400">
-          Nobody else has access to <Names items={closed.map(folder)} />: only super-admins will. The files stay there.
+          Nobody else has access to <Names items={closed.map(folder)} />: only repository admins will. The files stay there.
         </li>
       )}
       {services.length > 0 && (
         <li className="text-amber-700 dark:text-amber-400">
-          <Names items={services} /> {services.length === 1 ? "keeps" : "keep"} working without an owner: only super-admins can manage {services.length === 1 ? "it" : "them"}.
+          <Names items={services} /> {services.length === 1 ? "keeps" : "keep"} working without an owner: only repository admins can manage {services.length === 1 ? "it" : "them"}.
         </li>
       )}
       {!service && (

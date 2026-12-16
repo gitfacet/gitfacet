@@ -404,7 +404,7 @@ export class BootstrapError extends Error {
   }
 }
 
-const FORBIDDEN_EXISTING_DIRECTORY = "This repository already has a GitFacet directory. Only a repository super-admin can add members; workspace roles never widen repository rights.";
+const FORBIDDEN_EXISTING_DIRECTORY = "This repository already has a GitFacet directory. Only a repository admin can add members; workspace roles never widen repository rights.";
 const UNVERIFIED = "Verify your own GitHub access to this repository first.";
 
 function renderIdentities(identity: BootstrapIdentity, issuerUrl: string, username: string, admin = true): string {

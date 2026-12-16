@@ -1,6 +1,6 @@
 // Saving a change to the directory of identities as one commit on the served branch, with the same
 // compare-and-swap as folder access (permissions-save.ts): the commit sits on the exact head whose
-// rights were checked, and the branch only moves if it still points there. Only a super-admin of
+// rights were checked, and the branch only moves if it still points there. Only a repository admin of
 // that head may change the directory, like a push of `.org/` through the gateway.
 import { directoryName, resolve, type RepoModel } from "./acl.ts";
 import { applyChange, IDENTITIES_PATH, IdentityError, parseIdentities, USERS_PATH, type DirectoryChange, type DirectoryFile, type Identity, type IdentityRequest } from "./identities.ts";
@@ -42,14 +42,14 @@ export async function directoryAt(deps: Pick<IdentityDeps, "readText">, sha: str
   return path ? { path, text: await deps.readText(sha, path) } : null;
 }
 
-/** Who the caller is in the directory of this head, and whether they are a super-admin. */
+/** Who the caller is in the directory of this head, and whether they are a repository admin. */
 export function callerIn(model: RepoModel, caller: Caller): { me: string | null; superAdmin: boolean } {
   const me = directoryName(model.org, caller.sub, caller.emails);
   return { me, superAdmin: !!me && model.org.admins.includes(me) };
 }
 
 const NOT_IN_DIRECTORY: Failure = { ok: false, status: 403, error: "forbidden", message: "Your account isn't in this repository's directory, so it can't change it." };
-const NOT_SUPER_ADMIN: Failure = { ok: false, status: 403, error: "forbidden", message: "Only super-admins (admin: true in the directory) can change identities." };
+const NOT_SUPER_ADMIN: Failure = { ok: false, status: 403, error: "forbidden", message: "Only repository admins (admin: true in the directory) can change identities." };
 
 /**
  * May the caller see the directory: `.org/` is readable by whoever reads the repository root
@@ -60,7 +60,7 @@ export function mayReadDirectory(model: RepoModel, caller: Caller): boolean {
   return !!me && (superAdmin || resolve(model, me, "", "dir").role !== "none");
 }
 
-/** Super-admin of this head, or the reason they can't change the directory. */
+/** Repository admin of this head, or the reason they can't change the directory. */
 export function mayEditDirectory(model: RepoModel, caller: Caller): { ok: true; me: string } | Failure {
   const { me, superAdmin } = callerIn(model, caller);
   if (!me) return NOT_IN_DIRECTORY;
@@ -69,7 +69,7 @@ export function mayEditDirectory(model: RepoModel, caller: Caller): { ok: true; 
 }
 
 /**
- * May the caller mint a token for service account `name`: its owner (if any), or a super-admin. Returns the
+ * May the caller mint a token for service account `name`: its owner (if any), or a repository admin. Returns the
  * machine id the token is for.
  */
 export function mayMintToken(model: RepoModel, identities: Identity[], caller: Caller, name: string): { ok: true; machineId: string; me: string } | Failure {
@@ -83,7 +83,7 @@ export function mayMintToken(model: RepoModel, identities: Identity[], caller: C
 }
 
 /**
- * What removing `name` would change, for a super-admin of the head: the diff is repository content,
+ * What removing `name` would change, for a repository admin of the head: the diff is repository content,
  * so nobody else gets it.
  */
 export async function previewRemoval(deps: IdentityReadDeps, req: { name: string; caller: Caller }): Promise<{ ok: true; preview: RemovalPreview } | Failure> {
@@ -109,7 +109,7 @@ function planChange(dir: DirectoryFile | null, change: DirectoryChange): { chang
   return { changes: [{ path: IDENTITIES_PATH, ...(dir!.path === USERS_PATH ? { from: USERS_PATH } : {}), before: dir!.text, after }], message: edit.message };
 }
 
-/** The commit a change would make, for a super-admin of the head, like `previewRemoval`. */
+/** The commit a change would make, for a repository admin of the head, like `previewRemoval`. */
 export async function previewIdentityChange(deps: IdentityReadDeps, req: { change: DirectoryChange; caller: Caller }): Promise<{ ok: true; preview: CommitPreview } | Failure> {
   try {
     const head = await deps.loadHead();

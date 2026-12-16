@@ -2,7 +2,7 @@
 //   GET:    { clientId, secrets: [{ id, name, createdBy, createdAt, lastUsedAt }] }
 //   POST:   { name } → { clientId, secret, info }. The secret is returned once, never stored nor logged.
 //   DELETE: { secretId } → revokes that secret.
-// Only the account's owner or a super-admin of the head may do any of it; anyone else, and any
+// Only the account's owner or a repository admin of the head may do any of it; anyone else, and any
 // account bound to another workspace or repository, gets the same 404 as an unknown account.
 import { createClientSecret, listClientSecrets, revokeClientSecret } from "@/lib/client-credentials";
 import type { Failure } from "@/lib/identities-save";

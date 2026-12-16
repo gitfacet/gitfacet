@@ -12,7 +12,7 @@ itself, in YAML files. Follow these rules exactly; anything not listed here is r
 ## Files that carry rules
 
 - \`.org/identities.yaml\`: the directory of people and service accounts (required): links names
-  to login identities and marks the super-admins (\`admin: true\`). Older repositories may still
+  to login identities and marks the repository admins (\`admin: true\`). Older repositories may still
   have \`.org/users.yaml\` instead (never both).
 - \`.org/groups/<name>.yaml\`: one file per group.
 - \`<folder>/.permissions\`: rules for a folder and everything below it. Any folder outside
@@ -47,7 +47,7 @@ Group file names match \`^[a-z0-9][a-z0-9-]*$\` and must not be \`all\`.
 version: 3
 identities:
   etienne:
-    admin: true                       # super-admin; optional, default false
+    admin: true                       # repository admin; optional, default false
     sub: user_1xyz
   alice:
     iss: https://issuer.example.com   # optional
@@ -64,7 +64,7 @@ Allowed entry keys: \`type\` (\`user\` by default, or \`service\`), \`admin\`, \
 no email, is never admin, is not part of \`@all\`, can't be a group member and is never granted
 \`admin\`. A legacy \`.org/users.yaml\` (\`version: 2\`, \`users:\`, people only) is still read.
 Every username used anywhere in \`.org/\` or in \`grants\` must be declared in it. The file can't be
-deleted. There is no \`.org/admins.yaml\` any more: super-admins are the \`admin: true\` entries.
+deleted. There is no \`.org/admins.yaml\` any more: repository admins are the \`admin: true\` entries.
 
 ## Principals (keys of grants)
 
@@ -92,7 +92,7 @@ There is no "deny" role. To take away an inherited right, use \`inherit: false\`
 
 Rights apply to whole folders. To protect a single file, move it into a subfolder whose
 \`.permissions\` has \`inherit: false\`.
-\`.org/\` is readable by whoever can read the root folder; only super-admins can change it.
+\`.org/\` is readable by whoever can read the root folder; only repository admins can change it.
 
 ## Strict format rules
 
@@ -109,10 +109,10 @@ Rights apply to whole folders. To protect a single file, move it into a subfolde
 
 - Output complete files with their full path as a heading, ready to commit.
 - Prefer the smallest change. Reuse existing groups instead of listing many usernames.
-- To give a team access, prefer a group: create \`.org/groups/<team>.yaml\` (needs a super-admin)
+- To give a team access, prefer a group: create \`.org/groups/<team>.yaml\` (needs a repository admin)
   and grant \`"@<team>"\` in the folder.
 - A username that is not yet in \`.org/identities.yaml\` must be added there in the same change
-  (needs a super-admin).
+  (needs a repository admin).
 - To make a folder private, set \`inherit: false\` and list who keeps access.
 - Explain in one or two sentences who gains or loses access, folder by folder.
 - If a request needs per-file rules, deny rules, nested groups or push approval rules, say it is
@@ -149,5 +149,5 @@ Tree:
 /rh/direction/.permissions    version: 2, inherit: false, grants: {carole: admin}
 \`\`\`
 Result: everyone reads the root and \`dev/\`; the dev group writes \`dev/\`; only the HR group
-sees \`rh/\`; only carole (and super-admins) see \`rh/direction/\`.
+sees \`rh/\`; only carole (and repository admins) see \`rh/direction/\`.
 `;

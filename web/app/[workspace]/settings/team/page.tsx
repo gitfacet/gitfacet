@@ -141,7 +141,7 @@ export default async function TeamSettingsPage({
       {unlisted && !admin && (
         <div className="rounded-lg border border-dashed px-3 py-2 text-sm text-muted-foreground">
           <p>
-            You aren&apos;t listed in <span className="font-mono">{unlisted}</span>, so you can&apos;t clone from there or see who is. Ask a super-admin to add
+            You aren&apos;t listed in <span className="font-mono">{unlisted}</span>, so you can&apos;t clone from there or see who is. Ask a repository admin to add
             you, with your user ID:
           </p>
           <p className="flex items-center gap-1">

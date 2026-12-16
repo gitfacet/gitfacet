@@ -3,7 +3,7 @@
 // compare-and-swap. Body: { action: "add_user", name, email, admin } | { action: "add_member", name,
 // userId, admin } | { action: "add_service", name, owner? } | { action: "add_users", people:
 // [{ name, email }] } | { action: "remove", name }, with `preview: true` to get the diff without writing
-// anything, or the `digest` of that preview to commit it. Only a super-admin of the head
+// anything, or the `digest` of that preview to commit it. Only a repository admin of the head
 // (admin: true in the directory) may do it, whatever their workspace role: the server resolves it
 // from the repository itself.
 import { IdentityError, parseRequest } from "@/lib/identities";

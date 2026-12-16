@@ -136,7 +136,7 @@ export function IdentitiesPanel({ people, agents, me, repos }: Props) {
       {status}
       {removing && <RemovalDialog repoId={removing.repo.id} repoName={removing.repo.name} name={removing.name} onClose={() => setRemoving(null)} onCommitted={landed} />}
       {repos.some((r) => !r.superAdmin) && (
-        <p className="text-xs text-muted-foreground">Only a repository&apos;s super-admins can add or remove identities there.</p>
+        <p className="text-xs text-muted-foreground">Only a repository&apos;s admins can add or remove identities there.</p>
       )}
     </div>
   );
@@ -182,7 +182,7 @@ function RepoCell({
       <div className="min-w-0">
         <p className="flex flex-wrap items-center gap-x-2 gap-y-1">
           <span className="font-mono">{identity.name}</span>
-          {identity.admin && <Badge variant="secondary">Super-admin</Badge>}
+          {identity.admin && <Badge variant="secondary">Admin</Badge>}
         </p>
         {STATE[identity.state] && <p className="text-xs text-muted-foreground">{STATE[identity.state]}</p>}
       </div>
@@ -194,7 +194,7 @@ function RepoCell({
 function AdminCheckbox({ checked, onChange }: { checked: boolean; onChange: (v: boolean) => void }) {
   return (
     <label className="flex items-center gap-2 text-xs text-muted-foreground">
-      <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} /> Super-admin (every right, edits .org/)
+      <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} /> Repository admin (every right, edits .org/)
     </label>
   );
 }

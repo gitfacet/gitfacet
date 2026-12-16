@@ -150,7 +150,7 @@ export type IdentityEdit = { files: { path: string; text: string | null }[]; mes
  * naming the person are cleared by planRemoval (lib/identity-removal.ts), which every removal uses.
  */
 export function applyChange(dir: DirectoryFile | null, change: IdentityChange): IdentityEdit {
-  if (!dir) throw new IdentityError("no_directory", `This repository has no ${IDENTITIES_PATH}: add one with at least one super-admin first.`);
+  if (!dir) throw new IdentityError("no_directory", `This repository has no ${IDENTITIES_PATH}: add one with at least one repository admin first.`);
   if (change.action === "add_users") {
     const [first, ...others] = change.people;
     const edit = applyChange(dir, { action: "add_user", ...first, admin: false });
@@ -175,7 +175,7 @@ export function applyChange(dir: DirectoryFile | null, change: IdentityChange): 
       const taken = current.find((i) => i.email === change.email);
       if (taken) throw new IdentityError("exists", `${change.email} is already used by ${taken.name}.`);
       entries.set(change.name, doc.createNode(change.admin ? { admin: true, email: change.email } : { email: change.email }));
-      message = `chore(org): add ${change.name} to ${IDENTITIES_PATH}${change.admin ? " as super-admin" : ""}`;
+      message = `chore(org): add ${change.name} to ${IDENTITIES_PATH}${change.admin ? " as repository admin" : ""}`;
       break;
     }
     case "add_member": {
@@ -186,7 +186,7 @@ export function applyChange(dir: DirectoryFile | null, change: IdentityChange): 
       );
       if (taken) throw new IdentityError("exists", `This person is already in the directory as ${taken.name}.`);
       entries.set(change.name, doc.createNode({ ...(change.admin ? { admin: true } : {}), ...(change.iss ? { iss: change.iss } : {}), sub: change.sub }));
-      message = `chore(org): add ${change.name} to ${IDENTITIES_PATH}${change.admin ? " as super-admin" : ""}`;
+      message = `chore(org): add ${change.name} to ${IDENTITIES_PATH}${change.admin ? " as repository admin" : ""}`;
       break;
     }
     case "add_service": {
@@ -212,7 +212,7 @@ export function applyChange(dir: DirectoryFile | null, change: IdentityChange): 
       const target = byName.get(change.name);
       if (!target) throw new IdentityError("not_found", `${change.name} isn't in the directory.`);
       if (target.type === "user" && target.admin && current.filter((i) => i.type === "user" && i.admin).length === 1)
-        throw new IdentityError("last_admin", `${change.name} is the last super-admin: make someone else super-admin first.`);
+        throw new IdentityError("last_admin", `${change.name} is the last repository admin: make someone else a repository admin first.`);
       for (const item of entries.items) if (isMap(item.value) && item.value.get("owner") === change.name) item.value.delete("owner");
       keepComment(entries, change.name);
       entries.delete(change.name);

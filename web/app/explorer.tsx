@@ -724,7 +724,7 @@ function AccessPanel({
           {cutLayer &&
             (cutLayer.own ? (
               <Notice icon={Lock} tone="rose" title="Only people listed here have access">
-                This {here} doesn&apos;t inherit access from its parent folders (inherit: false). Super-admins keep full access.
+                This {here} doesn&apos;t inherit access from its parent folders (inherit: false). Repository admins keep full access.
               </Notice>
             ) : (
               <Notice icon={Lock} tone="rose" title={`Restricted at ${cutLayer.where}`}>
@@ -835,7 +835,7 @@ function AccessPanel({
 
       {model.org.admins.length > 0 && (
         <div>
-          <SectionTitle>Super-admins</SectionTitle>
+          <SectionTitle>Repository admins</SectionTitle>
           <ul>
             {model.org.admins.map((a) => (
               <AccessRow
@@ -843,7 +843,7 @@ function AccessPanel({
                 avatar={<PrincipalAvatar principal={a} />}
                 name={a}
                 control={<RoleSelectLabel role="admin" />}
-                source={`Super-admin: full access everywhere (${model.org.directoryPath ?? ".org/identities.yaml"})`}
+                source={`Repository admin: full access everywhere (${model.org.directoryPath ?? ".org/identities.yaml"})`}
                 href={link(model.org.directoryPath ?? ".org/identities.yaml")()}
               />
             ))}

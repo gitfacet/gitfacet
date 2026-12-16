@@ -1975,7 +1975,7 @@ where
                 tracing::error!(%user, %head, "view unavailable: {error}");
                 Err(text(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "git-acl: view unavailable: contact a super-admin",
+                    "git-acl: view unavailable: contact a repository admin",
                 ))
             }
             Err(ViewError::NonLinear { .. }) => {
@@ -2109,7 +2109,7 @@ where
                 }
                 return Err(text(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "git-acl: view unavailable: contact a super-admin",
+                    "git-acl: view unavailable: contact a repository admin",
                 ));
             }
             Err(ViewError::NonLinear { .. }) => {
