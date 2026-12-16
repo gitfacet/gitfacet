@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Prepare Railway resources left behind by a partial OpenTofu apply, then bootstrap web.
-# railway-prepare-apply.sh <tofu root dir> <gateway image> <web image> [josh cache volume name]
+# railway-prepare-apply.sh <tofu root dir> <gateway image> <web image> [gateway_cache volume name]
 set -euo pipefail
 
-dir=${1:?usage: railway-prepare-apply.sh <tofu root dir> <gateway image> <web image> [josh cache volume name]}
-gw_image=${2:?usage: railway-prepare-apply.sh <tofu root dir> <gateway image> <web image> [josh cache volume name]}
-web_image=${3:?usage: railway-prepare-apply.sh <tofu root dir> <gateway image> <web image> [josh cache volume name]}
-volume_name=${4:-josh-cache}
+dir=${1:?usage: railway-prepare-apply.sh <tofu root dir> <gateway image> <web image> [gateway_cache volume name]}
+gw_image=${2:?usage: railway-prepare-apply.sh <tofu root dir> <gateway image> <web image> [gateway_cache volume name]}
+web_image=${3:?usage: railway-prepare-apply.sh <tofu root dir> <gateway image> <web image> [gateway_cache volume name]}
+volume_name=${4:-git-acl-cache}
 if [[ ! $volume_name =~ ^[a-z0-9][a-z0-9-]{0,62}$ || $volume_name == postgres-volume ]]; then
-  echo "railway-prepare-apply: invalid josh cache volume name: $volume_name" >&2
+  echo "railway-prepare-apply: invalid gateway_cache volume name: $volume_name" >&2
   exit 2
 fi
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -26,13 +26,13 @@ if ! state_list=$("$tofu_bin" -chdir="$dir" state list 2>"$state_err"); then
     exit 1
   fi
 fi
-has_josh_cache=false has_web=false has_gateway=false
-grep -Fqx 'module.railway.railway_volume.josh_cache' <<<"$state_list" && has_josh_cache=true || true
+has_gateway_cache=false has_web=false has_gateway=false
+grep -Fqx 'module.railway.railway_volume.gateway_cache' <<<"$state_list" && has_gateway_cache=true || true
 grep -Fqx 'module.railway.railway_service.web' <<<"$state_list" && has_web=true || true
 grep -Fqx 'module.railway.railway_service.gateway' <<<"$state_list" && has_gateway=true || true
 
 # A complete state needs no API calls and no preparatory apply.
-if [[ $has_josh_cache == true && $has_web == true && $has_gateway == true ]]; then
+if [[ $has_gateway_cache == true && $has_web == true && $has_gateway == true ]]; then
   exit 0
 fi
 
@@ -91,7 +91,7 @@ if [[ -n $project_id ]]; then
     return 1
   }
 
-  if [[ $has_josh_cache == false ]]; then
+  if [[ $has_gateway_cache == false ]]; then
     while IFS=$'\t' read -r volume_id current_volume_name; do
       [[ -n $volume_id ]] || continue
       [[ $current_volume_name == "$volume_name" ]] || continue

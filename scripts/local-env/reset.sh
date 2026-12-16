@@ -39,10 +39,9 @@ else
 fi
 
 "${COMPOSE[@]}" exec -T upstream sh -eu -c 'rm -rf /srv/private/acme/company-brain.git && /usr/local/bin/new-repo private acme/company-brain' >/dev/null
-"${COMPOSE[@]}" --profile "$mode" stop gateway josh >/dev/null
-"${COMPOSE[@]}" --profile "$mode" run --rm --no-deps --entrypoint sh gateway -c 'rm -rf /reference/* /state/*' >/dev/null
+"${COMPOSE[@]}" --profile "$mode" stop gateway >/dev/null
 bash "$SCRIPT_DIR/seed-repo.sh"
-"${COMPOSE[@]}" --profile "$mode" up -d --force-recreate --no-deps josh gateway >/dev/null
+"${COMPOSE[@]}" --profile "$mode" up -d --force-recreate --no-deps gateway >/dev/null
 
 for _ in $(seq 1 120); do
   if curl -fs -o /dev/null http://127.0.0.1:18080/ready; then

@@ -117,7 +117,6 @@ gw_allowlist = (
     "GITFACET_MEMBERSHIP_TTL_SECS",
     "GITFACET_TOKEN_TTL_SECS",
     "GITFACET_CONTROL_TIMEOUT_MS",
-    "JOSH_POOL_MAX_WORKERS",
 )
 gw_lines = [
     f"IDENTITY_PROVIDER={vals.get('IDENTITY_PROVIDER') or 'oidc'}",
@@ -155,7 +154,7 @@ else
 fi
 
 if [[ "$MODE" != saas ]]; then
-  # Start and seed upstream before josh/gateway start so reference sync never races cold seeding.
+  # Start and seed upstream before gateway start so reference sync never races cold seeding.
   upstream_up=(--profile "$MODE" up -d)
   ((REBUILD)) && upstream_up+=(--build)
   upstream_up+=(upstream)

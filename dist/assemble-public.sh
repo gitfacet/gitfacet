@@ -36,9 +36,7 @@ modules/identity-oidc
 modules/tenant-single
 modules/upstream-github
 modules/upstream-local-git
-modules/policy-josh
-modules/reference-repository
-modules/josh-pool
+crates/facet-engine
 "
 # Files outside cli/ required by `cargo test` in the CLI (mock identity provider, fake
 # browser), kept at the same relative path.
@@ -209,6 +207,26 @@ text = re.sub(r'\ntelemetry = \[.*?\n\]\n', '\n', text, count=1, flags=re.S)
 text = re.sub(r'^opentelemetry(?:_sdk|-otlp|-http|-proto)? = .*\n', '', text, flags=re.M)
 text = re.sub(r'^prost = .*\n', '', text, flags=re.M)
 text = re.sub(r'^# OpenTelemetry.*\n', '', text, flags=re.M)
+# Remove optional dependencies whose path is outside the copied public workspace.
+removed_deps = set()
+def keep_dependency(match):
+    line = match.group(0)
+    path_match = re.search(r'path = "([^"]+)"', line)
+    if path_match and not (manifest.parent / path_match.group(1)).exists():
+        name = line.split('=', 1)[0].strip()
+        removed_deps.add(name)
+        return ''
+    return line
+text = re.sub(r'(?m)^[A-Za-z0-9_-]+\s*=\s*\{[^\n]*\}\n', keep_dependency, text)
+removed_features = {name.removeprefix('gitacl-') for name in removed_deps}
+for feature in removed_features:
+    text = re.sub(r'(?m)^' + re.escape(feature) + r'\s*=.*\n', '', text)
+    text = re.sub(r'(?m)([\[ ,])\"' + re.escape(feature) + r'\"([, \]])', r'\1\2', text)
+while re.search(r',\s*,', text):
+    text = re.sub(r',\s*,', ',', text)
+text = re.sub(r'\[\s*,', '[', text)
+text = re.sub(r',\s*\]', ']', text)
+text = re.sub(r'(?m)^required-features = \[.*\]\n', '', text)
 # The gateway's only dev dependencies are telemetry test crates. Once removed, drop the empty
 # section as well so the public manifest exposes no private feature or test dependency surface.
 text = re.sub(r'\n\[dev-dependencies\]\n\s*\Z', '\n', text)
@@ -241,7 +259,7 @@ gateway_lib.write_text(text, encoding="utf-8")
 PY
 
 # Workspace Cargo.toml: list OSS members explicitly (no globs).
-grep -q '^members = \["crates/\*", "modules/\*"\]$' "$stage/server/Cargo.toml" || {
+grep -q '^members = \[' "$stage/server/Cargo.toml" || {
   printf 'assemble-public.sh: unexpected members line in server/Cargo.toml (update this script)\n' >&2
   exit 1
 }
@@ -303,6 +321,11 @@ pkgs = [parse(b) for b in pkg_blocks]
 by_name = {}
 for p in pkgs:
     by_name.setdefault(p["name"], []).append(p)
+# Drop local workspace packages omitted from the public allowlist. External package edges remain
+# strict and are validated below.
+local_names = {p["name"] for p in pkgs if p["source"] is None}
+for p in pkgs:
+    p["deps"] = [d for d in p["deps"] if not (d.split(" ", 1)[0] in local_names and d.split(" ", 1)[0] not in members)]
 
 def resolve(dep):
     parts = dep.split(" ")
@@ -376,24 +399,21 @@ cp "$repo_root/dist/railway/railway.toml" "$stage/railway.toml"
 replace_header "$stage/Dockerfile" '^ARG RUST_TAG=' <<EOF
 # BuildKit is required for RUN --mount=type=cache (Docker 23+ default, or DOCKER_BUILDKIT=1).
 
-# gitfacet-server image: Rust gateway (server/) + hardened josh-proxy in a single image.
+# gitfacet-server image: Rust gateway with a native Alpine Git runtime.
 # Built from the root of this repository:
 #   docker build -t gitfacet-server .
 # Published image: $PUBLIC_IMAGE (signature and provenance: see README.md).
-# Two modes, selected by entrypoint.sh:
-#   - all-in-one (default): josh-proxy and the gateway in the same container;
-#   - composed: GITACL_JOSH_URL points to an external josh-proxy, only the gateway runs.
 # Pinned versions: versions.env (same values as the ARGs below).
 
 EOF
 sed_inplace "$stage/Dockerfile" \
-  -e 's#^COPY --chmod=0755 dist/entrypoint\.sh /usr/local/bin/entrypoint\.sh$#COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh#' \
-  -e 's#^LABEL org\.opencontainers\.image\.title="git-acl" \\$#LABEL org.opencontainers.image.title="gitfacet-server" \\#' \
-  -e 's#^\( *org\.opencontainers\.image\.description=\)".*"$#\1"GitFacet gateway + hardened josh-proxy"#' \
+  -e 's#^COPY --chmod=0755 dist/entrypoint\.sh /usr/local/bin/entrypoint.sh$#COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh#' \
+  -e 's#org\.opencontainers\.image\.title="git-acl"#org.opencontainers.image.title="gitfacet-server"#' \
+  -e 's#^\( *org\.opencontainers\.image\.description=\)".*"$#\1"GitFacet gateway with native Git runtime"#' \
   -e 's#dist/Dockerfile#Dockerfile#g'
 grep -q '^COPY --chmod=0755 entrypoint\.sh /usr/local/bin/entrypoint\.sh$' "$stage/Dockerfile"
-grep -q '^LABEL org\.opencontainers\.image\.title="gitfacet-server" \\$' "$stage/Dockerfile"
-grep -q 'org\.opencontainers\.image\.description="GitFacet gateway + hardened josh-proxy"$' "$stage/Dockerfile"
+grep -q 'org\.opencontainers\.image\.title="gitfacet-server"' "$stage/Dockerfile"
+grep -q 'org\.opencontainers\.image\.description="GitFacet gateway with native Git runtime"$' "$stage/Dockerfile"
 
 # entrypoint.sh: identical except for removing an env var that does not exist in the OSS edition.
 sed_inplace "$stage/entrypoint.sh" \
@@ -423,26 +443,12 @@ grep -q '^dockerfilePath = "Dockerfile"$' "$stage/railway.toml"
 replace_header "$stage/docker-compose.yml" '^name: git-acl$' <<EOF
 # Deployment example for gitfacet-server.
 #
-# All-in-one mode (default): single container, hardened josh-proxy + gateway.
 #   cp git-acl.example.env git-acl.local.env   # fill in (git-ignored)
 #   docker compose up --build
 #
-# Composed mode ("compose" profile): josh-proxy in its own container; the same image then runs
-# only the gateway (GITACL_JOSH_URL set). Useful for sharing a josh-proxy across gateways or
-# placing it in front of a local upstream instead of GitHub:
-#   docker compose --profile compose up --build git-acl-gateway
-# In composed mode, the gateway does not repack the separate josh's packs (GITACL_JOSH_DIR
-# unset, warning at startup): josh-proxy runs with --gc, monitor under heavy load.
-#
-# Image: built locally from this repository, or pulled from the public registry with
+# The image uses native Alpine Git, with the persistent cache mounted at /cache.
+# Image: built locally or pulled from the public registry with
 #   GITACL_IMAGE=$PUBLIC_IMAGE:latest docker compose up
-#
-# Hardening: each service runs read-only, with all capabilities dropped, no new privileges,
-# user 2001, and a non-executable in-memory /tmp. tmpfs pages count against mem_limit (4g covers
-# the 3g /tmp tmpfs plus process headroom); the default 2 * size + 2 GiB free-space check fits
-# repositories up to ~300 MiB in RAM. For larger repositories (up to the 2 GiB envelope, needing
-# >= 6 GiB free disk), mount named volumes on /tmp/josh-data and /tmp/git-acl/reference (or
-# GITACL_REFERENCE_DIR).
 EOF
 sed_inplace "$stage/docker-compose.yml" \
   -e 's#^    context: \.\.$#    context: .#' \

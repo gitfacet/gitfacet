@@ -333,7 +333,7 @@ jobs:
           docker run -d --name smoke -p 127.0.0.1:19090:19090 \
             -e IDENTITY_PROVIDER=dev -e GITACL_DEV_ALLOW_REMOTE=1 \
             -e GITHUB_REPO=https://github.com/test/repo -e PORT=19090 \
-            -e JOSH_REMOTE=http://127.0.0.1:1 "$IMAGE@$DIGEST" >/dev/null
+            -e GITACL_UPSTREAM_URL=http://127.0.0.1:1 "$IMAGE@$DIGEST" >/dev/null
           code=000
           for _ in $(seq 1 30); do
             code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19090/healthz || true)

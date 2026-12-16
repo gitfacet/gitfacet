@@ -2,7 +2,7 @@
 # The image built from the `dist-release` distributable directory is launched as in production in
 # front of https://github.com/gitfacet/git-acl-cd-e2e; `tests/e2e/run-cd-live-github.sh` proves it
 # filters reads and only writes to GitHub what is permitted. On success, `dist-release` is
-# re-uploaded for `cd-demo`. The josh endurance suite (tests/e2e/run-endurance.sh) also runs
+# re-uploaded for `cd-demo`. The gateway cache endurance suite (tests/e2e/run-endurance.sh) also runs
 # here, on the same image, before anything touches GitHub.
 #
 # `scope`: cd-dist uploads `dist-release` only when something shipped changed. Without it there is
@@ -182,9 +182,9 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         run: test "$(docker image inspect --format '{{.Architecture}}' git-acl-release:live)" = amd64
 
-      # 45 clones and 45 pushes, never more than 28 packfiles in josh's internal repo (#16).
+      # 45 clones and 45 pushes, never more than 28 packfiles in gateway cache's internal repo (#16).
       # Moved from ci (pull requests): it gates deployments, not merges.
-      - name: e2e endurance (josh pack maintenance, release image)
+      - name: e2e endurance (gateway cache pack maintenance, release image)
         run: ENDURANCE_IMAGE=git-acl-release:live bash tests/e2e/run-endurance.sh
 
       - name: Live E2E suite against GitHub
