@@ -29,7 +29,11 @@ function fakeClient() {
       return "ok";
     },
     revoke: async (_o, id) => void revoked.push(id),
-    setRole: async (org, userId, role) => void roles.push({ org, userId, role }),
+    setRole: async (org, userId, role) => {
+      roles.push({ org, userId, role });
+      const m = members[org]?.find((x) => x.userId === userId);
+      if (m) m.role = role;
+    },
   };
   return { client, sent, revoked, roles };
 }
@@ -106,9 +110,14 @@ test("an admin promotes a member and demotes them back", async () => {
   const ctx = { session: admin, origin: APP, appUrl: APP };
   assert.equal((await changeMemberRole(ctx, "user_m", { role: "org:admin" }, client)).status, 200);
   assert.deepEqual(roles, [{ org: "org_a", userId: "user_m", role: "org:admin" }]);
+  assert.equal((await changeMemberRole(ctx, "user_m", { role: "org:member" }, client)).status, 200);
+  assert.deepEqual(roles, [
+    { org: "org_a", userId: "user_m", role: "org:admin" },
+    { org: "org_a", userId: "user_m", role: "org:member" },
+  ]);
   // Already a member: nothing to change.
   assert.equal((await changeMemberRole(ctx, "user_m", { role: "org:member" }, client)).status, 200);
-  assert.equal(roles.length, 1);
+  assert.equal(roles.length, 2);
 });
 
 test("role changes: refused to members, on yourself, on the owner, across workspaces, for unknown roles", async () => {

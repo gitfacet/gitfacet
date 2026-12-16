@@ -5,7 +5,7 @@ import { checkOrigin, isAdmin, type ApiResult, type OrgSession } from "./org.ts"
 export type Role = "org:member" | "org:admin";
 export const ROLES: Role[] = ["org:member", "org:admin"];
 
-/** `owner`: the workspace's owner (Better Auth's creator role), shown as an admin but only changed by an owner. */
+/** `owner`: the workspace's owner (Better Auth's creator role), shown as an admin; their role can't be changed here. */
 export type Member = { userId: string; name: string; email: string | null; emailVerified?: boolean; role: string; owner?: boolean; imageUrl: string | null };
 export type Invitation = { id: string; email: string; role: string; createdAt: number };
 export type Team = { members: Member[]; invitations: Invitation[] };
@@ -99,7 +99,7 @@ export async function revokeInvitation(ctx: TeamCtx, id: string, client: TeamCli
 
 /**
  * Makes a member a workspace admin or a plain member. Admins only; not on yourself (so a workspace
- * always keeps the admin doing it) and not on the owner, whom only Better Auth's owner may change.
+ * always keeps the admin doing it) and never on the owner.
  */
 export async function changeMemberRole(ctx: TeamCtx, userId: string, body: unknown, client: TeamClient): Promise<ApiResult> {
   const g = guard(ctx);
