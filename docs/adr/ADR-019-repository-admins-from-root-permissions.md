@@ -47,6 +47,9 @@ it was confusing in practice:
   after this change, and nobody can fix `.org/` or the root rules through the gateway. Before
   deploying, each served repository must grant `admin` in its root `.permissions` to its current
   super-admins. Otherwise the fix is the direct-write procedure on GitHub (`image-deployable`).
+- Rewriting a branch's history (force push on a non-default branch) needs a view of the whole tree,
+  since the rewrite is replayed onto upstream commits. A repository admin who doesn't see some closed
+  folder is refused with a clear message and pushes the change as a new commit instead.
 - An existing closed folder without an admin of its own keeps working, but can only be given one
   by a direct write on GitHub.
 - The check of point 4 runs on every commit of a push, so a push can't pass through a state with no

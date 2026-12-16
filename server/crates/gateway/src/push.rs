@@ -938,11 +938,17 @@ where
             if target_branch == s.tenant.default_branch() || !acl.is_admin(&branch_user) {
                 return refuse(Code::FastForward);
             }
-            if matches!(
-                app.gw.policy.view_at(s, &head, &branch_user).await,
-                Ok(Some(view)) if !view.bounds.is_empty()
-            ) {
-                return refuse(Code::FastForward);
+            // A rewrite is replayed onto upstream commits, which only a view of the whole tree
+            // shares: since ADR-019 a repository admin may not see folders that don't inherit.
+            match app.gw.policy.view_at(s, &head, &branch_user).await {
+                Ok(Some(view)) if view.bounds.is_empty() && view.filter == acl::ALL => {}
+                _ => {
+                    return Ok(Verdict::Refused(vec![Refusal::with(
+                        branch_ref.clone(),
+                        Code::FastForward,
+                        REWRITE_NEEDS_FULL_VIEW,
+                    )]));
+                }
             }
             if let Some(path) = app.gw.policy.reference_path(s) {
                 work.borrow_objects_from_path(&path.join("objects"))?;
@@ -3109,6 +3115,10 @@ fn lease_refusal(stdout: &str, branch: &str) -> bool {
                 .is_some_and(|status| status.trim() == "[rejected] (stale info)")
     })
 }
+
+/// A rewrite (force push) by a repository admin whose view isn't the whole tree.
+const REWRITE_NEEDS_FULL_VIEW: &str =
+    "rewriting history needs a view of the whole repository; push the change as a new commit";
 
 fn force_with_lease(branch: &str, head: &str) -> String {
     format!("--force-with-lease=refs/heads/{branch}:{head}")

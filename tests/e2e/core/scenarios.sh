@@ -611,7 +611,11 @@ sc_M26() {
   push antoine a origin HEAD:refs/heads/feat/m3-admin; expect_rc0 "M26 admin base"
   git -C "$(D a)" commit --amend -q -m "M3 admin rewrite"
   push antoine a --force origin HEAD:refs/heads/feat/m3-admin
-  expect_rc0 "M26 admin rewrite"
+  # Since ADR-019 a repository admin doesn't see closed folders that don't grant them: their view
+  # is filtered, and a rewrite needs a view of the whole tree.
+  expect_rcfail "M26 admin rewrite from a filtered view"
+  expect_out "M26 admin rewrite from a filtered view" "refs/heads/feat/m3-admin: fast-forward: rewriting history needs a view of the whole repository"
+  check "M26 branch unchanged" test "$(up_git rev-parse refs/heads/feat/m3-admin)" != "$(git -C "$(D a)" rev-parse HEAD)"
   up_git update-ref -d refs/heads/feat/m3-admin
   only_main
 }
