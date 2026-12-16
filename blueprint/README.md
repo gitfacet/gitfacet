@@ -46,7 +46,7 @@ example below):
 
 ```mermaid
 flowchart TB
-    subgraph git_host["Git host"]
+    subgraph git_host["Your Git server"]
         source_repository["Source repository<br/>docs/, hr/, finance/<br/>and their permission rules"]
     end
 
@@ -73,8 +73,8 @@ flowchart TB
     gateway -. "write: push replayed" .-> source_repository
 ```
 
-- **One source repository.** The company keeps a single repository on its existing Git host. It
-  remains the single source of truth.
+- **One source repository.** The company keeps a single repository on its existing Git server
+  (the Git host). It remains the single source of truth.
 - **Permission rules live in the repository.** Plain text files next to the content say who may
   read, write or administer each folder. Changing access is a commit, reviewable as a diff.
 - **A facet is the projection of the source for one set of rights.** It is a derived repository,
@@ -220,12 +220,12 @@ gains less from hiding parts of it. Simpler options cover narrower needs.
 - **Sparse checkout and partial clone.** These reduce what a client writes to disk or downloads by
   default. They are chosen by the client, so they are not an access control.
 - **CODEOWNERS, branch protection and push rules.** These control who must review or may merge
-  changes to which paths, and on GitHub, push rulesets can block pushes that change given file
-  paths in private or internal repositories. They control writes, not reads: everyone who can read
-  the repository can read every path.
-- **Scoped host tokens for agents.** On GitHub, fine-grained personal access tokens, deploy keys
-  and app installation tokens are scoped to repositories and to kinds of permission, not to
-  folders: a token that can read a repository's contents can read all of them.
+  changes to which paths, and on some hosts push rules can block pushes that change given file
+  paths. They control writes, not reads: everyone who can read the repository can read every
+  path.
+- **Scoped host tokens for agents.** Access tokens, deploy keys and app tokens issued by a Git
+  host are scoped to repositories and to kinds of permission, not to folders: a token that can
+  read a repository's contents can read all of them.
 - **One-way filtered mirrors.** A history-filtering tool such as `git filter-repo`, or a
   repository-transformation tool such as Copybara, can produce a copy of the repository restricted
   to some folders, published as a separate repository. This works for a fixed, small number of
@@ -258,9 +258,10 @@ upgrade, for as long as the repository lives.
 | A hosted service | The same need, without building or operating it | Trusting its operator with read and write access to the repository; accepting the limits it states; checking how it answers the catalogue entries that matter to you |
 
 [GitFacet Cloud](https://gitfacet.com) is a hosted service of this kind, run by the authors of this
-blueprint and built on this approach. Adopting it means connecting a GitHub repository, listing
-people and agents in the repository's directory, adding `.permissions` files to the folders to
-restrict, and having them sign in once, after which they clone, fetch and push with plain `git`.
+blueprint and built on this approach. Adopting it means connecting a repository from your Git host,
+listing people and agents in the repository's directory, adding `.permissions` files to the
+folders to restrict, and having them sign in once, after which they clone, fetch and push with
+plain `git`.
 
 With a hosted service, solving the catalogue is the operator's work. What stays with you: deciding
 who keeps direct access to the source on the Git host
