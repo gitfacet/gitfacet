@@ -101,7 +101,7 @@ The view SHALL contain the paths visible according to the visibility rule, at th
 - **THEN** this commit and its message do not appear
 
 ### Requirement: Mixed commit visible in full
-A commit that modifies at least one visible path SHALL appear, reduced to its visible changes, with its original message, author and date. The product MUST NOT promise that such a message reveals nothing: `controle-push` only compares the readers of the moment, so an accepted commit becomes mixed after a later restriction or move; outside the gateway, the branch rule prevents creating them, unless lifted by an administrator of the repository. An upstream emergency merge commit is always treated as a mixed commit and is filtered by the paths visible in the resulting view. A neutral message may therefore remain visible when the same commit also changes a visible path; V1 does not promise that a hidden folder name can never appear in a historical commit message.
+A commit that modifies at least one visible path SHALL appear, reduced to its visible changes, with its original message, author and date. The product MUST NOT promise that such a message reveals nothing: `controle-push` only compares the readers of the moment, so an accepted commit becomes mixed after a later restriction or move; outside the gateway, the branch rule prevents creating them, unless lifted by an administrator of the repository. When an identity's filter has no temporal access bound crossed by the merge commit, an upstream emergency merge commit is treated as a mixed commit and is filtered by the paths visible in the resulting view; when a merge commit is later than the oldest bound of an identity's filter, the gateway fails closed with HTTP 503 per `"Linear history required for the cut"`. A neutral message may therefore remain visible when the same commit also changes a visible path; V1 does not promise that a hidden folder name can never appear in a historical commit message.
 
 #### Scenario: mixed commit made outside the gateway, residual case (03)
 - **GIVEN** an administrator of the GitHub repository lifted the branch rule of `main`, then a repository admin made directly on GitHub a commit "révision salaires et ADR" ("salary revision and ADR") that modifies `rh/direction/grille-salaires.md` and `dev/choix-tech.md`
@@ -114,7 +114,7 @@ A commit that modifies at least one visible path SHALL appear, reduced to its vi
 - **THEN** he sees this commit with its message "secret v3 et autre", reduced to the change of `dev/autre.md`
 
 #### Scenario: upstream emergency merge is mixed
-- **GIVEN** an administrator temporarily bypasses the upstream branch rule and creates a merge commit that changes one visible file and one hidden file
+- **GIVEN** an administrator temporarily bypasses the upstream branch rule and creates a merge commit that changes one visible file and one hidden file, and `bob` has no temporal access bound crossed by that merge commit
 - **WHEN** bob reads the resulting view
 - **THEN** the merge commit remains as a mixed commit with its original message and metadata, and only the visible change is present
 

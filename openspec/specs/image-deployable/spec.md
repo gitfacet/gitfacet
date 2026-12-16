@@ -398,7 +398,7 @@ The image MUST return HTTP 404 for Git LFS endpoints. It MUST treat an LFS point
 - **THEN** the image returns HTTP 404 and does not contact an LFS object store
 
 ### Requirement: V1 operational roadmap and pre-production gates
-The V1 roadmap SHALL include Josh view-diff CI, a minimal deployable image and targeted security audits. GitHub Free CI is advisory and non-blocking for now. Before production activation, pre-production SHALL exercise GitHub App installation, callback proof validation and long-lived token renewal or revocation. The weekly-cap reviewer key may be documented with its owner and rotation procedure, but no secret value SHALL be rotated, printed or exposed in this repository.
+The V1 roadmap SHALL include Josh view-diff CI, a minimal deployable image and targeted security audits. GitHub Free CI is advisory and non-blocking for now. Before production activation, pre-production SHALL exercise GitHub App installation, callback proof validation and long-lived token renewal or revocation. The weekly-cap reviewer key may be documented with its owner and rotation procedure, but no secret value SHALL be stored, printed or exposed in this repository.
 
 #### Scenario: pre-production GitHub App plan
 - **GIVEN** the staging GitHub App and its callback are configured

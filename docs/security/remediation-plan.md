@@ -120,7 +120,7 @@ The script checks today `permissions.contents == write` on `cd-dist`. Replace it
 - `tests/e2e/run-oidc-e2e.sh`: `start_gw` receives `OIDC_ALLOW_ANY_VERIFIED_EMAIL=1` **or** (better) `ORG_DOMAIN=<domain of the emails signed by the suite>`; any long-lived test token sets an explicit test-only override and is never the V1 production default; R4 stays as is.
 - `tests/e2e/compose.yaml`: `passerelle` service in `dev` in a container → `GITACL_DEV_ALLOW_REMOTE: "1"`.
 - `dist/railway/README.md`, `server/README.md`: `OIDC_ORG_ID` or `ORG_DOMAIN` mandatory; default lifetime 1 h.
-- **Current production**: check before deployment that the Railway service has `OIDC_ORG_ID` or `ORG_DOMAIN`, and `OIDC_MAX_LIFETIME_SECS=3600`. Otherwise the gateway no longer starts or refuses tokens outside the V1 ceiling (see § 12).
+- **Current production**: check before deployment that the Railway service has `OIDC_ORG_ID` or `ORG_DOMAIN` (without either, the gateway still starts, logs an info line, and restricts access to `.org/users.yaml`), and `OIDC_MAX_LIFETIME_SECS=3600` (otherwise tokens exceeding the V1 one-hour ceiling are refused; see § 12).
 
 Unit tests to add (`identity.rs`, `tests` module): startup refused without domain nor organization; future `nbf` refused; JWKS with an EC key or a 1,024-bit RSA key ignored; `exp = i64::MAX` refused without panic.
 
@@ -594,7 +594,7 @@ Wave 2 is done when **all** of this is true, with proof in the PR:
 
 ## 11. Points of attention
 
-1. **Default values that change in production.** B1.1 (domain or organization mandatory), B1.8 (1 h), B2.8 (256 MiB), B4.7 (`PUBLIC_URL` mandatory). The current Railway service may no longer start or may refuse tokens that exceed the V1 one-hour ceiling. **Set the Railway variables before merging batch B1** (§ 12).
+1. **Default values that change in production.** B1.1 (without `OIDC_ORG_ID` or `ORG_DOMAIN`, the gateway logs an info line and restricts access to `.org/users.yaml`), B1.8 (1 h), B2.8 (256 MiB), B4.7 (`PUBLIC_URL` mandatory). The current Railway service may restrict access unexpectedly or refuse tokens that exceed the V1 one-hour ceiling. **Set the Railway variables before merging batch B1** (§ 12).
 2. **`/tmp` in `noexec` and josh.** josh installs an `update` hook in its internal repositories under `/tmp/josh-data`. If it is a link to `/usr/bin/josh-proxy`, `noexec` does not interfere; if it is a copy or a script, the pushes fail. T-CONT-05 settles it. In case of failure: keep `/tmp` in `noexec` and mount `/tmp/josh-data` on a separate `tmpfs` or volume without `noexec` (`--tmpfs /tmp/josh-data:rw,nosuid,nodev,size=…,uid=2001,gid=2001,mode=0700`), then carry the change over into § 8, C3 and `dist/railway/README.md`.
 3. **The `tmpfs` hides what the image created.** `/tmp/git-acl` and `/tmp/josh-data` of the Dockerfile disappear under the mount; the entrypoint recreates them (C2.1). Without `uid=2001` on the `tmpfs`, the creation fails.
 4. **`git` hardening of josh (C2.2).** The local suite uses an HTTP upstream without redirection: it does not prove the behavior against GitHub. Do a manual trial against a real private GitHub repository before deploying, or keep these three settings on the gateway side only.

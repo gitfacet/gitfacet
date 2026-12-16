@@ -25,11 +25,11 @@ For each Git request, the gateway SHALL ask the identity building block a single
 - **THEN** the gateway answers HTTP 503 without `WWW-Authenticate`; `git` does not erase the stored token (it only does so after a 401)
 
 ### Requirement: Shape of the returned identity
-The building block SHALL return a directory identity matching `^[a-z0-9][a-z0-9._-]*$` (lowercase letter or digit at the start, then lowercase letters, digits, dots, hyphens or underscores). Human identities are covered by `@all` when the permission model grants it. Service accounts use the reserved `agent-` prefix and are never implicitly covered by `@all`; they receive only explicit grants from ADR-015. Any other value MUST be treated as a refusal.
+The building block SHALL return a directory identity matching `^[a-z0-9][a-z0-9._-]*$` (lowercase letter or digit at the start, then lowercase letters, digits, dots, hyphens or underscores). Human identifiers exclude the reserved `agent-` prefix (rejected by the `dev` provider) and are covered by `@all` when the permission model grants it. Service accounts use the `agent-` prefix, are never implicitly covered by `@all`, and receive only explicit grants from ADR-015. Any other value MUST be treated as a refusal.
 
 #### Scenario: refused identifiers (L02)
 - **GIVEN** the `dev` provider is active
-- **WHEN** a client presents itself as `""`, `Alice`, `élodie` or `../bad`
+- **WHEN** a client presents itself as `""`, `Alice`, `élodie`, `agent-ci` or `../bad`
 - **THEN** the gateway answers HTTP 401
 
 ### Requirement: Name taken from the directory
