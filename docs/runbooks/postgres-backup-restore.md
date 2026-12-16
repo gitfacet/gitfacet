@@ -47,7 +47,7 @@ Generate a high-entropy `BACKUP_ENCRYPTION_KEY`. Store the same value in both pl
 - the GitHub Environment secret `BACKUP_ENCRYPTION_KEY`
 - an offline password manager entry with the environment and rotation date
 
-The key is read from an environment variable or a mode-0600 key file. It is never accepted as a command-line argument and must never be printed. Set the repository variable `PG_BACKUP_ENABLED=true` only after the database URL, bucket, token, and key have been tested in staging.
+The shell wrappers (`pg-backup.sh` and `pg-restore.sh`) read `BACKUP_ENCRYPTION_KEY` from the environment; the underlying `pg-backup-crypto.py` helper also accepts `--key-file` pointing at a mode-0600 file. The key is never accepted as a command-line argument and must never be printed. Set the repository variable `PG_BACKUP_ENABLED=true` only after the database URL, bucket, token, and key have been tested in staging.
 
 ## Staging restore drill
 
@@ -83,10 +83,14 @@ The restore command authenticates the tag before invoking OpenSSL. It refuses a 
    ```bash
    export DATABASE_URL='postgresql://…/gitfacet_restored'
    export BACKUP_ENCRYPTION_KEY='…'
+   export BACKUP_S3_ENDPOINT='https://<account-id>.r2.cloudflarestorage.com'
+   export BACKUP_S3_BUCKET='gitfacet-postgres-backups'
+   export S3_ACCESS_KEY_ID='…'
+   export S3_SECRET_ACCESS_KEY='…'
    bash infra/scripts/pg-restore.sh --from-s3 --key 'postgres-backups/prod/<timestamp>.pgbak' --env-name prod
    ```
 
-5. Prefer restoring into a new empty recovery database (Steps 3–4). If reusing a populated target is unavoidable, stop and verify the database name before using the explicit overwrite guard (`pg-restore.sh` runs `DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;` before restoring so tables added by post-backup migrations are cleared cleanly and Step 6's `migrate.mjs` can re-apply them idempotently):
+5. Prefer restoring into a new empty recovery database (Steps 3–4). If reusing a populated target is unavoidable, stop and verify the database name before using the explicit overwrite guard (`pg-restore.sh` runs `DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;` before restoring so tables added by post-backup migrations are cleared cleanly and Step 6's `migrate.mjs` can re-apply them idempotently). With the same environment variables exported from Step 4:
 
    ```bash
    bash infra/scripts/pg-restore.sh --from-s3 --key 'postgres-backups/prod/<timestamp>.pgbak' \
