@@ -20,6 +20,7 @@
 #    - endurance suite in cd-e2e-live on the release image, before the live suite (gates deploys)
 #    - deploy chain skipped only through an explicit `scope` decision: cd-dist publishes only a
 #      new release, cd-e2e-live/cd-demo/cd-public-pr run their work only when one exists
+#    - cd-public-pr and cd-public-verify: manual workflow_dispatch only (publication suspended)
 #    - behaviour of the cd-dist release scope, on a scratch repository with a stubbed gh: an
 #      undeployed release is rebuilt, and a commit older than the release is refused (which ci.yml
 #      tasks a change re-runs is checked by tests/ci/verify-task-graph.sh)
@@ -205,6 +206,11 @@ cd_saas = workflows["cd-saas.yml"]
 assert cd_saas["jobs"]["build"].get("runs-on") == cd_runner, "cd-saas:build M1 runner"
 assert cd_saas["jobs"]["deploy-production"].get("runs-on") == cd_runner, "cd-saas:deploy-production M1 runner"
 cd_public_pr = workflows["cd-public-pr.yml"]
+# Publication to the public repository is suspended (owner decision, 2026-12-16): cd-public-pr and
+# cd-public-verify start only by hand. Resuming means restoring their triggers and this check.
+for wf_name in ("cd-public-pr.yml", "cd-public-verify.yml"):
+    trig = workflows[wf_name].get("on", workflows[wf_name].get(True)) or {}
+    assert set(trig) == {"workflow_dispatch"}, f"{wf_name}: publication suspended, workflow_dispatch only, found {sorted(trig)}"
 assert cd_public_pr["jobs"]["prepare"].get("runs-on") == heavy_runner, "cd-public-pr:prepare heavy runner"
 
 # Scanner archives must follow the runner architecture and stay in the per-job temporary directory.

@@ -9,6 +9,12 @@ This file is an internal note and is not exported. The public repository's READM
 
 ## 1. Overview
 
+> **Suspended since 2026-12-16 (owner decision).** `cd-public-pr` and `cd-public-verify` run only
+> when started by hand (`workflow_dispatch`); nothing is pushed to the public repository
+> automatically, which stays at its last merged sync. To resume, restore their `workflow_run` and
+> `schedule` triggers (kept as comments in each file) and the check in
+> `tests/ci/verify-dist-and-workflows.sh`. The `public-export` CI task still verifies the export.
+
 1. A merge to `main` here triggers the normal delivery chain (`cd-dist`, then `cd-e2e-live`).
 2. After that succeeds, `cd-public-pr` assembles the export, verifies it completely, pushes
    the `sync/oss-main` branch to the public repo, and opens (or updates) a pull request.

@@ -1,3 +1,4 @@
+# Automatic publication suspended on 2026-12-16 by owner decision: manual workflow_dispatch only.
 # CD step 4: propose open-source code updates to the public repository gitfacet/gitfacet-server
 # via a pull request reviewed and merged by a human. Runs after a successful `cd-e2e-live`
 # (chained from `cd-dist` on `main`), or manually from `main`. Nothing is ever pushed directly to
@@ -16,12 +17,13 @@
 name: cd-public-pr
 
 on:
-  # Privileged trigger: every job verifies the cd-e2e-live run came from a push or workflow_run
-  # chain on main of this repository (never from a PR or a fork).
-  workflow_run: # zizmor: ignore[dangerous-triggers]
-    workflows: [cd-e2e-live]
-    types: [completed]
-    branches: [main]
+  # The automatic trigger after cd-e2e-live is suspended (see first line). To resume, restore:
+  #   workflow_run: # zizmor: ignore[dangerous-triggers]
+  #     workflows: [cd-e2e-live]
+  #     types: [completed]
+  #     branches: [main]
+  # Every job still verifies the cd-e2e-live run came from a push or workflow_run chain on main of
+  # this repository (never from a PR or a fork).
   workflow_dispatch:
 
 permissions:
