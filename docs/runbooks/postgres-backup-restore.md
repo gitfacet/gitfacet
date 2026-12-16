@@ -10,7 +10,7 @@ This runbook covers the GitFacet SaaS PostgreSQL logical backups, encrypted off-
 | production | Railway `postgres` volume and logical dump | `postgres-backups/prod/` | 24 hours | 4 hours |
 | `gitfacet-tfstate` | Railway `postgres` volume native backup | N/A | 24 hours | 4 hours |
 
-The scheduled GitHub workflow runs at 03:00 UTC when the selected GitHub Environment has `PG_BACKUP_ENABLED=true`. A manual dispatch can run either environment and can skip the restore verification only when an operator has a documented reason.
+The scheduled GitHub workflow runs at 03:00 UTC when the repository variable `PG_BACKUP_ENABLED=true` is set (matching `PROD_INFRA_ENABLED` and `SAAS_CD_ENABLED`, because GitHub evaluates job-level `if:` before attaching the Environment). A manual dispatch can run either environment and can skip the restore verification only when an operator has a documented reason.
 
 ## One-time Railway native backup toggle
 
@@ -42,7 +42,7 @@ Generate a high-entropy `BACKUP_ENCRYPTION_KEY`. Store the same value in both pl
 - the GitHub Environment secret `BACKUP_ENCRYPTION_KEY`
 - an offline password manager entry with the environment and rotation date
 
-The key is read from an environment variable or a mode-0600 key file. It is never accepted as a command-line argument and must never be printed. Set the GitHub Environment variable `PG_BACKUP_ENABLED=true` only after the bucket, token, and key have been tested in staging.
+The key is read from an environment variable or a mode-0600 key file. It is never accepted as a command-line argument and must never be printed. Set the repository variable `PG_BACKUP_ENABLED=true` only after the bucket, token, and key have been tested in staging.
 
 ## Staging restore drill
 

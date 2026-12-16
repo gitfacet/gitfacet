@@ -25,10 +25,11 @@ fi
 docker run -d --name "$name" -e POSTGRES_PASSWORD="$pass" -e POSTGRES_DB=gitfacet -p 127.0.0.1::5432 "$pg_image" >/dev/null
 port=''
 for _ in $(seq 1 90); do
-  if docker exec "$name" psql -U postgres -d gitfacet -c 'SELECT 1' >/dev/null 2>&1; then
+  if docker exec "$name" psql -h 127.0.0.1 -U postgres -d gitfacet -c 'SELECT 1' >/dev/null 2>&1; then
     port=$(docker port "$name" 5432/tcp | head -1 | sed 's/.*://')
     break
   fi
+  [[ $(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null || echo false) == true ]] || break
   sleep 1
 done
 [[ -n $port ]] || { docker logs --tail 80 "$name" >&2 || true; fail 'Postgres did not start'; }
@@ -130,4 +131,36 @@ grep -q 'workspace_service_account_secrets: 1 rows' "$tmp/restore.log" || fail '
 [[ $(psql_q "SELECT github_repo FROM workspace_repos WHERE id = '00000000-0000-0000-0000-000000000002'") == 'backup-org/repository' ]] || fail 'repository content mismatch'
 (cd "$root/web" && node db/migrate.mjs >"$tmp/restored-migrate.log")
 grep -q 'database up to date' "$tmp/restored-migrate.log" || { cat "$tmp/restored-migrate.log"; fail 'restored database was not up to date'; }
+
+# Regression: hex-encoded OpenSSL passphrases ignore NUL/newline in raw key bytes and never truncate.
+python3 - "$root/infra/scripts/pg-backup-crypto.py" "$tmp" <<'PY'
+import importlib.util, io, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("pg_backup_crypto", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+tmp = Path(sys.argv[2])
+src = tmp / "hex-src.bin"
+src.write_bytes(b"regression-payload-bytes" * 4)
+outs = []
+for tail in (b"\x01", b"\x02"):
+    raw_key = b"\x00\n" + b"a" * 29 + tail
+    out = tmp / f"hex-{tail.hex()}.enc"
+    with src.open("rb") as fi, out.open("wb") as fo:
+        mod.openssl_with_passphrase(
+            ["-aes-256-cbc", "-pbkdf2", "-iter", "1000", "-S", "0011223344556677", "-iv", "00112233445566778899aabbccddeeff"],
+            raw_key.hex().encode("ascii"),
+            fi,
+            fo,
+        )
+    outs.append(out.read_bytes())
+assert outs[0] != outs[1], "OpenSSL truncated hex passphrase starting with NUL/LF bytes"
+PY
+
+# Regression: multi-chunk (> 2 MiB) streaming S3 upload and download match byte-for-byte.
+python3 -c 'import os, sys; open(sys.argv[1], "wb").write(os.urandom(2_500_000))' "$tmp/large.bin"
+python3 "$root/infra/scripts/pg-backup-crypto.py" s3-put --key 'drill-backups/staging/large.bin' --file "$tmp/large.bin"
+python3 "$root/infra/scripts/pg-backup-crypto.py" s3-get --key 'drill-backups/staging/large.bin' --output "$tmp/large-dl.bin"
+cmp "$tmp/large.bin" "$tmp/large-dl.bin" || fail 'multi-chunk streaming S3 round-trip mismatch'
+
 echo 'OK: PostgreSQL backup, authenticated encryption, S3 operations, retention, tamper checks, guards, and restore drill passed'

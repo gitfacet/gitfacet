@@ -6,28 +6,32 @@ import argparse
 import datetime as dt
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import secrets
+import ssl
 import subprocess
 import sys
 import tempfile
-import urllib.error
 import urllib.parse
-import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, NoReturn
 
 MAGIC = b"GITFACET_PGBAK_V1"
 SALT_BYTES = 16
 IV_BYTES = 16
 TAG_BYTES = 32
 PBKDF2_ITERATIONS = 600_000
+# derive_keys already stretches the master secret with 600k PBKDF2-HMAC-SHA256 iterations over
+# the full 16-byte salt; OpenSSL enc -S accepts at most 8 bytes of salt.
+OPENSSL_PBKDF2_ITERATIONS = 1000
 CHUNK_SIZE = 1024 * 1024
+EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
 
-def fail(message: str) -> "NoReturn":
+def fail(message: str) -> NoReturn:
     print(f"pg-backup-crypto: {message}", file=sys.stderr)
     raise SystemExit(1)
 
@@ -55,6 +59,9 @@ def derive_keys(password: bytes, salt: bytes) -> tuple[bytes, bytes]:
 
 
 def openssl_with_passphrase(args: list[str], passphrase: bytes, stdin: BinaryIO, stdout: BinaryIO) -> None:
+    if b"\n" in passphrase or b"\x00" in passphrase:
+        fail("openssl passphrase must not contain NUL or newline")
+    line = passphrase + b"\n"
     read_fd, write_fd = os.pipe()
     try:
         os.set_inheritable(read_fd, True)
@@ -68,7 +75,10 @@ def openssl_with_passphrase(args: list[str], passphrase: bytes, stdin: BinaryIO,
         os.close(read_fd)
         read_fd = -1
         try:
-            os.write(write_fd, passphrase)
+            view = memoryview(line)
+            written = 0
+            while written < len(view):
+                written += os.write(write_fd, view[written:])
         finally:
             os.close(write_fd)
             write_fd = -1
@@ -102,14 +112,15 @@ def encrypt_file(source: Path, destination: Path, password: bytes) -> None:
     salt = secrets.token_bytes(SALT_BYTES)
     iv = secrets.token_bytes(IV_BYTES)
     enc_key, mac_key = derive_keys(password, salt)
+    passphrase = enc_key.hex().encode("ascii")
     header = MAGIC + salt + iv
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(prefix=".pgbak-cipher-", dir=destination.parent, mode="w+b") as cipher:
         os.chmod(cipher.name, 0o600)
         with source.open("rb") as source_file:
             openssl_with_passphrase(
-                ["-aes-256-cbc", "-pbkdf2", "-iter", str(PBKDF2_ITERATIONS), "-S", salt.hex(), "-iv", iv.hex()],
-                enc_key,
+                ["-aes-256-cbc", "-pbkdf2", "-iter", str(OPENSSL_PBKDF2_ITERATIONS), "-S", salt[:8].hex(), "-iv", iv.hex()],
+                passphrase,
                 source_file,
                 cipher,
             )
@@ -117,13 +128,19 @@ def encrypt_file(source: Path, destination: Path, password: bytes) -> None:
         cipher.seek(0)
         mac = hmac.new(mac_key, digestmod=hashlib.sha256)
         mac.update(header)
-        with tempfile.NamedTemporaryFile(prefix=".pgbak-", dir=destination.parent, mode="wb", delete=False) as output:
-            temporary = Path(output.name)
-            os.chmod(output.name, 0o600)
-            output.write(header)
-            copy_stream(cipher, output, mac)
-            output.write(mac.digest())
-        os.replace(temporary, destination)
+        temporary: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(prefix=".pgbak-", dir=destination.parent, mode="wb", delete=False) as output:
+                temporary = Path(output.name)
+                os.chmod(output.name, 0o600)
+                output.write(header)
+                copy_stream(cipher, output, mac)
+                output.write(mac.digest())
+            os.replace(temporary, destination)
+            temporary = None
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
 
 def read_and_verify(source: Path, password: bytes) -> tuple[bytes, bytes, bytes, Path]:
@@ -140,41 +157,43 @@ def read_and_verify(source: Path, password: bytes) -> tuple[bytes, bytes, bytes,
         ciphertext_length = size - len(header) - TAG_BYTES
         if ciphertext_length <= 0 or ciphertext_length % 16 != 0:
             fail("invalid ciphertext length")
-        mac_key = derive_keys(password, salt)[1]
+        enc_key, mac_key = derive_keys(password, salt)
         calculated = hmac.new(mac_key, digestmod=hashlib.sha256)
         calculated.update(header)
-        with tempfile.NamedTemporaryFile(prefix=".pgbak-cipher-", dir=source.parent, mode="w+b") as cipher:
-            os.chmod(cipher.name, 0o600)
-            remaining = ciphertext_length
-            while remaining:
-                block = source_file.read(min(CHUNK_SIZE, remaining))
-                if not block:
-                    fail("backup is truncated")
-                calculated.update(block)
-                cipher.write(block)
-                remaining -= len(block)
-            supplied = source_file.read(TAG_BYTES)
-            if not hmac.compare_digest(calculated.digest(), supplied):
-                fail("authentication tag mismatch; refusing to decrypt")
-            cipher.flush()
-            cipher.seek(0)
+        temporary: Path | None = None
+        try:
             with tempfile.NamedTemporaryFile(prefix=".pgbak-verified-", dir=source.parent, mode="wb", delete=False) as out:
                 temporary = Path(out.name)
                 os.chmod(out.name, 0o600)
-                copy_stream(cipher, out)
-    return salt, iv, mac_key, temporary
+                remaining = ciphertext_length
+                while remaining:
+                    block = source_file.read(min(CHUNK_SIZE, remaining))
+                    if not block:
+                        fail("backup is truncated")
+                    calculated.update(block)
+                    out.write(block)
+                    remaining -= len(block)
+                supplied = source_file.read(TAG_BYTES)
+                if len(supplied) != TAG_BYTES or not hmac.compare_digest(calculated.digest(), supplied):
+                    fail("authentication tag mismatch; refusing to decrypt")
+            verified = temporary
+            temporary = None
+            return salt, iv, enc_key, verified
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
 
 def decrypt_file(source: Path, destination: Path, password: bytes) -> None:
-    salt, iv, _mac_key, verified_cipher = read_and_verify(source, password)
-    enc_key = derive_keys(password, salt)[0]
+    salt, iv, enc_key, verified_cipher = read_and_verify(source, password)
+    passphrase = enc_key.hex().encode("ascii")
     destination.parent.mkdir(parents=True, exist_ok=True)
     try:
         with verified_cipher.open("rb") as cipher, destination.open("wb") as output:
             destination.chmod(0o600)
             openssl_with_passphrase(
-                ["-d", "-aes-256-cbc", "-pbkdf2", "-iter", str(PBKDF2_ITERATIONS), "-S", salt.hex(), "-iv", iv.hex()],
-                enc_key,
+                ["-d", "-aes-256-cbc", "-pbkdf2", "-iter", str(OPENSSL_PBKDF2_ITERATIONS), "-S", salt[:8].hex(), "-iv", iv.hex()],
+                passphrase,
                 cipher,
                 output,
             )
@@ -211,8 +230,26 @@ class S3Client:
             path += "/" + urllib.parse.quote(key, safe="/-_.~")
         return self.endpoint + path + ("?" + query if query else "")
 
-    def _request(self, method: str, key: str = "", data: bytes | None = None, query: str = "", headers: dict[str, str] | None = None) -> bytes:
-        payload_hash = hashlib.sha256(data or b"").hexdigest()
+    def _sha256_file(self, path: Path) -> tuple[str, int]:
+        hasher = hashlib.sha256()
+        total = 0
+        with path.open("rb") as handle:
+            while True:
+                block = handle.read(CHUNK_SIZE)
+                if not block:
+                    break
+                hasher.update(block)
+                total += len(block)
+        return hasher.hexdigest(), total
+
+    def _sign_headers(
+        self,
+        method: str,
+        key: str = "",
+        query: str = "",
+        payload_hash: str = EMPTY_SHA256,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[urllib.parse.SplitResult, str, dict[str, str]]:
         url = self._url(key, query)
         parsed = urllib.parse.urlsplit(url)
         host = parsed.netloc
@@ -241,8 +278,10 @@ class S3Client:
             scope,
             hashlib.sha256(canonical_request.encode()).hexdigest(),
         ])
+
         def sign(key_bytes: bytes, message: str) -> bytes:
             return hmac.new(key_bytes, message.encode(), hashlib.sha256).digest()
+
         k_date = sign(("AWS4" + self.secret).encode(), date)
         k_region = sign(k_date, self.region)
         k_service = sign(k_region, self.service)
@@ -254,25 +293,83 @@ class S3Client:
             f"AWS4-HMAC-SHA256 Credential={self.access}/{scope}, "
             f"SignedHeaders={signed_names}, Signature={signature}"
         )
-        request = urllib.request.Request(url, data=data, method=method, headers=request_headers)
+        target = parsed.path + ("?" + parsed.query if parsed.query else "")
+        return parsed, target, request_headers
+
+    def _open_connection(self, parsed: urllib.parse.SplitResult) -> http.client.HTTPConnection:
+        if parsed.scheme == "https":
+            return http.client.HTTPSConnection(parsed.netloc, timeout=60, context=ssl.create_default_context())
+        if parsed.scheme == "http":
+            return http.client.HTTPConnection(parsed.netloc, timeout=60)
+        fail(f"unsupported S3 endpoint scheme: {parsed.scheme}")
+
+    def _check_response(self, method: str, key: str, response: http.client.HTTPResponse) -> None:
+        if response.status >= 300:
+            detail = response.read(512).decode("utf-8", "replace")
+            fail(f"S3 {method} {key or '/'} failed with HTTP {response.status}: {detail}")
+
+    def _request(self, method: str, key: str = "", query: str = "", headers: dict[str, str] | None = None) -> bytes:
+        parsed, target, request_headers = self._sign_headers(method, key, query, EMPTY_SHA256, headers)
+        conn = self._open_connection(parsed)
         try:
-            with urllib.request.urlopen(request, timeout=60) as response:
-                return response.read()
-        except urllib.error.HTTPError as exc:
-            detail = exc.read(512).decode("utf-8", "replace")
-            fail(f"S3 {method} {key or '/'} failed with HTTP {exc.code}: {detail}")
-        except urllib.error.URLError as exc:
-            fail(f"S3 request failed: {exc.reason}")
-        return b""
+            conn.request(method, target, body=None, headers=request_headers)
+            response = conn.getresponse()
+            self._check_response(method, key, response)
+            return response.read()
+        except (OSError, http.client.HTTPException) as exc:
+            fail(f"S3 request failed: {exc}")
+        finally:
+            conn.close()
 
     def put(self, key: str, path: Path) -> None:
-        self._request("PUT", key, path.read_bytes(), headers={"Content-Type": "application/octet-stream"})
+        payload_hash, size = self._sha256_file(path)
+        extra = {"Content-Type": "application/octet-stream", "Content-Length": str(size)}
+        parsed, target, request_headers = self._sign_headers("PUT", key, payload_hash=payload_hash, headers=extra)
+        conn = self._open_connection(parsed)
+        try:
+            conn.putrequest("PUT", target, skip_host=True, skip_accept_encoding=True)
+            for name, value in request_headers.items():
+                conn.putheader(name, value)
+            conn.endheaders()
+            with path.open("rb") as handle:
+                while True:
+                    block = handle.read(CHUNK_SIZE)
+                    if not block:
+                        break
+                    conn.send(block)
+            response = conn.getresponse()
+            self._check_response("PUT", key, response)
+            response.read()
+        except (OSError, http.client.HTTPException) as exc:
+            fail(f"S3 request failed: {exc}")
+        finally:
+            conn.close()
 
     def get(self, key: str, path: Path) -> None:
-        data = self._request("GET", key)
+        parsed, target, request_headers = self._sign_headers("GET", key, payload_hash=EMPTY_SHA256)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-        path.chmod(0o600)
+        conn = self._open_connection(parsed)
+        temporary: Path | None = None
+        try:
+            conn.request("GET", target, body=None, headers=request_headers)
+            response = conn.getresponse()
+            self._check_response("GET", key, response)
+            with tempfile.NamedTemporaryFile(prefix=".pgbak-dl-", dir=path.parent, mode="wb", delete=False) as output:
+                temporary = Path(output.name)
+                os.chmod(output.name, 0o600)
+                while True:
+                    block = response.read(CHUNK_SIZE)
+                    if not block:
+                        break
+                    output.write(block)
+            os.replace(temporary, path)
+            temporary = None
+        except (OSError, http.client.HTTPException) as exc:
+            fail(f"S3 request failed: {exc}")
+        finally:
+            conn.close()
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def delete(self, key: str) -> None:
         self._request("DELETE", key)
