@@ -15,7 +15,6 @@ pub mod telemetry;
 
 use std::future::IntoFuture;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -28,26 +27,8 @@ use gitacl_core::{AclStore, IdentityProvider, JoshRuntime, PolicyStore, TenantRe
 use gitacl_reference_repository::ReferenceGitService;
 use tokio::sync::Semaphore;
 
-/// Returns a process-local pseudonymous identifier for a sensitive log value.
-///
-/// The key is generated once per process, so identifiers are stable within one process while
-/// remaining unlinkable across restarts. Only the first 64 bits of the keyed HMAC are logged.
-pub fn log_id(value: &str) -> String {
-    static KEY: OnceLock<ring::hmac::Key> = OnceLock::new();
-    let key = KEY.get_or_init(|| {
-        ring::hmac::Key::generate(ring::hmac::HMAC_SHA256, &ring::rand::SystemRandom::new())
-            .expect("system random source unavailable")
-    });
-    let tag = ring::hmac::sign(key, value.as_bytes());
-    let mut id = String::with_capacity(16);
-    for byte in tag.as_ref().iter().take(8) {
-        use std::fmt::Write;
-        write!(&mut id, "{byte:02x}").expect("writing to String cannot fail");
-    }
-    id
-}
-
 pub use config::{GatewayConfig, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_PUSH_BYTES};
+pub use gitacl_core::log_id;
 pub use limits::LimitsConfig;
 pub use proxy::App;
 pub use static_josh::StaticJosh;

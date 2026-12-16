@@ -296,21 +296,25 @@ metric gitfacet.gateway.requests.active operation=advertise value=0
 ## Existing log lines
 
 Standard output logs are sanitized independently of telemetry. Sensitive identity values are
-represented by a per-process keyed HMAC `user_id` (16 lowercase hexadecimal characters). The key
-is regenerated on every process start, so the value is stable only within one process. Filters,
-unknown or forbidden repository paths, raw commit/tree SHAs and upstream response bodies or error
-text are not logged. OpenTelemetry export remains the separate mechanism for metrics and traces,
-and downstream alerting should use those exported signals.
+represented by per-process keyed HMAC identifiers (`user_id`, `sub_id`, 16 lowercase hexadecimal
+characters via `gitacl_core::log_id`). The key is regenerated on every process start, so values are
+stable only within one process. Repository paths, branch names, filters, raw commit/tree SHAs,
+and upstream response bodies or error text are not logged (checked by
+`stdout_logs_never_leak_sensitive_markers` in `server/crates/gateway/src/proxy.rs`). OpenTelemetry
+export remains the separate mechanism for metrics and traces, and downstream alerting should use
+those exported signals.
 
 | Location | Content |
 |---|---|
+| `main.rs`, startup probes and wiring | fixed `error_kind` tags (`upstream_probe_unavailable`, `rules_unavailable`) and module kinds; no repository paths, branch names, commit SHAs or parse errors |
 | `proxy.rs`, `advertise` and `upload` | filter text and raw commit or repository details are omitted; `filter_len` and a filter digest remain where useful |
-| `proxy.rs`, `handle`, "unknown repository or access denied" | only the keyed `user_id` remains |
-| `proxy.rs`, `person` and `push.rs` | identity values use keyed `user_id` |
+| `proxy.rs`, `handle`, "authenticated request" / "unknown repository or access denied" | keyed `user_id` (plus optional `secret_id` for service accounts) without usernames or repository paths |
+| `proxy.rs`, `person`, `upstream_read_denied`, and `push.rs` | keyed `user_id` without usernames, `sub`, or repository paths |
 | `proxy.rs` and `push.rs` | raw commit/tree SHAs, branch tips and paths are omitted |
 | `proxy.rs`, upstream rejection lines | only fixed error kinds and HTTP status codes are logged |
-| `push.rs`, upstream write and validation failures | only fixed error kinds, refusal codes and booleans are logged |
+| `push.rs`, upstream write, token eviction and validation failures | only fixed `error_kind`, `tenant`, refusal codes and booleans are logged |
 | `core/src/acl_store.rs` | tenant, file counts, limits and fixed alert messages remain; commit/tree details and parse errors are omitted |
+| `modules/identity-oidc/src/lib.rs` | startup warns with `error_kind = "oidc_issuer_unreachable"`; token verification logs keyed `user_id` and `sub_id` without raw names, subjects or e-mail domains |
 
 ## Overhead
 

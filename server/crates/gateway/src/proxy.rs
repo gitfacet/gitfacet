@@ -803,7 +803,11 @@ where
             }
         };
         let user = identity.person.clone();
-        tracing::info!(%user, secret_id = identity.secret_id.as_deref().unwrap_or(""), "authenticated request");
+        tracing::info!(
+            user_id = %log_id(&user),
+            secret_id = identity.secret_id.as_deref().unwrap_or(""),
+            "authenticated request"
+        );
 
         // 3. Tenant.
         let host = req
@@ -1834,7 +1838,7 @@ where
     /// Upstream refused a read with the supplied credentials.
     pub(crate) async fn upstream_read_denied(&self, s: &RepoSession, user: &str, code: u16) {
         tracing::error!(
-            user_id = %log_id(user), tenant = %s.tenant.id, repo = %s.tenant.repo, status = code,
+            user_id = %log_id(user), tenant = %s.tenant.id, status = code,
             "ALERT upstream configuration: upstream refused read with service credentials"
         );
         self.gw.tenants.upstream_denied(&s.tenant).await;
@@ -2927,27 +2931,6 @@ mod tests {
     fn duplicate_service_is_not_routed() {
         let q = Some("service=git-upload-pack&service=git-receive-pack");
         assert_eq!(route(&Method::GET, "/info/refs", q), Route::NotFound);
-    }
-
-    #[test]
-    fn log_id_is_process_stable_keyed_and_fixed_width() {
-        let value = "identity@example.test/secret-folder";
-        let first = crate::log_id(value);
-        assert_eq!(first, crate::log_id(value));
-        assert_eq!(first.len(), 16);
-        assert!(first
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
-        assert_ne!(first, crate::log_id("other@example.test/secret-folder"));
-        assert_ne!(first, value);
-        let unkeyed = ring::digest::digest(&ring::digest::SHA256, value.as_bytes());
-        let unkeyed_hex: String = unkeyed
-            .as_ref()
-            .iter()
-            .take(8)
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        assert_ne!(first, unkeyed_hex);
     }
 
     #[test]
@@ -5606,6 +5589,116 @@ MemAvailable:    1048576 kB\n";
             .unwrap();
         assert!(String::from_utf8_lossy(&body).contains(UPLOAD_STAGE_TOO_LARGE));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[derive(Clone, Default)]
+    struct StdoutLogCapture(Arc<Mutex<String>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for StdoutLogCapture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct FieldVisitor<'a>(&'a mut String);
+            impl tracing::field::Visit for FieldVisitor<'_> {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push_str(&format!("{}={value:?} ", field.name()));
+                }
+            }
+            let mut buf = self.0.lock().unwrap();
+            event.record(&mut FieldVisitor(&mut buf));
+            buf.push('\n');
+        }
+    }
+
+    #[tokio::test]
+    async fn stdout_logs_never_leak_sensitive_markers() {
+        use tower::ServiceExt;
+        use tracing::instrument::WithSubscriber;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let capture = StdoutLogCapture::default();
+        let subscriber = tracing_subscriber::Registry::default().with(capture.clone());
+
+        let (app, _, _) = gateway_with(false, Who::default(), None).await;
+        set_head(&app, HCANARY);
+        let router = crate::router(app.clone());
+        let mut secret_session = session(&app).await;
+        secret_session.tenant.repo = format!("{CANARY}_owner/{CANARY}_secret_repo");
+
+        async {
+            let unknown = router
+                .clone()
+                .oneshot(get(
+                    &format!("/{CANARY}_org/{CANARY}_repo.git/info/refs?service=git-upload-pack"),
+                    Some(&basic("claire")),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+            let absent = router
+                .clone()
+                .oneshot(get(
+                    "/private/depot.git/info/refs?service=git-receive-pack",
+                    Some(&basic_with(
+                        &format!("{CANARY}_absent"),
+                        &format!("oidc:{CANARY}_sub:{CANARY}@example.com"),
+                    )),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(absent.status(), StatusCode::FORBIDDEN);
+
+            let allowed = router
+                .clone()
+                .oneshot(get(
+                    "/private/depot.git/info/refs?service=git-upload-pack",
+                    Some(&basic("claire")),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(allowed.status(), StatusCode::OK);
+
+            app.upstream_read_denied(&secret_session, "claire", 403)
+                .await;
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        let captured = capture.0.lock().unwrap().clone();
+        assert!(captured.contains("authenticated request"), "{captured}");
+        assert!(
+            captured.contains("unknown repository or access denied"),
+            "{captured}"
+        );
+        assert!(
+            captured.contains("access denied: account absent from directory"),
+            "{captured}"
+        );
+        assert!(
+            captured.contains("ALERT upstream configuration"),
+            "{captured}"
+        );
+        for sensitive in [
+            CANARY,
+            "claire",
+            "example.com",
+            HCANARY,
+            ":exclude",
+            "rh/direction",
+            "secret_repo",
+        ] {
+            assert!(
+                !captured.contains(sensitive),
+                "sensitive marker {sensitive:?} leaked in logs:\n{captured}"
+            );
+        }
     }
 
     #[cfg(feature = "telemetry")]

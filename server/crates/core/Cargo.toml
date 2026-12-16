@@ -11,6 +11,7 @@ name = "gitacl_core"
 [dependencies]
 acl = { path = "../acl", version = "0.1.0" }
 anyhow = "1"
+ring = "0.17"
 tokio = { version = "1", features = ["macros", "rt", "process", "sync", "time", "fs", "io-util"] }
 tracing = "0.1"
 

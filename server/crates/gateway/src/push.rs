@@ -1265,7 +1265,7 @@ where
             bytes_sent = pack.len,
             "push outcome"
         );
-        evict_refused_token(&write, done.outcome, &s.tenant.id, &s.tenant.repo, || {
+        evict_refused_token(&write, done.outcome, &s.tenant.id, || {
             app.gw.tenants.upstream_denied(&s.tenant)
         })
         .await;
@@ -1498,7 +1498,7 @@ where
         } else {
             PushOutcome::Unknown
         };
-        evict_refused_token(&write, outcome, &s.tenant.id, &s.tenant.repo, || {
+        evict_refused_token(&write, outcome, &s.tenant.id, || {
             self.gw.tenants.upstream_denied(&s.tenant)
         })
         .await;
@@ -2020,13 +2020,9 @@ where
                     if let Ok(synced) = self.gw.policy.branches(s).await {
                         self.remember_branches(s, synced);
                     }
-                    evict_refused_token(
-                        &write,
-                        PushOutcome::Accepted,
-                        &s.tenant.id,
-                        &s.tenant.repo,
-                        || self.gw.tenants.upstream_denied(&s.tenant),
-                    )
+                    evict_refused_token(&write, PushOutcome::Accepted, &s.tenant.id, || {
+                        self.gw.tenants.upstream_denied(&s.tenant)
+                    })
                     .await;
                     return Ok(Verdict::Accepted { note: None });
                 }
@@ -2063,7 +2059,7 @@ where
         } else {
             PushOutcome::Unknown
         };
-        evict_refused_token(&write, outcome, &s.tenant.id, &s.tenant.repo, || {
+        evict_refused_token(&write, outcome, &s.tenant.id, || {
             self.gw.tenants.upstream_denied(&s.tenant)
         })
         .await;
@@ -3157,7 +3153,6 @@ async fn evict_refused_token<E, EF>(
     write: &WriteCall,
     outcome: PushOutcome,
     tenant: &str,
-    repo: &str,
     evict: E,
 ) -> bool
 where
@@ -3171,7 +3166,6 @@ where
     }
     tracing::error!(
         tenant,
-        repo,
         "ALERT upstream configuration: service token cannot write to upstream repository"
     );
     evict().await;
@@ -4860,7 +4854,7 @@ mod tests {
         assert!(n >= 3, "{n} reads");
         let write = WriteCall::new(false, false, OUT_REJECTED, ERR_TOKEN, "main");
         let evicted = std::sync::atomic::AtomicUsize::new(0);
-        let did = evict_refused_token(&write, c.outcome, "t1", "acme/repo", || async {
+        let did = evict_refused_token(&write, c.outcome, "t1", || async {
             evicted.fetch_add(1, Ordering::SeqCst);
         })
         .await;
@@ -4883,9 +4877,9 @@ mod tests {
         // The client only gets the fixed "unknown" line (`unknown_outcome_is_not_a_refusal`).
         // An accepted push or another failure never evicts the token.
         let none = || async { panic!("evicted") };
-        assert!(!evict_refused_token(&write, PushOutcome::Accepted, "t1", "r", none).await);
+        assert!(!evict_refused_token(&write, PushOutcome::Accepted, "t1", none).await);
         let other = WriteCall::new(false, false, OUT_REJECTED, ERR_DROPPED, "main");
-        assert!(!evict_refused_token(&other, PushOutcome::Unknown, "t1", "r", none).await);
+        assert!(!evict_refused_token(&other, PushOutcome::Unknown, "t1", none).await);
     }
 
     /// #83 point 1: only the upstream's own status line for the branch is an explicit answer;
