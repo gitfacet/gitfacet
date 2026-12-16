@@ -142,7 +142,7 @@ jobs:
         run: |
           jq -e '.request_oauth_on_install == true
                  and .default_events == ["repository"]
-                 and .default_permissions == {"contents": "write", "metadata": "read"}' \
+                 and .default_permissions == {"contents": "write", "metadata": "read", "members": "read"}' \
             infra/github-app/manifest.json
           bash infra/github-app/create-app.sh staging --dry-run \
             | jq -e '.name == "GitFacet Staging" and .public == false and .request_oauth_on_install == true'

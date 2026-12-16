@@ -75,7 +75,17 @@ export type GitHubConfig = {
   clientSecret?: string;
   fetch: FetchLike;
   timeoutMs?: number;
+  /** Diagnostics; never receives a token. Defaults to `console.warn`. */
+  log?: (msg: string) => void;
 };
+
+export type OrgMembership = { state: string; role: string };
+
+/** The App itself may not make the call: a permission is missing on the App or not yet accepted. */
+export const APP_PERMISSIONS = "app_permissions";
+
+/** GitHub's message when the App's permissions don't cover an endpoint. */
+const MISSING_PERMISSION = /resource not accessible by integration/i;
 
 function nextLink(link: string | null): string | null {
   if (!link) return null;
@@ -90,6 +100,7 @@ export function createGitHubClient(cfg: GitHubConfig) {
   const api = cfg.apiUrl.replace(/\/+$/, "");
   const web = cfg.webUrl.replace(/\/+$/, "");
   const timeout = cfg.timeoutMs ?? 5000;
+  const log = cfg.log ?? ((msg: string) => console.warn(`github: ${msg}`));
 
   async function call(url: string, init: RequestInit, what: string): Promise<Response> {
     let res: Response;
@@ -157,16 +168,33 @@ export function createGitHubClient(cfg: GitHubConfig) {
       return paginate<GhInstallation>(`/user/installations?per_page=100`, `Bearer ${userToken}`, "installations", "user installations");
     },
 
-    /** User's membership in a GitHub organization; `null` if none (403/404). */
-    async getOrgMembership(userToken: string, login: string): Promise<{ state: string; role: string } | null> {
+    /**
+     * User's membership in a GitHub organization; `null` if none (404, or a 403 other than a missing
+     * App permission). `APP_PERMISSIONS` when GitHub refuses the call because the App lacks the
+     * organization permission `Members: read`: that says nothing about the person's role.
+     */
+    async getOrgMembership(userToken: string, login: string): Promise<OrgMembership | null | typeof APP_PERMISSIONS> {
       const res = await call(
         `${api}/user/memberships/orgs/${encodeURIComponent(login)}`,
         { headers: headers(`Bearer ${userToken}`) },
         "membership",
       );
-      if (res.status === 404 || res.status === 403) return null;
+      if (res.status === 404) return null;
+      if (res.status === 403) {
+        const message = ((await res.json().catch(() => null)) as { message?: unknown } | null)?.message;
+        const text = typeof message === "string" ? message.slice(0, 200) : "";
+        if (MISSING_PERMISSION.test(text)) {
+          log(
+            `membership check for GitHub organization ${login} refused (403 "${text}"): the GitHub App lacks the ` +
+              `organization permission "Members: read", or the organization hasn't accepted it yet`,
+          );
+          return APP_PERMISSIONS;
+        }
+        log(`membership check for GitHub organization ${login} refused (403 "${text}"): treated as not a member`);
+        return null;
+      }
       if (!res.ok) throw new GitHubHttpError(res.status, "membership");
-      return (await res.json()) as { state: string; role: string };
+      return (await res.json()) as OrgMembership;
     },
 
     /** The user's own rights on a repository and its branch; `null` if they can't see it. */

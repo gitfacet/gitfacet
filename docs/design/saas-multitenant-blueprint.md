@@ -928,7 +928,7 @@ CREATE INDEX IF NOT EXISTS github_webhook_deliveries_received_idx
 | Owner | GitHub organization `gitfacet` |
 | Visibility | public (installable by any account) |
 | Repository permissions | `Contents`: read and write; `Metadata`: read |
-| Organization permission | `Members`: read, only if the proof of §4.3.4 requires it (point to check V1, §6) |
+| Organization permission | `Members`: read, required by the proof of §4.3.4 (`GET /user/memberships/orgs/<login>`; point V1, §6, checked false without it) |
 | Events | `Installation target`, `Repository` (the `installation` and `installation_repositories` events are always sent) |
 | "Request user authorization (OAuth) during installation" | enabled |
 | Callback address | `https://gitfacet.com/api/github/callback` |
