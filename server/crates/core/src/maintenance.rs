@@ -396,7 +396,7 @@ impl PackMaintenance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -423,8 +423,7 @@ mod tests {
         let dir = root.join("josh");
         add_packs(&dir, packs);
         let git = root.join("fake-git");
-        std::fs::write(&git, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&git, &format!("#!/bin/sh\n{script}\n"));
         let cfg = MaintenanceConfig {
             soft_packs: 20,
             hard_packs: 28,
@@ -433,6 +432,31 @@ mod tests {
             git_bin: git,
         };
         (Fixture { root, dir }, cfg)
+    }
+
+    /// Writes an executable script (mode 0755) at `path`, from a child process.
+    ///
+    /// The test process must never hold a writable descriptor on a file that it then executes.
+    /// Tests run on parallel threads: when another thread starts a process while this one writes
+    /// the script, the new process inherits the descriptor until its own exec, and executing the
+    /// script during that window fails with ETXTBSY ("Text file busy"). Written by `cat` in a
+    /// child shell, the descriptor only ever exists in that short-lived process, which has exited
+    /// when this returns.
+    fn write_script(path: &Path, body: &str) {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(body.as_bytes()).unwrap();
+        drop(stdin);
+        assert!(
+            child.wait().unwrap().success(),
+            "writing {}",
+            path.display()
+        );
     }
 
     fn add_packs(dir: &Path, n: usize) {
@@ -621,7 +645,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn timeout_kills_git_and_releases_the_lock() {
-        let (f, mut cfg) = fixture(20, "sleep 30");
+        // `exec`: the shell becomes `sleep`, so the timeout's kill reaches it. A `sleep` forked by
+        // the shell would outlive the test for 30 s, holding every descriptor it inherited.
+        let (f, mut cfg) = fixture(20, "exec sleep 30");
         cfg.repack_timeout = Duration::from_millis(300);
         let m = PackMaintenance::new(cfg);
         let t = Instant::now();
