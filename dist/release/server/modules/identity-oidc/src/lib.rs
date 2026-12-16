@@ -1152,7 +1152,7 @@ mod tests {
         let mut c = cfg();
         c.org_domain = None;
         for (email, name) in [
-            ("ASauvage2+QA@gmail.com", "asauvage2-qa"),
+            ("JDoe2+QA@example.com", "jdoe2-qa"),
             ("o'brien@elsewhere.test", "o-brien"),
             ("+tag@elsewhere.test", "tag"),
             ("agent-x@elsewhere.test", "member"),
