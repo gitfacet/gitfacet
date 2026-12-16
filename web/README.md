@@ -34,6 +34,7 @@ The web repository URL can also be used directly with `git clone`. Its initial `
 | `EMAIL_FROM` | with `SMTP_PASSWORD` | sender, e.g. `GitFacet <no-reply@gitfacet.com>` (staging: `GitFacet Staging <no-reply@gitfacet.com>`); its domain must be verified in Resend. Every email that is not sent is logged as `[email] email not sent: …` with the reason (recipient masked, never the code); a Resend failure never falls back to Better Auth Infrastructure |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER` | no | defaults `smtp.resend.com`, `465` (implicit TLS; other ports use STARTTLS), `resend` |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | no | "Continue with Google"; redirect URI `<BETTER_AUTH_URL>/api/auth/callback/google` |
+| `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET` | no | "Continue with GitHub"; redirect URI `<BETTER_AUTH_URL>/api/auth/callback/github`; GitHub OAuth App credentials, separate from `GITHUB_APP_*` |
 | `INTERNAL_API_SECRET` | yes | shared secret with the gateway, at least 32 characters. Shorter: the internal route always returns 401 |
 | `INTERNAL_API_SECRET_PREVIOUS` | no | previous secret, accepted during rotation |
 | `APP_URL` | yes | public origin of `web` (`https://gitfacet.com`); every mutation must come from this origin |

@@ -78,6 +78,15 @@ nodeTest("directoryName: sub binding first, then a pending email binding", () =>
   assert.equal(directoryName(org, "user_9", ["bob@acme.test"]), null);
 });
 
+nodeTest("directoryName refuses a reassigned email once the old subject is bound", () => {
+  const org = {
+    admins: [],
+    groups: {},
+    directory: [{ name: "alice", sub: "user_old", email: "alice@acme.test" }],
+  };
+  assert.equal(directoryName(org, "user_new", ["alice@acme.test"]), null);
+});
+
 nodeTest("ACL parity fixture: built-in @all and absent users", async () => {
   const fixture = path.join(import.meta.dirname, "../../server/crates/acl/tests/fixtures/acl-parity");
   const entries = walk(fixture);

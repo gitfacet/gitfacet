@@ -167,8 +167,12 @@ function create() {
       },
     },
     emailVerification: { autoSignInAfterVerification: true },
-    // Google only with both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET; the auth pages read the same decision.
+    // Social providers are registered only when their own client credentials are complete. GitHub
+    // OAuth credentials are deliberately separate from the GitHub App credentials used for repos.
     socialProviders: socialProvidersConfig(),
+    // Better Auth's GitHub adapter verifies the selected email by querying /user/emails, but its
+    // trusted-provider bypass would allow an unverified GitHub email to link to an existing local
+    // account. Keep GitHub out of trustedProviders so the verified-email guard remains active.
     account: { accountLinking: { enabled: true, trustedProviders: ["google", "email-otp"] } },
     session: { expiresIn: 7 * 24 * 3600, updateAge: 24 * 3600 },
     // The JWT plugin's /token turns a browser session into a JWT; nothing here needs it.

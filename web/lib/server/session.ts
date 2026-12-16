@@ -58,6 +58,10 @@ export async function requireSession(): Promise<Session> {
 export async function currentIdentity(): Promise<{ sub: string; emails: string[] } | null> {
   const s = await rawSession();
   if (!s) return null;
+  // A Better Auth session may outlive a workspace membership. Do not let a removed member use a
+  // still-valid browser session to derive an OIDC identity or mint credentials through a caller
+  // that only needs the identity. Membership is checked against the live Better Auth table.
+  if ((await listUserOrgIds(s.user.id)).length === 0) return null;
   return { sub: s.user.id, emails: s.user.emailVerified ? [s.user.email] : [] };
 }
 
