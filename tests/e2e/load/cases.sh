@@ -782,7 +782,7 @@ ld_L1() {
 # ---------------------------------------------------------------------------------------------
 # M1 — Restart without losing accepted commits (non-regression: held on Dec 11).
 # Dec 11: `railway restart`, service back alone in ~1 min 40 s, no accepted commit lost, views
-# recomputed on first access (2-5 s), super-admin full clone correct afterwards (69 s, 1.35 GiB).
+# recomputed on first access (2-5 s), repository admin full clone correct afterwards (69 s, 1.35 GiB).
 # Requirement "Restart": the instance becomes ready again by itself, every accepted commit is
 # upstream, and a full clone after the restart matches the upstream.
 ld_M1() {
@@ -805,11 +805,11 @@ ld_M1() {
     fail_reason restart-not-ready "not ready ${LOAD_RESTART_READY_S:-120}s after restart"; return
   fi
   for k in $toks; do up_has_token "$k" || { fail_reason lost-commit "accepted commit $k missing upstream"; ok_all=0; }; done
-  work_clone admin m1-admin || { fail_reason clone-after-restart "super-admin clone failed after restart"; return; }
+  work_clone admin m1-admin || { fail_reason clone-after-restart "repository admin clone failed after restart"; return; }
   [ "$(git -C "$(D m1-admin)" rev-parse HEAD)" = "$(up_head)" ] \
-    || fail_reason clone-after-restart "super-admin clone head differs from upstream"
+    || fail_reason clone-after-restart "repository admin clone head differs from upstream"
   [ "$(git -C "$(D m1-admin)" rev-parse 'HEAD^{tree}')" = "$(up_git rev-parse 'main^{tree}' | tr -d '\r')" ] \
-    || fail_reason clone-after-restart "super-admin clone tree differs from upstream"
+    || fail_reason clone-after-restart "repository admin clone tree differs from upstream"
   work_clone "$me" m1-after || { fail_reason clone-after-restart "clone of $me failed after restart"; return; }
   for k in $toks; do
     [ -f "$(D m1-after)/$folder/$k.txt" ] || fail_reason clone-after-restart "$me's clone misses $k after restart"
@@ -843,10 +843,10 @@ ld_N1() {
     || fail_reason view-clone-slow "first clone of a $(git -C "$(D n1-wide)" ls-tree -d --name-only HEAD | wc -l | tr -d ' ')-folder view took $(res_secs "$r")s (limit ${clone_budget}s)"
   relay_config upstream '{"latency_ms":0}'
   t0="$(now)"
-  work_clone admin n1-admin || { fail_reason cold-start-clone "super-admin full clone failed"; return; }
+  work_clone admin n1-admin || { fail_reason cold-start-clone "repository admin full clone failed"; return; }
   measure full_clone_seconds "$(since "$t0")" s
   [ "$(git -C "$(D n1-admin)" rev-parse 'HEAD^{tree}')" = "$(up_git rev-parse 'main^{tree}' | tr -d '\r')" ] \
-    || fail_reason cold-start-clone "super-admin full clone differs from upstream"
+    || fail_reason cold-start-clone "repository admin full clone differs from upstream"
 }
 
 # ---------------------------------------------------------------------------------------------

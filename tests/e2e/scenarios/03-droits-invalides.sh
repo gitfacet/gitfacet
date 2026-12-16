@@ -12,7 +12,7 @@ must "before: claire reads rh/" 200 "$(code -u "$(basic_as claire)" "$U")"
 # Single commit: claire is removed from rh/ (inherit: false without her) AND another permission
 # file becomes invalid (unknown key).
 write "$SEED_DIR/rh/.permissions" $'version: 2\ninherit: false\ngrants:\n  "@rh-directors": admin'
-write "$SEED_DIR/dev/.permissions" $'version: 2\ngrants:\n  "@dev": write\ndeny:\n  bob: read'
+write "$SEED_DIR/dev/.permissions" $'version: 2\ninherit: true\ngrants:\n  "@dev": write\ndeny:\n  bob: read'
 INV="$(advance 20 "rh: restricted; dev: invalid file" "Etienne Durand")"
 # Immediately, no delay: HEAD is checked on every request.
 run git clone -q "$(gw_url claire)" "$WORK/claire"
@@ -20,7 +20,7 @@ must "claire clone immediately after invalid commit: refused" "refused" "$([ "$R
 must "nothing received" "absent" "$([ -e "$WORK/claire/rh/politique-rh.md" ] && echo present || echo absent)"
 say "evidence: $(grep1 '503|error|fatal')"
 must "info/refs: 503 for claire" 503 "$(code -u "$(basic_as claire)" "$U")"
-must "info/refs: 503 for super-admin" 503 "$(code -u "$(basic_as etienne)" "$U")"
+must "info/refs: 503 for repository admin" 503 "$(code -u "$(basic_as etienne)" "$U")"
 must "info/refs: 503 for unknown identity" 503 "$(code -u "$(basic_as mallory)" "$U")"
 must "/ready: 503" 503 "$(code "$GATEWAY/ready")"
 must "log: clear reason (commit, offending file)" "yes" \
@@ -32,11 +32,11 @@ gateway_restart
 U="$GATEWAY/private/depot.git/info/refs?service=git-upload-pack"   # new published port
 for _ in $(seq 1 60); do [ "$(code "$GATEWAY/ready")" != 000 ] && break; sleep 0.5; done
 must "fresh gateway, invalid HEAD: 503 for claire" 503 "$(code -u "$(basic_as claire)" "$U")"
-must "fresh gateway, invalid HEAD: 503 for super-admin" 503 "$(code -u "$(basic_as etienne)" "$U")"
+must "fresh gateway, invalid HEAD: 503 for repository admin" 503 "$(code -u "$(basic_as etienne)" "$U")"
 must "fresh gateway: /ready 503" 503 "$(code "$GATEWAY/ready")"
 
 # Fix upstream: service returns immediately with the previous commit's restriction applied.
-write "$SEED_DIR/dev/.permissions" $'version: 2\ngrants:\n  "@dev": write'
+write "$SEED_DIR/dev/.permissions" $'version: 2\ninherit: true\ngrants:\n  "@dev": write'
 advance 21 "dev: fixed file" "Etienne Durand" >/dev/null
 must "after fix: /ready 200" 200 "$(code "$GATEWAY/ready")"
 must "after fix: claire served, restricted rh/ enforced" "200 absent" \

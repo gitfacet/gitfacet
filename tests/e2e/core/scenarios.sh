@@ -5,6 +5,10 @@
 
 UPLOAD_REFS="/private/depot.git/info/refs?service=git-upload-pack"
 NOT_ALLOWED="unauthorized: write not allowed on this path"
+# Format refusals of ADR-019 (server/crates/acl/src/push_policy.rs).
+NO_ADMIN="the root .permissions must grant admin to at least one person (the repository admins)"
+NO_INHERIT="inherit is required: write inherit: true or inherit: false"
+NO_LOCAL_ADMIN="inherit: false needs at least one admin in this file: repository admins don't see inside"
 
 # ---------------------------------------------------------------------------
 # Block 0 — Authentication and reads.
@@ -33,10 +37,14 @@ sc_L03() {
   check "no .org served" test ! -e "$(D f)/.org"
 }
 sc_L04() {
+  # Repository admin (ADR-019): admin from the root down, but nothing inside a closed folder that
+  # doesn't grant him, so his view is filtered like anyone else's.
   clone antoine a; expect_rc0 "clone antoine"
-  sees a README.md .org/identities.yaml rh/direction/grille-salaires.md rh/archives/confidentiel/audit.md \
-    users/alice/notes.md users/bob/notes.md juridique/statuts.md rh/direction/annonce-publique/communique.md
-  check "HEAD == upstream HEAD" test "$(git -C "$(D a)" rev-parse HEAD)" = "$BASE"
+  sees a README.md .permissions .org/identities.yaml company-brain/SKILL.md dev/notes.md dev/archives/2025.md \
+    rh/.permissions rh/politique-rh.md rh/archives/2025.md \
+    -- grille-salaires MARQUEUR-SECRET-GRILLE confidentiel MARQUEUR-SECRET-AUDIT communique MARQUEUR-COMMUNIQUE \
+    users/ MARQUEUR-ALICE MARQUEUR-BOB juridique MARQUEUR-STATUTS
+  check "HEAD != upstream HEAD (filtered view)" test "$(git -C "$(D a)" rev-parse HEAD)" != "$BASE"
 }
 sc_L05() {
   clone alice a; expect_rc0 "clone alice"
@@ -115,7 +123,7 @@ sc_L14() {
   done
   code="$(curl -s -o /dev/null -w '%{http_code}' "$GW/ready")"
   if [ "$code" = 503 ]; then ok; else ko "/ready during invalid rules: expected 503, got $code"; fi
-  up_change "rh: fixed rules" "printf 'version: 2\ngrants:\n  \"@all\": read\n  \"@rh\": write\n  \"@rh-directors\": admin\n' > rh/.permissions"
+  up_change "rh: fixed rules" "printf 'version: 2\ninherit: true\ngrants:\n  \"@all\": read\n  \"@rh\": write\n  \"@rh-directors\": admin\n' > rh/.permissions"
   code="$(curl -s -o /dev/null -w '%{http_code}' "$GW/ready")"
   if [ "$code" = 200 ]; then ok; else ko "/ready after fix: expected 200, got $code"; fi
   clone bob b; expect_rc0 "clone bob after fix"
@@ -153,7 +161,11 @@ sc_A07() {
   check "bob does not receive todo.md" sh -c "! git -C '$(D b)' log --all --stat | grep -q todo.md"
   check "file upstream" up_has users/alice/todo.md
 }
-sc_A08() { add_push antoine a juridique/annexe.md; accepted A08 antoine a 1 juridique/annexe.md; check "file upstream" up_has juridique/annexe.md; }
+sc_A08() { # Repository admin, closed folder that doesn't grant him: no override (ADR-019).
+  add_push antoine a juridique/annexe.md; refused A08 "juridique/annexe.md: $NOT_ALLOWED" statuts.md MARQUEUR-STATUTS
+  check "single line" test "$(refusal_lines)" = 1
+  check "file not upstream" absent juridique/annexe.md
+}
 sc_A09() {
   local u
   for u in alice zoe; do
@@ -311,39 +323,45 @@ sc_M08() {
   check "single line" test "$(refusal_lines)" = 1
 }
 sc_M09() {
-  clone bob b; put b dev/.permissions $'version: 2\ngrants:\n  "@dev": write\n  alice: admin\n  bob: admin'
+  clone bob b; put b dev/.permissions $'version: 2\ninherit: true\ngrants:\n  "@dev": write\n  alice: admin\n  bob: admin'
   commit b M09; push bob b; refused M09 "dev/.permissions: unauthorized"
 }
 sc_M10() {
-  clone alice a; put a dev/.permissions $'version: 2\ngrants:\n  "@dev": write\n  alice: admin\n  julien: write'
+  clone alice a; put a dev/.permissions $'version: 2\ninherit: true\ngrants:\n  "@dev": write\n  alice: admin\n  julien: write'
   commit a M10; push alice a; accepted "M10 alice" alice a 1 dev/.permissions
   edit_push julien j dev/notes.md; accepted "M10 julien" julien j 1 dev/notes.md
 }
 sc_M11() {
   clone claire c
-  put c rh/.permissions $'version: 2\ngrants:\n  "@all": read\n  "@rh": write\n  "@rh-directors": admin\n  claire: admin'
+  put c rh/.permissions $'version: 2\ninherit: true\ngrants:\n  "@all": read\n  "@rh": write\n  "@rh-directors": admin\n  claire: admin'
   commit c "M11 c1"
   put c rh/private/.permissions $'version: 2\ninherit: false\ngrants:\n  claire: admin'
   commit c "M11 c2"
   push claire c; refused M11 "rh/.permissions: unauthorized"
 }
 sc_M12() {
-  local ok_perms=$'version: 2\ngrants:\n  "@dev": write\n  alice: admin'
+  local ok_perms=$'version: 2\ninherit: true\ngrants:\n  "@dev": write\n  alice: admin'
   local big; big="$ok_perms"$'\n'"# $(head -c 70000 /dev/zero | tr '\0' 'x')"
   clone alice a
   local v
-  for v in a b c d e f; do
+  for v in a b c d e f g h; do
     fresh a
     case $v in
-      a) put a dev/.permissions $'version: 2\ngrants: [\n  "@dev": write' ;;
+      a) put a dev/.permissions $'version: 2\ninherit: true\ngrants: [\n  "@dev": write' ;;
       b) put a dev/.permissions "$ok_perms"$'\nfoo: bar' ;;
       c) put a dev/.permissions "$ok_perms"$'\nfiles:\n  notes.md:\n    bob: read' ;;
-      d) put a dev/.permissions $'version: 2\ngrants:\n  "@dev": write\n  alice: owner' ;;
+      d) put a dev/.permissions $'version: 2\ninherit: true\ngrants:\n  "@dev": write\n  alice: owner' ;;
       e) put a dev/.permissions "$ok_perms"$'\n  "@fantome": read' ;;
       f) put a dev/.permissions "$big" ;;
+      g) put a dev/.permissions $'version: 2\ngrants:\n  "@dev": write\n  alice: admin' ;;
+      h) put a dev/.permissions $'version: 2\ninherit: false\ngrants:\n  "@dev": write' ;;
     esac
     commit a "M12 $v"; push alice a
-    refused "M12 ($v)" "dev/.permissions: format: "
+    case $v in
+      g) refused "M12 (g) inherit missing" "dev/.permissions: format: $NO_INHERIT" ;;
+      h) refused "M12 (h) closed without local admin" "dev/.permissions: format: $NO_LOCAL_ADMIN" ;;
+      *) refused "M12 ($v)" "dev/.permissions: format: " ;;
+    esac
   done
   local code; code="$(curl -s -o /dev/null -w '%{http_code}' "$GW/ready")"
   if [ "$code" = 200 ]; then ok; else ko "/ready: expected 200, got $code"; fi
@@ -358,8 +376,8 @@ sc_M14() {
   local rh=$'version: 1\nmembers:\n  - carole\n  - claire\n  - julien'
   clone carole c; put c .org/groups/rh.yaml "$rh"; commit c "M14 a"; push carole c
   refused "M14 (a) carole" ".org/groups/rh.yaml: unauthorized"
-  clone antoine a; put a .org/identities.yaml $'version: 3\nidentities:\n  antoine:\n    email: antoine@externe.example'; commit a "M14 c"; push antoine a
-  refused "M14 (c) no super-admin left" ".org/identities.yaml: format"
+  clone antoine a; put a .permissions $'version: 2\ngrants:\n  "@all": read'; commit a "M14 c"; push antoine a
+  refused "M14 (c) no repository admin left" ".permissions: format: $NO_ADMIN"
   fresh a; put a .org/groups/rh.yaml "$rh"; commit a "M14 b"; push antoine a
   accepted "M14 (b) antoine" antoine a 1 .org/groups/rh.yaml
   check "julien in rh" up_contains .org/groups/rh.yaml julien
@@ -386,7 +404,7 @@ sc_M15() {
 }
 
 sc_M16() {
-  up_exec sh -c 'set -e; rm -rf /tmp/m2-secret; git clone -q /srv/private/depot.git /tmp/m2-secret; cd /tmp/m2-secret; git checkout -q -b secret; printf "version: 3\nidentities:\n  alice:\n    sub: user_alice\n  carole:\n    sub: user_carole\n  claire:\n    sub: user_claire\n  etienne:\n    admin: true\n    sub: user_etienne\n  antoine:\n    admin: true\n    sub: user_antoine\n" > .org/identities.yaml; printf "version: 1\nmembers:\n  - alice\n" > .org/groups/dev.yaml; git add .org; git -c user.name=setup -c user.email=setup@example.test commit -q -m "m2 hidden branch"; git push -q origin HEAD:secret; rm -rf /tmp/m2-secret'
+  up_exec sh -c 'set -e; rm -rf /tmp/m2-secret; git clone -q /srv/private/depot.git /tmp/m2-secret; cd /tmp/m2-secret; git checkout -q -b secret; printf "version: 3\nidentities:\n  alice:\n    sub: user_alice\n  carole:\n    sub: user_carole\n  claire:\n    sub: user_claire\n  etienne:\n    sub: user_etienne\n  antoine:\n    sub: user_antoine\n" > .org/identities.yaml; printf "version: 1\nmembers:\n  - alice\n" > .org/groups/dev.yaml; git add .org; git -c user.name=setup -c user.email=setup@example.test commit -q -m "m2 hidden branch"; git push -q origin HEAD:secret; rm -rf /tmp/m2-secret'
   local hidden
   hidden="$(up_git rev-parse secret | tr -d '\r')"
   g bob ls-remote "$URL"; expect_rc0 "M16 bob advertisement"
@@ -414,9 +432,9 @@ sc_M17() {
     git config user.email setup@example.test
     git checkout -q -b feat/closed
     mkdir -p branch-public branch-secret
-    printf "version: 2\\ninherit: false\\ngrants:\\n  bob: read\\n" > branch-public/.permissions
+    printf "version: 2\\ninherit: false\\ngrants:\\n  bob: admin\\n" > branch-public/.permissions
     printf "branch public\\n" > branch-public/allowed.md
-    printf "version: 2\\ninherit: false\\ngrants:\\n  alice: read\\n" > branch-secret/.permissions
+    printf "version: 2\\ninherit: false\\ngrants:\\n  alice: admin\\n" > branch-secret/.permissions
     printf "branch secret\\n" > branch-secret/forbidden.md
     git add -A
     git commit -q -m "M17 filtered branch"
@@ -524,7 +542,7 @@ sc_M22() {
   clone bob b; push bob b origin :refs/heads/main
   expect_rcfail "M22 default deletion"; expect_out "M22 default deletion" "the default branch cannot be deleted"
   clone antoine a; push antoine a origin :refs/heads/feat/m3-delete
-  expect_rc0 "M22 super-admin feature deletion"
+  expect_rc0 "M22 repository admin feature deletion"
   local deleted_refs; deleted_refs="$(up_refs)"
   if printf '%s\n' "$deleted_refs" | grep -Fxq 'refs/heads/feat/m3-delete'; then
     ko "M22 feature deleted" "$deleted_refs"
@@ -638,12 +656,12 @@ sc_M28() {
     git clone -q /srv/private/depot.git /tmp/m3-off
     cd /tmp/m3-off
     git checkout -q -b feat/m3-off
-    printf "version: 2\ngrants:\n  bob: write\n" > dev/.permissions
+    printf "version: 2\ninherit: true\ngrants:\n  bob: write\n" > dev/.permissions
     git add dev/.permissions
     git -c user.name=setup -c user.email=setup@example.test commit -q -m "M28 feature-local grant"
     git push -q origin HEAD:refs/heads/feat/m3-off
     rm -rf /tmp/m3-off'
-  up_change "M28 main offboarding" "printf 'version: 2\ngrants:\n  alice: write\n' > dev/.permissions"
+  up_change "M28 main offboarding" "printf 'version: 2\ninherit: true\ngrants:\n  alice: write\n' > dev/.permissions"
   clone bob b
   put b dev/m3-main.md "offboarded on main"; commit b "M28 main push"
   push bob b; expect_rcfail "M28 main offboarding"

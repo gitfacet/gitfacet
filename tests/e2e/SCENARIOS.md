@@ -57,7 +57,7 @@ All scenarios start from this single initial repository, cleanly reset between s
 
 ### 2.1 Users and Groups
 
-**Super-admins (`admin: true` in `.org/identities.yaml`):** `antoine`, `etienne`. Every name below is declared in `.org/identities.yaml` (`sub: user_<name>`, as issued by the test IdP); `zoe` is not.
+**Repository admins (granted `admin` in the root `/.permissions`, [ADR-019](../../docs/adr/ADR-019-repository-admins-from-root-permissions.md)):** `antoine`, `etienne`. They have no override: like everyone, they see nothing inside a folder with `inherit: false` that doesn't grant them, and only they may change `.org/`. `admin: true` in the directory is ignored and no longer appears in the dataset. Every name below is declared in `.org/identities.yaml` (`sub: user_<name>`, as issued by the test IdP); `zoe` is not.
 
 **`@all` (built-in):** automatically matches **any authenticated user** (no `.org/groups/all.yaml` file; that filename is reserved and rejected).
 
@@ -72,9 +72,10 @@ All scenarios start from this single initial repository, cleanly reset between s
 
 **Tested user profiles:**
 
-| User | Super-admin | Groups | Profile / test purpose |
+| User | Repository admin | Groups | Profile / test purpose |
 |---|---|---|---|
-| `antoine` | **Yes** | *(none needed)* | Global super-admin, not listed in `.permissions` |
+| `antoine` | **Yes** | *(none needed)* | Repository admin, listed only in the root `.permissions`: `admin` everywhere except closed folders, where he gets nothing |
+| `etienne` | **Yes** | *(none needed)* | Repository admin, also the local `admin` of `juridique/` (closed folders need an admin of their own) |
 | `alice` | No | `@dev`, `@managers` | Multi-group + local `admin` (`dev/`, `users/alice/`) |
 | `bob` | No | `@dev` | Group `write` + personal `admin` (`users/bob/`) + deeper `read` on `dev/archives/` |
 | `carole` | No | `@rh`, `@rh-directors` | `admin` on `rh/` and restricted HR directories (`rh/direction/`, `rh/archives/confidentiel/`) |
@@ -86,10 +87,12 @@ All scenarios start from this single initial repository, cleanly reset between s
 
 ### 2.2 Directory Tree and `.permissions` Rules (Directory Granularity Only)
 
+Every folder `.permissions` below the root writes `inherit` out, and every `inherit: false` file grants `admin` to someone in that file, as a push through the gateway requires (ADR-019); only the root file omits `inherit`.
+
 | Path | `inherit` | `grants` | Initial files | Role in matrix |
 |---|---|---|---|---|
-| `/` (`.permissions`) | `true` | `@all: read` | `README.md` | Root readable by any authenticated user (`@all`), super-admin write only |
-| `.org/` | *(fixed rule)* | *(outside `.permissions`)* | `users.yaml`, `groups/*.yaml` | Readable if user has access to `/` (or repo), writable by super-admins only |
+| `/` (`.permissions`) | *(absent, root)* | `@all: read`, `antoine: admin`, `etienne: admin` | `README.md` | Root readable by any authenticated user (`@all`); its `admin` grants make `antoine` and `etienne` the repository admins |
+| `.org/` | *(fixed rule)* | *(outside `.permissions`)* | `users.yaml`, `groups/*.yaml` | Readable if user has access to `/` (or repo), writable by repository admins only |
 | `company-brain/` | `true` | `@dev: write` | `SKILL.md` | Inherits `@all: read`, adds `@dev: write` |
 | `dev/` | `true` | `@dev: write`, `alice: admin` | `choix-tech.md`, `notes.md` | Team folder with local `admin` + group `write` |
 | `dev/sous-dossier/` | *(absent)* | *(inherits from `dev/`)* | `guide.md` | Plain inheritance without `.permissions` |
@@ -101,7 +104,7 @@ All scenarios start from this single initial repository, cleanly reset between s
 | `rh/archives/confidentiel/` | **`false`** | `@rh-directors: admin` | `audit.md` | Hidden subdirectory inside `rh/archives/` |
 | `users/alice/` | **`false`** | `alice: admin` | `notes.md` | `alice`'s private personal space |
 | `users/bob/` | **`false`** | `bob: admin` | `notes.md` | `bob`'s private personal space |
-| `juridique/` | **`false`** | `@managers: read` | `statuts.md` | Closed directory with **0 local admins** (managed only by super-admins) |
+| `juridique/` | **`false`** | `@managers: read`, `etienne: admin` | `statuts.md` | Closed directory managed by its local admin `etienne`; the other repository admin, `antoine`, gets nothing there (`A08`) |
 
 ### 2.3 Effective Roles Matrix (`User x Path`, Main Dataset)
 
@@ -109,7 +112,8 @@ Legend: `-` = `none` (invisible), `R` = `read`, `W` = `write`, `A` = `admin`.
 
 | User | `/` | `.org/` | `company-brain/` | `dev/` & `dev/sous-dossier/` | `dev/archives/` | `rh/` & `rh/archives/` | `rh/direction/` | `rh/direction/annonce-publique/` | `rh/archives/confidentiel/` | `users/alice/` | `users/bob/` | `juridique/` |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `antoine` | **A** | **A** | **A** | **A** | **A** | **A** | **A** | **A** | **A** | **A** | **A** | **A** |
+| `antoine` | **A** | **A** | **A** | **A** | **A** | **A** | - | - | - | - | - | - |
+| `etienne` | **A** | **A** | **A** | **A** | **A** | **A** | - | - | - | - | - | **A** |
 | `alice` | R | R | **W** | **A** | **A** | R | - | R | - | **A** | - | R |
 | `bob` | R | R | **W** | **W** | **W** | R | - | - | - | - | **A** | - |
 | `carole` | R | R | R | R | R | **A** | **A** | **A** | **A** | - | - | - |
@@ -117,7 +121,7 @@ Legend: `-` = `none` (invisible), `R` = `read`, `W` = `write`, `A` = `admin`.
 | `julien` | R | R | R | R | R | R | - | R | - | - | - | R |
 | `zoe` | R | R | R | R | R | R | - | - | - | - | - | - |
 
-> **No-`@all` variant**: `/.permissions` with `grants: {}` **and** `rh/.permissions` without the `"@all": read` line, used only by `L03`, `L08`, `A05` (`reset_depot sans-all`). Expected rights computed with these two files:
+> **No-`@all` variant**: `/.permissions` granting only `antoine: admin` and `etienne: admin` **and** `rh/.permissions` without the `"@all": read` line, used only by `L03`, `L08`, `A05` (`reset_depot sans-all`). Expected rights computed with these two files:
 > - `prestataire` (`@dev`): `W` on `company-brain/`, `dev/`, `dev/sous-dossier/`, `dev/archives/`; `-` everywhere else (including `/`, `.org/`, `rh/` and `rh/archives/`, `users/`, `juridique/`).
 > - `fantome` (no group): `-` everywhere -> **HTTP `403`** (empty view).
 
@@ -140,7 +144,7 @@ Prerequisite: before any write, every user must receive only their exact view.
 | **L01** | `[~]` | *(anonymous)* | `git ls-remote` without `Authorization` header | **HTTP `401`** with `WWW-Authenticate: Basic`; no objects received. |
 | **L02** | `[~]` | `""`, `Alice`, `élodie`, `../bad` | `git ls-remote` with invalid username in `dev` mode | **HTTP `401`**; no objects received. |
 | **L03** | `[~]` | `fantome` *(no-`@all` variant)* | `git clone` | **HTTP `403`** (no access / empty view); no empty repo served, `.org/` not exposed. |
-| **L04** | `[~]` | `antoine` | `git clone` | **OK**: all files present, `HEAD` identical to upstream. |
+| **L04** | `[~]` | `antoine` | `git clone` | **OK**: filtered view like any user's: sees `README.md`, `.org/`, `company-brain/`, `dev/**`, `rh/**` except `rh/direction/**` and `rh/archives/confidentiel/**`. **Absent**: `users/**`, `juridique/**`. `HEAD` differs from upstream (filtered commits). |
 | **L05** | `[ ]` | `alice` | `git clone` | **OK**: sees `README.md`, `.org/`, `company-brain/`, `dev/**`, `rh/politique-rh.md`, `rh/archives/2025.md`, `rh/direction/annonce-publique/communique.md`, `users/alice/notes.md`, `juridique/statuts.md`. **Absent** (tree + objects + log): `rh/direction/grille-salaires.md`, `rh/direction/.permissions`, `rh/archives/confidentiel/**`, `users/bob/**`. |
 | **L06** | `[~]` | `claire` | `git clone` | **OK**: sees `rh/**` except `rh/direction/**` and `rh/archives/confidentiel/**`; no hidden object or name in `git rev-list --all --objects`. |
 | **L07** | `[~]` | `carole` | `git clone` | **OK**: sees all `rh/**` (including `rh/direction/grille-salaires.md` and `rh/archives/confidentiel/audit.md`). **Absent**: `users/alice/**`, `users/bob/**`, `juridique/**`. |
@@ -150,7 +154,7 @@ Prerequisite: before any write, every user must receive only their exact view.
 | **L11** | `[~]` | `bob` | `git fetch origin <sha_blob_grille_salaires>` and `<sha_upstream_commit>` | **Denied** (`not our ref` / `unadvertised object`), 0 hidden objects received (verifies `josh-proxy` hardening). |
 | **L12** | `[~]` | `antoine`, `bob` | `git ls-remote` while upstream also has a `brouillon` branch and a `v1` tag | Output contains **exactly** `HEAD` (-> `refs/heads/main`) and `refs/heads/main`; `git fetch origin brouillon` fails. |
 | **L13** | `[~]` | `alice` | Request to `.../depot.git:/.git`, `.../depot.git@<sha>.git`, `.../autre.git`, `.../depot.git/info/lfs/objects` | **HTTP `404`** after authentication. |
-| **L14** | `[~]` | `antoine`, `bob` | An invalid `.permissions` exists at upstream HEAD (injected directly upstream), then fixed | While invalid: **HTTP `503`** for everyone (even super-admin) and `GET /ready` = **`503`**. After fix: automatic recovery without restart. |
+| **L14** | `[~]` | `antoine`, `bob` | An invalid `.permissions` exists at upstream HEAD (injected directly upstream), then fixed | While invalid: **HTTP `503`** for everyone (even a repository admin) and `GET /ready` = **`503`**. After fix: automatic recovery without restart. |
 
 ---
 
@@ -167,7 +171,7 @@ Starting point: each user clones, creates a **new file** (absent upstream), comm
 | **A05** | `[ ]` | `prestataire` *(no-`@all` variant)* | `@dev` only -> `write` on `company-brain/`, no access on `/` or `rh/` | Creates `company-brain/guide.md` + push | **Accepted** | `HEAD` +1; `company-brain/guide.md` present; `README.md` and `rh/` unchanged |
 | **A06** | `[ ]` | `alice` then `carole` | Local `admin` (`dev/` for `alice`, `rh/direction/` for `carole`) | `alice` creates `dev/adr.md`; `carole` creates `rh/direction/budget.md` | Both **Accepted** | `HEAD` +2; files present at expected paths |
 | **A07** | `[ ]` | `alice` | `admin` of her personal space (`users/alice/`, `inherit: false`) | Creates `users/alice/todo.md` + push | **Accepted**; then `bob` runs `git fetch` and sees nothing (0 objects from `todo.md`) | `HEAD` +1; `users/alice/todo.md` present; `users/bob/` unchanged |
-| **A08** | `[ ]` | `antoine` | Super-admin on `inherit: false` directory with no local admin (`juridique/`) | Creates `juridique/annexe.md` + push | **Accepted** | `HEAD` +1; `juridique/annexe.md` present |
+| **A08** | `[ ]` | `antoine` | Repository admin on an `inherit: false` directory that doesn't grant him (`juridique/`) | Creates `juridique/annexe.md` + push | **Denied**: `juridique/annexe.md: unauthorized: write not allowed on this path` (no override, ADR-019) | `HEAD` unchanged; `juridique/` unchanged |
 | **A09** | `[ ]` | `alice` and `zoe` | `read` only on root `/` (via `@all`) | Create `note-racine.md` + push | **Denied**: `note-racine.md: unauthorized: write not allowed on this path` | `HEAD` unchanged |
 | **A10** | `[ ]` | `bob`, `julien`, `zoe` | `read` only on target directory | `bob` creates `rh/intrus.md`; `julien` creates `dev/intrus.md`; `zoe` creates `company-brain/intrus.md` | **Denied**: `unauthorized` | `HEAD` unchanged |
 | **A11** | `[ ]` | `bob` | `read` on `rh/`, nonexistent subdirectory | Creates `rh/nimportequoi/x.md` + push | **Denied**: `rh/nimportequoi/x.md: unauthorized: write not allowed on this path` | `HEAD` unchanged |
@@ -193,8 +197,8 @@ Each user clones, deletes a file (`git rm`) or directory, commits, and runs `git
 | **S06** | `[ ]` | `alice` | `read` on reopened subdirectory `rh/direction/annonce-publique/` | `git rm rh/direction/annonce-publique/communique.md` + push | **Denied**: `unauthorized` | `HEAD` unchanged |
 | **S07** | `[ ]` | `claire` | `write` on `rh/archives/`, **`none`** on hidden subdirectory `rh/archives/confidentiel/` | `git rm -r rh/archives` + push *(deletes everything she sees under `rh/archives/`)* | **Accepted** | `HEAD` +1; `rh/archives/2025.md` deleted; **`rh/archives/confidentiel/audit.md` and `rh/archives/confidentiel/.permissions` strictly intact** |
 | **S08** | `[ ]` | `bob` vs `carole` | `bob` = `write` on `dev/`; `carole` = `admin` on `rh/direction/` | `bob`: `git rm dev/.permissions`; `carole`: `git rm rh/direction/.permissions` | `bob`: **Denied (`unauthorized`)**; `carole`: **Accepted** | With `carole`: `rh/direction/.permissions` deleted; `claire` sees `rh/direction/` **starting from that commit only** (no earlier version) |
-| **S09** | `[ ]` | `antoine` | Super-admin | `git rm .org/identities.yaml` + push | **Denied**: `.org/identities.yaml: format: .org/identities.yaml is required` | `HEAD` unchanged; `.org/identities.yaml` intact |
-| **S10** | `[ ]` | `antoine` | Super-admin | `git rm .org/groups/dev.yaml` (still referenced by `dev/.permissions`) + push | **Denied**: `format` (group still in use) | `HEAD` unchanged |
+| **S09** | `[ ]` | `antoine` | Repository admin | `git rm .org/identities.yaml` + push | **Denied**: `.org/identities.yaml: format: .org/identities.yaml is required` | `HEAD` unchanged; `.org/identities.yaml` intact |
+| **S10** | `[ ]` | `antoine` | Repository admin | `git rm .org/groups/dev.yaml` (still referenced by `dev/.permissions`) + push | **Denied**: `format` (group still in use) | `HEAD` unchanged |
 | **S11** | `[ ]` | `carole` vs `antoine` | Unreferenced group `.org/groups/inutile.yaml` (previously created) | `git rm .org/groups/inutile.yaml` + push | `carole`: **Denied (`unauthorized`)**; `antoine`: **Accepted** | Deleted only for `antoine` |
 
 ---
@@ -213,12 +217,12 @@ Modifying existing files, multi-file commits, all-or-nothing, modifying `.permis
 | **M06** | `[ ]` | `carole` (and `antoine`) | 2 files in **2 directories with different readers** (commit message protection) | `carole`: 1 commit modifying `rh/politique-rh.md` (`@all`) AND `rh/direction/grille-salaires.md` (`@rh-directors` only) + push | **Denied**: `different-readers` (instructs to split by directory); the same work in **2 separate commits** is **Accepted** | `HEAD` unchanged on mixed commit; `+2` on 2 separate commits |
 | **M07** | `[ ]` | `bob` | **All-or-nothing**: 1 allowed path + 1 forbidden path in the same commit | 1 commit modifying `dev/notes.md` (`write`) + `rh/politique-rh.md` (`read`) + push | **Denied** with a single `unauthorized` line on `rh/politique-rh.md` (**never** `different-readers`) | `HEAD` unchanged; **`dev/notes.md` unmodified** |
 | **M08** | `[ ]` | `claire` | **Multi-commit all-or-nothing**: 3 commits where only the 2nd is forbidden | Commit 1: modifies `rh/note-interne.md` (`write`); Commit 2: modifies `dev/notes.md` (`read`); Commit 3: modifies `rh/politique-rh.md` (`write`) + push | **Denied**: `dev/notes.md: unauthorized` | `HEAD` unchanged; **0 of the 3 commits** written |
-| **M09** | `[ ]` | `bob` | `write` (not `admin`) on `dev/` | Modifies `dev/.permissions` (e.g. adds `julien: write` or `bob: admin`) + push | **Denied**: `dev/.permissions: unauthorized` | `HEAD` unchanged |
-| **M10** | `[ ]` | `alice` | Local `admin` on `dev/` | Modifies `dev/.permissions` to add `julien: write` + push | **Accepted**; then `julien` modifies `dev/notes.md` and pushes -> **Accepted** | `HEAD` +1 (then +1 for `julien`) |
+| **M09** | `[ ]` | `bob` | `write` (not `admin`) on `dev/` | Modifies `dev/.permissions` (e.g. adds `julien: write` or `bob: admin`, with `inherit: true`) + push | **Denied**: `dev/.permissions: unauthorized` | `HEAD` unchanged |
+| **M10** | `[ ]` | `alice` | Local `admin` on `dev/` | Modifies `dev/.permissions` to add `julien: write` (keeping `inherit: true`) + push | **Accepted**; then `julien` modifies `dev/notes.md` and pushes -> **Accepted** | `HEAD` +1 (then +1 for `julien`) |
 | **M11** | `[ ]` | `claire` | **Self-elevation in the same push** (`write` on `rh/` at base commit) | Commit 1: adds `claire: admin` in `rh/.permissions`; Commit 2: creates `rh/prive/.permissions` + push | **Denied**: `rh/.permissions: unauthorized` (roles always evaluated at base commit H) | `HEAD` unchanged |
-| **M12** | `[ ]` | `alice` | `admin` on `dev/`, but invalid or non-directory-granularity `.permissions` | Modifies `dev/.permissions` with: (a) broken YAML, (b) unknown key `foo: bar`, (c) unsupported `files:` key (directories only), (d) unknown role `owner`, (e) nonexistent group `@fantome`, (f) file > 64 KiB | **Denied**: `dev/.permissions: format: ...` | `HEAD` unchanged; service stays healthy (`/ready` = `200`) |
+| **M12** | `[ ]` | `alice` | `admin` on `dev/`, but invalid or non-directory-granularity `.permissions` | Modifies `dev/.permissions` with: (a) broken YAML, (b) unknown key `foo: bar`, (c) unsupported `files:` key (directories only), (d) unknown role `owner`, (e) nonexistent group `@fantome`, (f) file > 64 KiB, (g) no `inherit` key, (h) `inherit: false` without any `admin` in the file | **Denied**: `dev/.permissions: format: ...`; (g) `format: inherit is required: write inherit: true or inherit: false`; (h) `format: inherit: false needs at least one admin in this file: repository admins don't see inside` | `HEAD` unchanged; service stays healthy (`/ready` = `200`) |
 | **M13** | `[ ]` | `bob` | Non-admin pushing invalid `.permissions` (reason priority order) | Modifies `rh/.permissions` (or creates `rh/direction/.permissions`) with broken YAML + push | **Denied** with **`unauthorized` only** (not `format`, no leak) | `HEAD` unchanged |
-| **M14** | `[ ]` | `carole` vs `antoine` | Modifying `.org/groups/rh.yaml` and `.org/identities.yaml` | (a) `carole` adds `julien` to `.org/groups/rh.yaml`; (b) `antoine` adds `julien` to `.org/groups/rh.yaml`; (c) `antoine` pushes a `.org/identities.yaml` with no `admin: true` entry | (a) **Denied (`unauthorized`)**; (b) **Accepted**; (c) **Denied (`format`, at least 1 super-admin required)** | Only (b) modifies upstream |
+| **M14** | `[ ]` | `carole` vs `antoine` | Modifying `.org/groups/rh.yaml` and the root `.permissions` | (a) `carole` adds `julien` to `.org/groups/rh.yaml`; (b) `antoine` adds `julien` to `.org/groups/rh.yaml`; (c) `antoine` pushes a root `.permissions` that grants `admin` to nobody | (a) **Denied (`unauthorized`)**; (b) **Accepted**; (c) **Denied**: `.permissions: format: the root .permissions must grant admin to at least one person (the repository admins)` | Only (b) modifies upstream |
 
 ---
 
@@ -270,7 +274,8 @@ Cases where the user tries to add a file over something that already exists (vis
 
 1. **Directory granularity only**: no `files:` (any `files:` key is rejected with `format`).
 2. **Deleting a directory with a hidden subdirectory (`S07`)**: accepted for visible files; any hidden subdirectory is strictly preserved upstream.
-3. **Built-in `@all`**: every authenticated user is automatically covered by `@all`, with no `.org/groups/all.yaml` file (that name is reserved and rejected). `.org/` is writable only by super-admins and is not exposed when the view is empty (`403`).
-4. **Agents out of scope**: no `agent-*` accounts or `.org/agents.yaml` in this scope.
-5. **Refusal format and priority**: `remote: git-acl: denied: <path>: <code>: <explanation>`; strict priority `unauthorized` > `format` > `different-readers`, zero existence leaks.
-6. **E2E vs Railway deployment separation**: the CI E2E harness runs in `IDENTITY_PROVIDER=dev` (no OIDC) against a local containerized Git repo; the private Railway deployment uses the same generic Docker image (published only to a private registry) in `IDENTITY_PROVIDER=oidc`.
+3. **Built-in `@all`**: every authenticated user is automatically covered by `@all`, with no `.org/groups/all.yaml` file (that name is reserved and rejected). `.org/` is writable only by repository admins and is not exposed when the view is empty (`403`).
+4. **Repository admins ([ADR-019](../../docs/adr/ADR-019-repository-admins-from-root-permissions.md))**: the people granted `admin` in the root `.permissions`; no override inside closed folders; a push must leave at least one of them, write `inherit` in every folder `.permissions`, and name an `admin` in every `inherit: false` file (`format` otherwise).
+5. **Agents out of scope**: no `agent-*` accounts or `.org/agents.yaml` in this scope.
+6. **Refusal format and priority**: `remote: git-acl: denied: <path>: <code>: <explanation>`; strict priority `unauthorized` > `format` > `different-readers`, zero existence leaks.
+7. **E2E vs Railway deployment separation**: the CI E2E harness runs in `IDENTITY_PROVIDER=dev` (no OIDC) against a local containerized Git repo; the private Railway deployment uses the same generic Docker image (published only to a private registry) in `IDENTITY_PROVIDER=oidc`.

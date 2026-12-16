@@ -166,7 +166,8 @@ reset_demo() {
 # Reference dataset, in the exact format read by the gateway (docs/permissions-spec.md v2).
 # @all is built-in (every authenticated user): root is therefore opened to the declared group
 # @employes so one user stays outside root. Every file carries a unique marker.
-#   etienne : super-admin            alice : @employes + @dev, reads all except rh/direction/
+#   etienne : repository admin (admin in the root .permissions), sees all except rh/direction/
+#   alice   : @employes + @dev, reads all except rh/direction/
 #   bob     : @dev only (not in @employes): company-brain/ and dev/
 #   claire  : @employes + @rh        carole : @employes + @rh + @rh-directors (reads rh/direction/)
 #   agent-brain : company-brain/ only, by explicit name
@@ -174,21 +175,21 @@ reset_demo() {
 seed_e2e() {
   local d="$1"
   git init -q "$d"
-  write "$d/.org/users.yaml" $'version: 2\nusers:\n  alice:\n    email: alice@externe.example\n  bob:\n    email: bob@externe.example\n  carole:\n    email: carole@externe.example\n  claire:\n    email: claire@externe.example\n  etienne:\n    admin: true\n    email: etienne@externe.example'
+  write "$d/.org/users.yaml" $'version: 2\nusers:\n  alice:\n    email: alice@externe.example\n  bob:\n    email: bob@externe.example\n  carole:\n    email: carole@externe.example\n  claire:\n    email: claire@externe.example\n  etienne:\n    email: etienne@externe.example'
   write "$d/.org/groups/employes.yaml" $'version: 1\nmembers:\n  - alice\n  - carole\n  - claire'
   write "$d/.org/groups/dev.yaml" $'version: 1\nmembers:\n  - alice\n  - bob'
   write "$d/.org/groups/rh.yaml" $'version: 1\nmembers:\n  - carole\n  - claire'
   write "$d/.org/groups/rh-directors.yaml" $'version: 1\nmembers:\n  - carole'
-  write "$d/.permissions" $'version: 2\ngrants:\n  "@employes": read\n# MARQUEUR-PERMS-RACINE'
-  write "$d/company-brain/.permissions" $'version: 2\ngrants:\n  "@dev": write\n  "agent-brain": read'
+  write "$d/.permissions" $'version: 2\ngrants:\n  "@employes": read\n  etienne: admin\n# MARQUEUR-PERMS-RACINE'
+  write "$d/company-brain/.permissions" $'version: 2\ninherit: true\ngrants:\n  "@dev": write\n  "agent-brain": read'
   write "$d/company-brain/SKILL.md" "Skill v1 MARQUEUR-SKILL-V1"
   echo "C1=$(det_commit "$d" "init: rules and company-brain" "Etienne Durand")"
-  write "$d/rh/.permissions" $'version: 2\ngrants:\n  "@rh": write\n# MARQUEUR-RH-PERMS'
+  write "$d/rh/.permissions" $'version: 2\ninherit: true\ngrants:\n  "@rh": write\n# MARQUEUR-RH-PERMS'
   write "$d/rh/politique-rh.md" "HR Policy v1 MARQUEUR-POLITIQUE-V1"
   write "$d/rh/direction/.permissions" $'version: 2\ninherit: false\ngrants:\n  "@rh-directors": admin\n# MARQUEUR-DIRECTION-PERMS'
   write "$d/rh/direction/grille.md" "Salary grid v1 MARQUEUR-SECRET-GRILLE-V1"
   echo "C2=$(det_commit "$d" "rh: policy and salary grid MSG-MIXTE-C2" "Carole Petit")"
-  write "$d/dev/.permissions" $'version: 2\ngrants:\n  "@dev": write'
+  write "$d/dev/.permissions" $'version: 2\ninherit: true\ngrants:\n  "@dev": write'
   write "$d/dev/choix-tech.md" "ADR v1 MARQUEUR-DEV-V1"
   echo "C3=$(det_commit "$d" "dev: tech choices v1" "Bob Leroy")"
   write "$d/rh/direction/grille.md" "Salary grid v2 MARQUEUR-SECRET-GRILLE-V2"

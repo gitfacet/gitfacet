@@ -45,7 +45,10 @@ check_hidden claire rh/confidentiel/enquete-interne.md rh/grille-salaires.md use
   users/bob/notes.md direction/strategie-2027.md
 check_visible carole rh/politique-rh.md rh/grille-salaires.md rh/confidentiel/enquete-interne.md
 check_hidden carole users/alice/notes.md users/bob/notes.md direction/strategie-2027.md
-check_visible etienne direction/strategie-2027.md rh/confidentiel/enquete-interne.md \
+# etienne, the repository admin (admin in the root .permissions), sees direction/, which grants
+# him, but no closed folder or file that doesn't (ADR-019).
+check_visible etienne direction/strategie-2027.md
+check_hidden etienne rh/confidentiel/enquete-interne.md rh/grille-salaires.md \
   users/alice/notes.md users/bob/notes.md
 run_git anon ls-remote "$PROXY_URL"
 check assert_client_fails

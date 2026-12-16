@@ -46,12 +46,12 @@ say "claire filter after grant: $(last_filter claire)"
 write "$SEED_DIR/rh/direction/grille.md" "Salary grid v3 MARQUEUR-SECRET-GRILLE-V3"
 advance 20 "direction: salary grid v3 MSG-GRILLE-V3" "Carole Petit" >/dev/null
 # R1: dev/ closed to @dev (bob loses dev/), claire loses it too; carole and alice keep it.
-perms dev 'alice: write' 'carole: read'
+perms dev 'alice: admin' 'carole: read'
 R1="$(advance 30 "dev: folder restricted" "Alice Martin")"
 write "$SEED_DIR/dev/choix-tech.md" "ADR v2 MARQUEUR-DEV-V2"
 advance 40 "dev: tech choices v2 MSG-DEV-V2" "Alice Martin" >/dev/null
 # G2: bob gets rh/ (excluding rh/direction/, closed).
-write "$SEED_DIR/rh/.permissions" $'version: 2\ngrants:\n  "@rh": write\n  bob: read\n# MARQUEUR-RH-PERMS'
+write "$SEED_DIR/rh/.permissions" $'version: 2\ninherit: true\ngrants:\n  "@rh": write\n  bob: read\n# MARQUEUR-RH-PERMS'
 G2="$(advance 50 "rh: read for bob" "Carole Petit")"
 write "$SEED_DIR/rh/politique-rh.md" "HR Policy v2 MARQUEUR-POLITIQUE-V2"
 advance 60 "rh: policy v2" "Carole Petit" >/dev/null
@@ -63,7 +63,7 @@ advance 80 "direction: salary grid v4 MSG-GRILLE-V4" "Carole Petit" >/dev/null
 perms rh/direction '"@rh-directors": admin' 'claire: read' '# MARQUEUR-DIRECTION-PERMS'
 G3="$(advance 90 "direction: claire re-added" "Carole Petit")"
 # G4: claire gets dev/.
-perms dev 'alice: write' 'carole: read' 'claire: read'
+perms dev 'alice: admin' 'carole: read' 'claire: read'
 G4="$(advance 100 "dev: read for claire" "Alice Martin")"
 write "$SEED_DIR/company-brain/SKILL.md" "Skill v3 MARQUEUR-SKILL-V3"
 H="$(advance 110 "skill: v3" "Etienne Durand")"

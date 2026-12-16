@@ -62,7 +62,7 @@ Written in the format the gateway actually reads (`docs/permissions-spec.md` v2)
 
 | Identity | Permissions | Expected view |
 |---|---|---|
-| `etienne` | super-admin (`admin: true` in `.org/identities.yaml`) | everything, same commit IDs as upstream |
+| `etienne` | repository admin (`admin` in the root `.permissions`, ADR-019; no override in closed folders) | everything except `rh/direction/` (`inherit: false`, doesn't grant him) |
 | `alice` | `@all` + `@dev` | everything except `rh/direction/` |
 | `carole` | `@all` + `@rh` + `@rh-directors` | everything |
 | `claire` | `@all` + `@rh` | everything except `rh/direction/` |
@@ -83,9 +83,9 @@ Written in the format the gateway actually reads (`docs/permissions-spec.md` v2)
 | 02 | Missing or empty identity -> 401; unknown -> 403; password ignored | 5/5 | 2/2 | 4 |
 | 03 | Invalid permission file at HEAD: 503 for everyone, `/ready` 503, reason logged; self-recovers after fix | 13/13 | 0/0 | 0 |
 | 04 | Grant then revocation: applied on the very next request; nothing prior to grant; existing clone fast-forwards after grant | 10/10 | 0/0 | 0 |
-| 05 | josh and upstream not published; forged filter or commit -> 404; only `HEAD` (-> `main`) and `main` advertised, in v2 and v0; neither branch nor tag served, even to super-admin | 19/19 | 0/0 | 0 |
+| 05 | josh and upstream not published; forged filter or commit -> 404; only `HEAD` (-> `main`) and `main` advertised, in v2 and v0; neither branch nor tag served, even to a repository admin | 19/19 | 0/0 | 0 |
 | 06 | No-op fetch: nothing received; first-pass latency | 6/6 | 1/1 | 0 |
-| 07 | `git push`: accepted where identity has write (super-admin everywhere), denied elsewhere and off `main` without leak; linear upstream | 15/15 | 0/0 | 0 |
+| 07 | `git push`: accepted where identity has write (repository admin everywhere except closed folders that don't grant him), denied elsewhere and off `main` without leak; linear upstream | 15/15 | 0/0 | 0 |
 | 08 | Commit that adds a secret and closes its directory: never served with old rules, even when cloning immediately (6 v2/v0 clones, 1 fetch) | 7/7 | 0/0 | 0 |
 | 09 | `server/` instructions: hardened josh everywhere; gateway in front of unhardened josh refuses to start | 8/8 | 1/1 | 0 |
 | 10 | Clone HTTP sequence: every request to josh pinned to the same HEAD; query interface called twice (HEAD, permission history) | 5/5 | 1/1 | 0 |

@@ -16,8 +16,11 @@ vue() {
   say "$who: filter computed by gateway = $(last_filter "$who")"
 }
 CACHE_DIRECTION='MARQUEUR-SECRET-GRILLE|MARQUEUR-DIRECTION-PERMS|MSG-CACHE-GRILLE|grille\.md'
-vue etienne ".org/groups/dev.yaml .org/groups/employes.yaml .org/groups/rh-directors.yaml .org/groups/rh.yaml .org/users.yaml .permissions company-brain/.permissions company-brain/SKILL.md dev/.permissions dev/choix-tech.md rh/.permissions rh/direction/.permissions rh/direction/grille.md rh/politique-rh.md" ""
-must "etienne (super-admin): same HEAD as upstream (unfiltered view)" "$(up_git rev-parse main)" "$(git -C "$WORK/v-etienne" rev-parse HEAD)"
+# etienne is a repository admin (admin in the root .permissions) but rh/direction/ doesn't inherit
+# and doesn't grant him: he doesn't see it (ADR-019), so his view is filtered too.
+vue etienne ".org/groups/dev.yaml .org/groups/employes.yaml .org/groups/rh-directors.yaml .org/groups/rh.yaml .org/users.yaml .permissions company-brain/.permissions company-brain/SKILL.md dev/.permissions dev/choix-tech.md rh/.permissions rh/politique-rh.md" "$CACHE_DIRECTION"
+must "etienne (repository admin): filtered view, HEAD differs from upstream" "differs" \
+  "$([ "$(up_git rev-parse main | tr -d '\r')" != "$(git -C "$WORK/v-etienne" rev-parse HEAD)" ] && echo differs || echo same)"
 vue alice ".org/groups/dev.yaml .org/groups/employes.yaml .org/groups/rh-directors.yaml .org/groups/rh.yaml .org/users.yaml .permissions company-brain/.permissions company-brain/SKILL.md dev/.permissions dev/choix-tech.md rh/.permissions rh/politique-rh.md" "$CACHE_DIRECTION"
 vue carole ".org/groups/dev.yaml .org/groups/employes.yaml .org/groups/rh-directors.yaml .org/groups/rh.yaml .org/users.yaml .permissions company-brain/.permissions company-brain/SKILL.md dev/.permissions dev/choix-tech.md rh/.permissions rh/direction/.permissions rh/direction/grille.md rh/politique-rh.md" ""
 vue bob "company-brain/.permissions company-brain/SKILL.md dev/.permissions dev/choix-tech.md" \

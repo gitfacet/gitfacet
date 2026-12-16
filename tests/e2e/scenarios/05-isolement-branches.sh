@@ -35,8 +35,9 @@ for who in alice etienne; do for v in 2 0; do
   must "$who, protocol v$v: only HEAD (-> main) and refs/heads/main advertised (design.md §3, D20)" \
     "HEAD->refs/heads/main HEAD refs/heads/main" "$(annonce "$who" "$v")"
 done; done
-must "etienne (super-admin): main advertised with upstream SHA" "$(up_git rev-parse main)" \
-  "$(git ls-remote "$(gw_url etienne)" refs/heads/main | cut -f1)"
+# carole (local admin of rh/direction/, the only closed folder) sees the whole tree: unfiltered SHA.
+must "carole (sees every folder): main advertised with upstream SHA" "$(up_git rev-parse main)" \
+  "$(git ls-remote "$(gw_url carole)" refs/heads/main | cut -f1)"
 run git clone -q --mirror "$(gw_url alice)" "$WORK/mirror"
 must "alice: mirror clone succeeds, single ref received" "0 refs/heads/main" \
   "$RC $(git -C "$WORK/mirror" for-each-ref --format='%(refname)' | tr '\n' ' ' | sed 's/ $//')"
@@ -44,7 +45,7 @@ must "alice: nothing from hidden folder" "" "$(list_markers "$WORK/mirror" 'MARQ
 must "alice: nothing from draft branch (neither visible content nor message)" "" \
   "$(list_markers "$WORK/mirror" 'MARQUEUR-DEV-BRANCHE|MSG-CACHE-BRANCHE')"
 run git clone -q --mirror "$(gw_url etienne)" "$WORK/mirror-e"
-must "etienne (super-admin): neither branch nor tag received" "refs/heads/main|" \
+must "etienne (repository admin): neither branch nor tag received" "refs/heads/main|" \
   "$(git -C "$WORK/mirror-e" for-each-ref --format='%(refname)' | tr '\n' ' ' | sed 's/ $//')|$(list_markers "$WORK/mirror-e" 'MARQUEUR-DEV-BRANCHE')"
 run git -C "$WORK/mirror" fetch origin draft
 must "alice: git fetch origin draft -> refused (unknown ref)" "refused" "$([ "$RC" != 0 ] && echo refused || echo accepted)"

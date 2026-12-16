@@ -32,10 +32,13 @@ check_demo_user() {
   done
 }
 
+# etienne is the repository admin (admin in the root .permissions): he sees direction/, which grants
+# him, but not the closed folders and files that don't (ADR-019), so his view is filtered too.
 check_demo_user etienne \
-  "README.md direction/strategie-2027.md rh/confidentiel/enquete-interne.md users/alice/notes.md users/bob/notes.md" \
-  ""
-must "etienne: same HEAD as upstream ($head0)" "$head0" "$(git -C "$WORK/demo-etienne" rev-parse HEAD)"
+  "README.md direction/strategie-2027.md" \
+  "rh/confidentiel/enquete-interne.md rh/grille-salaires.md users/alice/notes.md users/bob/notes.md"
+must "etienne: filtered view, HEAD differs from upstream ($head0)" "differs" \
+  "$([ "$head0" != "$(git -C "$WORK/demo-etienne" rev-parse HEAD)" ] && echo differs || echo same)"
 
 check_demo_user alice \
   "README.md company-brain/SKILL.md dev/choix-tech.md dev/stack.md users/alice/notes.md rh/politique-rh.md direction/annonce-reorg.md" \

@@ -93,7 +93,8 @@ m() { python3 "$LOAD_DIR/metrics.py" "$(relay_base "$1")" "$2" "${3:-}"; }
 # ---------------------------------------------------------------------------
 DATA="$WORK/data-$PROFILE"
 dataset_build() {
-  if [ ! -s "$DATA/seed.bundle" ] || [ ! -s "$DATA/profile.env" ]; then
+  # GEN_FORMAT: the cached dataset must match gen-repo.py's current rules (ADR-019: root admin).
+  if [ ! -s "$DATA/seed.bundle" ] || [ ! -s "$DATA/profile.env" ] || ! grep -qx 'GEN_FORMAT=2' "$DATA/profile.env"; then
     echo "Generating the $PROFILE synthetic repository…"
     python3 "$LOAD_DIR/gen-repo.py" --profile "$PROFILE" --out "$DATA" || return 1
   fi
@@ -279,7 +280,7 @@ load_down() {
 }
 
 # setup_test <aio|composed> [VAR=value…]: dataset reloaded, relays clean, fresh gateway, warm
-# (super-admin ls-remote), counters reset.
+# (repository admin ls-remote), counters reset.
 setup_test() {
   REASONS=""
   rm -rf "$WORK/c/$SC"; mkdir -p "$WORK/c/$SC"

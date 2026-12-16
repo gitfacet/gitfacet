@@ -22,6 +22,7 @@ sc_T_FILTRE_01() {
   local p
   for p in 'bob]:/' 'x,::rh/'; do
     clone alice a; put a dev/.permissions "version: 2
+inherit: true
 grants:
   \"@dev\": write
   alice: admin
@@ -34,7 +35,7 @@ grants:
 sc_T_FILTRE_02() {
   local d
   for d in 'dev/a]:[::rh' 'dev/tbd space'; do
-    clone alice a; put a "$d/.permissions" $'version: 2\ngrants:\n  bob: read'
+    clone alice a; put a "$d/.permissions" $'version: 2\ninherit: true\ngrants:\n  bob: read'
     commit a "folder $d"; push alice a
     refused_code "folder '$d'" format
   done

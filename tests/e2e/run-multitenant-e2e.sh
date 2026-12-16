@@ -181,10 +181,11 @@ seed() { # seed <dir> <repo name> <user> <marker>
   rm -rf "$d"
   git init -q "$d"
   mkdir -p "$d/.org" "$d/docs" "$d/prive"
-  # Distinct admin and hidden directory: user view is filtered, so josh writes objects on
-  # every clone and push (required for M09 pack threshold).
-  printf 'version: 2\nusers:\n  user_root:\n    admin: true\n    email: root@example.test\n  %s:\n    email: %s@example.test\n' "$who" "$who" >"$d/.org/users.yaml"
-  printf 'version: 2\ngrants:\n  %s: write\n' "$who" >"$d/.permissions"
+  # Distinct admin (user_root, the repository admin: admin in the root .permissions) and hidden
+  # directory: user view is filtered, so josh writes objects on every clone and push (required for
+  # M09 pack threshold).
+  printf 'version: 2\nusers:\n  user_root:\n    email: root@example.test\n  %s:\n    email: %s@example.test\n' "$who" "$who" >"$d/.org/users.yaml"
+  printf 'version: 2\ngrants:\n  %s: write\n  user_root: admin\n' "$who" >"$d/.permissions"
   printf 'version: 2\ninherit: false\ngrants:\n  user_root: admin\n' >"$d/prive/.permissions"
   printf 'Hidden %s\n' "$mark" >"$d/prive/cache.md"
   printf 'Repo %s %s\n' "$name" "$mark" >"$d/README.md"

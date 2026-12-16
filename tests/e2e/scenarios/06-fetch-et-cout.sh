@@ -41,7 +41,9 @@ say "small repo, bob clone: first ${d_clone} ms; second ${d_clone2} ms"
 new_depot
 rm -rf "$WORK/bulk"; seed_bulk "$WORK/bulk"
 cp -R "$SEED_DIR/.org" "$WORK/bulk/.org"; cp "$SEED_DIR/.permissions" "$WORK/bulk/.permissions"
-write "$WORK/bulk/gros/.permissions" $'version: 2\ninherit: false\ngrants:\n  "@rh": read'
+# etienne, the repository admin, is also the local admin of gros/ (a closed folder needs one): his
+# clone stays the full one.
+write "$WORK/bulk/gros/.permissions" $'version: 2\ninherit: false\ngrants:\n  "@rh": read\n  etienne: admin'
 reset_tick 900; det_commit "$WORK/bulk" "rules" "Etienne Durand" >/dev/null
 up_push "$WORK/bulk"
 gateway_restart; wait_gateway
