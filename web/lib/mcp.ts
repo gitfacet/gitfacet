@@ -124,6 +124,19 @@ export type McpTokenBackend = {
 /** The MCP resource a workspace's tokens must be issued for (same value as the RFC 9728 document). */
 export const mcpResource = (request: Request, workspace: string, env: NodeJS.ProcessEnv = process.env) => `${publicOrigin(request, env)}/${workspace}/mcp`;
 
+/**
+ * The workspace slug named by an RFC 8707 `resource` value when it is exactly one of our MCP
+ * resources (`<origin>/<workspace>/mcp`, the value `mcpResource` builds), otherwise `null`.
+ * The OAuth server only issues tokens for registered resources; this decides which requested
+ * values may be registered.
+ */
+export function mcpResourceWorkspace(resource: unknown, origin: string): string | null {
+  if (typeof resource !== "string") return null;
+  const match = /^\/([a-z0-9][a-z0-9-]{0,62})\/mcp$/i.exec(resource.startsWith(`${origin}/`) ? resource.slice(origin.length) : "");
+  if (!match || isReservedWorkspaceSlug(match[1])) return null;
+  return match[1];
+}
+
 export async function authenticateMcpRequest<W extends McpWorkspace>(
   request: Request,
   workspaceSlug: string,

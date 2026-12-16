@@ -15,6 +15,8 @@ import {
   issuer,
   MCP_TOOL_ANNOTATIONS,
   MCP_TOOL_NAMES,
+  mcpResource,
+  mcpResourceWorkspace,
   metadataResponse,
   publicOrigin,
   workspaceMembership,
@@ -86,6 +88,26 @@ test("protected-resource metadata", () => {
     assert.equal(publicOrigin(new Request("http://0.0.0.0/x"), { APP_URL: "https://app.gitfacet.test/sub/path" }), "https://app.gitfacet.test");
     assert.equal(metadataResponse(new Request("https://public.test/x"), "acme", {}).status, 503);
   });
+});
+
+test("only our exact MCP resource URLs name a workspace the OAuth server may register", () => {
+  const origin = "https://app.gitfacet.test";
+  // Round-trips with the value advertised in the RFC 9728 document and checked as the token audience.
+  assert.equal(mcpResourceWorkspace(mcpResource(new Request("http://0.0.0.0/x"), "acme", { APP_URL: origin }), origin), "acme");
+  assert.equal(mcpResourceWorkspace("https://app.gitfacet.test/Acme-2/mcp", origin), "Acme-2");
+  for (const bad of [
+    undefined,
+    ["https://app.gitfacet.test/acme/mcp"],
+    "https://evil.test/acme/mcp",
+    "https://app.gitfacet.test.evil.test/acme/mcp",
+    "https://app.gitfacet.test/acme/mcp/",
+    "https://app.gitfacet.test/acme/mcp?x=1",
+    "https://app.gitfacet.test/acme/other",
+    "https://app.gitfacet.test/a/b/mcp",
+    "https://app.gitfacet.test/-acme/mcp",
+    "https://app.gitfacet.test/api/mcp",
+    "https://app.gitfacet.test/settings/mcp",
+  ]) assert.equal(mcpResourceWorkspace(bad, origin), null, String(bad));
 });
 
 test("membership returns the same null for non-member, unknown, and invalid slugs", async () => {

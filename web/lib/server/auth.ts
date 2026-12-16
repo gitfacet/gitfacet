@@ -7,6 +7,8 @@ import { emailOTP, jwt, organization } from "better-auth/plugins";
 import { oauthDeviceAuthorization, oauthProvider } from "@better-auth/oauth-provider";
 import { dash, sendEmail } from "@better-auth/infra";
 import { getPool, query } from "@/lib/server/db";
+import { mcpResourceWorkspace } from "@/lib/mcp";
+import { publicOrigin } from "@/lib/origin";
 import { sendSmtp, smtpEnabled } from "@/lib/server/mailer";
 import { invitationEmail, otpEmail, type EmailMessage } from "@/lib/email";
 import { deliverEmail, emailBackend, emailFailure, type EmailBackend } from "@/lib/email-delivery";
@@ -53,6 +55,41 @@ function workspaceMembershipGuard() {
               await requireActiveWorkspaceMembership(session.user.id, hasActiveWorkspaceMembership);
             } catch {
               throw APIError.fromStatus("FORBIDDEN", { message: "Active workspace membership required" });
+            }
+          }),
+        },
+      ],
+    },
+  };
+}
+
+/**
+ * Registers a workspace's MCP resource (`<origin>/<workspace>/mcp`) with the OAuth server the first
+ * time a client asks for a token for it. The OAuth provider answers `invalid_target` for any
+ * `resource` that has no `oauthResource` row, and workspaces come and go, so rows cannot be seeded
+ * once at startup. Only existing workspaces are registered; anything else keeps failing as before.
+ */
+function mcpResourceRegistrar() {
+  return {
+    id: "mcp-resource-registrar",
+    hooks: {
+      before: [
+        {
+          matcher: (context: { path?: string }) => context.path?.startsWith("/oauth2/") ?? false,
+          handler: createAuthMiddleware(async (ctx) => {
+            const requested = (ctx.query as { resource?: unknown } | undefined)?.resource ?? (ctx.body as { resource?: unknown } | undefined)?.resource;
+            const origin = publicOrigin(new Request(appUrl()));
+            for (const resource of Array.isArray(requested) ? requested : [requested]) {
+              const slug = mcpResourceWorkspace(resource, origin);
+              if (!slug) continue;
+              const { rows } = await query(`SELECT 1 FROM workspaces WHERE slug = $1`, [slug.toLowerCase()]);
+              if (!rows.length) continue;
+              await query(
+                `INSERT INTO "oauthResource" ("id", "identifier", "name", "dpopBoundAccessTokensRequired", "disabled", "policyVersion", "createdAt", "updatedAt")
+                 VALUES ($1, $2, $3, false, false, 1, now(), now())
+                 ON CONFLICT ("identifier") DO NOTHING`,
+                [newId("oauthResource"), resource as string, `MCP ${slug}`],
+              );
             }
           }),
         },
@@ -154,6 +191,7 @@ function plugins() {
     }),
     jwt({ jwks: { keyPairConfig: { alg: "RS256", modulusLength: 2048 } } }),
     workspaceMembershipGuard(),
+    mcpResourceRegistrar(),
     oauthProvider({
       loginPage: "/sign-in",
       consentPage: "/oauth/consent",
@@ -164,6 +202,10 @@ function plugins() {
       // MCP clients (Claude and others) register themselves (RFC 7591).
       allowDynamicClientRegistration: true,
       allowUnauthenticatedClientRegistration: true,
+      // Self-registered clients cannot be linked to resources ahead of time, so any client may ask
+      // for a token for a workspace's MCP resource. The token is bound to that one workspace (aud),
+      // and the MCP route still requires membership of it (lib/mcp.ts authenticateMcpRequest).
+      enforcePerClientResources: false,
       // The gateway reads the person from the ID token: email and email_verified must be in it.
       customIdTokenClaims: ({ user }) => (user ? oidcIdTokenClaims(user, hasActiveWorkspaceMembership) : {}),
     }),
