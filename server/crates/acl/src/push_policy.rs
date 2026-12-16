@@ -575,70 +575,80 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
 
     // 1. Per-path checks at base commit H.
     let mut seen: BTreeSet<&str> = BTreeSet::new();
-    for c in commits.iter().flat_map(|c| &c.changes) {
-        let p = c.path.as_str();
-        let name = base_name(p);
-        let variant = is_permissions_variant(name);
-        // Write permission, evaluated at H.
-        let allowed = if p.starts_with(".org/") {
-            acl.is_admin(user)
-        } else if name == ".permissions" || variant {
-            acl.dir_role(user, parent_dir(p)) == Some(Role::Admin)
-        } else {
-            let creating = !upstream_files.contains(p);
-            acl.file_role(user, p) >= Some(Role::Write)
-                && (!creating || acl.dir_role(user, parent_dir(p)) >= Some(Role::Write))
-        };
-        let collides = touches_hidden(p)
-            || prefixes(p)
-                .filter(|q| !(variant && *q == p))
-                .any(differs_from_upstream);
-        if !allowed || collides {
-            reasons.add(Refusal::new(p, Code::Unauthorized));
-            continue;
-        }
-        if variant {
-            reasons.add(Refusal::with(
-                p,
-                Code::Format,
-                "reserved name, only lowercase .permissions is accepted",
-            ));
-        }
-        if let Some(new) = &c.new {
-            if p.chars().any(char::is_control) {
-                // Path is echoed in the refusal line: never return newlines or control chars.
-                let shown: String = p
-                    .chars()
-                    .map(|ch| if ch.is_control() { '?' } else { ch })
-                    .collect();
-                reasons.add(Refusal::with(
-                    &shown,
-                    Code::Format,
-                    "control character in path",
-                ));
+    for commit in commits {
+        // A repository admin may atomically update ACL metadata, including a closed folder's
+        // `.permissions`, while transferring or removing repository administration. This keeps
+        // the offboarding change in one commit and still subjects it to all format and head
+        // validation below.
+        let atomic_acl = is_atomic_repository_admin_commit(acl, user, commit);
+        for c in &commit.changes {
+            let p = c.path.as_str();
+            let name = base_name(p);
+            let variant = is_permissions_variant(name);
+            // Write permission, evaluated at H.
+            let allowed = if atomic_acl {
+                true
+            } else if p.starts_with(".org/") {
+                acl.is_admin(user)
+            } else if name == ".permissions" || variant {
+                acl.dir_role(user, parent_dir(p)) == Some(Role::Admin)
+            } else {
+                let creating = !upstream_files.contains(p);
+                acl.file_role(user, p) >= Some(Role::Write)
+                    && (!creating || acl.dir_role(user, parent_dir(p)) >= Some(Role::Write))
+            };
+            let collides = !atomic_acl
+                && (touches_hidden(p)
+                    || prefixes(p)
+                        .filter(|q| !(variant && *q == p))
+                        .any(differs_from_upstream));
+            if !allowed || collides {
+                reasons.add(Refusal::new(p, Code::Unauthorized));
+                continue;
             }
-            if new.mode == MODE_SYMLINK || new.mode == MODE_GITLINK || name == ".gitmodules" {
+            if variant {
                 reasons.add(Refusal::with(
                     p,
                     Code::Format,
-                    "symlinks and submodules are not allowed",
+                    "reserved name, only lowercase .permissions is accepted",
                 ));
             }
-            if p.starts_with(".org/") && rights_kind(p).is_none() {
-                reasons.add(Refusal::with(p, Code::Format, "file not allowed in .org/"));
-            }
-            if prefixes(p).any(|q| pushed_prefixes.get(&fold(q)).is_some_and(|s| s.len() > 1)) {
-                reasons.add(Refusal::with(
+            if let Some(new) = &c.new {
+                if p.chars().any(char::is_control) {
+                    // Path is echoed in the refusal line: never return newlines or control chars.
+                    let shown: String = p
+                        .chars()
+                        .map(|ch| if ch.is_control() { '?' } else { ch })
+                        .collect();
+                    reasons.add(Refusal::with(
+                        &shown,
+                        Code::Format,
+                        "control character in path",
+                    ));
+                }
+                if new.mode == MODE_SYMLINK || new.mode == MODE_GITLINK || name == ".gitmodules" {
+                    reasons.add(Refusal::with(
+                        p,
+                        Code::Format,
+                        "symlinks and submodules are not allowed",
+                    ));
+                }
+                if p.starts_with(".org/") && rights_kind(p).is_none() {
+                    reasons.add(Refusal::with(p, Code::Format, "file not allowed in .org/"));
+                }
+                if prefixes(p).any(|q| pushed_prefixes.get(&fold(q)).is_some_and(|s| s.len() > 1)) {
+                    reasons.add(Refusal::with(
                     p,
                     Code::Format,
                     "ambiguous name: two pushed paths differ only by case or Unicode normalization",
                 ));
+                }
+                if new.size > ctx.max_file_bytes {
+                    reasons.add(Refusal::new(p, Code::FileTooLarge));
+                }
             }
-            if new.size > ctx.max_file_bytes {
-                reasons.add(Refusal::new(p, Code::FileTooLarge));
-            }
+            seen.insert(p);
         }
-        seen.insert(p);
     }
 
     // 1b. Names that cannot be represented in a josh filter (SEC-14): a `.permissions` in a
@@ -1886,7 +1896,10 @@ mod tests {
                     "prestataire",
                 ]),
             ),
-            modify_text(".permissions", "version: 2\ngrants:\n  \"@all\": read\n"),
+            modify_text(
+                ".permissions",
+                "version: 2\ngrants:\n  \"@all\": read\n  antoine: admin\n",
+            ),
             modify_text(
                 "rh/direction/.permissions",
                 "version: 2\ninherit: false\ngrants:\n  carole: admin\n",
