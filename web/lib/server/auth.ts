@@ -172,7 +172,15 @@ function plugins() {
           return { data: { ...organization, metadata: { ...metadata, [ENROLLMENT_METADATA_KEY]: enrollmentId } } };
         },
         async afterCreateOrganization({ organization }) {
-          const enrollmentId = (organization.metadata as Record<string, unknown> | undefined)?.[ENROLLMENT_METADATA_KEY];
+          // Better Auth's adapter hands the metadata back parsed; accept the raw JSON text too.
+          const raw: unknown = organization.metadata;
+          let metadata: Record<string, unknown> | undefined;
+          try {
+            metadata = typeof raw === "string" ? JSON.parse(raw) : (raw as Record<string, unknown> | undefined);
+          } catch {
+            metadata = undefined;
+          }
+          const enrollmentId = metadata?.[ENROLLMENT_METADATA_KEY];
           if (typeof enrollmentId === "string") await recordEnrolledWorkspace(enrollmentId, organization.id);
         },
         // An update replaces the metadata wholesale: keep the enrollment marker as it was stored.
