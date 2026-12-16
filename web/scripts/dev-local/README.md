@@ -14,6 +14,11 @@ bash web/scripts/dev-local/dev.sh     # fake GitHub on :18090 + next dev on :310
 In Claude Code's desktop app, the `web-local` entry in `.claude/launch.json` runs `dev.sh`.
 Rerun `setup.sh` whenever you want a clean database or have edited `fixtures.mjs`.
 
+Several checkouts can each run their own: when port 15433 is taken, `setup.sh` picks the next free
+Postgres port and keeps it on reruns (`DEV_PG_PORT` forces one). If the app can't get port 3100,
+rerun `setup.sh` with `DEV_APP_URL` set to the address it gets, such as `http://localhost:3101`, or
+sign-in fails.
+
 ## Who to sign in as
 
 Open <http://localhost:3100/sign-in>. Every person's password is `PASSWORD` in

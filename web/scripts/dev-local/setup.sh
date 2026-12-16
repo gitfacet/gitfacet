@@ -6,7 +6,9 @@ set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 WEB=$(cd "$HERE/../.." && pwd)
 STATE="$WEB/.dev-local"
-PG_PORT=${DEV_PG_PORT:-15433}
+# The Postgres port: DEV_PG_PORT, else the one an earlier run picked, else 15433.
+PG_PORT=${DEV_PG_PORT:-$(sed -n 's/^DEV_PG_PORT=//p' "$STATE/dev.env" 2>/dev/null || true)}
+PG_PORT=${PG_PORT:-15433}
 GH_PORT=${FAKE_GITHUB_PORT:-18090}
 APP=${DEV_APP_URL:-http://localhost:3100}
 DB=gitfacet_local
@@ -16,12 +18,23 @@ for tool in initdb pg_ctl psql openssl node; do
 done
 mkdir -p "$STATE"
 
-# Postgres, listening on 127.0.0.1 only, trust auth (local disposable data).
+# Whether something already listens on a local port.
+port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+
+# Postgres, listening on 127.0.0.1 only, trust auth (local disposable data). No Unix socket
+# (`-k ''`): its path, inside a worktree, can pass the 103-byte limit of macOS; everything uses TCP.
 if [ ! -d "$STATE/pg" ]; then
   LC_ALL=C initdb -D "$STATE/pg" -U postgres --auth=trust --locale=C --encoding=UTF8 >/dev/null
 fi
-if ! pg_ctl -D "$STATE/pg" status >/dev/null 2>&1; then
-  LC_ALL=C pg_ctl -D "$STATE/pg" -o "-p $PG_PORT -h 127.0.0.1 -k '$STATE'" -l "$STATE/postgres.log" -w start >/dev/null
+if pg_ctl -D "$STATE/pg" status >/dev/null 2>&1; then
+  # Already running: keep its port (the fourth line of postmaster.pid).
+  PG_PORT=$(sed -n 4p "$STATE/pg/postmaster.pid")
+else
+  if [ -z "${DEV_PG_PORT:-}" ]; then
+    # Another checkout's local Postgres may hold the port: take the next free one.
+    while port_busy "$PG_PORT"; do PG_PORT=$((PG_PORT + 1)); done
+  fi
+  LC_ALL=C pg_ctl -D "$STATE/pg" -o "-p $PG_PORT -h 127.0.0.1 -k ''" -l "$STATE/postgres.log" -w start >/dev/null
 fi
 PGOPTIONS=--client-min-messages=warning psql -h 127.0.0.1 -p "$PG_PORT" -U postgres -qc "DROP DATABASE IF EXISTS $DB WITH (FORCE)" -c "CREATE DATABASE $DB" postgres
 
