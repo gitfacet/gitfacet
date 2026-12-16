@@ -14,6 +14,10 @@ import type { RepoRecord } from "@/lib/store";
 
 export const dynamic = "force-dynamic";
 
+// Bootstrap is the sole direct-GitHub write path. It is used only before the repository has a
+// canonical `.org/identities.yaml`; all later identities and permissions writes go through the
+// authenticated GitFacet gateway.
+
 function routeDeps(): BootstrapRouteDeps<RepoRecord> {
   return {
     appOrigin,

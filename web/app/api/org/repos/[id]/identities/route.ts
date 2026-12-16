@@ -70,7 +70,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     }
   }
 
-  const target = await writableRepo(session.orgId, id);
+  const target = await writableRepo(session.orgId, id, caller);
   if (target instanceof Response) return target;
   const { repo, deps } = target;
 

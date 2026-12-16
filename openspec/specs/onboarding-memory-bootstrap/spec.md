@@ -114,6 +114,29 @@ For an uninitialized repository with commits, all proposed files MUST be committ
 - **WHEN** the administrator opens access setup or sends `POST /api/org/repos/[id]/bootstrap`
 - **THEN** inspection returns `invalid_directory` with `canDirectCommit: false` and `POST` refuses with `422 invalid_directory`
 
+### Requirement: bootstrap-only direct GitHub writes
+
+The onboarding bootstrap route is the sole web write path that may use a GitHub installation token
+to create the first directory. It is allowed only while the repository has no canonical
+`.org/identities.yaml` (or legacy `.org/users.yaml`) and MUST apply the same folder-name and
+reserved-name validation before its direct commit. Once the directory exists, identity and
+permission mutations MUST use the authenticated GitFacet gateway with the calling user's minted
+identity token, so the gateway performs the caller ACL, folder-name, push-policy and audit checks.
+
+#### Scenario: post-bootstrap mutation uses the gateway
+
+- **GIVEN** `.org/identities.yaml` exists on the served branch
+- **WHEN** a caller changes identities or folder permissions from the web app
+- **THEN** the web app pushes through the GitFacet gateway as that caller and never writes the
+  repository through the GitHub installation API
+
+#### Scenario: bootstrap is the direct-write exception
+
+- **GIVEN** the repository has no canonical directory
+- **WHEN** the verified onboarding confirmation is committed
+- **THEN** only the bootstrap route may use the GitHub installation token, after validating the
+  proposed directory and existing ACL files
+
 ### Requirement: authorization and no secret leakage
 
 Bootstrap routes MUST require an enabled workspace repository (`repo.enabled`, returning `404 not_found` when disabled). Mutating routes MUST enforce exact origin, current session, Clerk organization-admin re-verification, repository ownership, the caller's own GitHub write access, explicit confirmation, and repository-directory isolation. Installation tokens MUST be least privilege and MUST NOT be logged or returned.
