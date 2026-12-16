@@ -9,6 +9,8 @@ Design docs: [`docs/design/infra-iac-cicd-blueprint.md`](../docs/design/infra-ia
 (specification), and [`docs/design/wave2-reconciliation.md`](../docs/design/wave2-reconciliation.md)
 (reconciliation decisions — authoritative in case of discrepancy).
 
+PostgreSQL backup and recovery operations: [`docs/runbooks/postgres-backup-restore.md`](../docs/runbooks/postgres-backup-restore.md).
+
 Vocabulary: a **root** is a directory `envs/<name>/` applied as a unit with its own **state** (the
 registry of what OpenTofu has created); a **digest** is the `sha256:…` identifier of a Docker image.
 
