@@ -16,13 +16,6 @@ type Cell = string | boolean | "talk";
 type Row = { label: React.ReactNode; cells: Record<Plan, Cell> };
 type Group = { title: string; rows: Row[] };
 
-/** A feature on the roadmap, not shipped yet. */
-const soon = (label: string) => (
-  <>
-    {label} <span className="gf-soon">Coming soon</span>
-  </>
-);
-
 /** The comparison table, in the visitor's currency. */
 const groups = (currency: Currency): Group[] => [
   {
@@ -38,7 +31,7 @@ const groups = (currency: Currency): Group[] => [
     rows: [
       { label: "People (max)", cells: { free: "3", plus: "50", business: "Unlimited" } },
       { label: "Seats billed", cells: { free: "Free", plus: "Per active seat", business: "Per active seat" } },
-      { label: "Agent / CI credentials", cells: { free: "1", plus: "Unlimited, free", business: "Unlimited, free" } },
+      { label: "Agent / M2M credentials", cells: { free: "1", plus: "5, free", business: "Unlimited, free" } },
       { label: "Repositories", cells: { free: "1", plus: "3", business: "Unlimited" } },
       { label: "Repo size", cells: { free: "1 GiB", plus: "No plan limit", business: "No plan limit" } },
     ],
@@ -56,18 +49,21 @@ const groups = (currency: Currency): Group[] => [
       },
       { label: "Groups", cells: { free: true, plus: true, business: true } },
       { label: "History cut to each person’s rights", cells: { free: true, plus: true, business: true } },
-      { label: "View-as", cells: { free: true, plus: true, business: true } },
     ],
+  },
+  {
+    title: "AI assistants",
+    rows: [{ label: "MCP connector for Claude, ChatGPT, Cursor and any MCP client", cells: { free: true, plus: true, business: true } }],
   },
   {
     title: "Identity & security",
     rows: [
+      { label: "Sign in with Google", cells: { free: true, plus: true, business: true } },
       { label: "GitHub sign-in", cells: { free: true, plus: true, business: true } },
-      { label: soon("Microsoft / OIDC sign-in"), cells: { free: false, plus: true, business: true } },
-      { label: soon("SAML SSO"), cells: { free: false, plus: false, business: true } },
-      { label: soon("Enforce SSO only"), cells: { free: false, plus: false, business: true } },
-      { label: soon("Max token lifetime policy"), cells: { free: false, plus: false, business: true } },
-      { label: soon("Revoke all sessions for one person"), cells: { free: false, plus: false, business: true } },
+      { label: "SAML SSO", cells: { free: false, plus: false, business: true } },
+      { label: "Enforce SSO only", cells: { free: false, plus: false, business: true } },
+      { label: "Max token lifetime policy", cells: { free: false, plus: false, business: true } },
+      { label: "Revoke all sessions for one person", cells: { free: false, plus: false, business: true } },
     ],
   },
   {
@@ -116,12 +112,13 @@ export default async function PricingPage() {
   return (
     <>
       <PageHero
+        compact
         label="Pricing"
         title="Same permissions on every plan."
-        lead="Folder-level access, filtered history and view-as come with every workspace, free included. Plans differ by team size, sign-in options and support. Paid plans are billed per active seat."
+        lead="Folder-level access and filtered history come with every workspace, free included. Paid plans are billed per active seat."
       />
 
-      <section className="gf-section" aria-label="Plans">
+      <section className="gf-section gf-section-plans" aria-label="Plans">
         <div className="gf-container">
           <PlanCards currency={currency} />
         </div>
@@ -135,7 +132,7 @@ export default async function PricingPage() {
               <h2 id="compare-plans-title">Everything in each plan.</h2>
             </div>
             <p className="gf-lead">
-              Agents and CI never take a seat on paid plans: give every pipeline and assistant its own credential.
+              Agents and machines never take a seat on paid plans: give every pipeline and assistant its own credential.
             </p>
           </div>
           <div className="gf-table-scroll">

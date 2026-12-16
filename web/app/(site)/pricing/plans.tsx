@@ -12,19 +12,19 @@ const PLANS: { id: Plan; name: string; blurb: string; points: string[] }[] = [
     id: "free",
     name: "Free",
     blurb: "For a small team trying GitFacet on one repository.",
-    points: ["Up to 3 people", "1 agent / CI credential", "1 repository, 1 GiB", "GitHub sign-in"],
+    points: ["Up to 3 people", "1 agent / M2M credential", "1 repository, 1 GiB"],
   },
   {
     id: "plus",
     name: "Plus",
     blurb: "For a growing team sharing a few repositories with people and agents.",
-    points: ["Up to 50 people", "Unlimited agents and CI, free", "3 repositories", "Microsoft and OIDC sign-in (coming soon)"],
+    points: ["Up to 50 people", "5 agent / M2M credentials, free", "3 repositories"],
   },
   {
     id: "business",
     name: "Business",
     blurb: "For companies that need SSO, security policies and a direct line to the team.",
-    points: ["Unlimited people", "Unlimited repositories", "SAML SSO, enforced (coming soon)", "Shared support channel"],
+    points: ["Unlimited people", "Unlimited repositories", "SAML SSO, enforced", "Shared support channel"],
   },
 ];
 
@@ -82,7 +82,7 @@ export function PlanCards({ currency }: { currency: Currency }) {
                 <TalkToUs />
               ) : (
                 <Link className={`gf-button${p.id === "plus" ? " gf-button-primary" : ""}`} href="/request-access">
-                  Request access
+                  Create your workspace
                 </Link>
               )}
             </div>
