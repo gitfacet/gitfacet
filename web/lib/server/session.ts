@@ -231,10 +231,10 @@ export function machineClient(): MachineClient {
     async remove() {
       // Nothing outside our database: removing the binding (and its secrets) is the whole job.
     },
-    async mintJwt(machineId, seconds) {
+    async mintJwt(machineId, seconds, secretId) {
       const now = Math.floor(Date.now() / 1000);
       const exp = now + Math.min(Math.max(seconds, 60), 3600);
-      const { token } = await auth().api.signJWT({ body: { payload: { iss: issuerUrl(), sub: machineId, iat: now, exp } } });
+      const { token } = await auth().api.signJWT({ body: { payload: { iss: issuerUrl(), sub: machineId, iat: now, exp, ...(secretId ? { secret_id: secretId } : {}) } } });
       return { token, expiresAt: exp * 1000 };
     },
   };

@@ -74,6 +74,7 @@ impl IdentityProvider for Dev {
                 issuer: None,
                 email: None,
                 machine: false,
+                secret_id: None,
             })
         } else {
             Verdict::Refused(format!(
@@ -107,6 +108,7 @@ mod tests {
                 issuer: None,
                 email: None,
                 machine: false,
+                secret_id: None,
             })
         );
         assert!(matches!(

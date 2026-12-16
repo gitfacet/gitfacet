@@ -110,6 +110,8 @@ pub struct AuthenticatedIdentity {
     pub email: Option<String>,
     /// Machine identity (machine token, `sub` = `mch_…`): only a service account of the directory matches it.
     pub machine: bool,
+    /// Database secret record ID that minted this machine token, when applicable.
+    pub secret_id: Option<String>,
 }
 
 /// Person identifier conforming to permission files.

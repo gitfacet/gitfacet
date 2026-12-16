@@ -1,11 +1,60 @@
 // Protection for POST /api/internal/repo-token (SEC-07, batches E1 and E2).
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { resolveRepoToken, type RepoTokenDeps } from "./repo-token.ts";
 
 export const MIN_SECRET_LENGTH = 32;
 export const MAX_BODY_BYTES = 4096;
+export const SIGNATURE_WINDOW_SECONDS = 60;
+const REPLAY_CACHE_LIMIT = 10_000;
 
-const sha = (s: string) => createHash("sha256").update(s, "utf8").digest();
+const seenRequests = new Map<string, number>();
+
+const sha = (s: string | Uint8Array) => createHash("sha256").update(s).digest();
+
+function canonicalRequest(req: Request, timestamp: string, nonce: string, body: Uint8Array): string {
+  const url = new URL(req.url);
+  return `${req.method.toUpperCase()}\n${url.pathname}${url.search}\n${timestamp}\n${nonce}\n${createHash("sha256").update(body).digest("hex")}`;
+}
+
+function macMatches(secret: string, canonical: string, signature: string): boolean {
+  if (!/^sha256=[0-9a-f]{64}$/.test(signature)) return false;
+  const got = Buffer.from(signature.slice(7), "hex");
+  const want = createHmac("sha256", secret).update(canonical, "utf8").digest();
+  return got.length === want.length && timingSafeEqual(got, want);
+}
+
+function checkRequestSignature(req: Request, body: Uint8Array, env: InternalApiEnv): boolean {
+  const timestamp = req.headers.get("x-gitfacet-timestamp");
+  const nonce = req.headers.get("x-gitfacet-nonce");
+  const signature = req.headers.get("x-gitfacet-signature");
+  if (!timestamp && !nonce && !signature) return env.signingRequired === false;
+  if (
+    !timestamp ||
+    !nonce ||
+    !signature ||
+    !/^[0-9]{1,12}$/.test(timestamp) ||
+    !/^[A-Za-z0-9_-]{1,128}$/.test(nonce)
+  ) return false;
+  const ts = Number(timestamp);
+  const now = Math.floor(Date.now() / 1000);
+  if (!Number.isSafeInteger(ts) || Math.abs(now - ts) > SIGNATURE_WINDOW_SECONDS) return false;
+  const canonical = canonicalRequest(req, timestamp, nonce, body);
+  const secrets = [env.current, env.previous].filter((s): s is string => !!s && s.length >= MIN_SECRET_LENGTH);
+  const valid = secrets.some((secret) => macMatches(secret, canonical, signature));
+  if (!valid) return false;
+  const replayKey = `${timestamp}:${nonce}`;
+  const cutoff = now - SIGNATURE_WINDOW_SECONDS;
+  for (const [key, seenAt] of seenRequests) if (seenAt < cutoff) seenRequests.delete(key);
+  if (seenRequests.has(replayKey)) return false;
+  if (seenRequests.size >= REPLAY_CACHE_LIMIT) {
+    const oldest = seenRequests.keys().next().value;
+    if (oldest) seenRequests.delete(oldest);
+  }
+  seenRequests.set(replayKey, ts);
+  return true;
+}
+
+export type InternalApiEnv = { current?: string; previous?: string; signingRequired?: boolean };
 
 let warned = false;
 
@@ -17,7 +66,7 @@ let warned = false;
  */
 export function checkInternalSecret(
   authorization: string | null,
-  env: { current?: string; previous?: string },
+  env: InternalApiEnv,
   log: (msg: string) => void = (m) => console.error(m),
 ): boolean {
   const current = env.current ?? "";
@@ -38,6 +87,13 @@ export function checkInternalSecret(
 /** For tests: re-arms the "secret too short" warning. */
 export function resetInternalWarning(): void {
   warned = false;
+  seenRequests.clear();
+}
+
+/** Parses INTERNAL_API_SIGNING_REQUIRED consistently with the Rust gateway. */
+export function parseSigningRequired(value: string | undefined): boolean {
+  const normalized = value?.trim().toLowerCase();
+  return normalized !== "0" && normalized !== "false" && normalized !== "off";
 }
 
 const NO_STORE = { "Cache-Control": "no-store" };
@@ -74,7 +130,7 @@ export async function readLimited(req: Request, limit: number): Promise<Uint8Arr
 export async function handleRepoTokenRequest(
   req: Request,
   deps: RepoTokenDeps,
-  env: { current?: string; previous?: string },
+  env: InternalApiEnv,
 ): Promise<Response> {
   if (!checkInternalSecret(req.headers.get("authorization"), env)) {
     return json({ error: "unauthorized" }, 401);
@@ -85,6 +141,7 @@ export async function handleRepoTokenRequest(
   }
   const raw = await readLimited(req, MAX_BODY_BYTES);
   if (!raw) return json({ error: "invalid_request", detail: "body too large (4 KiB max)" }, 400);
+  if (!checkRequestSignature(req, raw, env)) return json({ error: "unauthorized" }, 401);
   let body: unknown;
   try {
     body = JSON.parse(new TextDecoder().decode(raw));

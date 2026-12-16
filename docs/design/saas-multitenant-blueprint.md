@@ -631,6 +631,7 @@ Implements `TenantResolver`. Name: `saas`.
 |---|---|---|
 | `GITFACET_CONTROL_URL` | mandatory | origin of `web`, e.g. `http://web.railway.internal:3000`. `https` required, except a host in `.railway.internal`, a local host, or `GITFACET_CONTROL_ALLOW_HTTP=1` |
 | `INTERNAL_API_SECRET` | mandatory | 32 characters at least, otherwise refusal to start |
+| `INTERNAL_API_SIGNING_REQUIRED` | 1 | Require HMAC-SHA256 request signatures with a +/-60 second timestamp window. Set to `0` only during a gateway rollout. |
 | `GITFACET_MEMBERSHIP_TTL_SECS` | 60 | 1 to 300 |
 | `GITFACET_TOKEN_TTL_SECS` | 2700 (45 min) | 60 to 2700 |
 | `GITFACET_CONTROL_TIMEOUT_MS` | 3000 | a single retry on network error |

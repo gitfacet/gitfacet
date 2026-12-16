@@ -13,17 +13,17 @@ unless the directory entry is removed.
 ## Requirements
 
 ### Requirement: Resolution by the control plane
-For each identified request, the SaaS gateway MUST normalize the repository (two segments, lowercase) and check that the person's subject matches `^user_[A-Za-z0-9]+$`; otherwise it SHALL answer as for an unknown repository, without any network call. It SHALL then call `POST {GITFACET_CONTROL_URL}/api/internal/repo-token` with `Authorization: Bearer <INTERNAL_API_SECRET>` and the body `{"user_id", "repo", "refresh"}`, unless its caches answer (next requirement). The answers from `web` MUST be handled as follows:
+For each identified request, the SaaS gateway MUST normalize the repository (two segments, lowercase) and check that the person's subject matches `^user_[A-Za-z0-9]+$`; otherwise it SHALL answer as for an unknown repository, without any network call. It SHALL then call `POST {GITFACET_CONTROL_URL}/api/internal/repo-token` with `Authorization: Bearer <INTERNAL_API_SECRET>`, `X-Gitfacet-Timestamp`, `X-Gitfacet-Nonce`, and `X-Gitfacet-Signature`. The signature is an HMAC-SHA256 over `METHOD\npath_and_query\ntimestamp\nnonce\nsha256(body)` and the timestamp MUST be within +/- 60 seconds. Single-use replay rejection is enforced per web process instance in a bounded in-memory window (multi-replica deployments require a shared replay store). The body is `{"user_id", "repo", "refresh"}`, unless its caches answer (next requirement). The answers from `web` MUST be handled as follows:
 
 | Answer from `web` | Result |
 |---|---|
 | 200 (`workspace_id`, `repo` identical to the request, valid `branch`, `token`, `expires_at`) | repository served with this token |
 | 403 | unknown repository (404) and negative cache entry |
 | 400 | unknown repository (404) and `error` line in the log |
-| 401 | unavailable (503) and `ALERT` (inconsistent shared secret) |
+| 401 | unavailable (503) and `ALERT` (shared secret mismatch, invalid/missing request signature, clock skew, or replay) |
 | 503, timeout exceeded, network error, unreadable answer | unavailable (503) |
 
-`GITFACET_CONTROL_URL` MUST be an https origin, except for a `.railway.internal` host, a local host or `GITFACET_CONTROL_ALLOW_HTTP=1`. `INTERNAL_API_SECRET` MUST be at least 32 characters long, otherwise the gateway refuses to start.
+`GITFACET_CONTROL_URL` MUST be an https origin, except for a `.railway.internal` host, a local host or `GITFACET_CONTROL_ALLOW_HTTP=1`. `INTERNAL_API_SECRET` MUST be at least 32 characters long, otherwise the gateway refuses to start. `INTERNAL_API_SIGNING_REQUIRED` defaults to `1`. During a zero-downtime gateway rollout it MAY be set to `0` on web, then restored to `1` after all gateways sign requests.
 
 #### Scenario: each person reads their organization's repository (M01)
 - **GIVEN** alice is a member of organization A, bob of organization B

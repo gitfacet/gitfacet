@@ -244,6 +244,9 @@ pub struct Claims {
     pub nbf: Option<i64>,
     /// Subject at the issuer (GitFacet: `user_…`): `external_subject`.
     pub sub: String,
+    /// Database secret record ID for service-account tokens.
+    #[serde(default)]
+    pub secret_id: Option<String>,
     #[serde(default)]
     pub email: Option<String>,
     #[serde(default)]
@@ -299,6 +302,7 @@ pub fn check_claims(
             issuer: Some(cfg.issuer.clone()),
             email: None,
             machine: true,
+            secret_id: c.secret_id.clone(),
         });
     }
     // Single audience, among the expected ones (check 7).
@@ -335,6 +339,7 @@ pub fn check_claims(
                 issuer: Some(cfg.issuer.clone()),
                 email: verified_email(c),
                 machine: false,
+                secret_id: None,
             });
         }
     }
@@ -388,6 +393,7 @@ pub fn check_claims(
         issuer: Some(cfg.issuer.clone()),
         email: Some(email),
         machine: false,
+        secret_id: None,
     })
 }
 
@@ -802,6 +808,12 @@ mod tests {
 
     #[test]
     fn machine_tokens_are_machine_identities() {
+        let mut with_secret = machine_claims();
+        with_secret["secret_id"] = json!("secret-record-123");
+        match check_full(&cfg(), with_secret) {
+            Verdict::Person(id) => assert_eq!(id.secret_id.as_deref(), Some("secret-record-123")),
+            v => panic!("{v:?}"),
+        }
         match check_full(&cfg(), machine_claims()) {
             Verdict::Person(id) => {
                 assert!(id.machine);
@@ -906,6 +918,7 @@ mod tests {
             issuer: None,
             email: None,
             machine: false,
+            secret_id: None,
         })
     }
 

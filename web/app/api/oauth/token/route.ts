@@ -48,6 +48,8 @@ export async function POST(req: Request) {
         repoDeps: readDepsFor,
         machines: machineClient(),
         touch: (id) => store.touchClientSecret(id),
+        revokeAccount: (record) => store.unregisterServiceAccount({ machineId: record.machineId, workspaceId: record.repo.workspaceId, repoId: record.repo.id }),
+        log: (fields) => console.info(JSON.stringify(fields)),
       },
       parsed.req,
     );
