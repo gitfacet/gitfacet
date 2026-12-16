@@ -18,14 +18,17 @@ resource "github_repository_environment" "this" {
     }
   }
 
-  deployment_branch_policy {
-    protected_branches     = false
-    custom_branch_policies = true
+  dynamic "deployment_branch_policy" {
+    for_each = var.restrict_to_main ? [1] : []
+    content {
+      protected_branches     = false
+      custom_branch_policies = true
+    }
   }
 }
 
 resource "github_repository_environment_deployment_policy" "main" {
-  count          = local.has_environment ? 1 : 0
+  count          = local.has_environment && var.restrict_to_main ? 1 : 0
   repository     = var.repository
   environment    = github_repository_environment.this[0].environment
   branch_pattern = "main"

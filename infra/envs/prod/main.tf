@@ -135,13 +135,3 @@ module "github" {
     GFCT_CLIENT_ID = local.gfct_client_id
   }
 }
-
-# Unprotected environment read by the prod plan on pull requests (infra-ci.yml): holds only the
-# production Better Auth secrets and Google client (see infra/README.md).
-resource "github_repository_environment" "plan" {
-  count               = var.manage_github ? 1 : 0
-  repository          = var.github_repository
-  environment         = "production-plan"
-  prevent_self_review = false
-  can_admins_bypass   = false
-}

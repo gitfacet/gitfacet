@@ -175,9 +175,9 @@ jobs:
       fail-fast: false
       matrix:
         root: [oss-demo, apex-bridge, staging, prod]
-    # staging and prod read their own Better Auth secrets and Google client from an environment
-    # without human approval (staging-plan, production-plan), so the plan matches the deployment.
-    environment: ${{ matrix.root == 'prod' && 'production-plan' || matrix.root == 'staging' && 'staging-plan' || '' }}
+    # staging and prod read directly from the staging and production GitHub environments
+    # (same secrets and variables as cd-saas.yml; no separate *-plan environments).
+    environment: ${{ matrix.root == 'prod' && 'production' || matrix.root == 'staging' && 'staging' || '' }}
     concurrency:
       group: tofu-plan-${{ matrix.root }}-${{ github.ref }}
       cancel-in-progress: false
@@ -197,8 +197,8 @@ jobs:
       RESEND_REGION: ${{ vars.RESEND_REGION }}
       GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
       GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
-      # Optional Grafana Cloud settings are supplied by staging-plan/production-plan when
-      # configured. Terraform defaults keep oss-demo and unset environments fail-safe.
+      # Optional Grafana Cloud settings are supplied by staging/production when configured.
+      # Terraform defaults keep oss-demo and unset environments fail-safe.
       TF_VAR_otel_exporter_otlp_endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}
       TF_VAR_otel_exporter_otlp_headers: ${{ secrets.OTEL_EXPORTER_OTLP_HEADERS }}
       TF_VAR_otel_traces_sampler_arg: ${{ vars.OTEL_TRACES_SAMPLER_ARG || (matrix.root == 'prod' && '0.25' || '1') }}
@@ -206,9 +206,12 @@ jobs:
       INFRA_GITHUB_TOKEN: ${{ secrets.INFRA_GITHUB_TOKEN }}
       GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
       GHCR_PULL_USERNAME: ${{ vars.GHCR_PULL_USERNAME }}
-      # Public name of the environment's GitHub App (github.com/apps/<slug>), not a secret: the
-      # plan environments hold it as a variable, so the plan shows no change on GITHUB_APP_SLUG.
-      GH_APP_SLUG: ${{ vars.GH_APP_SLUG }}
+      GH_APP_ID: ${{ secrets.GH_APP_ID }}
+      GH_APP_SLUG: ${{ secrets.GH_APP_SLUG }}
+      GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
+      GH_APP_WEBHOOK_SECRET: ${{ secrets.GH_APP_WEBHOOK_SECRET }}
+      GH_APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
+      GH_APP_CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
       TF_VAR_demo_github_repo: ${{ vars.DEMO_GITHUB_REPO }}
       TF_VAR_demo_github_token: ${{ secrets.DEMO_GITHUB_TOKEN }}
     steps:
@@ -273,11 +276,12 @@ jobs:
             exit "$rc"
           fi
           echo "skip=false" >> "$GITHUB_OUTPUT"
-      - name: Sign-in settings of the staging plan are complete
-        if: steps.tfstate.outputs.skip != 'true' && matrix.root == 'staging'
-        env:
-          AUTH_GITHUB_ENVIRONMENT: staging-plan
-        run: bash infra/scripts/assert-auth-config.sh staging
+      - name: Sign-in settings of the environment are complete
+        if: steps.tfstate.outputs.skip != 'true' && (matrix.root == 'staging' || matrix.root == 'prod')
+        run: |
+          auth_env=staging
+          [[ "$ROOT" == "prod" ]] && auth_env=production
+          bash infra/scripts/assert-auth-config.sh "$auth_env"
       - name: tofu plan
         id: plan
         if: steps.tfstate.outputs.skip != 'true'
@@ -304,9 +308,8 @@ jobs:
             web=$(jq -r '.web // empty' <<<"$images" 2>/dev/null || true)
             args+=(-var "gateway_image=${gw:-ghcr.io/gitfacet/gitfacet-gateway-saas:bootstrap}")
             args+=(-var "web_image=${web:-ghcr.io/gitfacet/gitfacet-web:bootstrap}")
-            # GitHub App secrets live in staging and production environments, inaccessible to PR
-            # branches: plan-only placeholders. Railway only receives secret variables on apply
-            # (never during plan). The slug is public: the plan environment's GH_APP_SLUG.
+            # Fallback placeholders when GitHub App or OTLP secrets are not yet configured in the
+            # environment. Railway only receives secret variables on apply (never during plan).
             if [[ -z "${TF_VAR_github_app:-}" ]]; then
               TF_VAR_github_app=$(jq -cn --arg slug "${GH_APP_SLUG:-placeholder-slug}" \
                 '{id: "plan", slug: $slug, private_key: "plan", webhook_secret: "plan", client_id: "plan", client_secret: "plan"}')

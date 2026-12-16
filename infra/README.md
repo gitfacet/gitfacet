@@ -408,8 +408,7 @@ in the web service's Postgres; the `gfct` public client is seeded by migration
 `0005_better_auth.sql`. There is no provider-specific DNS bootstrap: the gateway's
 `/ready` check passes once the `web` service of the same apply answers.
 
-Set in each GitHub environment (`staging`, `production`, and the plan environments
-`staging-plan`, `production-plan`), never at repository level:
+Set in each GitHub environment (`staging` and `production`), never at repository level:
 
 - `BETTER_AUTH_SECRET` (secret): `openssl rand -base64 32`, a different value per environment. It
   signs sessions and encrypts the signing keys stored in Postgres: rotating it signs everyone out
@@ -440,12 +439,12 @@ provider, so the domain itself is added in Resend; OpenTofu owns its DNS records
 
 1. In Resend, Domains → Add domain: `gitfacet.com`, region `eu-west-1` (`RESEND_REGION`).
 2. Copy the TXT value of `resend._domainkey` (starts with `p=`) into the variable
-   `RESEND_DKIM_PUBLIC_KEY` of the `production` and `production-plan` environments. Do not add the
+   `RESEND_DKIM_PUBLIC_KEY` of the `production` environment. Do not add the
    records by hand in Cloudflare.
 3. For each environment, create an API key with "Sending access", restricted to that domain
    (`resend api-keys create --name <env> --permission sending_access --domain-id <id>`), and store
-   it as the secret `RESEND_API_KEY` of `staging` and `staging-plan`, or of `production` and
-   `production-plan`. Bump `secrets_version` of that root in the same change: Railway secrets are
+   it as the secret `RESEND_API_KEY` of `staging` or `production`. Bump `secrets_version` of that
+   root in the same change: Railway secrets are
    write-only and are only re-sent on a bump.
 4. Deploy. `envs/prod` publishes, relative to the zone and DNS only (not proxied):
    `resend._domainkey` (TXT, DKIM) and `_dmarc` (TXT) in `module.dns`, then `send` (CNAME `send.forge.rmta.net`) and

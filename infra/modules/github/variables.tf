@@ -32,6 +32,12 @@ variable "environment_secrets" {
   sensitive   = true
 }
 
+variable "restrict_to_main" {
+  description = "Restrict deployments to the main branch via a custom deployment branch policy."
+  type        = bool
+  default     = false
+}
+
 variable "manage_main_ruleset" {
   description = "Create the main branch ruleset: forbid branch deletion and history rewrites."
   type        = bool

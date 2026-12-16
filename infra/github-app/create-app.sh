@@ -10,8 +10,7 @@
 #   3. after clicking "Create GitHub App", verifies `state` and exchanges the code;
 #   4. saves the raw conversion response (mode 600, outside the repository) BEFORE anything else,
 #      so a later failure never loses the one-time credentials;
-#   5. writes the six values into the GitHub environment secrets without printing them, writes
-#      the public slug as variable GH_APP_SLUG of the "<environment>-plan" environment, then
+#   5. writes the six values into the GitHub environment secrets without printing them, then
 #      deletes the saved response.
 # --dry-run: prints the manifest that would be submitted and exits.
 # --from-file <path>: skips the browser flow and writes the six secrets from a conversion
@@ -212,9 +211,6 @@ set_secret GH_APP_CLIENT_SECRET '.client_secret'
 
 app_id=$(jq -r '.id' "$saved_file")
 slug=$(jq -r '.slug' "$saved_file")
-# The slug is public (github.com/apps/<slug>): the plan environment (infra-ci.yml) reads it as a
-# variable, so pull request plans match what the deployment sets.
-gh variable set GH_APP_SLUG --env "$secrets_env-plan" --repo "$repo" --body "$slug"
 rm -f "$saved_file"
 echo "App created: id $app_id, slug $slug"
 echo "Secrets written to environment '$secrets_env' of $repo; saved response deleted."
