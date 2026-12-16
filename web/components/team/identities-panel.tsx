@@ -1,9 +1,10 @@
 "use client";
 
 import { useState } from "react";
-import { Bot, Plus, Trash2 } from "lucide-react";
+import { Bot, MoreHorizontal, Plus, Trash2 } from "lucide-react";
 import { ReviewCommit, type Commit } from "@/components/commit-dialog";
 import { Badge } from "@/components/ui/badge";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Button } from "@/components/ui/button";
 import { suggestName, type LinkState, type PersonRow } from "@/lib/people";
 import { identitiesUrl, inputClass, useLanded } from "./identity-changes";
@@ -112,7 +113,7 @@ export function IdentitiesPanel({ people, agents, me, repos }: Props) {
                 {repos.map((r) => (
                   <td key={r.id} className={repoCell}>
                     {r.id === agent.repoId ? (
-                      <div className="flex items-center justify-between gap-2">
+                      <div className="group/cell flex items-center justify-between gap-2">
                         <div className="min-w-0">
                           <p className="font-mono">{agent.name}</p>
                           <p className="text-xs text-muted-foreground">{agent.owner ? `Owned by ${agent.owner}` : "No owner"}</p>
@@ -152,11 +153,31 @@ export function IdentitiesPanel({ people, agents, me, repos }: Props) {
   );
 }
 
+/** A "…" button, shown while its cell (`group/cell`) is hovered or focused, with the removal in its menu. */
 function Remove({ name, repo, onClick }: { name: string; repo: PanelRepo; onClick: () => void }) {
+  const [open, setOpen] = useState(false);
   return (
-    <Button variant="ghost" size="sm" aria-label={`Remove ${name} from ${repo.name}`} title={`Remove from ${repo.name}`} onClick={onClick}>
-      <Trash2 />
-    </Button>
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger
+        aria-label={`More actions for ${name} in ${repo.name}`}
+        className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 hover:bg-muted hover:text-foreground focus-visible:opacity-100 group-hover/cell:opacity-100 data-popup-open:bg-muted data-popup-open:opacity-100"
+      >
+        <MoreHorizontal className="size-4" />
+      </PopoverTrigger>
+      <PopoverContent align="end" className="w-auto min-w-44">
+        <button
+          type="button"
+          onClick={() => {
+            setOpen(false);
+            onClick();
+          }}
+          className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm text-destructive hover:bg-destructive/10"
+        >
+          <Trash2 className="size-3.5" />
+          Remove from {repo.name}
+        </button>
+      </PopoverContent>
+    </Popover>
   );
 }
 
@@ -188,7 +209,7 @@ function RepoCell({
       </div>
     );
   return (
-    <div className="flex items-center justify-between gap-2">
+    <div className="group/cell flex items-center justify-between gap-2">
       <div className="min-w-0">
         <p className="flex flex-wrap items-center gap-x-2 gap-y-1">
           <span className="font-mono">{identity.name}</span>
