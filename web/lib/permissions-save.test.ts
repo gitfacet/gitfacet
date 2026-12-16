@@ -128,6 +128,16 @@ test("branch protection refuses the swap while main hasn't moved: protected", as
   assert.equal(!out.ok && out.error, "protected");
 });
 
+test("a gateway compare-and-swap conflict returns 409", async () => {
+  const { deps, log } = fakeRepo([{ sha: "h1", files: base }], {
+    refuse: new FakeGitHubError(409, "The upstream branch changed after the gateway write."),
+  });
+  const out = await saveFolderAccess(deps, req());
+  assert.equal(!out.ok && out.status, 409);
+  assert.equal(!out.ok && out.error, "conflict");
+  assert.deepEqual(log, ["commit on h1: dev/.permissions"]);
+});
+
 test("main keeps moving: gives up after MAX_ATTEMPTS without writing", async () => {
   const states = Array.from({ length: MAX_ATTEMPTS + 2 }, (_, i) => ({ sha: `h${i}`, files: base }));
   const { deps, log } = fakeRepo(states);

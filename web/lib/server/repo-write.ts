@@ -17,19 +17,9 @@ import { findOrgRepoById } from "./repo-access";
 import { store } from "./store";
 import { mintIdentityToken } from "./session";
 import { replicaName } from "../workspace-paths";
+import { ensureGatewayParent, GatewayWriteError, gitEnvironment } from "./repo-write-git";
 
 const execFileAsync = promisify(execFile);
-
-/** An authenticated gateway write failed before GitHub could be touched by the web app. */
-export class GatewayWriteError extends Error {
-  status: number;
-
-  constructor(status: number, message: string) {
-    super(message);
-    this.name = "GatewayWriteError";
-    this.status = status;
-  }
-}
 
 function gatewayStatus(output: string): number {
   if (/\b(401|403)\b|access denied|not authorized|refused|denied/i.test(output)) return 403;
@@ -40,22 +30,6 @@ function gatewayStatus(output: string): number {
 
 function basicHeader(token: string): string {
   return `Authorization: Basic ${Buffer.from(`gitfacet-web:${token}`, "utf8").toString("base64")}`;
-}
-
-/** Environment passed to every authenticated Git subprocess. Git reads http.extraHeader through
- * the GIT_CONFIG_* environment protocol, not through a GIT_HTTP_EXTRAHEADER variable. */
-export function gitEnvironment(auth?: string): NodeJS.ProcessEnv {
-  return {
-    ...process.env,
-    GIT_TERMINAL_PROMPT: "0",
-    ...(auth
-      ? {
-          GIT_CONFIG_COUNT: "1",
-          GIT_CONFIG_KEY_0: "http.extraHeader",
-          GIT_CONFIG_VALUE_0: auth,
-        }
-      : {}),
-  };
 }
 
 type RunGit = (args: string[], cwd?: string, auth?: string) => Promise<{ stdout: string; stderr: string }>;
@@ -75,10 +49,6 @@ async function runGit(args: string[], cwd?: string, auth?: string): Promise<{ st
 }
 
 type GatewayChange = { path: string; text: string | null };
-
-export function ensureGatewayParent(expected: string, actual: string): void {
-  if (expected !== actual) throw new GatewayWriteError(409, "The upstream branch changed while this write was being prepared.");
-}
 
 /**
  * Commits through the gateway's existing Git Smart HTTP receive-pack endpoint. The temporary
@@ -150,13 +120,14 @@ export async function writableRepo(orgId: string, id: string, caller: { sub: str
     const identityToken = await mintIdentityToken(caller);
     const [owner, name] = repo.githubRepo.split("/");
     src = { apiUrl: githubApiUrl(), owner, name, branch: repo.defaultBranch, token };
-    const commit = (
+    let lastGatewayCommitSha: string | null = null;
+    const commit = async (
       parent: string,
       change:
         | { path: string; text: string; message: string; author?: { name: string; email: string } }
         | { files: { path: string; text: string | null }[]; message: string; author?: { name: string; email: string } },
-    ) =>
-      gatewayCommit({
+    ) => {
+      const result = await gatewayCommit({
         gateway: gatewayUrl(),
         workspaceSlug: workspace.slug,
         repo,
@@ -168,6 +139,9 @@ export async function writableRepo(orgId: string, id: string, caller: { sub: str
         author: change.author,
         upstreamHead: () => headSha(src),
       });
+      lastGatewayCommitSha = result.sha;
+      return result;
+    };
     return {
       repo,
       deps: {
@@ -175,7 +149,12 @@ export async function writableRepo(orgId: string, id: string, caller: { sub: str
         readText: (sha, path) => rawText(src, sha, path),
         headSha: () => headSha(src),
         createCommit: commit,
-        compareAndSwap: async () => {},
+        compareAndSwap: async (_before, after) => {
+          if (lastGatewayCommitSha !== after) throw new GatewayWriteError(409, "The gateway commit did not match the requested compare-and-swap.");
+          const current = await headSha(src);
+          if (current !== after) throw new GatewayWriteError(409, "The upstream branch changed after the gateway write.");
+          lastGatewayCommitSha = null;
+        },
         statusOf: (err) => (err instanceof GatewayWriteError || err instanceof GitHubWriteError ? err.status : null),
       },
     };

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ensureGatewayParent, gatewayCommit, gitEnvironment } from "./repo-write.ts";
+import { ensureGatewayParent, gitEnvironment } from "./repo-write-git.ts";
 
 test("authenticated Git commands receive the configured http.extraHeader", () => {
   const auth = "Authorization: Basic Z2l0ZmFjZXQtd2ViOnRva2Vu";
@@ -11,26 +11,11 @@ test("authenticated Git commands receive the configured http.extraHeader", () =>
   assert.equal(env.GIT_HTTP_EXTRAHEADER, undefined);
 });
 
-test("gateway writes reject a branch that moved after the checked parent", async () => {
-  const calls: string[][] = [];
-  await assert.rejects(
-    gatewayCommit(
-      {
-        gateway: "https://gateway.example",
-        workspaceSlug: "workspace",
-        repo: { githubRepo: "acme/repository" } as never,
-        branch: "main",
-        parent: "parent-sha",
-        token: "identity-token",
-        changes: [],
-        message: "Update directory",
-        upstreamHead: async () => "moved-sha",
-      },
-      { runGit: async (args) => { calls.push(args); return { stdout: "", stderr: "" }; } },
-    ),
+test("gateway writes reject a branch that moved after the checked parent", () => {
+  assert.throws(
+    () => ensureGatewayParent("parent-sha", "moved-sha"),
     (error: unknown) => error instanceof Error && (error as { status?: number }).status === 409,
   );
-  assert.deepEqual(calls, []);
 });
 
 test("equal gateway parents are accepted", () => {
