@@ -100,17 +100,20 @@ export async function createEnrollment(input: { email: string; note: string; inv
   return toEnrollment(rows[0]);
 }
 
-/** Revokes a pending enrollment; false if it was already used, revoked or unknown. */
+/** Revokes an enrollment that has no workspace yet; false if it has one, was revoked or is unknown. */
 export async function revokeEnrollment(id: string): Promise<boolean> {
-  const { rowCount } = await query(`UPDATE workspace_enrollments SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL AND used_at IS NULL`, [id]);
+  const { rowCount } = await query(`UPDATE workspace_enrollments SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL AND organization_id IS NULL`, [id]);
   return (rowCount ?? 0) > 0;
 }
 
-/** Gives a pending or expired enrollment a fresh validity period (for a resend). */
+/**
+ * Gives an enrollment without a workspace a fresh validity period (for a resend). An incomplete
+ * one (claimed, then the workspace creation failed) becomes usable again.
+ */
 export async function renewEnrollment(id: string): Promise<Enrollment | null> {
   const { rows } = await query<Row>(
-    `UPDATE workspace_enrollments SET expires_at = now() + make_interval(days => $2)
-      WHERE id = $1 AND revoked_at IS NULL AND used_at IS NULL RETURNING *`,
+    `UPDATE workspace_enrollments SET expires_at = now() + make_interval(days => $2), used_at = NULL
+      WHERE id = $1 AND revoked_at IS NULL AND organization_id IS NULL RETURNING *`,
     [id, ENROLLMENT_DAYS],
   );
   return rows[0] ? toEnrollment(rows[0]) : null;

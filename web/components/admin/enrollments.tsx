@@ -52,7 +52,7 @@ export function EnrollForm() {
   );
 }
 
-export function EnrollmentActions({ id, email, link, canRevoke }: { id: string; email: string; link: string; canRevoke: boolean }) {
+export function EnrollmentActions({ id, email, link, canCopy, canRevoke }: { id: string; email: string; link: string; canCopy: boolean; canRevoke: boolean }) {
   const [busy, startTransition] = useTransition();
   const [result, setResult] = useState<RowResult | null>(null);
   const run = (fn: () => Promise<RowResult>) =>
@@ -62,7 +62,7 @@ export function EnrollmentActions({ id, email, link, canRevoke }: { id: string; 
   return (
     <span className="inline-flex flex-col items-end gap-1">
       <span className="inline-flex flex-wrap justify-end gap-1">
-        {canRevoke && <CopyLink link={link} />}
+        {canCopy && <CopyLink link={link} />}
         <Button variant="ghost" size="sm" disabled={busy} aria-label={`Send the invitation to ${email} again`} onClick={() => run(() => resendEnrollment(id))}>
           <Send />
           Resend

@@ -13,6 +13,7 @@ export const metadata: Metadata = { title: "Admin · GitFacet" };
 const STATUS: Record<EnrollmentStatus, { label: string; variant: "default" | "secondary" | "outline" | "destructive" }> = {
   pending: { label: "Pending", variant: "default" },
   used: { label: "Workspace created", variant: "secondary" },
+  incomplete: { label: "Not completed", variant: "outline" },
   expired: { label: "Expired", variant: "outline" },
   revoked: { label: "Revoked", variant: "destructive" },
 };
@@ -82,6 +83,7 @@ export default async function AdminPage() {
                             <p className="mt-1 text-xs text-muted-foreground">{orgNames.get(e.organizationId) ?? "Deleted workspace"}</p>
                           )}
                           {status === "pending" && <p className="mt-1 text-xs text-muted-foreground">Until {date(e.expiresAt)}</p>}
+                          {status === "incomplete" && <p className="mt-1 text-xs text-muted-foreground">Workspace creation failed: resend to retry</p>}
                         </td>
                         <td className="max-w-56 py-2.5 pr-3 text-muted-foreground">{e.note || "—"}</td>
                         <td className="py-2.5 pr-3 whitespace-nowrap text-muted-foreground">
@@ -89,8 +91,8 @@ export default async function AdminPage() {
                           <p className="text-xs">by {e.invitedBy}</p>
                         </td>
                         <td className="py-2.5 text-right">
-                          {(status === "pending" || status === "expired") && (
-                            <EnrollmentActions id={e.id} email={e.email} link={`${appUrl()}/enroll/${encodeURIComponent(e.id)}`} canRevoke={status === "pending"} />
+                          {(status === "pending" || status === "expired" || status === "incomplete") && (
+                            <EnrollmentActions id={e.id} email={e.email} link={`${appUrl()}/enroll/${encodeURIComponent(e.id)}`} canCopy={status === "pending"} canRevoke={status !== "expired"} />
                           )}
                         </td>
                       </tr>

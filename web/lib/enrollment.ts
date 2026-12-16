@@ -28,11 +28,16 @@ export type Enrollment = {
   organizationId: string | null;
 };
 
-export type EnrollmentStatus = "pending" | "used" | "revoked" | "expired";
+/**
+ * `incomplete`: claimed when a workspace creation started, but no workspace was recorded (the
+ * creation failed after the claim). An admin can resend it, which makes it usable again.
+ */
+export type EnrollmentStatus = "pending" | "used" | "incomplete" | "revoked" | "expired";
 
-export function enrollmentStatus(e: Pick<Enrollment, "expiresAt" | "revokedAt" | "usedAt">, now = new Date()): EnrollmentStatus {
-  if (e.usedAt) return "used";
+export function enrollmentStatus(e: Pick<Enrollment, "expiresAt" | "revokedAt" | "usedAt" | "organizationId">, now = new Date()): EnrollmentStatus {
+  if (e.usedAt && e.organizationId) return "used";
   if (e.revokedAt) return "revoked";
+  if (e.usedAt) return "incomplete";
   if (e.expiresAt.getTime() <= now.getTime()) return "expired";
   return "pending";
 }

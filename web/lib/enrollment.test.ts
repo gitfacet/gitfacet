@@ -32,14 +32,19 @@ test("a workspace needs a verified enrollment or a GitFacet admin", () => {
   assert.equal(mayCreateWorkspace({ emailVerified: true, platformAdmin: true, pendingEnrollment: false }), true);
 });
 
-test("enrollment status: used, then revoked, then expired, else pending", () => {
+test("enrollment status: used (with a workspace), revoked, incomplete, expired, else pending", () => {
   const now = new Date("2026-12-16T12:00:00Z");
   const later = new Date("2026-12-20T00:00:00Z");
   const earlier = new Date("2026-12-01T00:00:00Z");
-  assert.equal(enrollmentStatus({ expiresAt: later, revokedAt: null, usedAt: null }, now), "pending");
-  assert.equal(enrollmentStatus({ expiresAt: earlier, revokedAt: null, usedAt: null }, now), "expired");
-  assert.equal(enrollmentStatus({ expiresAt: later, revokedAt: earlier, usedAt: null }, now), "revoked");
-  assert.equal(enrollmentStatus({ expiresAt: earlier, revokedAt: null, usedAt: earlier }, now), "used");
+  const e = (f: { expiresAt: Date; revokedAt?: Date; usedAt?: Date; organizationId?: string }) =>
+    enrollmentStatus({ revokedAt: null, usedAt: null, organizationId: null, ...f }, now);
+  assert.equal(e({ expiresAt: later }), "pending");
+  assert.equal(e({ expiresAt: earlier }), "expired");
+  assert.equal(e({ expiresAt: later, revokedAt: earlier }), "revoked");
+  assert.equal(e({ expiresAt: earlier, usedAt: earlier, organizationId: "org_a" }), "used");
+  // Claimed, but the workspace creation failed: not lost, the admin can resend it.
+  assert.equal(e({ expiresAt: later, usedAt: earlier }), "incomplete");
+  assert.equal(e({ expiresAt: later, usedAt: earlier, revokedAt: earlier }), "revoked");
 });
 
 test("enrollment input: lowercased email, optional bounded note", () => {
