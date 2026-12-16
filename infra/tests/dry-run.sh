@@ -28,7 +28,7 @@ if [[ ${DRY_RUN_WORKER:-0} != 1 && -z ${DRY_RUN_GROUP:-} ]]; then
   parallel_passed=0
   parallel_failed=0
   parallel_pids=()
-  parallel_names=(A1 A2 A3 A4 B1 B2 B3 B4 B5 C)
+  parallel_names=(A1 A2 A3 A4 B1a B1b B2 B3 B4 B5 C)
   parallel_cache=${TF_PLUGIN_CACHE_DIR:-$parallel_root/plugin-cache}
   mkdir -p "$parallel_cache"
   if [[ ${DRY_RUN_CACHE_WARMED:-0} != 1 || -z ${TF_PLUGIN_CACHE_DIR:-} ]] && command -v "${TOFU:-tofu}" >/dev/null 2>&1; then
@@ -46,23 +46,35 @@ if [[ ${DRY_RUN_WORKER:-0} != 1 && -z ${DRY_RUN_GROUP:-} ]]; then
   }
   trap cleanup_parallel EXIT
   for parallel_group in "${parallel_names[@]}"; do
-    DRY_RUN_WORKER=1 DRY_RUN_GROUP=$parallel_group TF_PLUGIN_CACHE_DIR="$parallel_cache" \
-      bash "$0" >"$parallel_root/$parallel_group.log" 2>&1 &
+    (
+      worker_start=$(date +%s)
+      worker_rc=0
+      DRY_RUN_WORKER=1 DRY_RUN_GROUP=$parallel_group TF_PLUGIN_CACHE_DIR="$parallel_cache" \
+        bash "$0" >"$parallel_root/$parallel_group.log" 2>&1 || worker_rc=$?
+      printf '%s\n' "$(( $(date +%s) - worker_start ))" >"$parallel_root/$parallel_group.elapsed"
+      exit "$worker_rc"
+    ) &
     parallel_pids+=("$!")
   done
   for parallel_i in "${!parallel_pids[@]}"; do
     parallel_rc_i=0
     wait "${parallel_pids[$parallel_i]}" || parallel_rc_i=$?
-    printf '\n===== dry-run worker %s (rc=%s) =====\n' "${parallel_names[$parallel_i]}" "$parallel_rc_i"
+    parallel_elapsed=$(cat "$parallel_root/${parallel_names[$parallel_i]}.elapsed" 2>/dev/null || echo '?')
+    printf '\n===== dry-run worker %s (rc=%s, elapsed=%ss) =====\n' \
+      "${parallel_names[$parallel_i]}" "$parallel_rc_i" "$parallel_elapsed"
     cat "$parallel_root/${parallel_names[$parallel_i]}.log"
-    if read -r parallel_worker_passed parallel_worker_failed < <(
+    parallel_summary_count=$(grep -Ec '^dry-run: [0-9]+ OK, [0-9]+ FAIL$' \
+      "$parallel_root/${parallel_names[$parallel_i]}.log" || true)
+    if [[ $parallel_summary_count == 1 ]] && read -r parallel_worker_passed parallel_worker_failed < <(
       sed -n 's/^dry-run: \([0-9][0-9]*\) OK, \([0-9][0-9]*\) FAIL$/\1 \2/p' \
-        "$parallel_root/${parallel_names[$parallel_i]}.log" | tail -n1
+        "$parallel_root/${parallel_names[$parallel_i]}.log"
     ); then
       parallel_passed=$((parallel_passed + parallel_worker_passed))
       parallel_failed=$((parallel_failed + parallel_worker_failed))
     else
       parallel_rc=1
+      parallel_failed=$((parallel_failed + 1))
+      printf 'FAIL   worker %s: missing or malformed dry-run summary\n' "${parallel_names[$parallel_i]}"
     fi
     ((parallel_rc_i == 0)) || parallel_rc=1
   done
@@ -76,9 +88,13 @@ tofu_bin=${TOFU:-tofu}
 work=$(mktemp -d "${TMPDIR:-/tmp}/gf-dry-run.XXXXXX")
 mock_pid=''
 pg_name=''
+iss_pid=''
+bad_pid=''
 
 cleanup() {
   if [[ -n $pg_name ]]; then docker rm -f "$pg_name" >/dev/null 2>&1 || true; fi
+  if [[ -n $iss_pid ]]; then kill "$iss_pid" 2>/dev/null || true; wait "$iss_pid" 2>/dev/null || true; fi
+  if [[ -n $bad_pid ]]; then kill "$bad_pid" 2>/dev/null || true; wait "$bad_pid" 2>/dev/null || true; fi
   if [[ -n $mock_pid ]]; then kill "$mock_pid" 2>/dev/null || true; wait "$mock_pid" 2>/dev/null || true; fi
   if [[ ${KEEP:-0} != 1 ]]; then rm -rf "$work"; else echo "directory kept: $work"; fi
 }
@@ -124,6 +140,18 @@ check() { # <label> <command…>: OK if command succeeds
   local label=$1
   shift
   if "$@"; then ok "$label"; else ko "$label"; fi
+}
+str_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | cut -d' ' -f1
+  else
+    shasum -a 256 | cut -d' ' -f1
+  fi
+}
+plan_text_omits() { # <directory> <plan file> <canary>
+  local dir=$1 plan=$2 canary=$3 rc=0
+  "$tofu_bin" -chdir="$dir" show -no-color "$plan" >"$work/plan-show.txt" 2>>"$work/tofu.log" || rc=$?
+  ((rc == 0)) && [[ -s "$work/plan-show.txt" ]] && ! grep -Fq "$canary" "$work/plan-show.txt"
 }
 ncalls() { wc -l <"$calls" | tr -d ' '; }
 since() { tail -n +"$(($1 + 1))" "$calls"; } # calls logged after line <n>
@@ -357,8 +385,24 @@ write_prod_state() { # [web_domain JSON | none]: production applied, as infra/en
 }
 local_src() { printf '{"backend": "local", "config": {"path": "%s"}}' "$1"; }
 position() { # [--export]: apex-position.sh on the local states, REQUESTED_APEX_MODE from the caller
-  APEX_STATE_JSON=$(local_src "$ab/terraform.tfstate") PROD_STATE_JSON=$(local_src "$prod_state") \
-    TOFU=$tofu_bin bash "$root/infra/scripts/apex-position.sh" "$@" 2>>"$work/tofu.log"
+  local requested=${REQUESTED_APEX_MODE:-keep} apex_dom=${APEX_DOMAIN:-gitfacet.com} args="$*" state_key key cache_file output rc
+  mkdir -p "$work/pos-cache"
+  state_key=$(printf '%s\n%s\n%s\n%s\n%s\n' \
+    "$(cksum "$ab/terraform.tfstate" 2>/dev/null || echo none)" \
+    "$(cksum "$prod_state" 2>/dev/null || echo none)" "$requested" "$apex_dom" "$args")
+  key=$(printf '%s' "$state_key" | str_sha256)
+  cache_file=$work/pos-cache/$key
+  if [[ -s $cache_file ]]; then
+    cat "$cache_file"
+    return 0
+  fi
+  output=$(APEX_STATE_JSON=$(local_src "$ab/terraform.tfstate") PROD_STATE_JSON=$(local_src "$prod_state") \
+    TOFU=$tofu_bin bash "$root/infra/scripts/apex-position.sh" "$@" 2>>"$work/tofu.log") || rc=$?
+  if (( ${rc:-0} != 0 )); then
+    return "${rc:-1}"
+  fi
+  printf '%s\n' "$output" >"$cache_file"
+  printf '%s\n' "$output"
 }
 pos_line() { position | sed -n "s/^$1=//p"; } # <key>
 adopt() { # <requested mode>: TF_VAR_* as infra-ci.yml sets them
@@ -394,14 +438,22 @@ plan_counts() { # <requested mode> -> "add change destroy"
     | "\(map(select(index("create"))) | length) \(map(select(. == ["update"])) | length) \(map(select(index("delete") or index("forget"))) | length)"'
 }
 apply_mode() { # <requested mode>: apply the already guarded plan when one is available
-  local mode=$1 key rc=0
+  local mode=$1 key rc=0 before_writes before_prod before_apex after_writes after_prod after_apex
+  before_writes=$(writes_since 0 | wc -l | tr -d ' ')
+  before_prod=$(cksum "$prod_state" 2>/dev/null || echo none)
+  before_apex=$(cksum "$ab/terraform.tfstate" 2>/dev/null || echo none)
   key=$(plan_cache_key "$mode")
   if [[ -f $ab/check.key && -s $ab/check.bin && $(cat "$ab/check.key") == "$key" ]]; then
     { adopt "$mode" && "$tofu_bin" -chdir="$ab" apply -auto-approve -no-color check.bin >>"$work/tofu.log" 2>&1; } || rc=$?
   else
     { adopt "$mode" && abt apply -auto-approve; } || rc=$?
   fi
-  invalidate_plan_cache
+  after_writes=$(writes_since 0 | wc -l | tr -d ' ')
+  after_prod=$(cksum "$prod_state" 2>/dev/null || echo none)
+  after_apex=$(cksum "$ab/terraform.tfstate" 2>/dev/null || echo none)
+  if ((rc == 0)) || [[ $before_writes != "$after_writes" || $before_prod != "$after_prod" || $before_apex != "$after_apex" ]]; then
+    invalidate_plan_cache
+  fi
   return "$rc"
 } # <requested mode>
 guard() { bash "$root/infra/scripts/apex-plan-guard.sh" "$1" >>"$work/tofu.log" 2>&1; }
@@ -458,7 +510,7 @@ seed_apex_with_prod() { # silent baseline setup for B2..B5 (pages applied with p
   apply_mode pages || { cat "$work/tofu.log" >&2; return 1; }
 }
 
-if [[ $dry_run_group == B1 ]]; then
+if [[ $dry_run_group == B1a ]]; then
 check "apex-bridge: tofu init" abt init -input=false -lockfile=readonly
 
 # Today's state, as the former site root left it: apex proxied to Pages, SSL strict, no TXT.
@@ -483,7 +535,17 @@ check "no prod state: only the zone SSL mode set to full" test "$(writes_since "
 check "no prod state: no drift" no_drift pages
 check "guard: refuses a real plan that renames www and changes the redirect" \
   with_env TF_VAR_apex_domain=other.dryrun.test -- guard_refuses_plan pages
+fi
 
+# B1b starts from the former Pages state without production state, then exercises the complete
+# production publish, cutover, rollback and invalid-mode path.
+if [[ $dry_run_group == B1b ]]; then
+  abt init -input=false -lockfile=readonly >/dev/null 2>&1 || {
+    ko "apex-bridge: silent pages precondition init failed"
+  }
+  abt apply -auto-approve -var apex_mode=pages >/dev/null 2>&1 || {
+    ko "apex-bridge: silent pages precondition apply failed"
+  }
 # Production applied: pages publishes the TXT record, then cutover and rollback move the apex only.
 write_prod_state
 check "apex-position: production state found and valid" test "$(pos_line production)" = ok
@@ -534,7 +596,10 @@ if ((${#ab_cases[@]})); then
 seed_apex_with_prod
 for case in "${ab_cases[@]}"; do
   write_prod_state
-  apply_mode railway >/dev/null 2>&1 || true
+  apply_mode railway >/dev/null 2>&1 || {
+    ko "prod $case: baseline railway setup failed"
+    continue
+  }
   case $case in
     corrupted) echo '{"version": 4, "lineage": "dry-run-prod", ' >"$prod_state"; want=unreadable ;;
     no-output) write_prod_state none; want=no-output ;;
@@ -726,13 +791,27 @@ seed_apex_with_prod
 # read as "no production"; an existing production state is read by apex-position.sh and by
 # terraform_remote_state in a real apex-bridge plan; a state without outputs is "no-output".
 if [[ ${DRY_RUN_SKIP_DOCKER:-0} == 1 ]] || ! docker info >/dev/null 2>&1; then
-  echo "SKIP   apex-position on the pg backend: Docker not available"
+  if [[ ${DRY_RUN_REQUIRE_DOCKER:-0} == 1 ]]; then
+    ko "apex-position on the pg backend: Docker is required but unavailable"
+  else
+    echo "SKIP   apex-position on the pg backend: Docker not available"
+  fi
 else
   pg_name=gf-dry-run-apex-$$
   docker run -d --name "$pg_name" -e POSTGRES_PASSWORD=dryrun -e POSTGRES_DB=tfstate -p 127.0.0.1::5432 \
     "${PG_IMAGE:-postgres:17-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0}" >/dev/null
-  pg_port=$(docker port "$pg_name" 5432/tcp | head -n1 | sed 's/.*://')
-  for _ in $(seq 1 90); do
+  pg_port=''
+  for _ in $(seq 1 10); do
+    candidate=$(docker port "$pg_name" 5432/tcp 2>/dev/null | head -n1 | sed 's/.*://')
+    if [[ $candidate =~ ^[0-9]+$ ]]; then pg_port=$candidate; break; fi
+    sleep 0.5
+  done
+  if [[ -z $pg_port ]]; then
+    ko "pg: Docker published port unavailable"
+    docker rm -f "$pg_name" >/dev/null 2>&1 || true
+    pg_name=''
+  else
+   for _ in $(seq 1 90); do
     docker exec "$pg_name" psql -h 127.0.0.1 -U postgres -d tfstate -c 'SELECT 1' >/dev/null 2>&1 && break
     [[ $(docker inspect -f '{{.State.Running}}' "$pg_name" 2>/dev/null || echo false) == true ]] || break
     sleep 1
@@ -780,6 +859,7 @@ else
   check "pg: real plan, railway through the pg backend (the apex change is planned)" pg_plan_changes railway
   docker rm -f "$pg_name" >/dev/null 2>&1 || true
   pg_name=''
+  fi
 fi
 fi
 adopt pages || true
@@ -1525,7 +1605,8 @@ for env in staging prod; do
   dir=$(first_deploy_root "$env")
   ft() { "$tofu_bin" -chdir="$dir" "$@" -no-color >>"$work/tofu.log" 2>&1; }
   check "$env: tofu init (local state)" ft init -input=false -lockfile=readonly
-  "$tofu_bin" -chdir="$dir" graph -type=plan -var-file=dry.tfvars.json >"$dir/graph.dot" 2>>"$work/tofu.log" || true
+  graph_plan() { "$tofu_bin" -chdir="$dir" graph -type=plan -var-file=dry.tfvars.json >"$dir/graph.dot" 2>>"$work/tofu.log"; }
+  check "$env: tofu graph succeeds" graph_plan
   check "$env: gateway depends on the web service, not the reverse" graph_order_ok "$dir/graph.dot"
 done
 
@@ -1534,8 +1615,40 @@ echo "== 13. oidc-issuer-wait.sh"
 wait_sh=$root/infra/scripts/oidc-issuer-wait.sh
 iss_dir=$work/issuer
 mkdir -p "$iss_dir/www/.well-known" "$iss_dir/bad/.well-known"
-iss_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-bad_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+start_issuer_server() {
+  local directory=$1 ready=$2
+  exec python3 - "$directory" "$ready" <<'PY3'
+import http.server
+import pathlib
+import sys
+from socketserver import ThreadingMixIn
+
+directory = pathlib.Path(sys.argv[1])
+ready = pathlib.Path(sys.argv[2])
+
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=str(directory), **kwargs)
+    def log_message(self, *_args):
+        pass
+
+class ThreadingHTTPServer(ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
+ready.write_text(str(server.server_port), encoding="ascii")
+server.serve_forever()
+PY3
+}
+iss_ready=$iss_dir/issuer.port
+bad_ready=$iss_dir/bad.port
+start_issuer_server "$iss_dir/www" "$iss_ready" &
+iss_pid=$!
+start_issuer_server "$iss_dir/bad" "$bad_ready" &
+bad_pid=$!
+for _ in $(seq 1 50); do [[ -s $iss_ready && -s $bad_ready ]] && break; sleep 0.1; done
+iss_port=$(cat "$iss_ready")
+bad_port=$(cat "$bad_ready")
 issuer=http://127.0.0.1:$iss_port
 jq -n --arg i "$issuer" '{issuer: $i, jwks_uri: ($i + "/jwks.json")}' >"$iss_dir/www/.well-known/openid-configuration"
 echo '{"keys": []}' >"$iss_dir/www/jwks.json"
@@ -1544,10 +1657,6 @@ jq -n '{issuer: "https://someone-else.test", jwks_uri: "https://someone-else.tes
 mkdir -p "$iss_dir/www/slash/.well-known" "$iss_dir/www/httpkeys/.well-known"
 jq -n --arg i "$issuer" '{issuer: ($i + "/slash/"), jwks_uri: ($i + "/jwks.json")}' >"$iss_dir/www/slash/.well-known/openid-configuration"
 jq -n --arg i "$issuer" '{issuer: ($i + "/httpkeys"), jwks_uri: ($i + "/jwks.json")}' >"$iss_dir/www/httpkeys/.well-known/openid-configuration"
-python3 -m http.server "$iss_port" --bind 127.0.0.1 --directory "$iss_dir/www" >/dev/null 2>&1 &
-iss_pid=$!
-python3 -m http.server "$bad_port" --bind 127.0.0.1 --directory "$iss_dir/bad" >/dev/null 2>&1 &
-bad_pid=$!
 for _ in $(seq 1 50); do curl -sf "$issuer/jwks.json" >/dev/null 2>&1 && break; sleep 0.1; done
 wait_ok() { OIDC_WAIT_ALLOW_HTTP=1 OIDC_WAIT_ALLOW_HTTP_JWKS=1 OIDC_WAIT_INTERVAL=1 bash "$wait_sh" "$@" >>"$work/issuer.log" 2>&1; }
 check "issuer answering: ready" wait_ok "$issuer" 5
@@ -1571,22 +1680,21 @@ check "non-numeric timeout: usage error (rc=$rc)" test "$rc" = 64
 rc=0
 wait_ok "http://127.0.0.1:$bad_port" 2 || rc=$?
 check "issuer advertising another name: timeout (rc=$rc)" test "$rc" = 1
-dead=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 start=$(date +%s)
 rc=0
 out=$(GITHUB_ACTIONS=true GITHUB_RUN_ID=42 GITHUB_REPOSITORY=o/r OIDC_WAIT_ALLOW_HTTP=1 OIDC_WAIT_INTERVAL=1 \
-  bash "$wait_sh" "http://127.0.0.1:$dead" 3 2>&1) || rc=$?
+  bash "$wait_sh" http://127.0.0.1:1 3 2>&1) || rc=$?
 check "issuer unreachable: exit 1 (rc=$rc), bounded wait" test "$rc" = 1 -a "$(($(date +%s) - start))" -le 20
 check "timeout message: GitHub error annotation with the resume command" \
   grep -Fq '::error title=OIDC issuer not ready::' <<<"$out"
 check "timeout message: resume command" grep -Fq 'gh run rerun 42 --failed --repo o/r' <<<"$out"
 check "timeout message: names the bootstrap verify command" \
   grep -Fq 'web application' <<<"$out"
-out=$(OIDC_WAIT_ALLOW_HTTP=1 OIDC_WAIT_INTERVAL=1 bash "$wait_sh" "http://127.0.0.1:$dead" 1 production 2>&1) || true
+out=$(OIDC_WAIT_ALLOW_HTTP=1 OIDC_WAIT_INTERVAL=1 bash "$wait_sh" http://127.0.0.1:1 1 production 2>&1) || true
 check "timeout message: the <env> argument names the environment to verify" \
   grep -Fq 'production' <<<"$out"
 rc=0
-bash "$wait_sh" "http://127.0.0.1:$dead" 1 >/dev/null 2>&1 || rc=$?
+bash "$wait_sh" http://127.0.0.1:1 1 >/dev/null 2>&1 || rc=$?
 check "plain http issuer refused outside tests (rc=$rc)" test "$rc" = 64
 kill "$iss_pid" "$bad_pid" 2>/dev/null || true
 wait "$iss_pid" "$bad_pid" 2>/dev/null || true
@@ -1984,8 +2092,11 @@ check "web/next.config.ts: Cache-Control no-store on every /api route" \
 echo "== 16. Railway services give their images every variable they require"
 for env in staging prod; do
   dir=$work/first-deploy-$env
-  "$tofu_bin" -chdir="$dir" show -json cdn-true.plan 2>>"$work/tofu.log" |
-    jq '.planned_values.outputs.variable_names.value' >"$dir/variable-names.json" 2>>"$work/tofu.log" || true
+  show_variable_names() {
+    "$tofu_bin" -chdir="$dir" show -json cdn-true.plan >"$dir/show.json" 2>>"$work/tofu.log" &&
+      jq '.planned_values.outputs.variable_names.value' "$dir/show.json" >"$dir/variable-names.json"
+  }
+  check "$env: extract planned variable names" show_variable_names
   check "$env: planned variable names match what the images require and read" \
     python3 "$root/infra/tests/service-env.py" "$dir/variable-names.json" "$root"
   # Exercise the non-empty Grafana configuration as well as the default-empty path. The header
@@ -2000,8 +2111,11 @@ for env in staging prod; do
       -var-file=dry.tfvars.json -out="$otel_plan" -no-color >"$otel_output" 2>&1 || otel_rc=$?
   check "$env: Grafana OTLP variables plan successfully with sensitive headers (rc=$otel_rc)" \
     test "$otel_rc" = 0
-  "$tofu_bin" -chdir="$dir" show -json "$otel_plan" 2>>"$work/tofu.log" |
-    jq '.planned_values.outputs.variable_names.value' >"$dir/variable-names-otel.json" 2>>"$work/tofu.log" || true
+  show_otel_variable_names() {
+    "$tofu_bin" -chdir="$dir" show -json "$otel_plan" >"$dir/otel-show.json" 2>>"$work/tofu.log" &&
+      jq '.planned_values.outputs.variable_names.value' "$dir/otel-show.json" >"$dir/variable-names-otel.json"
+  }
+  check "$env: extract Grafana planned variable names" show_otel_variable_names
   check "$env: Grafana OTLP endpoint and headers appear in gateway variable names" jq -e \
     '.gateway | index("OTEL_EXPORTER_OTLP_ENDPOINT") and index("OTEL_EXPORTER_OTLP_HEADERS")' \
     "$dir/variable-names-otel.json"
@@ -2557,9 +2671,8 @@ check "oss-demo: without DEMO_GITHUB_TOKEN, GITHUB_TOKEN is preserved as set in 
 check "oss-demo: with DEMO_GITHUB_TOKEN, nothing is preserved" test "$(jq -c '.preserve_variables' <<<"$managed")" = '[]'
 check "oss-demo: without DEMO_GITHUB_TOKEN, no secret version (plan unchanged)" test "$(jq -c '.secret_variables_version' <<<"$keep")" = null
 check "oss-demo: with DEMO_GITHUB_TOKEN, the secret version is its SHA-256 (a new token is sent again)" \
-  test "$(jq -r '.secret_variables_version' <<<"$managed")" = "$(printf '%s' ghp_canary_demo_7c1e | shasum -a 256 | cut -d' ' -f1)"
-# shellcheck disable=SC2016 # $1 and $2 of the child shell
-check "oss-demo: the token never shows in the plan text" bash -c '! "$1" -chdir="$2" show -no-color managed.plan 2>&1 | grep -Fq ghp_canary_demo_7c1e' _ "$tofu_bin" "$demo"
+  test "$(jq -r '.secret_variables_version' <<<"$managed")" = "$(printf '%s' ghp_canary_demo_7c1e | str_sha256)"
+check "oss-demo: the token never shows in the plan text" plan_text_omits "$demo" managed.plan ghp_canary_demo_7c1e
 if ! python3 -c 'import yaml' 2>/dev/null && ! command -v ruby >/dev/null; then
   echo "SKIP   cd-demo.yml demo deployment: neither PyYAML nor ruby available to read YAML"
 else
@@ -2691,8 +2804,7 @@ check "stress: gateway uses ephemeral issuer and fixed audience" jq -e '
   .variables.GITHUB_REPO == "gitfacet/stress-fixture" and .variables.GITACL_PUSHES_PER_MINUTE == "600"' <<<"$run"
 # shellcheck disable=SC2016 # variables are evaluated inside the child shell
 check "stress: no legacy provider declaration remains" bash -c '! grep -Rqi buildwithdeck "$1"/*.tf "$1"/.terraform.lock.hcl' _ "$root/infra/envs/stress"
-# shellcheck disable=SC2016 # variables are evaluated inside the child shell
-check "stress: no fixture token in plan text" bash -c '! "$1" -chdir="$2" show -no-color run.plan 2>&1 | grep -Fq ghp_canary_stress_5d2a' _ "$tofu_bin" "$st"
+check "stress: no fixture token in plan text" plan_text_omits "$st" run.plan ghp_canary_stress_5d2a
 
 stress_isolated() {
   grep -Fq 'schema_name = "stress"' "$root/infra/envs/stress/backend.tf" &&
@@ -2797,9 +2909,17 @@ if [[ $dry_run_group == C ]]; then
 echo "== 7. Postgres migrations"
 mig=$root/web/scripts/test-migrations.sh
 if [[ ${DRY_RUN_SKIP_DOCKER:-0} == 1 ]]; then
-  echo "SKIP   migrations (DRY_RUN_SKIP_DOCKER=1)"
+  if [[ ${DRY_RUN_REQUIRE_DOCKER:-0} == 1 ]]; then
+    ko "migrations: Docker is required but DRY_RUN_SKIP_DOCKER=1"
+  else
+    echo "SKIP   migrations (DRY_RUN_SKIP_DOCKER=1)"
+  fi
 elif [[ ! -f $mig ]]; then
-  echo "SKIP   migrations: delegated to web/scripts/test-migrations.sh (web package), absent from this copy"
+  if [[ ${DRY_RUN_REQUIRE_DOCKER:-0} == 1 ]]; then
+    ko "migrations: web/scripts/test-migrations.sh is missing"
+  else
+    echo "SKIP   migrations: delegated to web/scripts/test-migrations.sh (web package), absent from this copy"
+  fi
 else
   check "web/scripts/test-migrations.sh" bash "$mig"
 fi
