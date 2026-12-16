@@ -2,7 +2,8 @@ import "server-only";
 import { randomBytes } from "node:crypto";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
-import { auth, issuerUrl } from "@/lib/server/auth";
+import { auth, hasActiveWorkspaceMembership, issuerUrl } from "@/lib/server/auth";
+import { currentIdentityFromSession } from "@/lib/oauth-membership";
 import { query } from "@/lib/server/db";
 import type { MachineClient } from "@/lib/service-accounts";
 import type { Member, Role, TeamClient } from "@/lib/team";
@@ -57,12 +58,17 @@ export async function requireSession(): Promise<Session> {
 /** The signed-in person's id and verified emails, or `null` without a session. */
 export async function currentIdentity(): Promise<{ sub: string; emails: string[] } | null> {
   const s = await rawSession();
-  if (!s) return null;
   // A Better Auth session may outlive a workspace membership. Do not let a removed member use a
   // still-valid browser session to derive an OIDC identity or mint credentials through a caller
   // that only needs the identity. Membership is checked against the live Better Auth table.
-  if ((await listUserOrgIds(s.user.id)).length === 0) return null;
-  return { sub: s.user.id, emails: s.user.emailVerified ? [s.user.email] : [] };
+  return currentIdentityFromSession(s, hasActiveWorkspaceMembership);
+}
+
+/** A session for pages that require membership in at least one workspace. */
+export async function requireWorkspaceSession(): Promise<Session> {
+  const s = await currentSession();
+  if (!s || !(await hasActiveWorkspaceMembership(s.userId))) redirect("/sign-in");
+  return s;
 }
 
 /** All organizations the user belongs to. */
