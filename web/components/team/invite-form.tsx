@@ -166,7 +166,7 @@ export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {
         </ul>
         {repos.length === 0 && (
           <p className="text-xs text-muted-foreground">
-            You aren&apos;t an admin of any repository here, so you can&apos;t add them to one. A repository admin can, in the Identities tab. Without a repository they can sign in, but see
+            You aren&apos;t an admin of the repository here, so you can&apos;t add them to it. A repository admin can, in the Identities tab. Without access to the repository they can sign in, but see
             nothing.
           </p>
         )}
@@ -180,7 +180,7 @@ export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {
             {filled.length > 1 ? `Send ${filled.length} invitations` : "Send invitation"}
           </Button>
         </div>
-        <p className="text-xs text-muted-foreground">Paste several addresses into one line to make a line each. You review each repository commit after sending.</p>
+        <p className="text-xs text-muted-foreground">Paste several addresses into one line to make a line each. You review the commit after sending.</p>
         <div aria-live="polite" className="space-y-1 text-sm">
           {error && <p className="text-destructive">{error}</p>}
           {result && result.sent.length > 0 && (

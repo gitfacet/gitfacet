@@ -73,7 +73,7 @@ export function DashboardView({ orgName, view, admin, flash }: { orgName: string
           <CardContent className="flex flex-col items-center gap-4 py-10 text-center">
             <FolderGit2 className="size-10 text-muted-foreground" />
             <div className="max-w-md space-y-1">
-              <p className="font-medium">No repositories connected</p>
+              <p className="font-medium">No repository connected</p>
               <p className="text-sm text-muted-foreground">
                 Create a managed repository to get started. Optional GitHub connections can be added later from Workspace settings.
               </p>
@@ -81,7 +81,7 @@ export function DashboardView({ orgName, view, admin, flash }: { orgName: string
             {admin ? (
               <Link href="/onboarding" className={buttonVariants({ size: "lg" })}>Set up managed storage</Link>
             ) : (
-              <p className="text-sm text-muted-foreground">Ask a workspace admin to connect repositories.</p>
+              <p className="text-sm text-muted-foreground">Ask a workspace admin to set up the repository.</p>
             )}
           </CardContent>
         </Card>
@@ -91,7 +91,7 @@ export function DashboardView({ orgName, view, admin, flash }: { orgName: string
           <Card>
             <CardHeader>
               <CardTitle>Managed storage</CardTitle>
-              <CardDescription>Repositories stored and served by GitFacet.</CardDescription>
+              <CardDescription>Your repository, stored and served by GitFacet.</CardDescription>
             </CardHeader>
             <CardContent>
               <ul className="divide-y rounded-lg border">

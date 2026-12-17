@@ -112,7 +112,7 @@ export function SignInForm({ providers }: { providers: SocialProviders }) {
   return (
     <AuthShell
       title="Sign in to GitFacet"
-      subtitle="Welcome back. Sign in to reach your team's repositories."
+      subtitle="Welcome back. Sign in to reach your team's repository."
       footer={
         <>
           {invited ? "New to GitFacet?" : "No access yet?"}{" "}

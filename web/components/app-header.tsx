@@ -17,7 +17,7 @@ export async function AppHeader() {
           GitFacet
         </Link>
         <Link href="/" className="text-muted-foreground hover:text-foreground">
-          Repositories
+          Repository
         </Link>
         <Link href="/integrations" className="text-muted-foreground hover:text-foreground">
           Integrations

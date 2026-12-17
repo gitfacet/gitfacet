@@ -60,7 +60,7 @@ export default async function OnboardingPage({ searchParams }: { searchParams: P
     <main className="mx-auto w-full max-w-3xl space-y-8 px-4 py-8 sm:px-6 sm:py-12">
       <div className="space-y-1">
         <p className="text-sm text-muted-foreground">Getting started{orgName && ` · ${orgName}`}</p>
-        <h1 className="text-2xl font-semibold tracking-tight">Your repositories, filtered for everyone on your team</h1>
+        <h1 className="text-2xl font-semibold tracking-tight">Your repository, filtered for everyone on your team</h1>
       </div>
       <Stepper steps={steps} />
 
