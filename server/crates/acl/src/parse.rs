@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize};
 
 use crate::model::{
     Acl, HistoryOnGrant, IdentityKind, PermFile, PushMode, Role, Scope, UserEntry, ALL_GROUP,
@@ -117,7 +117,7 @@ pub fn is_directory_path(path: &str) -> bool {
 
 /// Legacy `.org/users.yaml` (version 2): people only.
 fn parse_users(text: &str, errors: &mut Vec<String>) -> Option<BTreeMap<String, UserEntry>> {
-    let raw = match serde_yaml::from_str::<RawUsers>(text) {
+    let raw = match from_str_strict::<RawUsers>(text) {
         Ok(r) => r,
         Err(e) => {
             errors.push(format!("{USERS_PATH}: {e}"));
@@ -146,7 +146,7 @@ fn parse_users(text: &str, errors: &mut Vec<String>) -> Option<BTreeMap<String, 
 
 /// `.org/identities.yaml` (version 3): people and service accounts.
 fn parse_identities(text: &str, errors: &mut Vec<String>) -> Option<BTreeMap<String, UserEntry>> {
-    let raw = match serde_yaml::from_str::<RawIdentities>(text) {
+    let raw = match from_str_strict::<RawIdentities>(text) {
         Ok(r) => r,
         Err(e) => {
             errors.push(format!("{IDENTITIES_PATH}: {e}"));
@@ -265,6 +265,13 @@ fn yes() -> bool {
     true
 }
 
+/// Deserialize YAML only after the value tree has rejected duplicate mapping keys at every
+/// nesting level. Serde's typed `BTreeMap` visitor otherwise keeps the last value for a duplicate.
+fn from_str_strict<T: DeserializeOwned>(text: &str) -> Result<T, yaml_serde::Error> {
+    let _: yaml_serde::Value = yaml_serde::from_str(text)?;
+    yaml_serde::from_str(text)
+}
+
 /// Parsing or validation errors, one per problem found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AclErrors(pub Vec<String>);
@@ -308,7 +315,7 @@ fn scope(
 /// Parses a `.permissions` file (without verifying that referenced groups exist).
 pub fn parse_permissions(path: &str, text: &str) -> Result<PermFile, AclErrors> {
     let raw: RawPerm =
-        serde_yaml::from_str(text).map_err(|e| AclErrors(vec![format!("{path}: {e}")]))?;
+        from_str_strict(text).map_err(|e| AclErrors(vec![format!("{path}: {e}")]))?;
     let mut errors = Vec::new();
     if raw.version != 1 && raw.version != 2 {
         errors.push(format!("{path}: invalid version ({})", raw.version));
@@ -388,7 +395,7 @@ impl Acl {
                     // @all is built-in: a legacy all.yaml is ignored (never a restriction).
                     continue;
                 }
-                match serde_yaml::from_str::<RawGroup>(text) {
+                match from_str_strict::<RawGroup>(text) {
                     Ok(g) => {
                         acl.groups.insert(
                             name.to_string(),
@@ -502,5 +509,37 @@ impl Acl {
         } else {
             Err(AclErrors(errors))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_yaml_keys_are_rejected_with_a_parse_error() {
+        let error = parse_permissions(
+            ".permissions",
+            "version: 2\nversion: 2\ngrants:\n  alice: admin\n",
+        )
+        .expect_err("duplicate keys must not be accepted");
+        assert!(error.to_string().contains("duplicate"), "{error}");
+
+        let error = parse_permissions(
+            ".permissions",
+            "version: 2\ngrants:\n  alice: read\n  alice: admin\n",
+        )
+        .expect_err("duplicate mapping keys must not be accepted");
+        assert!(error.to_string().contains("duplicate"), "{error}");
+
+        let error = Acl::from_files([
+            (
+                ".org/users.yaml",
+                "version: 2\nusers:\n  alice:\n    sub: one\n    sub: two\n",
+            ),
+            (".permissions", "version: 2\ngrants:\n  alice: admin\n"),
+        ])
+        .expect_err("duplicate nested keys must not be accepted");
+        assert!(error.to_string().contains("duplicate"), "{error}");
     }
 }

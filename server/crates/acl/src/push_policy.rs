@@ -16,8 +16,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_yaml::Value;
 use unicode_normalization::UnicodeNormalization;
+use yaml_serde::Value;
 
 use crate::compile::check as filter_path_ok;
 use crate::model::{Acl, Role, ALL_GROUP};
@@ -936,7 +936,7 @@ fn validate_change(
 
 /// True if a `.permissions` file mentions principal `needle` in `grants` (tolerant read).
 fn grants_mention(text: &str, needle: &str) -> bool {
-    let Ok(Value::Mapping(m)) = serde_yaml::from_str::<Value>(text) else {
+    let Ok(Value::Mapping(m)) = yaml_serde::from_str::<Value>(text) else {
         return false;
     };
     let mention = |g: Option<&Value>| match g {
@@ -963,7 +963,7 @@ fn yaml_map(text: &str) -> Result<Map, String> {
     if has_anchor_or_alias(text) {
         return Err("YAML anchors, aliases, and tags are not allowed".into());
     }
-    let v: Value = serde_yaml::from_str(text).map_err(|e| format!("invalid YAML: {e}"))?;
+    let v: Value = yaml_serde::from_str(text).map_err(|e| format!("invalid YAML: {e}"))?;
     let Value::Mapping(m) = v else {
         return Err("file must be a YAML mapping (keys and values)".into());
     };
@@ -1124,7 +1124,7 @@ fn validate_permissions(map: &Map, groups: &BTreeSet<String>, root: bool) -> Res
 }
 
 fn yaml_scalar(v: &Value) -> String {
-    serde_yaml::to_string(v)
+    yaml_serde::to_string(v)
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
 }
@@ -2272,6 +2272,14 @@ mod tests {
             "grants must be a mapping (write grants: {} to grant none)"
         );
         assert_eq!(
+            msg("version: 2\ngrants: &grants\n  alice: admin\n"),
+            "YAML anchors, aliases, and tags are not allowed"
+        );
+        assert_eq!(
+            msg("version: 2\ngrants:\n  alice: *grants\n"),
+            "YAML anchors, aliases, and tags are not allowed"
+        );
+        assert_eq!(
             msg("version: 2\ngrants:\n  Bob: read\n"),
             "invalid principal \"Bob\" (lowercase only)"
         );
@@ -2308,6 +2316,15 @@ mod tests {
             render_refusals(&r),
             vec!["git-acl: denied: dev/.permissions: format: permission file is 65537 bytes, limit 65536 bytes"]
         );
+        let exactly_at_limit = "version: 2\ninherit: true\ngrants:\n  alice: admin\n";
+        let mut at_limit = exactly_at_limit.to_string();
+        at_limit.push_str(&"#".repeat(MAX_RIGHTS_FILE_BYTES as usize - at_limit.len()));
+        assert_eq!(at_limit.len(), MAX_RIGHTS_FILE_BYTES as usize);
+        let at_limit_refusals = check_push(
+            &ctx,
+            &[commit(vec![modify_text("dev/.permissions", &at_limit)])],
+        );
+        assert!(at_limit_refusals.is_empty(), "{at_limit_refusals:?}");
         // M13: non-admin, broken YAML: unauthorized only.
         assert_eq!(
             check(
@@ -2327,6 +2344,19 @@ mod tests {
                 )])]
             ),
             one("rh/direction/.permissions", Unauthorized)
+        );
+    }
+
+    #[test]
+    fn yaml_scalar_uses_canonical_yaml_serialization() {
+        assert_eq!(yaml_scalar(&Value::String("read".into())), "read");
+        assert_eq!(yaml_scalar(&Value::Bool(true)), "true");
+        assert_eq!(
+            yaml_scalar(&Value::Sequence(vec![
+                Value::String("read".into()),
+                Value::String("write".into()),
+            ])),
+            "- read\n- write"
         );
     }
 
