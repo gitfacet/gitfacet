@@ -4,7 +4,7 @@ This page is GitFacet Cloud's answer to each entry of [hard-problems.md](hard-pr
 For every entry it states what the service holds, what it refuses, and what it does not offer.
 It says what, not how.
 
-GitFacet Cloud is a hosted Git server: there is no server to install or operate. A workspace, below, is one customer organisation on GitFacet Cloud. Each repository belongs to one workspace and lives on GitFacet.
+GitFacet Cloud is a hosted Git server: there is no server to install or operate. A workspace, below, is one customer organisation on GitFacet Cloud; it comes with its own private repository, which lives on GitFacet. This page describes the repositories GitFacet hosts.
 
 ## Status legend
 
@@ -45,7 +45,7 @@ The points below matter most before you adopt.
 2. **History must stay linear.** Merge commits are refused at push ([P-04](hard-problems.md#p-04--merge-commits)).
 3. **Commit messages are not rewritten.** A commit that changes a file you can read shows its full original message, even if the same commit also touched hidden folders. Pushes refuse such commits, but commits whose folders got different readers later keep their message ([P-02](hard-problems.md#p-02--commit-messages-and-metadata-cross-folder-boundaries)).
 4. **Revoking access does not erase what was already cloned.** It stops what is served next ([P-30](hard-problems.md#p-30--a-revoke-must-take-effect-before-the-next-read), [P-32](hard-problems.md#p-32--users-and-agents-must-survive-a-rewritten-history)).
-5. **History from another repository is not brought in.** A push must extend your workspace repository's own linear history, so existing code comes in as new commits, without its earlier history ([P-04](hard-problems.md#p-04--merge-commits), [P-49](hard-problems.md#p-49--adopting-on-an-existing-repository)).
+5. **An existing repository does not come in as it is.** A push must extend your workspace repository's own history in a straight line: a history with no common ancestor, or one that contains a merge, is refused. Existing code comes in as commits on top of that history ([P-04](hard-problems.md#p-04--merge-commits), [P-49](hard-problems.md#p-49--adopting-on-an-existing-repository)).
 6. **A person who may write in a folder can learn whether a hidden name exists in that folder**, because writing to that name is refused ([P-14](hard-problems.md#p-14--refusals-and-timing-tell-what-exists), [P-21](hard-problems.md#p-21--paths-that-collide-with-hidden-paths)).
 7. **No large-file storage, no review flow, no read log offered to you** ([P-47](hard-problems.md#p-47--large-files-stored-outside-git), [P-46](hard-problems.md#p-46--review-ci-and-search-for-people-who-see-only-a-facet), [P-45](hard-problems.md#p-45--audit-authorship-and-the-hosts-own-access-paths)).
 8. **GitFacet hosts the whole repository.** The service, and so its operator, holds every folder and its history, with read and write access to all of it ([P-48](hard-problems.md#p-48--the-gateways-own-access)).
@@ -180,7 +180,7 @@ See [family F](hard-problems.md#f-operations).
 | [P-42 · Rebuilding from the source](hard-problems.md#p-42--rebuilding-from-the-source) | Guaranteed | Repository content and rules are read from the stored repository: after a restart or a loss of its working data, the service rebuilds its copies from it, and the facets' commit identifiers are unchanged. Upgrades are covered in P-44. Accounts, workspaces and access credentials are kept in the service's own database. |
 | [P-43 · Maintenance under live traffic](hard-problems.md#p-43--maintenance-under-live-traffic) | Guaranteed | Routine maintenance runs while clones and pushes continue, without making them fail and without changing any commit identifier. |
 | [P-44 · Upgrades](hard-problems.md#p-44--upgrades) | Partial | The service refuses to start if its protections are not in place, and component versions are fixed and tested before release. Commit identifiers staying the same across an upgrade of the filtering engine are not covered by a guarantee today. |
-| [P-45 · Audit, authorship and the host's own access paths](hard-problems.md#p-45--audit-authorship-and-the-hosts-own-access-paths) | Partial | The service records each push and each refusal with the pusher's identity and the outcome, without paths or contents. It does not verify commit authors or signatures and does not offer you a log of reads. The repository is written only through GitFacet: pushes and changes made in the app are checked, and GitFacet writes the first commit, with the first rule files, when it creates the repository. |
+| [P-45 · Audit, authorship and the host's own access paths](hard-problems.md#p-45--audit-authorship-and-the-hosts-own-access-paths) | Partial | The service records each push and each refusal with the pusher's identity and the outcome, without paths or contents. It does not verify commit authors or signatures and does not offer you a log of reads. You write to the repository only through GitFacet: pushes and changes made in the app are checked, and GitFacet writes the first commit, with the first rule files, when it creates the repository. |
 
 ## G. Around the repository
 
@@ -192,12 +192,12 @@ See [family G](hard-problems.md#g-around-the-repository).
 |---|---|---|
 | [P-46 · Review, CI and search for people who see only a facet](hard-problems.md#p-46--review-ci-and-search-for-people-who-see-only-a-facet) | Not yet | There is no review or approval flow inside GitFacet. CI jobs and agents can clone and push their own facet as service accounts, and the assistant connector can search what the caller may read. |
 | [P-47 · Large files stored outside Git](hard-problems.md#p-47--large-files-stored-outside-git) | Refused | Large-file storage requests get "not found"; pointer files are handled as ordinary files. Pushes and files above a fixed size are refused. |
-| [P-48 · The gateway's own access](hard-problems.md#p-48--the-gateways-own-access) | Partial | GitFacet hosts each repository, so the service holds all of it. Its access to one repository is used only for that repository, and is never handed to users or written to logs. The operator of GitFacet Cloud therefore holds the whole repository. |
-| [P-49 · Adopting on an existing repository](hard-problems.md#p-49--adopting-on-an-existing-repository) | Guaranteed | Facets start at the first commit that carries valid rules: history from before adoption is not served to anyone through GitFacet. A workspace repository starts with such a commit, and history from another repository is not brought in. Copies of your code made before it came to GitFacet, and secrets already in them, remain your responsibility. |
+| [P-48 · The gateway's own access](hard-problems.md#p-48--the-gateways-own-access) | Partial | GitFacet hosts each repository and holds all of it. Its access to one repository is used only for that repository, and is never handed to users or written to logs. The operator of GitFacet Cloud can therefore read and write the whole repository. |
+| [P-49 · Adopting on an existing repository](hard-problems.md#p-49--adopting-on-an-existing-repository) | Guaranteed | A workspace repository starts with a commit that carries valid rules, so none of its history predates the rules. Whatever you push on top of it, old code included, is served under the current rules like any other commit. Copies of your code made before it came to GitFacet, and secrets already in them, remain your responsibility. |
 
 ## What stays with you
 
-Your repo, your code. GitFacet hosts it as a standard Git repository, with its permission files. Anyone who may read every folder can clone the default branch with plain Git and push that clone to GitHub, GitLab or any other Git server, whenever they want.
+Your repo, your code. GitFacet hosts it as a standard Git repository, with its permission files. To export it, anyone who may read every folder clones the default branch with plain Git and pushes it to GitHub, GitLab or any other Git server, whenever you want. The clone carries the history that person may read ([P-01](hard-problems.md#p-01--visibility-is-a-property-of-the-whole-history-not-of-the-current-tree), [P-38](hard-problems.md#p-38--histories-and-rule-histories-keep-growing)).
 
 GitFacet Cloud answers for what it serves and what it writes. These points remain yours:
 

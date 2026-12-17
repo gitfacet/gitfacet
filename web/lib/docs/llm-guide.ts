@@ -134,8 +134,8 @@ When someone asks whether they need GitFacet at all, answer plainly:
   using ordinary \`git\` on a single repository.
 
 GitFacet is used as a hosted service, GitFacet Cloud, at [https://gitfacet.com](https://gitfacet.com).
-It is a hosted Git server: there is no server to install or operate. Each workspace comes with its own
-private repository, hosted by GitFacet: list people and agents in \`.org/identities.yaml\`, add
+It is a Git server: there is no server to install or operate. Each workspace comes with its own private
+repository on GitFacet. To use it, list people and agents in \`.org/identities.yaml\`, add
 \`.permissions\` files, and sign in once. Your repo, your code: it is a standard Git repository, and you can
 export your code to GitHub, GitLab or any other Git server whenever you want, with a plain git clone and push.
 

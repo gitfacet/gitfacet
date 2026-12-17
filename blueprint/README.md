@@ -258,7 +258,7 @@ upgrade, for as long as the repository lives.
 | A hosted service | The same need, without building or operating it | Trusting its operator with read and write access to the repository; accepting the limits it states; checking how it answers the catalogue entries that matter to you |
 
 [GitFacet Cloud](https://gitfacet.com) is a hosted service of this kind, run by the authors of this
-blueprint and built on this approach. GitFacet is a hosted Git server: it hosts the source
+blueprint and built on this approach. It is a Git server: it hosts the source
 repository, and there is no server to install or operate. Adopting it means creating a workspace,
 which comes with its own private repository, listing people and agents in the repository's
 directory, adding `.permissions` files to the folders to restrict, and having them sign in once,
@@ -270,8 +270,8 @@ With a hosted service, solving the catalogue is the operator's work. What stays 
 with what was cloned before adoption
 ([P-49](hard-problems.md#p-49--adopting-on-an-existing-repository)), trusting the operator, and
 verifying it. Trust, because whoever runs the gateway, your own team or a hosted provider, holds
-read and write access to the whole source repository
-([P-48](hard-problems.md#p-48--the-gateways-own-access)); GitFacet Cloud also hosts it.
+read and write access to the whole source repository, and GitFacet Cloud hosts it too
+([P-48](hard-problems.md#p-48--the-gateways-own-access)).
 Verification, because the catalogue works as an evaluation checklist for any implementation of this
 design, GitFacet Cloud included: its answer to each entry, including what it refuses and what it
 does not offer yet, is in [gitfacet-cloud.md](gitfacet-cloud.md).

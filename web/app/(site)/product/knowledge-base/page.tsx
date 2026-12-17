@@ -127,7 +127,7 @@ export default function KnowledgeBasePage() {
 
       <ClosingCta
         title="Merge your handbooks back into one."
-        text="Put your handbooks in one GitFacet repository, add .permissions files to the confidential folders, and keep one history."
+        text="Put your handbooks in one GitFacet repository, add .permissions files to the confidential folders, and keep a single history from there."
       />
     </>
   );
