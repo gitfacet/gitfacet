@@ -69,13 +69,13 @@ impl FreshnessGate {
                 requires_rebuild: false,
             });
         }
-        if let Some(revoked_at) = self
+        let revoked_at = self
             .branch_fences
             .read()
             .expect("fence lock")
             .get(&(request.key.clone(), request.branch.clone()))
-            .copied()
-        {
+            .copied();
+        if let Some(revoked_at) = revoked_at {
             let current = refs::ref_oid(main_repo, &format!("refs/heads/{}", request.branch))?;
             if current == Some(revoked_at) || Some(request.remote_head) != current {
                 return Ok(FreshnessDecision::NeverServe {

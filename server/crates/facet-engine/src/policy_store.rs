@@ -244,11 +244,14 @@ impl NativePolicyStore {
             result
         } else {
             loop {
+                let notified = flight.done.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if let Some(result) = flight.result.lock().await.clone() {
                     result.map_err(anyhow::Error::msg)?;
                     return self.main_repository(s);
                 }
-                flight.done.notified().await;
+                notified.await;
             }
         }
     }

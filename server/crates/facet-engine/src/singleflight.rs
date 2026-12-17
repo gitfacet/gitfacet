@@ -111,10 +111,13 @@ impl Singleflight {
             result
         } else {
             loop {
+                let notified = flight.done.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if let Some(result) = flight.result.lock().await.clone() {
                     return result;
                 }
-                flight.done.notified().await;
+                notified.await;
             }
         }
     }

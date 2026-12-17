@@ -709,3 +709,94 @@ async fn facet_engine_fanout_is_selective_and_fences_failures() {
     assert_eq!(engine.health().await.unwrap().fenced_facets, 1);
     std::fs::rename(facets_backup, fixture.facets.path()).unwrap();
 }
+
+#[test]
+fn branch_fence_clears_without_deadlock_when_upstream_advances() {
+    let fixture = Fixture::new();
+    std::fs::create_dir_all(fixture.work.join("visible")).unwrap();
+    std::fs::write(fixture.work.join("visible/file"), b"one").unwrap();
+    let first = fixture.commit("first");
+    let periods = periods(&["visible/"], &[]);
+    let key = key(&periods);
+    project_request(
+        &fixture,
+        first,
+        periods.clone(),
+        ProjectionMode::Rebuild,
+        None,
+    );
+
+    let gate = FreshnessGate::new();
+    gate.arm_branch_fence(&key, "main", first);
+    assert_eq!(gate.fenced_facets(), 1);
+
+    std::fs::write(fixture.work.join("visible/file"), b"two").unwrap();
+    let second = fixture.commit("second");
+    let decision = gate
+        .check(
+            fixture.main.path(),
+            fixture.facets.path(),
+            &FreshnessRequest {
+                key,
+                branch: "main".into(),
+                remote_head: second,
+                periods,
+                identity_binding_version: 0,
+                allow_content_lag: false,
+            },
+            &EngineConfig::default(),
+        )
+        .unwrap();
+    assert!(matches!(decision, FreshnessDecision::UpdateFirst { .. }));
+    assert_eq!(gate.fenced_facets(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_project_facet_and_fanout_serialize_without_conflict() {
+    let fixture = Fixture::new();
+    std::fs::create_dir_all(fixture.work.join("visible")).unwrap();
+    std::fs::write(fixture.work.join("visible/file"), b"one").unwrap();
+    let head = fixture.commit("head");
+    let periods = periods(&["visible/"], &[]);
+    let key = key(&periods);
+    let engine = FacetEngine::new(EngineConfig {
+        cache_root: fixture.dir.path().to_path_buf(),
+        ..EngineConfig::default()
+    });
+    engine
+        .project_facet(ProjectRequest {
+            key: key.clone(),
+            branch: "main".into(),
+            target_head: head,
+            periods: periods.clone(),
+            checkpoint: None,
+            mode: ProjectionMode::Rebuild,
+        })
+        .await
+        .unwrap();
+
+    std::fs::write(fixture.work.join("visible/file"), b"two").unwrap();
+    let newer = fixture.commit("newer");
+    let (proj, fan) = tokio::join!(
+        engine.project_facet(ProjectRequest {
+            key: key.clone(),
+            branch: "main".into(),
+            target_head: newer,
+            periods,
+            checkpoint: None,
+            mode: ProjectionMode::Incremental,
+        }),
+        engine.publish_push_and_fanout(FanoutRequest {
+            upstream_head: newer,
+            targets: vec![FanoutTarget {
+                key,
+                branch: "main".into(),
+            }],
+        }),
+    );
+    let proj = proj.unwrap();
+    let fan = fan.unwrap();
+    assert_eq!(proj.upstream_tip, newer);
+    assert!(fan.failed.is_empty());
+    assert_eq!(fan.updated, 1);
+}

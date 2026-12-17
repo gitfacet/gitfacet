@@ -367,6 +367,33 @@ impl gitacl_core::FacetStore for FacetEngine {
             this.flights
                 .run(key, move || async move {
                     let _writer = writer_lock.lock().await;
+                    if request.mode == ProjectionMode::Incremental {
+                        let current_upstream = refs::ref_oid(
+                            facets.path(),
+                            &refs::upstream_ref(&request.key.filter_hash, &request.branch),
+                        )?;
+                        let current_periods = refs::ref_oid(
+                            facets.path(),
+                            &refs::periods_ref(&request.key.filter_hash),
+                        )?;
+                        if current_upstream == Some(request.target_head)
+                            && current_periods.is_some()
+                        {
+                            let facet_tip = refs::ref_oid(
+                                facets.path(),
+                                &refs::branch_ref(&request.key.filter_hash, &request.branch),
+                            )?;
+                            return Ok(ProjectOutcome {
+                                facet_tip,
+                                upstream_tip: request.target_head,
+                                changed: false,
+                                rebuilt: false,
+                                is_empty: facet_tip.is_none(),
+                                f2m: Vec::new(),
+                                m2f: Vec::new(),
+                            });
+                        }
+                    }
                     project::project_facet(&config, &main, &facets, request)
                 })
                 .await
@@ -425,7 +452,7 @@ impl gitacl_core::FacetStore for FacetEngine {
                     let registered = registered.clone();
                     let gate = gate.clone();
                     async move {
-                        let (main, facets) = this.repositories(&target.key.repo).await?;
+                        let (_main, facets) = this.repositories(&target.key.repo).await?;
                         let periods = registered
                             .lock()
                             .await
@@ -476,19 +503,16 @@ impl gitacl_core::FacetStore for FacetEngine {
                                 periods_hash: target.key.filter_hash,
                             },
                         );
-                        let result = project::project_facet(
-                            &this.config,
-                            &main,
-                            &facets,
-                            ProjectRequest {
+                        let result = this
+                            .project_facet(ProjectRequest {
                                 key: target.key.clone(),
                                 branch: target.branch.clone(),
                                 target_head: upstream_head,
                                 periods,
                                 checkpoint,
                                 mode: ProjectionMode::Incremental,
-                            },
-                        );
+                            })
+                            .await;
                         match result {
                             Ok(_) => {
                                 gate.clear_branch_fence(&target.key, &target.branch);
