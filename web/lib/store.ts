@@ -44,6 +44,14 @@ export type ServiceAccountKey = { machineId: string; workspaceId: string; repoId
 
 export type WorkspaceRow = { id: string; orgId: string; slug: string; name: string };
 
+export type ByoMigrationCandidate = {
+  repo: RepoRecord;
+  workspace: WorkspaceRow;
+  installationStatus: string | null;
+  serviceAccountCount: number;
+  existingManagedSlugs: string[];
+};
+
 export type NewInstallation = Omit<InstallationRow, "workspaceId" | "orgId" | "status" | "lastSyncedAt" | "lastSyncError"> & {
   installedByUserId: string;
   installedByGithubId: number;
@@ -102,6 +110,16 @@ export interface Store {
   listWorkspaceRepos(workspaceId: string): Promise<RepoRecord[]>;
   getRepo(id: string): Promise<RepoRecord | null>;
   getManagedRepo(workspaceId: string, repoSlug: string): Promise<RepoRecord | null>;
+  listByoRepos(filter?: { workspaceSlug?: string; githubRepo?: string }): Promise<ByoMigrationCandidate[]>;
+  promoteByoRepoToManaged(input: {
+    repoId: string;
+    repoSlug: string;
+    storageOrg: string;
+    storageInstallationId: number;
+    storageRepoName: string;
+    storageRepoId: number;
+    defaultBranch: string;
+  }): Promise<RepoRecord | null>;
   createManagedRepoPlaceholder(input: { workspaceId: string; repoSlug: string; storageOrg: string; storageInstallationId: number; storageRepoName: string; defaultBranch?: string }): Promise<RepoRecord>;
   markManagedRepoProvisioning(id: string): Promise<RepoRecord | null>;
   markManagedRepoReady(id: string, input: { storageRepoId: number; defaultBranch: string }): Promise<RepoRecord | null>;

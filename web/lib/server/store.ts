@@ -7,6 +7,7 @@ import type {
   WorkspaceRow,
   StorageProvider,
   ProvisioningState,
+  ByoMigrationCandidate,
 } from "@/lib/store";
 import type { RepoRow } from "@/lib/repo-token";
 import type { ClientSecretInfo } from "@/lib/client-credentials";
@@ -344,6 +345,68 @@ function makeStore(db: Queryable, inTx: boolean): Store {
       const [r] = await q(
         `SELECT ${repoCols} FROM workspace_repos WHERE workspace_id = $1 AND repo_slug = $2 AND storage_provider = 'managed_github'`,
         [workspaceId, repoSlug.toLowerCase()],
+      );
+      return r ? toRepo(r) : null;
+    },
+    async listByoRepos(filter = {}) {
+      const conditions = ["r.storage_provider = 'byo_github'"];
+      const params: unknown[] = [];
+      if (filter.workspaceSlug != null) {
+        params.push(filter.workspaceSlug.toLowerCase());
+        conditions.push(`lower(w.slug) = $${params.length}`);
+      }
+      if (filter.githubRepo != null) {
+        params.push(filter.githubRepo.toLowerCase());
+        conditions.push(`lower(r.github_repo) = $${params.length}`);
+      }
+      const rows = await q(
+        `SELECT ${repoCols}, w.id AS workspace_id_for_candidate, w.org_id, w.slug, w.name,
+                i.status AS installation_status,
+                (SELECT count(*)::int FROM workspace_service_accounts sa WHERE sa.repo_id = r.id) AS service_account_count,
+                COALESCE((SELECT array_agg(m.repo_slug ORDER BY m.repo_slug)
+                            FROM workspace_repos m
+                           WHERE m.workspace_id = r.workspace_id
+                             AND m.storage_provider = 'managed_github'
+                             AND m.repo_slug IS NOT NULL), ARRAY[]::text[]) AS existing_managed_slugs
+           FROM workspace_repos r
+           JOIN workspaces w ON w.id = r.workspace_id
+           LEFT JOIN github_installations i
+             ON i.installation_id = r.github_app_installation_id
+            AND i.workspace_id = r.workspace_id
+          WHERE ${conditions.join(" AND ")}
+          ORDER BY w.slug, r.github_repo`,
+        params,
+      );
+      return rows.map((row) => ({
+        repo: toRepo(row),
+        workspace: toWs(row),
+        installationStatus: row.installation_status == null ? null : String(row.installation_status),
+        serviceAccountCount: Number(row.service_account_count ?? 0),
+        existingManagedSlugs: Array.isArray(row.existing_managed_slugs)
+          ? (row.existing_managed_slugs as unknown[]).map(String)
+          : [],
+      } satisfies ByoMigrationCandidate));
+    },
+    async promoteByoRepoToManaged(input) {
+      const [r] = await q(
+        `UPDATE workspace_repos
+            SET storage_provider = 'managed_github',
+                github_app_installation_id = NULL,
+                private = true,
+                repo_slug = $2,
+                storage_org = $3,
+                storage_installation_id = $4,
+                storage_repo_name = $5,
+                storage_repo_id = $6,
+                github_repo = $3 || '/' || $5,
+                github_repo_id = $6,
+                default_branch = $7,
+                provisioning_state = 'ready',
+                provisioning_error = NULL,
+                updated_at = now()
+          WHERE id = $1 AND storage_provider = 'byo_github'
+        RETURNING ${repoCols}`,
+        [input.repoId, input.repoSlug.toLowerCase(), input.storageOrg.toLowerCase(), input.storageInstallationId, input.storageRepoName, input.storageRepoId, input.defaultBranch],
       );
       return r ? toRepo(r) : null;
     },

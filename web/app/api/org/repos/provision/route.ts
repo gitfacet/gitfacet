@@ -15,7 +15,7 @@ export const dynamic = "force-dynamic";
 export async function POST(req: Request): Promise<Response> {
   const origin = publicOrigin(req);
   let config: ReturnType<typeof storageConfig>;
-  let storage: ReturnType<typeof storageClient>;
+  let storage: Parameters<typeof handleProvisionRepoRequest>[1]["storage"];
   try {
     config = storageConfig();
     storage =
