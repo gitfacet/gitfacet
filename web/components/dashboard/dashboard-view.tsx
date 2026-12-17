@@ -73,7 +73,7 @@ export function DashboardView({ orgName, view, admin, flash }: { orgName: string
           <CardContent className="flex flex-col items-center gap-4 py-10 text-center">
             <FolderGit2 className="size-10 text-muted-foreground" />
             <div className="max-w-md space-y-1">
-              <p className="font-medium">No repository connected</p>
+              <p className="font-medium">No repository yet</p>
               <p className="text-sm text-muted-foreground">
                 Create a managed repository to get started. Optional GitHub connections can be added later from Workspace settings.
               </p>
