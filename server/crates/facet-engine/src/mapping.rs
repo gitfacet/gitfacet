@@ -121,9 +121,61 @@ pub fn enumerate(repo_path: &Path, root: Oid) -> Result<Vec<(Oid, Oid)>, EngineE
     out.sort_by_key(|x| x.0);
     Ok(out)
 }
-pub fn validate(repo: &Path, root: Oid) -> Result<(), EngineError> {
-    let _ = enumerate(repo, root)?;
+fn validate_tree_with_repo(
+    r: &gix::Repository,
+    tree: &gix::ObjectId,
+    prefix: &str,
+    valid_blobs: &mut std::collections::HashSet<gix::ObjectId>,
+) -> Result<(), EngineError> {
+    let t = r
+        .find_tree(*tree)
+        .map_err(|_| EngineError::CorruptMetadata)?;
+    for e in t
+        .decode()
+        .map_err(|_| EngineError::CorruptMetadata)?
+        .entries
+    {
+        let name = e.filename.as_bytes();
+        if prefix.is_empty() {
+            if !valid_fanout(name) || !e.mode.is_tree() {
+                return Err(EngineError::CorruptMetadata);
+            }
+            validate_tree_with_repo(
+                r,
+                &e.oid.to_owned(),
+                &String::from_utf8_lossy(name),
+                valid_blobs,
+            )?;
+        } else {
+            if !valid_leaf(name) || !e.mode.is_blob() {
+                return Err(EngineError::CorruptMetadata);
+            }
+            let leaf_oid = e.oid.to_owned();
+            if valid_blobs.contains(&leaf_oid) {
+                continue;
+            }
+            let blob = r
+                .find_blob(leaf_oid)
+                .map_err(|_| EngineError::CorruptMetadata)?;
+            if blob.data.len() != 20 {
+                return Err(EngineError::CorruptMetadata);
+            }
+            valid_blobs.insert(leaf_oid);
+        }
+    }
     Ok(())
+}
+pub fn validate_with_repo(
+    repo: &gix::Repository,
+    root: Oid,
+    valid_blobs: &mut std::collections::HashSet<gix::ObjectId>,
+) -> Result<(), EngineError> {
+    validate_tree_with_repo(repo, &gix_oid(root), "", valid_blobs)
+}
+pub fn validate(repo_path: &Path, root: Oid) -> Result<(), EngineError> {
+    let r = repo(repo_path)?;
+    let mut valid_blobs = std::collections::HashSet::new();
+    validate_with_repo(&r, root, &mut valid_blobs)
 }
 
 fn tree_entries(
@@ -162,7 +214,7 @@ pub fn stage_mapping_updates(
     updates: &[(Oid, Oid)],
 ) -> Result<Oid, EngineError> {
     let r = repo(repo_path)?;
-    let mut buckets: BTreeMap<String, Vec<gix::objs::tree::Entry>> = BTreeMap::new();
+    let mut buckets: BTreeMap<String, HashMap<Vec<u8>, gix::ObjectId>> = BTreeMap::new();
     let mut bucket_ids: BTreeMap<String, gix::ObjectId> = BTreeMap::new();
     if let Some(root) = existing {
         let rt = r
@@ -196,24 +248,31 @@ pub fn stage_mapping_updates(
             ),
         };
         if !buckets.contains_key(&fan) {
-            let existing_entries = bucket_ids
-                .get(&fan)
-                .copied()
-                .map(|id| tree_entries(&r, id))
-                .transpose()?;
-            buckets.insert(fan.clone(), existing_entries.unwrap_or_default());
+            let mut existing_entries = HashMap::new();
+            if let Some(&id) = bucket_ids.get(&fan) {
+                for e in tree_entries(&r, id)? {
+                    existing_entries.insert(e.filename.to_vec(), e.oid);
+                }
+            }
+            buckets.insert(fan.clone(), existing_entries);
         }
         let entries = buckets.get_mut(&fan).expect("bucket inserted above");
-        entries.retain(|e| e.filename.as_bytes() != leaf.as_bytes());
-        entries.push(entry(&leaf, 0o100644, blob));
-        entries.sort();
+        entries.insert(leaf.into_bytes(), blob);
         touched.insert(fan);
     }
     for fan in touched {
-        let entries = buckets.remove(&fan).unwrap_or_default();
-        if entries.is_empty() {
+        let map = buckets.remove(&fan).unwrap_or_default();
+        if map.is_empty() {
             bucket_ids.remove(&fan);
         } else {
+            let entries = map
+                .into_iter()
+                .map(|(name, id)| gix::objs::tree::Entry {
+                    mode: gix::objs::tree::EntryMode::try_from(0o100644).unwrap(),
+                    filename: gix::bstr::BString::from(name),
+                    oid: id,
+                })
+                .collect();
             bucket_ids.insert(fan, write_tree(&r, entries)?);
         }
     }

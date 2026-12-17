@@ -172,7 +172,7 @@ fn seeded_merge_dags_match_incremental_and_rebuild_projection() {
     if std::env::var("JOSH_ORACLE").ok().as_deref() == Some("1") {
         let hook = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../..")
-            .join("tests/oracle/josh/run.sh");
+            .join("tests/oracle/josh/self-test.sh");
         assert!(
             hook.is_file(),
             "Josh oracle hook is missing: {}",

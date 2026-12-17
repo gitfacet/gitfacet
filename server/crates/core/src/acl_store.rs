@@ -41,7 +41,7 @@ pub const MAX_RIGHTS_LOG: usize = 5000;
 pub const CHAIN_PAGE: usize = 2000;
 /// Maximum commits walked to verify linearity of a new head (excluding segments already
 /// verified for an earlier head). Beyond this, an unreached boundary returns 503.
-pub const MAX_CHAIN_WALK: usize = 200_000;
+pub const MAX_CHAIN_WALK: usize = 250_000;
 /// Commits read per query when searching for exact renames on a branch tip.
 pub const RENAMES_PAGE: usize = 500;
 

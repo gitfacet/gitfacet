@@ -242,100 +242,107 @@ pub fn scan_and_validate_namespaces(
     let out = crate::git_command()
         .arg("--git-dir")
         .arg(facets_repo)
-        .args(["for-each-ref", "--format=%(refname)", "refs/facets-meta"])
+        .args([
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/facets-meta",
+            "refs/namespaces/facets/refs/namespaces",
+        ])
         .output()
         .map_err(|_| EngineError::Internal)?;
     if !out.status.success() {
         return Err(EngineError::Internal);
     }
+    let main_gix = gix::open(main_repo).map_err(|_| EngineError::Internal)?;
+    let facets_gix = gix::open(facets_repo).map_err(|_| EngineError::Internal)?;
+    let mut ref_map = std::collections::BTreeMap::new();
+    let mut meta_hashes = std::collections::BTreeSet::new();
+    let mut namespace_refs = Vec::new();
     let mut bad = std::collections::BTreeSet::new();
+
     for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let Some(hash) = line
+        let mut fields = line.split_whitespace();
+        let Some(name) = fields.next() else { continue };
+        let Some(oid_hex) = fields.next() else {
+            return Err(EngineError::CorruptMetadata);
+        };
+        let oid = Oid::from_hex(oid_hex).map_err(|_| EngineError::CorruptMetadata)?;
+        if let Some(hash) = name
             .strip_prefix("refs/facets-meta/")
             .and_then(|s| s.split('/').next())
-        else {
-            continue;
-        };
+        {
+            meta_hashes.insert(hash.to_string());
+        } else if name.starts_with("refs/namespaces/facets/refs/namespaces/") {
+            namespace_refs.push(name.to_string());
+        }
+        ref_map.insert(name.to_string(), oid);
+    }
+
+    let mut valid_blobs = std::collections::HashSet::new();
+    let mut valid_main_commits = std::collections::HashSet::new();
+
+    for hash in &meta_hashes {
         let Ok(h) = Sha256::from_hex(hash) else {
-            bad.insert(hash.to_string());
+            bad.insert(hash.clone());
             continue;
         };
         let periods_name = periods_ref(&h);
-        let periods_id = ref_oid(facets_repo, &periods_name)?;
-        let valid_periods = periods_id
+        let valid_periods = ref_map
+            .get(&periods_name)
             .and_then(|id| {
-                crate::git_command()
-                    .arg("--git-dir")
-                    .arg(facets_repo)
-                    .args(["cat-file", "blob", &id.to_hex()])
-                    .output()
+                facets_gix
+                    .find_blob(gix::ObjectId::from_bytes_or_panic(id.as_bytes()))
                     .ok()
             })
-            .is_some_and(|o| {
-                o.status.success()
-                    && periods_codec::decode_and_verify(&o.stdout, h, max_periods, max_rule_bytes)
-                        .is_ok()
+            .is_some_and(|blob| {
+                periods_codec::decode_and_verify(&blob.data, h, max_periods, max_rule_bytes).is_ok()
             });
         if !valid_periods {
-            bad.insert(hash.to_string());
+            bad.insert(hash.clone());
             continue;
         }
         for name in [f2m_ref(&h), m2f_ref(&h)] {
-            match ref_oid(facets_repo, &name)? {
-                Some(root) if mapping::validate(facets_repo, root).is_ok() => {}
+            match ref_map.get(&name).copied() {
+                Some(root)
+                    if mapping::validate_with_repo(&facets_gix, root, &mut valid_blobs).is_ok() => {
+                }
                 _ => {
-                    bad.insert(hash.to_string());
+                    bad.insert(hash.clone());
                 }
             }
         }
         let prefix = format!("refs/facets-meta/{hash}/upstream/");
-        let refs = crate::git_command()
-            .arg("--git-dir")
-            .arg(facets_repo)
-            .args(["for-each-ref", "--format=%(refname)", &prefix])
-            .output()
-            .map_err(|_| EngineError::Internal)?;
-        for rname in String::from_utf8_lossy(&refs.stdout).lines() {
-            if let Some(oid) = ref_oid(facets_repo, rname)? {
-                let ok = crate::git_command()
-                    .arg("--git-dir")
-                    .arg(main_repo)
-                    .args(["cat-file", "-e", &format!("{}^{{commit}}", oid.to_hex())])
-                    .status()
-                    .map_err(|_| EngineError::Internal)?
-                    .success();
-                if !ok {
-                    bad.insert(hash.to_string());
+        for (rname, &oid) in ref_map.range(prefix.clone()..) {
+            if !rname.starts_with(&prefix) {
+                break;
+            }
+            if !valid_main_commits.contains(&oid) {
+                let ok = main_gix
+                    .find_commit(gix::ObjectId::from_bytes_or_panic(oid.as_bytes()))
+                    .is_ok();
+                if ok {
+                    valid_main_commits.insert(oid);
+                } else {
+                    bad.insert(hash.clone());
                 }
-            } else {
-                bad.insert(hash.to_string());
             }
         }
     }
-    let branches = crate::git_command()
-        .arg("--git-dir")
-        .arg(facets_repo)
-        .args([
-            "for-each-ref",
-            "--format=%(refname)",
-            "refs/namespaces/facets/refs/namespaces",
-        ])
-        .output()
-        .map_err(|_| EngineError::Internal)?;
-    for rname in String::from_utf8_lossy(&branches.stdout).lines() {
+
+    for rname in namespace_refs {
         let Some(rest) = rname.strip_prefix("refs/namespaces/facets/refs/namespaces/") else {
             continue;
         };
         if let Some(hash) = rest.split('/').next() {
             if !bad.contains(hash) {
                 if let Ok(h) = Sha256::from_hex(hash) {
-                    if ref_oid(facets_repo, &periods_ref(&h))?.is_none() {
+                    if !ref_map.contains_key(&periods_ref(&h)) {
                         bad.insert(hash.to_string());
                     } else if let Some(branch) = rest
                         .strip_prefix(hash)
                         .and_then(|value| value.strip_prefix("/refs/heads/"))
                     {
-                        if ref_oid(facets_repo, &upstream_ref(&h, branch))?.is_none() {
+                        if !ref_map.contains_key(&upstream_ref(&h, branch)) {
                             bad.insert(hash.to_string());
                         }
                     }
@@ -345,6 +352,7 @@ pub fn scan_and_validate_namespaces(
             }
         }
     }
+
     let bad: Vec<String> = bad.into_iter().collect();
     for value in &bad {
         if let Ok(hash) = Sha256::from_hex(value) {

@@ -78,6 +78,7 @@ type TreeKey = Vec<(gix::objs::tree::EntryMode, Vec<u8>, gix::ObjectId)>;
 pub(crate) struct TreeFilterCache {
     memo: Memo,
     verified_trees: HashSet<gix::ObjectId>,
+    verified_blobs: HashSet<gix::ObjectId>,
     written_trees: HashMap<TreeKey, Oid>,
 }
 
@@ -177,11 +178,15 @@ impl TreeFilterCache {
                     continue;
                 }
                 // Validate borrowed blobs against the authoritative store, even on passthrough.
-                if !entry.mode.is_commit() {
-                    main.find_header(entry.oid.to_owned())
-                        .map_err(|_| EngineError::CorruptMetadata)?;
+                let entry_id = entry.oid.to_owned();
+                if !entry.mode.is_commit()
+                    && self.verified_blobs.insert(entry_id)
+                    && main.find_header(entry_id).is_err()
+                {
+                    self.verified_blobs.remove(&entry_id);
+                    return Err(EngineError::CorruptMetadata);
                 }
-                entry.oid.to_owned()
+                entry_id
             };
             kept.push(gix::objs::tree::Entry {
                 mode: entry.mode,

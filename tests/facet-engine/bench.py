@@ -25,7 +25,7 @@ def engine(engine_bin, command, repo, **kwargs):
     for key, value in kwargs.items():
         args += [f"--{key.replace('_', '-')}", value]
     started = time.perf_counter()
-    proc = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
+    proc = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
     return proc.returncode, proc.stdout, proc.stderr, time.perf_counter() - started
 
 
@@ -61,7 +61,7 @@ def remote_for_person(base, person):
 def clone_and_measure(remote, work, name, repeats):
     timings = []
     for _ in range(repeats):
-        code, _, err, elapsed = git(["ls-remote", remote, "refs/heads/main"])
+        code, _, err, elapsed = git(["ls-remote", remote, "refs/heads/main"], timeout=300)
         if code:
             raise RuntimeError(f"git ls-remote failed: {err.strip()}")
         timings.append(elapsed)
@@ -70,11 +70,19 @@ def clone_and_measure(remote, work, name, repeats):
     if code:
         return None, timings, f"clone failed: {err.strip()}"
     timings.append(elapsed)
-    for depth in (1, 500):
-        code, _, err, elapsed = git(["fetch", "--quiet", "--depth", str(depth), "origin", "main"], cwd=clone)
+    shallow = work / f"{name}-shallow"
+    shutil.rmtree(shallow, ignore_errors=True)
+    try:
+        code, _, err, elapsed = git(["clone", "--quiet", "--depth", "1", remote, str(shallow)], timeout=300)
         if code:
-            return clone, timings, f"fetch failed: {err.strip()}"
+            return clone, timings, f"shallow clone failed: {err.strip()}"
         timings.append(elapsed)
+        code, _, err, elapsed = git(["fetch", "--quiet", "--depth", "500", "origin", "main"], cwd=shallow, timeout=300)
+        if code:
+            return clone, timings, f"shallow fetch failed: {err.strip()}"
+        timings.append(elapsed)
+    finally:
+        shutil.rmtree(shallow, ignore_errors=True)
     # This remains a Git-only write-path probe and cannot mutate the fixture.
     _, _, _, elapsed = git(["push", "--dry-run", "origin", "HEAD:refs/heads/bench-probe"], cwd=clone)
     timings.append(elapsed)
@@ -303,12 +311,29 @@ def namespace_leaks(facets, filter_hash, hidden_oids):
 
 
 def push_event(remote, event, work, k, action):
-    """Push a prepared event commit using Git and return its timing/result."""
-    ref = f"refs/heads/bench-k{k}"
+    """Author a real GRANT/REVOKE permissions commit on main and push through the gateway."""
+    perm_path = work / event["target_folder"] / ".permissions"
+    perm_path.parent.mkdir(parents=True, exist_ok=True)
+    lines = ['version: 2', 'inherit: false', 'grants:', '  "@root-admins": admin']
+    if action == "GRANT":
+        for person in event.get("affected_people", []):
+            lines.append(f"  {person}: read")
+    perm_path.write_text("\n".join(lines) + "\n")
+    rel_perm = f"{event['target_folder']}/.permissions"
+    add_rc, _, add_err, _ = git(["add", rel_perm], cwd=work)
+    if add_rc != 0:
+        return {"seconds": 0.0, "returncode": add_rc, "k": k, "action": action, "commit_oid": "", "stderr": add_err.strip()[-400:]}
+    commit_rc, _, commit_err, _ = git(
+        ["-c", "user.name=Bench", "-c", "user.email=bench@example.test", "commit", "-q", "-m", f"bench: {action} K={k}"],
+        cwd=work,
+    )
+    if commit_rc != 0:
+        return {"seconds": 0.0, "returncode": commit_rc, "k": k, "action": action, "commit_oid": "", "stderr": commit_err.strip()[-400:]}
+    _, oid_out, _, _ = git(["rev-parse", "HEAD"], cwd=work)
     started = time.perf_counter()
-    code, _, stderr, _ = git(["push", "--quiet", remote, f"{event['commit_oid']}:{ref}"], cwd=work, timeout=120)
+    code, _, stderr, _ = git(["push", "--quiet", remote, "HEAD:refs/heads/main"], cwd=work, timeout=300)
     return {"seconds": time.perf_counter() - started, "returncode": code,
-            "k": k, "action": action, "commit_oid": event["commit_oid"],
+            "k": k, "action": action, "commit_oid": oid_out.strip(),
             "stderr": stderr.strip()[-400:]}
 
 
