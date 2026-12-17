@@ -24,7 +24,7 @@ import { store } from "@/lib/server/store";
 
 export const dynamic = "force-dynamic";
 
-type Search = { step?: string; setup?: string; connected?: string; github?: string; github_error?: string; repo?: string };
+type Search = { step?: string; setup?: string; connected?: string; github?: string; github_error?: string; repo?: string | string[] };
 
 export default async function OnboardingPage({ searchParams }: { searchParams: Promise<Search> }) {
   const params = await searchParams;
@@ -82,7 +82,7 @@ export default async function OnboardingPage({ searchParams }: { searchParams: P
       {current === "done" && (
         <DoneStep
           managed={view.managedRepos[0]}
-          requestedRepo={params.repo && isManagedRepoSlug(params.repo) ? params.repo : undefined}
+          requestedRepo={typeof params.repo === "string" && isManagedRepoSlug(params.repo) ? params.repo : undefined}
           fallback={enabled[0]}
           workspace={view.workspace?.slug ?? null}
           gateway={gatewayUrl()}

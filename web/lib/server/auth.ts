@@ -58,9 +58,13 @@ export async function hasOrganizationSlug(slug: string): Promise<boolean> {
   return rows.length > 0;
 }
 
-/** Runs an auth POST handler so any uncreated claimed enrollment is released on failure. */
+/** Runs an auth POST handler so any uncreated claimed enrollment is released on definitive rejection. */
 export function runAuthPostWithEnrollmentRollback<T>(fn: () => Promise<T>): Promise<T> {
-  return runWithEnrollmentRollback(fn, releaseEnrollmentIfUncreated);
+  return runWithEnrollmentRollback(fn, {
+    releaseEnrollment: releaseEnrollmentIfUncreated,
+    isHandleTaken: async (slug) =>
+      !!(await store.getWorkspaceBySlug(slug)) || (await hasOrganizationSlug(slug)),
+  });
 }
 
 /** Better Auth hook guarding the browser consent endpoint, including direct API calls. */

@@ -174,45 +174,68 @@ test("prepareOrganizationCreation validates handle before claiming enrollment an
   });
 });
 
-test("runWithEnrollmentRollback releases only failed or thrown runs after claiming", async () => {
+test("runWithEnrollmentRollback releases only on definitive rejections, not ambiguous timeouts or successes", async () => {
   const released: string[] = [];
-  const release = async (id: string) => {
-    released.push(id);
+  const takenHandles = new Set<string>();
+  const deps = {
+    releaseEnrollment: async (id: string) => {
+      released.push(id);
+    },
+    isHandleTaken: async (slug: string) => takenHandles.has(slug),
   };
 
-  // Non-OK responses (e.g. 409/500 concurrent slug collision) roll back claimed enrollment.
+  // 4xx rejection (e.g. 409) rolls back immediately.
   const conflict = await runWithEnrollmentRollback(async () => {
-    recordClaimedEnrollmentForRollback("enr_conflict");
+    recordClaimedEnrollmentForRollback("enr_409", "free");
     return new Response("conflict", { status: 409 });
-  }, release);
+  }, deps);
   assert.equal(conflict.status, 409);
 
-  const serverErr = await runWithEnrollmentRollback(async () => {
-    recordClaimedEnrollmentForRollback("enr_500");
+  // 500 when the contested handle is confirmed taken (race won by concurrent insert) rolls back.
+  takenHandles.add("raced");
+  const raced500 = await runWithEnrollmentRollback(async () => {
+    recordClaimedEnrollmentForRollback("enr_raced_500", "raced");
     return new Response("error", { status: 500 });
-  }, release);
-  assert.equal(serverErr.status, 500);
+  }, deps);
+  assert.equal(raced500.status, 500);
 
-  // Thrown errors also roll back and rethrow.
+  // Ambiguous 503/timeout when the handle is NOT taken must not bypass CLAIM_SETTLED.
+  const ambiguous503 = await runWithEnrollmentRollback(async () => {
+    recordClaimedEnrollmentForRollback("enr_ambiguous_503", "still-free");
+    return new Response("unavailable", { status: 503 });
+  }, deps);
+  assert.equal(ambiguous503.status, 503);
+
+  // Thrown 23505 unique-violation (direct or in cause) rolls back immediately and rethrows.
   await assert.rejects(
     () =>
       runWithEnrollmentRollback(async () => {
-        recordClaimedEnrollmentForRollback("enr_throw");
-        throw new Error("boom");
-      }, release),
-    /boom/,
+        recordClaimedEnrollmentForRollback("enr_23505", "free");
+        throw Object.assign(new Error("unique"), { cause: { code: "23505" } });
+      }, deps),
+    /unique/,
   );
 
-  // Successful 2xx responses keep the claim intact.
+  // Thrown ambiguous network/query timeout without taken handle keeps CLAIM_SETTLED intact.
+  await assert.rejects(
+    () =>
+      runWithEnrollmentRollback(async () => {
+        recordClaimedEnrollmentForRollback("enr_timeout", "still-free");
+        throw new Error("query timeout");
+      }, deps),
+    /query timeout/,
+  );
+
+  // Successful 2xx response keeps the claim intact even if the handle now exists!
   const ok = await runWithEnrollmentRollback(async () => {
-    recordClaimedEnrollmentForRollback("enr_ok");
+    recordClaimedEnrollmentForRollback("enr_ok", "raced");
     return new Response("created", { status: 201 });
-  }, release);
+  }, deps);
   assert.equal(ok.status, 201);
 
-  // Failed pre-claim responses without an enrollment claim do not trigger rollback.
-  const invalid = await runWithEnrollmentRollback(async () => new Response("bad", { status: 400 }), release);
+  // Pre-claim 4xx without claiming an enrollment never triggers rollback.
+  const invalid = await runWithEnrollmentRollback(async () => new Response("bad", { status: 400 }), deps);
   assert.equal(invalid.status, 400);
 
-  assert.deepEqual(released, ["enr_conflict", "enr_500", "enr_throw"]);
+  assert.deepEqual(released, ["enr_409", "enr_raced_500", "enr_23505"]);
 });

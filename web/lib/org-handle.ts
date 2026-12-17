@@ -55,35 +55,61 @@ export class EnrollmentRequiredError extends Error {
   }
 }
 
-type EnrollmentClaimContext = { claimedEnrollmentId?: string };
+type EnrollmentClaimContext = { claimedEnrollmentId?: string; slug?: string };
 
 const enrollmentClaimStore = new AsyncLocalStorage<EnrollmentClaimContext>();
 
-/** Records a claimed enrollment on the active request context for failure rollback. */
-export function recordClaimedEnrollmentForRollback(enrollmentId: string): void {
+/** Records a claimed enrollment and attempted handle on the active request context for rollback. */
+export function recordClaimedEnrollmentForRollback(enrollmentId: string, slug?: string): void {
   const current = enrollmentClaimStore.getStore();
-  if (current) current.claimedEnrollmentId = enrollmentId;
+  if (current) {
+    current.claimedEnrollmentId = enrollmentId;
+    if (slug !== undefined) current.slug = slug;
+  }
 }
+
+/** Detects PostgreSQL unique_violation (`23505`) directly or wrapped in `.cause`. */
+export function isUniqueConstraintError(error: unknown): boolean {
+  const e = error as { code?: unknown; cause?: { code?: unknown } } | null;
+  return e?.code === "23505" || e?.cause?.code === "23505";
+}
+
+export type EnrollmentRollbackDeps = {
+  releaseEnrollment(enrollmentId: string): Promise<unknown>;
+  isHandleTaken(slug: string): Promise<boolean>;
+};
 
 /**
  * Runs a handler inside an async context tracking any newly claimed enrollment and invokes
- * `releaseEnrollment` if the handler throws or returns a non-OK HTTP `Response`.
+ * `releaseEnrollment` ONLY on definitive insert rejections (4xx, `23505` unique violation, or
+ * a confirmed concurrent handle collision). Ambiguous 5xx/timeout errors keep `renewEnrollment`'s
+ * settling window intact.
  */
 export async function runWithEnrollmentRollback<T>(
   fn: () => Promise<T>,
-  releaseEnrollment: (enrollmentId: string) => Promise<unknown>,
+  deps: EnrollmentRollbackDeps,
 ): Promise<T> {
   const context: EnrollmentClaimContext = {};
   return enrollmentClaimStore.run(context, async () => {
+    const confirmedTaken = async () =>
+      context.slug !== undefined && (await deps.isHandleTaken(context.slug).catch(() => false));
+
     try {
       const result = await fn();
       if (result instanceof Response && !result.ok && context.claimedEnrollmentId) {
-        await releaseEnrollment(context.claimedEnrollmentId).catch(() => undefined);
+        const definitive =
+          (result.status >= 400 && result.status < 500) || (await confirmedTaken());
+        if (definitive) {
+          await deps.releaseEnrollment(context.claimedEnrollmentId).catch(() => undefined);
+        }
       }
       return result;
     } catch (error) {
       if (context.claimedEnrollmentId) {
-        await releaseEnrollment(context.claimedEnrollmentId).catch(() => undefined);
+        const definitive = isUniqueConstraintError(error) || (await confirmedTaken());
+        if (definitive) {
+          await deps.releaseEnrollment(context.claimedEnrollmentId).catch(() => undefined);
+        }
       }
       throw error;
     }
@@ -103,7 +129,7 @@ export type PrepareOrganizationCreationDeps = {
   lookup: OrgHandleLookup;
   isPlatformAdminUser(userId: string, emailVerified: boolean): Promise<boolean>;
   claimEnrollment(email: string): Promise<string | null>;
-  onEnrollmentClaimed?(enrollmentId: string): void;
+  onEnrollmentClaimed?(enrollmentId: string, slug: string): void;
 };
 
 /**
@@ -121,7 +147,7 @@ export async function prepareOrganizationCreation(
   }
   const enrollmentId = input.emailVerified ? await deps.claimEnrollment(input.email) : null;
   if (!enrollmentId) throw new EnrollmentRequiredError();
-  deps.onEnrollmentClaimed?.(enrollmentId);
+  deps.onEnrollmentClaimed?.(enrollmentId, slug);
   return {
     slug,
     metadata: { ...metadata, [input.enrollmentMetadataKey]: enrollmentId },
