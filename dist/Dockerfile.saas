@@ -5,8 +5,8 @@
 #   docker build -f dist/Dockerfile.saas --build-arg CARGO_FEATURES=identity-dev -t gitfacet-saas:e2e .
 # Same pinned base images as dist/Dockerfile (tests/e2e/versions.env, tests/phase0/versions.env).
 
-ARG RUST_TAG=1.91.1-alpine3.22
-ARG RUST_DIGEST=sha256:8efbfb788786eeb127adc581394349c5fb567712156e0f8c2e499acadbc23756
+ARG RUST_TAG=1.99.0-alpine3.22
+ARG RUST_DIGEST=sha256:c3a5ad77ff2e5ec99fffaf62cb518e61a9dcbd9e1d7526d281a380db0be3bb3b
 ARG CARGO_CHEF_VERSION=0.1.78
 ARG ALPINE_TAG=3.22
 ARG ALPINE_DIGEST=sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
