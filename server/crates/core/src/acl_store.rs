@@ -1,19 +1,13 @@
-//! Tip of the served branch and access rules at a given commit, read through josh.
+//! Tip of the served branch and access rules at a given commit.
 //!
 //! For each request, the gateway reads the tip H (original commit SHA) once and then loads the
-//! rules **at commit H**, via josh's URL pinned at H
-//! (`…/<repo>.git@<H>:[::**/.permissions,::.org/].git`). A commit's rules never change: the
+//! rules **at commit H** from the configured policy source. A commit's rules never change: the
 //! cache is keyed by H, without a TTL, and bounded in size. Invalid rules at H are a refusal
 //! (503): never fall back to another commit's rules.
 //!
-//! History cutoff (design section 7): the history of permission states up to H is read from
-//! josh alone. Josh's GraphQL endpoint returns, in a single query, the list of rights-view
-//! commits with each one's original commit ID (the commit on a branch tip where permissions changed);
-//! the content of each state comes from the local rules repo, populated by fetching the rights
-//! view pinned at H, which brings its full history. The per-period filter is computed from it
-//! (`acl::RightsHistory::view`). When it has boundaries, the gateway verifies via the same
-//! interface that the branch is linear since the oldest boundary; otherwise 503. The result is
-//! cached by `(H, identity)`.
+//! History cutoff (design section 7) walks the policy source's rights history up to H and checks
+//! branch linearity at every period boundary. The per-period view is computed from
+//! `acl::RightsHistory::view`. The result is cached by `(H, identity)`.
 //!
 //! All caches are keyed by served repository ([`RepoKey`]) first: two workspaces at the same
 //! commit have distinct entries. Maximum sizes remain global. The rules-loading lock is
@@ -54,11 +48,11 @@ pub const RENAMES_PAGE: usize = 500;
 /// Why a commit's rules are unavailable. In both cases: 503.
 #[derive(Debug, Clone)]
 pub enum RulesError {
-    /// josh or git did not respond (not cached: retried on next request).
+    /// upstream or git did not respond (not cached: retried on next request).
     Unavailable(String),
     /// Invalid permission files at commit `head` (cached: this commit will never change).
     Invalid { head: String, reason: String },
-    /// Upstream refused the supplied credentials (josh returned 401 or 403; not cached):
+    /// Upstream refused the supplied credentials (upstream returned 401 or 403; not cached):
     /// gateway responds 502 and notifies the tenant resolver.
     UpstreamDenied(u16),
 }
@@ -81,7 +75,7 @@ impl std::fmt::Display for RulesError {
             RulesError::UpstreamDenied(code) => {
                 write!(
                     f,
-                    "rules unreadable: upstream refused access (josh returned {code})"
+                    "rules unreadable: upstream refused access (upstream returned {code})"
                 )
             }
             RulesError::Invalid { head, reason } => {
@@ -352,7 +346,7 @@ impl<P: PolicyStore> AclStore<P> {
             .map_err(|_| RulesError::Unavailable("rules loading timed out".into()))
     }
 
-    /// Current branch tip, read through josh on every call.
+    /// Current branch tip from the policy source on every call.
     pub async fn head(&self, s: &RepoSession) -> Result<String, RulesError> {
         self.source.head(s).await.map_err(source_error)
     }
@@ -391,7 +385,7 @@ impl<P: PolicyStore> AclStore<P> {
 
     /// Rules at commit `head` if already loaded (valid or invalid), without any read:
     /// `None` when they were never loaded or were evicted. Used by `/ready`, which must not
-    /// wait on josh-proxy or on the loading lock.
+    /// wait on upload-pack or on the loading lock.
     pub fn cached_rules(&self, repo: &RepoKey, head: &str) -> Option<Rules> {
         self.by_head
             .lock()
@@ -573,7 +567,7 @@ impl<P: PolicyStore> AclStore<P> {
     }
 
     /// Native path-oriented view for an identity at a commit. Unlike [`Self::view_at`], this
-    /// deliberately has no Josh filter URL length limit and caches the native representation.
+    /// deliberately has no legacy filter URL length limit and caches the native representation.
     pub async fn view_native_at(
         &self,
         s: &RepoSession,
@@ -868,7 +862,7 @@ impl<P: PolicyStore> AclStore<P> {
             }
             match next {
                 Some(n) if page.len() >= self.limits.chain_page => cur = n,
-                // Incomplete page without root or merge: josh returned nothing further.
+                // Incomplete page without root or merge: upstream returned nothing further.
                 _ => break,
             }
         }
@@ -889,7 +883,7 @@ pub fn is_commit_id(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{JoshLease, TenantContext, UpstreamAccess};
+    use crate::types::{TenantContext, UpstreamAccess};
     use anyhow::{bail, Context};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -915,7 +909,7 @@ mod tests {
                 branch: "main".into(),
             },
             upstream: UpstreamAccess::default(),
-            josh: JoshLease::new("http://josh.invalid".into(), Arc::default()),
+            upstream_base: "http://upstream.invalid".into(),
         }
     }
 
@@ -968,7 +962,7 @@ mod tests {
             head: &str,
         ) -> Result<(String, Vec<(String, String)>)> {
             if *self.fail.lock().unwrap() {
-                bail!("josh unreachable");
+                bail!("upstream unreachable");
             }
             self.reads.fetch_add(1, Ordering::SeqCst);
             let (tree, files) = self.commits.get(head).context("unknown commit")?;
@@ -987,7 +981,7 @@ mod tests {
         let b = store.rules_at(&sess(), H1).await.unwrap();
         assert!(Arc::ptr_eq(&a, &b));
         assert_eq!(store.source().reads.load(Ordering::SeqCst), 1);
-        // Same rights tree at H2: one josh read, but the same rules instance.
+        // Same rights tree at H2: one upstream read, but the same rules instance.
         let c = store.rules_at(&sess(), H2).await.unwrap();
         assert!(Arc::ptr_eq(&a, &c));
         assert_eq!(store.source().reads.load(Ordering::SeqCst), 2);
@@ -1194,7 +1188,7 @@ mod tests {
             limit: usize,
         ) -> Result<Vec<RightsLogEntry>> {
             if *self.fail_log.lock().unwrap() {
-                bail!("josh: oid not found after fetch");
+                bail!("upstream: oid not found after fetch");
             }
             self.logs.fetch_add(1, Ordering::SeqCst);
             // Commits whose state differs from their first parent (or root commit).
@@ -1227,7 +1221,7 @@ mod tests {
             limit: usize,
         ) -> Result<Vec<(String, Vec<String>)>> {
             if *self.fail_walk.lock().unwrap() {
-                bail!("josh unreachable");
+                bail!("upstream unreachable");
             }
             let mut h = self.first_parent(from);
             h.truncate(limit);
@@ -1441,13 +1435,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn josh_failures_refuse_and_are_not_remembered() {
+    async fn upstream_failures_refuse_and_are_not_remembered() {
         let store =
             AclStore::with_source(Hist::linear(
                 3,
                 |i| if i < 2 { DIR_CLOSED } else { DIR_CLAIRE },
             ));
-        // GraphQL query failure (e.g., commit josh has not seen yet).
+        // Policy-source query failure, for example when a commit is not available yet.
         *store.source().fail_log.lock().unwrap() = true;
         for u in ["claire", "bob"] {
             assert!(matches!(

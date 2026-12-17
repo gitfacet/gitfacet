@@ -1,5 +1,4 @@
 //! Compile-time telemetry boundary for the gateway.
-#![allow(dead_code)]
 //!
 //! OpenTelemetry is only compiled when the `telemetry` feature is enabled. The public gateway
 //! uses this module's no-op implementation, which contains no OTLP dependencies or `OTEL_*`
@@ -58,15 +57,15 @@ mod disabled {
         Authenticate,
         IdentityVerify(gitacl_core::observe::KeyCache),
         TenantResolve,
-        JoshLease,
+        FacetProject,
         Person,
         Head,
         Rules(gitacl_core::observe::CacheUse),
         View(gitacl_core::observe::CacheUse),
         Filter,
-        JoshAdvertisement,
+        FacetAdvertise,
         RequestBody,
-        JoshUpload,
+        FacetUpload,
         PushReceive,
         PushRun,
         PushReplay,
@@ -165,15 +164,6 @@ mod disabled {
     #[derive(Debug, Clone, Copy)]
     pub(crate) struct Deferred;
 
-    pub(crate) async fn timed_response<F>(_: Phase, fut: F) -> Response<Body>
-    where
-        F: Future<Output = Response<Body>>,
-    {
-        let mut response = fut.await;
-        response.extensions_mut().remove::<Deferred>();
-        response
-    }
-
     #[derive(Clone, Default)]
     pub(crate) struct Carried;
 
@@ -196,10 +186,6 @@ mod disabled {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn of_response(r: &Response<Body>) -> PhaseOutcome {
-        PhaseOutcome::of_status(r.status())
-    }
     pub(crate) fn add_bytes_in(_: u64) {}
     pub(crate) fn repo(_: RepoIds) {}
 
@@ -263,3 +249,6 @@ mod disabled {
 
 #[cfg(not(feature = "telemetry"))]
 pub use disabled::*;
+
+#[cfg(all(test, not(feature = "telemetry")))]
+pub(crate) use disabled::{capture_logs, CaptureGuard};

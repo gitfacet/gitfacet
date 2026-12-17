@@ -127,19 +127,13 @@ async fn try_acquire_connection(
     response
 }
 
-/// Listens, serves, shuts down gracefully on SIGINT and SIGTERM, then calls `josh.shutdown()`.
+/// Listens and serves, then shuts down gracefully on SIGINT and SIGTERM.
 ///
 /// Shutdown: on the first signal the listener is closed (new connections are refused) and the
 /// requests in flight may finish for at most `GITACL_DRAIN_SECS`; past that delay the remaining
-/// connections are dropped. Either way the function returns `Ok` (exit code 0), and managed
-/// `josh-proxy` workers are stopped only afterwards via `josh.shutdown()`, so the requests drained
-/// here can still reach them.
+/// connections are dropped. Either way the function returns `Ok` (exit code 0).
 ///
-/// Before listening: prepares private state dir (removes push leftovers), configures max
-/// duration of `git` commands. Background task: probes josh hardening on the fixed repository
-/// returned by `tenants.probe()` (single-tenant), once per second until verified; an unhardened
-/// josh aborts the process (exit code 2). Without a fixed repository, verification happens on
-/// the first use of each josh instance.
+/// Before listening, prepares private state and configures the maximum duration of Git commands.
 pub async fn serve<T, I, P, F>(gw: Gateway<T, I, P, F>) -> Result<()>
 where
     T: TenantResolver + 'static,

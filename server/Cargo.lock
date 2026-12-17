@@ -855,51 +855,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gitacl-josh-pool"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "gitacl-core",
- "libc",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "gitacl-policy-josh"
-version = "0.1.0"
-dependencies = [
- "acl",
- "anyhow",
- "gitacl-core",
- "gitacl-reference-repository",
- "reqwest",
- "serde_json",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "gitacl-reference-repository"
-version = "0.1.0"
-dependencies = [
- "acl",
- "anyhow",
- "axum",
- "base64 0.23.1",
- "flate2",
- "futures-core",
- "futures-util",
- "gitacl-core",
- "http-body-util",
- "reqwest",
- "ring",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
 name = "gitacl-tenant-saas"
 version = "0.1.0"
 dependencies = [

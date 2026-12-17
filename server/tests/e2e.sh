@@ -1,46 +1,31 @@
 #!/usr/bin/env bash
-# End-to-end test: git-acl gateway + hardened josh-proxy + etdej/git-acl-demo (public).
+# End-to-end test: git-acl gateway + hardened native-upstream + etdej/git-acl-demo (public).
 #
 # From server/:
 #   ./tests/e2e.sh
-# If JOSH_URL (default http://127.0.0.1:8000) does not respond, the script launches a hardened
-# josh-proxy in Docker (same image as tests/e2e/) and stops it at the end. To use an already
-# running josh-proxy, it must have the three uploadpack.* settings set to false (see README.md),
-# otherwise the gateway refuses to start.
+# UPSTREAM_URL (default http://127.0.0.1:8000) must point to a native upstream fixture.
 set -euo pipefail
 
-JOSH_URL=${JOSH_URL:-http://127.0.0.1:8000}
-JOSH_IMAGE=${JOSH_IMAGE:-joshproject/josh-proxy:r26.08.28@sha256:3c4fa03fffcd1578d613660889bf1ea8f59388a38b8301b1fba82f786d6b5a4b}
+UPSTREAM_URL=${UPSTREAM_URL:-http://127.0.0.1:8000}
 PORT=${PORT:-18080}
 REPO=etdej/git-acl-demo
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
-JOSH_CTR=
 GW_PID=
 cleanup() {
   if [ -n "$GW_PID" ]; then kill "$GW_PID" 2>/dev/null || true; wait "$GW_PID" 2>/dev/null || true; fi
-  [ -n "$JOSH_CTR" ] && docker rm -f "$JOSH_CTR" >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT
 
-josh_up() { curl -fsS -o /dev/null "$JOSH_URL/$REPO.git/info/refs?service=git-upload-pack"; }
-if ! josh_up 2>/dev/null; then
-  echo "josh-proxy absent on $JOSH_URL: starting hardened josh-proxy in Docker"
-  JOSH_PORT=${JOSH_URL##*:}
-  JOSH_CTR=$(docker run -d --rm -p "127.0.0.1:$JOSH_PORT:8000" \
-    -e JOSH_REMOTE=https://github.com -e JOSH_HTTP_PORT=8000 \
-    -e GIT_CONFIG_COUNT=3 \
-    -e GIT_CONFIG_KEY_0=uploadpack.allowAnySHA1InWant -e GIT_CONFIG_VALUE_0=false \
-    -e GIT_CONFIG_KEY_1=uploadpack.allowReachableSHA1InWant -e GIT_CONFIG_VALUE_1=false \
-    -e GIT_CONFIG_KEY_2=uploadpack.allowTipSHA1InWant -e GIT_CONFIG_VALUE_2=false \
-    "$JOSH_IMAGE")
-  for _ in $(seq 120); do josh_up 2>/dev/null && break; sleep 0.5; done
-  josh_up || { echo "josh-proxy unreachable on $JOSH_URL"; exit 1; }
+upstream_up() { curl -fsS -o /dev/null "$UPSTREAM_URL/$REPO.git/info/refs?service=git-upload-pack"; }
+if ! upstream_up 2>/dev/null; then
+  echo "native upstream unavailable on $UPSTREAM_URL" >&2
+  exit 1
 fi
 
 (cd "$HERE" && cargo build -q -p git-acl-gateway)
-IDENTITY_PROVIDER=dev GITACL_LISTEN=127.0.0.1:$PORT GITACL_JOSH_URL=$JOSH_URL GITACL_REPO=$REPO \
+IDENTITY_PROVIDER=dev GITACL_LISTEN=127.0.0.1:$PORT GITACL_UPSTREAM_URL=$UPSTREAM_URL GITACL_REPO=$REPO \
   GITACL_STATE_DIR=$WORK/state RUST_LOG=${RUST_LOG:-warn} \
   "$HERE/target/debug/git-acl-gateway" &
 GW_PID=$!
@@ -52,7 +37,7 @@ ok()   { echo "  ok   $*"; }
 ko()   { echo "  FAIL $*"; FAIL=1; }
 
 [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/ready")" = 200 ] \
-  && ok "gateway ready (josh verified hardened, valid rules)" || ko "gateway not ready"
+  && ok "gateway ready (upstream verified hardened, valid rules)" || ko "gateway not ready"
 
 # check <user> "<visible paths>" "<hidden paths>"
 check() {

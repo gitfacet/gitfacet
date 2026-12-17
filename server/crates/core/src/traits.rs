@@ -14,8 +14,8 @@ use crate::facet_types::{
     FreshnessRequest, MainSync, Oid, ProjectOutcome, ProjectRequest, ReplayOutcome, ReplayRequest,
 };
 use crate::types::{
-    AuthenticatedIdentity, BranchSnapshot, JoshError, JoshLease, JoshOp, ProtectedResourceMetadata,
-    RepoSession, RequestTarget, Resolution, TenantContext, TenantError, UpstreamAccess, Verdict,
+    AuthenticatedIdentity, BranchSnapshot, ProtectedResourceMetadata, RepoSession, RequestTarget,
+    Resolution, TenantContext, TenantError, UpstreamAccess, Verdict,
 };
 
 pub trait IdentityProvider: Send + Sync {
@@ -79,6 +79,15 @@ pub trait FacetStore: Send + Sync {
         facet_commit: Oid,
     ) -> impl Future<Output = Result<Option<Oid>, EngineError>> + Send;
 
+    /// Registered facet namespaces for one repository. Readers use this list when a policy
+    /// change requires fencing every previously materialized identity view.
+    fn registered_facets(
+        &self,
+        _repo: &crate::types::RepoKey,
+    ) -> impl Future<Output = Result<Vec<(FacetKey, String)>, EngineError>> + Send {
+        async { Ok(Vec::new()) }
+    }
+
     fn main_head(
         &self,
         repo: &crate::types::RepoKey,
@@ -128,20 +137,6 @@ pub trait FacetStore: Send + Sync {
     ) -> impl Future<Output = Result<(), EngineError>> + Send;
 
     fn health(&self) -> impl Future<Output = Result<EngineHealth, EngineError>> + Send;
-}
-
-pub trait JoshRuntime: Send + Sync {
-    /// `static`, `pool`.
-    fn name(&self) -> &'static str;
-    fn lease(
-        &self,
-        tenant: &TenantContext,
-        op: JoshOp,
-    ) -> impl Future<Output = Result<JoshLease, JoshError>> + Send;
-    /// For `/ready`, without spawning a process.
-    fn is_ready(&self) -> impl Future<Output = bool> + Send;
-    /// Clean shutdown of everything the implementation spawned.
-    fn shutdown(&self) -> impl Future<Output = ()> + Send;
 }
 
 /// Rules source (formerly `RulesSource`), taking the repository session as its first parameter.

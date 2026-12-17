@@ -206,7 +206,7 @@ GitHub remains the source of truth for `main.git`. S3/R2 is optional disaster-re
       info/alternates                # ../main.git/objects
       info/commit-graph              # or objects/info/commit-graphs/commit-graph-chain
       pack/multi-pack-index
-    refs/namespaces/facets/<filter_hash>/refs/heads/<branch>
+    refs/namespaces/facets/refs/namespaces/<filter_hash>/refs/heads/<branch>
     refs/facets-meta/<filter_hash>/upstream/<branch>
     refs/facets-meta/<filter_hash>/periods
     refs/facets-meta/<filter_hash>/f2m  # ref to the fan-out tree
@@ -221,8 +221,9 @@ No third directory or external database exists on disk. The reverse path index (
 tenant directory.
 
 A client branch ref is exactly
-`refs/namespaces/facets/<filter_hash>/refs/heads/<branch>`. The serving process sets
-`GIT_NAMESPACE=facets/<filter_hash>` and opens only `facets.git`. In Git's namespace semantics,
+`refs/namespaces/facets/refs/namespaces/<filter_hash>/refs/heads/<branch>`. The serving process sets
+`GIT_NAMESPACE=facets/<filter_hash>` and opens only `facets.git`. In Git's namespace semantics
+(`gitnamespaces(7)`, which expands `/` into `/refs/namespaces/`),
 the process sees `refs/heads/<branch>` while the physical ref remains outside client control.
 
 ### 3.3 Metadata refs and binary formats
@@ -272,7 +273,7 @@ startup and on each rules change; it is never persisted inside `facets.git`, nev
 A single logical projection update stages all new objects first, then performs one Git ref
 transaction. The transaction updates, for every changed branch, all of:
 
-1. `refs/namespaces/facets/<hash>/refs/heads/<branch>`
+1. `refs/namespaces/facets/refs/namespaces/<hash>/refs/heads/<branch>`
 2. `refs/facets-meta/<hash>/upstream/<branch>`
 3. `refs/facets-meta/<hash>/periods`
 4. `refs/facets-meta/<hash>/f2m` root fan-out tree
@@ -737,17 +738,16 @@ handling (`server/crates/gateway/src/proxy.rs:2005-2023`, `server/crates/gateway
    git -c uploadpack.allowAnySHA1InWant=false \
        -c uploadpack.allowReachableSHA1InWant=false \
        -c uploadpack.allowTipSHA1InWant=false \
-       -c uploadpack.allowFilter=true \
+       -c uploadpack.allowFilter=false \
        upload-pack --stateless-rpc <facets.git>
    ```
 
-   `allowFilter=true` is permitted only after the client request is validated and the facet contains
-   no hidden object. If the deployment does not support Git partial clone, reject `filter=blob:none`
-   with a fixed 400 rather than silently serving a full pack.
+   `allowFilter=false` enforces the triple barrier (`allow*SHA1InWant=false` plus exact-tip wants)
+   so `--filter=blob:none` clients safely fall back to a full filtered-tree clone instead of
+   issuing lazy promisor blob-OID fetches that would violate exact-tip isolation.
 5. For `--depth=1`, pass the shallow request to the namespace upload-pack and ensure only commits
-   reachable from the advertised facet tip are sent. For `--filter=blob:none`, allow Git's filter
-   negotiation only within the facet namespace. Blobs remain in `main.git` through alternates, but
-   no hidden tree or commit is reachable from the namespace.
+   reachable from the advertised facet tip are sent. For `--filter=blob:none`, Git falls back cleanly
+   to a full view clone within the namespace, never exposing hidden trees or commits.
 6. Stream the child stdout. On client disconnect, kill the child after a bounded grace interval.
    Concurrent repack keeps old packs until the stream closes. The current stream supervisor pattern
    (`server/crates/gateway/src/proxy.rs:496-610`) should be reused without Josh-specific staging.

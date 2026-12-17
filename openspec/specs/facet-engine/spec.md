@@ -30,7 +30,7 @@ for fetched upstream objects and branch heads. `facets.git` is reconstructible.
 ### Requirement: Namespaced facet refs and metadata
 
 Every client branch SHALL be stored as
-`refs/namespaces/facets/<filter_hash>/refs/heads/<branch>`. The engine MUST store
+`refs/namespaces/facets/refs/namespaces/<filter_hash>/refs/heads/<branch>`. The engine MUST store
 `refs/facets-meta/<filter_hash>/upstream/<branch>`, `periods`, `f2m` and `m2f` outside the client
 namespace. The upstream ref SHALL point to a commit in `main.git`, never to text.
 

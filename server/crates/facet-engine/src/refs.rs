@@ -5,7 +5,10 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 pub fn branch_ref(hash: &Sha256, branch: &str) -> String {
-    format!("refs/namespaces/facets/{}/refs/heads/{branch}", hash)
+    format!(
+        "refs/namespaces/facets/refs/namespaces/{}/refs/heads/{branch}",
+        hash
+    )
 }
 pub fn upstream_ref(hash: &Sha256, branch: &str) -> String {
     format!("refs/facets-meta/{}/upstream/{branch}", hash)
@@ -20,7 +23,7 @@ pub fn m2f_ref(hash: &Sha256) -> String {
     format!("refs/facets-meta/{hash}/m2f")
 }
 pub fn delete_namespace(facets_repo: &Path, hash: &Sha256) -> Result<usize, EngineError> {
-    let prefix_a = format!("refs/namespaces/facets/{hash}");
+    let prefix_a = format!("refs/namespaces/facets/refs/namespaces/{hash}");
     let prefix_b = format!("refs/facets-meta/{hash}");
     let out = Command::new("git")
         .arg("--git-dir")
@@ -264,12 +267,12 @@ pub fn scan_and_validate_namespaces(
         .args([
             "for-each-ref",
             "--format=%(refname)",
-            "refs/namespaces/facets",
+            "refs/namespaces/facets/refs/namespaces",
         ])
         .output()
         .map_err(|_| EngineError::Internal)?;
     for rname in String::from_utf8_lossy(&branches.stdout).lines() {
-        let Some(rest) = rname.strip_prefix("refs/namespaces/facets/") else {
+        let Some(rest) = rname.strip_prefix("refs/namespaces/facets/refs/namespaces/") else {
             continue;
         };
         if let Some(hash) = rest.split('/').next() {

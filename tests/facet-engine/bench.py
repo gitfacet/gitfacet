@@ -129,7 +129,7 @@ def namespace_leaks(facets, filter_hash, hidden_oids):
         str(facets),
         "rev-list",
         "--objects",
-        f"--glob=refs/namespaces/facets/{filter_hash}/refs/heads/*",
+        f"--glob=refs/namespaces/facets/refs/namespaces/{filter_hash}/refs/heads/*",
     ])
     if code:
         leaks += 1
@@ -144,6 +144,8 @@ def namespace_leaks(facets, filter_hash, hidden_oids):
         env=env,
     )
     if adv_code or "refs/facets-meta" in adv_out or "refs/namespaces/" in adv_out:
+        leaks += 1
+    if output.strip() and "refs/heads/" not in adv_out:
         leaks += 1
     return leaks, len(object_ids)
 

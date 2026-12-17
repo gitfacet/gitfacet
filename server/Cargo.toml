@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/acl", "crates/core", "crates/facet-engine", "crates/gateway", "crates/saas", "modules/*"]
+members = ["crates/acl", "crates/core", "crates/facet-engine", "crates/gateway", "crates/saas"]
 
 [workspace.package]
 edition = "2021"

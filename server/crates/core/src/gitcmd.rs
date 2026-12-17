@@ -41,7 +41,7 @@ const HARDENED: &[(&str, &str)] = &[
     ("credential.helper", ""),
 ];
 
-/// Isolated `git --git-dir <dir>`; `auth` (`Authorization` header to josh) is passed via
+/// Isolated `git --git-dir <dir>`; `auth` (`Authorization` header to upstream) is passed via
 /// environment, never via command-line arguments.
 pub fn git_command(dir: &Path, auth: Option<&Secret>) -> Command {
     let mut c = Command::new("git");

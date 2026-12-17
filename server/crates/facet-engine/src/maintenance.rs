@@ -84,7 +84,7 @@ pub fn purge_orphaned_facets(
         .args([
             "for-each-ref",
             "--format=%(refname)",
-            "refs/namespaces/facets",
+            "refs/namespaces/facets/refs/namespaces",
             "refs/facets-meta",
         ])
         .output()
@@ -95,7 +95,7 @@ pub fn purge_orphaned_facets(
     let mut hashes = HashSet::new();
     for name in String::from_utf8_lossy(&out.stdout).lines() {
         let hash = name
-            .strip_prefix("refs/namespaces/facets/")
+            .strip_prefix("refs/namespaces/facets/refs/namespaces/")
             .or_else(|| name.strip_prefix("refs/facets-meta/"))
             .and_then(|rest| rest.split('/').next());
         if let Some(hash) = hash.and_then(|value| Sha256::from_hex(value).ok()) {

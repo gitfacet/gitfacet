@@ -26,7 +26,7 @@ use crate::compile::{check, render, CellTree, CompileError, Item, ALL};
 use crate::model::Acl;
 use crate::resolve::parent_dir;
 
-/// Maximum length of a per-period filter, in bytes. josh-proxy `r26.08.28` rejects a URL of
+/// Maximum length of a per-period filter, in bytes. The legacy filter service `r26.08.28` rejects a URL of
 /// around 73,000 bytes and accepts 29,000 (e2e suite, 2026-12-09); beyond this limit, the
 /// identity's view is unavailable (503), never widened.
 pub const MAX_FILTER_LEN: usize = 32 * 1024;

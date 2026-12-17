@@ -204,6 +204,23 @@ impl gitacl_core::FacetStore for FacetEngine {
         }
     }
 
+    fn registered_facets(
+        &self,
+        repo: &gitacl_core::RepoKey,
+    ) -> impl std::future::Future<Output = Result<Vec<(FacetKey, String)>, EngineError>> + Send
+    {
+        let this = self.clone();
+        let repo = repo.clone();
+        async move {
+            let registered = this.registered_periods.lock().await;
+            Ok(registered
+                .keys()
+                .filter(|(key, _)| key.repo == repo)
+                .cloned()
+                .collect())
+        }
+    }
+
     fn main_head(
         &self,
         repo: &gitacl_core::RepoKey,

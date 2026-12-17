@@ -631,7 +631,7 @@ impl PolicyStore for NativePolicyStore {
     }
     fn push_lock(&self, s: &RepoSession) -> Arc<tokio::sync::Mutex<()>> {
         if let Ok(main) = self.main_repository(s) {
-            return main.fetch_lock.clone();
+            return main.push_lock.clone();
         }
         let key = s.cache_key().as_str().to_owned();
         let mut locks = self.locks.lock().expect("policy lock map poisoned");

@@ -1,11 +1,10 @@
-#![allow(dead_code)]
 //! HTTP request pipeline (plan §2.4) and read relay: fixed routes, path, identity,
-//! tenant, josh lease and hardening, permissions, then pinned advertisement at tip H and
-//! object request at that same H.
+//! tenant, native facet freshness, permissions, then an advertisement at the materialized tip
+//! and object requests restricted to that tip.
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -38,8 +37,6 @@ use tokio::process::{Child, ChildStdout};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
-static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
-
 /// Duration during which an advertisement made to an identity remains usable for the
 /// following object request (a clone or fetch: a few requests over a few seconds).
 /// This is not a rule TTL: the request is served at the advertised commit with that same
@@ -48,23 +45,22 @@ pub const ANNOUNCE_RETENTION: Duration = Duration::from_secs(300);
 const ANNOUNCES_KEPT: usize = 4096;
 const MAX_CONCURRENT_STAGED_UPLOADS: usize = 4;
 const UPLOAD_STAGE_MAX_LIFETIME: Duration = Duration::from_secs(1800);
-const UPLOAD_STAGE_TOO_LARGE: &str =
-    "git-acl: multi-want upload exceeds staging limit; fetch one branch at a time";
 /// Rewritten advertisements are immutable for a `(repository, head, filter)` tuple and can be
-/// reused by no-op `ls-remote` and fetch requests without another josh call.
-const ADVERTISEMENTS_KEPT: usize = 4096;
+/// reused by no-op `ls-remote` and fetch requests without another projection.
 /// Repositories whose last seen tip is remembered (`/ready`).
 const HEADS_KEPT: usize = 1024;
 /// Maximum uncompressed size of an upload-pack request (`want` and `have` list).
 const MAX_REQUEST_BODY: usize = 32 << 20;
-/// Maximum size of a josh advertisement (two refs expected).
-const MAX_ADVERTISEMENT: usize = 1 << 20;
+/// Maximum size of an upload-pack advertisement.
 /// Maximum wait while reading an upload-pack request body.
 const UPLOAD_BODY_WAIT: Duration = Duration::from_secs(30);
 /// Maximum path + query length (T-DOS-11): far above any real Git URL.
 const MAX_URI_LEN: usize = 8 * 1024;
 const HEALTH_TTL: Duration = Duration::from_secs(30);
 const ENVELOPE_ALERT_TTL: Duration = Duration::from_secs(60 * 60);
+const MAX_STAGING_BYTES: u64 = 50 << 20;
+const UPLOAD_STAGE_TOO_LARGE: &str =
+    "git-acl: multi-want upload exceeds staging limit; fetch one branch at a time";
 
 /// 404 response for an invalid path or unknown route (before authentication).
 pub const NOT_FOUND: &str = "git-acl: not found";
@@ -101,28 +97,17 @@ struct AnnouncedBranch {
     at: Instant,
 }
 
-/// Cached branch-independent result of a Josh view computation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PinnedView {
-    pub tip: Option<String>,
-    pub caps: String,
-    pub filter: String,
-    pub filter_sha256: String,
-    pub bounds: Vec<(String, String)>,
+#[derive(Debug)]
+pub(crate) struct BranchView {
+    pub(crate) branch: String,
+    pub(crate) head: String,
+    pub(crate) person: String,
+    pub(crate) filter: String,
+    pub(crate) tip: String,
 }
 
 #[derive(Debug)]
-struct BranchView {
-    branch: String,
-    head: String,
-    person: String,
-    filter: String,
-    tip: String,
-    caps: String,
-}
-
-#[derive(Debug)]
-enum BranchState {
+pub(crate) enum BranchState {
     Hidden,
     Empty,
     Visible(BranchView),
@@ -170,8 +155,6 @@ pub struct App<T, I, P, F> {
     pub gw: Gateway<T, I, P, F>,
     /// `(repo, issuer, subject, view tip)` → authorizing branches.
     announced: Mutex<Bounded<AnnounceKey, Vec<AnnouncedBranch>>>,
-    /// Branch-independent pinned views keyed by `(repository, upstream head, filter hash)`.
-    advertisements: Mutex<Bounded<(RepoKey, String, String), PinnedView>>,
     /// Repositories observed through an authorized request. Caller authorization is re-checked
     /// per request on `/status` rather than reusing another caller's upstream access.
     served: Mutex<Bounded<RepoKey, ServedRepo>>,
@@ -197,12 +180,6 @@ pub struct App<T, I, P, F> {
     /// `/ready` state: last background refresh (`readiness` module).
     readiness: Readiness,
 }
-
-/// Client headers forwarded to Josh. Neither `Authorization`, `Git-Protocol` (josh is always
-/// queried in v0), nor `Content-Encoding` (the gateway decodes the body).
-const REQUEST_HEADERS: &[&str] = &["content-type", "accept", "accept-encoding", "user-agent"];
-/// Josh headers returned to the client for an upload-pack response.
-const RESPONSE_HEADERS: &[&str] = &["content-type", "content-encoding"];
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Route {
@@ -333,69 +310,7 @@ fn dir_bytes(root: &Path) -> std::io::Result<u64> {
 #[derive(Debug)]
 enum StageError {
     TooLarge,
-    Failed(String),
-}
-
-async fn dir_bytes_async(dir: &Path) -> Result<u64, StageError> {
-    let path = dir.to_path_buf();
-    tokio::task::spawn_blocking(move || dir_bytes(&path))
-        .await
-        .map_err(|error| StageError::Failed(error.to_string()))?
-        .map_err(|error| StageError::Failed(error.to_string()))
-}
-
-/// Run a staging fetch while enforcing both a time bound and a disk bound during execution.
-async fn run_bounded_stage_fetch(
-    cmd: &mut tokio::process::Command,
-    dir: &Path,
-    max_bytes: u64,
-    timeout: Duration,
-    poll_interval: Duration,
-) -> Result<(), StageError> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let mut child = cmd
-        .spawn()
-        .map_err(|error| StageError::Failed(error.to_string()))?;
-    let mut interval = tokio::time::interval(poll_interval);
-    let mut deadline = Box::pin(tokio::time::sleep(timeout));
-    loop {
-        tokio::select! {
-            status = child.wait() => {
-                let status = status.map_err(|error| StageError::Failed(error.to_string()))?;
-                let bytes = dir_bytes_async(dir).await?;
-                if bytes > max_bytes {
-                    return Err(StageError::TooLarge);
-                }
-                if status.success() {
-                    return Ok(());
-                }
-                return Err(StageError::Failed(format!("git fetch exited with {status}")));
-            }
-            _ = &mut deadline => {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-                return Err(StageError::Failed("git fetch timed out".to_string()));
-            }
-            _ = interval.tick() => {
-                let bytes = match dir_bytes_async(dir).await {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        let _ = child.start_kill();
-                        let _ = child.wait().await;
-                        return Err(error);
-                    }
-                };
-                if bytes > max_bytes {
-                    let _ = child.start_kill();
-                    let _ = child.wait().await;
-                    return Err(StageError::TooLarge);
-                }
-            }
-        }
-    }
+    Failed,
 }
 
 pub(crate) fn upstream_unavailable() -> Response<Body> {
@@ -422,23 +337,6 @@ pub(crate) fn bad_gateway() -> Response<Body> {
     text(StatusCode::BAD_GATEWAY, "git-acl: Git server unavailable")
 }
 
-pub(crate) fn busy() -> Response<Body> {
-    let mut r = text(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "git-acl: Git server busy, try again",
-    );
-    r.headers_mut()
-        .insert(header::RETRY_AFTER, "5".parse().unwrap());
-    r
-}
-
-/// Filter identifier for info logs: prefix of its SHA-256 digest (the filter text contains
-/// paths and is only logged at `debug` level).
-pub(crate) fn filter_id(filter: &str) -> String {
-    let d = ring::digest::digest(&ring::digest::SHA256, filter.as_bytes());
-    d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
-}
-
 pub(crate) fn advertisement_caps(body: &[u8]) -> String {
     pktline::parse(body)
         .ok()
@@ -458,7 +356,7 @@ pub(crate) fn advertisement_caps(body: &[u8]) -> String {
         .unwrap_or_default()
 }
 
-/// Response body that holds the session (including the josh lease) until streaming finishes:
+/// Response body that holds the session until streaming finishes:
 /// the clone payload is sent after the handler returns.
 struct HoldSession<S> {
     inner: Pin<Box<S>>,
@@ -500,8 +398,9 @@ impl Drop for StagingDir {
 #[allow(clippy::too_many_arguments)]
 async fn supervise_upload(
     mut child: Child,
-    mut staging: StagingDir,
-    stage_permit: OwnedSemaphorePermit,
+    _guard: Arc<dyn Send + Sync>,
+    staging: Option<StagingDir>,
+    stage_permit: Option<OwnedSemaphorePermit>,
     stdin_abort: tokio::task::AbortHandle,
     mut cancel: oneshot::Receiver<()>,
     progress: Arc<tokio::sync::Notify>,
@@ -537,34 +436,10 @@ async fn supervise_upload(
         }
     }
     stdin_abort.abort();
-    staging.cleanup();
-    drop(stage_permit);
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn supervise_upload_with_guard(
-    child: Child,
-    _guard: Arc<dyn Send + Sync>,
-    stdin_abort: tokio::task::AbortHandle,
-    cancel: oneshot::Receiver<()>,
-    progress: Arc<tokio::sync::Notify>,
-    idle_timeout: Duration,
-    max_lifetime: Duration,
-) {
-    let mut child = child;
-    let mut cancel = cancel;
-    let mut idle_deadline = Box::pin(tokio::time::sleep(idle_timeout));
-    let mut max_deadline = Box::pin(tokio::time::sleep(max_lifetime));
-    loop {
-        tokio::select! {
-            _ = child.wait() => break,
-            _ = &mut cancel => { stdin_abort.abort(); let _ = child.start_kill(); let _ = child.wait().await; break; }
-            _ = progress.notified() => idle_deadline.as_mut().reset(tokio::time::Instant::now() + idle_timeout),
-            _ = &mut idle_deadline => { stdin_abort.abort(); let _ = child.start_kill(); let _ = child.wait().await; break; }
-            _ = &mut max_deadline => { stdin_abort.abort(); let _ = child.start_kill(); let _ = child.wait().await; break; }
-        }
+    if let Some(mut staging) = staging {
+        staging.cleanup();
     }
-    stdin_abort.abort();
+    drop(stage_permit);
 }
 
 /// Upload-pack stdout plus a supervisor handle. The supervisor owns the child, staging
@@ -649,7 +524,6 @@ where
             limits: Limits::new(gw.cfg.limits),
             gw,
             announced: Mutex::new(Bounded::new(ANNOUNCES_KEPT)),
-            advertisements: Mutex::new(Bounded::new(ADVERTISEMENTS_KEPT)),
             served: Mutex::new(Bounded::new(1024)),
             health: Mutex::new(Bounded::new(1024)),
             #[cfg(test)]
@@ -665,12 +539,6 @@ where
             last_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
             readiness: Readiness::default(),
         }
-    }
-
-    /// Compatibility helper for issuer-less development identities.
-    #[cfg(test)]
-    fn remember(&self, s: &RepoSession, user: &str, tip: &str, head: &str) {
-        self.remember_branch(s, None, user, tip, "main", head, user);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -728,14 +596,6 @@ where
             .into_iter()
             .filter(|entry| entry.at.elapsed() < ANNOUNCE_RETENTION)
             .collect()
-    }
-
-    /// Compatibility helper for the legacy issuer-less tests.
-    #[cfg(test)]
-    fn announced_head(&self, s: &RepoSession, user: &str, want: &str) -> Option<String> {
-        self.announced_branches(s, None, user, want)
-            .first()
-            .map(|entry| entry.head.clone())
     }
 
     /// Full request pipeline.
@@ -888,10 +748,16 @@ where
         match route {
             Route::Advertise => self.advertise(&session, &identity).await,
             Route::Upload => self.upload(session, &identity, req).await,
-            Route::ReceiveAdvertise => {
-                crate::push::receive_advertise(self, &session, &identity).await
+            Route::ReceiveAdvertise => self.receive_advertise(&session, &identity).await,
+            Route::ReceivePack => {
+                let admission =
+                    match self.admit_push(&session.tenant, &identity, req.headers(), true) {
+                        Ok(value) => value,
+                        Err(response) => return response,
+                    };
+                self.receive(session, &identity.person, &identity, req, admission)
+                    .await
             }
-            Route::ReceivePack => crate::push::receive(self, session, identity, req).await,
             Route::NotFound => text(StatusCode::NOT_FOUND, NOT_FOUND),
         }
     }
@@ -1052,12 +918,11 @@ where
                 return value;
             }
         }
-        let reference_root = self.reference_storage_path();
-        let state_dir = self.gw.cfg.state_dir.clone();
+        let cache_dir = self.gw.cfg.cache_dir.clone();
         let tenant_id = tenant.id.clone();
         let tenant_repo = tenant.repo.clone();
         let usage = tokio::task::spawn_blocking(move || {
-            repository_usage(&reference_root, &state_dir, &tenant_id, &tenant_repo)
+            repository_usage(&cache_dir, &tenant_id, &tenant_repo)
         })
         .await
         .unwrap_or((0, 0, u64::MAX, u64::MAX));
@@ -1164,11 +1029,6 @@ where
         Self::record_event(&self.pushes, key);
     }
 
-    #[cfg(test)]
-    fn set_capacity_override(&self, required: Option<u64>, available: Option<u64>) {
-        *self.capacity_override.lock().unwrap() = Some((required, available));
-    }
-
     fn resource_capacity(
         &self,
         tenant: &gitacl_core::TenantContext,
@@ -1222,20 +1082,6 @@ where
         )
     }
 
-    fn reference_storage_path(&self) -> std::path::PathBuf {
-        let mut path = std::env::var_os("GITACL_REFERENCE_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| self.gw.cfg.state_dir.join("reference"));
-        while !path.exists() {
-            let Some(parent) = path.parent() else { break };
-            if parent == path {
-                break;
-            }
-            path = parent.to_path_buf();
-        }
-        path
-    }
-
     pub(crate) async fn envelope_notice(
         &self,
         tenant: &gitacl_core::TenantContext,
@@ -1285,29 +1131,6 @@ where
         }
         alerts.insert(alert_key, now);
         true
-    }
-
-    /// Name of `identity` in permission rules, according to the directory at the last
-    /// seen tip (read from josh if none yet). A name already assigned to another person is
-    /// refused (403): another account never inherits their permissions.
-    async fn person(
-        &self,
-        s: &RepoSession,
-        identity: &AuthenticatedIdentity,
-    ) -> Result<String, Response<Body>> {
-        let known = self.last_head.lock().unwrap().get(&s.cache_key());
-        let head = match known {
-            Some((h, _)) => h,
-            None => self.current_head(s).await?,
-        };
-        let acl = match self.gw.policy.rules_at(s, &head).await {
-            Ok(a) => {
-                self.readiness.observe(s.cache_key(), head.clone());
-                a
-            }
-            Err(e) => return Err(self.rules_failure(s, &identity.person, &e).await),
-        };
-        Self::name_in(&acl, identity)
     }
 
     /// Name of `identity` in already loaded rules (`.org/users.yaml`), or the 403 refusal.
@@ -1524,7 +1347,7 @@ where
     }
 
     /// Last refresh, tip seen by requests compared to it, and when requests last read that tip.
-    /// Memory only: never reads josh nor waits on the rules loading lock.
+    /// Memory only: never reads upstream nor waits on the rules loading lock.
     fn ready_state(&self) -> (Option<Probe>, Tip, Option<Instant>) {
         let last = self.readiness.last();
         let Some((key, head)) = last.as_ref().and_then(|p| p.tip.clone()) else {
@@ -1592,7 +1415,7 @@ where
         }
     }
 
-    /// Response for a rules-loading failure. Upstream denial (401/403 from josh): 502 and
+    /// Response for a rules-loading failure. Upstream denial (401/403 from upstream): 502 and
     /// tenant resolver is notified (never 401: git would erase the user's token).
     pub(crate) async fn rules_failure(
         &self,
@@ -1865,7 +1688,10 @@ where
                 )
             };
         }
-        let caps = views.first().map(|view| view.caps.as_str()).unwrap_or("");
+        let caps = match self.native_capabilities(s, &views[0].filter).await {
+            Ok(caps) => caps,
+            Err(response) => return response,
+        };
         let refs: Vec<(&str, Option<&str>)> = views
             .iter()
             .map(|view| (view.branch.as_str(), Some(view.tip.as_str())))
@@ -1881,7 +1707,7 @@ where
                 &view.person,
             );
         }
-        let body = pktline::build_upload_advertisement(s.tenant.default_branch(), caps, &refs);
+        let body = pktline::build_upload_advertisement(s.tenant.default_branch(), &caps, &refs);
         no_store(
             Response::builder()
                 .status(StatusCode::OK)
@@ -1902,7 +1728,7 @@ where
             .await
     }
 
-    async fn ensure_facet_view(
+    pub(crate) async fn ensure_facet_view(
         &self,
         s: &RepoSession,
         identity: &AuthenticatedIdentity,
@@ -1926,8 +1752,49 @@ where
         };
         let view = match self.gw.policy.view_native_at(s, head, &person).await {
             Ok(view) => view,
-            Err(_) if !default => return Ok(BranchState::Hidden),
-            Err(_) => return Err(unavailable()),
+            Err(ViewError::Rules(RulesError::Invalid { .. })) if !default => {
+                return Ok(BranchState::Hidden)
+            }
+            Err(ViewError::Period(_) | ViewError::NonLinear { .. }) if !default => {
+                return Ok(BranchState::Hidden)
+            }
+            Err(ViewError::Rules(error)) => {
+                if matches!(error, RulesError::UpstreamDenied(_)) {
+                    self.gw.tenants.upstream_denied(&s.tenant).await;
+                    return Err(bad_gateway());
+                }
+                if default {
+                    self.readiness.fail("rules unavailable");
+                }
+                return Err(self.rules_failure_scoped(s, &person, &error, default).await);
+            }
+            Err(ViewError::Period(PeriodError::Compile(_))) => {
+                if default {
+                    self.readiness.fail("rules unavailable");
+                }
+                return Err(text(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "git-acl: rules not compilable",
+                ));
+            }
+            Err(ViewError::Period(_)) => {
+                if default {
+                    self.readiness.fail("rules unavailable");
+                }
+                return Err(unavailable());
+            }
+            Err(ViewError::NonLinear { .. }) => {
+                if default {
+                    self.readiness.fail("rules unavailable");
+                }
+                return Err(text(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &format!(
+                        "git-acl: non-linear history on {}: history cutoff unsafe",
+                        s.tenant.default_branch()
+                    ),
+                ));
+            }
         };
         let Some(view) = view else {
             return Ok(BranchState::Empty);
@@ -1935,6 +1802,9 @@ where
         let periods = gitfacet_engine::periods_codec::from_native_view(&view, |commit| {
             Oid::from_hex(commit).ok()
         });
+        if periods.rules.is_empty() {
+            return Ok(BranchState::Empty);
+        }
         let key = FacetKey {
             repo: s.cache_key(),
             filter_hash: periods.filter_hash,
@@ -2006,16 +1876,12 @@ where
         let Some(tip) = tip.map(|tip| tip.to_string()) else {
             return Ok(BranchState::Empty);
         };
-        let caps = self
-            .native_capabilities(s, &key.filter_hash.to_string())
-            .await?;
         Ok(BranchState::Visible(BranchView {
             branch: branch.to_string(),
             head: head.to_string(),
             person,
             filter: key.filter_hash.to_string(),
             tip,
-            caps,
         }))
     }
 
@@ -2030,7 +1896,10 @@ where
             .facets_repo_path(&s.cache_key())
             .await
             .map_err(|_| unavailable())?;
-        let mut command = tokio::process::Command::new("git");
+        let hide_allow = format!(
+            "uploadpack.hideRefs=!^refs/namespaces/facets/refs/namespaces/{filter_hash}/refs/heads/"
+        );
+        let mut command = gitcmd::git_command(&repo, None);
         command
             .args([
                 "-c",
@@ -2040,7 +1909,11 @@ where
                 "-c",
                 "uploadpack.allowTipSHA1InWant=false",
                 "-c",
-                "uploadpack.allowFilter=true",
+                "uploadpack.allowFilter=false",
+                "-c",
+                "uploadpack.hideRefs=^refs/",
+                "-c",
+                &hide_allow,
                 "upload-pack",
                 "--stateless-rpc",
                 "--advertise-refs",
@@ -2050,11 +1923,25 @@ where
             .env("GIT_PROTOCOL", "version=0")
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let output = command.output().await.map_err(|_| bad_gateway())?;
+        let output = gitcmd::output(&mut command, gitcmd::Input::None)
+            .await
+            .map_err(|_| bad_gateway())?;
         if !output.status.success() {
             return Err(bad_gateway());
         }
-        Ok(advertisement_caps(&output.stdout))
+        let caps = advertisement_caps(&output.stdout);
+        if caps.split_whitespace().any(|cap| {
+            matches!(
+                cap,
+                "allow-tip-sha1-in-want"
+                    | "allow-reachable-sha1-in-want"
+                    | "allow-any-sha1-in-want"
+                    | "version=2"
+            )
+        }) {
+            return Err(unavailable());
+        }
+        Ok(caps)
     }
 
     /// Execute native upload-pack after validating every requested tip.
@@ -2106,41 +1993,131 @@ where
             Ok(value) => value,
             Err(response) => return response,
         };
-        let mut pairs = Vec::<(String, String, String, String)>::new();
+        let mut branch_views = Vec::with_capacity(snapshot.heads.len());
+        for (branch, head) in &snapshot.heads {
+            match self.ensure_facet_view(&s, identity, branch, head).await {
+                Ok(BranchState::Visible(view)) => branch_views.push(view),
+                Ok(BranchState::Empty | BranchState::Hidden) => {}
+                Err(response) => return response,
+            }
+        }
+        let mut pairs = Vec::<(String, String, String, String, bool)>::new();
         for want in &wants {
-            let mut authorized = None;
-            for (branch, head) in &snapshot.heads {
-                match self.ensure_facet_view(&s, identity, branch, head).await {
-                    Ok(BranchState::Visible(view)) if view.tip == *want => {
-                        authorized =
-                            Some((head.clone(), view.filter, want.clone(), branch.clone()));
+            if let Some(view) = branch_views.iter().find(|view| view.tip == *want) {
+                pairs.push((
+                    view.head.clone(),
+                    view.filter.clone(),
+                    want.clone(),
+                    view.branch.clone(),
+                    true,
+                ));
+                continue;
+            }
+            let announced = self.announced_branches(
+                &s,
+                identity.issuer.as_deref(),
+                &identity.external_subject,
+                want,
+            );
+            if !announced.is_empty() {
+                let mut restored = None;
+                for entry in announced {
+                    let Some(arrival) = snapshot.heads.get(&entry.branch) else {
+                        continue;
+                    };
+                    if !matches!(
+                        self.gw
+                            .policy
+                            .permissions_changed(&s, &entry.head, arrival)
+                            .await,
+                        Ok(false)
+                    ) {
+                        continue;
+                    }
+                    let Ok(Some(native)) = self
+                        .gw
+                        .policy
+                        .view_native_at(&s, &entry.head, &entry.person)
+                        .await
+                    else {
+                        continue;
+                    };
+                    let periods =
+                        gitfacet_engine::periods_codec::from_native_view(&native, |commit| {
+                            Oid::from_hex(commit).ok()
+                        });
+                    if periods.rules.is_empty() {
+                        continue;
+                    }
+                    let key = FacetKey {
+                        repo: s.cache_key(),
+                        filter_hash: periods.filter_hash,
+                    };
+                    let Ok(FreshnessDecision::ServeNow { .. }) = self
+                        .gw
+                        .facets
+                        .freshness(FreshnessRequest {
+                            key: key.clone(),
+                            branch: entry.branch.clone(),
+                            remote_head: Oid::from_hex(&entry.head).unwrap_or(Oid::ZERO),
+                            periods,
+                            identity_binding_version: 0,
+                            allow_content_lag: true,
+                        })
+                        .await
+                    else {
+                        continue;
+                    };
+                    let Ok(want_oid) = Oid::from_hex(want) else {
+                        continue;
+                    };
+                    if self
+                        .gw
+                        .facets
+                        .read_f2m(&key, want_oid)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|mapped| mapped.to_hex() == entry.head)
+                    {
+                        restored = Some((
+                            entry.head,
+                            key.filter_hash.to_string(),
+                            want.clone(),
+                            entry.branch,
+                            false,
+                        ));
                         break;
                     }
-                    Ok(_) => {}
-                    Err(response) => return response,
                 }
+                if let Some(pair) = restored {
+                    pairs.push(pair);
+                    continue;
+                }
+                return view_changed();
             }
-            let Some(pair) = authorized else {
-                tracing::warn!(%user, "request for unadvertised objects refused");
-                return text(StatusCode::FORBIDDEN, "git-acl: unadvertised object");
-            };
-            pairs.push(pair);
+            tracing::warn!(%user, "request for unadvertised objects refused");
+            return text(StatusCode::FORBIDDEN, "git-acl: unadvertised object");
         }
         pairs.sort_by(|a, b| {
             (a.1.as_bytes(), a.3.as_bytes()).cmp(&(b.1.as_bytes(), b.3.as_bytes()))
         });
         let same_namespace = pairs.iter().all(|pair| pair.1 == pairs[0].1);
-        if same_namespace {
-            self.upload_native(s, &parts, &plain, &pairs[0].1).await
+        let all_current = pairs.iter().all(|pair| pair.4);
+        if same_namespace && all_current {
+            self.upload_native(s, &plain, &pairs[0].1).await
         } else {
-            self.upload_multi_want(s, &plain, &pairs).await
+            let staged = pairs
+                .into_iter()
+                .map(|(h, f, w, b, _)| (h, f, w, b))
+                .collect::<Vec<_>>();
+            self.upload_multi_want(s, &plain, &staged).await
         }
     }
 
     async fn upload_native(
         &self,
         s: RepoSession,
-        parts: &axum::http::request::Parts,
         plain: &[u8],
         filter_hash: &str,
     ) -> Response<Body> {
@@ -2152,6 +2129,9 @@ where
             Ok(guard) => guard,
             Err(_) => return bad_gateway(),
         };
+        let hide_allow = format!(
+            "uploadpack.hideRefs=!^refs/namespaces/facets/refs/namespaces/{filter_hash}/refs/heads/"
+        );
         let mut command = gitcmd::git_command(&repo, None);
         command
             .args([
@@ -2162,21 +2142,21 @@ where
                 "-c",
                 "uploadpack.allowTipSHA1InWant=false",
                 "-c",
-                "uploadpack.allowFilter=true",
+                "uploadpack.allowFilter=false",
+                "-c",
+                "uploadpack.hideRefs=^refs/",
+                "-c",
+                &hide_allow,
                 "upload-pack",
                 "--stateless-rpc",
             ])
             .arg(&repo)
             .env("GIT_NAMESPACE", format!("facets/{filter_hash}"))
+            .env("GIT_PROTOCOL", "version=0")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        for name in REQUEST_HEADERS {
-            for value in parts.headers.get_all(*name) {
-                let _ = value;
-            }
-        }
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(_) => return bad_gateway(),
@@ -2196,9 +2176,11 @@ where
         };
         let (cancel, cancel_rx) = oneshot::channel();
         let progress = Arc::new(tokio::sync::Notify::new());
-        let supervisor = tokio::spawn(supervise_upload_with_guard(
+        let supervisor = tokio::spawn(supervise_upload(
             child,
             guard,
+            None,
+            None,
             stdin_task.abort_handle(),
             cancel_rx,
             Arc::clone(&progress),
@@ -2273,14 +2255,13 @@ where
             init.args(["init", "--bare", "--quiet"]);
             if !gitcmd::output(&mut init, gitcmd::Input::None)
                 .await
-                .map_err(|e| StageError::Failed(e.to_string()))?
+                .map_err(|_| StageError::Failed)?
                 .status
                 .success()
             {
-                return Err(StageError::Failed("initializing staging repository".into()));
+                return Err(StageError::Failed);
             }
-            std::fs::create_dir_all(dir.join("objects/info"))
-                .map_err(|e| StageError::Failed(e.to_string()))?;
+            std::fs::create_dir_all(dir.join("objects/info")).map_err(|_| StageError::Failed)?;
             std::fs::write(
                 dir.join("objects/info/alternates"),
                 format!(
@@ -2289,19 +2270,22 @@ where
                     main.join("objects").display()
                 ),
             )
-            .map_err(|e| StageError::Failed(e.to_string()))?;
-            for (index, (_head, _hash, want, branch)) in pairs.iter().enumerate() {
-                let refname = format!("refs/heads/{branch}");
+            .map_err(|_| StageError::Failed)?;
+            for (index, (_head, _hash, want, _branch)) in pairs.iter().enumerate() {
+                let refname = format!("refs/heads/want-{index}");
                 let mut update = gitcmd::git_command(&dir, None);
                 update.args(["update-ref", &refname, want]);
                 if !gitcmd::output(&mut update, gitcmd::Input::None)
                     .await
-                    .map_err(|e| StageError::Failed(e.to_string()))?
+                    .map_err(|_| StageError::Failed)?
                     .status
                     .success()
                 {
-                    return Err(StageError::Failed(format!("staging ref {index}")));
+                    return Err(StageError::Failed);
                 }
+            }
+            if dir_bytes(&dir).map_err(|_| StageError::Failed)? > MAX_STAGING_BYTES {
+                return Err(StageError::TooLarge);
             }
             let mut command = gitcmd::git_command(&dir, None);
             command
@@ -2313,43 +2297,39 @@ where
                     "-c",
                     "uploadpack.allowTipSHA1InWant=false",
                     "-c",
-                    "uploadpack.allowFilter=true",
+                    "uploadpack.allowFilter=false",
                     "upload-pack",
                     "--stateless-rpc",
                 ])
                 .arg(&dir)
+                .env("GIT_PROTOCOL", "version=0")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .kill_on_drop(true);
-            let mut child = command
-                .spawn()
-                .map_err(|e| StageError::Failed(e.to_string()))?;
-            let stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| StageError::Failed("staging stdin".into()))?;
+            let mut child = command.spawn().map_err(|_| StageError::Failed)?;
+            let stdin = child.stdin.take().ok_or(StageError::Failed)?;
             let request = plain.to_vec();
             let stdin_task = tokio::spawn(async move {
                 let mut stdin = stdin;
                 let _ = stdin.write_all(&request).await;
             });
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| StageError::Failed("staging stdout".into()))?;
+            let stdout = child.stdout.take().ok_or(StageError::Failed)?;
             Ok((child, stdout, stdin_task))
         }
         .await;
         let (child, stdout, stdin_task) = match result {
             Ok(value) => value,
+            Err(StageError::TooLarge) => return stage_too_large(),
             Err(_) => return bad_gateway(),
         };
         let (cancel, cancel_rx) = oneshot::channel();
         let progress = Arc::new(tokio::sync::Notify::new());
-        let supervisor = tokio::spawn(supervise_upload_with_guard(
+        let supervisor = tokio::spawn(supervise_upload(
             child,
             guard,
+            Some(_staging),
+            Some(_stage_permit),
             stdin_task.abort_handle(),
             cancel_rx,
             Arc::clone(&progress),
@@ -2379,16 +2359,18 @@ where
 }
 
 fn repository_usage(
-    reference_root: &std::path::Path,
-    state_dir: &std::path::Path,
+    cache_dir: &std::path::Path,
     tenant_id: &str,
     tenant_repo: &str,
 ) -> (u64, u64, u64, u64) {
     let mut bytes = 0u64;
     let mut files = 0u64;
     let roots = [
-        repository_path(reference_root, tenant_id, tenant_repo),
-        repository_path(&state_dir.join("acl"), tenant_id, tenant_repo),
+        cache_dir.join(tenant_id).join(tenant_repo).join("main.git"),
+        cache_dir
+            .join(tenant_id)
+            .join(tenant_repo)
+            .join("facets.git"),
     ];
     for root in roots {
         let mut pending = vec![root];
@@ -2408,7 +2390,7 @@ fn repository_usage(
             }
         }
     }
-    let mut path = reference_root.to_path_buf();
+    let mut path = cache_dir.to_path_buf();
     while !path.exists() {
         let Some(parent) = path.parent() else { break };
         if parent == path {
@@ -2418,23 +2400,6 @@ fn repository_usage(
     }
     let free = free_bytes(&path);
     (bytes, files, free, available_memory_bytes())
-}
-
-fn repository_path(
-    root: &std::path::Path,
-    tenant_id: &str,
-    tenant_repo: &str,
-) -> std::path::PathBuf {
-    let mut path = root.join(tenant_id);
-    let mut segments = tenant_repo.split('/').peekable();
-    while let Some(segment) = segments.next() {
-        if segments.peek().is_some() {
-            path.push(segment);
-        } else {
-            path.push(format!("{segment}.git"));
-        }
-    }
-    path
 }
 
 fn free_bytes(path: &std::path::Path) -> u64 {

@@ -2,7 +2,7 @@ use gitacl_core::acl_store::AclStore;
 use gitacl_core::{PolicyStore, RepoSession, TenantContext, UpstreamAccess};
 use gitfacet_engine::policy_store::NativePolicyStore;
 use std::process::Command;
-use std::sync::{atomic::AtomicU8, Arc};
+use std::sync::Arc;
 use tempfile::tempdir;
 
 fn run_git(work: &std::path::Path, args: &[&str]) {
@@ -38,10 +38,7 @@ fn session() -> RepoSession {
             branch: "main".into(),
         },
         upstream: UpstreamAccess::default(),
-        josh: gitacl_core::JoshLease::new(
-            "file:///unused".into(),
-            Arc::new(AtomicU8::new(gitacl_core::JOSH_HARDENED)),
-        ),
+        upstream_base: "file:///unused".into(),
     }
 }
 
@@ -223,10 +220,7 @@ async fn native_policy_store_syncs_file_remote_and_reads_locked_policy_history()
             ..Default::default()
         });
     let mut remote_session = session();
-    remote_session.josh = gitacl_core::JoshLease::new(
-        format!("file://{}", dir.path().display()),
-        Arc::new(AtomicU8::new(gitacl_core::JOSH_HARDENED)),
-    );
+    remote_session.upstream_base = format!("file://{}", dir.path().display());
     let head = git_head(&work);
     assert_eq!(store.head_locked(&remote_session).await.unwrap(), head);
     assert_eq!(

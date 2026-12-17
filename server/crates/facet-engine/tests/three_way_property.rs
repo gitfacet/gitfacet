@@ -169,7 +169,7 @@ fn project(
 
 #[test]
 fn seeded_merge_dags_match_incremental_and_rebuild_projection() {
-    if std::env::var("JOSH_ORACLE").ok().as_deref() == Some("1") {
+    if std::env::var("FACET_ORACLE").ok().as_deref() == Some("1") {
         let hook = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/oracle/josh/run.sh");
         if hook.is_file() {
             assert!(Command::new(hook).status().unwrap().success());
@@ -295,7 +295,7 @@ fn seeded_merge_dags_match_incremental_and_rebuild_projection() {
                 fixture.facets.path().to_str().unwrap(),
                 "rev-list",
                 "--objects",
-                "--glob=refs/namespaces/facets/*/refs/heads/*",
+                "--glob=refs/namespaces/facets/refs/namespaces/*/refs/heads/*",
             ])
             .output()
             .unwrap();

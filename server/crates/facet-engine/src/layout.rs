@@ -45,7 +45,7 @@ const FACET_SETTINGS: [(&str, &str); 6] = [
     ("uploadpack.allowAnySHA1InWant", "false"),
     ("uploadpack.allowReachableSHA1InWant", "false"),
     ("uploadpack.allowTipSHA1InWant", "false"),
-    ("uploadpack.allowFilter", "true"),
+    ("uploadpack.allowFilter", "false"),
 ];
 
 fn missing_settings(path: &Path) -> Result<Vec<(&'static str, &'static str)>, EngineError> {
@@ -143,6 +143,7 @@ pub struct MainRepository {
     tenant: String,
     repo: String,
     path: PathBuf,
+    pub push_lock: Arc<Mutex<()>>,
     pub fetch_lock: Arc<Mutex<()>>,
     readers: Arc<AtomicUsize>,
 }
@@ -170,6 +171,7 @@ impl MainRepository {
                 .unwrap_or("repo")
                 .to_string(),
             path,
+            push_lock: Arc::new(Mutex::new(())),
             fetch_lock: Arc::new(Mutex::new(())),
             readers: Arc::new(AtomicUsize::new(0)),
         })
@@ -195,6 +197,7 @@ impl MainRepository {
             tenant: tenant.to_string(),
             repo: repo.to_string(),
             path,
+            push_lock: Arc::new(Mutex::new(())),
             fetch_lock: Arc::new(Mutex::new(())),
             readers: Arc::new(AtomicUsize::new(0)),
         })
