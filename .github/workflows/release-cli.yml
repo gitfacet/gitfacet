@@ -336,11 +336,11 @@ jobs:
           if gh release view "$TAG" --repo "$TAP_REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" --repo "$TAP_REPO" --clobber "${assets[@]}"
           else
-            notes=$(printf '%s\n\n%s\n- `%s`\n- `%s`\n' \
+            notes=$(printf '%s\n\n%s\n%s\n%s\n' \
               "Prebuilt binaries for GitFacet CLI (\`gfct\`) ${TAG}." \
               "Install:" \
-              "brew install gitfacet/tap/gfct" \
-              "curl -fsSL https://gitfacet.com/install.sh | sh")
+              "- \`brew install gitfacet/tap/gfct\`" \
+              "- \`curl -fsSL https://gitfacet.com/install.sh | sh\`")
             gh release create "$TAG" --repo "$TAP_REPO" --title "gfct $TAG" --notes "$notes" "${assets[@]}"
           fi
 
