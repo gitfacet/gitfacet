@@ -812,15 +812,19 @@ export function createStorageClient(input: StorageClientInput) {
           storageRepoName: target.repoName,
         })
       : await input.tokens.adminProvisionToken(target.installationId);
-    const response = await request(
-      fetcher,
-      path(target.org, target.repoName),
-      { method: "DELETE", headers: headers(token.token) },
-      requestOptions,
-    ).catch((error) => {
-      if (errorStatus(error) === 404) return null;
-      throw error;
-    });
+    const response = await queue
+      .run(target.installationId, () =>
+        request(
+          fetcher,
+          path(target.org, target.repoName),
+          { method: "DELETE", headers: headers(token.token) },
+          requestOptions,
+        ),
+      )
+      .catch((error) => {
+        if (errorStatus(error) === 404) return null;
+        throw error;
+      });
     return response === null || response.status === 204 || response.status === 404;
   }
 

@@ -5,6 +5,7 @@ This operator migration replaces a customer-provided GitHub repository (`byo_git
 ## Prerequisites
 
 - Node.js matching `web/package.json` (`>=24`).
+- Database migrations through `0008_byo_migration_provenance.sql` applied (`node db/migrate.mjs`).
 - `DATABASE_URL` targeting the GitFacet Postgres database.
 - `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` to read existing BYO repositories.
 - `GITHUB_STORAGE_APP_ID`, `GITHUB_STORAGE_APP_PRIVATE_KEY`, and shard configuration via `GITHUB_STORAGE_POOL` (or `GITHUB_STORAGE_ORG` + `GITHUB_STORAGE_INSTALLATION_ID`).
@@ -35,13 +36,13 @@ For each eligible repository, the tool:
 1. Reads the BYO source `default_branch` head SHA using an installation read token.
 2. Provisions a new private `r-<ULID>` repository in the selected shard via `gitfacet-storage`.
 3. Mirrors the `default_branch` history in a mode-`0700` temporary bare repository (passing credentials only via `http.extraHeader` env config, never in URLs or command arguments), then verifies that both target and source heads match (retrying concurrent source moves).
-4. Atomically promotes the `workspace_repos` row in place and dispatches a best-effort gateway cache purge for the legacy BYO replica path.
+4. Atomically promotes the `workspace_repos` row in place—recording `migrated_from_github_repo_id` so subsequent BYO installation syncs skip the migrated repository instead of resurrecting a duplicate `byo_github` row—and dispatches a best-effort gateway cache purge for the legacy BYO replica path.
 
 If any step fails before the database promotion commits, the script cleans up the newly created orphan `r-<ULID>` repository on GitHub and leaves Postgres untouched. Post-promotion purge failures never roll back or delete the promoted repository.
 
 ## Verify
 
-Re-run `--dry-run`; completed migrations leave zero `byo_github` candidates for that scope. Confirm in the database or dashboard that the repository is private, `provisioning_state` is `ready`, and existing service accounts remain attached.
+Re-run `--dry-run`; completed migrations leave zero `byo_github` candidates for that scope even if a legacy BYO installation sync runs afterward. Confirm in the database or dashboard that the repository is private, `provisioning_state` is `ready`, `migrated_from_github_repo_id` is populated when a BYO `github_repo_id` existed, and existing service accounts remain attached.
 
 ## Client clone URL cutover
 

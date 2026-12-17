@@ -343,3 +343,112 @@ test("createPrivateRepo requests a private non-initialized repository and recove
     has_wiki: false,
   });
 });
+
+test("deletePrivateRepo validates opaque names, queues mutations, handles 204/404/403, and falls back to adminProvisionToken", async () => {
+  const opaque = generateOpaqueRepoName(3);
+  const waits: number[] = [];
+  let now = 0;
+  const queue = new InstallationMutationQueue({
+    now: () => now,
+    minIntervalMs: 250,
+    sleep: async (ms) => {
+      waits.push(ms);
+      now += ms;
+    },
+  });
+
+  let tokenCalls = 0;
+  let fetchCalls = 0;
+  const calls: { url: string; method?: string; auth?: string | null }[] = [];
+  let nextStatus = 204;
+
+  const client = createStorageClient({
+    tokens: {
+      async repoWriteToken() {
+        return { token: "w", expires_at: new Date(Date.now() + 3_600_000).toISOString() };
+      },
+      async repoReadToken() {
+        return { token: "r", expires_at: new Date(Date.now() + 3_600_000).toISOString() };
+      },
+      async repoAdminToken({ storageRepoName }) {
+        tokenCalls++;
+        return {
+          token: `repo-admin-${storageRepoName}`,
+          expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+        };
+      },
+      async adminProvisionToken() {
+        tokenCalls++;
+        return { token: "prov-admin", expires_at: new Date(Date.now() + 3_600_000).toISOString() };
+      },
+    },
+    fetch: async (url, init) => {
+      fetchCalls++;
+      const headers = new Headers(init?.headers);
+      calls.push({ url, method: init?.method, auth: headers.get("authorization") });
+      if (nextStatus === 429) {
+        return new Response("rate limited", { status: 429, headers: { "retry-after": "2" } });
+      }
+      return new Response(null, { status: nextStatus });
+    },
+    queue,
+    maxRetries: 0,
+  });
+
+  await assert.rejects(
+    () => client.deletePrivateRepo({ installationId: 10, org: "storage", repoName: "not-opaque" }),
+    StorageValidationError,
+  );
+  assert.equal(tokenCalls, 0);
+  assert.equal(fetchCalls, 0);
+
+  assert.equal(await client.deletePrivateRepo({ installationId: 10, org: "storage", repoName: opaque }), true);
+  assert.equal(calls.at(-1)?.method, "DELETE");
+  assert.equal(calls.at(-1)?.url, `https://api.github.com/repos/storage/${opaque}`);
+  assert.equal(calls.at(-1)?.auth, `token repo-admin-${opaque}`);
+
+  nextStatus = 404;
+  assert.equal(await client.deletePrivateRepo({ installationId: 10, org: "storage", repoName: opaque }), true);
+  assert.deepEqual(waits, [250], "second mutation through deletePrivateRepo respects installation queue spacing");
+
+  nextStatus = 429;
+  await assert.rejects(
+    () => client.deletePrivateRepo({ installationId: 10, org: "storage", repoName: opaque }),
+    StorageRateLimitError,
+  );
+  assert.equal(queue.cooldownUntilMs(10), 2500);
+
+  nextStatus = 200;
+  await queue.run(10, async () => "after-cooldown");
+  assert.equal(waits.at(-1), 2000);
+
+  nextStatus = 403;
+  await assert.rejects(
+    () => client.deletePrivateRepo({ installationId: 11, org: "storage", repoName: opaque }),
+    StorageForbiddenError,
+  );
+
+  // Fallback to adminProvisionToken when repoAdminToken is omitted.
+  const fallbackCalls: string[] = [];
+  const fallbackClient = createStorageClient({
+    tokens: {
+      async repoWriteToken() {
+        return { token: "w", expires_at: new Date(Date.now() + 3_600_000).toISOString() };
+      },
+      async repoReadToken() {
+        return { token: "r", expires_at: new Date(Date.now() + 3_600_000).toISOString() };
+      },
+      async adminProvisionToken() {
+        return { token: "prov-fallback", expires_at: new Date(Date.now() + 3_600_000).toISOString() };
+      },
+    },
+    fetch: async (_url, init) => {
+      fallbackCalls.push(new Headers(init?.headers).get("authorization") ?? "");
+      return new Response(null, { status: 204 });
+    },
+    queue: new InstallationMutationQueue({ minIntervalMs: 0 }),
+    maxRetries: 0,
+  });
+  assert.equal(await fallbackClient.deletePrivateRepo({ installationId: 12, org: "storage", repoName: opaque }), true);
+  assert.deepEqual(fallbackCalls, ["token prov-fallback"]);
+});

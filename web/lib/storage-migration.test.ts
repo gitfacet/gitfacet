@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { memoryState, memoryStore } from "./testing/memory-store.ts";
+import { fakeFetch, memoryState, memoryStore } from "./testing/memory-store.ts";
+import { createGitHubClient } from "./github-app.ts";
+import { syncInstallation } from "./github-sync.ts";
 import {
   createCliMigrationDeps,
   deriveManagedSlugForByo,
@@ -242,4 +244,56 @@ test("createCliMigrationDeps returns bare readToken strings and forwards webUrl 
   assert.deepEqual(mirrorCalls, [
     { githubUrl: "http://127.0.0.1:4100", sourceToken: "bare-source-token", targetToken: "wrapped-target-token" },
   ]);
+});
+
+test("post-migration installation sync does not resurrect BYO candidate or fail --dry-run verify", async () => {
+  const { store, state } = fixture();
+  const migrationDeps = {
+    store,
+    config: { shards: [{ org: "gitfacet-repos", installationId: 99, weight: 1, acceptNew: true }] },
+    storage: {
+      createPrivateRepo: async ({ org, repoName }: { org: string; repoName: string }) => ({
+        id: 123,
+        full_name: `${org}/${repoName}`,
+        name: repoName,
+        private: true,
+        default_branch: "main",
+      }),
+    },
+    readInstallationToken: async () => "source-token",
+    readRef: async () => "sha-1",
+    mirror: async () => undefined,
+    storageToken: async () => "target-token",
+    purgeGateway: async () => true,
+    now: () => 1,
+  };
+  const applied = await migrateByoRepos(migrationDeps, { dryRun: false });
+  assert.equal(applied.migrated, 1);
+  assert.equal(state.repos[0].migratedFromGithubRepoId, 42);
+
+  const f = fakeFetch({
+    "GET /app/installations/7": () => ({
+      status: 200,
+      body: { id: 7, account: { id: 1, login: "acme", type: "Organization" }, repository_selection: "selected", html_url: "https://github.com/acme", suspended_at: null },
+    }),
+    "GET /installation/repositories?per_page=100": () => ({
+      status: 200,
+      body: { total_count: 1, repositories: [{ id: 42, full_name: "acme/docs", name: "docs", private: true, default_branch: "main" }] },
+    }),
+  });
+  await syncInstallation(7, {
+    store,
+    client: createGitHubClient({ apiUrl: "https://api.test", webUrl: "https://web.test", fetch: f }),
+    appJwt: () => "jwt",
+    metadataToken: async () => "meta",
+    forgetTokens: () => {},
+    log: () => {},
+  });
+
+  assert.equal(state.repos.length, 1);
+  assert.equal(state.repos[0].storageProvider, "managed_github");
+  assert.equal(state.repos[0].migratedFromGithubRepoId, 42);
+
+  const verify = await migrateByoRepos(migrationDeps, { dryRun: true });
+  assert.equal(verify.candidates.length, 0);
 });

@@ -116,3 +116,93 @@ test("unknown installation in database -> no-op", async () => {
   assert.equal(await syncInstallation(12345, s.deps), "unknown");
   assert.equal(s.f.log.length, 0);
 });
+
+test("promoted BYO repo is ignored by subsequent installation syncs, renames, removals, and uninstalls", async () => {
+  const s = await setup({ pages: [[repo(1, "acme/one"), repo(2, "acme/two")]] });
+  assert.equal(await syncInstallation(7, s.deps), "synced");
+  const one = s.store.state.repos.find((r) => r.githubRepoId === 1)!;
+  const promoted = await s.store.promoteByoRepoToManaged({
+    repoId: one.id,
+    repoSlug: "one",
+    storageOrg: "gitfacet-repos",
+    storageInstallationId: 99,
+    storageRepoName: "r-0123456789abcdefghjkmnpqrs",
+    storageRepoId: 5001,
+    defaultBranch: "main",
+  });
+  assert.ok(promoted);
+  assert.equal(promoted.migratedFromGithubRepoId, 1);
+
+  // GitHub installation still lists legacy repo id=1 (even after rename) alongside unmigrated repo id=2.
+  const s2 = await setup({ pages: [[repo(1, "acme/one-renamed"), repo(2, "acme/two")]] });
+  s2.store.state.workspaces = s.store.state.workspaces;
+  s2.store.state.installations = s.store.state.installations;
+  s2.store.state.repos = s.store.state.repos;
+  assert.equal(await syncInstallation(7, s2.deps), "synced");
+  assert.equal(s2.store.state.installations[0].lastSyncError, null);
+  assert.equal(s2.store.state.repos.length, 2);
+  assert.equal(s2.store.state.repos.filter((r) => r.storageProvider === "byo_github").length, 1);
+  assert.equal(s2.store.state.repos.find((r) => r.id === one.id)?.storageProvider, "managed_github");
+  assert.equal(s2.store.state.repos.find((r) => r.id === one.id)?.githubRepoId, 5001);
+
+  // Removing the legacy repo from the BYO installation leaves the promoted managed repo intact.
+  const s3 = await setup({ pages: [[repo(2, "acme/two")]] });
+  s3.store.state.workspaces = s.store.state.workspaces;
+  s3.store.state.installations = s.store.state.installations;
+  s3.store.state.repos = s.store.state.repos;
+  await syncInstallation(7, s3.deps);
+  assert.equal(s3.store.state.repos.filter((r) => r.id === one.id).length, 1);
+
+  // Uninstalling the BYO installation removes remaining BYO repos but preserves promoted managed repo.
+  const s4 = await setup({ pages: [], gone: true });
+  s4.store.state.workspaces = s.store.state.workspaces;
+  s4.store.state.installations = s.store.state.installations;
+  s4.store.state.repos = s.store.state.repos;
+  assert.equal(await syncInstallation(7, s4.deps), "deleted");
+  assert.deepEqual(
+    s4.store.state.repos.map((r) => [r.id, r.storageProvider]),
+    [[one.id, "managed_github"]],
+  );
+});
+
+test("another workspace installation reporting a migrated BYO githubRepoId records conflict without inserting", async () => {
+  const s = await setup({ pages: [[repo(1, "acme/one")]] });
+  await syncInstallation(7, s.deps);
+  const one = s.store.state.repos[0]!;
+  await s.store.promoteByoRepoToManaged({
+    repoId: one.id,
+    repoSlug: "one",
+    storageOrg: "gitfacet-repos",
+    storageInstallationId: 99,
+    storageRepoName: "r-0123456789abcdefghjkmnpqrs",
+    storageRepoId: 5001,
+    defaultBranch: "main",
+  });
+
+  const otherWs = await s.store.upsertWorkspace("org_other", "other", "Other");
+  await s.store.linkInstallation(otherWs, {
+    installationId: 8, accountId: 2, accountLogin: "other", accountType: "Organization", repositorySelection: "selected",
+    htmlUrl: "x", installedByUserId: "user_b", installedByGithubId: 2, installedByGithubLogin: "b",
+  });
+  const sOther = await setup({ pages: [[repo(1, "acme/one")]] });
+  sOther.store.state.workspaces = s.store.state.workspaces;
+  sOther.store.state.installations = s.store.state.installations;
+  sOther.store.state.repos = s.store.state.repos;
+  // Re-wire fakeFetch for installation 8 using installation 7's pages shape by replacing route:
+  const f8 = fakeFetch({
+    "GET /app/installations/8": () => ({
+      status: 200,
+      body: { id: 8, account: { id: 2, login: "other", type: "Organization" }, repository_selection: "selected", html_url: "x", suspended_at: null },
+    }),
+    "GET /installation/repositories?per_page=100": () => ({
+      status: 200,
+      body: { total_count: 1, repositories: [repo(1, "acme/one")] },
+    }),
+  });
+  await syncInstallation(8, {
+    ...sOther.deps,
+    client: createGitHubClient({ apiUrl: "https://api.test", webUrl: "https://web.test", fetch: f8 }),
+  });
+  assert.equal(s.store.state.repos.length, 1);
+  assert.match(s.store.state.installations.find((i) => i.installationId === 8)!.lastSyncError ?? "", /acme\/one/);
+});

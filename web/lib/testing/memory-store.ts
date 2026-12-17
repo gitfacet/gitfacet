@@ -288,7 +288,25 @@ export function memoryStore(
     async promoteByoRepoToManaged(input) {
       const r = s.repos.find((x) => x.id === input.repoId && x.storageProvider === "byo_github");
       if (!r) return null;
-      Object.assign(r, { storageProvider: "managed_github", installationId: null, private: true, repoSlug: input.repoSlug.toLowerCase(), storageOrg: input.storageOrg.toLowerCase(), storageInstallationId: input.storageInstallationId, storageRepoName: input.storageRepoName, storageRepoId: input.storageRepoId, githubRepo: `${input.storageOrg.toLowerCase()}/${input.storageRepoName}`, githubRepoId: input.storageRepoId, defaultBranch: input.defaultBranch, provisioningState: "ready", provisioningError: null });
+      const previousGithubRepoId =
+        r.githubRepoId != null && r.githubRepoId > 0 ? r.githubRepoId : null;
+      Object.assign(r, {
+        storageProvider: "managed_github",
+        installationId: null,
+        private: true,
+        repoSlug: input.repoSlug.toLowerCase(),
+        storageOrg: input.storageOrg.toLowerCase(),
+        storageInstallationId: input.storageInstallationId,
+        storageRepoName: input.storageRepoName,
+        storageRepoId: input.storageRepoId,
+        migratedFromGithubRepoId:
+          r.migratedFromGithubRepoId ?? previousGithubRepoId,
+        githubRepo: `${input.storageOrg.toLowerCase()}/${input.storageRepoName}`,
+        githubRepoId: input.storageRepoId,
+        defaultBranch: input.defaultBranch,
+        provisioningState: "ready",
+        provisioningError: null,
+      });
       write();
       return r;
     },
@@ -313,6 +331,7 @@ export function memoryStore(
         storageInstallationId: input.storageInstallationId,
         storageRepoName: input.storageRepoName,
         storageRepoId: null,
+        migratedFromGithubRepoId: null,
         provisioningState: "provisioning",
         provisioningError: null,
         defaultBranch: input.defaultBranch ?? "main",
@@ -372,6 +391,11 @@ export function memoryStore(
       return m;
     },
     async upsertRepo(inst, repo, enabledIfNew) {
+      const migrated = s.repos.find(
+        (r) => r.migratedFromGithubRepoId === repo.githubRepoId,
+      );
+      if (migrated)
+        return migrated.workspaceId === inst.workspaceId ? "ok" : "conflict";
       if (
         s.repos.some(
           (r) =>
@@ -406,6 +430,7 @@ export function memoryStore(
           storageInstallationId: null,
           storageRepoName: null,
           storageRepoId: null,
+          migratedFromGithubRepoId: null,
           provisioningState: "ready",
           provisioningError: null,
         });

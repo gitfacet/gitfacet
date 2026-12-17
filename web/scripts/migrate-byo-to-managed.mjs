@@ -54,6 +54,7 @@ export function createPgStore(client) {
     "storage_installation_id",
     "storage_repo_name",
     "storage_repo_id",
+    "migrated_from_github_repo_id",
     "provisioning_state",
     "provisioning_error",
     "default_branch",
@@ -74,6 +75,10 @@ export function createPgStore(client) {
     storageInstallationId: r.storage_installation_id == null ? null : Number(r.storage_installation_id),
     storageRepoName: r.storage_repo_name,
     storageRepoId: r.storage_repo_id == null ? null : Number(r.storage_repo_id),
+    migratedFromGithubRepoId:
+      r.migrated_from_github_repo_id == null
+        ? null
+        : Number(r.migrated_from_github_repo_id),
     provisioningState: r.provisioning_state,
     provisioningError: r.provisioning_error,
     defaultBranch: String(r.default_branch),
@@ -144,6 +149,10 @@ export function createPgStore(client) {
                 storage_installation_id = $4,
                 storage_repo_name = $5,
                 storage_repo_id = $6,
+                migrated_from_github_repo_id = COALESCE(
+                  migrated_from_github_repo_id,
+                  CASE WHEN github_repo_id > 0 THEN github_repo_id ELSE NULL END
+                ),
                 github_repo = $3 || '/' || $5,
                 github_repo_id = $6,
                 default_branch = $7,

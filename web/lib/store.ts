@@ -33,6 +33,7 @@ export type RepoRecord = {
   storageInstallationId?: number | null;
   storageRepoName?: string | null;
   storageRepoId?: number | null;
+  migratedFromGithubRepoId?: number | null;
   provisioningState?: ProvisioningState;
   provisioningError?: string | null;
   defaultBranch: string;

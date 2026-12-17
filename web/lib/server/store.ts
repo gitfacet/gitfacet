@@ -17,7 +17,7 @@ type Row = Record<string, unknown>;
 
 const instCols = `installation_id, workspace_id, org_id, account_id, account_login, account_type,
   repository_selection, html_url, status, last_synced_at, last_sync_error`;
-const repoCols = `id, workspace_id, storage_provider, repo_slug, github_app_installation_id, github_repo, github_repo_id, storage_org, storage_installation_id, storage_repo_name, storage_repo_id, provisioning_state, provisioning_error, default_branch, private, enabled`;
+const repoCols = `id, workspace_id, storage_provider, repo_slug, github_app_installation_id, github_repo, github_repo_id, storage_org, storage_installation_id, storage_repo_name, storage_repo_id, migrated_from_github_repo_id, provisioning_state, provisioning_error, default_branch, private, enabled`;
 
 const toInst = (r: Row): InstallationRow => ({
   installationId: Number(r.installation_id),
@@ -55,6 +55,10 @@ const toRepo = (r: Row): RepoRecord => ({
       : Number(r.storage_installation_id),
   storageRepoName: (r.storage_repo_name as string | null) ?? null,
   storageRepoId: r.storage_repo_id == null ? null : Number(r.storage_repo_id),
+  migratedFromGithubRepoId:
+    r.migrated_from_github_repo_id == null
+      ? null
+      : Number(r.migrated_from_github_repo_id),
   provisioningState:
     (r.provisioning_state as ProvisioningState | undefined) ?? "ready",
   provisioningError: (r.provisioning_error as string | null) ?? null,
@@ -407,6 +411,10 @@ function makeStore(db: Queryable, inTx: boolean): Store {
                 storage_installation_id = $4,
                 storage_repo_name = $5,
                 storage_repo_id = $6,
+                migrated_from_github_repo_id = COALESCE(
+                  migrated_from_github_repo_id,
+                  CASE WHEN github_repo_id > 0 THEN github_repo_id ELSE NULL END
+                ),
                 github_repo = $3 || '/' || $5,
                 github_repo_id = $6,
                 default_branch = $7,
@@ -475,6 +483,14 @@ function makeStore(db: Queryable, inTx: boolean): Store {
       );
     },
     async upsertRepo(inst, repo, enabledIfNew) {
+      const [migrated] = await q(
+        `SELECT workspace_id FROM workspace_repos WHERE migrated_from_github_repo_id = $1`,
+        [repo.githubRepoId],
+      );
+      if (migrated)
+        return String(migrated.workspace_id) === inst.workspaceId
+          ? "ok"
+          : "conflict";
       // Does the name belong to another repository (another installation, or pre-GitHub-App row)?
       const [clash] = await q(
         `SELECT id FROM workspace_repos WHERE github_repo = $1 AND github_repo_id IS DISTINCT FROM $2`,
@@ -492,13 +508,17 @@ function makeStore(db: Queryable, inTx: boolean): Store {
         return "conflict";
       if (byId) {
         await q(
-          `UPDATE workspace_repos SET github_repo = $2, default_branch = $3, private = $4, updated_at = now() WHERE id = $1`,
+          `UPDATE workspace_repos SET github_repo = $2, default_branch = $3, private = $4, updated_at = now() WHERE id = $1 AND storage_provider = 'byo_github'`,
           [byId.id, repo.githubRepo, repo.defaultBranch, repo.private],
         );
       } else {
-        await q(
+        const [inserted] = await q(
           `INSERT INTO workspace_repos (workspace_id, github_repo, github_app_installation_id, github_repo_id, default_branch, private, enabled, storage_provider, provisioning_state)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, 'byo_github', 'ready')`,
+           SELECT $1::uuid, $2::text, $3::bigint, $4::bigint, $5::text, $6::boolean, $7::boolean, 'byo_github', 'ready'
+           WHERE NOT EXISTS (
+             SELECT 1 FROM workspace_repos WHERE migrated_from_github_repo_id = $4::bigint
+           )
+           RETURNING id`,
           [
             inst.workspaceId,
             repo.githubRepo,
@@ -509,6 +529,17 @@ function makeStore(db: Queryable, inTx: boolean): Store {
             enabledIfNew,
           ],
         );
+        if (!inserted) {
+          const [migratedAfter] = await q(
+            `SELECT workspace_id FROM workspace_repos WHERE migrated_from_github_repo_id = $1`,
+            [repo.githubRepoId],
+          );
+          if (
+            migratedAfter &&
+            String(migratedAfter.workspace_id) !== inst.workspaceId
+          )
+            return "conflict";
+        }
       }
       return "ok";
     },
