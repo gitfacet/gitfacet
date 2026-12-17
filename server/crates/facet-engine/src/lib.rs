@@ -61,7 +61,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             cache_root: PathBuf::from("/cache"),
-            max_history_commits: 200_000,
+            max_history_commits: 250_000,
             max_rule_bytes: 64 * 1024,
             max_periods: 5_000,
             max_rebuild_wall_time: Duration::from_secs(300),

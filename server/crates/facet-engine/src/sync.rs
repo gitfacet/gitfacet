@@ -123,11 +123,56 @@ fn ls_refs_client() -> Result<&'static reqwest::Client, EngineError> {
         .get_or_init(|| {
             reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                .pool_idle_timeout(Duration::from_secs(2))
                 .build()
                 .map_err(|_| ())
         })
         .as_ref()
         .map_err(|_| EngineError::Internal)
+}
+
+enum FetchOutcome {
+    Ok(bytes::Bytes),
+    NonSuccess,
+}
+
+async fn send_bytes_with_retry<F>(
+    mut build: F,
+    fallback_on_non_success: bool,
+) -> Result<FetchOutcome, EngineError>
+where
+    F: FnMut() -> reqwest::RequestBuilder,
+{
+    for attempt in 0..2 {
+        let response = match build().send().await {
+            Ok(response) => response,
+            Err(err) if attempt == 0 && !err.is_timeout() => continue,
+            Err(_) => return Err(EngineError::Unavailable),
+        };
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(EngineError::UpstreamDenied(401));
+        }
+        if response.status() == reqwest::StatusCode::FORBIDDEN {
+            return Err(EngineError::UpstreamDenied(403));
+        }
+        if !response.status().is_success() {
+            if fallback_on_non_success {
+                return Ok(FetchOutcome::NonSuccess);
+            }
+            return Err(EngineError::Unavailable);
+        }
+        match response.bytes().await {
+            Ok(bytes) => {
+                if bytes.len() > MAX_LS_REFS_BYTES {
+                    return Err(EngineError::BudgetExceeded);
+                }
+                return Ok(FetchOutcome::Ok(bytes));
+            }
+            Err(err) if attempt == 0 && !err.is_timeout() => continue,
+            Err(_) => return Err(EngineError::Unavailable),
+        }
+    }
+    Err(EngineError::Unavailable)
 }
 
 fn parse_ls_refs_v2(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -169,32 +214,26 @@ async fn http_ls_refs(remote: &str, opts: &SyncOptions) -> Result<Vec<u8>, Engin
         return http_ls_refs_v0(remote, opts, client).await;
     }
     let body = b"0014command=ls-refs\n0001001bref-prefix refs/heads/\n0000";
-    let mut request = client
-        .post(endpoint)
-        .timeout(opts.timeout)
-        .header("Git-Protocol", "version=2")
-        .header("Content-Type", "application/x-git-upload-pack-request")
-        .body(body.as_slice());
-    if let Some(auth) = &opts.authorization {
-        request = request.header("Authorization", auth);
-    }
-    let response = request.send().await.map_err(|_| EngineError::Unavailable)?;
-    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(EngineError::UpstreamDenied(401));
-    }
-    if response.status() == reqwest::StatusCode::FORBIDDEN {
-        return Err(EngineError::UpstreamDenied(403));
-    }
-    if !response.status().is_success() {
-        return http_ls_refs_v0(remote, opts, client).await;
-    }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|_| EngineError::Unavailable)?;
-    if bytes.len() > MAX_LS_REFS_BYTES {
-        return Err(EngineError::BudgetExceeded);
-    }
+    let bytes = match send_bytes_with_retry(
+        || {
+            let mut request = client
+                .post(&endpoint)
+                .timeout(opts.timeout)
+                .header("Git-Protocol", "version=2")
+                .header("Content-Type", "application/x-git-upload-pack-request")
+                .body(body.as_slice());
+            if let Some(auth) = &opts.authorization {
+                request = request.header("Authorization", auth);
+            }
+            request
+        },
+        true,
+    )
+    .await?
+    {
+        FetchOutcome::Ok(bytes) => bytes,
+        FetchOutcome::NonSuccess => return http_ls_refs_v0(remote, opts, client).await,
+    };
     match parse_ls_refs_v2(&bytes) {
         Some(heads) => Ok(heads),
         None => http_ls_refs_v0(remote, opts, client).await,
@@ -210,27 +249,20 @@ async fn http_ls_refs_v0(
         "{}/info/refs?service=git-upload-pack",
         remote.trim_end_matches('/')
     );
-    let mut request = client.get(endpoint).timeout(opts.timeout);
-    if let Some(auth) = &opts.authorization {
-        request = request.header("Authorization", auth);
-    }
-    let response = request.send().await.map_err(|_| EngineError::Unavailable)?;
-    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(EngineError::UpstreamDenied(401));
-    }
-    if response.status() == reqwest::StatusCode::FORBIDDEN {
-        return Err(EngineError::UpstreamDenied(403));
-    }
-    if !response.status().is_success() {
+    let FetchOutcome::Ok(bytes) = send_bytes_with_retry(
+        || {
+            let mut request = client.get(&endpoint).timeout(opts.timeout);
+            if let Some(auth) = &opts.authorization {
+                request = request.header("Authorization", auth);
+            }
+            request
+        },
+        false,
+    )
+    .await?
+    else {
         return Err(EngineError::Unavailable);
-    }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|_| EngineError::Unavailable)?;
-    if bytes.len() > MAX_LS_REFS_BYTES {
-        return Err(EngineError::BudgetExceeded);
-    }
+    };
     let mut out = Vec::new();
     let mut pos = 0;
     while pos + 4 <= bytes.len() {
@@ -358,4 +390,94 @@ fn local_branches(repo: &MainRepository, max: usize) -> Result<BTreeMap<String, 
         }
     }
     Ok(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    fn read_http_headers(stream: &mut TcpStream) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 512];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut chunk).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    fn pkt_line(payload: &[u8]) -> Vec<u8> {
+        let mut out = format!("{:04x}", payload.len() + 4).into_bytes();
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ls_remote_retries_once_on_stale_keepalive_socket() {
+        let oid_hex = "0123456789abcdef0123456789abcdef01234567";
+        let mut adv = Vec::new();
+        adv.extend_from_slice(&pkt_line(b"# service=git-upload-pack\n"));
+        adv.extend_from_slice(b"0000");
+        adv.extend_from_slice(&pkt_line(
+            format!("{oid_hex} refs/heads/main\0multi_ack\n").as_bytes(),
+        ));
+        adv.extend_from_slice(b"0000");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let conn_count = Arc::clone(&connections);
+        let body = adv.clone();
+
+        let server = std::thread::spawn(move || {
+            // Connection 1: serve request 1 cleanly without Connection: close, then close mid-request
+            // when the pooled connection is reused for request 2.
+            let (mut s1, _) = listener.accept().unwrap();
+            conn_count.fetch_add(1, Ordering::SeqCst);
+            s1.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            read_http_headers(&mut s1);
+            let hdr1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            s1.write_all(hdr1.as_bytes()).unwrap();
+            s1.write_all(&body).unwrap();
+            s1.flush().unwrap();
+
+            let mut probe = [0u8; 64];
+            let _ = s1.read(&mut probe);
+            drop(s1);
+
+            // Connection 2: serve the retried request 2 cleanly.
+            let (mut s2, _) = listener.accept().unwrap();
+            conn_count.fetch_add(1, Ordering::SeqCst);
+            s2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            read_http_headers(&mut s2);
+            let hdr2 = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            s2.write_all(hdr2.as_bytes()).unwrap();
+            s2.write_all(&body).unwrap();
+            s2.flush().unwrap();
+        });
+
+        let remote = format!("http://{addr}/repo.git");
+        let opts = SyncOptions::default();
+        let h1 = ls_remote_heads(&remote, &opts).await.unwrap();
+        let h2 = ls_remote_heads(&remote, &opts).await.unwrap();
+        let expected = Oid::from_hex(oid_hex).unwrap();
+        assert_eq!(h1.get("main"), Some(&expected));
+        assert_eq!(h2.get("main"), Some(&expected));
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+        server.join().unwrap();
+    }
 }

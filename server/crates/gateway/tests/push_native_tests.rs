@@ -1068,3 +1068,45 @@ async fn native_push_rejects_hidden_blob_graft_without_blob_in_pack() {
     .status
     .success());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receive_advertise_enforces_push_rate_limit_with_429() {
+    let root = TempDir::new("push-rate-limit");
+    let (_, bare, _, _) = seed_fixture_upstream(root.path());
+    let upstream_addr = start_upstream_http(bare).await;
+    let upstream_url = format!("http://{upstream_addr}");
+    let (gw_addr, app, _) = start_gateway(root.path(), &upstream_url).await;
+
+    let limit = app.gw.cfg.limits.pushes_per_minute;
+    assert!(limit > 0);
+    for _ in 0..limit {
+        app.limits.allow_push("default\0\0alice").unwrap();
+    }
+
+    let http = reqwest::Client::new();
+    let denied = http
+        .get(format!(
+            "http://{gw_addr}/org/repo.git/info/refs?service=git-receive-pack"
+        ))
+        .header(header::AUTHORIZATION, basic_auth("alice", "pw"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(denied.headers().contains_key(header::RETRY_AFTER));
+    let body = denied.text().await.unwrap();
+    assert!(
+        body.contains("rate-limit"),
+        "expected rate-limit body on 429 advertisement, got: {body:?}"
+    );
+
+    let bob_ok = http
+        .get(format!(
+            "http://{gw_addr}/org/repo.git/info/refs?service=git-receive-pack"
+        ))
+        .header(header::AUTHORIZATION, basic_auth("bob", "pw"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_ok.status(), StatusCode::OK);
+}

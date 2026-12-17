@@ -173,7 +173,7 @@ print("; ".join(sorted(hits)))
 sc_T_FUITE_09() {
   cont_up || { ko "container startup"; return; }
   local gateway_count
-  gateway_count="$(cx sh -c 'pgrep -fc git-acl-gateway || true')"
+  gateway_count="$(cx sh -c 'pgrep -f git-acl-gateway | wc -l' | tr -d '[:space:]')"
   if [ "$gateway_count" -ge 1 ]; then ok; else ko "git-acl-gateway process not found"; fi
   if cx sh -c 'pgrep -af "josh-proxy|FacetEngine" >/dev/null 2>&1'; then
     ko "legacy josh-proxy or FacetEngine process found"

@@ -3,9 +3,17 @@
 
 UPLOAD_Q="service=git-upload-pack"
 
-# facet_engine_logs: facet-engine logs since the watermark.
-facet_engine_log_mark() { FACET_ENGINE_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; }
-facet_engine_logs() { cat "$WORK/gateway-main.log"; compose logs --no-color --since "$FACET_ENGINE_SINCE" upstream 2>/dev/null; }
+# facet_engine_logs: upstream access logs + gateway logs (excluding rejected tenant lookup lines).
+facet_engine_log_mark() {
+  FACET_ENGINE_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  GW_LOG_OFFSET="$(wc -c <"$WORK/gateway-main.log" 2>/dev/null | tr -d '[:space:]')"
+  GW_LOG_OFFSET="${GW_LOG_OFFSET:-0}"
+}
+facet_engine_logs() {
+  [ -r "$WORK/gateway-main.log" ] || return 1
+  compose logs --no-color --since "$FACET_ENGINE_SINCE" upstream 2>/dev/null || return 1
+  tail -c "+$((GW_LOG_OFFSET + 1))" "$WORK/gateway-main.log" | grep -a -v 'unknown repository or access denied' || true
+}
 
 sc_T_URL_01() {
   local p logs

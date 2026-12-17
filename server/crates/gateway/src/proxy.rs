@@ -766,7 +766,14 @@ where
         match route {
             Route::Advertise => self.advertise(&session, &identity).await,
             Route::Upload => self.upload(session, &identity, req).await,
-            Route::ReceiveAdvertise => self.receive_advertise(&session, &identity).await,
+            Route::ReceiveAdvertise => {
+                if let Err(response) =
+                    self.admit_push(&session.tenant, &identity, req.headers(), false)
+                {
+                    return response;
+                }
+                self.receive_advertise(&session, &identity).await
+            }
             Route::ReceivePack => {
                 let admission =
                     match self.admit_push(&session.tenant, &identity, req.headers(), true) {
