@@ -4,6 +4,9 @@ set -eu
 
 umask 077
 
+export GIT_CONFIG_NOSYSTEM=1
+export GIT_CONFIG_GLOBAL=/dev/null
+
 # Keep Git fetches and protocol handlers confined to advertised, local-safe data.
 export GIT_CONFIG_COUNT=6
 export GIT_CONFIG_KEY_0=uploadpack.allowAnySHA1InWant

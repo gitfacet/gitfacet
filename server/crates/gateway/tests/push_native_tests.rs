@@ -866,6 +866,50 @@ async fn native_push_ff_invisible_advance_hidden_subtree_and_revocation_fence() 
     assert!(!partial_body.contains("refs/heads/main"));
     assert!(partial_body.contains("refs/heads/dev"));
 
+    // Re-granting alice on main advances main past the revoked head, automatically clearing the
+    // branch+head fence on main while keeping dev intact.
+    commit_files(
+        &admin_work,
+        &[(
+            "public/.permissions",
+            Some("version: 2\ninherit: false\ngrants:\n  \"admin\": admin\n  \"alice\": write\n"),
+        )],
+        "re-grant alice on main",
+    );
+    git(
+        &admin_work,
+        &["push", "-q", "origin", "HEAD:refs/heads/main"],
+    );
+    let regranted_adv = reqwest::Client::new()
+        .get(format!(
+            "http://{gw_addr}/org/repo.git/info/refs?service=git-upload-pack"
+        ))
+        .header(header::AUTHORIZATION, basic_auth("alice", "pw"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(regranted_adv.status(), StatusCode::OK);
+    let regranted_body = regranted_adv.text().await.unwrap();
+    assert!(
+        regranted_body.contains("refs/heads/main"),
+        "alice must regain main immediately after re-grant"
+    );
+    assert!(regranted_body.contains("refs/heads/dev"));
+
+    // Revoke alice again on both main and dev so alice has no remaining access anywhere.
+    commit_files(
+        &admin_work,
+        &[(
+            "public/.permissions",
+            Some("version: 2\ninherit: false\ngrants:\n  \"admin\": admin\n"),
+        )],
+        "re-revoke alice on main",
+    );
+    git(
+        &admin_work,
+        &["push", "-q", "origin", "HEAD:refs/heads/main"],
+    );
+
     // Also revoke alice on dev so alice has no remaining access anywhere in the repository.
     let admin_dev = root.path().join("admin-dev");
     git(
@@ -904,4 +948,123 @@ async fn native_push_ff_invisible_advance_hidden_subtree_and_revocation_fence() 
         .await
         .unwrap();
     assert_eq!(denied_resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_push_rejects_hidden_blob_graft_without_blob_in_pack() {
+    let root = TempDir::new("hidden-graft");
+    let (_seed, bare, hidden_blob, _) = seed_fixture_upstream(root.path());
+    let upstream_addr = start_upstream_http(bare.clone()).await;
+    let upstream_url = format!("http://{upstream_addr}");
+    let (gw_addr, _app, _facets) = start_gateway(root.path(), &upstream_url).await;
+
+    let alice_url = format!("http://alice:pw@{gw_addr}/org/repo.git");
+    let alice_work = root.path().join("alice-graft");
+    git(
+        root.path(),
+        &[
+            "clone",
+            "-q",
+            "-b",
+            "main",
+            &alice_url,
+            alice_work.to_str().unwrap(),
+        ],
+    );
+    let old_tip = git(&alice_work, &["rev-parse", "HEAD"]);
+    let bare_before = git(&bare, &["rev-parse", "refs/heads/main"]);
+
+    git(
+        &alice_work,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{hidden_blob},public/stolen.txt"),
+        ],
+    );
+    let tree = git(&alice_work, &["write-tree", "--missing-ok"]);
+    let bad_commit = git(
+        &alice_work,
+        &[
+            "-c",
+            "user.name=Alice",
+            "-c",
+            "user.email=alice@example.test",
+            "commit-tree",
+            &tree,
+            "-p",
+            &old_tip,
+            "-m",
+            "graft hidden",
+        ],
+    );
+    let public_tree = git(&alice_work, &["rev-parse", &format!("{tree}:public")]);
+
+    let mut pack_child = std::process::Command::new("git")
+        .current_dir(&alice_work)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["pack-objects", "--stdout", "-q"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let stdin = pack_child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{bad_commit}\n{tree}\n{public_tree}").unwrap();
+    }
+    let pack_out = pack_child.wait_with_output().unwrap();
+    assert!(
+        pack_out.status.success(),
+        "pack-objects failed: {}",
+        String::from_utf8_lossy(&pack_out.stderr)
+    );
+
+    let mut req_body = Vec::new();
+    let cmd = format!("{old_tip} {bad_commit} refs/heads/main\0 report-status\n");
+    pktline::push_data(&mut req_body, cmd.as_bytes());
+    pktline::push_flush(&mut req_body);
+    req_body.extend_from_slice(&pack_out.stdout);
+
+    let client = reqwest::Client::new();
+    let adv = client
+        .get(format!(
+            "http://{gw_addr}/org/repo.git/info/refs?service=git-receive-pack"
+        ))
+        .header(header::AUTHORIZATION, basic_auth("alice", "pw"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(adv.status(), StatusCode::OK);
+
+    let resp = client
+        .post(format!("http://{gw_addr}/org/repo.git/git-receive-pack"))
+        .header(header::AUTHORIZATION, basic_auth("alice", "pw"))
+        .header(
+            header::CONTENT_TYPE,
+            "application/x-git-receive-pack-request",
+        )
+        .body(req_body)
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.bytes().await.unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        !status.is_success()
+            || (!text.contains("ok refs/heads/main") && text.contains("ng refs/heads/main")),
+        "hidden blob graft must be refused, got HTTP {status}: {text:?}"
+    );
+    assert_eq!(git(&bare, &["rev-parse", "refs/heads/main"]), bare_before);
+    assert!(!git_cmd(
+        &bare,
+        &["cat-file", "-e", "refs/heads/main:public/stolen.txt"]
+    )
+    .status
+    .success());
 }

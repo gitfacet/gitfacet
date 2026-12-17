@@ -14,7 +14,7 @@ pub struct MaintenanceReport {
     pub deferred_due_to_readers: bool,
 }
 fn run(path: &Path, args: &[&str]) -> bool {
-    Command::new("git")
+    crate::git_command()
         .arg("--git-dir")
         .arg(path)
         .args(args)
@@ -78,7 +78,7 @@ pub fn purge_orphaned_facets(
         return Ok(0);
     };
     let mut removed = 0usize;
-    let out = Command::new("git")
+    let out = crate::git_command()
         .arg("--git-dir")
         .arg(repo.path())
         .args([

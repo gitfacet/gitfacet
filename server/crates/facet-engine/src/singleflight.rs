@@ -21,6 +21,34 @@ struct Flight {
     done: Notify,
 }
 
+struct LeaderGuard {
+    flights: Arc<Mutex<HashMap<SingleflightKey, Arc<Flight>>>>,
+    depth: Arc<AtomicUsize>,
+    key: Option<SingleflightKey>,
+    flight: Arc<Flight>,
+}
+
+impl LeaderGuard {
+    fn disarm(mut self) {
+        self.key = None;
+    }
+}
+
+impl Drop for LeaderGuard {
+    fn drop(&mut self) {
+        let Some(key) = self.key.take() else { return };
+        let flights = self.flights.clone();
+        let depth = self.depth.clone();
+        let flight = self.flight.clone();
+        tokio::spawn(async move {
+            *flight.result.lock().await = Some(Err(EngineError::Internal));
+            flight.done.notify_waiters();
+            flights.lock().await.remove(&key);
+            depth.fetch_sub(1, Ordering::AcqRel);
+        });
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Singleflight {
     flights: Arc<Mutex<HashMap<SingleflightKey, Arc<Flight>>>>,
@@ -68,11 +96,18 @@ impl Singleflight {
             }
         };
         if leader {
+            let guard = LeaderGuard {
+                flights: self.flights.clone(),
+                depth: self.depth.clone(),
+                key: Some(key.clone()),
+                flight: flight.clone(),
+            };
             let result = operation().await;
             *flight.result.lock().await = Some(result.clone());
             flight.done.notify_waiters();
             self.flights.lock().await.remove(&key);
             self.depth.fetch_sub(1, Ordering::AcqRel);
+            guard.disarm();
             result
         } else {
             loop {

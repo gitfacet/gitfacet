@@ -5,8 +5,39 @@ use gix::bstr::ByteSlice;
 use sha2::Digest;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::{Arc, Mutex};
+use tokio::sync::Notify;
+
+#[derive(Debug)]
+struct SnapshotFlight {
+    result: tokio::sync::Mutex<Option<Result<(), String>>>,
+    done: Notify,
+}
+
+struct SnapshotLeaderGuard {
+    flights: Arc<tokio::sync::Mutex<HashMap<String, Arc<SnapshotFlight>>>>,
+    key: Option<String>,
+    flight: Arc<SnapshotFlight>,
+}
+
+impl SnapshotLeaderGuard {
+    fn disarm(mut self) {
+        self.key = None;
+    }
+}
+
+impl Drop for SnapshotLeaderGuard {
+    fn drop(&mut self) {
+        let Some(key) = self.key.take() else { return };
+        let flights = self.flights.clone();
+        let flight = self.flight.clone();
+        tokio::spawn(async move {
+            *flight.result.lock().await = Some(Err("snapshot refresh cancelled".to_string()));
+            flight.done.notify_waiters();
+            flights.lock().await.remove(&key);
+        });
+    }
+}
 
 use crate::layout::MainRepository;
 use crate::sync::SyncOptions;
@@ -21,6 +52,7 @@ pub struct NativePolicyStore {
     sync_options: SyncOptions,
     local_only: bool,
     max_branches: usize,
+    snapshot_flights: Arc<tokio::sync::Mutex<HashMap<String, Arc<SnapshotFlight>>>>,
 }
 impl NativePolicyStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
@@ -33,6 +65,7 @@ impl NativePolicyStore {
             sync_options: SyncOptions::default(),
             local_only: false,
             max_branches: 100,
+            snapshot_flights: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -51,6 +84,7 @@ impl NativePolicyStore {
             sync_options,
             local_only: false,
             max_branches: 100,
+            snapshot_flights: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -179,6 +213,45 @@ impl NativePolicyStore {
         }
         Ok(main)
     }
+
+    async fn shared_ensure_synced(&self, s: &RepoSession) -> Result<Arc<MainRepository>> {
+        let key = s.cache_key().as_str().to_string();
+        let (flight, leader) = {
+            let mut flights = self.snapshot_flights.lock().await;
+            if let Some(flight) = flights.get(&key) {
+                (flight.clone(), false)
+            } else {
+                let flight = Arc::new(SnapshotFlight {
+                    result: tokio::sync::Mutex::new(None),
+                    done: Notify::new(),
+                });
+                flights.insert(key.clone(), flight.clone());
+                (flight, true)
+            }
+        };
+        if leader {
+            let guard = SnapshotLeaderGuard {
+                flights: self.snapshot_flights.clone(),
+                key: Some(key.clone()),
+                flight: flight.clone(),
+            };
+            let result = self.ensure_synced(s).await;
+            let status = result.as_ref().map(|_| ()).map_err(|e| e.to_string());
+            *flight.result.lock().await = Some(status);
+            flight.done.notify_waiters();
+            self.snapshot_flights.lock().await.remove(&key);
+            guard.disarm();
+            result
+        } else {
+            loop {
+                if let Some(result) = flight.result.lock().await.clone() {
+                    result.map_err(anyhow::Error::msg)?;
+                    return self.main_repository(s);
+                }
+                flight.done.notified().await;
+            }
+        }
+    }
     fn local_heads(&self, s: &RepoSession) -> Result<BTreeMap<String, String>> {
         let out = self.run(
             s,
@@ -200,7 +273,7 @@ impl NativePolicyStore {
         Ok(heads)
     }
     fn run(&self, s: &RepoSession, args: &[&str]) -> Result<Vec<u8>> {
-        let out = Command::new("git")
+        let out = crate::git_command()
             .arg("--git-dir")
             .arg(self.path(s)?)
             .args(args)
@@ -292,7 +365,7 @@ impl PolicyStore for NativePolicyStore {
         let tenant = s.tenant.clone();
         async move {
             if !me.local_only {
-                me.ensure_synced(s).await?;
+                me.shared_ensure_synced(s).await?;
             }
             let out = me.run(
                 s,

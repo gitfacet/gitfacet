@@ -136,6 +136,34 @@ pub trait FacetStore: Send + Sync {
         key: &FacetKey,
     ) -> impl Future<Output = Result<(), EngineError>> + Send;
 
+    /// Arm a revocation fence scoped to one facet identity and branch head.
+    fn arm_branch_revocation_fence(
+        &self,
+        _key: &FacetKey,
+        _branch: &str,
+        _revoked_at: Oid,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Clear a branch-head revocation fence after the identity is materialized again.
+    fn clear_branch_revocation_fence(
+        &self,
+        _key: &FacetKey,
+        _branch: &str,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Remove one branch from a materialized facet namespace.
+    fn prune_facet_branch(
+        &self,
+        _key: &FacetKey,
+        _branch: &str,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send {
+        async { Ok(()) }
+    }
+
     fn health(&self) -> impl Future<Output = Result<EngineHealth, EngineError>> + Send;
 }
 

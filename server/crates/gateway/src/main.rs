@@ -13,6 +13,7 @@ use gitacl_core::{
 use gitacl_gateway::{serve, Gateway, GatewayConfig, Telemetry};
 use gitacl_tenant_single::SingleTenantResolver;
 use gitfacet_engine::{sync::SyncOptions, EngineConfig, FacetEngine};
+use std::time::Duration;
 
 fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
@@ -176,6 +177,7 @@ async fn main() -> Result<()> {
             SyncOptions {
                 allow_local_file_protocol: cfg.upstream_url.starts_with("file://"),
                 max_branches: cfg.max_branches,
+                timeout: Duration::from_secs(cfg.limits.upstream_timeout_secs),
                 ..Default::default()
             },
         )

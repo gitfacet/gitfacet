@@ -32,6 +32,15 @@ pub use gitacl_core::{
 };
 pub use project::{classify_event, EventClass};
 
+pub(crate) fn git_command() -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    command
+}
+
 /// Runtime budgets and storage settings for [`FacetEngine`].
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
@@ -133,12 +142,85 @@ impl FacetEngine {
                 branch: "main".to_string(),
             },
         )?;
+        // Validate persisted facet metadata before exposing the pair. Corrupt namespaces are
+        // removed by the validator and are therefore never handed to request-time readers.
+        let _ = refs::scan_and_validate_namespaces(
+            main.path(),
+            facet.path(),
+            self.config.max_periods,
+            self.config.max_rule_bytes,
+        )?;
         let found = (Arc::new(main), Arc::new(facet));
+        self.hydrate_persisted_fanout(key, &found.1).await?;
         self.repositories
             .lock()
             .expect("repository map poisoned")
             .insert(key_string, found.clone());
         Ok(found)
+    }
+
+    async fn hydrate_persisted_fanout(
+        &self,
+        repo_key: &gitacl_core::RepoKey,
+        facets: &layout::FacetRepository,
+    ) -> Result<(), EngineError> {
+        let output = crate::git_command()
+            .arg("--git-dir")
+            .arg(facets.path())
+            .args(["for-each-ref", "--format=%(refname)", "refs/facets-meta"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .map_err(|_| EngineError::Internal)?;
+        if !output.status.success() {
+            return Err(EngineError::Internal);
+        }
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let Some(hash_text) = line.strip_prefix("refs/facets-meta/") else {
+                continue;
+            };
+            let Some(hash_text) = hash_text.split('/').next() else {
+                continue;
+            };
+            let Ok(hash) = gitacl_core::Sha256::from_hex(hash_text) else {
+                continue;
+            };
+            let Some(periods_oid) = refs::ref_oid(facets.path(), &refs::periods_ref(&hash))? else {
+                continue;
+            };
+            let periods = {
+                let repo = facets.open()?;
+                let blob = repo
+                    .find_blob(gix::ObjectId::from_bytes_or_panic(periods_oid.as_bytes()))
+                    .map_err(|_| EngineError::CorruptMetadata)?;
+                periods_codec::decode_and_verify(
+                    &blob.data,
+                    hash,
+                    self.config.max_periods,
+                    self.config.max_rule_bytes,
+                )?
+            };
+            let branch_prefix = format!("refs/facets-meta/{hash}/upstream/");
+            let branches = crate::git_command()
+                .arg("--git-dir")
+                .arg(facets.path())
+                .args(["for-each-ref", "--format=%(refname)", &branch_prefix])
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .map_err(|_| EngineError::Internal)?;
+            for name in String::from_utf8_lossy(&branches.stdout).lines() {
+                let Some(branch) = name.strip_prefix(&branch_prefix) else {
+                    continue;
+                };
+                let key = FacetKey {
+                    repo: repo_key.clone(),
+                    filter_hash: hash,
+                };
+                self.register_facet_periods(&key, branch, &periods).await;
+            }
+        }
+        Ok(())
     }
 
     /// Creates a policy store backed by this engine's repository registry. Both components then
@@ -281,8 +363,10 @@ impl gitacl_core::FacetStore for FacetEngine {
                 branch: request.branch.clone(),
             };
             let config = this.config.clone();
+            let writer_lock = facets.writer_lock.clone();
             this.flights
                 .run(key, move || async move {
+                    let _writer = writer_lock.lock().await;
                     project::project_facet(&config, &main, &facets, request)
                 })
                 .await
@@ -407,11 +491,11 @@ impl gitacl_core::FacetStore for FacetEngine {
                         );
                         match result {
                             Ok(_) => {
-                                gate.clear_fence(&target.key);
+                                gate.clear_branch_fence(&target.key, &target.branch);
                                 Ok(())
                             }
                             Err(error) => {
-                                gate.arm_fence(&target.key);
+                                gate.arm_branch_fence(&target.key, &target.branch, upstream_head);
                                 Err(error)
                             }
                         }
@@ -441,6 +525,50 @@ impl gitacl_core::FacetStore for FacetEngine {
         async move {
             gate.clear_fence(&key);
             Ok(())
+        }
+    }
+
+    fn arm_branch_revocation_fence(
+        &self,
+        key: &FacetKey,
+        branch: &str,
+        revoked_at: Oid,
+    ) -> impl std::future::Future<Output = Result<(), EngineError>> + Send {
+        let gate = self.gate.clone();
+        let key = key.clone();
+        let branch = branch.to_string();
+        async move {
+            gate.arm_branch_fence(&key, &branch, revoked_at);
+            Ok(())
+        }
+    }
+
+    fn clear_branch_revocation_fence(
+        &self,
+        key: &FacetKey,
+        branch: &str,
+    ) -> impl std::future::Future<Output = Result<(), EngineError>> + Send {
+        let gate = self.gate.clone();
+        let key = key.clone();
+        let branch = branch.to_string();
+        async move {
+            gate.clear_branch_fence(&key, &branch);
+            Ok(())
+        }
+    }
+
+    fn prune_facet_branch(
+        &self,
+        key: &FacetKey,
+        branch: &str,
+    ) -> impl std::future::Future<Output = Result<(), EngineError>> + Send {
+        let this = self.clone();
+        let key = key.clone();
+        let branch = branch.to_string();
+        async move {
+            let (_, facets) = this.repositories(&key.repo).await?;
+            let _writer = facets.writer_lock.lock().await;
+            refs::prune_facet_branch(facets.path(), &key.filter_hash, &branch)
         }
     }
     fn health(

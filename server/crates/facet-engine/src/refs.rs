@@ -4,6 +4,17 @@ use gitacl_core::{Oid, Sha256};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
+
+fn hardened_git(repo: &Path) -> Command {
+    let mut command = crate::git_command();
+    command
+        .arg("--git-dir")
+        .arg(repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    command
+}
 pub fn branch_ref(hash: &Sha256, branch: &str) -> String {
     format!(
         "refs/namespaces/facets/refs/namespaces/{}/refs/heads/{branch}",
@@ -25,9 +36,7 @@ pub fn m2f_ref(hash: &Sha256) -> String {
 pub fn delete_namespace(facets_repo: &Path, hash: &Sha256) -> Result<usize, EngineError> {
     let prefix_a = format!("refs/namespaces/facets/refs/namespaces/{hash}");
     let prefix_b = format!("refs/facets-meta/{hash}");
-    let out = Command::new("git")
-        .arg("--git-dir")
-        .arg(facets_repo)
+    let out = hardened_git(facets_repo)
         .args(["for-each-ref", "--format=%(refname)", &prefix_a, &prefix_b])
         .output()
         .map_err(|_| EngineError::Internal)?;
@@ -49,9 +58,7 @@ pub fn delete_namespace(facets_repo: &Path, hash: &Sha256) -> Result<usize, Engi
         input.push('\n');
     }
     input.push_str("prepare\ncommit\n");
-    let mut child = Command::new("git")
-        .arg("--git-dir")
-        .arg(facets_repo)
+    let mut child = hardened_git(facets_repo)
         .args(["update-ref", "--stdin"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -68,10 +75,57 @@ pub fn delete_namespace(facets_repo: &Path, hash: &Sha256) -> Result<usize, Engi
     if !child.wait().map_err(|_| EngineError::Internal)?.success() {
         return Err(EngineError::ConcurrentConflict);
     }
+    sync_ref_dirs(facets_repo, hash);
     Ok(refs.len())
 }
+
+/// Delete one branch from a facet namespace while retaining all other branch materializations.
+pub fn prune_facet_branch(
+    facets_repo: &Path,
+    hash: &Sha256,
+    branch: &str,
+) -> Result<(), EngineError> {
+    let branch_name = branch_ref(hash, branch);
+    let upstream_name = upstream_ref(hash, branch);
+    let mut input = String::from("start\n");
+    input.push_str(&format!("delete {branch_name}\n"));
+    input.push_str(&format!("delete {upstream_name}\nprepare\ncommit\n"));
+    let mut child = hardened_git(facets_repo)
+        .args(["update-ref", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|_| EngineError::Internal)?;
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .ok_or(EngineError::Internal)?
+        .write_all(input.as_bytes())
+        .map_err(|_| EngineError::Internal)?;
+    if !child.wait().map_err(|_| EngineError::Internal)?.success() {
+        return Err(EngineError::ConcurrentConflict);
+    }
+    sync_ref_dirs(facets_repo, hash);
+    Ok(())
+}
+
+fn sync_ref_dirs(facets_repo: &Path, hash: &Sha256) {
+    for path in [
+        facets_repo.join("refs/facets-meta").join(hash.to_string()),
+        facets_repo
+            .join("refs/namespaces/facets/refs/namespaces")
+            .join(hash.to_string())
+            .join("refs/heads"),
+    ] {
+        if let Ok(file) = std::fs::File::open(path) {
+            let _ = file.sync_all();
+        }
+    }
+}
 pub fn ref_oid(repo: &Path, name: &str) -> Result<Option<Oid>, EngineError> {
-    let out = Command::new("git")
+    let out = crate::git_command()
         .arg("--git-dir")
         .arg(repo)
         .args(["rev-parse", "--verify", name])
@@ -103,9 +157,7 @@ pub fn commit_facet_transaction(
     old_m2f: Option<Oid>,
 ) -> Result<(), EngineError> {
     let upstream_hex = upstream.to_hex();
-    let check = Command::new("git")
-        .arg("--git-dir")
-        .arg(main_repo)
+    let check = hardened_git(main_repo)
         .args(["cat-file", "-e", &format!("{upstream_hex}^{{commit}}")])
         .status()
         .map_err(|_| EngineError::Internal)?;
@@ -160,9 +212,7 @@ pub fn commit_facet_transaction(
             let _ = file.sync_all();
         }
     }
-    let mut child = Command::new("git")
-        .arg("--git-dir")
-        .arg(facets_repo)
+    let mut child = hardened_git(facets_repo)
         .args(["update-ref", "--stdin"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -179,6 +229,7 @@ pub fn commit_facet_transaction(
     if !child.wait().map_err(|_| EngineError::Internal)?.success() {
         return Err(EngineError::ConcurrentConflict);
     }
+    sync_ref_dirs(facets_repo, hash);
     Ok(())
 }
 
@@ -188,7 +239,7 @@ pub fn scan_and_validate_namespaces(
     max_periods: usize,
     max_rule_bytes: usize,
 ) -> Result<Vec<String>, EngineError> {
-    let out = Command::new("git")
+    let out = crate::git_command()
         .arg("--git-dir")
         .arg(facets_repo)
         .args(["for-each-ref", "--format=%(refname)", "refs/facets-meta"])
@@ -213,7 +264,7 @@ pub fn scan_and_validate_namespaces(
         let periods_id = ref_oid(facets_repo, &periods_name)?;
         let valid_periods = periods_id
             .and_then(|id| {
-                Command::new("git")
+                crate::git_command()
                     .arg("--git-dir")
                     .arg(facets_repo)
                     .args(["cat-file", "blob", &id.to_hex()])
@@ -238,7 +289,7 @@ pub fn scan_and_validate_namespaces(
             }
         }
         let prefix = format!("refs/facets-meta/{hash}/upstream/");
-        let refs = Command::new("git")
+        let refs = crate::git_command()
             .arg("--git-dir")
             .arg(facets_repo)
             .args(["for-each-ref", "--format=%(refname)", &prefix])
@@ -246,7 +297,7 @@ pub fn scan_and_validate_namespaces(
             .map_err(|_| EngineError::Internal)?;
         for rname in String::from_utf8_lossy(&refs.stdout).lines() {
             if let Some(oid) = ref_oid(facets_repo, rname)? {
-                let ok = Command::new("git")
+                let ok = crate::git_command()
                     .arg("--git-dir")
                     .arg(main_repo)
                     .args(["cat-file", "-e", &format!("{}^{{commit}}", oid.to_hex())])
@@ -261,7 +312,7 @@ pub fn scan_and_validate_namespaces(
             }
         }
     }
-    let branches = Command::new("git")
+    let branches = crate::git_command()
         .arg("--git-dir")
         .arg(facets_repo)
         .args([
@@ -294,5 +345,11 @@ pub fn scan_and_validate_namespaces(
             }
         }
     }
-    Ok(bad.into_iter().collect())
+    let bad: Vec<String> = bad.into_iter().collect();
+    for value in &bad {
+        if let Ok(hash) = Sha256::from_hex(value) {
+            let _ = delete_namespace(facets_repo, &hash);
+        }
+    }
+    Ok(bad)
 }

@@ -4,7 +4,6 @@ use gitacl_core::{valid_tenant_id, RepoPath, TenantContext};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -26,7 +25,7 @@ fn private(path: &Path) -> Result<(), EngineError> {
     Ok(())
 }
 fn run_git(dir: &Path, args: &[&str]) -> Result<(), EngineError> {
-    let status = Command::new("git")
+    let status = crate::git_command()
         .arg("--git-dir")
         .arg(dir)
         .args(args)
@@ -49,7 +48,7 @@ const FACET_SETTINGS: [(&str, &str); 6] = [
 ];
 
 fn missing_settings(path: &Path) -> Result<Vec<(&'static str, &'static str)>, EngineError> {
-    let output = Command::new("git")
+    let output = crate::git_command()
         .arg("--git-dir")
         .arg(path)
         .args(["config", "--list", "--local", "--null"])

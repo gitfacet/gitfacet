@@ -814,13 +814,10 @@ where
             Some(person) => person,
             None => return refuse(Code::Unauthorized),
         };
-        let filter = match app
-            .filter_at_branch(s, &branch_user, &head, target_branch)
-            .await
-        {
-            Ok(Some(f)) => f,
+        let full_view = match app.gw.policy.view_native_at(s, &head, &branch_user).await {
+            Ok(Some(view)) => view.is_full_view(),
             Ok(None) => return refuse(Code::Unauthorized),
-            Err(r) => return Ok(Verdict::Http(r)),
+            Err(_) => return Ok(Verdict::Http(unavailable())),
         };
         let upstream_paths = match app.gw.policy.all_paths_at(s, &head).await {
             Ok(p) => p,
@@ -876,7 +873,13 @@ where
                 .facets_repo_path(&s.cache_key())
                 .await
                 .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-            work.borrow_objects_from_path(&facets.join("objects"))?;
+            let _guard = app
+                .gw
+                .facets
+                .acquire_reader_guard(&s.cache_key())
+                .await
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            work.import_facet_commit(&facets, v).await?;
             work.run(&["update-ref", "refs/heads/base", v]).await?;
             let got = work.run(&["rev-parse", "refs/heads/base"]).await?;
             if got.trim() != v {
@@ -929,7 +932,7 @@ where
             // shares: since ADR-019 a repository admin may not see folders that don't inherit.
             // `filter` is this person's view at H, read above: a history cutoff or a hidden path
             // makes it anything but `:/`, and a failure to compute it was already answered there.
-            if filter != acl::ALL {
+            if !full_view {
                 return Ok(Verdict::Refused(vec![Refusal::with(
                     branch_ref.clone(),
                     Code::FastForward,
@@ -1297,6 +1300,27 @@ where
                             app.gw.policy.permissions_changed(s, &head, after).await,
                             Ok(true)
                         );
+                        let registered_before = app
+                            .gw
+                            .facets
+                            .registered_facets(&s.cache_key())
+                            .await
+                            .unwrap_or_default();
+                        if perms_changed {
+                            for (key, branch) in &registered_before {
+                                if branch == target_branch {
+                                    let _ = app
+                                        .gw
+                                        .facets
+                                        .arm_branch_revocation_fence(
+                                            key,
+                                            target_branch,
+                                            remote_head,
+                                        )
+                                        .await;
+                                }
+                            }
+                        }
                         if let Ok(Some(native)) =
                             app.gw.policy.view_native_at(s, after, &branch_user).await
                         {
@@ -1317,7 +1341,8 @@ where
                                         branch: target_branch.to_string(),
                                         remote_head,
                                         periods: periods.clone(),
-                                        identity_binding_version: 0,
+                                        identity_binding_version:
+                                            App::<T, I, P, F>::identity_binding_version(identity),
                                         allow_content_lag: false,
                                     })
                                     .await
@@ -1349,7 +1374,12 @@ where
                                     .await
                                     .is_ok()
                                 {
-                                    projected_key = Some(key);
+                                    projected_key = Some(key.clone());
+                                    let _ = app
+                                        .gw
+                                        .facets
+                                        .clear_branch_revocation_fence(&key, target_branch)
+                                        .await;
                                 }
                             }
                         }
@@ -1364,7 +1394,11 @@ where
                                 if branch != target_branch || projected_key.as_ref() == Some(key) {
                                     continue;
                                 }
-                                let _ = app.gw.facets.arm_revocation_fence(key).await;
+                                let _ = app
+                                    .gw
+                                    .facets
+                                    .arm_branch_revocation_fence(key, target_branch, remote_head)
+                                    .await;
                             }
                         }
                         drop(_write_guard);
@@ -1386,11 +1420,19 @@ where
                                     }
                                 }
                                 for (key, branch) in registered {
-                                    if branch == target_branch
-                                        && projected_key.as_ref() != Some(&key)
-                                        && active_hashes.contains(&key.filter_hash)
+                                    if branch != target_branch
+                                        || projected_key.as_ref() == Some(&key)
                                     {
+                                        continue;
+                                    }
+                                    if active_hashes.contains(&key.filter_hash) {
                                         fanout_targets.push(FanoutTarget { key, branch });
+                                    } else {
+                                        let _ = app
+                                            .gw
+                                            .facets
+                                            .prune_facet_branch(&key, target_branch)
+                                            .await;
                                     }
                                 }
                             }
@@ -1417,8 +1459,22 @@ where
                 } else {
                     drop(_write_guard);
                 }
+                let rights_changed = app
+                    .gw
+                    .policy
+                    .permissions_changed(s, &head, &tip)
+                    .await
+                    .unwrap_or(false);
                 let note = app
-                    .view_check(s, identity, &branch_user, &tip, &cmd.new, target_branch)
+                    .view_check(
+                        s,
+                        identity,
+                        &branch_user,
+                        &tip,
+                        &cmd.new,
+                        target_branch,
+                        rights_changed,
+                    )
                     .await;
                 Ok(Verdict::Accepted {
                     head,
@@ -1528,10 +1584,10 @@ where
         if !acl.is_admin(&branch_user) {
             return unauthorized();
         }
-        let _filter = match self.filter_at_branch(s, &branch_user, &head, branch).await {
-            Ok(Some(filter)) => filter,
+        let _view = match self.gw.policy.view_native_at(s, &head, &branch_user).await {
+            Ok(Some(view)) => view,
             Ok(None) => return unauthorized(),
-            Err(r) => return Ok(Verdict::Http(r)),
+            Err(_) => return Ok(Verdict::Http(unavailable())),
         };
         let current_tip = match self.ensure_facet_view(s, identity, branch, &head).await {
             Ok(crate::proxy::BranchState::Visible(view)) => Some(view.tip),
@@ -1630,6 +1686,13 @@ where
             if let Ok(snapshot) = self.gw.policy.branches(s).await {
                 self.remember_branches(s, snapshot);
             }
+            if let Ok(registered) = self.gw.facets.registered_facets(&s.cache_key()).await {
+                for (key, target) in registered {
+                    if target == branch {
+                        let _ = self.gw.facets.prune_facet_branch(&key, branch).await;
+                    }
+                }
+            }
             return Ok(Verdict::Accepted {
                 head,
                 new: ZERO_ID.to_string(),
@@ -1691,7 +1754,6 @@ where
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         let mut work = work;
         work.set_reader_guard(facet_reader_guard);
-        work.borrow_objects_from_path(&facets_path.join("objects"))?;
         let refusal = |code: Code| Ok(Verdict::Refused(vec![Refusal::new(cmd.name.clone(), code)]));
         let branch_limit = self.gw.cfg.max_branches;
         if snapshot.heads.len() >= branch_limit {
@@ -1753,13 +1815,15 @@ where
             let Some(source_user) = Self::resolve_branch_person(&source_acl, identity) else {
                 continue;
             };
-            let filter = match self
-                .filter_at_branch(s, &source_user, source_head, source_branch)
+            let _view = match self
+                .gw
+                .policy
+                .view_native_at(s, source_head, &source_user)
                 .await
             {
-                Ok(Some(filter)) => filter,
+                Ok(Some(view)) => view,
                 Ok(None) => continue,
-                Err(r) => return Ok(Verdict::Http(r)),
+                Err(_) => continue,
             };
             let view = match self
                 .ensure_facet_view(s, identity, source_branch, source_head)
@@ -1773,7 +1837,6 @@ where
                 sources.push(CreationSource {
                     branch: source_branch.clone(),
                     head: source_head.clone(),
-                    filter,
                     view,
                 });
             }
@@ -1794,12 +1857,7 @@ where
                 .iter()
                 .find(|source| source.branch == s.tenant.default_branch())
             {
-                work.run(&["update-ref", "refs/heads/base", &source.view])
-                    .await?;
-                let got = work.run(&["rev-parse", "refs/heads/base"]).await?;
-                if got.trim() != source.view {
-                    return refusal(Code::FastForward);
-                }
+                work.import_facet_commit(&facets_path, &source.view).await?;
             }
             // A non-empty creation is checked against visible source views after indexing.
             let mut indexed = work
@@ -1807,13 +1865,12 @@ where
                 .await
                 .is_ok();
             if !indexed {
-                for (idx, source) in sources
+                for source in sources
                     .iter()
                     .filter(|source| source.branch != s.tenant.default_branch())
-                    .enumerate()
                 {
                     if work
-                        .run(&["update-ref", &format!("refs/heads/src-{idx}"), &source.view])
+                        .import_facet_commit(&facets_path, &source.view)
                         .await
                         .is_err()
                     {
@@ -1848,10 +1905,9 @@ where
             }
             // Fetch every visible source view into the isolated repository before resolving the
             // strict first-parent relation. No reference-repository alternate is installed here.
-            for (idx, source) in sources.iter().enumerate() {
+            for source in &sources {
                 if !work.has_commit(&source.view).await {
-                    work.run(&["update-ref", &format!("refs/heads/src-{idx}"), &source.view])
-                        .await?;
+                    work.import_facet_commit(&facets_path, &source.view).await?;
                 }
             }
             let mut rev_list = vec![
@@ -1934,7 +1990,6 @@ where
             )]));
         };
         let source_head = chosen.head.clone();
-        let _source_filter = chosen.filter.clone();
         let source_view = chosen.view.clone();
         let acl = match self.gw.policy.rules_at(s, &source_head).await {
             Ok(acl) => acl,
@@ -2198,6 +2253,7 @@ where
     /// the client's commit. A mismatch no longer turns a written push into a refusal (#83): it
     /// is logged and the client gets a fixed warning. If the view cannot be computed, only a
     /// log line.
+    #[allow(clippy::too_many_arguments)]
     async fn view_check(
         &self,
         s: &RepoSession,
@@ -2206,6 +2262,7 @@ where
         tip: &str,
         new: &str,
         branch: &str,
+        rights_changed: bool,
     ) -> Option<&'static str> {
         let view = match self.ensure_facet_view(s, identity, branch, tip).await {
             Ok(crate::proxy::BranchState::Visible(view)) => Some(view.tip),
@@ -2218,10 +2275,17 @@ where
             }
             Some(a) if a == new => None,
             Some(_) => {
-                tracing::error!(
-                    %user, tenant = %s.tenant.id, %tip, commit = %new,
-                    "ALERT: push written but the identity's view of the written commit is not the pushed commit"
-                );
+                if rights_changed {
+                    tracing::warn!(
+                        %user, tenant = %s.tenant.id, %tip, commit = %new,
+                        "push view differs after a permissions change"
+                    );
+                } else {
+                    tracing::error!(
+                        %user, tenant = %s.tenant.id, %tip, commit = %new,
+                        "ALERT: push written but the identity's view of the written commit is not the pushed commit"
+                    );
+                }
                 Some(VIEW_DIFFERS)
             }
         }
@@ -2993,7 +3057,6 @@ enum Verdict {
 struct CreationSource {
     branch: String,
     head: String,
-    filter: String,
     view: String,
 }
 
@@ -3532,6 +3595,36 @@ impl Work {
         gitcmd::run(self.git().args(args), Input::Bytes(input)).await
     }
 
+    /// Import only objects reachable from a materialized facet commit. This keeps the isolated
+    /// push repository free of alternates while still repairing thin packs against visible data.
+    async fn import_facet_commit(&self, facets_repo: &Path, tip: &str) -> Result<()> {
+        let mut command = Command::new("git");
+        command
+            .arg("--git-dir")
+            .arg(facets_repo)
+            .args(["pack-objects", "--revs", "--stdout", "-q"])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut child = command.spawn().context("spawning facet pack export")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(format!("{tip}\n").as_bytes()).await?;
+        }
+        let output = child.wait_with_output().await?;
+        if !output.status.success() {
+            bail!("facet pack export failed");
+        }
+        self.run_bytes(&["index-pack", "--stdin", "--strict"], &output.stdout)
+            .await
+            .context("importing visible facet pack")?;
+        Ok(())
+    }
+
     /// `git` using the temporary replay index.
     async fn run_index(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
         let mut cmd = self.git();
@@ -3926,21 +4019,34 @@ impl PathSet {
 /// Commit object `raw` with a different tree and a single parent; everything else (author,
 /// dates, message, other headers) unchanged.
 fn rewrite_commit(raw: &[u8], tree: &str, parent: &str) -> Result<Vec<u8>> {
-    let mut rest = raw;
-    loop {
-        let end = rest
-            .iter()
-            .position(|b| *b == b'\n')
-            .context("truncated commit object")?;
-        let line = &rest[..end];
-        if line.starts_with(b"tree ") || line.starts_with(b"parent ") {
-            rest = &rest[end + 1..];
-        } else {
-            break;
+    let separator = raw
+        .windows(2)
+        .position(|window| window == b"\n\n")
+        .context("commit header separator missing")?;
+    let headers = &raw[..separator];
+    let message = &raw[separator + 2..];
+    let mut out = format!("tree {tree}\nparent {parent}\n").into_bytes();
+    let mut current_allowed = false;
+    for line in headers.split(|byte| *byte == b'\n') {
+        if line.first() == Some(&b' ') {
+            if current_allowed {
+                out.extend_from_slice(line);
+                out.push(b'\n');
+            }
+            continue;
+        }
+        let Some(separator) = line.iter().position(|byte| *byte == b' ') else {
+            continue;
+        };
+        let name = &line[..separator];
+        current_allowed = matches!(name, b"author" | b"committer" | b"encoding");
+        if current_allowed {
+            out.extend_from_slice(line);
+            out.push(b'\n');
         }
     }
-    let mut out = format!("tree {tree}\nparent {parent}\n").into_bytes();
-    out.extend_from_slice(rest);
+    out.extend_from_slice(b"\n");
+    out.extend_from_slice(message);
     Ok(out)
 }
 

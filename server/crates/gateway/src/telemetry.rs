@@ -179,6 +179,7 @@ mod disabled {
         pub(crate) fn set_outcome(&self, _: PhaseOutcome) {}
     }
 
+    #[allow(dead_code)]
     pub(crate) fn of_result<T>(r: &Result<T, Response<Body>>) -> PhaseOutcome {
         match r {
             Ok(_) => PhaseOutcome::Ok,

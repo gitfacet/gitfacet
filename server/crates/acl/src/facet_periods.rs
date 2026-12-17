@@ -131,13 +131,22 @@ impl Acl {
 impl RightsHistory {
     /// Compile the rights history into native path rules without Josh's URL length limit.
     pub fn view_native(&self, user: &str) -> Result<Option<NativeView>, PeriodError> {
-        let view = match self.view(user) {
-            Ok(view) => view,
-            Err(PeriodError::TooLong { .. }) => return native_view_unbounded(self, user),
-            Err(error) => return Err(error),
-        };
-        let Some(view) = view else { return Ok(None) };
-        parse_view(&view.filter, &view.bounds).map(Some)
+        native_view_unbounded(self, user)
+    }
+}
+
+impl NativeView {
+    /// Returns true when the view includes the complete repository from its initial period.
+    pub fn is_full_view(&self) -> bool {
+        self.bounds.is_empty()
+            && self.periods.len() == 1
+            && self.periods[0].start_main.is_none()
+            && !self.periods[0].history_no_splice
+            && self.periods[0]
+                .include_dirs
+                .iter()
+                .any(|dir| dir.is_empty())
+            && self.periods[0].exclude_paths.is_empty()
     }
 }
 
@@ -541,6 +550,7 @@ fn mask_native(items: &mut Vec<NativeItem>, path: &str) -> Result<(), CompileErr
     Ok(())
 }
 
+#[allow(dead_code)]
 fn empty_rule(start_main: Option<String>, history_no_splice: bool) -> NativePeriodRule {
     NativePeriodRule {
         start_main,
@@ -551,6 +561,7 @@ fn empty_rule(start_main: Option<String>, history_no_splice: bool) -> NativePeri
     }
 }
 
+#[allow(dead_code)]
 fn parse_view(filter: &str, bounds: &[String]) -> Result<NativeView, PeriodError> {
     if bounds.is_empty() {
         let rule = parse_filter(filter, None, false)?.unwrap_or_else(|| empty_rule(None, false));
@@ -594,6 +605,7 @@ fn parse_view(filter: &str, bounds: &[String]) -> Result<NativeView, PeriodError
     })
 }
 
+#[allow(dead_code)]
 fn matching_paren(input: &str, open: usize) -> Option<usize> {
     let mut depth = 0usize;
     for (index, byte) in input.bytes().enumerate().skip(open) {

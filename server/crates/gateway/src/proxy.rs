@@ -2,6 +2,7 @@
 //! tenant, native facet freshness, permissions, then an advertisement at the materialized tip
 //! and object requests restricted to that tip.
 
+use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,7 +31,7 @@ use gitacl_core::{
 use crate::limits::Limits;
 use crate::pktline::{self, UploadRequest};
 use crate::readiness::{self, Probe, Readiness, Tip};
-use crate::telemetry::{self, of_result, Phase, PhaseOutcome, RepoIds};
+use crate::telemetry::{self, Phase, PhaseOutcome, RepoIds};
 use crate::Gateway;
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 use tokio::process::{Child, ChildStdout};
@@ -519,6 +520,23 @@ where
     P: PolicyStore + 'static,
     F: FacetStore + 'static,
 {
+    pub(crate) fn identity_binding_version(identity: &AuthenticatedIdentity) -> u64 {
+        let mut digest = Sha256::new();
+        digest.update(identity.issuer.as_deref().unwrap_or(""));
+        digest.update([0]);
+        digest.update(&identity.external_subject);
+        digest.update([0]);
+        digest.update(&identity.person);
+        let bytes = digest.finalize();
+        let mut value = [0u8; 8];
+        value.copy_from_slice(&bytes[..8]);
+        let version = u64::from_be_bytes(value);
+        if version == 0 {
+            1
+        } else {
+            version
+        }
+    }
     pub fn new(gw: Gateway<T, I, P, F>) -> Self {
         App {
             limits: Limits::new(gw.cfg.limits),
@@ -1245,10 +1263,6 @@ where
         if !self.gw.identity.is_ready().await {
             return not_ready("identity provider unavailable");
         }
-        match self.gw.facets.health().await {
-            Ok(health) if health.ready => {}
-            _ => return not_ready("facet engine unavailable"),
-        }
         // Fixed-repository readiness is answered from the last successful action/refresh check
         // for the configured TTL. Multi-tenant probes have no tip and therefore skip this path.
         let (known, known_tip, tip_read) = self.ready_state();
@@ -1585,80 +1599,6 @@ where
         self.resolve_head_check(s, self.gw.policy.branches(s)).await
     }
 
-    /// Re-evaluate an announcement at its original commit. Deterministic rule failures on a
-    /// non-default branch only remove that authorizing branch from consideration. The default
-    /// branch and all transient failures remain fail-closed for the request.
-    pub(crate) async fn filter_at_branch(
-        &self,
-        s: &RepoSession,
-        user: &str,
-        head: &str,
-        branch: &str,
-    ) -> Result<Option<String>, Response<Body>> {
-        telemetry::timed(
-            Phase::Filter,
-            self.filter_at_branch_inner(s, user, head, branch),
-            of_result,
-        )
-        .await
-    }
-
-    async fn filter_at_branch_inner(
-        &self,
-        s: &RepoSession,
-        user: &str,
-        head: &str,
-        branch: &str,
-    ) -> Result<Option<String>, Response<Body>> {
-        let default = branch == s.tenant.default_branch();
-        match self.gw.policy.view_at(s, head, user).await {
-            Ok(Some(view)) => Ok(Some(view.filter)),
-            Ok(None) => Ok(None),
-            Err(ViewError::Rules(RulesError::Invalid { .. })) if !default => {
-                tracing::error!("ALERT branch rules unavailable");
-                Ok(None)
-            }
-            Err(ViewError::Period(_) | ViewError::NonLinear { .. }) if !default => {
-                tracing::error!("ALERT branch rules unavailable");
-                Ok(None)
-            }
-            Err(ViewError::Rules(error)) => {
-                Err(self.rules_failure_scoped(s, user, &error, default).await)
-            }
-            Err(ViewError::Period(PeriodError::Compile(_))) => {
-                if default {
-                    self.readiness.fail("rules unavailable");
-                }
-                Err(text(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "git-acl: rules not compilable",
-                ))
-            }
-            Err(ViewError::Period(error)) => {
-                if default {
-                    self.readiness.fail("rules unavailable");
-                }
-                tracing::error!(%user, %head, "view unavailable: {error}");
-                Err(text(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "git-acl: view unavailable: contact a repository admin",
-                ))
-            }
-            Err(ViewError::NonLinear { .. }) => {
-                if default {
-                    self.readiness.fail("rules unavailable");
-                }
-                Err(text(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    &format!(
-                        "git-acl: non-linear history on {}: history cutoff unsafe",
-                        s.tenant.default_branch()
-                    ),
-                ))
-            }
-        }
-    }
-
     /// `GET info/refs`: evaluate directory, rules, and view independently at every served head.
     async fn advertise(&self, s: &RepoSession, identity: &AuthenticatedIdentity) -> Response<Body> {
         let snapshot = match self.current_branches(s).await {
@@ -1823,7 +1763,7 @@ where
                 branch: branch.to_string(),
                 remote_head,
                 periods: periods.clone(),
-                identity_binding_version: 0,
+                identity_binding_version: Self::identity_binding_version(identity),
                 allow_content_lag: false,
             })
             .await
@@ -2025,6 +1965,15 @@ where
                     let Some(arrival) = snapshot.heads.get(&entry.branch) else {
                         continue;
                     };
+                    let Ok(arrival_acl) = self.gw.policy.rules_at(&s, arrival).await else {
+                        continue;
+                    };
+                    let Ok(resolved_person) = Self::resolve_name(&arrival_acl, identity) else {
+                        continue;
+                    };
+                    if entry.person != resolved_person {
+                        continue;
+                    }
                     if !matches!(
                         self.gw
                             .policy
@@ -2061,7 +2010,7 @@ where
                             branch: entry.branch.clone(),
                             remote_head: Oid::from_hex(&entry.head).unwrap_or(Oid::ZERO),
                             periods,
-                            identity_binding_version: 0,
+                            identity_binding_version: Self::identity_binding_version(identity),
                             allow_content_lag: true,
                         })
                         .await
@@ -2272,7 +2221,7 @@ where
             )
             .map_err(|_| StageError::Failed)?;
             for (index, (_head, _hash, want, _branch)) in pairs.iter().enumerate() {
-                let refname = format!("refs/heads/want-{index}");
+                let refname = format!("refs/namespaces/staged/refs/heads/want-{index}");
                 let mut update = gitcmd::git_command(&dir, None);
                 update.args(["update-ref", &refname, want]);
                 if !gitcmd::output(&mut update, gitcmd::Input::None)
@@ -2298,10 +2247,15 @@ where
                     "uploadpack.allowTipSHA1InWant=false",
                     "-c",
                     "uploadpack.allowFilter=false",
+                    "-c",
+                    "uploadpack.hideRefs=^refs/",
+                    "-c",
+                    "uploadpack.hideRefs=!^refs/namespaces/staged/refs/heads/",
                     "upload-pack",
                     "--stateless-rpc",
                 ])
                 .arg(&dir)
+                .env("GIT_NAMESPACE", "staged")
                 .env("GIT_PROTOCOL", "version=0")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

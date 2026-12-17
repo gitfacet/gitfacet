@@ -5,6 +5,7 @@ use gitacl_core::{AclStore, IdentityProvider, ProtectedResourceMetadata, Verdict
 use gitacl_gateway::{serve, Gateway, GatewayConfig, Telemetry};
 use gitacl_tenant_saas::ControlPlaneResolver;
 use gitfacet_engine::{sync::SyncOptions, EngineConfig, FacetEngine};
+use std::time::Duration;
 
 const ORG_ID_REFUSED: &str = "invalid configuration: OIDC_ORG_ID must remain empty in the SaaS image (organization membership is checked per repository by the web control plane)";
 fn var(name: &str) -> Option<String> {
@@ -112,6 +113,7 @@ async fn main() -> Result<()> {
             SyncOptions {
                 allow_local_file_protocol: cfg.upstream_url.starts_with("file://"),
                 max_branches: cfg.max_branches,
+                timeout: Duration::from_secs(cfg.limits.upstream_timeout_secs),
                 ..Default::default()
             },
         )

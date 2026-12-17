@@ -1470,6 +1470,7 @@ impl Carried {
 }
 
 /// Outcome of a step that returns a ready response on failure.
+#[allow(dead_code)]
 pub(crate) fn of_result<T>(r: &Result<T, Response<Body>>) -> PhaseOutcome {
     match r {
         Ok(_) => PhaseOutcome::Ok,

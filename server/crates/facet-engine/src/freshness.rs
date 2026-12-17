@@ -4,19 +4,24 @@ use crate::{layout::FacetRepository, periods_codec, refs, EngineConfig, EngineEr
 use gitacl_core::{
     Checkpoint, FacetKey, FreshnessDecision, FreshnessRequest, NeverServeReason, Oid, PeriodRule,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 #[derive(Clone, Default)]
 pub struct FreshnessGate {
     fences: Arc<RwLock<HashSet<FacetKey>>>,
+    branch_fences: Arc<RwLock<HashMap<(FacetKey, String), Oid>>>,
 }
 
 impl std::fmt::Debug for FreshnessGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FreshnessGate")
             .field("fenced_facets", &self.fenced_facets())
+            .field(
+                "branch_fences",
+                &self.branch_fences.read().expect("fence lock").len(),
+            )
             .finish()
     }
 }
@@ -31,11 +36,24 @@ impl FreshnessGate {
     pub fn clear_fence(&self, key: &FacetKey) {
         self.fences.write().expect("fence lock").remove(key);
     }
+    pub fn arm_branch_fence(&self, key: &FacetKey, branch: &str, revoked_at: Oid) {
+        self.branch_fences
+            .write()
+            .expect("fence lock")
+            .insert((key.clone(), branch.to_string()), revoked_at);
+    }
+    pub fn clear_branch_fence(&self, key: &FacetKey, branch: &str) {
+        self.branch_fences
+            .write()
+            .expect("fence lock")
+            .remove(&(key.clone(), branch.to_string()));
+    }
     pub fn is_fenced(&self, key: &FacetKey) -> bool {
         self.fences.read().expect("fence lock").contains(key)
     }
     pub fn fenced_facets(&self) -> usize {
         self.fences.read().expect("fence lock").len()
+            + self.branch_fences.read().expect("fence lock").len()
     }
 
     pub fn check(
@@ -50,6 +68,24 @@ impl FreshnessGate {
                 reason: NeverServeReason::FenceArmed,
                 requires_rebuild: false,
             });
+        }
+        if let Some(revoked_at) = self
+            .branch_fences
+            .read()
+            .expect("fence lock")
+            .get(&(request.key.clone(), request.branch.clone()))
+            .copied()
+        {
+            let current = refs::ref_oid(main_repo, &format!("refs/heads/{}", request.branch))?;
+            if current == Some(revoked_at) || Some(request.remote_head) != current {
+                return Ok(FreshnessDecision::NeverServe {
+                    reason: NeverServeReason::FenceArmed,
+                    requires_rebuild: false,
+                });
+            }
+            // The upstream branch moved to the requested new head. The old fence no longer
+            // applies and can be removed before normal freshness checks continue.
+            self.clear_branch_fence(&request.key, &request.branch);
         }
         if request.identity_binding_version == u64::MAX {
             return Ok(FreshnessDecision::NeverServe {

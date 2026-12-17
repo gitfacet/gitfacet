@@ -298,6 +298,9 @@ pub fn parse_upload_request(body: &[u8]) -> Result<UploadRequest, PktError> {
                 .and_then(|s| std::str::from_utf8(s).ok())
                 .filter(|s| is_hex40(s))
                 .ok_or(PktError::Malformed("want line"))?;
+            if !matches!(rest.get(40), None | Some(b'\n' | b' ')) {
+                return Err(PktError::Malformed("want line"));
+            }
             let id = id.to_ascii_lowercase();
             if !wants.contains(&id) {
                 wants.push(id);

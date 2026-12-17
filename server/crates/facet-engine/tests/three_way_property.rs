@@ -169,11 +169,16 @@ fn project(
 
 #[test]
 fn seeded_merge_dags_match_incremental_and_rebuild_projection() {
-    if std::env::var("FACET_ORACLE").ok().as_deref() == Some("1") {
-        let hook = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/oracle/josh/run.sh");
-        if hook.is_file() {
-            assert!(Command::new(hook).status().unwrap().success());
-        }
+    if std::env::var("JOSH_ORACLE").ok().as_deref() == Some("1") {
+        let hook = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .join("tests/oracle/josh/run.sh");
+        assert!(
+            hook.is_file(),
+            "Josh oracle hook is missing: {}",
+            hook.display()
+        );
+        assert!(Command::new(hook).status().unwrap().success());
     }
     for seed in 0..20u64 {
         let fixture = PropertyFixture::new(seed);

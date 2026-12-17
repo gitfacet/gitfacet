@@ -15,6 +15,7 @@ bytes = "1"
 gitacl-core = { path = "../core", version = "0.1.0" }
 gix = { version = "0.91.0", default-features = false, features = ["revision", "sha1"] }
 hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots"] }
 sha2 = "0.10"
 thiserror = "1"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time", "fs", "io-util", "process"] }
