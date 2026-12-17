@@ -1,6 +1,6 @@
 # workspace-onboarding — canonical specification
 
-> Canonical specification covering workspace creation, beta enrollment, team invitations, early acceptance, and onboarding reset (aligned with `#253` and `managed-github-storage`).
+> Canonical specification added on December 17, 2026 from `openspec/changes/workspace-onboarding/`.
 
 ## Purpose
 
@@ -30,7 +30,7 @@ During onboarding, the workspace creator MUST be allowed to choose both the publ
 
 ### Requirement: enrollment isolation and non-consumption on failure
 
-A GitFacet beta enrollment link (`/enroll/<id>`) MUST be bound to a single recipient email and allow at most one workspace creation. Any other signed-in user opening the link MUST receive the same generic refusal shown for an unknown, expired, or revoked enrollment (no account or enrollment enumeration). Organization handle syntax validation and uniqueness checks across both `workspaces.slug` and Better Auth `organization.slug` MUST execute **before** claiming the enrollment, so rejected handles never burn the creator's enrollment.
+A GitFacet beta enrollment link (`/enroll/<id>`) MUST be bound to a single recipient email and allow at most one workspace creation. Any other signed-in user opening the link MUST receive the same generic refusal shown for an unknown, expired, or revoked enrollment (no account or enrollment enumeration). Organization handle syntax validation and uniqueness checks across both `workspaces.slug` and Better Auth `organization.slug` MUST run before claiming the enrollment, AND the enrollment claim MUST either execute atomically with `organization`/`workspaces` persistence or be rolled back (`used_at = NULL`, `organization_id = NULL`) if organization or workspace creation fails (including under a concurrent unique-constraint race), so rejected or racing handles never burn or strand the creator's enrollment.
 
 #### Scenario: handle collision does not burn an enrollment
 
@@ -49,8 +49,9 @@ A GitFacet beta enrollment link (`/enroll/<id>`) MUST be bound to a single recip
 #### Scenario: two teammates receive separate enrollments without coordinating
 
 - **GIVEN** `alice@company.com` and `bob@company.com` each hold their own pending enrollment for the same company
-- **WHEN** Alice creates workspace `company` first and Bob creates a workspace independently instead of accepting an invitation from Alice
-- **THEN** Alice claims handle `company`, Bob's attempt on `company` is rejected as taken (without burning Bob's enrollment), and if Bob picks another handle they land in two separate workspaces rather than merging automatically
+- **WHEN** Alice and Bob concurrently attempt to create a workspace using the same handle `company` instead of one inviting the other
+- **THEN** at most one succeeds on `company`, and any losing racer rejected on pre-check or unique constraint has its enrollment claim rolled back cleanly so it remains `pending` (not `incomplete`)
+- **AND** if Bob subsequently submits a different handle, Alice and Bob end up in two separate workspaces rather than merging automatically
 
 ### Requirement: team invitations require an existing workspace
 
