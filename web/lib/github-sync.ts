@@ -10,6 +10,8 @@ export type SyncDeps = {
   appJwt(): string;
   metadataToken(installationId: number): Promise<string>;
   forgetTokens(installationId: number): void;
+  purgeTenant?(tenantId: string): Promise<boolean>;
+  purgeRepository?(tenantId: string, repo: string): Promise<boolean>;
   log?: (msg: string) => void;
 };
 
@@ -26,6 +28,13 @@ export async function syncInstallation(installationId: number, deps: SyncDeps): 
   if (!gh) {
     await deps.store.withTransaction((tx) => tx.markInstallationDeleted(installationId));
     deps.forgetTokens(installationId);
+    if (deps.purgeTenant) {
+      try {
+        await deps.purgeTenant(known.workspaceId);
+      } catch {
+        log(`sync ${installationId}: gateway tenant purge failed`);
+      }
+    }
     return "deleted";
   }
 
@@ -54,6 +63,7 @@ export async function syncInstallation(installationId: number, deps: SyncDeps): 
 
   const inst: InstallationRow = { ...known, accountLogin: login, repositorySelection: selection, status, htmlUrl: gh.html_url };
   const conflicts: string[] = [];
+  const removed: { workspaceId: string; githubRepo: string }[] = [];
   await deps.store.withTransaction(async (tx) => {
     const seen = new Set<number>();
     for (const r of repos) {
@@ -70,9 +80,28 @@ export async function syncInstallation(installationId: number, deps: SyncDeps): 
       );
       if (res === "conflict") conflicts.push(`${name} (already linked elsewhere)`);
     }
-    const gone = (await tx.listRepos(installationId)).filter((r) => r.githubRepoId !== null && !seen.has(r.githubRepoId)).map((r) => r.id);
-    if (gone.length) await tx.deleteRepos(gone);
+    const gone = (await tx.listRepos(installationId)).filter((r) => r.githubRepoId !== null && !seen.has(r.githubRepoId));
+    removed.push(...gone.map((r) => ({ workspaceId: r.workspaceId, githubRepo: r.githubRepo })));
+    if (gone.length) await tx.deleteRepos(gone.map((r) => r.id));
   });
+
+  if (deps.purgeRepository && removed.length) {
+    const purgeRepository = deps.purgeRepository;
+    let next = 0;
+    const worker = async () => {
+      while (true) {
+        const index = next++;
+        if (index >= removed.length) return;
+        const repo = removed[index];
+        try {
+          await purgeRepository(repo.workspaceId, repo.githubRepo);
+        } catch {
+          log(`sync ${installationId}: gateway repository purge failed`);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(8, removed.length) }, worker));
+  }
 
   const error = conflicts.length ? `Skipped repositories: ${conflicts.slice(0, 10).join(", ")}` : null;
   if (error) log(`sync ${installationId}: ${error}`);

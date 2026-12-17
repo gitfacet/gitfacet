@@ -371,6 +371,59 @@ fn commit_id(repo: &gix::Repository, head: &str) -> Result<gix::ObjectId> {
     Ok(commit.tree_id()?.detach())
 }
 impl PolicyStore for NativePolicyStore {
+    fn purge_repo(
+        &self,
+        tenant_id: &str,
+        repository: &str,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        let this = self.clone();
+        let key = format!("{tenant_id}\0{repository}");
+        async move {
+            this.repos
+                .lock()
+                .map_err(|_| "policy repository cache lock poisoned".to_string())?
+                .remove(&key);
+            this.locks
+                .lock()
+                .map_err(|_| "policy lock cache lock poisoned".to_string())?
+                .remove(&key);
+            this.snapshot_flights.lock().await.remove(&key);
+            Ok(())
+        }
+    }
+
+    fn purge_tenant(
+        &self,
+        tenant_id: &str,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        let this = self.clone();
+        let prefix = format!("{tenant_id}\0");
+        async move {
+            let keys = this
+                .repos
+                .lock()
+                .map_err(|_| "policy repository cache lock poisoned".to_string())?
+                .keys()
+                .filter(|key| key.starts_with(&prefix))
+                .cloned()
+                .collect::<Vec<_>>();
+            this.repos
+                .lock()
+                .map_err(|_| "policy repository cache lock poisoned".to_string())?
+                .retain(|key, _| !key.starts_with(&prefix));
+            this.locks
+                .lock()
+                .map_err(|_| "policy lock cache lock poisoned".to_string())?
+                .retain(|key, _| !key.starts_with(&prefix));
+            let mut flights = this.snapshot_flights.lock().await;
+            for key in keys {
+                flights.remove(&key);
+            }
+            flights.retain(|key, _| !key.starts_with(&prefix));
+            Ok(())
+        }
+    }
+
     fn branches(
         &self,
         s: &RepoSession,

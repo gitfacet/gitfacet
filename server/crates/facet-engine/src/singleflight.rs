@@ -72,6 +72,18 @@ impl Singleflight {
         self.depth.load(Ordering::Acquire)
     }
 
+    pub async fn purge(&self, repo_key: &str, tenant: bool) {
+        let prefix = format!("{repo_key}\0");
+        let mut flights = self.flights.lock().await;
+        flights.retain(|key, _| {
+            if tenant {
+                !key.repo.as_str().starts_with(&prefix)
+            } else {
+                key.repo.as_str() != repo_key
+            }
+        });
+    }
+
     pub async fn run<F, Fut>(
         &self,
         key: SingleflightKey,

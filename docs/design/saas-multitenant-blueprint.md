@@ -652,7 +652,9 @@ Implements `TenantResolver`. Name: `saas`.
 | Upstream tokens | `(workspace_id, repo)` | ready `Authorization` header, expiry | the shorter of 45 min and `expires_at` minus 5 min | 2,000 |
 
 - The token cache is only consulted after a fresh positive membership. A cached token therefore never gives access to someone whose membership has not been rechecked for more than 60 s.
-- **Revocation delay: 60 s at most** (removal of a member, disabled repository, suspended or deleted installation).
+- **Revocation delay: 60 s at most** for ordinary membership changes. Installation uninstall,
+  detachment and repository removal also issue an immediate signed purge to the native
+  `FacetEngine` gateway.
 - `upstream_denied(tenant)` removes the entry `(workspace_id, repo)` from the token cache and marks that the next call will carry `"refresh": true`.
 - No token is written on disk nor in the log. The internal type of the token implements neither `Debug` nor `Display`.
 - Two simultaneous requests for the same key share a single network call.
@@ -1219,7 +1221,7 @@ Each package writes its deviations in its own `openspec/changes/…` folder; the
 | O2 | Who can connect repositories: administrators of the Clerk organization only, or any member? | Administrators only |
 | O3 | Are the SaaS modules (`tenant-saas`, `josh-pool`, `crates/saas`) delivered in the distributable folder `dist/release/`? | Yes: the dependency lock file is shared |
 | O4 | Should josh's ports be isolated from the other services of the Railway project? | Not in version 1; risk noted in §3.2 |
-| O5 | After uninstalling the GitHub App, should josh's cache of these repositories be erased right away? | No: it is no longer reachable and disappears at the disk cleanup |
+| O5 | After uninstalling the GitHub App, should the native FacetEngine cache be erased right away? | Yes: the signed gateway purge evicts tenant RAM state and removes the repository directories when idle |
 
 **Facts to verify with the real preproduction GitHub App and Railway** (packages B and C):
 
@@ -1230,3 +1232,21 @@ Each package writes its deviations in its own `openspec/changes/…` folder; the
 | V3 | Railway's public entry always adds `X-Forwarded-For`, and calls over the private network never do | remove this secondary check; the shared secret is enough |
 | V4 | The `joshproject/josh-proxy` image contains a tool to drop `root` privileges | install it in `dist/Dockerfile.saas` |
 | V5 | josh's mirror repository does not exceed 20 packs during the endurance test | report it; do not invent an unverified repack command |
+
+## Native FacetEngine purge contract
+
+The SaaS gateway exposes `POST /internal/cache-purge` for the web control plane. Requests carry
+`x-gitfacet-timestamp`, a random `x-gitfacet-nonce`, and an HMAC-SHA256 signature over the method,
+path, timestamp, nonce and SHA-256 body digest. Timestamps outside 60 seconds and replayed nonces
+are rejected with overflow-safe arithmetic. The JSON operation is either
+`{"operation":"repository","tenant_id":"…","repo":"…"}` or
+`{"operation":"tenant_uninstall","tenant_id":"…"}`. Repository paths use the same validated
+segments as Git URLs, so traversal and symlink components are refused.
+
+FacetEngine serializes repository creation, reader admission and purge. A purge takes the fetch,
+push and facet writer locks before the eviction gate, removes `main.git` and `facets.git` only when
+no reader is active, and returns a retryable busy response otherwise. RAM state is always evicted,
+including repository handles, registered periods, fan-out and freshness indexes, single-flight
+entries, ACL snapshots, gateway heads and views, and SaaS memberships and upstream tokens. Missing
+directories are idempotent. Webhook and detach callers use bounded concurrent repository purges and
+log only structured warnings when configuration or the gateway is unavailable.

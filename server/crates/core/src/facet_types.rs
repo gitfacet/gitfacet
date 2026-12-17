@@ -279,6 +279,8 @@ pub struct EngineHealth {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EngineError {
     Unavailable,
+    /// The repository is still being read and must be purged on a retry.
+    Busy,
     BudgetExceeded,
     InvalidRules,
     CorruptMetadata,
@@ -291,6 +293,7 @@ impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unavailable => f.write_str("facet engine unavailable"),
+            Self::Busy => f.write_str("facet engine busy"),
             Self::BudgetExceeded => f.write_str("facet engine budget exceeded"),
             Self::InvalidRules => f.write_str("facet rules are invalid"),
             Self::CorruptMetadata => f.write_str("facet metadata is corrupt"),
