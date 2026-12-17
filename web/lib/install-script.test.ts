@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,11 +16,16 @@ function hostTarget(): string {
   throw new Error(`Unsupported test host: ${process.platform}/${process.arch}`);
 }
 
-function createReleaseArchive(dir: string, archiveName: string, version: string): { archive: Buffer; sha256: string } {
+function createReleaseArchive(
+  dir: string,
+  archiveName: string,
+  version: string,
+  scriptBody = `#!/bin/sh\necho "gfct ${version}"\n`,
+): { archive: Buffer; sha256: string } {
   const stage = join(dir, "stage");
   const binPath = join(stage, "gfct");
   mkdirSync(stage, { recursive: true });
-  writeFileSync(binPath, `#!/bin/sh\necho "gfct ${version}"\n`, "utf8");
+  writeFileSync(binPath, scriptBody, "utf8");
   chmodSync(binPath, 0o755);
   const tarPath = join(dir, archiveName);
   const tarRes = spawnSync("tar", ["-C", stage, "-czf", tarPath, "gfct"], { encoding: "utf8" });
@@ -60,7 +65,7 @@ test("install.sh installs from latest redirect, supports explicit version, and r
 
   const target = hostTarget();
   const archiveName = `gfct-v0.1.0-${target}.tar.gz`;
-  const { archive, sha256 } = createReleaseArchive(work, archiveName, "0.1.0");
+  let { archive, sha256 } = createReleaseArchive(work, archiveName, "0.1.0");
   let checksumBody = `${sha256}  ${archiveName}\n`;
   let latestHits = 0;
 
@@ -141,4 +146,24 @@ test("install.sh installs from latest redirect, supports explicit version, and r
   assert.notEqual(run3.status, 0);
   assert.match(run3.stderr, /checksum mismatch/);
   assert.equal(existsSync(join(installDir3, "gfct")), false);
+
+  // 4. Unrunnable extracted binary fails closed and leaves no binary or staging file behind.
+  ({ archive, sha256 } = createReleaseArchive(
+    join(work, "bad-archive"),
+    archiveName,
+    "0.1.0",
+    '#!/bin/sh\necho "exec format error" >&2\nexit 126\n',
+  ));
+  checksumBody = `${sha256}  ${archiveName}\n`;
+  const installDir4 = join(work, "bin-unrunnable");
+  const run4 = await runShell(INSTALL_SCRIPT, {
+    ...process.env,
+    GFCT_RELEASE_BASE: releaseBase,
+    GFCT_INSTALL_DIR: installDir4,
+    GFCT_VERSION: "0.1.0",
+  });
+  assert.notEqual(run4.status, 0);
+  assert.match(run4.stderr, /could not run/);
+  assert.equal(existsSync(join(installDir4, "gfct")), false);
+  assert.deepEqual(readdirSync(installDir4), []);
 });

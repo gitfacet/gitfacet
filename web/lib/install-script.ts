@@ -88,9 +88,13 @@ mkdir -p "\$INSTALL_DIR"
 tmp_bin="\${INSTALL_DIR}/.\${CLI_NAME}.tmp.\$\$"
 cp "\${tmp_dir}/\${CLI_NAME}" "\$tmp_bin"
 chmod 755 "\$tmp_bin"
+
+if ! version_out=\$("\$tmp_bin" --version 2>&1); then
+  rm -f "\$tmp_bin"
+  fail "extracted \${CLI_NAME} binary could not run: \${version_out}"
+fi
 mv -f "\$tmp_bin" "\${INSTALL_DIR}/\${CLI_NAME}"
 
-version_out=\$("\${INSTALL_DIR}/\${CLI_NAME}" --version 2>/dev/null || printf '%s %s' "\$CLI_NAME" "\$tag")
 printf 'Installed %s to %s/%s\\n' "\$version_out" "\$INSTALL_DIR" "\$CLI_NAME"
 
 case ":\${PATH:-}:" in
