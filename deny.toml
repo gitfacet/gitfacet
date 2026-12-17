@@ -8,13 +8,6 @@ all-features = true
 [advisories]
 # Crate yanked from crates.io: deny.
 yanked = "deny"
-# Each exception: exact ID, reason, review date (90 days max). This list is also
-# used by cargo audit in CI (security-rust job).
-ignore = [
-  # unsafe-libyaml (via serde_yaml 0.9, unmaintained) — added 2026-12-09, review 2027-03-09.
-  # Inputs bounded to 64 KiB, anchors and aliases rejected on push; migration to be planned.
-  { id = "RUSTSEC-2024-0449", reason = "serde_yaml/unsafe-libyaml unmaintained; inputs bounded, aliases rejected; review 2027-03-09" },
-]
 
 [licenses]
 confidence-threshold = 0.9

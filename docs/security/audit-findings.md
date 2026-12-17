@@ -70,7 +70,7 @@ Accepted deviations from the plan:
 5. `docker-compose.yml` no longer has an executable temporary memory for josh: the whole `/tmp` is without execution, and `T-CONT-05` proves that josh works this way.
 6. Address of more than 8 KiB: `414`; header of 1 MiB: connection closed or `431`, the gateway stays alive (`T-JWT-15`).
 7. The Railway CLI is installed as an official binary verified by checksum, and not through `npm` (the package downloads this binary without verification).
-8. `zizmor` (analysis of the workflows) runs offline in CI; the `RUSTSEC-2024-0449` exception (`serde_yaml`) is dated and reviewed on March 9, 2027 in `deny.toml`.
+8. `zizmor` (analysis of the workflows) runs offline in CI; the `serde_yaml`/`unsafe-libyaml` dependency was migrated to maintained `yaml_serde` on December 17, 2026, and the `RUSTSEC-2024-0449` exception was removed from `deny.toml`.
 9. Image: Alpine packages of the josh base updated at build time (`apk upgrade`), 0 fixable vulnerability in the `trivy` scan.
 
 ## What holds
@@ -417,7 +417,7 @@ The gateway is the configured Git remote. Direct upstream GitHub access is a cus
 1. [.dockerignore](../../.dockerignore): does not exclude `**/.env*`.
 2. [assemble.sh:46](../../dist/assemble.sh): copies `server/crates` with the test RSA keys (`tests/fixtures/*.pem`) into `dist/release`: to be declared in the exceptions list of the secret detectors.
 3. [versions.env](../../dist/versions.env): cites a `cd-image.yml` workflow that does not exist.
-4. `serde_yaml` (0.9.34+deprecated) is no longer maintained: alert expected from the audit tools.
+4. Resolved on December 17, 2026: ACL YAML parsing and serialization use maintained `yaml_serde`; `serde_yaml`, `unsafe-libyaml`, and the `RUSTSEC-2024-0449` exception were removed.
 5. josh-proxy pinned at r26.08.28; r26.12.04 exists.
 6. No `CODEOWNERS`, no Dependabot, no branch protection described in the repository.
 7. The CLI is not analyzed by `clippy` in CI.

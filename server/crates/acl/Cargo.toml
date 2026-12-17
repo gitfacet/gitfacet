@@ -7,5 +7,5 @@ description = "Model, parsing, and compilation of git-acl .permissions files int
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-serde_yaml = "0.9"
+yaml_serde = "0.10"
 unicode-normalization = "0.1"
