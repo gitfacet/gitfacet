@@ -11,7 +11,7 @@ use anyhow::{bail, Result};
 use crate::acl_store::{CommitRenames, RightsLogEntry};
 use crate::facet_types::{
     EngineError, EngineHealth, FacetKey, FanoutOutcome, FanoutRequest, FreshnessDecision,
-    FreshnessRequest, MainSync, Oid, ProjectOutcome, ProjectRequest, ReplayOutcome, ReplayRequest,
+    FreshnessRequest, Oid, ProjectOutcome, ProjectRequest, ReplayOutcome, ReplayRequest,
 };
 use crate::types::{
     AuthenticatedIdentity, BranchSnapshot, ProtectedResourceMetadata, RepoSession, RequestTarget,
@@ -94,12 +94,6 @@ pub trait FacetStore: Send + Sync {
         branch: &str,
     ) -> impl Future<Output = Result<Oid, EngineError>> + Send;
 
-    fn sync_main(
-        &self,
-        repo: &crate::types::RepoKey,
-        expected_remote: Option<Oid>,
-    ) -> impl Future<Output = Result<MainSync, EngineError>> + Send;
-
     fn facet_ref(
         &self,
         key: &FacetKey,
@@ -139,30 +133,24 @@ pub trait FacetStore: Send + Sync {
     /// Arm a revocation fence scoped to one facet identity and branch head.
     fn arm_branch_revocation_fence(
         &self,
-        _key: &FacetKey,
-        _branch: &str,
-        _revoked_at: Oid,
-    ) -> impl Future<Output = Result<(), EngineError>> + Send {
-        async { Ok(()) }
-    }
+        key: &FacetKey,
+        branch: &str,
+        revoked_at: Oid,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send;
 
     /// Clear a branch-head revocation fence after the identity is materialized again.
     fn clear_branch_revocation_fence(
         &self,
-        _key: &FacetKey,
-        _branch: &str,
-    ) -> impl Future<Output = Result<(), EngineError>> + Send {
-        async { Ok(()) }
-    }
+        key: &FacetKey,
+        branch: &str,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send;
 
     /// Remove one branch from a materialized facet namespace.
     fn prune_facet_branch(
         &self,
-        _key: &FacetKey,
-        _branch: &str,
-    ) -> impl Future<Output = Result<(), EngineError>> + Send {
-        async { Ok(()) }
-    }
+        key: &FacetKey,
+        branch: &str,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send;
 
     fn health(&self) -> impl Future<Output = Result<EngineHealth, EngineError>> + Send;
 }

@@ -561,7 +561,6 @@ async fn runtime_facets_deletion_rebuilds_deterministically_without_restart() {
             branch: "main".into(),
             remote_head: head,
             periods: periods.clone(),
-            identity_binding_version: 0,
             allow_content_lag: false,
         })
         .await

@@ -376,25 +376,6 @@ impl gitacl_core::FacetStore for FacetEngine {
             sync::main_head(&main, &branch)
         }
     }
-    fn sync_main(
-        &self,
-        repo: &gitacl_core::RepoKey,
-        _expected_remote: Option<Oid>,
-    ) -> impl std::future::Future<Output = Result<MainSync, EngineError>> + Send {
-        let this = self.clone();
-        let repo = repo.clone();
-        async move {
-            let (main, _) = this.repositories(&repo).await?;
-            let branch = "main".to_string();
-            let head = sync::main_head(&main, &branch)?;
-            Ok(MainSync {
-                branch,
-                head,
-                updated: false,
-                removed_branches: Vec::new(),
-            })
-        }
-    }
     fn facet_ref(
         &self,
         key: &FacetKey,

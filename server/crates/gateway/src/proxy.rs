@@ -2,7 +2,6 @@
 //! tenant, native facet freshness, permissions, then an advertisement at the materialized tip
 //! and object requests restricted to that tip.
 
-use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -526,23 +525,6 @@ where
     P: PolicyStore + 'static,
     F: FacetStore + 'static,
 {
-    pub(crate) fn identity_binding_version(identity: &AuthenticatedIdentity) -> u64 {
-        let mut digest = Sha256::new();
-        digest.update(identity.issuer.as_deref().unwrap_or(""));
-        digest.update([0]);
-        digest.update(&identity.external_subject);
-        digest.update([0]);
-        digest.update(&identity.person);
-        let bytes = digest.finalize();
-        let mut value = [0u8; 8];
-        value.copy_from_slice(&bytes[..8]);
-        let version = u64::from_be_bytes(value);
-        if version == 0 {
-            1
-        } else {
-            version
-        }
-    }
     pub fn new(gw: Gateway<T, I, P, F>) -> Self {
         App {
             limits: Limits::new(gw.cfg.limits),
@@ -1787,7 +1769,6 @@ where
                 branch: branch.to_string(),
                 remote_head,
                 periods: periods.clone(),
-                identity_binding_version: Self::identity_binding_version(identity),
                 allow_content_lag: false,
             })
             .await
@@ -1813,10 +1794,6 @@ where
                 reason: NeverServeReason::FenceArmed,
                 ..
             } => return Err(unavailable()),
-            FreshnessDecision::NeverServe {
-                reason: NeverServeReason::IdentityUnboundOrReassigned,
-                ..
-            } => return Ok(BranchState::Hidden),
             FreshnessDecision::NeverServe {
                 requires_rebuild: true,
                 ..
@@ -2040,7 +2017,6 @@ where
                             branch: entry.branch.clone(),
                             remote_head: Oid::from_hex(&entry.head).unwrap_or(Oid::ZERO),
                             periods,
-                            identity_binding_version: Self::identity_binding_version(identity),
                             allow_content_lag: true,
                         })
                         .await

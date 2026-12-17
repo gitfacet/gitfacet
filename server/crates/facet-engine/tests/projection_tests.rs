@@ -460,7 +460,6 @@ fn freshness_gate_reports_serve_update_corruption_fence_and_identity() {
         branch: "main".into(),
         remote_head: head,
         periods: periods.clone(),
-        identity_binding_version: 1,
         allow_content_lag: false,
     };
     assert!(matches!(
@@ -493,21 +492,6 @@ fn freshness_gate_reports_serve_update_corruption_fence_and_identity() {
         }
     ));
     gate.clear_fence(&request.key);
-    let mut identity = request.clone();
-    identity.identity_binding_version = u64::MAX;
-    assert!(matches!(
-        gate.check(
-            fixture.main.path(),
-            fixture.facets.path(),
-            &identity,
-            &EngineConfig::default()
-        )
-        .unwrap(),
-        FreshnessDecision::NeverServe {
-            reason: NeverServeReason::IdentityUnboundOrReassigned,
-            ..
-        }
-    ));
     let corrupt = fixture
         .facets
         .open()
@@ -741,7 +725,6 @@ fn branch_fence_clears_without_deadlock_when_upstream_advances() {
                 branch: "main".into(),
                 remote_head: second,
                 periods,
-                identity_binding_version: 0,
                 allow_content_lag: false,
             },
             &EngineConfig::default(),

@@ -1295,8 +1295,6 @@ where
                                         branch: target_branch.to_string(),
                                         remote_head,
                                         periods: periods.clone(),
-                                        identity_binding_version:
-                                            App::<T, I, P, F>::identity_binding_version(identity),
                                         allow_content_lag: false,
                                     })
                                     .await

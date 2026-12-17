@@ -191,7 +191,6 @@ pub struct FreshnessRequest {
     pub branch: String,
     pub remote_head: Oid,
     pub periods: FacetPeriods,
-    pub identity_binding_version: u64,
     pub allow_content_lag: bool,
 }
 
@@ -216,7 +215,6 @@ pub enum NeverServeReason {
     Revoked,
     RetainedMove,
     InvalidRules,
-    IdentityUnboundOrReassigned,
     CorruptMetadata,
     MissingNamespace,
     FenceArmed,

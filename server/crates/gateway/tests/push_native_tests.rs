@@ -805,7 +805,6 @@ async fn native_push_ff_invisible_advance_hidden_subtree_and_revocation_fence() 
             branch: "main".into(),
             remote_head: Oid::from_hex(&head_after_revoke).unwrap(),
             periods: alice_periods,
-            identity_binding_version: 0,
             allow_content_lag: false,
         })
         .await

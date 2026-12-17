@@ -87,12 +87,6 @@ impl FreshnessGate {
             // applies and can be removed before normal freshness checks continue.
             self.clear_branch_fence(&request.key, &request.branch);
         }
-        if request.identity_binding_version == u64::MAX {
-            return Ok(FreshnessDecision::NeverServe {
-                reason: NeverServeReason::IdentityUnboundOrReassigned,
-                requires_rebuild: true,
-            });
-        }
         if request.periods.filter_hash != request.key.filter_hash {
             return Ok(FreshnessDecision::NeverServe {
                 reason: NeverServeReason::InvalidRules,
