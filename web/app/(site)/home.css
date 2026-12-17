@@ -81,7 +81,8 @@
 .gf-mark .mark-edge { fill: none; stroke: var(--color-bg); stroke-width: 9; }
 .gf-nav { display: flex; gap: var(--space-5); font-size: var(--text-sm); font-weight: var(--weight-medium); }
 .gf-nav a { text-decoration: none; }
-@media (max-width: 61.99rem) { .gf-nav .gf-nav-section { display: none; } }
+/* Below 62rem the nav does not fit: the header shows the mobile menu instead (see below). */
+@media (max-width: 61.99rem) { .gf-nav { display: none; } }
 .gf-nav { align-items: center; flex: 1; gap: var(--space-6); }
 /* Hero */
 .gf-hero {
@@ -267,6 +268,8 @@
 
 /* Terminal that types itself (TypedTerminal). Untyped text is transparent, not absent, so the box
    keeps its final size. The text stays visible without JavaScript or with reduced motion. */
+/* The scrolling <pre> is the caret's containing block, so the caret on a long line cannot widen the page. */
+.gf-typed { position: relative; }
 .gf-caret {
   position: absolute;
   width: 0.6em;
@@ -325,6 +328,8 @@
 .gf-footer { padding-block: var(--space-8); font-size: var(--text-sm); color: var(--color-muted); }
 .gf-footer .gf-container { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--space-4); }
 .gf-footer p { margin: 0; }
+/* Phones: taller lines, so each footer link is a comfortable tap target. */
+@media (max-width: 47.99rem) { .gf-footer p { line-height: 2.25; } }
 
 @media (prefers-reduced-motion: reduce) {
   .gf-button { transition: none; }
@@ -508,7 +513,7 @@
 .gf-fineprint { padding-bottom: var(--space-8); font-size: var(--text-xs); color: var(--color-muted); }
 
 /* Tables (compare, SOC 2) */
-.gf-table-scroll { overflow-x: auto; border: var(--border-strong) solid var(--color-line-strong); border-radius: var(--radius); background: var(--color-surface); }
+.gf-table-scroll { position: relative; overflow-x: auto; border: var(--border-strong) solid var(--color-line-strong); border-radius: var(--radius); background: var(--color-surface); }
 .gf-table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
 .gf-table th, .gf-table td { padding: var(--space-3) var(--space-4); border-bottom: var(--border-width) solid var(--color-line); text-align: left; vertical-align: top; }
 .gf-table tbody tr:last-child > * { border-bottom: 0; }
@@ -634,12 +639,6 @@
   .gf-menu-panel { animation: none; }
   .gf-menu summary svg { transition: none; }
 }
-/* Narrow screens: the panel spans the header instead of hanging off the toggle. */
-@media (max-width: 47.99rem) {
-  .gf-header .gf-container { position: relative; }
-  .gf-menu { position: static; }
-  .gf-menu-panel { top: calc(100% - var(--space-2)); left: var(--gutter); right: var(--gutter); width: auto; max-width: none; }
-}
 
 /* Header right side: Sign in, Create a workspace */
 .gf-header-actions { display: flex; align-items: center; gap: var(--space-3); margin-left: auto; }
@@ -662,10 +661,66 @@
 .gf-brand .gf-header-button { background: transparent; }
 .gf-brand .gf-header-button-primary { border-color: var(--color-git); background: var(--color-git); color: #fff; }
 .gf-brand .gf-header-button-primary:hover { opacity: 1; background: var(--color-git-text); border-color: var(--color-git-text); }
-@media (max-width: 47.99rem) {
-  .gf-header .gf-container { gap: var(--space-5); }
-  .gf-brand .gf-header-button-primary { display: none; }
+@media (max-width: 61.99rem) { .gf-header .gf-container { gap: var(--space-4); } }
+/* Phones: the account buttons move into the mobile menu. */
+@media (max-width: 47.99rem) { .gf-header-actions { display: none; } }
+
+/* Mobile menu (below 62rem): a toggle at the right of the header that opens every section of the site
+   in a panel under the header, full width, scrolling on its own if taller than the screen. */
+.gf-mobile-menu { display: none; }
+@media (max-width: 61.99rem) { .gf-mobile-menu { display: block; } }
+@media (max-width: 47.99rem) { .gf-mobile-menu { margin-left: auto; } }
+.gf-mobile-menu summary {
+  display: grid;
+  place-items: center;
+  width: 2.75rem;
+  height: 2.75rem;
+  margin-right: calc(-1 * var(--space-2));
+  border-radius: 6px;
+  color: var(--color-text);
+  cursor: pointer;
+  list-style: none;
 }
+.gf-mobile-menu summary::-webkit-details-marker { display: none; }
+.gf-mobile-menu summary svg { width: 1.375rem; height: 1.375rem; }
+.gf-mobile-menu .gf-mobile-menu-close, .gf-mobile-menu[open] .gf-mobile-menu-open { display: none; }
+.gf-mobile-menu[open] .gf-mobile-menu-close { display: block; }
+/* Anchored to the header (sticky, so positioned), never to the viewport: content wider than the screen
+   cannot stretch it. */
+.gf-mobile-menu-panel {
+  position: absolute;
+  inset: 100% 0 auto;
+  z-index: calc(var(--z-header) + 1);
+  max-height: calc(100dvh - var(--space-16));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--space-2) var(--gutter) var(--space-6);
+  background: var(--color-bg);
+  border-bottom: var(--border-width) solid var(--color-line);
+  box-shadow: 0 16px 32px rgb(0 0 0 / 0.25);
+  animation: gf-menu-in 120ms ease-out;
+}
+.gf-mobile-menu-group { margin: 0; padding: var(--space-3) 0; list-style: none; }
+.gf-mobile-menu-group + .gf-mobile-menu-group, .gf-mobile-menu-actions { border-top: var(--border-width) solid var(--color-line); }
+.gf-mobile-menu-group ul { margin: 0; padding: 0; list-style: none; }
+.gf-brand .gf-mobile-menu-group .gf-label { margin: var(--space-2) 0 var(--space-1); }
+.gf-brand .gf-mobile-menu-panel a:not(.gf-header-button) {
+  display: flex;
+  align-items: center;
+  min-height: 2.75rem;
+  color: var(--color-text);
+  font-size: var(--text-lg);
+  font-weight: var(--weight-medium);
+  text-decoration: none;
+}
+.gf-brand .gf-mobile-menu-panel a[aria-current="page"] { color: var(--color-git); }
+.gf-mobile-menu-actions { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); padding-top: var(--space-5); }
+.gf-mobile-menu-panel { padding-bottom: var(--space-3); }
+@media (max-width: 47.99rem) { .gf-mobile-menu-panel { padding-bottom: var(--space-6); } }
+.gf-brand .gf-mobile-menu-actions .gf-header-button { justify-content: center; height: 2.75rem; }
+/* From 48rem the account buttons stay in the header. */
+@media (min-width: 48rem) { .gf-mobile-menu-actions { display: none; } }
+@media (prefers-reduced-motion: reduce) { .gf-mobile-menu-panel { animation: none; } }
 .gf-page-hero .gf-lead a, .gf-hero-grid .gf-lead a { color: var(--color-text); font-weight: var(--weight-semibold); text-decoration: underline; text-decoration-thickness: 2px; text-decoration-color: var(--color-auth); text-underline-offset: 4px; }
 
 /* Pricing (/pricing): plan cards, comparison table, "Talk to us" dialog */
@@ -1031,4 +1086,24 @@
   .gf-reader-body { grid-template-columns: minmax(0, 1fr); }
   .gf-reader-side { display: none; }
   .gf-reader-page { padding: var(--space-6) var(--space-5); }
+}
+
+/* Phones: tables keep scrolling sideways, narrower, with the row labels pinned to the left edge so each
+   value stays next to what it measures. */
+@media (max-width: 47.99rem) {
+  .gf-table-scroll thead th:first-child, .gf-table-scroll tbody th[scope="row"] {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    background: var(--color-surface);
+    box-shadow: inset -1px 0 0 var(--color-line);
+  }
+  .gf-table tbody th { min-width: 0; }
+  .gf-table th, .gf-table td { padding: var(--space-3); }
+  .gf-compare { min-width: 40rem; }
+  .gf-compare .gf-compare-label { width: 8.5rem; }
+  .gf-pricing { min-width: 30rem; }
+  .gf-pricing .gf-pricing-label { width: 8.5rem; }
+  /* A group heading spans every column: its text sticks instead, so it stays in view while scrolling. */
+  .gf-pricing .gf-pricing-group th > span { position: sticky; left: var(--space-3); }
 }

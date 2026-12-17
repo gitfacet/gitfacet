@@ -160,7 +160,7 @@ export default async function PricingPage() {
                 <tbody key={g.title}>
                   <tr className="gf-pricing-group">
                     <th scope="colgroup" colSpan={4}>
-                      {g.title}
+                      <span>{g.title}</span>
                     </th>
                   </tr>
                   {g.rows.map((r, i) => (

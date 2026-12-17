@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { NavMenu } from "./product-menu";
+import { MobileMenu, NavMenu } from "./product-menu";
 import { PRODUCT_PAGES, SOLUTION_PAGES } from "./product-pages";
 
 export const SITE_URL = "https://gitfacet.com";
@@ -47,6 +47,18 @@ export function SiteHeader() {
             Create a workspace
           </Link>
         </div>
+        <MobileMenu
+          groups={[
+            { label: "Product", pages: PRODUCT_PAGES },
+            { label: "Solutions", pages: SOLUTION_PAGES },
+          ]}
+          links={[
+            { href: "/manifesto", title: "Manifesto" },
+            { href: "/pricing", title: "Pricing" },
+            { href: "/docs", title: "Docs" },
+            { href: BLUEPRINT_URL, title: "Blueprint", external: true },
+          ]}
+        />
       </div>
     </header>
   );
