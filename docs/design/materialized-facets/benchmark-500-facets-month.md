@@ -84,24 +84,24 @@ All `8` live gateway permission-change pushes on `main` succeeded (`returncode =
 | Disk footprint on 200k commits / 500 facets | `< 60%` of 20 GiB volume | **`6.9%`** (`1.38 GiB` combined, `1` packfile each) |
 | Cold non-admin projection wall time (200k commits) | `< 30 s` (`< 300 s` hard cap) | **`19.32 s` p50**, **`24.31 s` p95** |
 
-### 4.2 Full Verification Matrix on Final Code (`b130dd0`)
+### 4.2 Full Verification Matrix on Final Rust Code (`7553f0b`, post-`origin/main` merge)
 
-- **Rust Workspace**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy -p git-acl-gateway --all-targets --all-features -- -D warnings`, and `cargo test --workspace` (**325 passed, 0 failed, 0 ignored**).
-- **Josh Oracle Equivalence**: `JOSH_ORACLE=1 cargo test -p gitfacet-engine --test three_way_property` (**2 passed, 0 failed**, running `tests/oracle/josh/self-test.sh` against pinned `joshproject/josh-proxy:r26.08.28`).
-- **Gate 2 (Docker Alpine 3.22 + CI Workflows + Public Export)**:
+- **Rust Workspace (`7553f0b`)**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy -p git-acl-gateway --all-targets --all-features -- -D warnings`, and `cargo test --workspace` (**348 passed, 0 failed, 0 ignored**).
+- **Josh Oracle Equivalence (`b130dd0`)**: `JOSH_ORACLE=1 cargo test -p gitfacet-engine --test three_way_property` (**2 passed, 0 failed**, running `tests/oracle/josh/self-test.sh` against pinned `joshproject/josh-proxy:r26.08.28`; non-Docker `three_way_property` **2 passed, 0 failed** also in workspace tests on `7553f0b`).
+- **Gate 2 (Docker Alpine 3.22 + CI Workflows + Public Export, `7553f0b`)**:
   - `docker build -f dist/Dockerfile -t gitfacet-oss:native .` (`PASS`)
   - `docker build -f dist/Dockerfile.saas --build-arg CARGO_FEATURES=identity-dev -t gitfacet-saas:native-dev .` (`PASS`)
   - `tests/ci/verify-dist-and-workflows.sh` (**60 Python unit tests OK**)
-  - `dist/assemble-public.sh` + `tests/ci/verify-public-export.sh` (**`verify-public-export: OK`**, `oss_tree_sha256=29b0626a430fce82e1fac67ed820cae63c85ad33ccc3b3447d499b2f4abf7228`, Trivy 0 HIGH/CRITICAL/secrets)
-- **Hermetic Local-Git E2E Suites (5/5 Green)**:
+  - `dist/assemble-public.sh` + `tests/ci/verify-public-export.sh` (**`verify-public-export: OK`**, `oss_tree_sha256=e75b5e6486799a57e1dd2bca8a438b5c50ee8cc8d26c7d1a9a1c086cf1347643`, Trivy 0 misconfigurations / 0 vulnerabilities / 0 secrets)
+- **Hermetic Local-Git E2E Suites (`5/5` Green on `7553f0b` + `gitfacet-oss:native`)**:
   - `tests/e2e/run-security.sh` (`SECURITY_IMAGE=gitfacet-oss:native`): **76/76 PASS (384 checks, 0 failed)**
-  - `tests/e2e/run-core.sh` (`E2E_CORE_JOBS=4`): **99/99 scenarios OK (884 checks, 0 failed)**
+  - `tests/e2e/run-core.sh` (`E2E_CORE_JOBS=4`): **99/99 scenarios OK (933 checks, 0 failed)**
   - `tests/e2e/run-oidc-e2e.sh`: **6/6 scenarios OK**
-  - `tests/e2e/run-load.sh` (`LOAD_PROFILE=small`): **23/23 PASS (347.46 s, 0 failed)**
-  - `tests/e2e/run-endurance.sh`: **45/45 clones, 45/45 pushes, 45 upstream commits, 0 ReaderGuard/maintenance errors (`endurance: OK`)**
-
-*Scope note*: All E2E verification ran hermetically against local Git upstream (`tests/e2e/compose.yaml` / loopback `git-http-backend`). `tests/e2e/run-facet-live-github.sh` passes `bash -n` syntax validation; live execution against hosted GitHub was intentionally deferred under the local-Git-only scope constraint.
+  - `tests/e2e/run-load.sh` (`LOAD_IMAGE=gitfacet-oss:native`, `LOAD_PROFILE=small`): **23/23 PASS (`380.67 s`, `load suite: OK`; `A1`: `0.20 s` p50 / `0` upstream ops; `C1`: `2.39 s` push; `R2`: `0` upstream ops / `0.42 s` incremental fetch)**
+  - `tests/e2e/run-endurance.sh` (`ENDURANCE_IMAGE=gitfacet-oss:native`): **45/45 clones, 45/45 pushes, 45 upstream commits, 0 ReaderGuard/maintenance lines (`endurance: OK`)**
+- **T5.3 Live Hosted GitHub E2E (`7553f0b` + `gitfacet-oss:native` against `gitfacet/git-acl-cd-e2e`)**:
+  - `tests/e2e/run-facet-live-github.sh`: **15/15 scenarios OK** (`G1a`–`G1c`, `G2a`–`G2f`, `G3`, `G4a`–`G4c`, `G5`, `G6`, lock released and repository reset).
 
 ## 5. Gate Summary (`go_no_go = GO`)
 
-All release gates pass with **GO** (`0` leaks across all 500 facets and 635 `T3.3` security probes, `1` packfile per repository, `6.9%` of 20 GiB disk budget, and `5/5` hermetic E2E suites + Gate 2 + `JOSH_ORACLE=1` green on commit `b130dd0`).
+All release gates pass with **GO** (`0` leaks across all 500 facets and 635 `T3.3` security probes, `1` packfile per repository, `6.9%` of 20 GiB disk budget, and `JOSH_ORACLE=1` on `b130dd0`; plus `348/348` Rust tests, Gate 2, `5/5` hermetic E2E suites, and `T5.3` live hosted GitHub E2E `15/15` verified on final Rust commit `7553f0b` after merging `origin/main`).

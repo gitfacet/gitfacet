@@ -75,11 +75,14 @@ Each task names its implementation targets, OpenSpec contract and verification c
 - [x] **T5.2** Update `dist/Dockerfile*`, Railway configuration and scripts for Docker Alpine native
   image and persistent `/cache`. Contracts: `image-deployable`. Verify with
   `docker build -f dist/Dockerfile -t gitfacet-oss:native .` and `tests/ci/tasks.sh run dist-checks`.
-- [ ] **T5.3** Wire hermetic native E2E and `run-facet-live-github.sh` against a real GitHub
-  `identity-dev` repository. Contracts: `banc-e2e`. All 5 hermetic local-Git E2E suites passed on
-  `b130dd0` (`run-core.sh` 99/99, `run-oidc-e2e.sh` 6/6, `run-security.sh` 76/76, `run-load.sh`
-  small 23/23, `run-endurance.sh` 45/45) and `tests/e2e/run-facet-live-github.sh` passes
-  `bash -n`; live hosted GitHub execution was intentionally deferred per the local-Git-only scope.
+- [x] **T5.3** Wire hermetic native E2E and `run-facet-live-github.sh` against a real GitHub
+  `identity-dev` repository. Contracts: `banc-e2e`. Verified on final Rust commit `7553f0b`
+  (`origin/main` merged) with `cargo test --workspace` (348 passed, 0 failed), Gate 2
+  (`verify-dist-and-workflows.sh` 60 tests OK, `verify-public-export.sh` OK with Trivy 0 findings),
+  all 5 hermetic local-Git E2E suites (`run-core.sh` 99/99 / 933 checks, `run-oidc-e2e.sh` 6/6,
+  `run-security.sh` 76/76 / 384 checks, `run-load.sh` small 23/23, `run-endurance.sh` 45/45), and
+  live hosted GitHub E2E `tests/e2e/run-facet-live-github.sh` (`15/15` `G1a`–`G6` against
+  `gitfacet/git-acl-cd-e2e`).
 - [x] **T5.4** Run security, recovery, repack and 500-facet Go/No-Go gates. Contracts: `load-robustness`
   and `facet-engine`. Verified via `tests/e2e/run-security.sh` (`76/76 PASS`),
   `tests/e2e/run-load.sh`, `tests/e2e/run-endurance.sh`, `JOSH_ORACLE=1` `three_way_property`
