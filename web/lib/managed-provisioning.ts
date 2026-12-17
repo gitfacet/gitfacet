@@ -17,24 +17,10 @@ import {
   planBootstrapFiles,
 } from "./onboarding-bootstrap.ts";
 import { slugify } from "./github-install.ts";
+import { isManagedRepoSlug } from "./workspace-paths.ts";
+import { normalizeOrgHandle } from "./org-handle.ts";
 
 export const DEFAULT_MANAGED_REPO_SLUG = "workspace";
-const MANAGED_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,99}$/;
-const RESERVED_MANAGED_SLUGS = new Set([
-  "settings",
-  "integrations",
-  "gh",
-  "mcp",
-]);
-
-function isManagedSlug(value: string): boolean {
-  return (
-    MANAGED_SLUG_RE.test(value) &&
-    !RESERVED_MANAGED_SLUGS.has(value) &&
-    !value.includes("..") &&
-    !value.endsWith(".git")
-  );
-}
 
 export type ProvisioningDeps = {
   store: Store;
@@ -85,7 +71,7 @@ export async function provisionWorkspaceManagedRepo(
   input: { workspaceId: string; repoSlug?: string; defaultBranch?: string },
 ): Promise<RepoRecord> {
   const slug = input.repoSlug ?? DEFAULT_MANAGED_REPO_SLUG;
-  if (!isManagedSlug(slug)) throw new StorageValidationError();
+  if (!isManagedRepoSlug(slug)) throw new StorageValidationError();
   const key = `${input.workspaceId}:${slug}`;
   const existing = inFlight.get(key);
   if (existing) return existing;
@@ -228,14 +214,14 @@ export async function handleProvisionRepoRequest(
     const repoSlug =
       body.repoSlug == null
         ? DEFAULT_MANAGED_REPO_SLUG
-        : typeof body.repoSlug === "string" && isManagedSlug(body.repoSlug)
+        : typeof body.repoSlug === "string" && isManagedRepoSlug(body.repoSlug)
           ? body.repoSlug
           : null;
     if (!repoSlug) return requestJson({ error: "invalid_request" }, 400);
     const org = await deps.getOrg(session.orgId);
     const workspace = await deps.store.upsertWorkspace(
       session.orgId,
-      slugify(org.slug ?? org.name, session.orgId),
+      normalizeOrgHandle(org.slug ?? "") || slugify(org.name, session.orgId),
       org.name,
     );
     const row = await provisionWorkspaceManagedRepo(

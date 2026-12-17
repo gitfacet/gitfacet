@@ -1,29 +1,85 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { ArrowRight, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Field, FormError } from "@/components/auth/ui";
 import { authClient } from "@/lib/auth-client";
 import { authMessage } from "@/lib/auth-redirect";
+import {
+  MANAGED_REPO_SLUG_MAX,
+  SLUG_MAX,
+  managedRepoSlugProblem,
+  slugProblem,
+  suggestOrgHandle,
+  type ManagedRepoSlugProblem,
+  type SlugProblem,
+} from "@/lib/workspace-paths";
 
-/** Organization slugs are unique: the name, then a random suffix. */
-export function orgSlug(name: string): string {
-  const base = name.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "workspace";
-  return `${base}-${Math.random().toString(36).slice(2, 8)}`;
-}
+const SLUG_PROBLEMS: Record<SlugProblem, string> = {
+  too_short: "Use at least 2 characters.",
+  too_long: `Use at most ${SLUG_MAX} characters.`,
+  invalid_chars: "Use lowercase letters, digits and hyphens only.",
+  bad_edges: "Don't start or end with a hyphen, or use two hyphens in a row.",
+  reserved: "This handle is reserved. Pick another one.",
+};
+
+const REPO_PROBLEMS: Record<ManagedRepoSlugProblem, string> = {
+  empty: "Enter a repository name.",
+  too_long: `Use at most ${MANAGED_REPO_SLUG_MAX} characters.`,
+  invalid_chars: "Use lowercase letters, digits, dots, hyphens and underscores only.",
+  bad_format: "Start with a letter or digit. Avoid '..' and a '.git' ending.",
+  reserved: "This repository name is reserved. Pick another one.",
+};
 
 /**
  * Creates a workspace (an organization) and makes it active, or switches to one the user already
  * belongs to. Creating one needs a GitFacet enrollment (`canCreate`); the server checks it again.
  */
-export function CreateWorkspace({ showExisting, canCreate }: { showExisting: boolean; canCreate: boolean }) {
+export function CreateWorkspace({ showExisting, canCreate, gateway }: { showExisting: boolean; canCreate: boolean; gateway: string }) {
   const router = useRouter();
   const { data: organizations } = authClient.useListOrganizations();
   const [name, setName] = useState("");
+  const [handle, setHandle] = useState("");
+  const [handleEdited, setHandleEdited] = useState(false);
+  const [repoSlug, setRepoSlug] = useState("workspace");
+  const [availability, setAvailability] = useState<"idle" | "checking" | "available" | "taken">("idle");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const availabilityRequest = useRef<AbortController | null>(null);
+
+  const handleProblem = slugProblem(handle);
+  const repoProblem = managedRepoSlugProblem(repoSlug);
+
+  useEffect(() => {
+    if (handleProblem) {
+      availabilityRequest.current?.abort();
+      setAvailability("idle");
+      return;
+    }
+    const controller = new AbortController();
+    availabilityRequest.current?.abort();
+    availabilityRequest.current = controller;
+    setAvailability("checking");
+    const timer = setTimeout(() => {
+      fetch(`/api/org/handle-available?slug=${encodeURIComponent(handle)}`, { signal: controller.signal })
+        .then(async (res) => ({ ok: res.ok, body: (await res.json().catch(() => ({}))) as { available?: boolean } }))
+        .then(({ ok, body }) => {
+          if (!controller.signal.aborted) {
+            if (!ok) setAvailability("idle");
+            else setAvailability(body.available ? "available" : "taken");
+          }
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setAvailability("idle");
+        });
+    }, 300);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [handle, handleProblem]);
 
   async function activate(id: string) {
     const { error } = await authClient.organization.setActive({ organizationId: id });
@@ -36,15 +92,43 @@ export function CreateWorkspace({ showExisting, canCreate }: { showExisting: boo
     e.preventDefault();
     setBusy("create");
     setError(null);
+    const cleanName = name.trim();
+    const normalizedHandle = handle.trim().toLowerCase();
+    if (cleanName.length < 2 || cleanName.length > 64) {
+      setError("Enter a workspace name between 2 and 64 characters.");
+      setBusy(null);
+      return;
+    }
+    if (normalizedHandle !== handle) setHandle(normalizedHandle);
+    const normalizedHandleProblem = slugProblem(normalizedHandle);
+    if (normalizedHandleProblem) {
+      setError(SLUG_PROBLEMS[normalizedHandleProblem]);
+      setBusy(null);
+      return;
+    }
+    if (availability === "taken") {
+      setError("That organization handle is already taken.");
+      setBusy(null);
+      return;
+    }
+    if (repoProblem) {
+      setError(REPO_PROBLEMS[repoProblem]);
+      setBusy(null);
+      return;
+    }
     try {
-      const { data, error } = await authClient.organization.create({ name: name.trim(), slug: orgSlug(name) });
-      if (error || !data) throw error;
-      await activate(data.id);
-      void fetch("/api/org/repos/provision", {
+      const created = await authClient.organization.create({ name: cleanName, slug: normalizedHandle });
+      if (created.error || !created.data) throw created.error ?? new Error("The workspace could not be created.");
+      const active = await authClient.organization.setActive({ organizationId: created.data.id });
+      if (active.error) throw active.error;
+      const prov = await fetch("/api/org/repos/provision", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ repoSlug: "workspace" }),
-      }).catch(() => undefined);
+        body: JSON.stringify({ repoSlug }),
+      }).catch(() => null);
+      const nextUrl = prov?.ok ? "/onboarding" : `/onboarding?step=done&repo=${encodeURIComponent(repoSlug)}`;
+      router.replace(nextUrl);
+      router.refresh();
     } catch (err) {
       setError(authMessage(err, "The workspace couldn't be created. Please try again."));
       setBusy(null);
@@ -63,6 +147,15 @@ export function CreateWorkspace({ showExisting, canCreate }: { showExisting: boo
   }
 
   const existing = showExisting ? (organizations ?? []) : [];
+  const handleFeedback = handleProblem
+    ? SLUG_PROBLEMS[handleProblem]
+    : availability === "checking"
+      ? "Checking availability…"
+      : availability === "available"
+        ? "Available."
+        : availability === "taken"
+          ? "This handle is already taken."
+          : "Lowercase letters, digits and hyphens.";
 
   return (
     <div className="space-y-6">
@@ -94,11 +187,55 @@ export function CreateWorkspace({ showExisting, canCreate }: { showExisting: boo
             required
             maxLength={64}
             value={name}
-            onChange={(e) => setName(e.target.value)}
+            onChange={(e) => {
+              const value = e.target.value;
+              setName(value);
+              if (!handleEdited) setHandle(suggestOrgHandle(value));
+            }}
           />
+          <div className="space-y-1.5">
+            <label htmlFor="organization-handle" className="text-sm font-medium">Organization handle</label>
+            <input
+              id="organization-handle"
+              value={handle}
+              onChange={(e) => {
+                setHandleEdited(true);
+                setHandle(e.target.value.toLowerCase().replace(/\s+/g, "-"));
+              }}
+              maxLength={SLUG_MAX}
+              spellCheck={false}
+              autoCapitalize="off"
+              autoComplete="off"
+              required
+              aria-invalid={handleProblem || availability === "taken" ? true : undefined}
+              className="h-9 w-full rounded-lg border border-input bg-transparent px-3 font-mono text-sm outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
+            />
+            <p className={`text-xs ${handleProblem || availability === "taken" ? "text-destructive" : availability === "available" ? "text-emerald-700 dark:text-emerald-400" : "text-muted-foreground"}`} aria-live="polite">
+              {handleFeedback}
+            </p>
+          </div>
+          <div className="space-y-1.5">
+            <label htmlFor="repository-name" className="text-sm font-medium">Repository name</label>
+            <input
+              id="repository-name"
+              value={repoSlug}
+              onChange={(e) => setRepoSlug(e.target.value.toLowerCase().replace(/\s+/g, "-"))}
+              maxLength={MANAGED_REPO_SLUG_MAX}
+              spellCheck={false}
+              autoCapitalize="off"
+              autoComplete="off"
+              required
+              aria-invalid={repoProblem ? true : undefined}
+              className="h-9 w-full rounded-lg border border-input bg-transparent px-3 font-mono text-sm outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
+            />
+            <p className={repoProblem ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>{repoProblem ? REPO_PROBLEMS[repoProblem] : "Lowercase letters, digits, dots, hyphens and underscores."}</p>
+          </div>
+          <p className="break-all rounded-lg bg-muted px-3 py-2 font-mono text-xs text-muted-foreground">
+            {gateway}/{handle || "your-org"}/{repoSlug || "workspace"}.git
+            <span className="mt-1 block font-sans">GitFacet keeps the underlying storage repository private and opaque.</span>
+          </p>
           <FormError message={error} />
-          {/* Not held back while the list of existing workspaces loads: that list is only a shortcut. */}
-          <Button type="submit" size="lg" disabled={busy !== null || name.trim().length < 2}>
+          <Button type="submit" size="lg" disabled={busy !== null || cleanNameTooShort(name) || !!handleProblem || !!repoProblem || availability === "taken"}>
             {busy === "create" && <Loader2 className="animate-spin" />}
             {busy === "create" ? "Creating workspace…" : "Create workspace"}
             {busy !== "create" && <ArrowRight />}
@@ -108,4 +245,8 @@ export function CreateWorkspace({ showExisting, canCreate }: { showExisting: boo
       {!canCreate && <FormError message={error} />}
     </div>
   );
+}
+
+function cleanNameTooShort(name: string): boolean {
+  return name.trim().length < 2;
 }

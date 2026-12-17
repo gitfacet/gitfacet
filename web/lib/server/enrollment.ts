@@ -47,6 +47,24 @@ export async function claimEnrollment(email: string): Promise<string | null> {
 }
 
 /**
+ * Releases a claimed enrollment ONLY when no Better Auth `organization` row exists for it
+ * (e.g. a concurrent `organization.slug` unique-constraint failure). Never re-arms an
+ * enrollment whose organization was already created.
+ */
+export async function releaseEnrollmentIfUncreated(enrollmentId: string): Promise<boolean> {
+  const { rowCount } = await query(
+    `UPDATE workspace_enrollments e
+        SET used_at = NULL
+      WHERE e.id = $1
+        AND e.organization_id IS NULL
+        AND e.revoked_at IS NULL
+        AND NOT EXISTS (${WORKSPACE_OF_ENROLLMENT})`,
+    [enrollmentId],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+/**
  * Records the workspace created with enrollment `enrollmentId` (read back from the organization's
  * metadata, see ENROLLMENT_METADATA_KEY). Matching by id, not by email or time: an enrollment is
  * only ever tied to the workspace its own claim produced, even if a resend re-armed it meanwhile.

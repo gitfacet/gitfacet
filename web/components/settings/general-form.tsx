@@ -116,7 +116,7 @@ export function GeneralSettingsForm({
           {problem ? SLUG_PROBLEMS[problem] : "Lowercase letters, digits and hyphens. Also used in clone URLs."}
         </p>
         <p className="break-all font-mono text-xs text-muted-foreground">
-          {gateway}/<span className="text-foreground">{slug || "…"}</span>/gh/&lt;owner&gt;/&lt;repo&gt;.git
+          {gateway}/<span className="text-foreground">{slug || "…"}</span>/&lt;repo&gt;.git
         </p>
       </div>
 
@@ -130,7 +130,7 @@ export function GeneralSettingsForm({
               URL:
             </p>
             <code className="block break-all font-mono text-xs">
-              git remote set-url origin {gateway}/{slug}/gh/&lt;owner&gt;/&lt;repo&gt;.git
+              git remote set-url origin {gateway}/{slug}/&lt;repo&gt;.git
             </code>
           </div>
         </div>

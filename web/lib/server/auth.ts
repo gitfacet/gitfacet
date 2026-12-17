@@ -14,9 +14,17 @@ import { enrollmentEmail, invitationEmail, otpEmail, type EmailMessage } from "@
 import { deliverEmail, emailBackend, emailFailure, type EmailBackend } from "@/lib/email-delivery";
 import { socialProvidersConfig } from "@/lib/social-providers";
 import { ENROLLMENT_DAYS, INVITE_ONLY_CODE, INVITE_ONLY_MESSAGE, mayCreateAccount, mayCreateWorkspace } from "@/lib/enrollment";
-import { claimEnrollment, ENROLLMENT_METADATA_KEY, enrollmentOfWorkspace, hasPendingEnrollment, hasPendingOrgInvitation, isPlatformAdminUser, recordEnrolledWorkspace } from "@/lib/server/enrollment";
+import { claimEnrollment, ENROLLMENT_METADATA_KEY, enrollmentOfWorkspace, hasPendingEnrollment, hasPendingOrgInvitation, isPlatformAdminUser, recordEnrolledWorkspace, releaseEnrollmentIfUncreated } from "@/lib/server/enrollment";
 import { store } from "@/lib/server/store";
 import { slugify } from "@/lib/github-install";
+import {
+  EnrollmentRequiredError,
+  normalizeOrgHandle,
+  OrgHandleValidationError,
+  prepareOrganizationCreation,
+  recordClaimedEnrollmentForRollback,
+  runWithEnrollmentRollback,
+} from "@/lib/org-handle";
 import { oidcIdTokenClaims, requireActiveWorkspaceMembership, trustedAccountLinkingProviders } from "@/lib/oauth-membership";
 
 // Better Auth runs inside the web app, on the app's Postgres (migration 0005). The app is also the
@@ -42,6 +50,21 @@ export const GFCT_CLIENT_ID = "gfct";
 export async function hasActiveWorkspaceMembership(userId: string): Promise<boolean> {
   const { rows } = await query<{ id: string }>(`SELECT id FROM "member" WHERE "userId" = $1 LIMIT 1`, [userId]);
   return rows.length > 0;
+}
+
+/** Better Auth organization handles are checked case-insensitively for public URL safety. */
+export async function hasOrganizationSlug(slug: string): Promise<boolean> {
+  const { rows } = await query(`SELECT 1 FROM "organization" WHERE lower("slug") = lower($1) LIMIT 1`, [slug]);
+  return rows.length > 0;
+}
+
+/** Runs an auth POST handler so any uncreated claimed enrollment is released on definitive rejection. */
+export function runAuthPostWithEnrollmentRollback<T>(fn: () => Promise<T>): Promise<T> {
+  return runWithEnrollmentRollback(fn, {
+    releaseEnrollment: releaseEnrollmentIfUncreated,
+    isHandleTaken: async (slug) =>
+      !!(await store.getWorkspaceBySlug(slug)) || (await hasOrganizationSlug(slug)),
+  });
 }
 
 /** Better Auth hook guarding the browser consent endpoint, including direct API calls. */
@@ -177,19 +200,49 @@ function plugins() {
         mayCreateWorkspace({ emailVerified: user.emailVerified, platformAdmin: await isPlatformAdminUser(user.id, user.emailVerified), pendingEnrollment: await hasPendingEnrollment(user.email) }),
       organizationHooks: {
         async beforeCreateOrganization({ organization, user }) {
-          // The enrollment marker is ours alone: never taken from the request.
-          const { [ENROLLMENT_METADATA_KEY]: _forged, ...metadata } = metadataObject(organization.metadata);
-          if (await isPlatformAdminUser(user.id, user.emailVerified)) return { data: { ...organization, metadata } };
-          // Two creations racing on one enrollment: only one claims it.
-          const enrollmentId = user.emailVerified ? await claimEnrollment(user.email) : null;
-          if (!enrollmentId) throw new APIError("FORBIDDEN", { message: INVITE_ONLY_MESSAGE });
+          let prepared: { slug: string; metadata: Record<string, unknown> };
+          try {
+            prepared = await prepareOrganizationCreation(
+              {
+                slug: organization.slug ?? "",
+                userId: user.id,
+                email: user.email,
+                emailVerified: user.emailVerified,
+                metadata: metadataObject(organization.metadata),
+                enrollmentMetadataKey: ENROLLMENT_METADATA_KEY,
+              },
+              {
+                lookup: {
+                  getWorkspaceBySlug: store.getWorkspaceBySlug.bind(store),
+                  hasOrganizationSlug,
+                },
+                isPlatformAdminUser,
+                claimEnrollment,
+                onEnrollmentClaimed: recordClaimedEnrollmentForRollback,
+              },
+            );
+          } catch (error) {
+            if (error instanceof OrgHandleValidationError) {
+              if (error.kind === "taken") {
+                throw new APIError("CONFLICT", { code: "slug_taken", message: "That organization handle is already taken." });
+              }
+              const reason = error.problem;
+              const detail = reason ? ` (${reason.replaceAll("_", " ")})` : "";
+              throw new APIError("BAD_REQUEST", { code: "invalid_slug", message: `Choose a valid organization handle${detail}.` });
+            }
+            if (error instanceof EnrollmentRequiredError) {
+              throw new APIError("FORBIDDEN", { message: INVITE_ONLY_MESSAGE });
+            }
+            throw error;
+          }
           // The workspace carries the enrollment it used, so the two are tied by id, not by timing.
-          return { data: { ...organization, metadata: { ...metadata, [ENROLLMENT_METADATA_KEY]: enrollmentId } } };
+          return { data: { ...organization, slug: prepared.slug, metadata: prepared.metadata } };
         },
         async afterCreateOrganization({ organization }) {
           const enrollmentId = metadataObject(organization.metadata)[ENROLLMENT_METADATA_KEY];
           if (typeof enrollmentId === "string") await recordEnrolledWorkspace(enrollmentId, organization.id);
-          await store.upsertWorkspace(organization.id, slugify(organization.slug ?? organization.name, organization.id), organization.name);
+          const slug = normalizeOrgHandle(organization.slug ?? "") || slugify(organization.name, organization.id);
+          await store.upsertWorkspace(organization.id, slug, organization.name);
         },
         // An update replaces the metadata wholesale: keep the enrollment marker as it was stored.
         async beforeUpdateOrganization({ organization, member }) {
