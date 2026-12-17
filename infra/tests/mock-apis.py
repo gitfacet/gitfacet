@@ -158,6 +158,60 @@ INVENTORY = {"projects": {"pageInfo": {"hasNextPage": False}, "edges": [{"node":
 }}]}}
 
 
+# Read-only fixtures for railway-pg-backup-status.sh (workspace ws-backups).
+PG_BACKUP_STATUS_PROJECTS = {
+    "p-pg-enabled": {
+        "id": "p-pg-enabled",
+        "name": "gitfacet-saas",
+        "environments": [{"id": "e-pg-staging", "name": "staging"}],
+        "services": [{"id": "s-pg-enabled", "name": "postgres"}],
+        "volumes": [{"id": "v-pg-enabled", "name": "postgres-volume"}],
+        "volume_instances": {
+            "e-pg-staging": [{
+                "id": "vi-pg-enabled",
+                "volumeId": "v-pg-enabled",
+                "serviceId": "s-pg-enabled",
+                "mountPath": "/var/lib/postgresql/data",
+            }],
+        },
+    },
+    "p-pg-disabled": {
+        "id": "p-pg-disabled",
+        "name": "gitfacet-saas-disabled",
+        "environments": [{"id": "e-pg-dis", "name": "staging"}],
+        "services": [{"id": "s-pg-dis", "name": "postgres"}],
+        "volumes": [{"id": "v-pg-dis", "name": "postgres-volume"}],
+        "volume_instances": {
+            "e-pg-dis": [{
+                "id": "vi-pg-dis",
+                "volumeId": "v-pg-dis",
+                "serviceId": "s-pg-dis",
+                "mountPath": "/var/lib/postgresql/data",
+            }],
+        },
+    },
+    "p-pg-denied": {
+        "id": "p-pg-denied",
+        "name": "gitfacet-tfstate",
+        "environments": [{"id": "e-pg-den", "name": "production"}],
+        "services": [{"id": "s-pg-den", "name": "postgres"}],
+        "volumes": [{"id": "v-pg-den", "name": "postgres-volume"}],
+        "volume_instances": {
+            "e-pg-den": [{
+                "id": "vi-pg-den",
+                "volumeId": "v-pg-den",
+                "serviceId": "s-pg-den",
+                "mountPath": "/var/lib/postgresql/data",
+            }],
+        },
+    },
+}
+PG_BACKUP_STATUS_SCHEDULES = {
+    "vi-pg-enabled": [{"id": "sched-1", "kind": "DAILY", "cron": "42 22 * * *"}],
+    "vi-pg-dis": [],
+}
+
+
 def railway_op(op, v):
     st = RAILWAY
     if op == "Inventory":
@@ -165,8 +219,27 @@ def railway_op(op, v):
             raise ValueError("Not Authorized")
         return INVENTORY
     if op == "Projects":
+        if v.get("ws") == "ws-backups":
+            return {"projects": edges([project_view(p) for p in PG_BACKUP_STATUS_PROJECTS.values()])}
         ps = [p for p in st["projects"].values() if p["workspaceId"] == v["ws"]]
         return {"projects": edges([project_view(p) for p in ps])}
+    if op == "PostgresVolumes":
+        p = PG_BACKUP_STATUS_PROJECTS.get(v.get("project"))
+        if not p:
+            raise ValueError("Project not found")
+        envs = [{
+            "id": e["id"],
+            "name": e["name"],
+            "volumeInstances": edges(p["volume_instances"].get(e["id"], [])),
+        } for e in p["environments"]]
+        return {"project": {"volumes": edges(p["volumes"]), "environments": edges(envs)}}
+    if op == "VolumeBackupSchedule":
+        vi_id = v.get("id")
+        if vi_id == "vi-pg-den":
+            raise ValueError("Not Authorized")
+        if vi_id not in PG_BACKUP_STATUS_SCHEDULES:
+            raise ValueError("Volume instance not found")
+        return {"volumeInstanceBackupScheduleList": PG_BACKUP_STATUS_SCHEDULES[vi_id]}
     if op == "ProjectCreate":
         i = v["input"]
         p = {
@@ -278,10 +351,13 @@ class Railway(Base):
         if not self.authorized():
             return None
         req = self.body() or {}
-        m = OP_RE.match(req.get("query", ""))
+        query = req.get("query", "")
+        m = OP_RE.match(query)
         kind, op = (m.group(1), m.group(2)) if m else ("?", "?")
         log_call({"service": "railway", "method": "POST", "kind": kind, "operation": op})
         try:
+            if op == "PostgresVolumes" and "backupSchedule" in query:
+                raise ValueError('Cannot query field "backupSchedule" on type "Volume"')
             with LOCK:
                 data = railway_op(op, req.get("variables") or {})
             return self.reply(200, {"data": data})

@@ -32,26 +32,40 @@ service_id=$(jq -r --arg name "$service_name" '.services.edges[].node | select(.
 [[ -n $environment_id && $environment_id != null ]] || { echo "railway-pg-backup-status.sh: environment '$environment_name' was not found" >&2; exit 4; }
 [[ -n $service_id && $service_id != null ]] || { echo "railway-pg-backup-status.sh: service '$service_name' was not found" >&2; exit 4; }
 
-# backupSchedule is a read-only Railway GraphQL field. The dashboard remains authoritative because
-# Railway does not expose a mutation for enabling native volume backups.
+# Railway exposes backup schedules per attached volume instance via
+# volumeInstanceBackupScheduleList rather than on the Volume type. The dashboard remains
+# authoritative because Railway does not expose a mutation to enable native backups.
 volume_vars=$(jq -cn --arg project "$project_id" '{project: $project}')
-data=$(railway_gql 'query PostgresVolumes($project: String!) { project(id: $project) { volumes { edges { node { id name backupSchedule } } } environments { edges { node { id name volumeInstances { edges { node { volumeId serviceId mountPath } } } } } } } }' "$volume_vars") || {
+data=$(railway_gql 'query PostgresVolumes($project: String!) { project(id: $project) { volumes { edges { node { id name } } } environments { edges { node { id name volumeInstances { edges { node { id volumeId serviceId mountPath } } } } } } } }' "$volume_vars") || {
   echo "Automated Railway volume backup status could not be read for $project_name/$environment_name." >&2
   echo "Open Railway Dashboard → $project_name → $environment_name → $service_name → Volumes → postgres-volume → Backups and enable automated backups." >&2
   exit 1
 }
-volume_id=$(jq -r --arg env "$environment_id" --arg svc "$service_id" '[.project.environments.edges[]?.node | select(.id == $env) | .volumeInstances.edges[]?.node | select(.serviceId == $svc) | .volumeId][0] // empty' <<<"$data")
+volume_instance=$(jq -c --arg env "$environment_id" --arg svc "$service_id" '[.project.environments.edges[]?.node | select(.id == $env) | .volumeInstances.edges[]?.node | select(.serviceId == $svc)][0] // empty' <<<"$data")
+volume_instance_id=''
+volume_id=''
+if [[ -n $volume_instance ]]; then
+  volume_instance_id=$(jq -r '.id // empty' <<<"$volume_instance")
+  volume_id=$(jq -r '.volumeId // empty' <<<"$volume_instance")
+fi
 volume=$(jq -c --arg id "$volume_id" '.project.volumes.edges[]?.node | select(.id == $id)' <<<"$data")
-if [[ -z $volume ]]; then
+if [[ -z $volume || -z $volume_instance_id ]]; then
   echo "No Postgres volume is attached to $service_name in $project_name/$environment_name." >&2
   echo "Open Railway Dashboard → $project_name → $environment_name → $service_name → Volumes → postgres-volume → Backups and enable automated backups." >&2
   exit 1
 fi
-schedule=$(jq -c '.backupSchedule // empty' <<<"$volume")
-if [[ -z $schedule || $schedule == null || $schedule == '""' || $schedule == 'false' ]]; then
+schedule_vars=$(jq -cn --arg id "$volume_instance_id" '{id: $id}')
+schedule_data=$(railway_gql 'query VolumeBackupSchedule($id: String!) { volumeInstanceBackupScheduleList(volumeInstanceId: $id) { id kind cron } }' "$schedule_vars") || {
+  echo "Automated Railway volume backup status could not be read for $project_name/$environment_name." >&2
+  echo "Open Railway Dashboard → $project_name → $environment_name → $service_name → Volumes → postgres-volume → Backups and enable automated backups." >&2
+  exit 1
+}
+schedules=$(jq -c '(.volumeInstanceBackupScheduleList // [])' <<<"$schedule_data")
+if (($(jq -r 'length' <<<"$schedules") == 0)); then
   echo "Automated Railway volume backups are not enabled for $project_name/$environment_name." >&2
   echo "Open Railway Dashboard → $project_name → $environment_name → $service_name → Volumes → postgres-volume → Backups and enable automated backups." >&2
   exit 1
 fi
+schedule=$(jq -r 'map("\(.kind // "UNKNOWN") (\(.cron // "-"))") | join(", ")' <<<"$schedules")
 printf 'Railway Postgres volume backup status\nproject: %s\nenvironment: %s\nservice: %s\nvolume: %s\nschedule: %s\n' \
   "$project_name" "$environment_name" "$service_name" "$(jq -r '.name' <<<"$volume")" "$schedule"
