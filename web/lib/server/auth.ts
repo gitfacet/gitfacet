@@ -15,6 +15,8 @@ import { deliverEmail, emailBackend, emailFailure, type EmailBackend } from "@/l
 import { socialProvidersConfig } from "@/lib/social-providers";
 import { ENROLLMENT_DAYS, INVITE_ONLY_CODE, INVITE_ONLY_MESSAGE, mayCreateAccount, mayCreateWorkspace } from "@/lib/enrollment";
 import { claimEnrollment, ENROLLMENT_METADATA_KEY, enrollmentOfWorkspace, hasPendingEnrollment, hasPendingOrgInvitation, isPlatformAdminUser, recordEnrolledWorkspace } from "@/lib/server/enrollment";
+import { store } from "@/lib/server/store";
+import { slugify } from "@/lib/github-install";
 import { oidcIdTokenClaims, requireActiveWorkspaceMembership, trustedAccountLinkingProviders } from "@/lib/oauth-membership";
 
 // Better Auth runs inside the web app, on the app's Postgres (migration 0005). The app is also the
@@ -187,6 +189,7 @@ function plugins() {
         async afterCreateOrganization({ organization }) {
           const enrollmentId = metadataObject(organization.metadata)[ENROLLMENT_METADATA_KEY];
           if (typeof enrollmentId === "string") await recordEnrolledWorkspace(enrollmentId, organization.id);
+          await store.upsertWorkspace(organization.id, slugify(organization.slug ?? organization.name, organization.id), organization.name);
         },
         // An update replaces the metadata wholesale: keep the enrollment marker as it was stored.
         async beforeUpdateOrganization({ organization, member }) {

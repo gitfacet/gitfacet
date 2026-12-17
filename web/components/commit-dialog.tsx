@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import type { CommitPreview } from "@/lib/commit-preview";
 import type { FileDiff } from "@/lib/line-diff";
 
-export type Commit = { commitSha: string; commitUrl: string };
+export type Commit = { commitSha: string; commitUrl?: string | null };
 
 type DialogProps = {
   title: React.ReactNode;

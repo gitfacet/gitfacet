@@ -4,7 +4,7 @@ Each task names its implementation targets, OpenSpec contract and verification c
 
 ## T0 — OpenSpec and contracts
 
-- [x] **T0.1** Add ADR-020 and update `docs/adr/README.md`; create the proposal, design and all
+- [x] **T0.1** Add ADR-021 (`docs/adr/ADR-021-materialized-facets-engine.md`) and update `docs/adr/README.md`; create the proposal, design and all
   deltas. Contracts: `facet-engine` purpose and clean-break requirements. Verify with
   `npm run openspec:validate` when available and `git diff --check`.
 - [x] **T0.2** Define public types and errors in `server/crates/core/src/facet_types.rs` and

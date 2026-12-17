@@ -70,7 +70,7 @@ export async function syncInstallation(installationId: number, deps: SyncDeps): 
       );
       if (res === "conflict") conflicts.push(`${name} (already linked elsewhere)`);
     }
-    const gone = (await tx.listRepos(installationId)).filter((r) => !seen.has(r.githubRepoId)).map((r) => r.id);
+    const gone = (await tx.listRepos(installationId)).filter((r) => r.githubRepoId !== null && !seen.has(r.githubRepoId)).map((r) => r.id);
     if (gone.length) await tx.deleteRepos(gone);
   });
 

@@ -47,6 +47,7 @@ export interface DirectoryEntry {
   name: string;
   /** Person (default) or service account (`agent-…`, machine id `mch_…`). */
   type?: "user" | "service";
+  iss?: string;
   sub?: string;
   email?: string;
   owner?: string;
@@ -77,12 +78,28 @@ export function rootAdmins(root: PermFile | undefined, groups: Record<string, st
  * their `sub`, else an entry without `sub` whose email is one of their verified emails. Service
  * accounts never match a person.
  */
-export function directoryName(org: Org, sub: string, verifiedEmails: string[]): string | null {
+function normalizeIssuer(issuer: string | undefined): string | undefined {
+  const normalized = issuer?.trim().replace(/\/+$/, "");
+  return normalized || undefined;
+}
+
+/**
+ * An entry with an issuer is bound to that issuer, while legacy entries without one remain
+ * compatible with every issuer (the same `issuer_matches` rule as the gateway ACL).
+ */
+function issuerMatches(entry: DirectoryEntry, issuer: string | undefined): boolean {
+  const wanted = normalizeIssuer(entry.iss);
+  if (!wanted) return true;
+  const actual = normalizeIssuer(issuer);
+  return !!actual && actual === wanted;
+}
+
+export function directoryName(org: Org, sub: string, verifiedEmails: string[], issuer?: string): string | null {
   const dir = (org.directory ?? []).filter((e) => e.type !== "service");
-  const bySub = dir.find((e) => e.sub === sub);
+  const bySub = dir.find((e) => e.sub === sub && issuerMatches(e, issuer));
   if (bySub) return bySub.name;
   const emails = new Set(verifiedEmails.map((e) => e.toLowerCase()));
-  return dir.find((e) => !e.sub && e.email && emails.has(e.email.toLowerCase()))?.name ?? null;
+  return dir.find((e) => !e.sub && e.email && emails.has(e.email.toLowerCase()) && issuerMatches(e, issuer))?.name ?? null;
 }
 
 export type EntryType = "file" | "dir";

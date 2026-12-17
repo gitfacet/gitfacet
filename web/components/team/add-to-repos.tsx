@@ -158,11 +158,7 @@ export function AddToRepos({ people, repos, onClose }: { people: Invitee[]; repo
               {done && <Check className="size-3" />}
               {done ? "Added" : "To add:"} {who(g.emails)} to <span className="font-mono">{g.repo.name}</span>
               {accessText(g.access)}
-              {done && (
-                <a href={done.commit.commitUrl} target="_blank" rel="noreferrer" className="font-mono underline">
-                  {done.commit.commitSha.slice(0, 7)}
-                </a>
-              )}
+              {done && (done.commit.commitUrl ? <a href={done.commit.commitUrl} target="_blank" rel="noreferrer" className="font-mono underline">{done.commit.commitSha.slice(0, 7)}</a> : <span className="font-mono">{done.commit.commitSha.slice(0, 7)}</span>)}
             </li>
           );
         })}

@@ -1,10 +1,24 @@
 import "server-only";
-import { createGitHubClient, createTokenProvider, InstallationTokenError, parsePrivateKey, type TokenProvider } from "@/lib/github-app";
+import {
+  createGitHubClient,
+  createTokenProvider,
+  InstallationTokenError,
+  parsePrivateKey,
+  type TokenProvider,
+} from "@/lib/github-app";
 import { ForbiddenError, UnavailableError } from "@/lib/errors";
 import type { RepoRow, RepoToken } from "@/lib/repo-token";
 import { syncInstallation as syncLogic } from "@/lib/github-sync";
 import { githubApiUrl, githubWebUrl, requireEnv } from "./env";
 import { store } from "./store";
+import type { RepoRecord } from "@/lib/store";
+import { storageTokens } from "./github-storage";
+import {
+  StorageForbiddenError,
+  StorageRateLimitError,
+  isOpaqueRepoName,
+} from "@/lib/github-storage";
+import { isValidRepo } from "@/lib/repo-token";
 
 // GitHub client and token provider: one per process, in-memory cache only.
 let provider: TokenProvider | null = null;
@@ -49,25 +63,147 @@ export async function syncInstallation(installationId: number) {
 }
 
 /** Repository token for the internal route, with error handling per the §4.4 table. */
-export async function getRepoToken(row: RepoRow, opts: { refresh: boolean }): Promise<RepoToken> {
+export async function getRepoToken(
+  row: RepoRow,
+  opts: { refresh: boolean },
+): Promise<RepoToken> {
+  if (row.storageProvider === "managed_github") {
+    const storageRepoName = row.upstreamRepo?.split("/")[1];
+    if (
+      !row.upstreamRepo ||
+      !isValidRepo(row.upstreamRepo) ||
+      !storageRepoName ||
+      !isOpaqueRepoName(storageRepoName) ||
+      !Number.isInteger(row.installationId) ||
+      !Number.isInteger(row.githubRepoId)
+    )
+      throw new UnavailableError("managed storage");
+    try {
+      const t = await storageTokens().repoWriteToken(
+        {
+          installationId: row.installationId,
+          storageRepoId: row.githubRepoId,
+          storageRepoName: row.upstreamRepo.split("/")[1],
+        },
+        { refresh: opts.refresh },
+      );
+      return { token: t.token, expiresAt: t.expires_at ?? t.expiresAt! };
+    } catch (err) {
+      if (err instanceof ForbiddenError || err instanceof StorageForbiddenError)
+        throw new ForbiddenError();
+      if (err instanceof StorageRateLimitError)
+        throw new UnavailableError("managed storage");
+      throw new UnavailableError("managed storage");
+    }
+  }
   try {
     return await tokens().repoToken(
-      { installationId: row.installationId, githubRepoId: row.githubRepoId, githubRepo: row.githubRepo },
+      {
+        installationId: row.installationId,
+        githubRepoId: row.githubRepoId,
+        githubRepo: row.githubRepo,
+      },
       opts,
     );
   } catch (err) {
     if (err instanceof InstallationTokenError) {
       if (err.failure === "gone") {
         // Installation deleted or repo removed: re-sync full state in the background.
-        void syncInstallation(row.installationId).catch((e) => console.error("sync after 404/422 failed", (e as Error).message));
+        void syncInstallation(row.installationId).catch((e) =>
+          console.error("sync after 404/422 failed", (e as Error).message),
+        );
         throw new ForbiddenError();
       }
       if (err.failure === "suspended") {
-        await store.updateInstallation(row.installationId, { status: "suspended" }).catch(() => undefined);
+        await store
+          .updateInstallation(row.installationId, { status: "suspended" })
+          .catch(() => undefined);
         tokens().forgetInstallation(row.installationId);
         throw new ForbiddenError();
       }
     }
+    throw new UnavailableError("github");
+  }
+}
+
+export async function readTokenForRepo(repo: RepoRecord): Promise<string> {
+  if (repo.storageProvider === "managed_github") {
+    const installationId = repo.storageInstallationId;
+    const storageRepoId = repo.storageRepoId;
+    const storageRepoName = repo.storageRepoName;
+    if (
+      repo.provisioningState !== "ready" ||
+      !Number.isInteger(installationId) ||
+      !Number.isInteger(storageRepoId) ||
+      !repo.storageOrg ||
+      !storageRepoName ||
+      !isOpaqueRepoName(storageRepoName) ||
+      `${repo.storageOrg}/${storageRepoName}`.length > 140
+    )
+      throw new UnavailableError("managed storage");
+    try {
+      return (
+        await storageTokens().repoReadToken({
+          installationId: installationId as number,
+          storageRepoId: storageRepoId as number,
+          storageRepoName,
+        })
+      ).token;
+    } catch (error) {
+      if (error instanceof StorageForbiddenError) throw new ForbiddenError();
+      throw new UnavailableError("managed storage");
+    }
+  }
+  if (!repo.installationId || !repo.githubRepoId) throw new ForbiddenError();
+  try {
+    return await tokens().readToken({
+      installationId: repo.installationId,
+      githubRepoId: repo.githubRepoId,
+      githubRepo: repo.githubRepo,
+    });
+  } catch (err) {
+    if (err instanceof InstallationTokenError && err.failure !== "unavailable")
+      throw new ForbiddenError();
+    throw new UnavailableError("github");
+  }
+}
+export async function writeTokenForRepo(
+  repo: RepoRecord,
+): Promise<{ token: string; expiresAt: string }> {
+  if (repo.storageProvider === "managed_github") {
+    const installationId = repo.storageInstallationId;
+    const storageRepoId = repo.storageRepoId;
+    const storageRepoName = repo.storageRepoName;
+    if (
+      repo.provisioningState !== "ready" ||
+      !Number.isInteger(installationId) ||
+      !Number.isInteger(storageRepoId) ||
+      !storageRepoName ||
+      !isOpaqueRepoName(storageRepoName)
+    )
+      throw new UnavailableError("managed storage");
+    try {
+      const t = await storageTokens().repoWriteToken({
+        installationId: installationId as number,
+        storageRepoId: storageRepoId as number,
+        storageRepoName,
+      });
+      return { token: t.token, expiresAt: t.expires_at ?? t.expiresAt! };
+    } catch (error) {
+      if (error instanceof StorageForbiddenError) throw new ForbiddenError();
+      throw new UnavailableError("managed storage");
+    }
+  }
+  if (!repo.installationId || !repo.githubRepoId) throw new ForbiddenError();
+  try {
+    return await tokens().repoToken({
+      installationId: repo.installationId,
+      githubRepoId: repo.githubRepoId,
+      githubRepo: repo.githubRepo,
+    });
+  } catch (err) {
+    if (err instanceof InstallationTokenError && err.failure !== "unavailable")
+      throw new ForbiddenError();
     throw new UnavailableError("github");
   }
 }

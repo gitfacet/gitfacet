@@ -54,18 +54,19 @@ grep -q "migration applied: 0003_service_accounts" "$TMP/run1.log" || fail "0003
 grep -q "migration applied: 0004_client_credentials" "$TMP/run1.log" || fail "0004 not applied"
 grep -q "migration applied: 0005_better_auth" "$TMP/run1.log" || fail "0005 not applied"
 grep -q "migration applied: 0006_workspace_enrollments" "$TMP/run1.log" || fail "0006 not applied"
+grep -q "migration applied: 0007_managed_github_storage" "$TMP/run1.log" || fail "0007 not applied"
 
 echo "== 2nd pass (nothing to apply)"
 node db/migrate.mjs | tee "$TMP/run2.log"
 grep -q "migration applied" "$TMP/run2.log" && fail "second pass applied something"
 grep -q "database up to date" "$TMP/run2.log" || fail "second pass did not report database up to date"
-[ "$(psql_q 'SELECT count(*) FROM schema_migrations')" = "6" ] || fail "schema_migrations must contain 6 rows"
+[ "$(psql_q 'SELECT count(*) FROM schema_migrations')" = "7" ] || fail "schema_migrations must contain 7 rows"
 
 echo "== Schema"
 for t in github_installations github_webhook_deliveries workspace_service_accounts workspace_service_account_secrets schema_migrations user session organization member invitation jwks oauthClient workspace_enrollments; do
   [ "$(psql_q "SELECT to_regclass('public.\"$t\"') IS NOT NULL")" = "t" ] || fail "table $t missing"
 done
-for c in github_repo_id default_branch private enabled updated_at; do
+for c in github_repo_id default_branch private enabled updated_at storage_provider repo_slug storage_org storage_installation_id storage_repo_name storage_repo_id provisioning_state provisioning_error; do
   [ "$(psql_q "SELECT count(*) FROM information_schema.columns WHERE table_name='workspace_repos' AND column_name='$c'")" = "1" ] \
     || fail "column workspace_repos.$c missing"
 done
@@ -92,6 +93,15 @@ for bad in 'acme/..' 'acme/.hidden' 'acme/docs.git'; do
 done
 psql_q "INSERT INTO workspace_repos (workspace_id, github_repo) VALUES ('$WS', 'acme/docs')" >/dev/null
 REPO_ID="$(psql_q "SELECT id FROM workspace_repos WHERE github_repo='acme/docs'")"
+# Managed rows are opaque, private, lowercase, and provisioned before they become ready.
+psql_q "INSERT INTO workspace_repos (workspace_id, github_repo, repo_slug, storage_provider, storage_org, storage_installation_id, storage_repo_name, provisioning_state, private, enabled) VALUES ('$WS', 'gitfacet-repos/r-0123456789abcdefghjkmnpqrs', 'workspace', 'managed_github', 'gitfacet-repos', 77, 'r-0123456789abcdefghjkmnpqrs', 'provisioning', true, false)" >/dev/null
+MANAGED_ID="$(psql_q "SELECT id FROM workspace_repos WHERE repo_slug='workspace'")"
+psql_q "UPDATE workspace_repos SET storage_repo_id=88, github_repo_id=88, provisioning_state='ready', enabled=true WHERE id='$MANAGED_ID'" >/dev/null
+if psql_q "INSERT INTO workspace_repos (workspace_id, github_repo, repo_slug, storage_provider, storage_org, storage_installation_id, storage_repo_name, provisioning_state, private, enabled) VALUES ('$WS', 'gitfacet-repos/not-opaque', 'badname', 'managed_github', 'gitfacet-repos', 78, 'not-opaque', 'provisioning', true, false)" >/dev/null 2>&1; then fail "non-opaque storage repository name was accepted"; fi
+if psql_q "INSERT INTO workspace_repos (workspace_id, github_repo, repo_slug, storage_provider, storage_org, storage_installation_id, storage_repo_name, provisioning_state, private, enabled) VALUES ('$WS', 'gitfacet-repos/r-0123456789abcdefghjkmnpqrs', 'settings', 'managed_github', 'gitfacet-repos', 79, 'r-0123456789abcdefghjkmnpqrs', 'provisioning', true, false)" >/dev/null 2>&1; then fail "reserved managed slug was accepted"; fi
+if psql_q "INSERT INTO workspace_repos (workspace_id, github_repo, repo_slug, storage_provider, storage_org, storage_installation_id, storage_repo_name, provisioning_state, private, enabled) VALUES ('$WS', 'gitfacet-repos/r-0123456789abcdefghjkmnpqrt', 'private-false', 'managed_github', 'gitfacet-repos', 80, 'r-0123456789abcdefghjkmnpqrt', 'provisioning', false, true)" >/dev/null 2>&1; then fail "managed public row was accepted"; fi
+if psql_q "INSERT INTO workspace_repos (workspace_id, github_repo, repo_slug, storage_provider, storage_org, storage_installation_id, storage_repo_name, provisioning_state, private, enabled) VALUES ('$WS', 'gitfacet-repos/r-0123456789abcdefghjkmnpqrv', 'null-ready', 'managed_github', 'gitfacet-repos', 81, 'r-0123456789abcdefghjkmnpqrv', 'ready', true, true)" >/dev/null 2>&1; then fail "ready managed row without storage id was accepted"; fi
+if psql_q "INSERT INTO workspace_repos (workspace_id, github_repo, repo_slug, storage_provider, storage_org, storage_installation_id, storage_repo_name, provisioning_state, private, enabled) VALUES ('$WS', 'gitfacet-repos/r-0123456789abcdefghjkmnpqrw', 'workspace', 'managed_github', 'gitfacet-repos', 82, 'r-0123456789abcdefghjkmnpqrw', 'provisioning', true, false)" >/dev/null 2>&1; then fail "duplicate managed slug was accepted"; fi
 psql_q "INSERT INTO workspaces (org_id, slug, name) VALUES ('org_other', 'other', 'Other')" >/dev/null
 WS_OTHER="$(psql_q "SELECT id FROM workspaces WHERE slug='other'")"
 if psql_q "INSERT INTO workspace_service_accounts (machine_id, workspace_id, repo_id) VALUES ('user_bad', '$WS', '$REPO_ID')" >/dev/null 2>&1; then

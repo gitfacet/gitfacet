@@ -7,11 +7,12 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::Json;
-use gitacl_core::RepoPath;
 
 const SECRET: &str = "test-secret-value-0123456789abcdefghijkl";
 const WS: &str = "0b7c1d2e-3f40-4a5b-8c6d-7e8f90a1b2c3";
 const TOKEN: &str = "ghs_verySecretTestToken42";
+const MANAGED_PATH: &str = "acme/workspace";
+const STORAGE_REPO: &str = "gitfacet-repos/r-01jabcdef0123456789";
 
 #[derive(Clone)]
 struct Fake {
@@ -37,6 +38,12 @@ fn grant_body(repo: &str, expires_at: &str) -> serde_json::Value {
         "token": TOKEN,
         "expires_at": expires_at,
     })
+}
+
+fn managed_grant() -> serde_json::Value {
+    let mut body = grant_body(MANAGED_PATH, &in_hours(1));
+    body["upstream_repo"] = STORAGE_REPO.into();
+    body
 }
 
 fn rfc3339(unix: i64) -> String {
@@ -457,6 +464,90 @@ async fn ok_200_gives_resolution_with_basic_token() {
 }
 
 #[tokio::test]
+async fn managed_grant_keeps_membership_on_the_requested_path_and_token_on_the_upstream() {
+    let (fake, url) = start(200, managed_grant()).await;
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
+    for _ in 0..2 {
+        let res = resolve(&r, MANAGED_PATH, "user_1").await.unwrap();
+        assert_eq!(res.tenant.id, WS);
+        assert_eq!(res.tenant.repo, STORAGE_REPO);
+        assert_eq!(res.tenant.branch, "main");
+        assert_eq!(res.upstream.authorization, Some(basic_token(TOKEN)));
+    }
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fake.inner.lock().unwrap().requests[0].1,
+        serde_json::json!({"user_id": "user_1", "repo": MANAGED_PATH, "refresh": false})
+    );
+    assert_eq!(r.cache_sizes(), (1, 1));
+    assert!(r.token_life(WS, STORAGE_REPO).is_some());
+    let c = r.caches.lock().unwrap();
+    assert_eq!(
+        c.memberships[&("user_1".into(), MANAGED_PATH.into())].grant,
+        Some((WS.into(), STORAGE_REPO.into(), "main".into()))
+    );
+    assert_eq!(c.last_upstream[MANAGED_PATH], STORAGE_REPO);
+}
+
+#[tokio::test]
+async fn managed_grant_must_echo_the_requested_repo() {
+    let mut body = managed_grant();
+    body["repo"] = STORAGE_REPO.into();
+    let (_, url) = start(200, body).await;
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
+    assert!(matches!(
+        resolve(&r, MANAGED_PATH, "user_1").await,
+        Err(TenantError::Unavailable(why)) if why.contains("differs from requested repository")
+    ));
+    assert_eq!(r.cache_sizes(), (0, 0));
+    assert!(r.caches.lock().unwrap().last_upstream.is_empty());
+}
+
+#[tokio::test]
+async fn invalid_upstream_repo_is_unavailable_without_caching() {
+    let (fake, url) = start(200, managed_grant()).await;
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
+    for raw in [
+        "../bad",
+        "gitfacet-repos/.hidden",
+        "gitfacet-repos/r.git",
+        "gitfacet-repos/-bad",
+        "gitfacet-repos/..",
+        "bad",
+        "Upper/Case",
+        "",
+        &format!("a/{}", "r".repeat(101)),
+        &format!("{}/{}", "a".repeat(39), "r".repeat(101)),
+    ] {
+        fake.inner.lock().unwrap().body["upstream_repo"] = raw.into();
+        assert!(
+            matches!(
+                resolve(&r, MANAGED_PATH, "user_1").await,
+                Err(TenantError::Unavailable(why)) if why == "control plane: invalid upstream_repo"
+            ),
+            "{raw:?}"
+        );
+        assert_eq!(r.cache_sizes(), (0, 0));
+        let c = r.caches.lock().unwrap();
+        assert!(c.last_upstream.is_empty());
+        assert!(c.refresh.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn omitted_upstream_repo_preserves_the_requested_github_path() {
+    let repo = "acme/.github";
+    let (fake, url) = start(200, grant_body(repo, &in_hours(1))).await;
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
+    for _ in 0..2 {
+        let res = resolve(&r, repo, "user_1").await.unwrap();
+        assert_eq!(res.tenant.repo, repo);
+    }
+    assert!(r.token_life(WS, repo).is_some());
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn signed_headers_match_the_typescript_canonical_request() {
     let (fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
     let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
@@ -706,6 +797,52 @@ async fn upstream_denied_forces_refresh_on_next_call() {
         .map(|(_, b)| b["refresh"].as_bool().unwrap())
         .collect();
     assert_eq!(refresh, vec![false, true]);
+}
+
+#[tokio::test]
+async fn managed_denial_refreshes_with_warm_and_expired_membership() {
+    let (fake, url) = start(200, managed_grant()).await;
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
+    let mut res = resolve(&r, MANAGED_PATH, "user_1").await.unwrap();
+    for expired in [false, true] {
+        assert!(r.token_life(WS, STORAGE_REPO).is_some());
+        r.upstream_denied(&res.tenant).await;
+        assert!(r.token_life(WS, STORAGE_REPO).is_none());
+        if expired {
+            let mut c = r.caches.lock().unwrap();
+            let key = ("user_1".into(), MANAGED_PATH.into());
+            c.memberships.get_mut(&key).unwrap().until = Instant::now();
+        }
+        res = resolve(&r, MANAGED_PATH, "user_1").await.unwrap();
+        assert_eq!(res.tenant.repo, STORAGE_REPO);
+        assert!(r.caches.lock().unwrap().refresh.is_empty());
+        resolve(&r, MANAGED_PATH, "user_1").await.unwrap();
+    }
+    let s = fake.inner.lock().unwrap();
+    assert_eq!(s.requests.len(), 3);
+    for (i, (_, body)) in s.requests.iter().enumerate() {
+        assert_eq!(body["repo"], MANAGED_PATH);
+        assert_eq!(body["refresh"], i > 0);
+    }
+}
+
+#[tokio::test]
+async fn managed_refresh_clears_the_previous_upstream_after_a_remap() {
+    let (fake, url) = start(200, managed_grant()).await;
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
+    let original = resolve(&r, MANAGED_PATH, "user_1").await.unwrap();
+    r.upstream_denied(&original.tenant).await;
+
+    let replacement = "gitfacet-repos/r-02replacement";
+    fake.inner.lock().unwrap().body["upstream_repo"] = replacement.into();
+    let res = resolve(&r, MANAGED_PATH, "user_1").await.unwrap();
+    assert_eq!(res.tenant.repo, replacement);
+    assert_eq!(fake.inner.lock().unwrap().requests[1].1["refresh"], true);
+    assert!(r.token_life(WS, STORAGE_REPO).is_none());
+    assert!(r.token_life(WS, replacement).is_some());
+    let c = r.caches.lock().unwrap();
+    assert_eq!(c.last_upstream[MANAGED_PATH], replacement);
+    assert!(c.refresh.is_empty());
 }
 
 #[tokio::test]

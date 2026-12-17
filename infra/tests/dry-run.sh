@@ -1156,10 +1156,30 @@ tofu_env_maps_github_app() {
     ' _ "$root/infra/scripts/tofu-env.sh"
 }
 check "tofu-env.sh: GitHub App slug included in TF_VAR_github_app" tofu_env_maps_github_app
-no_forbidden_github_secrets() {
-  ! grep -Eq 'secrets\.GITHUB_APP_|set_secret GITHUB_' "$wf/cd-saas.yml" "$root/infra/github-app/create-app.sh"
+# shellcheck disable=SC2016 # variables are evaluated inside the child shell
+tofu_env_maps_storage_vars() {
+  env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
+    GH_STORAGE_MODE=github GH_STORAGE_APP_ID=id GH_STORAGE_APP_PRIVATE_KEY=key GH_STORAGE_ORG=org \
+    GH_STORAGE_INSTALLATION_ID=123 GH_STORAGE_POOL=pool GH_STORAGE_MUTATION_CONCURRENCY=2 \
+    GH_STORAGE_MUTATION_MIN_INTERVAL_MS=50 GH_STORAGE_MAX_RETRIES=4 bash -c '
+      source "$1"
+      [[ "$TF_VAR_github_storage_mode" == github &&
+         "$TF_VAR_github_storage_app_id" == id &&
+         "$TF_VAR_github_storage_app_private_key" == key &&
+         "$TF_VAR_github_storage_org" == org &&
+         "$TF_VAR_github_storage_installation_id" == 123 &&
+         "$TF_VAR_github_storage_pool" == pool &&
+         "$TF_VAR_github_storage_mutation_concurrency" == 2 &&
+         "$TF_VAR_github_storage_mutation_min_interval_ms" == 50 &&
+         "$TF_VAR_github_storage_max_retries" == 4 ]]
+    ' _ "$root/infra/scripts/tofu-env.sh"
 }
-check "cd-saas.yml and create-app.sh: no forbidden GITHUB_* secret names" no_forbidden_github_secrets
+check "tofu-env.sh: maps all nine GH_STORAGE_* values" tofu_env_maps_storage_vars
+no_forbidden_github_secrets() {
+  ! grep -Eq 'secrets\.(GITHUB_APP_|GITHUB_STORAGE_)|vars\.(GITHUB_APP_|GITHUB_STORAGE_)|set_secret GITHUB_|set_variable GITHUB_' \
+    "$wf/infra-ci.yml" "$wf/cd-saas.yml" "$root/infra/github-app/create-app.sh" "$root/infra/github-app/create-storage-app.sh"
+}
+check "workflows and app helpers: no forbidden GITHUB_* secret or variable names" no_forbidden_github_secrets
 # A fake `gh` comes first in PATH for every create-app.sh call: it answers success to everything
 # and logs its arguments, so a regression can never write real GitHub secrets.
 fake_bin=$work/fake-bin
@@ -1168,7 +1188,9 @@ cat >"$fake_bin/gh" <<'FAKEGH'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"${FAKE_GH_LOG:?}"
 if [[ ${FAKE_GH_FAIL:-0} == 1 ]]; then echo "gh: fake API failure (HTTP 502)" >&2; exit 1; fi
+if [[ ${FAKE_GH_FAIL_ORG:-0} == 1 && $1 == api && $2 == orgs/* && $2 != */installations ]]; then echo "gh: organization missing" >&2; exit 1; fi
 if [[ $1 == api && -n ${FAKE_GH_JSON:-} ]]; then cat "$FAKE_GH_JSON"; exit 0; fi
+if [[ $1 == variable && $2 == get && -n ${FAKE_GH_VARIABLE:-} ]]; then printf '%s\n' "$FAKE_GH_VARIABLE"; exit 0; fi
 if [[ $1 == secret ]]; then cat >/dev/null; fi
 exit 0
 FAKEGH
@@ -1196,6 +1218,65 @@ create_app_resume_writes() { # positive control: a complete saved response write
     ! grep -Fq 'variable set' "$work/fake-gh.log"
 }
 check "create-app.sh: a complete --from-file writes six secrets (fake gh), then deletes the file" create_app_resume_writes
+
+storage_app() { # <args…>: storage helper with fake gh and throwaway state
+  PATH="$fake_bin:$PATH" FAKE_GH_LOG=$work/fake-gh.log XDG_STATE_HOME=$work/xdg-storage \
+    bash "$root/infra/github-app/create-storage-app.sh" "$@"
+}
+storage_app_dry_runs() {
+  storage_app staging --dry-run | jq -e '.name == "gitfacet-storage-staging" and .url == "https://staging.gitfacet.com" and .redirect_url == "http://127.0.0.1:8765/created"' >/dev/null &&
+    storage_app production --dry-run | jq -e '.name == "gitfacet-storage" and .url == "https://gitfacet.com"' >/dev/null &&
+    storage_app staging --org storage-example --port 9876 --dry-run | jq -e '.name == "gitfacet-storage-staging" and .redirect_url == "http://127.0.0.1:9876/created"' >/dev/null
+}
+check "create-storage-app.sh: staging, production, --org and --port dry runs" storage_app_dry_runs
+storage_app_incomplete() {
+  local f=$work/storage-incomplete.json
+  printf '{"id":1,"slug":"storage","pem":""}\n' >"$f"
+  : >"$work/fake-gh.log"
+  ! storage_app staging --from-file "$f" >/dev/null 2>&1 && [[ -f $f && ! -s $work/fake-gh.log ]]
+}
+check "create-storage-app.sh: incomplete --from-file rejected before gh" storage_app_incomplete
+storage_app_complete() {
+  local f=$work/storage-complete.json
+  printf '{"id":123,"slug":"storage","pem":"storage-private-key"}\n' >"$f"
+  : >"$work/fake-gh.log"
+  storage_app staging --from-file "$f" >/dev/null 2>&1 &&
+    [[ ! -e $f ]] &&
+    [[ $(grep -c '^secret set GH_STORAGE_APP_' "$work/fake-gh.log") == 2 ]] &&
+    grep -q '^variable set GH_STORAGE_APP_SLUG ' "$work/fake-gh.log"
+}
+check "create-storage-app.sh: complete --from-file writes two secrets and slug variable" storage_app_complete
+storage_installations=$work/storage-installations.json
+printf '%s\n' '{"installations":[{"id":77,"app_slug":"storage","permissions":{"administration":"write","contents":"write"}}]}' >"$storage_installations"
+storage_app_sync() {
+  : >"$work/fake-gh.log"
+  PATH="$fake_bin:$PATH" FAKE_GH_LOG=$work/fake-gh.log FAKE_GH_JSON=$storage_installations \
+    XDG_STATE_HOME=$work/xdg-storage bash "$root/infra/github-app/create-storage-app.sh" staging --org storage-example --sync-installation >/dev/null 2>&1 &&
+    grep -q 'variable set GH_STORAGE_MODE --body github ' "$work/fake-gh.log" &&
+    grep -q 'variable set GH_STORAGE_ORG --body storage-example ' "$work/fake-gh.log" &&
+    grep -q 'variable set GH_STORAGE_INSTALLATION_ID --body 77 ' "$work/fake-gh.log"
+}
+check "create-storage-app.sh: --sync-installation writes mode, org and installation ID" storage_app_sync
+storage_app_missing_org() {
+  PATH="$fake_bin:$PATH" FAKE_GH_LOG=$work/fake-gh.log FAKE_GH_FAIL_ORG=1 \
+    XDG_STATE_HOME=$work/xdg-storage bash "$root/infra/github-app/create-storage-app.sh" staging --org missing-org --sync-installation >/dev/null 2>"$work/storage-missing-org.err" && return 1
+  grep -q 'https://github.com/organizations/plan' "$work/storage-missing-org.err"
+}
+check "create-storage-app.sh: missing organization fails with creation guidance" storage_app_missing_org
+storage_app_missing_installation() {
+  printf '%s\n' '{"installations":[]}' >"$work/storage-empty-installations.json"
+  PATH="$fake_bin:$PATH" FAKE_GH_LOG=$work/fake-gh.log FAKE_GH_JSON=$work/storage-empty-installations.json \
+    XDG_STATE_HOME=$work/xdg-storage bash "$root/infra/github-app/create-storage-app.sh" staging --org storage-example --app-slug storage --sync-installation >/dev/null 2>"$work/storage-missing-installation.err" && return 1
+  grep -q 'not installed' "$work/storage-missing-installation.err"
+}
+check "create-storage-app.sh: missing installation fails clearly" storage_app_missing_installation
+storage_app_ambiguous() {
+  printf '%s\n' '{"installations":[{"id":1,"app_slug":"one","permissions":{"administration":"write","contents":"write"}},{"id":2,"app_slug":"two","permissions":{"administration":"write","contents":"write"}}]}' >"$work/storage-ambiguous-installations.json"
+  PATH="$fake_bin:$PATH" FAKE_GH_LOG=$work/fake-gh.log FAKE_GH_JSON=$work/storage-ambiguous-installations.json \
+    XDG_STATE_HOME=$work/xdg-storage env -u FAKE_GH_VARIABLE bash "$root/infra/github-app/create-storage-app.sh" staging --org storage-example --sync-installation >/dev/null 2>"$work/storage-ambiguous.err" && return 1
+  grep -q 'Available app slugs: one, two' "$work/storage-ambiguous.err" && grep -q -- '--app-slug' "$work/storage-ambiguous.err"
+}
+check "create-storage-app.sh: ambiguous installations fail with available slugs" storage_app_ambiguous
 
 # Production only ships the current head of main, dist release commits aside (assert-main-head.sh,
 # fake gh answering the compare API with a fixture).
@@ -1456,7 +1537,7 @@ check "infra-ci.yml: plans directly against staging and production environments"
 apex_mode_dispatch_only() { # choice input defaulting to keep, read by the plan step and the apply job
   grep -Fq 'options: [none, oss-demo, apex-bridge]' "$wf/infra-ci.yml" &&
     grep -Fq 'options: [keep, pages, railway]' "$wf/infra-ci.yml" &&
-    grep -A4 '^      apex_mode:$' "$wf/infra-ci.yml" | grep -Fxq '        default: keep' &&
+    grep -Fxq '        default: keep' < <(grep -A4 '^      apex_mode:$' "$wf/infra-ci.yml") &&
     test "$(sed -n '/^  apply-apex-bridge:$/,$p' "$wf/infra-ci.yml" | grep -c 'inputs.apex_mode')" = 2 &&
     test "$(grep -c 'inputs.apex_mode' "$wf/infra-ci.yml")" = 3 &&
     test "$(grep -c 'REQUESTED_APEX_MODE: ${{ inputs.apex_mode }}' "$wf/infra-ci.yml")" = 2 &&
@@ -1588,6 +1669,11 @@ first_deploy_root() { # <staging|prod>: copy of the root with a local backend
     web_image: "ghcr.io/gitfacet/gitfacet-web@sha256:2222222222222222222222222222222222222222222222222222222222222222",
     ghcr_pull_username: "dry-run", ghcr_pull_token: "dry-run",
     better_auth_secret: "dry-run-dry-run-dry-run-dry-run-00", better_auth_api_key: "dry-run",
+    github_storage_mode: "github", github_storage_app_id: "storage-canary-app-id",
+    github_storage_app_private_key: "storage-canary-pem-key", github_storage_org: "storage-org",
+    github_storage_installation_id: "123", github_storage_pool: "storage-pool",
+    github_storage_mutation_concurrency: "2", github_storage_mutation_min_interval_ms: "50",
+    github_storage_max_retries: "4",
     github_app: {id: "1", slug: "dry-run", private_key: "k", webhook_secret: "w", client_id: "c", client_secret: "s"}
   }' >"$dir/dry.tfvars.json"
   echo "$dir"
@@ -2103,6 +2189,21 @@ check "web/next.config.ts: Cache-Control no-store on every /api route" \
 # read by its image: infra/tests/service-env.py derives both lists from the code (server/, web/)
 # and checks the variable_names output planned in step 15 (names only).
 echo "== 16. Railway services give their images every variable they require"
+storage_variable_declarations() {
+  local env=$1 vars="$root/infra/envs/$1/variables.tf"
+  python3 - "$vars" <<'PY2'
+import re, sys
+s = open(sys.argv[1], encoding="utf-8").read()
+ok = True
+for name in ("github_storage_app_id", "github_storage_app_private_key"):
+    m = re.search(r'variable "' + name + r'"\s*\{(.*?)\n\}', s, re.S)
+    ok = ok and m is not None and re.search(r'\bsensitive\s*=\s*true\b', m.group(1)) is not None
+sys.exit(0 if ok else 1)
+PY2
+}
+for env in staging prod; do
+  check "$env: storage App ID and private key variables are sensitive" storage_variable_declarations "$env"
+done
 for env in staging prod; do
   dir=$work/first-deploy-$env
   show_variable_names() {
@@ -2137,6 +2238,26 @@ for env in staging prod; do
   # shellcheck disable=SC2016 # expanded inside bash -c
   check "$env: Grafana OTLP header token is absent from plan output" \
     bash -c '! grep -Fq "$1" "$2"' _ "$otel_token" "$otel_output"
+  storage_plan="$dir/storage.plan"
+  storage_output="$dir/storage-plan.out"
+  storage_rc=0
+  "$tofu_bin" -chdir="$dir" plan -refresh=false -input=false -target=module.railway \
+    -var-file=dry.tfvars.json -out="$storage_plan" -no-color >"$storage_output" 2>&1 || storage_rc=$?
+  check "$env: all nine GitHub Storage variables plan successfully (rc=$storage_rc)" test "$storage_rc" = 0
+  show_storage_variable_names() {
+    "$tofu_bin" -chdir="$dir" show -json "$storage_plan" >"$dir/storage-show.json" 2>>"$work/tofu.log" &&
+      jq '.planned_values.outputs.variable_names.value' "$dir/storage-show.json" >"$dir/variable-names-storage.json"
+  }
+  check "$env: extract GitHub Storage planned variable names" show_storage_variable_names
+  check "$env: all nine GITHUB_STORAGE names appear on web" jq -e \
+    '.web | (index("GITHUB_STORAGE_MODE") and index("GITHUB_STORAGE_APP_ID") and index("GITHUB_STORAGE_APP_PRIVATE_KEY") and index("GITHUB_STORAGE_ORG") and index("GITHUB_STORAGE_INSTALLATION_ID") and index("GITHUB_STORAGE_POOL") and index("GITHUB_STORAGE_MUTATION_CONCURRENCY") and index("GITHUB_STORAGE_MUTATION_MIN_INTERVAL_MS") and index("GITHUB_STORAGE_MAX_RETRIES"))' \
+    "$dir/variable-names-storage.json"
+  check "$env: GitHub Storage variable names pass service-env.py" \
+    python3 "$root/infra/tests/service-env.py" "$dir/variable-names-storage.json" "$root"
+  check "$env: GitHub Storage App ID canary is absent from plan output" \
+    plan_text_omits "$dir" "$storage_plan" storage-canary-app-id
+  check "$env: GitHub Storage private key canary is absent from plan output" \
+    plan_text_omits "$dir" "$storage_plan" storage-canary-pem-key
   # Negative control: the variable set of the failed first deployment.
   jq '.gateway |= (map(select(. != "GITFACET_CONTROL_URL")) + ["INTERNAL_API_URL"])' "$dir/variable-names.json" >"$dir/variable-names-old.json"
   python3 "$root/infra/tests/service-env.py" "$dir/variable-names-old.json" "$root" >/dev/null 2>"$dir/service-env.err" && rc=0 || rc=$?
@@ -2851,7 +2972,7 @@ seed_bound() {
     grep -Fq 'email: u01@stress.gitfacet.test' "$seed_dir/users.yaml" &&
     ! grep -Fq 'admin: true' "$seed_dir/users.yaml" &&
     # The repository admin is granted in the root .permissions (ADR-019).
-    git -C "$seed_dir/target.git" show main:.permissions | grep -Fxq '  admin: admin'
+    grep -Fxq '  admin: admin' < <(git -C "$seed_dir/target.git" show main:.permissions)
 }
 check "remote.sh seed: deterministic OIDC identities with verified emails" seed_bound
 check "remote.sh seed: one commit on top of the generated dataset" test "$(git -C "$seed_dir/target.git" rev-list --count main 2>/dev/null)" = 22
@@ -2914,6 +3035,33 @@ PY6
   check "stress.yml: ephemeral OIDC, own root, guarded teardown, no legacy provider and scoped secrets" test "$stress_wf" = ok
   if [[ $stress_wf != ok ]]; then while IFS= read -r line; do echo "  $line"; done <<<"$stress_wf"; fi
 fi
+
+echo "== 22. railway-pg-backup-status.sh against the mock"
+pg_status=$root/infra/scripts/railway-pg-backup-status.sh
+n=$(ncalls)
+rc=0
+pg_ok=$(RAILWAY_WORKSPACE_ID=ws-backups "$pg_status" --project gitfacet-saas --environment staging 2>&1) || rc=$?
+check "railway-pg-backup-status.sh: enabled backup exits 0 (rc=$rc)" test "$rc" = 0
+check "railway-pg-backup-status.sh: prints volume name" grep -Fq 'volume: postgres-volume' <<<"$pg_ok"
+check "railway-pg-backup-status.sh: prints DAILY schedule and cron" grep -Fq 'schedule: DAILY (42 22 * * *)' <<<"$pg_ok"
+check "railway-pg-backup-status.sh: queries Projects, PostgresVolumes, VolumeBackupSchedule only" \
+  test "$(since "$n" | jq -sc 'map({kind, operation})')" = '[{"kind":"query","operation":"Projects"},{"kind":"query","operation":"PostgresVolumes"},{"kind":"query","operation":"VolumeBackupSchedule"}]'
+rc=0
+pg_dis=$(RAILWAY_WORKSPACE_ID=ws-backups "$pg_status" --project gitfacet-saas-disabled --environment staging 2>&1) || rc=$?
+check "railway-pg-backup-status.sh: disabled schedule exits 1 (rc=$rc)" test "$rc" = 1
+check "railway-pg-backup-status.sh: disabled schedule explains fix" grep -Fq 'Automated Railway volume backups are not enabled' <<<"$pg_dis"
+rc=0
+pg_den=$(RAILWAY_API_TOKEN=canary-token-pg-status RAILWAY_WORKSPACE_ID=ws-backups "$pg_status" --project gitfacet-tfstate --environment production 2>&1) || rc=$?
+check "railway-pg-backup-status.sh: unauthorized schedule read exits 1 (rc=$rc)" test "$rc" = 1
+check "railway-pg-backup-status.sh: unauthorized read mentions permission/read error" grep -Fq 'Automated Railway volume backup status could not be read' <<<"$pg_den"
+# shellcheck disable=SC2016
+check "railway-pg-backup-status.sh: API error never prints token" bash -c '! grep -Fq canary-token-pg-status <<<"$1"' _ "$pg_den"
+rc=0
+pg_mid=$(RAILWAY_WORKSPACE_ID=ws-backups "$pg_status" --project gitfacet-saas-missing-id --environment staging 2>&1) || rc=$?
+check "railway-pg-backup-status.sh: missing volume instance id exits 1 (rc=$rc)" test "$rc" = 1
+# shellcheck disable=SC2016
+check "railway-pg-backup-status.sh: missing instance id reports missing id, not unattached volume" \
+  bash -c 'grep -Fq "missing volume instance ID" <<<"$1" && ! grep -Fq "No Postgres volume is attached" <<<"$1"' _ "$pg_mid"
 
 fi
 

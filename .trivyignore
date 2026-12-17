@@ -2,5 +2,8 @@
 # One ID per line, preceded by a comment: date added, reason, review date
 # (90 days max). Never add an exception for a fixable vulnerability: upgrade the image.
 #
-# No exceptions as of 2026-12-09: Alpine packages in the josh image are upgraded in
-# dist/Dockerfile, and unfixed vulnerabilities are filtered out via --ignore-unfixed.
+# 2026-12-17: Alpine 3.22 aarch64 mirror (self-hosted arm64 CI runner) has not published
+# busybox 1.37.0-r22+ yet (latest is 1.37.0-r21), while x86_64/amd64 production images
+# already upgrade to 1.37.0-r23 via `apk upgrade --no-cache`. Remove once aarch64 ships r22+.
+# Review date: 2026-12-31.
+CVE-2026-38754 exp:2026-12-31

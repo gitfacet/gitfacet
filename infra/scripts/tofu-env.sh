@@ -45,3 +45,24 @@ if [[ -n $gh_app_id ]]; then
     '{id: $id, slug: $slug, private_key: $private_key, webhook_secret: $webhook_secret, client_id: $client_id, client_secret: $client_secret}')
   export TF_VAR_github_app
 fi
+
+# Managed GitHub Storage App. GH_STORAGE_* is the GitHub Environment naming convention; the
+# GITHUB_STORAGE_* fallback keeps local invocations compatible with the application settings.
+github_storage_mode=${GH_STORAGE_MODE:-${GITHUB_STORAGE_MODE:-}}
+github_storage_app_id=${GH_STORAGE_APP_ID:-${GITHUB_STORAGE_APP_ID:-}}
+github_storage_app_private_key=${GH_STORAGE_APP_PRIVATE_KEY:-${GITHUB_STORAGE_APP_PRIVATE_KEY:-}}
+github_storage_org=${GH_STORAGE_ORG:-${GITHUB_STORAGE_ORG:-}}
+github_storage_installation_id=${GH_STORAGE_INSTALLATION_ID:-${GITHUB_STORAGE_INSTALLATION_ID:-}}
+github_storage_pool=${GH_STORAGE_POOL:-${GITHUB_STORAGE_POOL:-}}
+github_storage_mutation_concurrency=${GH_STORAGE_MUTATION_CONCURRENCY:-${GITHUB_STORAGE_MUTATION_CONCURRENCY:-}}
+github_storage_mutation_min_interval_ms=${GH_STORAGE_MUTATION_MIN_INTERVAL_MS:-${GITHUB_STORAGE_MUTATION_MIN_INTERVAL_MS:-}}
+github_storage_max_retries=${GH_STORAGE_MAX_RETRIES:-${GITHUB_STORAGE_MAX_RETRIES:-}}
+if [[ -n $github_storage_mode ]]; then export TF_VAR_github_storage_mode=$github_storage_mode; fi
+if [[ -n $github_storage_app_id ]]; then export TF_VAR_github_storage_app_id=$github_storage_app_id; fi
+if [[ -n $github_storage_app_private_key ]]; then export TF_VAR_github_storage_app_private_key=$github_storage_app_private_key; fi
+if [[ -n $github_storage_org ]]; then export TF_VAR_github_storage_org=$github_storage_org; fi
+if [[ -n $github_storage_installation_id ]]; then export TF_VAR_github_storage_installation_id=$github_storage_installation_id; fi
+if [[ -n $github_storage_pool ]]; then export TF_VAR_github_storage_pool=$github_storage_pool; fi
+if [[ -n $github_storage_mutation_concurrency ]]; then export TF_VAR_github_storage_mutation_concurrency=$github_storage_mutation_concurrency; fi
+if [[ -n $github_storage_mutation_min_interval_ms ]]; then export TF_VAR_github_storage_mutation_min_interval_ms=$github_storage_mutation_min_interval_ms; fi
+if [[ -n $github_storage_max_retries ]]; then export TF_VAR_github_storage_max_retries=$github_storage_max_retries; fi

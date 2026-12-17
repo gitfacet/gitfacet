@@ -16,3 +16,11 @@ export async function findOrgRepoById(orgId: string, id: string): Promise<RepoRe
   const repo = await store.getRepo(id);
   return ws && repo && repo.workspaceId === ws.id ? repo : null;
 }
+
+export async function findOrgManagedRepo(orgId: string, repoSlug: string): Promise<RepoRecord | null> {
+  const ws = await store.getWorkspaceByOrg(orgId);
+  if (!ws) return null;
+  const slug = repoSlug.toLowerCase();
+  const repos = await store.listWorkspaceRepos(ws.id);
+  return repos.find((r) => r.storageProvider === "managed_github" && (r.repoSlug ?? "").toLowerCase() === slug) ?? null;
+}

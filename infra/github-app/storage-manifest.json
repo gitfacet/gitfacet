@@ -1,0 +1,17 @@
+{
+  "name": "gitfacet-storage",
+  "url": "https://gitfacet.com",
+  "description": "Dedicated private storage GitHub App for GitFacet managed repositories. Installed only on GitFacet storage organizations.",
+  "hook_attributes": {
+    "url": "https://gitfacet.com/api/health",
+    "active": false
+  },
+  "request_oauth_on_install": false,
+  "public": false,
+  "default_permissions": {
+    "administration": "write",
+    "contents": "write",
+    "metadata": "read"
+  },
+  "default_events": []
+}

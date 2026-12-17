@@ -1,4 +1,4 @@
-# ADR-020 — Native materialized FacetEngine
+# ADR-021 — Native materialized FacetEngine
 
 ## Status
 

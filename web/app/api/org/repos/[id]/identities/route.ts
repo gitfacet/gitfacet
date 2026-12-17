@@ -17,6 +17,8 @@ import { bindAccounts, memberChange } from "@/lib/people";
 import { change as serviceChange, createServiceAccount, removeIdentity } from "@/lib/service-accounts";
 import { currentIdentity, currentSession, machineClient, teamClient } from "@/lib/server/session";
 import { githubWebUrl } from "@/lib/server/env";
+import { store } from "@/lib/server/store";
+import { repoPublicId } from "@/lib/workspace-paths";
 import { fail, noStore, readableRepo, serviceAccountOwnership, writableRepo } from "@/lib/server/repo-write";
 
 export const dynamic = "force-dynamic";
@@ -65,7 +67,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       const out = change.action === "remove" ? await previewRemoval(deps, { name: change.name, caller }) : await previewIdentityChange(deps, { change, caller });
       return out.ok ? noStore({ ...out.preview, branch: repo.defaultBranch }) : fail(out.status, out.error, out.message);
     } catch (err) {
-      console.error("identities: preview:", (err as Error).message);
+      console.error("identities: preview unavailable");
       return fail(503, "unavailable", PUSH_FAILURE_TEXT.unavailable);
     }
   }
@@ -73,6 +75,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   const target = await writableRepo(session.orgId, id, caller);
   if (target instanceof Response) return target;
   const { repo, deps } = target;
+  const workspace = await store.getWorkspaceByOrg(session.orgId);
+  const publicRepo = repoPublicId(workspace?.slug ?? "workspace", repo);
 
   try {
     const member = request.action === "add_member" ? memberChange(request, await teamClient().listMembers(session.orgId), issuer()) : undefined;
@@ -83,7 +87,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
             name: request.name,
             owner: request.owner,
             caller,
-            label: `${repo.githubRepo}:${request.name}`,
+            label: `${publicRepo}:${request.name}`,
             issuer: issuer() || undefined,
             digest: digest!,
           })
@@ -92,13 +96,13 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
           : await saveIdentityChange(deps, { change: request.action === "add_member" ? member! : await withAccounts(request, session.orgId), caller, digest: digest! });
     if (!outcome.ok) {
       if (outcome.status >= 409 && outcome.error !== "exists" && outcome.error !== "changed" && outcome.error !== "last_admin")
-        console.error(`identities: save refused (${outcome.error}) on ${repo.githubRepo}`);
+        console.error(`identities: save refused (${outcome.error}) on ${publicRepo}`);
       return fail(outcome.status, outcome.error, outcome.message);
     }
-    return noStore({ commitSha: outcome.commitSha, commitUrl: `${githubWebUrl()}/${repo.githubRepo}/commit/${outcome.commitSha}` });
+    return noStore({ commitSha: outcome.commitSha, commitUrl: repo.storageProvider === "managed_github" ? null : `${githubWebUrl()}/${repo.githubRepo}/commit/${outcome.commitSha}` });
   } catch (err) {
     if (err instanceof IdentityError) return fail(fromIdentityError(err).status, err.code, err.message);
-    console.error("identities:", (err as Error).message);
+    console.error("identities: unavailable");
     return fail(503, "unavailable", PUSH_FAILURE_TEXT.unavailable);
   }
 }

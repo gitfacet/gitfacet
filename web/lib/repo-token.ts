@@ -2,6 +2,8 @@
 // Called only by the SaaS gateway (gitacl-tenant-saas), never by a browser.
 // Dependencies are injected so logic can be tested without the auth store, Postgres, or GitHub.
 import { ForbiddenError } from "./errors.ts";
+import type { StorageProvider } from "./store.ts";
+import { isOpaqueRepoName } from "./github-storage.ts";
 
 /** Exposed repository: `enabled`, from an `active` installation, in a workspace of one of the orgs. */
 export type RepoRow = {
@@ -11,6 +13,8 @@ export type RepoRow = {
   githubRepoId: number;
   installationId: number;
   defaultBranch: string;
+  storageProvider?: StorageProvider;
+  upstreamRepo?: string;
 };
 
 export type RepoToken = { token: string; expiresAt: string };
@@ -36,6 +40,7 @@ export type RepoTokenOk = {
   branch: string;
   token: string;
   expires_at: string;
+  upstream_repo?: string;
 };
 
 export type RepoTokenResult =
@@ -113,6 +118,7 @@ export async function resolveRepoToken(
   }
   if (!row) return FORBIDDEN;
 
+  if (row.storageProvider === "managed_github" && (!row.upstreamRepo || !isValidRepo(row.upstreamRepo) || !isOpaqueRepoName(row.upstreamRepo.split("/")[1]))) return UNAVAILABLE;
   try {
     const t = await deps.getRepoToken(row, { refresh });
     return {
@@ -124,6 +130,7 @@ export async function resolveRepoToken(
         branch: row.defaultBranch,
         token: t.token,
         expires_at: t.expiresAt,
+        ...(row.storageProvider === "managed_github" ? { upstream_repo: row.upstreamRepo } : {}),
       },
     };
   } catch (err) {

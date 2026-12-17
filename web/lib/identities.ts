@@ -48,6 +48,17 @@ export function personIdFromEmail(email: string | null | undefined, fallback = F
 }
 const USER_ID_RE = /^user_[A-Za-z0-9]{1,64}$/;
 
+function normalizeIssuer(issuer: string | undefined): string | undefined {
+  const normalized = issuer?.trim().replace(/\/+$/, "");
+  return normalized || undefined;
+}
+
+function issuersMayOverlap(a: string | undefined, b: string | undefined): boolean {
+  const na = normalizeIssuer(a);
+  const nb = normalizeIssuer(b);
+  return !na || !nb || na === nb;
+}
+
 export const isDirectoryPath = (p: string) => p === IDENTITIES_PATH || p === USERS_PATH;
 
 /** Entries of the directory, current (`identities:`) or legacy (`users:`) format. */
@@ -211,7 +222,8 @@ export function applyChange(dir: DirectoryFile | null, change: IdentityChange): 
       const taken = current.find((i) => i.email === change.email);
       if (taken) throw new IdentityError("exists", `${change.email} is already used by ${taken.name}.`);
       const { account } = change;
-      if (account && current.some((i) => i.sub === account.sub)) throw new IdentityError("exists", `${change.email} is already in the directory under another name.`);
+      if (account && current.some((i) => i.sub === account.sub && issuersMayOverlap(i.iss, account.iss)))
+        throw new IdentityError("exists", `${change.email} is already in the directory under another name.`);
       // Admin or not is said by the root .permissions (lib/identities-save.ts), never here.
       entries.set(change.name, doc.createNode(account ? { ...(account.iss ? { iss: account.iss } : {}), sub: account.sub } : { email: change.email }));
       message = `chore(org): add ${change.name} to ${IDENTITIES_PATH}${accessNote(change.access)}`;
@@ -221,7 +233,10 @@ export function applyChange(dir: DirectoryFile | null, change: IdentityChange): 
       checkNewName(change.name, byName);
       if (change.name.startsWith(SERVICE_PREFIX)) throw new IdentityError("invalid", `Names starting with ${SERVICE_PREFIX} are for service accounts.`);
       const taken = current.find(
-        (i) => i.type === "user" && (!i.iss || i.iss.replace(/\/+$/, "") === change.iss) && (i.sub ? i.sub === change.sub : !!change.email && i.email === change.email),
+        (i) =>
+          i.type === "user" &&
+          issuersMayOverlap(i.iss, change.iss) &&
+          (i.sub ? i.sub === change.sub : !!change.email && i.email === change.email),
       );
       if (taken) throw new IdentityError("exists", `This person is already in the directory as ${taken.name}.`);
       entries.set(change.name, doc.createNode({ ...(change.iss ? { iss: change.iss } : {}), sub: change.sub }));

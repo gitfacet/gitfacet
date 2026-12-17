@@ -26,6 +26,7 @@ import {
 } from "./mcp.ts";
 import { memoryStore } from "./testing/memory-store.ts";
 import { MCP_INSTRUCTIONS, MCP_TOOL_TEXT } from "./mcp-text.ts";
+import type { RepoRecord } from "./store.ts";
 
 const fixture = path.join(import.meta.dirname, "../../server/crates/acl/tests/fixtures/acl-parity");
 function walk(dir: string, rel = ""): { path: string; type: "file" | "dir"; size?: number; sha?: string }[] {
@@ -37,18 +38,18 @@ function walk(dir: string, rel = ""): { path: string; type: "file" | "dir"; size
 
 const identity: McpIdentity = { userId: "user_alice", emails: [] };
 const workspace = { id: "ws-1", slug: "acme", name: "Acme" };
-const record = { id: "repo-1", workspaceId: "ws-1", installationId: 1, githubRepo: "Acme/Brain", githubRepoId: 1, defaultBranch: "main", private: true, enabled: true };
+const record: RepoRecord = { id: "repo-1", workspaceId: "ws-1", storageProvider: "byo_github", installationId: 1, githubRepo: "Acme/Brain", githubRepoId: 1, defaultBranch: "main", private: true, enabled: true };
 
 async function modelFor(user: string | null = "alice") {
   const model = await buildModel(walk(fixture), async (p) => fs.readFileSync(path.join(fixture, p), "utf8"));
   return { model, me: user, sha: "a".repeat(40) };
 }
 
-function harness(opts: { repos?: typeof record[]; user?: string | null; extra?: (model: RepoModel) => void; contents?: Record<string, string> } = {}) {
+function harness(opts: { repos?: RepoRecord[]; user?: string | null; extra?: (model: RepoModel) => void; contents?: Record<string, string> } = {}) {
   const fetched: string[] = [];
   const cache = new BlobCache(2);
   const loaded = new Map<string, LoadedRepo>();
-  const load = async (r: typeof record, _id: McpIdentity) => {
+  const load = async (r: RepoRecord, _id: McpIdentity) => {
     let value = loaded.get(r.id);
     if (!value) {
       const me = opts.user === undefined ? "alice" : opts.user;
@@ -195,6 +196,45 @@ test("list_repositories lists only readable repositories, with name, groups and 
   const none = json(await absent.caller("list_repositories", {}, workspace, identity, ORIGIN));
   assert.deepEqual(none.repositories, []);
   assert.equal(JSON.stringify(none).includes("a".repeat(40)), false);
+});
+
+test("managed repositories expose only public IDs and reader links across every MCP tool", async () => {
+  logs.length = 0;
+  const managed: RepoRecord = {
+    id: "managed-1",
+    workspaceId: "ws-1",
+    storageProvider: "managed_github",
+    repoSlug: "workspace",
+    installationId: null,
+    githubRepo: "gitfacet-repos/r-01ar3a4b5c6d7e8f9g0h1j2k3m",
+    githubRepoId: 1,
+    storageOrg: "gitfacet-repos",
+    storageRepoName: "r-01ar3a4b5c6d7e8f9g0h1j2k3m",
+    storageInstallationId: 7,
+    storageRepoId: 42,
+    defaultBranch: "main",
+    private: true,
+    enabled: true,
+    provisioningState: "ready",
+    provisioningError: null,
+  };
+  const pending: RepoRecord = { ...managed, id: "managed-pending", repoSlug: "pending", provisioningState: "provisioning", enabled: true };
+  const contents = { ...docs, "policies/holidays.md": docs["policies/holidays.md"] };
+  const { caller } = harness({ repos: [managed, pending], contents, extra: withDocs(["policies/holidays.md"]) });
+  const responses = [
+    json(await caller("list_repositories", {}, workspace, identity, ORIGIN)),
+    json(await caller("list_files", {}, workspace, identity, ORIGIN)),
+    json(await caller("search", { query: "holiday" }, workspace, identity, ORIGIN)),
+    json(await caller("fetch", { id: "acme/workspace:policies/holidays.md" }, workspace, identity, ORIGIN)),
+  ];
+  const serialized = JSON.stringify(responses);
+  assert.equal(serialized.includes("acme/workspace"), true);
+  assert.equal(serialized.includes("/acme/workspace/read/"), true);
+  assert.equal(serialized.includes("pending"), false);
+  for (const internal of ["gitfacet-repos", "r-01ar3a4b5c6d7e8f9g0h1j2k3m"]) assert.equal(serialized.includes(internal), false, internal);
+  const lines = JSON.stringify(logs);
+  assert.equal(lines.includes("acme/workspace"), true);
+  for (const internal of ["gitfacet-repos", "r-01ar3a4b5c6d7e8f9g0h1j2k3m"]) assert.equal(lines.includes(internal), false, internal);
 });
 
 test("search ranks pages across readable repositories, with links and excerpts", async () => {

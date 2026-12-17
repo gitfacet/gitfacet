@@ -5,7 +5,7 @@ import { loadOrgView, type OrgView } from "@/lib/org";
 import { workspaceAccess } from "@/lib/server/workspace";
 import { store } from "@/lib/server/store";
 import { myReadableRepos } from "@/lib/server/reader";
-import { readerPath } from "@/lib/workspace-paths";
+import { repoReaderPath } from "@/lib/workspace-paths";
 
 export const dynamic = "force-dynamic";
 
@@ -30,7 +30,7 @@ export default async function WorkspacePage({
   const { workspace, orgId, orgRole } = access;
   if (orgRole !== "org:admin") {
     const [first] = await myReadableRepos(workspace);
-    if (first) redirect(readerPath(workspace.slug, first.githubRepo));
+    if (first) redirect(repoReaderPath(workspace.slug, first));
     return (
       <main className="mx-auto mt-[15vh] max-w-xl space-y-2 p-8">
         <h1 className="text-xl font-semibold">Nothing to read yet</h1>
@@ -53,6 +53,6 @@ export default async function WorkspacePage({
     );
   }
   // An admin with nothing connected yet resumes onboarding.
-  if (orgRole === "org:admin" && view.installations.length === 0) redirect("/onboarding");
+  if (orgRole === "org:admin" && view.managedRepos.length === 0 && view.installations.length === 0) redirect("/onboarding");
   return <DashboardView orgName={workspace.name} view={view} admin={orgRole === "org:admin"} flash={flashFrom(sp)} />;
 }

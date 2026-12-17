@@ -33,7 +33,7 @@ export type SaveRequest = {
   dir: string;
   baseText: string | null;
   body: unknown; // { inherit, grants } as sent by the browser
-  identity: { sub: string; emails: string[] };
+  identity: { sub: string; emails: string[]; iss?: string };
   branch: string;
   /** Digest of the preview that was reviewed (the route requires it). */
   digest?: string;
@@ -73,7 +73,7 @@ function planFolderAccess(model: RepoModel, req: SaveRequest): {
   const { dir, baseText, identity } = req;
   const path = dir ? `${dir}/.permissions` : ".permissions";
   // Rights and content are checked on the exact commit the new commit will sit on.
-  const me = directoryName(model.org, identity.sub, identity.emails);
+  const me = directoryName(model.org, identity.sub, identity.emails, identity.iss);
   if (!me) return { ok: false, status: 403, error: "forbidden", message: "Your account isn't in this repository's directory (.org/identities.yaml), so it has no rights to change." };
   if (dir !== "" && !model.entries.some((e) => e.path === dir && e.type === "dir"))
     return { ok: false, status: 404, error: "not_found", message: `The folder ${dir}/ no longer exists on ${req.branch}.` };

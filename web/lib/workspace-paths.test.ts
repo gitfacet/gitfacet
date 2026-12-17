@@ -1,6 +1,25 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isReservedWorkspaceSlug, keepQuery, replicaName, replicaPath, RESERVED_WORKSPACE_SECTIONS, slugProblem, workspaceIntegrationsPath, workspacePath, workspaceSettingsPath } from "./workspace-paths.ts";
+import {
+  isManagedRepo,
+  isReservedWorkspaceSlug,
+  keepQuery,
+  managedReaderPath,
+  managedRepoName,
+  managedRepoPath,
+  replicaName,
+  replicaPath,
+  repoDisplayName,
+  repoPublicId,
+  repoReaderPath,
+  repoShortName,
+  repoWebPath,
+  RESERVED_WORKSPACE_SECTIONS,
+  slugProblem,
+  workspaceIntegrationsPath,
+  workspacePath,
+  workspaceSettingsPath,
+} from "./workspace-paths.ts";
 
 test("workspace and replica paths", () => {
   assert.equal(workspacePath("acme"), "/acme");
@@ -30,6 +49,33 @@ test("integrations path, and the names reserved under a workspace", () => {
 test("settings paths", () => {
   assert.equal(workspaceSettingsPath("acme"), "/acme/settings");
   assert.equal(workspaceSettingsPath("acme", "team"), "/acme/settings/team");
+});
+
+test("managed and BYO repository names and paths stay public", () => {
+  const managed = {
+    storageProvider: "managed_github" as const,
+    repoSlug: "workspace",
+    githubRepo: "gitfacet-repos/r-01ar3a4b5c6d7e8f9g0h1j2k3m",
+  };
+  const byo = { storageProvider: "byo_github" as const, githubRepo: "owner/repo" };
+
+  assert.equal(managedRepoName("acme", "workspace"), "acme/workspace");
+  assert.equal(managedRepoPath("acme", "workspace"), "/acme/workspace");
+  assert.equal(managedReaderPath("acme", "workspace", "docs/guide.md"), "/acme/workspace/read/docs/guide.md");
+  assert.equal(isManagedRepo(managed), true);
+  assert.equal(isManagedRepo(byo), false);
+
+  assert.equal(repoPublicId("acme", managed), "acme/workspace");
+  assert.equal(repoDisplayName("acme", managed), "acme/workspace");
+  assert.equal(repoShortName(managed), "workspace");
+  assert.equal(repoWebPath("acme", managed), "/acme/workspace");
+  assert.equal(repoReaderPath("acme", managed, "README.md"), "/acme/workspace/read/README.md");
+
+  assert.equal(repoPublicId("acme", byo), "owner/repo");
+  assert.equal(repoDisplayName("acme", byo), "acme/gh/owner/repo");
+  assert.equal(repoShortName(byo), "repo");
+  assert.equal(repoWebPath("acme", byo), "/acme/gh/owner/repo");
+  assert.equal(repoReaderPath("acme", byo, "README.md"), "/acme/gh/owner/repo/read/README.md");
 });
 
 test("slug rules match what the gateway accepts", () => {

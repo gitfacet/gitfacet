@@ -4,8 +4,9 @@ import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import type { OrgView } from "@/lib/org";
-import { readerPath, replicaName, replicaPath } from "@/lib/workspace-paths";
+import { managedReaderPath, managedRepoName, managedRepoPath, readerPath, replicaName, replicaPath } from "@/lib/workspace-paths";
 import { InstallationActions, RepoToggle } from "./actions";
+import { ProvisionWorkspace } from "@/components/onboarding/provision-workspace";
 
 export type Flash = { kind: "ok" | "info" | "error"; text: string } | null;
 
@@ -43,18 +44,8 @@ function since(iso: string | null): string {
   return `Synced ${Math.round(h / 24)} days ago`;
 }
 
-function ConnectButton() {
-  return (
-    // Plain link: the route redirects to GitHub (no prefetch).
-    <a href="/api/github/install" className={buttonVariants({ size: "lg" })}>
-      <FolderGit2 />
-      Manage GitHub access
-    </a>
-  );
-}
-
 export function DashboardView({ orgName, view, admin, flash }: { orgName: string; view: OrgView; admin: boolean; flash: Flash }) {
-  const empty = view.installations.length === 0;
+  const empty = view.installations.length === 0 && view.managedRepos.length === 0;
   return (
     <main className="mx-auto w-full max-w-4xl space-y-6 px-4 py-8 sm:px-6">
       <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
@@ -62,7 +53,6 @@ export function DashboardView({ orgName, view, admin, flash }: { orgName: string
           <p className="text-sm text-muted-foreground">Workspace</p>
           <h1 className="truncate text-2xl font-semibold tracking-tight">{orgName}</h1>
         </div>
-        {admin && !empty && <ConnectButton />}
       </div>
 
       {flash && (
@@ -85,18 +75,100 @@ export function DashboardView({ orgName, view, admin, flash }: { orgName: string
             <div className="max-w-md space-y-1">
               <p className="font-medium">No repositories connected</p>
               <p className="text-sm text-muted-foreground">
-                Install the GitFacet GitHub app on your account or organization: each repository you choose becomes clonable by this workspace&apos;s members, filtered by their rights.
+                Create a managed repository to get started. Optional GitHub connections can be added later from Workspace settings.
               </p>
             </div>
             {admin ? (
-              <ConnectButton />
+              <Link href="/onboarding" className={buttonVariants({ size: "lg" })}>Set up managed storage</Link>
             ) : (
               <p className="text-sm text-muted-foreground">Ask a workspace admin to connect repositories.</p>
             )}
           </CardContent>
         </Card>
       ) : (
-        view.installations.map((inst) => (
+        <>
+        {view.managedRepos.length > 0 && (
+          <Card>
+            <CardHeader>
+              <CardTitle>Managed storage</CardTitle>
+              <CardDescription>Repositories stored and served by GitFacet.</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <ul className="divide-y rounded-lg border">
+                {view.managedRepos.map((repo) => {
+                  const name = view.workspace ? managedRepoName(view.workspace.slug, repo.repoSlug) : repo.repoSlug;
+                  const ready = repo.provisioningState === "ready";
+                  const readerHref = view.workspace ? managedReaderPath(view.workspace.slug, repo.repoSlug) : "/";
+                  const explorerHref = view.workspace ? managedRepoPath(view.workspace.slug, repo.repoSlug) : "/";
+                  return (
+                    <li key={repo.id} className="flex items-center gap-3 px-3 py-3">
+                      <div className="min-w-0 flex-1">
+                        {view.workspace && ready ? (
+                          <Link
+                            href={ready && repo.enabled ? readerHref : explorerHref}
+                            className="block truncate font-mono text-sm font-medium hover:underline"
+                          >
+                            {name}
+                          </Link>
+                        ) : (
+                          <span className="block truncate font-mono text-sm font-medium">{name}</span>
+                        )}
+                        <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+                          <span>
+                            <Lock className="mr-1 inline size-3" />
+                            {repo.private ? "Private" : "Public"}
+                          </span>
+                          <span>
+                            <GitBranch className="mr-1 inline size-3" />
+                            {repo.defaultBranch}
+                          </span>
+                          {!ready && <Badge variant="secondary">{repo.provisioningState}</Badge>}
+                          {ready && !repo.enabled && <span>Not served</span>}
+                        </div>
+                        {!ready && view.workspace && (
+                          <div className="mt-3">
+                            {admin ? (
+                              <ProvisionWorkspace
+                                workspaceSlug={view.workspace.slug}
+                                repoSlug={repo.repoSlug}
+                                initialState={repo.provisioningState}
+                                initialError={repo.provisioningError}
+                              />
+                            ) : (
+                              <p className="text-sm text-muted-foreground">Setting up repository…</p>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                      {view.workspace && ready && repo.enabled && (
+                        <div className="flex items-center">
+                          <Link
+                            href={readerHref}
+                            aria-label={`Read ${name}`}
+                            title="Read the repository"
+                            className={buttonVariants({ variant: "ghost", size: "icon" })}
+                          >
+                            <BookOpen />
+                          </Link>
+                          <Link
+                            href={explorerHref}
+                            aria-label={`Explore the permissions of ${name}`}
+                            title="Permissions explorer"
+                            className={buttonVariants({ variant: "ghost", size: "icon" })}
+                          >
+                            <KeyRound />
+                          </Link>
+                        </div>
+                      )}
+                      {admin && ready && <RepoToggle repoId={repo.id} enabled={repo.enabled} name={name} />}
+                    </li>
+                  );
+                })}
+              </ul>
+            </CardContent>
+          </Card>
+        )}
+        {view.installations.map((inst) => (
           <Card key={inst.installationId}>
             <CardHeader>
               <CardTitle className="flex flex-wrap items-center gap-2">
@@ -166,7 +238,8 @@ export function DashboardView({ orgName, view, admin, flash }: { orgName: string
               )}
             </CardContent>
           </Card>
-        ))
+        ))}
+        </>
       )}
       {admin && !empty && (
         <p className="flex items-center gap-1.5 text-xs text-muted-foreground">

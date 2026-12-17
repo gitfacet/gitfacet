@@ -31,7 +31,7 @@ export function accessDeps(req: Request): AccessDeps {
   return {
     github: githubClient(),
     isOrgAdmin,
-    findRepo: findOrgRepoById,
+    findRepo: async (orgId, id) => { const r = await findOrgRepoById(orgId, id); return r && r.storageProvider !== "managed_github" && r.githubRepoId != null ? { id: r.id, githubRepo: r.githubRepo, githubRepoId: r.githubRepoId, defaultBranch: r.defaultBranch, enabled: r.enabled } : null; },
     stateSecret: checkStateSecret(requireEnv("GITHUB_STATE_SECRET")),
     clientId: requireEnv("GITHUB_APP_CLIENT_ID"),
     webUrl: githubWebUrl(),

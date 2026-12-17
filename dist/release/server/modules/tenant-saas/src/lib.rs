@@ -6,15 +6,16 @@
 //! subject (`user_…` or machine `mch_…`) has access to `owner/repo`, and receives the workspace ID, served branch,
 //! and a GitHub installation token scoped to that repository.
 //!
-//! Clone URLs name the workspace: `<workspace>/gh/<owner>/<repo>.git` (see [`parse_target`]).
-//! The legacy `<owner>/<repo>.git` form still resolves, in any of the person's workspaces.
+//! Managed clone URLs use `<workspace>/<repo>.git`. The control plane supplies the GitHub
+//! storage path in `upstream_repo`. Existing GitHub clones use `<workspace>/gh/<owner>/<repo>.git`
+//! or the legacy `<owner>/<repo>.git` form (see [`parse_target`]).
 //!
 //! Two in-memory-only caches:
 //!
 //! | Cache           | Key                       | TTL                                | Capacity |
 //! |-----------------|---------------------------|------------------------------------|----------|
 //! | Memberships     | `(subject, path)`         | 60 s (positive), 10 s (negative)   | 10,000   |
-//! | Upstream tokens | `(workspace, repo)`       | min(45 min, `expires_at` - 5 min)  | 2,000    |
+//! | Upstream tokens | `(workspace, upstream)`   | min(45 min, `expires_at` - 5 min)  | 2,000    |
 //!
 //! The token cache is only consulted after a fresh positive membership check: a cached token
 //! never grants access to someone whose membership was not re-verified.
@@ -28,8 +29,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Result};
 use base64::Engine as _;
 use gitacl_core::{
-    valid_branch, valid_tenant_id, AuthenticatedIdentity, RequestTarget, Resolution, Secret,
-    TenantContext, TenantError, TenantResolver, UpstreamAccess,
+    valid_branch, valid_tenant_id, AuthenticatedIdentity, RepoPath, RequestTarget, Resolution,
+    Secret, TenantContext, TenantError, TenantResolver, UpstreamAccess,
 };
 use hmac::{Hmac, Mac};
 use rand::random;
@@ -250,17 +251,28 @@ pub fn normalize_repo(raw: &str) -> Option<String> {
     (owner_ok && name_ok).then_some(lower)
 }
 
-/// What a SaaS clone URL names: a GitHub repository `owner/name`, and the workspace whose replica
-/// it is when the URL says so. The path has already passed `RepoPath::parse`.
+fn valid_upstream_repo(raw: &str) -> bool {
+    raw.len() <= 140
+        && normalize_repo(raw).as_deref() == Some(raw)
+        && RepoPath::parse(raw).is_some()
+        && !raw.split('/').any(|segment| {
+            segment == "."
+                || segment == ".."
+                || segment.starts_with('.')
+                || segment.ends_with(".git")
+        })
+}
+
+/// What a SaaS clone URL names. The path has already passed `RepoPath::parse`.
 ///
 /// - `<workspace>/gh/<owner>/<name>`: the replica of `owner/name` in workspace `<workspace>`;
-/// - `<owner>/<name>` (legacy form, kept so existing clones keep working): `owner/name` in any of
-///   the person's workspaces that exposes it.
+/// - Two segments name a managed repository or a legacy GitHub clone. The control plane
+///   resolves the requested path to its upstream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SaasTarget {
     /// Workspace slug, lowercase.
     pub workspace: Option<String>,
-    /// GitHub repository `owner/name`, lowercase.
+    /// Requested two-segment repository path, lowercase.
     pub repo: String,
 }
 
@@ -425,8 +437,8 @@ struct UpstreamToken {
 
 #[derive(Clone)]
 struct Membership {
-    /// `None`: denied.
-    grant: Option<(String, String)>,
+    /// A grant holds (workspace ID, upstream repository, branch). `None` means denied.
+    grant: Option<(String, String, String)>,
     until: Instant,
     at: Instant,
 }
@@ -441,6 +453,8 @@ struct TokenEntry {
 struct Caches {
     memberships: HashMap<(String, String), Membership>,
     tokens: HashMap<(String, String), TokenEntry>,
+    /// Keep the last upstream per target path so refresh survives membership expiry.
+    last_upstream: HashMap<String, String>,
     /// Repositories whose next call will send `"refresh": true` (after `upstream_denied`).
     refresh: HashSet<String>,
 }
@@ -450,6 +464,7 @@ struct Caches {
 enum Outcome {
     Granted {
         workspace_id: String,
+        upstream_repo: String,
         branch: String,
         token: UpstreamToken,
     },
@@ -481,7 +496,7 @@ impl std::fmt::Debug for ControlPlaneResolver {
 #[derive(serde::Serialize)]
 struct RepoTokenRequest<'a> {
     user_id: &'a str,
-    /// Workspace slug named by the clone URL; absent for the legacy `owner/name` form.
+    /// Workspace slug from the explicit `<workspace>/gh/` prefix.
     #[serde(skip_serializing_if = "Option::is_none")]
     workspace: Option<&'a str>,
     repo: &'a str,
@@ -493,6 +508,8 @@ struct RepoTokenResponse {
     workspace_id: String,
     workspace_slug: Option<String>,
     repo: String,
+    #[serde(default)]
+    upstream_repo: Option<String>,
     branch: String,
     token: Option<String>,
     expires_at: Option<String>,
@@ -525,25 +542,24 @@ impl ControlPlaneResolver {
     /// required.
     fn cached(&self, subject: &str, t: &SaasTarget) -> Option<Result<Resolution, TenantError>> {
         let now = Instant::now();
-        let repo = t.repo.as_str();
         let c = self.caches.lock().unwrap();
         let m = c.memberships.get(&(subject.to_string(), t.key()))?;
         if m.until <= now {
             return None;
         }
-        let (ws, branch) = match &m.grant {
+        let (ws, upstream_repo, branch) = match &m.grant {
             None => return Some(Err(TenantError::Unknown)),
             Some(g) => g,
         };
-        if c.refresh.contains(repo) {
+        if c.refresh.contains(upstream_repo) {
             return None;
         }
-        let key = (ws.clone(), repo.to_string());
+        let key = (ws.clone(), upstream_repo.clone());
         let t = c.tokens.get(&key)?;
         if t.until <= now {
             return None;
         }
-        Some(Ok(resolution(ws, repo, branch, &t.token)))
+        Some(Ok(resolution(ws, upstream_repo, branch, &t.token)))
     }
 
     /// Single network call at a time for the same key; concurrent callers share its result.
@@ -562,6 +578,7 @@ impl ControlPlaneResolver {
                 match self.cached(subject, t) {
                     Some(Ok(r)) => Outcome::Granted {
                         workspace_id: r.tenant.id,
+                        upstream_repo: r.tenant.repo,
                         branch: r.tenant.branch,
                         token: UpstreamToken {
                             authorization: r.upstream.authorization,
@@ -584,7 +601,13 @@ impl ControlPlaneResolver {
     async fn call(&self, subject: &str, t: &SaasTarget) -> Outcome {
         let repo = t.repo.as_str();
         let key = t.key();
-        let refresh = self.caches.lock().unwrap().refresh.contains(repo);
+        let refresh = {
+            let c = self.caches.lock().unwrap();
+            c.refresh.contains(repo)
+                || c.last_upstream
+                    .get(&key)
+                    .is_some_and(|upstream| c.refresh.contains(upstream))
+        };
         let url = format!("{}/api/internal/repo-token", self.cfg.control_url);
         let body = RepoTokenRequest {
             user_id: subject,
@@ -692,6 +715,11 @@ impl ControlPlaneResolver {
                 "control plane: returned repository differs from requested repository".into(),
             );
         }
+        let upstream_repo = match parsed.upstream_repo {
+            Some(raw) if valid_upstream_repo(&raw) => raw,
+            Some(_) => return Outcome::Unavailable("control plane: invalid upstream_repo".into()),
+            None => repo.to_string(),
+        };
         if let Some(ws) = &t.workspace {
             if parsed.workspace_slug.as_deref() != Some(ws.as_str()) {
                 return Outcome::Unavailable(
@@ -730,25 +758,34 @@ impl ControlPlaneResolver {
         let token = UpstreamToken {
             authorization: token,
         };
-        let grant = (parsed.workspace_id.clone(), parsed.branch.clone());
         {
             let now = Instant::now();
             let mut c = self.caches.lock().unwrap();
+            if c.last_upstream.len() >= MAX_MEMBERSHIPS && !c.last_upstream.contains_key(&key) {
+                if let Some(path) = c.last_upstream.keys().next().cloned() {
+                    c.last_upstream.remove(&path);
+                }
+            }
+            let previous_upstream = c.last_upstream.insert(key.clone(), upstream_repo.clone());
             if refresh {
                 c.refresh.remove(repo);
+                c.refresh.remove(&upstream_repo);
+                if let Some(previous) = previous_upstream {
+                    c.refresh.remove(&previous);
+                }
             }
-            let key = (grant.0.clone(), repo.to_string());
+            let token_key = (parsed.workspace_id.clone(), upstream_repo.clone());
             if token_life.is_zero() {
-                c.tokens.remove(&key);
+                c.tokens.remove(&token_key);
             } else {
-                if c.tokens.len() >= MAX_TOKENS && !c.tokens.contains_key(&key) {
+                if c.tokens.len() >= MAX_TOKENS && !c.tokens.contains_key(&token_key) {
                     c.tokens.retain(|_, t| t.until > now);
                     if c.tokens.len() >= MAX_TOKENS {
                         evict_oldest(&mut c.tokens, |t| t.at);
                     }
                 }
                 c.tokens.insert(
-                    key,
+                    token_key,
                     TokenEntry {
                         token: token.clone(),
                         until: now + token_life,
@@ -757,16 +794,25 @@ impl ControlPlaneResolver {
                 );
             }
         }
-        self.remember(subject, &key, Some(grant.clone()));
+        self.remember(
+            subject,
+            &key,
+            Some((
+                parsed.workspace_id.clone(),
+                upstream_repo.clone(),
+                parsed.branch.clone(),
+            )),
+        );
         Outcome::Granted {
-            workspace_id: grant.0,
-            branch: grant.1,
+            workspace_id: parsed.workspace_id,
+            upstream_repo,
+            branch: parsed.branch,
             token,
         }
     }
 
     /// `key` is [`SaasTarget::key`].
-    fn remember(&self, subject: &str, key: &str, grant: Option<(String, String)>) {
+    fn remember(&self, subject: &str, key: &str, grant: Option<(String, String, String)>) {
         let now = Instant::now();
         let ttl = if grant.is_some() {
             self.cfg.membership_ttl
@@ -894,9 +940,10 @@ impl TenantResolver for ControlPlaneResolver {
         match self.shared_call(subject, &t).await {
             Outcome::Granted {
                 workspace_id,
+                upstream_repo,
                 branch,
                 token,
-            } => Ok(resolution(&workspace_id, &t.repo, &branch, &token)),
+            } => Ok(resolution(&workspace_id, &upstream_repo, &branch, &token)),
             Outcome::Unknown => Err(TenantError::Unknown),
             Outcome::Unavailable(why) => Err(TenantError::Unavailable(why)),
         }

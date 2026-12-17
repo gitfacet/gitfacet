@@ -63,12 +63,12 @@ export async function currentUser(): Promise<{ id: string; email: string; emailV
 }
 
 /** The signed-in person's id and verified emails, or `null` without a session. */
-export async function currentIdentity(): Promise<{ sub: string; emails: string[] } | null> {
+export async function currentIdentity(): Promise<{ sub: string; emails: string[]; iss?: string } | null> {
   const s = await rawSession();
   // A Better Auth session may outlive a workspace membership. Do not let a removed member use a
   // still-valid browser session to derive an OIDC identity or mint credentials through a caller
   // that only needs the identity. Membership is checked against the live Better Auth table.
-  return currentIdentityFromSession(s, hasActiveWorkspaceMembership);
+  return currentIdentityFromSession(s, hasActiveWorkspaceMembership, issuerUrl());
 }
 
 /** A session for pages that require membership in at least one workspace. */

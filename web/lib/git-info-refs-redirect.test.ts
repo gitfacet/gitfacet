@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { gitInfoRefsRedirect, isGitInfoRefsPath, methodNotAllowed } from "./git-info-refs-redirect.ts";
+import { gitInfoRefsRedirect, isGitInfoRefsPath, managedGitInfoRefsRedirect, methodNotAllowed } from "./git-info-refs-redirect.ts";
 
 const request = (url = "https://gitfacet.com/acme/gh/octo/widgets.git/info/refs?service=git-upload-pack&x=a%2Fb") =>
   new Request(url, { headers: { Authorization: "Basic should-not-be-reflected" } });
@@ -103,4 +103,39 @@ test("only the exact info/refs route shape bypasses web authentication", () => {
   for (const path of ["/acme/gh/o/r", "/acme/gh/o/r/read", "/settings/gh/o/r/info/refs", "/api/gh/o/r/info/refs", "/acme/gh/o/r/info/refs/extra", "/acme/o/r/info/refs", "/acme/gh///info/refs", "/acme/gh/o//info/refs"]) {
     assert.equal(isGitInfoRefsPath(path), false, path);
   }
+});
+
+test("managed info/refs paths redirect to the public managed repository", () => {
+  withGateway("https://git.gitfacet.com", () => {
+    for (const repo of ["workspace", "workspace.git"]) {
+      const response = managedGitInfoRefsRedirect(
+        request(`https://gitfacet.com/acme/${repo}/info/refs?service=git-upload-pack&x=a%2Fb`),
+        { workspace: "acme", repo },
+      );
+      assert.equal(response.status, 308);
+      assert.equal(response.headers.get("location"), "https://git.gitfacet.com/acme/workspace.git/info/refs?service=git-upload-pack&x=a%2Fb");
+      assert.equal(response.headers.get("cache-control"), "no-store");
+    }
+  });
+});
+
+test("managed info/refs routes reject reserved and malformed names", () => {
+  withGateway("https://git.gitfacet.com", () => {
+    for (const path of [
+      "/acme/settings/info/refs",
+      "/acme/integrations/info/refs",
+      "/acme/gh/info/refs",
+      "/acme/mcp/info/refs",
+      "/acme/../info/refs",
+      "/acme/-bad/info/refs",
+      "/acme/workspace.git.git/info/refs",
+    ]) {
+      assert.equal(isGitInfoRefsPath(path), false, path);
+      const [, workspace, repo] = path.split("/");
+      const response = managedGitInfoRefsRedirect(request(`https://gitfacet.com${path}`), { workspace, repo });
+      assert.equal(response.status, 404, path);
+      assert.equal(response.headers.get("location"), null);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+    }
+  });
 });
