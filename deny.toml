@@ -8,6 +8,9 @@ all-features = true
 [advisories]
 # Crate yanked from crates.io: deny.
 yanked = "deny"
+# Each exception: `{ id = "RUSTSEC-YYYY-NNNN", reason = "..." }` with review date (90 days max).
+# `cargo audit` in CI (security-rust job) greps double-quoted `id = "RUSTSEC-..."` entries here.
+ignore = []
 
 [licenses]
 confidence-threshold = 0.9
