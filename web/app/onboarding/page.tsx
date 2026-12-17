@@ -77,14 +77,14 @@ export default async function OnboardingPage({ searchParams }: { searchParams: P
         </div>
       )}
 
-      {current === "workspace" && <WorkspaceStep showExisting={!orgId && hasOtherOrgs} canCreate={await canCreateWorkspace()} />}
+      {current === "workspace" && <WorkspaceStep showExisting={!orgId && hasOtherOrgs} canCreate={await canCreateWorkspace()} gateway={gatewayUrl()} />}
       {current === "team" && <TeamStep team={team} me={userId} />}
       {current === "done" && <DoneStep managed={view.managedRepos[0]} fallback={enabled[0]} workspace={view.workspace?.slug ?? null} gateway={gatewayUrl()} invited={team.invitations.length} />}
     </main>
   );
 }
 
-function WorkspaceStep({ showExisting, canCreate }: { showExisting: boolean; canCreate: boolean }) {
+function WorkspaceStep({ showExisting, canCreate, gateway }: { showExisting: boolean; canCreate: boolean; gateway: string }) {
   return (
     <Card>
       <CardHeader>
@@ -104,7 +104,7 @@ function WorkspaceStep({ showExisting, canCreate }: { showExisting: boolean; can
         </CardDescription>
       </CardHeader>
       <CardContent>
-        <CreateWorkspace showExisting={showExisting} canCreate={canCreate} />
+        <CreateWorkspace showExisting={showExisting} canCreate={canCreate} gateway={gateway} />
       </CardContent>
     </Card>
   );

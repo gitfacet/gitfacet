@@ -48,8 +48,13 @@ Storage names MUST NOT be exposed in browser APIs, web pages, commit URLs, or MC
 
 ### Requirement: stable public repository contract
 
-The public repository identity MUST be `<workspace_slug>/<repo_slug>`, defaulting `repo_slug` to
-`workspace`. The clone URL MUST be
+During onboarding, the user MAY choose both a public organization handle `<workspace_slug>` and an
+initial repository name `<repo_slug>`, with `repo_slug` defaulting to `workspace`. The handle MUST
+be validated against the gateway URL grammar without a forced random suffix, and both values MUST
+be unique or valid within their respective namespaces. The underlying storage repository remains
+generated and opaque as `r-<ULID>` inside `gitfacet-repos`.
+
+The public repository identity MUST be `<workspace_slug>/<repo_slug>`. The clone URL MUST be
 `https://git.gitfacet.com/<workspace_slug>/<repo_slug>.git`. Web reads MUST use
 `/<workspace>/<repo>` and `/<workspace>/<repo>/read/...`. `/<workspace>/<repo>/info/refs` MUST return
 HTTP 308 to the canonical route. Public responses MUST never include the upstream storage name.
@@ -212,7 +217,8 @@ MUST NOT be interchangeable.
 
 ### Requirement: simplified managed onboarding
 
-Workspace creation MUST start private managed-repository provisioning automatically. Onboarding MUST
+Workspace creation MUST let the user choose the public organization handle and initial repository
+name while starting private managed-repository provisioning automatically. Onboarding MUST
 have exactly `Workspace`, `Team`, and `Done` steps. `Done` MUST show the stable clone URL and only the commands to clone it
 (`gfct auth login --url` followed by `git clone`). Optional customer BYO
 GitHub MUST be moved to Workspace Settings as a Phase 2 backup origin and MUST NOT be required for

@@ -2,11 +2,14 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   isManagedRepo,
+  isManagedRepoSlug,
   isReservedWorkspaceSlug,
   keepQuery,
   managedReaderPath,
   managedRepoName,
   managedRepoPath,
+  managedRepoSlugProblem,
+  MANAGED_REPO_SLUG_MAX,
   replicaName,
   replicaPath,
   repoDisplayName,
@@ -16,6 +19,7 @@ import {
   repoWebPath,
   RESERVED_WORKSPACE_SECTIONS,
   slugProblem,
+  suggestOrgHandle,
   workspaceIntegrationsPath,
   workspacePath,
   workspaceSettingsPath,
@@ -90,4 +94,27 @@ test("slug rules match what the gateway accepts", () => {
   assert.equal(slugProblem("ac--me"), "bad_edges");
   assert.equal(slugProblem("settings"), "reserved");
   assert.equal(slugProblem("team"), "reserved");
+});
+
+test("organization handle suggestions are deterministic and safe", () => {
+  assert.equal(suggestOrgHandle("Équipe Acmé / Paris"), "equipe-acme-paris");
+  assert.equal(suggestOrgHandle("---A---B---"), "a-b");
+  assert.equal(suggestOrgHandle("x".repeat(60)), "x".repeat(39));
+  assert.equal(suggestOrgHandle("  !!!  "), "");
+});
+
+test("managed repository slug rules match the database constraint", () => {
+  for (const value of ["workspace", "second-brain", "a.b_c-2", "x".repeat(MANAGED_REPO_SLUG_MAX)]) {
+    assert.equal(managedRepoSlugProblem(value), null, value);
+    assert.equal(isManagedRepoSlug(value), true, value);
+  }
+  assert.equal(managedRepoSlugProblem(""), "empty");
+  assert.equal(managedRepoSlugProblem("x".repeat(101)), "too_long");
+  assert.equal(managedRepoSlugProblem("Second-brain"), "invalid_chars");
+  assert.equal(managedRepoSlugProblem("repo/name"), "invalid_chars");
+  assert.equal(managedRepoSlugProblem("-repo"), "bad_format");
+  assert.equal(managedRepoSlugProblem("repo..name"), "bad_format");
+  assert.equal(managedRepoSlugProblem("repo.git"), "bad_format");
+  assert.equal(managedRepoSlugProblem("settings"), "reserved");
+  assert.equal(isManagedRepoSlug("settings"), false);
 });

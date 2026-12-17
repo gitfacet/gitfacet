@@ -32,6 +32,19 @@ export function isReservedWorkspaceSlug(slug: string): boolean {
 export const SLUG_MIN = 2;
 export const SLUG_MAX = 39;
 
+/** Suggests a public organization handle from a workspace name. */
+export function suggestOrgHandle(name: string): string {
+  return name
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, SLUG_MAX)
+    .replace(/^-+|-+$/g, "");
+}
+
 export type SlugProblem = "too_short" | "too_long" | "invalid_chars" | "bad_edges" | "reserved";
 
 /**
@@ -46,6 +59,23 @@ export function slugProblem(slug: string): SlugProblem | null {
   if (slug.startsWith("-") || slug.endsWith("-") || slug.includes("--")) return "bad_edges";
   if (isReservedWorkspaceSlug(slug)) return "reserved";
   return null;
+}
+
+export const MANAGED_REPO_SLUG_MAX = 100;
+export type ManagedRepoSlugProblem = "empty" | "too_long" | "invalid_chars" | "bad_format" | "reserved";
+
+/** Why a managed repository's public slug cannot be stored, or null when it can. */
+export function managedRepoSlugProblem(slug: string): ManagedRepoSlugProblem | null {
+  if (!slug) return "empty";
+  if (slug.length > MANAGED_REPO_SLUG_MAX) return "too_long";
+  if (slug !== slug.toLowerCase() || !/^[a-z0-9._-]+$/.test(slug)) return "invalid_chars";
+  if (!/^[a-z0-9][a-z0-9._-]{0,99}$/.test(slug) || slug.includes("..") || slug.endsWith(".git")) return "bad_format";
+  if (RESERVED_WORKSPACE_SECTIONS.has(slug)) return "reserved";
+  return null;
+}
+
+export function isManagedRepoSlug(value: string): boolean {
+  return managedRepoSlugProblem(value) === null;
 }
 
 /** Dashboard of a workspace. */
