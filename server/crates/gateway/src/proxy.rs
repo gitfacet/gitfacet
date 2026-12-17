@@ -649,7 +649,7 @@ where
             let stale = replays
                 .entries()
                 .into_iter()
-                .filter(|(_, seen)| now.saturating_duration_since(*seen) > Duration::from_secs(60))
+                .filter(|(_, seen)| now.saturating_duration_since(*seen) > Duration::from_secs(120))
                 .map(|(key, _)| key)
                 .collect::<Vec<_>>();
             for key in stale {

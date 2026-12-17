@@ -567,29 +567,37 @@ impl FacetEngine {
                     .remove(&key)
             });
         let (disk_result, busy) = if let Some((main, facets)) = pair {
-            let busy = {
+            let outcome = {
                 let fetch = main.fetch_lock.try_lock();
                 let push = main.push_lock.try_lock();
                 let writer = facets.writer_lock.try_lock();
                 match (fetch, push, writer) {
                     (Ok(_fetch), Ok(_push), Ok(_writer)) => {
                         let _eviction = main.eviction_lock.lock().expect("eviction lock poisoned");
-                        main.active_readers() != 0
+                        if main.active_readers() != 0 {
+                            None
+                        } else {
+                            Some(
+                                layout::safe_repository_root(
+                                    &self.config.cache_root,
+                                    tenant_id,
+                                    repository,
+                                )
+                                .and_then(|root| remove_repository_tree(&root)),
+                            )
+                        }
                     }
-                    _ => true,
+                    _ => None,
                 }
             };
-            if busy {
+            if let Some(res) = outcome {
+                (res, false)
+            } else {
                 self.pending_evictions
                     .lock()
                     .expect("pending eviction map poisoned")
                     .insert(key.clone(), (main, facets));
                 (Err(EngineError::Busy), true)
-            } else {
-                let res =
-                    layout::safe_repository_root(&self.config.cache_root, tenant_id, repository)
-                        .and_then(|root| remove_repository_tree(&root));
-                (res, false)
             }
         } else {
             let res = layout::safe_repository_root(&self.config.cache_root, tenant_id, repository)
