@@ -14,3 +14,4 @@ export function requireEnv(name: string): string {
 export const githubApiUrl = () => process.env.GITHUB_API_URL || "https://api.github.com";
 export const githubWebUrl = () => process.env.GITHUB_WEB_URL || "https://github.com";
 export const gatewayUrl = () => (process.env.GITACL_PUBLIC_URL || "https://git.gitfacet.com").replace(/\/+$/, "");
+export const appUrl = () => (process.env.APP_URL || "https://gitfacet.com").replace(/\/+$/, "");

@@ -1,25 +1,25 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { requireSession } from "@/lib/server/session";
-import { ArrowRight, PartyPopper, Users } from "lucide-react";
+import { ArrowRight, FolderGit2, PartyPopper, Users } from "lucide-react";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
-import { CopyCommand } from "@/components/dashboard/copy-command";
 import { flashFrom } from "@/components/dashboard/dashboard-view";
+import { ConnectRepo } from "@/components/onboarding/connect-repo";
 import { Stepper } from "@/components/onboarding/stepper";
 import { CreateWorkspace } from "@/components/workspace/create-workspace";
 import { InviteForm } from "@/components/team/invite-form";
 import { TeamList } from "@/components/team/team-list";
 import { ProvisionWorkspace } from "@/components/onboarding/provision-workspace";
-import { repoCommandsFor } from "@/lib/commands";
-import { isManagedRepoSlug, managedRepoName } from "@/lib/workspace-paths";
+import { repoConnectPlan } from "@/lib/commands";
+import { isManagedRepoSlug, managedRepoPath, replicaPath } from "@/lib/workspace-paths";
 import { DEFAULT_MANAGED_REPO_SLUG } from "@/lib/managed-provisioning";
 import { onboarding } from "@/lib/onboarding";
 import { loadOrgView, type OrgView } from "@/lib/org";
 import type { Team } from "@/lib/team";
 import { getOrg, listUserOrgIds, teamClient } from "@/lib/server/session";
 import { canCreateWorkspace } from "@/lib/server/admin";
-import { gatewayUrl } from "@/lib/server/env";
+import { appUrl, gatewayUrl } from "@/lib/server/env";
 import { store } from "@/lib/server/store";
 
 export const dynamic = "force-dynamic";
@@ -86,6 +86,7 @@ export default async function OnboardingPage({ searchParams }: { searchParams: P
           fallback={enabled[0]}
           workspace={view.workspace?.slug ?? null}
           gateway={gatewayUrl()}
+          appOrigin={appUrl()}
           invited={team.invitations.length}
         />
       )}
@@ -155,19 +156,48 @@ function TeamStep({ team, me }: { team: Team; me: string }) {
   );
 }
 
-function DoneStep({ managed, requestedRepo, fallback, workspace, gateway, invited }: { managed?: OrgView["managedRepos"][number]; requestedRepo?: string; fallback?: OrgView["installations"][number]["repos"][number]; workspace: string | null; gateway: string; invited: number }) {
+function DoneStep({
+  managed,
+  requestedRepo,
+  fallback,
+  workspace,
+  gateway,
+  appOrigin,
+  invited,
+}: {
+  managed?: OrgView["managedRepos"][number];
+  requestedRepo?: string;
+  fallback?: OrgView["installations"][number]["repos"][number];
+  workspace: string | null;
+  gateway: string;
+  appOrigin: string;
+  invited: number;
+}) {
   const ready = managed ? managed.provisioningState === "ready" && managed.enabled : !!fallback?.enabled;
   const first = managed ?? fallback;
+  const plan = first && workspace && ready ? repoConnectPlan({ gateway, workspaceSlug: workspace, repo: first, appOrigin }) : null;
+  const repoHref = first && workspace ? (managed ? managedRepoPath(workspace, managed.repoSlug) : replicaPath(workspace, fallback!.githubRepo)) : null;
   return (
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
           <PartyPopper className="size-5" />
-          Your workspace is ready
+          Connect your repository
         </CardTitle>
         <CardDescription>
-          {first ? "Your repository is available" : "Your workspace is ready"}
-          {invited > 0 && `, ${invited} invitation${invited === 1 ? "" : "s"} pending`}. Here&apos;s how to clone a filtered view:
+          {plan ? (
+            <>
+              Repository <span className="font-mono text-foreground">{plan.repoName}</span> is ready
+              {invited > 0 && ` (${invited} invitation${invited === 1 ? "" : "s"} pending)`}. Install the{" "}
+              <code className="font-mono">gfct</code> CLI and sign in so standard Git commands work — manually in your terminal, or by
+              giving the setup prompt to your AI coding agent.
+            </>
+          ) : (
+            <>
+              {first ? "Your repository is being prepared" : "Your workspace is ready"}
+              {invited > 0 && `, ${invited} invitation${invited === 1 ? "" : "s"} pending`}.
+            </>
+          )}
         </CardDescription>
       </CardHeader>
       {!ready && workspace && (
@@ -180,15 +210,18 @@ function DoneStep({ managed, requestedRepo, fallback, workspace, gateway, invite
           />
         </CardContent>
       )}
-      {first && workspace && ready && (
-        <CardContent className="space-y-2">
-          <p className="font-mono text-sm font-medium">{managed ? managedRepoName(workspace, managed.repoSlug) : fallback!.githubRepo}</p>
-          {repoCommandsFor(gateway, workspace, managed ?? fallback!).map((c) => (
-            <CopyCommand key={c} command={c} />
-          ))}
+      {plan && (
+        <CardContent>
+          <ConnectRepo plan={plan} />
         </CardContent>
       )}
       <CardFooter className="flex flex-wrap justify-end gap-2">
+        {plan && repoHref && (
+          <Link href={repoHref} className={buttonVariants({ variant: "outline", size: "lg" })}>
+            <FolderGit2 />
+            Open repository
+          </Link>
+        )}
         <Link href="/team" className={buttonVariants({ variant: "outline", size: "lg" })}>
           <Users />
           Manage team

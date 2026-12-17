@@ -11,7 +11,7 @@ export type Step = { id: StepId; label: string; status: "done" | "current" | "up
 export const STEPS: { id: StepId; label: string }[] = [
   { id: "workspace", label: "Workspace" },
   { id: "team", label: "Team" },
-  { id: "done", label: "Done" },
+  { id: "done", label: "Connect" },
 ];
 
 function complete(id: StepId, facts: OnboardingFacts): boolean {

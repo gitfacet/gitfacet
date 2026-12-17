@@ -348,6 +348,8 @@ function SecretBox({ clientId, secret, name, gateway, cloneUrl, onClose }: { cli
       </p>
       <textarea readOnly value={secret} rows={2} className="w-full resize-none rounded-lg border bg-muted/40 p-2 font-mono text-xs" onFocus={(e) => e.currentTarget.select()} />
       <pre className="overflow-x-auto rounded-lg bg-muted/40 p-2 text-xs">{`# In CI: GITFACET_CLIENT_SECRET comes from the CI's secret store
+curl -fsSL https://gitfacet.com/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
 export GITFACET_CLIENT_ID=${clientId}
 gfct auth login --url ${gateway}
 git clone ${cloneUrl}`}</pre>

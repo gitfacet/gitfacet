@@ -1,0 +1,371 @@
+# Build cross-platform release archives for the `gfct` CLI and publish them (plus the Homebrew
+# formula `Formula/gfct.rb`) to the public tap repository `gitfacet/homebrew-tap`.
+#
+# Security model (mirrors cd-dist.yml / cd-public-pr.yml):
+# - `version`, `build`, and `package` are read-only (persist-credentials: false) and hold no
+#   external write tokens. `package` produces a verified bundle + SHA256 digest.
+# - `publish` runs in the protected `cli-release` environment with `permissions: {}` and executes no
+#   repository scripts: it verifies the bundle SHA256 and archive contents, then pushes the GitHub
+#   Release assets and `Formula/gfct.rb` to `gitfacet/homebrew-tap` using `HOMEBREW_TAP_TOKEN`.
+name: release-cli
+
+on:
+  push:
+    tags:
+      - "cli-v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version (X.Y.Z); leave empty to read cli/Cargo.toml"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-cli
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.99.0"
+  TAP_REPO: gitfacet/homebrew-tap
+
+jobs:
+  version:
+    name: resolve version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate release version against cli/Cargo.toml
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >>"$GITHUB_OUTPUT"
+          import os
+          import re
+          import sys
+          import tomllib
+
+          with open("cli/Cargo.toml", "rb") as f:
+              cargo_version = tomllib.load(f)["package"]["version"]
+
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", cargo_version):
+              sys.exit(f"cli/Cargo.toml version must be X.Y.Z, got {cargo_version!r}")
+
+          event_name = os.environ["EVENT_NAME"]
+          git_ref = os.environ["GIT_REF"]
+          input_version = os.environ.get("INPUT_VERSION", "").strip()
+
+          if event_name == "push":
+              expected_ref = f"refs/tags/cli-v{cargo_version}"
+              if git_ref != expected_ref:
+                  sys.exit(f"tag ref {git_ref!r} does not match cli/Cargo.toml ({expected_ref!r})")
+          elif event_name == "workflow_dispatch":
+              if git_ref != "refs/heads/main":
+                  sys.exit(f"workflow_dispatch must run on refs/heads/main, got {git_ref!r}")
+              if input_version and input_version != cargo_version:
+                  sys.exit(f"input version {input_version!r} does not match cli/Cargo.toml ({cargo_version!r})")
+          else:
+              sys.exit(f"unsupported trigger event: {event_name!r}")
+
+          print(f"version={cargo_version}")
+          print(f"tag=v{cargo_version}")
+          PY
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: [version]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            native: "true"
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            native: "false"
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            native: "true"
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            native: "false"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux cross-compilation toolchain
+        if: runner.os == 'Linux'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          case "$TARGET" in
+            x86_64-unknown-linux-musl)
+              sudo apt-get install -y --no-install-recommends musl-tools
+              ;;
+            aarch64-unknown-linux-gnu)
+              sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+              ;;
+            *)
+              echo "::error::unexpected Linux target: $TARGET" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Build gfct release binary
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.version.outputs.version }}
+          NATIVE: ${{ matrix.native }}
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          set -euo pipefail
+          case "$TARGET" in
+            x86_64-unknown-linux-musl)
+              export CC_x86_64_unknown_linux_musl=musl-gcc
+              ;;
+            aarch64-unknown-linux-gnu)
+              export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+              export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
+              export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+              ;;
+          esac
+
+          cargo build --manifest-path cli/Cargo.toml --release --locked --target "$TARGET"
+          bin="cli/target/${TARGET}/release/gfct"
+          test -x "$bin"
+          if [ "$NATIVE" = "true" ]; then
+            out=$("$bin" --version)
+            printf '%s\n' "$out"
+            case "$out" in
+              "gfct $VERSION"*) ;;
+              *)
+                echo "::error::unexpected --version output: $out (expected gfct $VERSION)" >&2
+                exit 1
+                ;;
+            esac
+          fi
+
+      - name: Package archive and checksum
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/stage"
+          out="$RUNNER_TEMP/out"
+          rm -rf "$stage" "$out"
+          mkdir -p "$stage" "$out"
+
+          cp "cli/target/${TARGET}/release/gfct" "$stage/gfct"
+          chmod 755 "$stage/gfct"
+          cp cli/README.md "$stage/README.md"
+          cp dist/public-repo/LICENSE "$stage/LICENSE"
+
+          archive="gfct-v${VERSION}-${TARGET}.tar.gz"
+          tar -C "$stage" -czf "$out/$archive" gfct README.md LICENSE
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd "$out" && sha256sum "$archive" >"${archive}.sha256")
+          else
+            digest=$(shasum -a 256 "$out/$archive" | awk '{print $1}')
+            printf '%s  %s\n' "$digest" "$archive" >"$out/${archive}.sha256"
+          fi
+
+      - name: Upload target artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/out/*.tar.gz
+            ${{ runner.temp }}/out/*.tar.gz.sha256
+          retention-days: 7
+          if-no-files-found: error
+
+  package:
+    name: verify checksums and render formula
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      bundle_sha256: ${{ steps.pack.outputs.bundle_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download target artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cli-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/artifacts
+
+      - name: Verify archives and render Homebrew formula
+        id: pack
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          artifacts="$RUNNER_TEMP/artifacts"
+          stage="$RUNNER_TEMP/release-stage"
+          rm -rf "$stage"
+          mkdir -p "$stage/Formula"
+
+          (
+            cd "$artifacts"
+            for sumfile in *.tar.gz.sha256; do
+              sha256sum --strict --quiet -c "$sumfile"
+            done
+            LC_ALL=C sha256sum gfct-v"${VERSION}"-*.tar.gz | LC_ALL=C sort -k2 >"$stage/SHA256SUMS"
+          )
+
+          cp "$artifacts"/gfct-v"${VERSION}"-*.tar.gz "$stage/"
+          python3 scripts/cli-release/render-formula.py \
+            --version "$VERSION" \
+            --checksums "$stage/SHA256SUMS" \
+            --repo "$TAP_REPO" \
+            --output "$stage/Formula/gfct.rb"
+
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c "$stage/Formula/gfct.rb"
+          fi
+
+          bundle="$RUNNER_TEMP/cli-release-bundle.tar"
+          tar -C "$stage" -cf "$bundle" .
+          bundle_sha256=$(sha256sum "$bundle" | awk '{print $1}')
+          echo "bundle_sha256=$bundle_sha256" >>"$GITHUB_OUTPUT"
+
+      - name: Upload release bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-release-bundle
+          path: ${{ runner.temp }}/cli-release-bundle.tar
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: publish release and Homebrew formula
+    needs: [version, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: cli-release
+    permissions: {}
+    steps:
+      - name: Check tap publishing token
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::HOMEBREW_TAP_TOKEN secret is not set in the cli-release environment (create a fine-grained PAT scoped to $TAP_REPO with Contents: Read and write)." >&2
+            exit 1
+          fi
+
+      - name: Download release bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cli-release-bundle
+          path: ${{ runner.temp }}/bundle
+
+      - name: Verify bundle and publish to homebrew-tap
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          BUNDLE_SHA256: ${{ needs.package.outputs.bundle_sha256 }}
+          VERSION: ${{ needs.version.outputs.version }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/bundle/cli-release-bundle.tar"
+          printf '%s  %s\n' "$BUNDLE_SHA256" "$bundle" | sha256sum --strict --quiet -c -
+
+          if tar -tvf "$bundle" | grep -Ev '^[-d]' | grep -q .; then
+            echo "::error::release bundle contains non-regular files or non-directories" >&2
+            exit 1
+          fi
+          if tar -tf "$bundle" | grep -Eq '(^|/)\.\.(/|$)|^/'; then
+            echo "::error::release bundle contains unsafe archive paths" >&2
+            exit 1
+          fi
+
+          release_dir="$RUNNER_TEMP/release"
+          rm -rf "$release_dir"
+          mkdir -p "$release_dir"
+          tar -xf "$bundle" -C "$release_dir" --no-same-owner
+
+          (cd "$release_dir" && sha256sum --strict --quiet -c SHA256SUMS)
+
+          assets=(
+            "$release_dir/gfct-v${VERSION}-aarch64-apple-darwin.tar.gz"
+            "$release_dir/gfct-v${VERSION}-x86_64-apple-darwin.tar.gz"
+            "$release_dir/gfct-v${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            "$release_dir/gfct-v${VERSION}-aarch64-unknown-linux-gnu.tar.gz"
+            "$release_dir/SHA256SUMS"
+          )
+
+          if gh release view "$TAG" --repo "$TAP_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$TAP_REPO" --clobber "${assets[@]}"
+          else
+            notes=$(printf '%s\n\n%s\n- `%s`\n- `%s`\n' \
+              "Prebuilt binaries for GitFacet CLI (\`gfct\`) ${TAG}." \
+              "Install:" \
+              "brew install gitfacet/tap/gfct" \
+              "curl -fsSL https://gitfacet.com/install.sh | sh")
+            gh release create "$TAG" --repo "$TAP_REPO" --title "gfct $TAG" --notes "$notes" "${assets[@]}"
+          fi
+
+          # Token passed to git via this step's environment only, never written to disk or remote URL.
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+          export GIT_TERMINAL_PROMPT=0
+
+          tap_dir="$RUNNER_TEMP/tap"
+          rm -rf "$tap_dir"
+          git clone --depth 1 "https://github.com/${TAP_REPO}.git" "$tap_dir"
+          mkdir -p "$tap_dir/Formula"
+          cp "$release_dir/Formula/gfct.rb" "$tap_dir/Formula/gfct.rb"
+
+          cd "$tap_dir"
+          git add Formula/gfct.rb
+          if git diff --cached --quiet; then
+            echo "::notice::Formula/gfct.rb is already up to date for $TAG"
+          else
+            git -c user.name="github-actions[bot]" \
+                -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+                commit -q --no-verify -m "chore(formula): release gfct ${TAG}"
+            git push -q origin HEAD:main
+          fi
+          echo "Published gfct ${TAG} to ${TAP_REPO}" >>"$GITHUB_STEP_SUMMARY"

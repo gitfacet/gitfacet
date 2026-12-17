@@ -37,7 +37,7 @@ git (alice) ──HTTPS──▶ git-acl gateway ──address pinned @H + filte
 ## Signing in with `gfct`
 
 ```bash
-cargo install --path cli
+brew install gitfacet/tap/gfct                # or: curl -fsSL https://gitfacet.com/install.sh | sh
 gfct auth login --url https://git.acme.test
 git clone https://git.acme.test/acme/company-brain.git
 ```

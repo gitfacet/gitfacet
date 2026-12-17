@@ -15,6 +15,7 @@ import { join, relative, sep } from "node:path";
 const PUBLIC: { path: string; reason: string }[] = [
   { path: "/_next/static/chunks/app.js", reason: "Next.js build assets: immutable, named after their content, the same for everyone" },
   { path: "/llms.txt", reason: "fixed guide for AI assistants (lib/docs/llm-guide), built at compile time, no repository content" },
+  { path: "/install.sh", reason: "fixed POSIX installer script for gfct (lib/install-script), built at compile time, no repository content" },
 ];
 
 const web = join(import.meta.dirname, "..");
@@ -108,7 +109,7 @@ test("the public list and next.config.ts agree", () => {
     assert.ok(p.reason.length > 10, `${p.path}: give a reason`);
   }
   // Everything else, including paths no route defines yet, is private and no-store.
-  for (const path of ["/", "/home", "/new-route", "/export.csv", "/acme/gh/o/r/read/a.csv", "/api/new", "/_next/image", "/logos/ditto.svg", "/logos/other.svg", "/llms.txt.bak"]) {
+  for (const path of ["/", "/home", "/new-route", "/export.csv", "/acme/gh/o/r/read/a.csv", "/api/new", "/_next/image", "/logos/ditto.svg", "/logos/other.svg", "/llms.txt.bak", "/install.sh.bak"]) {
     const c = configured(path);
     assert.ok(c && unshareable(c.value), `${path}: ${c?.value ?? "no Cache-Control"}`);
   }
