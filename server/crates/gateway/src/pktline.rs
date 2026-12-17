@@ -1,9 +1,9 @@
 //! Git packet lines ("pkt-line"): parsing, writing, rewriting ref advertisements,
 //! and reading `want` lines from upload-pack requests.
 //!
-//! The gateway always speaks protocol v0 with josh: it never forwards the `Git-Protocol`
-//! header, and josh `r26.08.28` replies in v0 anyway. A v2 client (git's default) then
-//! falls back to v0. Any josh response that is not a v0 advertisement is refused (fail closed),
+//! The gateway always speaks protocol v0 with native upload-pack and never forwards the
+//! `Git-Protocol` header. A v2 client (Git's default) then falls back to v0. Any response that is
+//! not a v0 advertisement is refused (fail closed),
 //! never relayed verbatim.
 
 use std::io::Read;
@@ -24,9 +24,9 @@ pub enum Pkt<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PktError {
     Malformed(&'static str),
-    /// Josh returned a v2 advertisement: never relayed.
+    /// Upload-pack returned a v2 advertisement: never relayed.
     NotV0,
-    /// Josh advertises a capability that allows requesting unadvertised objects: unhardened josh.
+    /// Upload-pack advertises a capability that allows requesting unadvertised objects.
     NotHardened(String),
     TooLarge,
     Encoding(String),
@@ -36,10 +36,10 @@ impl std::fmt::Display for PktError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PktError::Malformed(m) => write!(f, "malformed pkt-line: {m}"),
-            PktError::NotV0 => write!(f, "josh advertised protocol v2, expected v0"),
+            PktError::NotV0 => write!(f, "upload-pack advertised protocol v2, expected v0"),
             PktError::NotHardened(c) => write!(
                 f,
-                "unhardened josh-proxy: advertises \"{c}\" (uploadpack.allowAnySHA1InWant, \
+                "unhardened upload-pack: advertises \"{c}\" (uploadpack.allowAnySHA1InWant, \
                  allowReachableSHA1InWant, and allowTipSHA1InWant must be false)"
             ),
             PktError::TooLarge => write!(f, "body too large"),
@@ -89,7 +89,7 @@ pub fn push_flush(out: &mut Vec<u8>) {
     out.extend_from_slice(b"0000");
 }
 
-/// Capabilities indicating an unhardened josh: git advertises them whenever any of the three
+/// Capabilities indicating an unhardened upload-pack: Git advertises them whenever any of the three
 /// `uploadpack.*SHA1InWant` settings is true (`allowAnySHA1InWant` enables both).
 const UNSAFE_CAPS: &[&str] = &["allow-tip-sha1-in-want", "allow-reachable-sha1-in-want"];
 
@@ -170,11 +170,11 @@ pub fn build_upload_advertisement(
     out
 }
 
-/// Rewrites the v0 advertisement of the pinned URL `…@<head><filter>.git`: josh advertises
-/// `HEAD` and `refs/heads/_<head>`; the client receives only `HEAD` (symref to
+/// Rewrites a legacy v0 advertisement. The native engine builds advertisements directly, while
+/// this parser remains available for compatibility tests. The client receives only `HEAD` (symref to
 /// `refs/heads/<branch>`) and `refs/heads/<branch>`, with the view commit SHA.
 /// All other refs are stripped. Fails closed on v2 advertisements, malformed packets,
-/// or unhardened josh capabilities.
+/// or unsafe upload-pack capabilities.
 pub fn rewrite_advertisement(
     input: &[u8],
     head: &str,
@@ -293,6 +293,9 @@ pub fn parse_upload_request(body: &[u8]) -> Result<UploadRequest, PktError> {
                 .and_then(|s| std::str::from_utf8(s).ok())
                 .filter(|s| is_hex40(s))
                 .ok_or(PktError::Malformed("want line"))?;
+            if !matches!(rest.get(40), None | Some(b'\n' | b' ')) {
+                return Err(PktError::Malformed("want line"));
+            }
             let id = id.to_ascii_lowercase();
             if !wants.contains(&id) {
                 wants.push(id);
@@ -331,7 +334,7 @@ pub fn decode_body(body: &[u8], encoding: Option<&str>, limit: usize) -> Result<
 // ---- Push (receive-pack).
 
 /// Capabilities advertised for push. Neither `push-options`, `atomic`, nor `push-cert`:
-/// the gateway never forwards push options to josh.
+/// the gateway never forwards push options to an upstream.
 pub const RECEIVE_CAPS: &str =
     "report-status delete-refs side-band-64k quiet ofs-delta agent=git-acl";
 
@@ -594,8 +597,8 @@ mod tests {
         out
     }
 
-    /// Real v0 advertisement from hardened josh r26.08.28 on `…@<H><filter>.git`.
-    fn josh_pinned(extra_caps: &str, extra_refs: &[&str]) -> Vec<u8> {
+    /// Real v0 advertisement from a hardened upload-pack.
+    fn native_pinned(extra_caps: &str, extra_refs: &[&str]) -> Vec<u8> {
         let first = format!("{V} HEAD\0{CAPS}{extra_caps} symref=HEAD:refs/heads/_{H}\n");
         let pinned = format!("{V} refs/heads/_{H}\n");
         let mut lines = vec![
@@ -638,7 +641,7 @@ mod tests {
     fn advertisement_v0_only_branch_under_its_name() {
         let tag = format!("{H} refs/tags/v1\n");
         let other = format!("{V} refs/heads/brouillon\n");
-        let a = rewrite_advertisement(&josh_pinned("", &[&tag, &other]), H, "main").unwrap();
+        let a = rewrite_advertisement(&native_pinned("", &[&tag, &other]), H, "main").unwrap();
         assert_eq!(a.tip.as_deref(), Some(V));
         let lines = refs_of(&a.body);
         assert_eq!(lines.len(), 3);
@@ -743,9 +746,9 @@ mod tests {
     }
 
     #[test]
-    fn advertisement_refuses_unhardened_josh() {
+    fn advertisement_refuses_unhardened_upload_pack() {
         for cap in ["allow-tip-sha1-in-want", "allow-reachable-sha1-in-want"] {
-            let err = rewrite_advertisement(&josh_pinned(&format!(" {cap}"), &[]), H, "main")
+            let err = rewrite_advertisement(&native_pinned(&format!(" {cap}"), &[]), H, "main")
                 .unwrap_err();
             assert_eq!(err, PktError::NotHardened(cap.to_string()));
         }
@@ -767,7 +770,7 @@ mod tests {
             rewrite_advertisement(&v2_bare, H, "main"),
             Err(PktError::NotV0)
         );
-        let mut truncated = josh_pinned("", &[]);
+        let mut truncated = native_pinned("", &[]);
         truncated.truncate(truncated.len() - 4);
         assert!(rewrite_advertisement(&truncated, H, "main").is_err());
         assert!(rewrite_advertisement(b"not pkt", H, "main").is_err());

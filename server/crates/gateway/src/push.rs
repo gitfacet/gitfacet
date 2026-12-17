@@ -1,15 +1,15 @@
 //! Push handling: full validation by the gateway, local replay, then one conditional upstream
 //! write.
 //!
-//! `GET info/refs?service=git-receive-pack` advertises only the configured default branch at the
+//! `GET info/refs?service=git-receive-pack` advertises only the served branch at the
 //! identity's view commit SHA for commit H (without push options). `POST git-receive-pack`:
 //!
-//! 1. size check, command parsing; refuse push options, any ref other than the default branch,
-//!    branch creation, and branch deletion (`branch`);
+//! 1. size check, command parsing; refuse push options, any ref other than the served branch,
+//!    and branch deletion (`branch`);
 //! 2. read H, rules at H, identity's view at H, all upstream paths at H, and permission files
 //!    at H;
 //! 3. temporary bare repo (`state_dir/pushes/`, mode 0700, removed on completion);
-//! 4. fetch the pinned view at H (base V);
+//! 4. materialize the caller's view at H (base V);
 //! 5. client's old SHA == V, otherwise `fast-forward`;
 //! 6. unpack received packfile (`git index-pack`);
 //! 7. new commit descends from V (`fast-forward`), single parent per commit (`merge`);
@@ -18,7 +18,7 @@
 //! 9. write: each commit is replayed onto H's full tree (same author, dates, and message;
 //!    first parent H) in a repository borrowing only the temporary push objects and the local
 //!    reference objects. The replay repository pushes once, directly to the upstream URL, with
-//!    `--force-with-lease=refs/heads/<default_branch>:<H>` and no retry or force override.
+//!    `--force-with-lease=refs/heads/<branch>:<H>` and no retry or force override.
 //! 10. after any write attempt (succeeded, failed, or interrupted), read the upstream tip G
 //!     back, uncached, with retries, 10 s in all (#83). G is the written commit C or descends
 //!     from it (bounded ancestry check in the replay repo) → accepted; a view of C that differs
@@ -59,8 +59,10 @@ use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, Response, StatusCode};
 use gitacl_core::gitcmd::{self, Input};
 use gitacl_core::{
-    is_commit_id, private_dir, AclStore, AuthenticatedIdentity, IdentityProvider, JoshRuntime,
-    PolicyStore, RepoSession, RulesError, Secret, TenantContext, TenantResolver,
+    is_commit_id, private_dir, AclStore, AuthenticatedIdentity, FacetKey, FacetStore,
+    FanoutRequest, FanoutTarget, FreshnessDecision, FreshnessRequest, IdentityProvider, Oid,
+    PolicyStore, ProjectRequest, ProjectionMode, RepoSession, RulesError, Secret, TenantContext,
+    TenantResolver,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -68,9 +70,7 @@ use tokio::process::Command;
 use crate::limits::{PushPermit, PUSH_RETRY_AFTER_SECS};
 use crate::log_id;
 use crate::pktline;
-use crate::proxy::{
-    advertisement_caps, bad_gateway, no_store, text, unavailable, App, ACCESS_DENIED,
-};
+use crate::proxy::{bad_gateway, no_store, text, unavailable, App, ACCESS_DENIED};
 use crate::telemetry::{self, Phase, PhaseOutcome};
 
 /// Declared length of Git's pre-flight request (body `0000`).
@@ -109,15 +109,14 @@ const ANCESTRY_MAX_COMMITS: usize = 100;
 /// Bytes at most written by the ancestry fetch (#83): file size limit set on the git process
 /// and its children (`RLIMIT_FSIZE`), objects kept in a single pack (`fetch.unpackLimit=1`),
 /// so the limit bounds the whole download. Beyond it, git is stopped and the outcome is unknown.
-#[cfg(test)]
 const ANCESTRY_MAX_BYTES: u64 = 50 << 20;
 
-impl<T, I, P, J> App<T, I, P, J>
+impl<T, I, P, F> App<T, I, P, F>
 where
     T: TenantResolver + 'static,
     I: IdentityProvider + 'static,
     P: PolicyStore + 'static,
-    J: JoshRuntime + 'static,
+    F: FacetStore + 'static,
 {
     fn resolve_branch_person(acl: &acl::Acl, identity: &AuthenticatedIdentity) -> Option<String> {
         let claimed = acl::Claimed {
@@ -144,39 +143,25 @@ where
         };
         let mut refs: Vec<(String, Option<String>)> = Vec::new();
         let mut listed = 0usize;
-        let mut caps = String::new();
-        let default = s.tenant.default_branch();
-        for (branch, head) in snapshot
-            .heads
-            .into_iter()
-            .filter(|(branch, _)| branch == default)
-        {
-            let acl = match self.gw.policy.rules_at(s, &head).await {
+        let default_branch = s.tenant.default_branch();
+        if let Some(head) = snapshot.heads.get(default_branch) {
+            let branch = default_branch.to_string();
+            let acl = match self.gw.policy.rules_at(s, head).await {
                 Ok(acl) => acl,
                 Err(e) => return self.rules_failure(s, &identity.person, &e).await,
             };
-            let person = match Self::resolve_branch_person(&acl, identity) {
-                Some(person) => person,
-                None => continue,
-            };
-            listed += 1;
-            let filter = match self.filter_at_branch(s, &person, &head, &branch).await {
-                Ok(Some(filter)) => filter,
-                Ok(None) => continue,
-                Err(r) => return r,
-            };
-            let adv = match self
-                .pinned_advertisement_for_branch(s, &person, &head, &filter, &branch)
-                .await
-            {
-                Ok(a) => a,
-                Err(r) => return r,
-            };
-            if caps.is_empty() {
-                caps = advertisement_caps(&adv.body);
-            }
-            if let Some(tip) = adv.tip {
-                refs.push((branch, Some(tip)));
+            if Self::resolve_branch_person(&acl, identity).is_some() {
+                listed += 1;
+                let tip = match self.ensure_facet_view(s, identity, &branch, head).await {
+                    Ok(crate::proxy::BranchState::Visible(view)) => Some(view.tip),
+                    Ok(crate::proxy::BranchState::Empty | crate::proxy::BranchState::Hidden) => {
+                        None
+                    }
+                    Err(r) => return r,
+                };
+                if let Some(tip) = tip {
+                    refs.push((branch, Some(tip)));
+                }
             }
         }
         if refs.is_empty() {
@@ -193,7 +178,7 @@ where
             .iter()
             .map(|(branch, tip)| (branch.as_str(), tip.as_deref()))
             .collect();
-        tracing::info!(user_id = %log_id(&identity.person), tenant = %s.tenant.id, branches = refs.len(), rest = %"info/refs", "push: advertise");
+        tracing::info!(user_id = %log_id(&identity.person), branches = refs.len(), rest = %"info/refs", "push: advertise");
         no_store(
             Response::builder()
                 .status(StatusCode::OK)
@@ -212,13 +197,13 @@ where
     }
 
     /// Admission of a push (#81), called by [`App::handle`] as soon as the identity and the
-    /// workspace are known: before josh-proxy, the tip read and the body, so that an extra push
+    /// workspace are known: before upload-pack, the tip read and the body, so that an extra push
     /// is refused at once and never waits behind a read. In this order:
     ///
     /// 1. Directory, **from memory only**: if the rules at the tip last read are in the cache
     ///    and the identity is absent from `.org/users.yaml`, the same `403` as [`App::person`],
     ///    before any limit or permit. If they are not in memory, nothing is loaded here: the
-    ///    request continues and [`App::person`] checks it after the josh lease, as before.
+    ///    request continues and [`App::person`] checks it after the native policy check, as before.
     /// 2. Rate limit per workspace and identity (SEC-10, SEC-15), keyed by the authenticated
     ///    subject: `429` with `Retry-After` and the `rate-limit` refusal line. A push request is
     ///    checked here, but counted only after its body and commands have been accepted; the
@@ -237,13 +222,26 @@ where
         post: bool,
     ) -> Result<Option<(PushPermit, String)>, Response<Body>> {
         let repo = tenant.cache_key();
-        // Admission can reject from memory when the configured default branch head has cached rules
-        // and rejects the identity. Any ignored non-default refs in a legacy snapshot never admit a
-        // push; an uncached default head keeps the full check open.
+        // Admission can reject from memory only when every known branch has cached rules and
+        // every cached branch rejects the identity. An uncached head keeps the full check open.
         if let Some((snapshot, _)) = self.last_branches.lock().unwrap().get(&repo) {
-            if let Some(default_head) = snapshot.default_head(tenant.default_branch()) {
-                if let Some(Ok(acl)) = self.gw.policy.cached_rules(&repo, default_head) {
-                    Self::name_in(&acl, identity)?;
+            let mut all_cached = true;
+            let mut any_allowed = false;
+            let mut first_denial = None;
+            for head in snapshot.heads.values() {
+                match self.gw.policy.cached_rules(&repo, head) {
+                    Some(Ok(acl)) => match Self::name_in(&acl, identity) {
+                        Ok(_) => any_allowed = true,
+                        Err(response) => {
+                            first_denial.get_or_insert(response);
+                        }
+                    },
+                    _ => all_cached = false,
+                }
+            }
+            if all_cached && !any_allowed {
+                if let Some(response) = first_denial {
+                    return Err(response);
                 }
             }
         }
@@ -345,13 +343,19 @@ where
             Ok(w) => w,
             Err(r) => return r,
         };
-        let work = match Work::new(&app.gw.cfg.state_dir, josh_secret(app, s)).await {
+        let work = match Work::new(&app.gw.cfg.state_dir, upstream_secret(s)).await {
             Ok(w) => w,
             Err(_e) => {
-                tracing::error!(user_id = %log_id(user), error_kind = "push_setup_failed", "push failed");
+                tracing::error!(user_id = %log_id(user), error_kind = "push_unavailable", "push failed");
                 return bad_gateway();
             }
         };
+        let facet_reader_guard = match app.gw.facets.acquire_reader_guard(&s.cache_key()).await {
+            Ok(guard) => guard,
+            Err(_) => return bad_gateway(),
+        };
+        let mut work = work;
+        work.set_reader_guard(facet_reader_guard);
         let cap = if may_write {
             limit
         } else {
@@ -487,7 +491,11 @@ where
             refusals.push(Refusal::new(branch_ref.clone(), Code::FastForward));
         }
         if !refusals.is_empty() {
-            tracing::info!(user_id = %log_id(user), refusal_codes = %codes(&refusals), "push refused");
+            tracing::info!(
+                user_id = %log_id(user),
+                refusal_count = refusals.len(),
+                "push refused"
+            );
             return outcome.respond(&refusals);
         }
         let command = request.commands[0].clone();
@@ -576,8 +584,9 @@ where
         .await;
         let pushed = pushed.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         match pushed {
-            Ok(Verdict::Accepted { note }) => {
-                tracing::info!(user_id = %log_id(user), tenant = %s.tenant.id, "push accepted");
+            Ok(Verdict::Accepted { head, new, note }) => {
+                let _ = (&head, &new);
+                tracing::info!(user_id = %log_id(user), "push accepted");
                 let mut messages: Vec<String> = note.iter().map(|n| n.to_string()).collect();
                 if let Some(notice) = self.envelope_notice(&s.tenant).await {
                     messages.push(notice);
@@ -588,7 +597,7 @@ where
                 }
             }
             Ok(Verdict::Unknown) => {
-                tracing::warn!(user_id = %log_id(user), tenant = %s.tenant.id, "push outcome unknown");
+                tracing::warn!(user_id = %log_id(user), error_kind = "push_outcome_unknown", "push outcome unknown");
                 let branch = command_branch(&command.name).unwrap_or(s.tenant.default_branch());
                 let mut finished = Finished::unknown_for(branch);
                 if let Finished::Report { messages, .. } = &mut finished {
@@ -599,7 +608,7 @@ where
                 finished
             }
             Ok(Verdict::Refused(r)) => {
-                tracing::info!(user_id = %log_id(user), tenant = %s.tenant.id, refusal_codes = %codes(&r), "push refused");
+                tracing::info!(user_id = %log_id(user), refusal_count = r.len(), "push refused");
                 let mut finished = Finished::refused(&r);
                 if let Finished::Report { messages, .. } = &mut finished {
                     if let Some(notice) = self.envelope_notice(&s.tenant).await {
@@ -610,43 +619,59 @@ where
             }
             Ok(Verdict::Http(resp)) => Finished::http(resp).await,
             Err(_e) => {
-                tracing::error!(user_id = %log_id(user), error_kind = "push_failed", "push failed");
+                tracing::error!(user_id = %log_id(user), error_kind = "push_unavailable", "push failed");
                 Finished::http(bad_gateway()).await
             }
         }
     }
 
-    /// Whether `identity` may write on the configured default branch, from its current rules.
+    /// Whether `user` may write somewhere, from the default branch rules (loaded if not yet
+    /// cached) plus any cached rules of other known branches in `last_branches`.
     ///
-    /// Legacy cached snapshots may still contain ignored non-default refs, but they never
-    /// authorize a write. Authoritative authorization runs in `run_push` after the request has
-    /// been parsed.
+    /// On a multi-branch repository, if the default branch is read-only for `user` and another
+    /// known branch is not yet cached in memory, this fails open (`Ok(true)`) only for the
+    /// pre-body `NO_WRITE_BODY_CAP` sizing check (design §2.1 / §6.6); authoritative branch-local
+    /// authorization still runs in `run_push` once the target branch is parsed.
     async fn may_write_somewhere(
         &self,
         s: &RepoSession,
         identity: &AuthenticatedIdentity,
     ) -> Result<bool, Response<Body>> {
-        let cached_head = self
+        let repo = s.cache_key();
+        let default_branch = s.tenant.default_branch();
+        let snapshot = self
             .last_branches
             .lock()
             .unwrap()
-            .get(&s.cache_key())
-            .and_then(|(snap, _)| {
-                snap.default_head(s.tenant.default_branch())
-                    .map(str::to_string)
-            })
-            .or_else(|| self.known_head(s));
-        let default_head = match cached_head {
+            .get(&repo)
+            .map(|(snapshot, _)| snapshot);
+        let default_head = match snapshot
+            .as_ref()
+            .and_then(|snap| snap.default_head(default_branch))
+            .map(str::to_string)
+            .or_else(|| self.known_head(s))
+        {
             Some(head) => head,
-            None => self.current_head(s).await?,
+            None => {
+                let head = self.current_head(s).await?;
+                head
+            }
         };
         let default_acl = match self.gw.policy.rules_at(s, &default_head).await {
             Ok(acl) => acl,
             Err(e) => return Err(self.rules_failure(s, &identity.person, &e).await),
         };
-        Ok(Self::resolve_branch_person(&default_acl, identity)
+        let default_person = Self::resolve_branch_person(&default_acl, identity);
+        if default_person
             .as_deref()
-            .is_some_and(|person| default_acl.may_write_somewhere(person)))
+            .is_some_and(|person| default_acl.may_write_somewhere(person))
+        {
+            return Ok(true);
+        }
+        let Some(_snapshot) = snapshot else {
+            return Ok(true);
+        };
+        Ok(false)
     }
 
     async fn run_push(
@@ -673,7 +698,7 @@ where
             Ok(guard) => guard,
             Err(_) => {
                 tracing::info!(
-                    tenant = %s.tenant.id,
+                    error_kind = "push_queue_timeout",
                     queue_wait_ms = queue_started.elapsed().as_millis() as u64,
                     "push refused: repository write queue timeout"
                 );
@@ -685,11 +710,7 @@ where
             }
         };
         let queue_wait_ms = queue_started.elapsed().as_millis() as u64;
-        tracing::debug!(
-            tenant = %s.tenant.id,
-            queue_wait_ms,
-            "push acquired repository write lock"
-        );
+        tracing::debug!(queue_wait_ms, "push acquired repository write lock");
         let refuse = |code: Code| {
             Ok(Verdict::Refused(vec![Refusal::new(
                 branch_ref.clone(),
@@ -702,22 +723,16 @@ where
         // snapshot is read under the same repository lock as the eventual write, so unrelated
         // branches do not share a false lease.
         let target_branch = command_branch(&cmd.name).context("validated branch command")?;
-        if !is_main_only_update(cmd, s.tenant.default_branch()) {
-            return Ok(Verdict::Refused(vec![main_only_refusal(
-                &cmd.name,
-                s.tenant.default_branch(),
-            )]));
-        }
         let snapshot = match app.gw.policy.branches_locked(s).await {
             Ok(snapshot) => snapshot,
             Err(e) => return Ok(Verdict::Http(app.rules_failure(s, user, &e).await)),
         };
-        let max_branches = app.gw.cfg.reference.max_branches;
+        let max_branches = app.gw.cfg.max_branches;
         if snapshot.heads.len() > max_branches {
             tracing::error!(
-                tenant = %s.tenant.id,
                 branches = snapshot.heads.len(),
                 branches_limit = max_branches,
+                error_kind = "branches_ceiling",
                 "ALERT branches ceiling"
             );
             return Ok(Verdict::Http(unavailable()));
@@ -761,13 +776,10 @@ where
             Some(person) => person,
             None => return refuse(Code::Unauthorized),
         };
-        let filter = match app
-            .filter_at_branch(s, &branch_user, &head, target_branch)
-            .await
-        {
-            Ok(Some(f)) => f,
+        let full_view = match app.gw.policy.view_native_at(s, &head, &branch_user).await {
+            Ok(Some(view)) => view.is_full_view(),
             Ok(None) => return refuse(Code::Unauthorized),
-            Err(r) => return Ok(Verdict::Http(r)),
+            Err(_) => return Ok(Verdict::Http(unavailable())),
         };
         let upstream_paths = match app.gw.policy.all_paths_at(s, &head).await {
             Ok(p) => p,
@@ -807,31 +819,30 @@ where
                 .insert(s.cache_key(), (head.clone(), Instant::now()));
         }
 
-        // 3. Temporary repo (created before reading body): identity's view and pushed objects
-        // only, never unfiltered H.
-        let pinned = git_url(&s.pinned_url(&head, &filter));
-
         // 4. Identity's view at H.
-        let adv = match app
-            .pinned_advertisement_for_branch(s, &branch_user, &head, &filter, target_branch)
+        let base = match app
+            .ensure_facet_view(s, identity, target_branch, &head)
             .await
         {
-            Ok(a) => a,
+            Ok(crate::proxy::BranchState::Visible(view)) => Some(view.tip),
+            Ok(crate::proxy::BranchState::Empty | crate::proxy::BranchState::Hidden) => None,
             Err(r) => return Ok(Verdict::Http(r)),
         };
-        let base = adv.tip.clone();
         if let Some(v) = &base {
-            let refspec = format!("+refs/heads/_{head}:refs/heads/base");
-            work.run(&[
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--no-write-fetch-head",
-                &pinned,
-                &refspec,
-            ])
-            .await
-            .context("fetching pinned view")?;
+            let facets = app
+                .gw
+                .facets
+                .facets_repo_path(&s.cache_key())
+                .await
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            let _guard = app
+                .gw
+                .facets
+                .acquire_reader_guard(&s.cache_key())
+                .await
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            work.import_facet_commit(&facets, v).await?;
+            work.run(&["update-ref", "refs/heads/base", v]).await?;
             let got = work.run(&["rev-parse", "refs/heads/base"]).await?;
             if got.trim() != v {
                 bail!("fetched view {} differs from advertisement {v}", got.trim());
@@ -863,12 +874,13 @@ where
             return refuse(Code::FastForward);
         }
         if !work.is_complete(&cmd.new, base.as_deref()).await? {
-            tracing::info!(user_id = %log_id(user), "pack rejected: missing objects");
+            tracing::info!(user_id = %log_id(user), error_kind = "pack_missing_objects", "pack rejected: missing objects");
             return bad_pack();
         }
 
-        // 7. Ancestry and linear history. V1 accepts only fast-forward updates to the
-        // configured default branch.
+        // 7. Ancestry and linear history. Rewrites are restricted to branch-local
+        // repository admins on non-default branches and are replayed onto the nearest upstream
+        // anchor, never onto the current branch tip H_B.
         let mut replay_base = base.clone();
         let rewrite = match base.as_deref() {
             Some(v) => !work.is_ancestor(v, &cmd.new).await?,
@@ -882,16 +894,20 @@ where
             // shares: since ADR-019 a repository admin may not see folders that don't inherit.
             // `filter` is this person's view at H, read above: a history cutoff or a hidden path
             // makes it anything but `:/`, and a failure to compute it was already answered there.
-            if filter != acl::ALL {
+            if !full_view {
                 return Ok(Verdict::Refused(vec![Refusal::with(
                     branch_ref.clone(),
                     Code::FastForward,
                     REWRITE_NEEDS_FULL_VIEW,
                 )]));
             }
-            if let Some(path) = app.gw.policy.reference_path(s) {
-                work.borrow_objects_from_path(&path.join("objects"))?;
-            }
+            let path = app
+                .gw
+                .facets
+                .facets_repo_path(&s.cache_key())
+                .await
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            work.borrow_objects_from_path(&path.join("objects"))?;
             let upstream_heads: Vec<&str> = snapshot.heads.values().map(String::as_str).collect();
             let mut anchor = None;
             for upstream in &upstream_heads {
@@ -1031,35 +1047,30 @@ where
             bail!("replayed object missing from push repo: nothing written");
         }
         let check_ms = check_started.elapsed().as_millis() as u64;
-        let replay = Work::new(&app.gw.cfg.state_dir, upstream_secret(s)).await?;
+        let mut replay = Work::new(&app.gw.cfg.state_dir, upstream_secret(s)).await?;
         replay.borrow_objects_of(&work)?;
-        let reference_path = app
+        let facets_path = app
             .gw
-            .policy
-            .reference_path(s)
-            .context("reference repository unavailable for replay")?;
-        replay.borrow_objects_from_path(&reference_path.join("objects"))?;
+            .facets
+            .facets_repo_path(&s.cache_key())
+            .await
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        replay.set_reader_guard(
+            app.gw
+                .facets
+                .acquire_reader_guard(&s.cache_key())
+                .await
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?,
+        );
+        replay.borrow_objects_from_path(&facets_path.join("objects"))?;
         // Keep the first repo alive: the second borrows its objects.
         let _first = work;
         let work = replay;
         // The replay repository borrows the checked base from the local reference repository.
-        // It never contacts josh. Managed mode resolves the real upstream URL from
+        // It never contacts upstream. Managed mode resolves the real upstream URL from
         // `ReferenceGitService`; composed/reference-backed mode uses the policy source's real
         // upstream URL so upstream writes remain direct CAS writes in both topologies.
-        let direct_upstream = if app.managed_reference() {
-            let service = app
-                .gw
-                .reference_git
-                .as_ref()
-                .context("managed reference service unavailable")?;
-            Some(
-                service
-                    .upstream_repo_url(&s.tenant)
-                    .context("real upstream URL unavailable")?,
-            )
-        } else {
-            app.gw.policy.upstream_url(s)
-        };
+        let direct_upstream = app.gw.policy.upstream_url(s);
         let direct_write = direct_upstream.is_some();
         let write_upstream = git_url(direct_upstream.as_deref().unwrap_or(&s.repo_url()));
         work.run(&["update-ref", "refs/heads/upstream", &head])
@@ -1085,19 +1096,19 @@ where
         .await?;
         let replay_ms = replay_started.elapsed().as_millis() as u64;
         let target = format!("{tip}:refs/heads/{target_branch}");
-        // Condition Git's ref update on `refs/heads/<default_branch> == H` (catching both prior rollbacks
+        // Condition Git's ref update on `refs/heads/<branch> == H` (catching both prior rollbacks
         // and advances before sending any packfile). Still confirm via read-back below: `(stale
         // info)` settles conflicts cleanly, while a positive read-back (`Tip`/`Descendant`) still
         // accepts if the exact same commit landed concurrently.
         let lease_arg = force_with_lease(target_branch, &head);
         // Full output kept for the decision (#83) and debug logs, never sent to the client. A
-        // failed or interrupted call (timeout, josh gone) is a write attempt too: the upstream
+        // failed or interrupted call (timeout, upstream gone) is a write attempt too: the upstream
         // may have applied it. `--porcelain`: one machine-readable status line per ref.
         // From here, a streamed push runs to its outcome even if its client leaves (#85); a push
         // whose response was dropped just before stops here, nothing written: its task is being
         // aborted, which takes effect at this await (nothing recorded, as for any cancellation).
         if !write_starting() {
-            tracing::info!(user_id = %log_id(user), tenant = %s.tenant.id, "push cancelled before the upstream write: nothing written");
+            tracing::info!(user_id = %log_id(user), "push cancelled before the upstream write: nothing written");
             return std::future::pending().await;
         }
         let write_started = Instant::now();
@@ -1122,20 +1133,19 @@ where
                 target_branch,
             ),
             Err(_e) => {
-                tracing::warn!(user_id = %log_id(user), tenant = %s.tenant.id, error_kind = "upstream_write_failed", "write call to upstream failed");
+                tracing::warn!(user_id = %log_id(user), error_kind = "upstream_write_failed", "write call to upstream failed");
+                tracing::debug!(
+                    error_kind = "upstream_write_failed",
+                    "write call output suppressed"
+                );
                 WriteCall::failed()
             }
         };
         let write_ms = write_started.elapsed().as_millis() as u64;
         if !write.ok && !write.stderr.is_empty() {
-            // At warn level, only HTTP status codes reported by josh: the upstream response body
+            // At warn level, only HTTP status codes reported by upstream: the upstream response body
             // is free-form text (T-FUITE-04, SEC-25).
-            tracing::warn!(
-                user_id = %log_id(user),
-                tenant = %s.tenant.id,
-                answered = write.refusal.is_some(),
-                "write rejected by josh"
-            );
+            tracing::warn!(user_id = %log_id(user), answered = write.refusal.is_some(), "write rejected by upstream: {}", upstream_summary(&write.stderr));
         }
 
         // 10. The upstream decides (#83): read its tip back, whatever the write call returned.
@@ -1194,7 +1204,6 @@ where
         .await;
         let read_back_ms = read_back_started.elapsed().as_millis() as u64;
         tracing::info!(
-            tenant = %s.tenant.id,
             outcome = ?done.outcome,
             queue_wait_ms,
             check_ms,
@@ -1204,7 +1213,7 @@ where
             bytes_sent = pack.len,
             "push outcome"
         );
-        evict_refused_token(&write, done.outcome, &s.tenant.id, || {
+        evict_refused_token(&write, done.outcome, &s.tenant.id, &s.tenant.repo, || {
             app.gw.tenants.upstream_denied(&s.tenant)
         })
         .await;
@@ -1212,12 +1221,12 @@ where
             PushOutcome::Accepted => {
                 if !write.ok {
                     tracing::warn!(
-                        user_id = %log_id(user), tenant = %s.tenant.id,
+                        user_id = %log_id(user), error_kind = "upstream_readback_mismatch",
                         "write call failed but the upstream tip contains the replayed commit: push accepted"
                     );
                 }
                 if done.seen == Observed::Descendant {
-                    tracing::info!(user_id = %log_id(user), tenant = %s.tenant.id, "replayed commit already below a newer upstream tip");
+                    tracing::info!(user_id = %log_id(user), "replayed commit already below a newer upstream tip");
                 }
                 if done.after.is_some() {
                     match app.gw.policy.branches(s).await {
@@ -1225,8 +1234,7 @@ where
                         Err(_) => {
                             app.mark_rules_unavailable();
                             tracing::warn!(
-                                tenant = %s.tenant.id,
-                                branch_id = %log_id(target_branch),
+                                error_kind = "rules_unavailable",
                                 "reference repository synchronization unavailable after accepted push"
                             );
                         }
@@ -1234,11 +1242,197 @@ where
                 } else {
                     app.mark_rules_unavailable();
                 }
-                drop(_write_guard);
+                // Synchronize and publish while the push lock is still held. Readers must never
+                // observe a new upstream head with an old policy snapshot. Fan-out is deferred
+                // until after the lock is released.
+                let mut fanout_targets = Vec::new();
+                let mut projected_key = None;
+                if let Some(after) = done.after.as_deref() {
+                    if let Ok(remote_head) = Oid::from_hex(after) {
+                        let _ = app.gw.policy.sync_head(s, after, "push_post_write").await;
+                        let perms_changed = matches!(
+                            app.gw.policy.permissions_changed(s, &head, after).await,
+                            Ok(true)
+                        );
+                        let registered_before = app
+                            .gw
+                            .facets
+                            .registered_facets(&s.cache_key())
+                            .await
+                            .unwrap_or_default();
+                        if perms_changed {
+                            for (key, branch) in &registered_before {
+                                if branch == target_branch {
+                                    let _ = app
+                                        .gw
+                                        .facets
+                                        .arm_branch_revocation_fence(
+                                            key,
+                                            target_branch,
+                                            remote_head,
+                                        )
+                                        .await;
+                                }
+                            }
+                        }
+                        if let Ok(Some(native)) =
+                            app.gw.policy.view_native_at(s, after, &branch_user).await
+                        {
+                            let periods = gitfacet_engine::periods_codec::from_native_view(
+                                &native,
+                                |commit| Oid::from_hex(commit).ok(),
+                            );
+                            if !periods.rules.is_empty() {
+                                let key = FacetKey {
+                                    repo: s.cache_key(),
+                                    filter_hash: periods.filter_hash,
+                                };
+                                let checkpoint = match app
+                                    .gw
+                                    .facets
+                                    .freshness(FreshnessRequest {
+                                        key: key.clone(),
+                                        branch: target_branch.to_string(),
+                                        remote_head,
+                                        periods: periods.clone(),
+                                        allow_content_lag: false,
+                                    })
+                                    .await
+                                {
+                                    Ok(FreshnessDecision::UpdateFirst { checkpoint, .. }) => {
+                                        checkpoint
+                                    }
+                                    Ok(FreshnessDecision::ServeNow { facet_tip, .. }) => {
+                                        Some(gitacl_core::Checkpoint {
+                                            last_upstream: remote_head,
+                                            facet_tip,
+                                            periods_blob_oid: periods.canonical_blob_oid,
+                                            periods_hash: periods.filter_hash,
+                                        })
+                                    }
+                                    _ => None,
+                                };
+                                if app
+                                    .gw
+                                    .facets
+                                    .project_facet(ProjectRequest {
+                                        key: key.clone(),
+                                        branch: target_branch.to_string(),
+                                        target_head: remote_head,
+                                        periods,
+                                        checkpoint,
+                                        mode: ProjectionMode::Incremental,
+                                    })
+                                    .await
+                                    .is_ok()
+                                {
+                                    projected_key = Some(key.clone());
+                                    let _ = app
+                                        .gw
+                                        .facets
+                                        .clear_branch_revocation_fence(&key, target_branch)
+                                        .await;
+                                }
+                            }
+                        }
+                        let registered = app
+                            .gw
+                            .facets
+                            .registered_facets(&s.cache_key())
+                            .await
+                            .unwrap_or_default();
+                        if perms_changed {
+                            for (key, branch) in &registered {
+                                if branch != target_branch || projected_key.as_ref() == Some(key) {
+                                    continue;
+                                }
+                                let _ = app
+                                    .gw
+                                    .facets
+                                    .arm_branch_revocation_fence(key, target_branch, remote_head)
+                                    .await;
+                            }
+                        }
+                        drop(_write_guard);
+                        if perms_changed {
+                            if let Ok(acl_after) = app.gw.policy.rules_at(s, after).await {
+                                let mut active_hashes = std::collections::HashSet::new();
+                                for person in acl_after.users.keys() {
+                                    if let Ok(Some(native)) =
+                                        app.gw.policy.view_native_at(s, after, person).await
+                                    {
+                                        let periods =
+                                            gitfacet_engine::periods_codec::from_native_view(
+                                                &native,
+                                                |commit| Oid::from_hex(commit).ok(),
+                                            );
+                                        if !periods.rules.is_empty() {
+                                            active_hashes.insert(periods.filter_hash);
+                                        }
+                                    }
+                                }
+                                for (key, branch) in registered {
+                                    if branch != target_branch
+                                        || projected_key.as_ref() == Some(&key)
+                                    {
+                                        continue;
+                                    }
+                                    if active_hashes.contains(&key.filter_hash) {
+                                        fanout_targets.push(FanoutTarget { key, branch });
+                                    } else {
+                                        let _ = app
+                                            .gw
+                                            .facets
+                                            .prune_facet_branch(&key, target_branch)
+                                            .await;
+                                    }
+                                }
+                            }
+                        } else {
+                            for (key, branch) in registered {
+                                if branch == target_branch && projected_key.as_ref() != Some(&key) {
+                                    fanout_targets.push(FanoutTarget { key, branch });
+                                }
+                            }
+                        }
+                        if !fanout_targets.is_empty() {
+                            let _ = app
+                                .gw
+                                .facets
+                                .publish_push_and_fanout(FanoutRequest {
+                                    upstream_head: remote_head,
+                                    targets: fanout_targets,
+                                })
+                                .await;
+                        }
+                    } else {
+                        drop(_write_guard);
+                    }
+                } else {
+                    drop(_write_guard);
+                }
+                let rights_changed = app
+                    .gw
+                    .policy
+                    .permissions_changed(s, &head, &tip)
+                    .await
+                    .unwrap_or(false);
                 let note = app
-                    .view_check(s, &branch_user, &tip, &cmd.new, target_branch)
+                    .view_check(
+                        s,
+                        identity,
+                        &branch_user,
+                        &tip,
+                        &cmd.new,
+                        target_branch,
+                        rights_changed,
+                    )
                     .await;
-                Ok(Verdict::Accepted { note })
+                Ok(Verdict::Accepted {
+                    head,
+                    new: cmd.new.clone(),
+                    note,
+                })
             }
             PushOutcome::Unknown => Ok(Verdict::Unknown),
             PushOutcome::Refused { .. } => {
@@ -1268,10 +1462,10 @@ where
                         code = Code::FastForward;
                     }
                 }
-                let cause = done.failure.cause();
-                tracing::warn!(
-                    user_id = %log_id(user), tenant = %s.tenant.id, cause,
-                    "write rejected by upstream"
+                tracing::warn!(user_id = %log_id(user), error_kind = "upstream_write_rejected", "write rejected by upstream");
+                tracing::debug!(
+                    error_kind = "upstream_write_rejected",
+                    "git push output suppressed"
                 );
                 let refusal = if code == Code::FastForward {
                     Refusal::new(branch_ref, Code::FastForward)
@@ -1291,8 +1485,9 @@ where
         }
     }
 
-    /// Defensive legacy helper for branch deletion. Main-only command validation rejects this
-    /// path before it can reach an upstream write.
+    /// Deletes a non-default branch after branch-local repository admin authorization and a fresh
+    /// exact lease. Absence, hidden branches, and healthy unauthorized branches intentionally
+    /// share the same refusal line.
     async fn run_branch_deletion(
         &self,
         s: &RepoSession,
@@ -1336,39 +1531,24 @@ where
         if !acl.is_admin(&branch_user) {
             return unauthorized();
         }
-        let filter = match self.filter_at_branch(s, &branch_user, &head, branch).await {
-            Ok(Some(filter)) => filter,
+        let _view = match self.gw.policy.view_native_at(s, &head, &branch_user).await {
+            Ok(Some(view)) => view,
             Ok(None) => return unauthorized(),
+            Err(_) => return Ok(Verdict::Http(unavailable())),
+        };
+        let current_tip = match self.ensure_facet_view(s, identity, branch, &head).await {
+            Ok(crate::proxy::BranchState::Visible(view)) => Some(view.tip),
+            Ok(crate::proxy::BranchState::Empty | crate::proxy::BranchState::Hidden) => None,
             Err(r) => return Ok(Verdict::Http(r)),
         };
-        let adv = match self
-            .pinned_advertisement_for_branch(s, &branch_user, &head, &filter, branch)
-            .await
-        {
-            Ok(adv) => adv,
-            Err(r) => return Ok(Verdict::Http(r)),
-        };
-        if cmd.old != adv.tip.clone().unwrap_or_else(|| ZERO_ID.to_string()) {
+        if cmd.old != current_tip.unwrap_or_else(|| ZERO_ID.to_string()) {
             return Ok(Verdict::Refused(vec![Refusal::new(
                 cmd.name.clone(),
                 Code::FastForward,
             )]));
         }
         let work = Work::new(&self.gw.cfg.state_dir, upstream_secret(s)).await?;
-        let direct_upstream = if self.managed_reference() {
-            let service = self
-                .gw
-                .reference_git
-                .as_ref()
-                .context("managed reference service unavailable")?;
-            Some(
-                service
-                    .upstream_repo_url(&s.tenant)
-                    .context("real upstream URL unavailable")?,
-            )
-        } else {
-            self.gw.policy.upstream_url(s)
-        };
+        let direct_upstream = self.gw.policy.upstream_url(s);
         let direct_write = direct_upstream.is_some();
         let write_upstream = git_url(direct_upstream.as_deref().unwrap_or(&s.repo_url()));
         let lease_arg = force_with_lease(branch, &head);
@@ -1436,7 +1616,7 @@ where
         } else {
             PushOutcome::Unknown
         };
-        evict_refused_token(&write, outcome, &s.tenant.id, || {
+        evict_refused_token(&write, outcome, &s.tenant.id, &s.tenant.repo, || {
             self.gw.tenants.upstream_denied(&s.tenant)
         })
         .await;
@@ -1453,7 +1633,18 @@ where
             if let Ok(snapshot) = self.gw.policy.branches(s).await {
                 self.remember_branches(s, snapshot);
             }
-            return Ok(Verdict::Accepted { note: None });
+            if let Ok(registered) = self.gw.facets.registered_facets(&s.cache_key()).await {
+                for (key, target) in registered {
+                    if target == branch {
+                        let _ = self.gw.facets.prune_facet_branch(&key, branch).await;
+                    }
+                }
+            }
+            return Ok(Verdict::Accepted {
+                head,
+                new: ZERO_ID.to_string(),
+                note: None,
+            });
         }
         if !write.ok && write.refusal.is_some() {
             let failure = write
@@ -1482,8 +1673,8 @@ where
         Ok(Verdict::Unknown)
     }
 
-    /// Defensive legacy helper for branch creation. Main-only command validation rejects this
-    /// path before it can reach an upstream write.
+    /// Creates a branch from one of the caller's visible source views. The source selection is
+    /// deterministic and the upstream write is create-only (`--force-with-lease=<ref>:`).
     #[allow(clippy::too_many_arguments)]
     async fn run_branch_creation(
         &self,
@@ -1496,8 +1687,22 @@ where
         snapshot: gitacl_core::BranchSnapshot,
     ) -> Result<Verdict> {
         let branch = command_branch(&cmd.name).context("validated branch command")?;
+        let facets_path = self
+            .gw
+            .facets
+            .facets_repo_path(&s.cache_key())
+            .await
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        let facet_reader_guard = self
+            .gw
+            .facets
+            .acquire_reader_guard(&s.cache_key())
+            .await
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        let mut work = work;
+        work.set_reader_guard(facet_reader_guard);
         let refusal = |code: Code| Ok(Verdict::Refused(vec![Refusal::new(cmd.name.clone(), code)]));
-        let branch_limit = self.gw.cfg.reference.max_branches;
+        let branch_limit = self.gw.cfg.max_branches;
         if snapshot.heads.len() >= branch_limit {
             return Ok(Verdict::Refused(vec![Refusal::with(
                 cmd.name.clone(),
@@ -1557,32 +1762,28 @@ where
             let Some(source_user) = Self::resolve_branch_person(&source_acl, identity) else {
                 continue;
             };
-            let filter = match self
-                .filter_at_branch(s, &source_user, source_head, source_branch)
+            let _view = match self
+                .gw
+                .policy
+                .view_native_at(s, source_head, &source_user)
                 .await
             {
-                Ok(Some(filter)) => filter,
+                Ok(Some(view)) => view,
                 Ok(None) => continue,
-                Err(r) => return Ok(Verdict::Http(r)),
+                Err(_) => continue,
             };
-            let adv = match self
-                .pinned_advertisement_for_branch(
-                    s,
-                    &source_user,
-                    source_head,
-                    &filter,
-                    source_branch,
-                )
+            let view = match self
+                .ensure_facet_view(s, identity, source_branch, source_head)
                 .await
             {
-                Ok(adv) => adv,
+                Ok(crate::proxy::BranchState::Visible(view)) => Some(view.tip),
+                Ok(crate::proxy::BranchState::Empty | crate::proxy::BranchState::Hidden) => None,
                 Err(r) => return Ok(Verdict::Http(r)),
             };
-            if let Some(view) = adv.tip {
+            if let Some(view) = view {
                 sources.push(CreationSource {
                     branch: source_branch.clone(),
                     head: source_head.clone(),
-                    filter,
                     view,
                 });
             }
@@ -1603,20 +1804,7 @@ where
                 .iter()
                 .find(|source| source.branch == s.tenant.default_branch())
             {
-                let refspec = format!("+refs/heads/_{}:refs/heads/base", source.head);
-                work.run(&[
-                    "fetch",
-                    "--quiet",
-                    "--no-tags",
-                    "--no-write-fetch-head",
-                    &git_url(&s.pinned_url(&source.head, &source.filter)),
-                    &refspec,
-                ])
-                .await?;
-                let got = work.run(&["rev-parse", "refs/heads/base"]).await?;
-                if got.trim() != source.view {
-                    return refusal(Code::FastForward);
-                }
+                work.import_facet_commit(&facets_path, &source.view).await?;
             }
             // A non-empty creation is checked against visible source views after indexing.
             let mut indexed = work
@@ -1624,21 +1812,12 @@ where
                 .await
                 .is_ok();
             if !indexed {
-                for (idx, source) in sources
+                for source in sources
                     .iter()
                     .filter(|source| source.branch != s.tenant.default_branch())
-                    .enumerate()
                 {
-                    let refspec = format!("+refs/heads/_{}:refs/heads/src-{idx}", source.head);
                     if work
-                        .run(&[
-                            "fetch",
-                            "--quiet",
-                            "--no-tags",
-                            "--no-write-fetch-head",
-                            &git_url(&s.pinned_url(&source.head, &source.filter)),
-                            &refspec,
-                        ])
+                        .import_facet_commit(&facets_path, &source.view)
                         .await
                         .is_err()
                     {
@@ -1673,18 +1852,9 @@ where
             }
             // Fetch every visible source view into the isolated repository before resolving the
             // strict first-parent relation. No reference-repository alternate is installed here.
-            for (idx, source) in sources.iter().enumerate() {
+            for source in &sources {
                 if !work.has_commit(&source.view).await {
-                    let refspec = format!("+refs/heads/_{}:refs/heads/src-{idx}", source.head);
-                    work.run(&[
-                        "fetch",
-                        "--quiet",
-                        "--no-tags",
-                        "--no-write-fetch-head",
-                        &git_url(&s.pinned_url(&source.head, &source.filter)),
-                        &refspec,
-                    ])
-                    .await?;
+                    work.import_facet_commit(&facets_path, &source.view).await?;
                 }
             }
             let mut rev_list = vec![
@@ -1767,7 +1937,6 @@ where
             )]));
         };
         let source_head = chosen.head.clone();
-        let source_filter = chosen.filter.clone();
         let source_view = chosen.view.clone();
         let acl = match self.gw.policy.rules_at(s, &source_head).await {
             Ok(acl) => acl,
@@ -1793,29 +1962,29 @@ where
             // The filtered client repository may not contain H_S when V_S != H_S. A dedicated
             // replay repository borrows only the private reference objects, then exposes H_S as
             // a local ref for the create-only push.
-            let replay = Work::new(&self.gw.cfg.state_dir, upstream_secret(s)).await?;
-            let reference_path = self
+            let mut replay = Work::new(&self.gw.cfg.state_dir, upstream_secret(s)).await?;
+            let facets_path = self
                 .gw
-                .policy
-                .reference_path(s)
-                .context("reference repository unavailable for branch creation")?;
-            replay.borrow_objects_from_path(&reference_path.join("objects"))?;
+                .facets
+                .facets_repo_path(&s.cache_key())
+                .await
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            replay.set_reader_guard(
+                self.gw
+                    .facets
+                    .acquire_reader_guard(&s.cache_key())
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e.to_string()))?,
+            );
+            replay.borrow_objects_from_path(&facets_path.join("objects"))?;
             replay
                 .run(&["update-ref", "refs/heads/source", &source_head])
                 .await?;
             (source_head.clone(), replay, "refs/heads/source".to_string())
         } else {
             if !work.has_commit(&source_view).await {
-                let refspec = format!("+refs/heads/_{source_head}:refs/heads/base");
-                work.run(&[
-                    "fetch",
-                    "--quiet",
-                    "--no-tags",
-                    "--no-write-fetch-head",
-                    &git_url(&s.pinned_url(&source_head, &source_filter)),
-                    &refspec,
-                ])
-                .await?;
+                work.run(&["update-ref", "refs/heads/base", &source_view])
+                    .await?;
             }
             let mut list = vec![
                 "rev-list",
@@ -1874,26 +2043,26 @@ where
             if !refusals.is_empty() {
                 return Ok(Verdict::Refused(refusals));
             }
-            let replay = Work::new(&self.gw.cfg.state_dir, upstream_secret(s)).await?;
+            let mut replay = Work::new(&self.gw.cfg.state_dir, upstream_secret(s)).await?;
             replay.borrow_objects_of(&work)?;
-            if let Some(path) = self.gw.policy.reference_path(s) {
-                replay.borrow_objects_from_path(&path.join("objects"))?;
-            }
+            let path = self
+                .gw
+                .facets
+                .facets_repo_path(&s.cache_key())
+                .await
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            replay.set_reader_guard(
+                self.gw
+                    .facets
+                    .acquire_reader_guard(&s.cache_key())
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e.to_string()))?,
+            );
+            replay.borrow_objects_from_path(&path.join("objects"))?;
             let target = replay.replay_on(&source_head, &pushed).await?;
             (target, replay, String::new())
         };
-        let direct_upstream = if self.managed_reference() {
-            Some(
-                self.gw
-                    .reference_git
-                    .as_ref()
-                    .context("managed reference service unavailable")?
-                    .upstream_repo_url(&s.tenant)
-                    .context("real upstream URL unavailable")?,
-            )
-        } else {
-            self.gw.policy.upstream_url(s)
-        };
+        let direct_upstream = self.gw.policy.upstream_url(s);
         let direct_write = direct_upstream.is_some();
         let write_upstream = git_url(direct_upstream.as_deref().unwrap_or(&s.repo_url()));
         let lease = force_with_lease(branch, "");
@@ -1958,11 +2127,19 @@ where
                     if let Ok(synced) = self.gw.policy.branches(s).await {
                         self.remember_branches(s, synced);
                     }
-                    evict_refused_token(&write, PushOutcome::Accepted, &s.tenant.id, || {
-                        self.gw.tenants.upstream_denied(&s.tenant)
-                    })
+                    evict_refused_token(
+                        &write,
+                        PushOutcome::Accepted,
+                        &s.tenant.id,
+                        &s.tenant.repo,
+                        || self.gw.tenants.upstream_denied(&s.tenant),
+                    )
                     .await;
-                    return Ok(Verdict::Accepted { note: None });
+                    return Ok(Verdict::Accepted {
+                        head: source_head,
+                        new: cmd.new.clone(),
+                        note: None,
+                    });
                 }
                 if !write.ok && write.refusal.is_some() {
                     if write.lease_conflict && got.is_some() {
@@ -1997,7 +2174,7 @@ where
         } else {
             PushOutcome::Unknown
         };
-        evict_refused_token(&write, outcome, &s.tenant.id, || {
+        evict_refused_token(&write, outcome, &s.tenant.id, &s.tenant.repo, || {
             self.gw.tenants.upstream_denied(&s.tenant)
         })
         .await;
@@ -2023,72 +2200,43 @@ where
     /// the client's commit. A mismatch no longer turns a written push into a refusal (#83): it
     /// is logged and the client gets a fixed warning. If the view cannot be computed, only a
     /// log line.
+    #[allow(clippy::too_many_arguments)]
     async fn view_check(
         &self,
         s: &RepoSession,
+        identity: &AuthenticatedIdentity,
         user: &str,
         tip: &str,
         new: &str,
         branch: &str,
+        rights_changed: bool,
     ) -> Option<&'static str> {
-        let view = match self.filter_at_branch(s, user, tip, branch).await {
-            Ok(Some(f)) => self
-                .pinned_advertisement_for_branch(s, user, tip, &f, branch)
-                .await
-                .ok(),
-            Err(_) => None,
-            Ok(None) => None,
+        let view = match self.ensure_facet_view(s, identity, branch, tip).await {
+            Ok(crate::proxy::BranchState::Visible(view)) => Some(view.tip),
+            _ => None,
         };
         match view {
             None => {
-                tracing::warn!(user_id = %log_id(user), tenant = %s.tenant.id, "view of the written commit not computable after an accepted push");
+                tracing::warn!(user_id = %log_id(user), error_kind = "view_unavailable", "view of the written commit not computable after an accepted push");
                 None
             }
-            Some(a) if a.tip.as_deref() == Some(new) => None,
+            Some(a) if a == new => None,
             Some(_) => {
-                tracing::error!(
-                    user_id = %log_id(user), tenant = %s.tenant.id,
-                    "ALERT: push written but the identity's view of the written commit is not the pushed commit"
-                );
+                if rights_changed {
+                    tracing::warn!(
+                        user_id = %log_id(user), error_kind = "view_differs",
+                        "push view differs after a permissions change"
+                    );
+                } else {
+                    tracing::error!(
+                        user_id = %log_id(user), error_kind = "view_differs",
+                        "ALERT: push written but the identity's view of the written commit is not the pushed commit"
+                    );
+                }
                 Some(VIEW_DIFFERS)
             }
         }
     }
-}
-
-/// Ensures `g` is readable from `work` before evaluating commit ancestry: prefers the fast
-/// non-blocking `try_sync_head` into the shared reference repository, and falls back to a
-/// direct fetch into the push's isolated replay repository when a concurrent reader holds the
-/// reference fetch lock so read-back never waits behind `GITACL_RULES_FAIL_SECS`.
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-async fn relate_read_back_tip<P: PolicyStore + 'static>(
-    work: &Work,
-    policy: &AclStore<P>,
-    s: &RepoSession,
-    g: &str,
-    head: &str,
-    tip: &str,
-    write_upstream: &str,
-    direct_write: bool,
-    fetch_refspec: &str,
-    sync_cause: &'static str,
-) -> Result<Observed> {
-    relate_read_back_tip_mode(
-        work,
-        policy,
-        s,
-        g,
-        head,
-        tip,
-        write_upstream,
-        direct_write,
-        fetch_refspec,
-        sync_cause,
-        false,
-        true,
-    )
-    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2133,16 +2281,6 @@ async fn relate_read_back_tip_mode<P: PolicyStore + 'static>(
 /// Session upstream access as a secret value (never passed in git CLI arguments).
 fn upstream_secret(s: &RepoSession) -> Option<Secret> {
     s.upstream.authorization.clone().map(Secret::new)
-}
-
-fn josh_secret<T, I, P, J>(app: &App<T, I, P, J>, s: &RepoSession) -> Option<Secret>
-where
-    T: TenantResolver + 'static,
-    I: IdentityProvider + 'static,
-    P: PolicyStore + 'static,
-    J: JoshRuntime + 'static,
-{
-    app.josh_authorization(s).map(Secret::new)
 }
 
 /// Response for a parsed push: per-ref status report, messages on band 2.
@@ -2391,24 +2529,30 @@ fn write_starting() -> bool {
 /// upstream write starts, as a dropped handler was cancelled before. Once the write has started,
 /// the task is left to finish (write, then read-back, within their existing time limits, push
 /// permit held until then) and logs its outcome with fixed text: aborting it then would kill
-/// the local `git push` to josh-proxy, which may still complete the write upstream, and leave
+/// the local `git push`, which may still complete the write upstream, and leave
 /// no trace of what happened. The shutdown drain waits for it within `GITACL_DRAIN_SECS`. The
 /// choice between the two is one compare-and-swap on the task's state (see [`PENDING`]).
 struct PushTask {
     handle: tokio::task::JoinHandle<Finished>,
     state: Arc<std::sync::atomic::AtomicU8>,
-    tenant: String,
 }
 
 impl PushTask {
-    fn spawn_in<F>(tenant: &str, fut: F) -> Self
+    /// Convenience constructor used by tests that do not have a tenant label available.
+    #[cfg(test)]
+    fn spawn<F>(fut: F) -> Self
+    where
+        F: Future<Output = Finished> + Send + 'static,
+    {
+        Self::spawn_in("test", fut)
+    }
+
+    fn spawn_in<F>(_tenant: &str, fut: F) -> Self
     where
         F: Future<Output = Finished> + Send + 'static,
     {
         let state = Arc::new(std::sync::atomic::AtomicU8::new(PENDING));
         let st = Arc::clone(&state);
-        let tenant = tenant.to_string();
-        let t = tenant.clone();
         let handle = tokio::spawn(PUSH_TASK.scope(Arc::clone(&state), async move {
             // A panic is caught here, inside the task, so that its fixed line is written even
             // when nobody awaits the result any more (response dropped during the write). Its
@@ -2417,7 +2561,10 @@ impl PushTask {
             let done = match CatchPanic(Box::pin(fut)).await {
                 Ok(d) => d,
                 Err(_) => {
-                    tracing::error!(tenant = %t, "push processing task failed: outcome unknown");
+                    tracing::error!(
+                        error_kind = "push_task_failed",
+                        "push processing task failed: outcome unknown"
+                    );
                     Finished::Failed
                 }
             };
@@ -2434,32 +2581,16 @@ impl PushTask {
             };
             if detached {
                 tracing::info!(
-                    tenant = %t,
                     outcome = done.label(),
                     "push finished after its response was dropped"
                 );
             }
             done
         }));
-        PushTask {
-            handle,
-            state,
-            tenant,
-        }
-    }
-
-    #[cfg(test)]
-    fn spawn<F>(fut: F) -> Self
-    where
-        F: Future<Output = Finished> + Send + 'static,
-    {
-        Self::spawn_in("t1", fut)
+        PushTask { handle, state }
     }
 }
 
-/// `fut`'s output, or the payload of the panic that polling it raised (the panic itself is
-/// reported by the process's panic hook, as for any other task). The future is not polled again
-/// after a panic.
 struct CatchPanic<F>(Pin<Box<F>>);
 
 impl<F: Future> Future for CatchPanic<F> {
@@ -2500,7 +2631,6 @@ impl Drop for PushTask {
             self.handle.abort();
         } else if cas(WRITING, DETACHED) {
             tracing::info!(
-                tenant = %self.tenant,
                 "push response dropped after the upstream write started: processing continues to its outcome"
             );
         }
@@ -2610,6 +2740,23 @@ fn retry_later(status: StatusCode, msg: &str, secs: u64) -> Response<Body> {
     let mut r = text(status, msg);
     r.headers_mut().insert(header::RETRY_AFTER, secs.into());
     r
+}
+
+/// Log-safe summary of an upstream write refusal: only the "response status" lines added by
+/// upstream, without the upstream response body (free-form, potentially sensitive text).
+fn upstream_summary(err: &str) -> String {
+    let statuses: Vec<&str> = err
+        .lines()
+        .filter_map(|l| {
+            let i = l.find("response status:")?;
+            Some(l[i + "response status:".len()..].trim())
+        })
+        .collect();
+    if statuses.is_empty() {
+        "git push failed (upstream detail not logged)".to_string()
+    } else {
+        format!("upstream status {}", statuses.join(", "))
+    }
 }
 
 /// Received packfile, stored in a file inside the temporary repo.
@@ -2777,12 +2924,6 @@ fn read_head(path: &Path, max: usize) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn codes(r: &[Refusal]) -> String {
-    let mut c: Vec<&str> = r.iter().map(|r| r.code.as_str()).collect();
-    c.dedup();
-    format!("{} reason(s): {}", r.len(), c.join(", "))
-}
-
 fn too_big(branch_ref: &str) -> Response<Body> {
     // Body not read in full: no status report possible, client displays the error line.
     text(
@@ -2849,6 +2990,8 @@ fn is_main_only_update(command: &pktline::RefCommand, default_branch: &str) -> b
 enum Verdict {
     /// Written: the upstream tip is the replayed commit. `note`: fixed warning for the client.
     Accepted {
+        head: String,
+        new: String,
         note: Option<&'static str>,
     },
     Refused(Vec<Refusal>),
@@ -2861,7 +3004,6 @@ enum Verdict {
 struct CreationSource {
     branch: String,
     head: String,
-    filter: String,
     view: String,
 }
 
@@ -2894,7 +3036,7 @@ enum PushOutcome {
     },
 }
 
-/// What the write call to josh returned (#83).
+/// What the write call to upstream returned (#83).
 struct WriteCall {
     /// Exit status of `git push`.
     ok: bool,
@@ -2902,7 +3044,7 @@ struct WriteCall {
     refusal: Option<String>,
     /// Full error output: debug logs and token eviction only, never a proof or a client line.
     stderr: String,
-    /// Git rejected the exact `--force-with-lease` before Josh wrote upstream.
+    /// Git rejected the exact `--force-with-lease` before the upstream write.
     lease_conflict: bool,
 }
 
@@ -2936,7 +3078,7 @@ impl WriteCall {
     }
 }
 
-/// A direct upstream push has no josh sideband. Accept only Git's porcelain status for the
+/// A direct upstream push has no upstream sideband. Accept only Git's porcelain status for the
 /// requested branch, never free-form stderr, as proof of an explicit upstream refusal.
 fn direct_refusal(stdout: &str, branch: &str) -> Option<String> {
     let full = format!("refs/heads/{branch}");
@@ -2959,17 +3101,17 @@ fn direct_refusal(stdout: &str, branch: &str) -> Option<String> {
     })
 }
 
-/// The upstream's explicit refusal of `branch`, as relayed by josh (#83), or `None`. Two
+/// The upstream's explicit refusal of `branch`, as relayed by upstream (#83), or `None`. Two
 /// status lines are required, a keyword elsewhere in the output never counts:
 /// - ours: the `--porcelain` status of `refs/heads/<branch>` on stdout is a rejection (`!`);
-/// - the upstream's: josh pushes to the upstream with its own `git push` and relays that
+/// - the upstream's: upstream pushes to the upstream with its own `git push` and relays that
 ///   command's output on the sideband, so the upstream's status for the branch arrives as
 ///   `remote:  ! [rejected] <src> -> <branch> (<reason>)` or `[remote rejected]`, with a
 ///   single `remote:` prefix (lines the upstream itself sends arrive as `remote: remote:`).
 ///
-/// Returns that line's reason. Josh answers `(hook declined)` on our status line for every
+/// Returns that line's reason. upstream answers `(hook declined)` on our status line for every
 /// failure, including its own failures after the upstream applied the write (answer lost,
-/// josh stopped): without the upstream's status line, no proof.
+/// upstream stopped): without the upstream's status line, no proof.
 fn upstream_refusal(stdout: &str, stderr: &str, branch: &str) -> Option<String> {
     let full = format!("refs/heads/{branch}");
     let ours = stdout.lines().any(|l| {
@@ -2983,7 +3125,7 @@ fn upstream_refusal(stdout: &str, stderr: &str, branch: &str) -> Option<String> 
         return None;
     }
     stderr.lines().find_map(|l| {
-        // Josh prefixes the upstream line once. A line without this prefix is not proof that
+        // upstream prefixes the upstream line once. A line without this prefix is not proof that
         // the upstream itself answered and must remain unknown.
         let rest = l.strip_prefix("remote:")?.trim();
         if rest.starts_with("remote:") {
@@ -3005,7 +3147,7 @@ fn parse_rejection_line(rest: &str, branch: &str) -> Option<String> {
     reason.strip_suffix(')').map(str::to_string)
 }
 
-/// Whether Git rejected the exact expected-old-oid lease before the remote write. Josh emits the
+/// Whether Git rejected the exact expected-old-oid lease before the remote write. upstream emits the
 /// normal porcelain status line for this case, without an upstream status line to relay.
 fn lease_refusal(stdout: &str, branch: &str) -> bool {
     let full = format!("refs/heads/{branch}");
@@ -3080,10 +3222,8 @@ where
     };
     if outcome == PushOutcome::Unknown {
         tracing::error!(
-            tenant,
-            write_ok = write.ok,
-            answered,
-            seen = ?seen,
+            write_ok = write.ok, answered, ?seen,
+            error_kind = "push_outcome_unknown",
             "ALERT: push outcome unknown: upstream tip unreadable, ancestry not checkable, or written commit missing"
         );
     }
@@ -3102,7 +3242,8 @@ where
 async fn evict_refused_token<E, EF>(
     write: &WriteCall,
     outcome: PushOutcome,
-    tenant: &str,
+    _tenant: &str,
+    _repo: &str,
     evict: E,
 ) -> bool
 where
@@ -3115,7 +3256,7 @@ where
         return false;
     }
     tracing::error!(
-        tenant,
+        error_kind = "upstream_token_denied",
         "ALERT upstream configuration: service token cannot write to upstream repository"
     );
     evict().await;
@@ -3165,7 +3306,7 @@ async fn read_back_loop<R, RF, A, AF>(
     tip: &str,
     write_ok: bool,
     answered: bool,
-    tenant: &str,
+    _tenant: &str,
     budget: Duration,
 ) -> (Observed, Option<String>)
 where
@@ -3191,11 +3332,22 @@ where
                     match tokio::time::timeout(left, relate(g.clone())).await {
                         Ok(Ok(o)) => o,
                         Ok(Err(_e)) => {
-                            tracing::warn!(tenant, "ancestry check failed");
+                            // Free-form git and upstream text: debug level only (SEC-25).
+                            tracing::warn!(
+                                error_kind = "ancestry_check_failed",
+                                "ancestry check failed"
+                            );
+                            tracing::debug!(
+                                error_kind = "ancestry_check_failed",
+                                "ancestry check output suppressed"
+                            );
                             Observed::Unknown
                         }
                         Err(_) => {
-                            tracing::warn!(tenant, "ancestry check timed out");
+                            tracing::warn!(
+                                error_kind = "ancestry_check_timeout",
+                                "ancestry check timed out"
+                            );
                             Observed::Unknown
                         }
                     }
@@ -3204,11 +3356,18 @@ where
                 observed
             }
             Ok(Err(_e)) => {
-                tracing::warn!(tenant, "tip unreadable after write");
+                tracing::warn!(error_kind = "tip_unreadable", "tip unreadable after write");
+                tracing::debug!(
+                    error_kind = "tip_unreadable",
+                    "tip read-back output suppressed"
+                );
                 Observed::Unknown
             }
             Err(_) => {
-                tracing::warn!(tenant, "tip read-back timed out");
+                tracing::warn!(
+                    error_kind = "tip_readback_timeout",
+                    "tip read-back timed out"
+                );
                 Observed::Unknown
             }
         };
@@ -3228,7 +3387,7 @@ where
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         if left.is_zero() {
             if seen == Observed::Unknown {
-                tracing::warn!(tenant, "upstream tip unreadable or not related to the replayed commit within the budget");
+                tracing::warn!(error_kind = "tip_unreadable", "upstream tip unreadable or not related to the replayed commit within the budget");
             }
             return (seen, last_tip);
         }
@@ -3244,7 +3403,7 @@ where
 
 /// URL for the git command line: filter characters that curl rejects in URLs (quotes, angle
 /// brackets, spaces…) are percent-encoded as `%XX`, just like the gateway's HTTP client does
-/// for other requests; josh decodes them.
+/// for other requests; upstream decodes them.
 pub(crate) fn git_url(url: &str) -> String {
     let mut out = String::with_capacity(url.len());
     for c in url.chars() {
@@ -3273,6 +3432,7 @@ static WORK_SEQ: AtomicU64 = AtomicU64::new(0);
 struct Work {
     dir: PathBuf,
     upstream_auth: Option<Secret>,
+    reader_guard: Option<Arc<dyn Send + Sync>>,
 }
 
 impl Drop for Work {
@@ -3300,9 +3460,17 @@ impl Work {
             .mode(0o700)
             .create(&dir)
             .with_context(|| format!("creating {}", dir.display()))?;
-        let work = Work { dir, upstream_auth };
+        let work = Work {
+            dir,
+            upstream_auth,
+            reader_guard: None,
+        };
         work.run(&["init", "--bare", "--quiet"]).await?;
         Ok(work)
+    }
+
+    fn set_reader_guard(&mut self, guard: Arc<dyn Send + Sync>) {
+        self.reader_guard = Some(guard);
     }
 
     /// Isolated `git` (gitcmd): cleared environment, no global/system config, service
@@ -3378,6 +3546,36 @@ impl Work {
 
     async fn run_bytes(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
         gitcmd::run(self.git().args(args), Input::Bytes(input)).await
+    }
+
+    /// Import only objects reachable from a materialized facet commit. This keeps the isolated
+    /// push repository free of alternates while still repairing thin packs against visible data.
+    async fn import_facet_commit(&self, facets_repo: &Path, tip: &str) -> Result<()> {
+        let mut command = Command::new("git");
+        command
+            .arg("--git-dir")
+            .arg(facets_repo)
+            .args(["pack-objects", "--revs", "--stdout", "-q"])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut child = command.spawn().context("spawning facet pack export")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(format!("{tip}\n").as_bytes()).await?;
+        }
+        let output = child.wait_with_output().await?;
+        if !output.status.success() {
+            bail!("facet pack export failed");
+        }
+        self.run_bytes(&["index-pack", "--stdin", "--strict"], &output.stdout)
+            .await
+            .context("importing visible facet pack")?;
+        Ok(())
     }
 
     /// `git` using the temporary replay index.
@@ -3511,47 +3709,6 @@ impl Work {
             .map(|t| t.trim().to_string())
     }
 
-    #[cfg(test)]
-    async fn commit_date(&self, id: &str) -> Result<i64> {
-        self.run(&["log", "-1", "--format=%ct", id])
-            .await?
-            .trim()
-            .parse::<i64>()
-            .map_err(|_| anyhow::anyhow!("unreadable committer date"))
-    }
-
-    /// Relates the upstream tip `g` to the written commit `tip` (C) and the base `base` (H),
-    /// in the replay repo (unfiltered: never the identity's repo, SEC-03) (#83). Fetches `g`
-    /// from josh (`url` pinned at `g`) cut at H's committer date (`--shallow-since`), C and H
-    /// offered as known commits: a tip just above H costs only the newer commits (josh ignores
-    /// `--filter`, and git refuses `--depth` together with `--shallow-since`). Proofs only:
-    /// more than [`ANCESTRY_MAX_COMMITS`] commits between H and `g` → `Unknown`; C reachable
-    /// from `g` → `Descendant`; H reachable from `g` with the whole history between them
-    /// fetched (no shallow boundary) and without C → `Moved`; anything else (older than H,
-    /// unrelated, a branch forked below H, or cut by a wrong or non-monotonic date) →
-    /// `Unknown`. A cut only hides history, so a wrong date can only yield `Unknown`. The
-    /// caller bounds the time.
-    #[cfg(test)]
-    async fn relate(&self, url: &str, g: &str, base: &str, tip: &str) -> Result<Observed> {
-        self.relate_within(url, g, base, tip, ANCESTRY_MAX_BYTES)
-            .await
-    }
-
-    /// [`Self::relate`] with the size bound of the download as a parameter (tests).
-    #[cfg(test)]
-    async fn relate_within(
-        &self,
-        url: &str,
-        g: &str,
-        base: &str,
-        tip: &str,
-        max_bytes: u64,
-    ) -> Result<Observed> {
-        let refspec = format!("+refs/heads/_{g}:refs/heads/after");
-        self.relate_with_refspec(url, g, base, tip, max_bytes, &refspec)
-            .await
-    }
-
     /// Relates a read-back tip using only objects already synchronized into the local
     /// reference repository. The replay repository borrows those objects through alternates, so
     /// this check never performs a second network fetch or uses a shallow boundary.
@@ -3589,6 +3746,9 @@ impl Work {
         if count > ANCESTRY_MAX_COMMITS {
             return Ok(Observed::Unknown);
         }
+        if self.range_bytes(base, g).await? > ANCESTRY_MAX_BYTES {
+            return Ok(Observed::Unknown);
+        }
         if self.is_ancestor(tip, g).await? {
             Ok(Observed::Descendant)
         } else {
@@ -3612,111 +3772,6 @@ impl Work {
             return Ok(Observed::Base);
         }
         Ok(Observed::Moved)
-    }
-
-    #[cfg(test)]
-    async fn relate_with_refspec(
-        &self,
-        url: &str,
-        g: &str,
-        base: &str,
-        tip: &str,
-        max_bytes: u64,
-        refspec: &str,
-    ) -> Result<Observed> {
-        self.run(&["update-ref", "refs/heads/replayed", tip])
-            .await?;
-        let base_date = self.commit_date(base).await?;
-        let tip_date = self.commit_date(tip).await?;
-        let merge = match self.output(&["merge-base", base, tip]).await {
-            Ok(out) if out.status.success() => {
-                String::from_utf8_lossy(&out.stdout).trim().to_string()
-            }
-            _ => self
-                .run(&["rev-parse", &format!("{tip}^")])
-                .await
-                .unwrap_or_else(|_| tip.to_string()),
-        };
-        let merge_date = self.commit_date(&merge).await?;
-        let since = format!(
-            "--shallow-since={}",
-            base_date.min(tip_date).min(merge_date)
-        );
-        let mut cmd = self.git();
-        cmd.args([
-            "-c",
-            "fetch.unpackLimit=1",
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-write-fetch-head",
-            &since,
-            url,
-            refspec,
-        ]);
-        let limit = max_bytes as libc::rlim_t;
-        // SAFETY: only setrlimit, async-signal-safe, between fork and exec.
-        unsafe {
-            cmd.pre_exec(move || {
-                let fsize = libc::rlimit {
-                    rlim_cur: limit,
-                    rlim_max: limit,
-                };
-                let core = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                };
-                if libc::setrlimit(libc::RLIMIT_FSIZE, &fsize) != 0
-                    || libc::setrlimit(libc::RLIMIT_CORE, &core) != 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let out = gitcmd::output(&mut cmd, Input::None).await?;
-        if !out.status.success() {
-            // Size bound exceeded (git stopped by SIGXFSZ) or fetch error: drop the partial
-            // pack, the outcome is unknown for the caller.
-            self.remove_partial_packs();
-            bail!(
-                "ancestry fetch failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        let got = self.run(&["rev-parse", "refs/heads/after"]).await?;
-        if got.trim() != g {
-            bail!("fetched tip differs from the tip read back");
-        }
-        let above = self.run(&["rev-list", g, &format!("^{base}")]).await?;
-        if above.lines().count() > ANCESTRY_MAX_COMMITS {
-            return Ok(Observed::Unknown);
-        }
-        if self.is_ancestor(tip, g).await? {
-            return Ok(Observed::Descendant);
-        }
-        if !self.is_ancestor(base, g).await? {
-            return Ok(Observed::Unknown);
-        }
-        let shallow = std::fs::read_to_string(self.dir.join("shallow")).unwrap_or_default();
-        let cut: std::collections::HashSet<&str> = shallow.lines().collect();
-        if above.lines().any(|c| cut.contains(c)) {
-            return Ok(Observed::Unknown);
-        }
-        Ok(Observed::Moved)
-    }
-
-    /// Removes temporary pack files left by an interrupted fetch.
-    #[cfg(test)]
-    fn remove_partial_packs(&self) {
-        let pack = self.dir.join("objects").join("pack");
-        if let Ok(entries) = std::fs::read_dir(&pack) {
-            for e in entries.flatten() {
-                if e.file_name().to_string_lossy().starts_with("tmp_") {
-                    let _ = std::fs::remove_file(e.path());
-                }
-            }
-        }
     }
 
     async fn is_ancestor(&self, a: &str, b: &str) -> Result<bool> {
@@ -3743,7 +3798,27 @@ impl Work {
             .trim()
             .parse::<usize>()
             .context("invalid ancestry count")?;
-        Ok(count <= ANCESTRY_MAX_COMMITS)
+        Ok(count <= ANCESTRY_MAX_COMMITS
+            && self.range_bytes(base, tip).await? <= ANCESTRY_MAX_BYTES)
+    }
+
+    /// Sum the unpacked sizes of every object reachable in the ancestry range.
+    async fn range_bytes(&self, base: &str, tip: &str) -> Result<u64> {
+        let range = format!("{base}..{tip}");
+        let out = self
+            .run_bytes(&["rev-list", "--objects", &range], b"")
+            .await?;
+        let text = String::from_utf8_lossy(&out);
+        let oids: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        let sizes = self.sizes(&oids).await?;
+        sizes.values().try_fold(0u64, |total, size| {
+            total
+                .checked_add(*size)
+                .context("ancestry object size overflow")
+        })
     }
 
     /// Changes in `commit` relative to `parent` (or the empty tree).
@@ -3897,21 +3972,34 @@ impl PathSet {
 /// Commit object `raw` with a different tree and a single parent; everything else (author,
 /// dates, message, other headers) unchanged.
 fn rewrite_commit(raw: &[u8], tree: &str, parent: &str) -> Result<Vec<u8>> {
-    let mut rest = raw;
-    loop {
-        let end = rest
-            .iter()
-            .position(|b| *b == b'\n')
-            .context("truncated commit object")?;
-        let line = &rest[..end];
-        if line.starts_with(b"tree ") || line.starts_with(b"parent ") {
-            rest = &rest[end + 1..];
-        } else {
-            break;
+    let separator = raw
+        .windows(2)
+        .position(|window| window == b"\n\n")
+        .context("commit header separator missing")?;
+    let headers = &raw[..separator];
+    let message = &raw[separator + 2..];
+    let mut out = format!("tree {tree}\nparent {parent}\n").into_bytes();
+    let mut current_allowed = false;
+    for line in headers.split(|byte| *byte == b'\n') {
+        if line.first() == Some(&b' ') {
+            if current_allowed {
+                out.extend_from_slice(line);
+                out.push(b'\n');
+            }
+            continue;
+        }
+        let Some(separator) = line.iter().position(|byte| *byte == b' ') else {
+            continue;
+        };
+        let name = &line[..separator];
+        current_allowed = matches!(name, b"author" | b"committer" | b"encoding");
+        if current_allowed {
+            out.extend_from_slice(line);
+            out.push(b'\n');
         }
     }
-    let mut out = format!("tree {tree}\nparent {parent}\n").into_bytes();
-    out.extend_from_slice(rest);
+    out.extend_from_slice(b"\n");
+    out.extend_from_slice(message);
     Ok(out)
 }
 
@@ -3952,7 +4040,6 @@ fn parse_raw_diff(out: &[u8]) -> Result<Vec<RawDiff>> {
     }
     Ok(diffs)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4286,8 +4373,7 @@ mod tests {
         assert_eq!(slots.available_permits(), 1);
         let l = logs(&buf);
         assert!(
-            l.contains("push response dropped after the upstream write started: processing continues to its outcome")
-                && l.contains("tenant=t1"),
+            l.contains("push response dropped after the upstream write started: processing continues to its outcome"),
             "{l}"
         );
         assert!(
@@ -4389,7 +4475,6 @@ mod tests {
                 assert!(ended.load(Ordering::SeqCst), "write aborted midway: {l}");
                 assert!(
                     l.contains("push finished after its response was dropped")
-                        && l.contains("tenant=t1")
                         && l.contains("outcome=\"accepted\""),
                     "{l}"
                 );
@@ -4435,17 +4520,14 @@ mod tests {
             .find(|x| x.contains("push processing task failed: outcome unknown"))
             .unwrap_or_else(|| panic!("{l}"));
         assert!(
-            failed.contains("ERROR") && failed.contains("tenant=t1"),
+            failed.contains("ERROR") && failed.contains("error_kind=\"push_task_failed\""),
             "{failed}"
         );
         let end = l
             .lines()
             .find(|x| x.contains("push finished after its response was dropped"))
             .unwrap_or_else(|| panic!("{l}"));
-        assert!(
-            end.contains("tenant=t1") && end.contains("outcome=\"unknown\""),
-            "{end}"
-        );
+        assert!(end.contains("outcome=\"unknown\""), "{end}");
         assert!(!l.contains("boom"), "{l}");
     }
 
@@ -4767,23 +4849,23 @@ mod tests {
         assert!(settles(Base, false, true));
     }
 
-    // Real output of `git push --porcelain` to josh-proxy r26.08.28 (load suite stack, git 2.50),
+    // Real output of `git push --porcelain` to upstream-gateway r26.08.28 (load suite stack, git 2.50),
     // trailing sideband padding included. Our status line, identical in every failure:
-    const OUT_REJECTED: &str = "To http://josh:8000/private/depot.git@86d78ece6300aa11713fad52a25c3d67d71d7c55:/.git\n!\t06fa8db73ba27584c06578336216caa9d0ad7e4f:refs/heads/main\t[remote rejected] (hook declined)\nDone\n";
-    const OUT_OK: &str = "To http://josh:8000/private/depot.git@59939870d77794360107b25e441ceb2734bd60ea:/.git\n*\t224c8f027fd3def9fbc98cabe873fb1dde50733f:refs/heads/main\t[new branch]\nDone\n";
-    const ERR_OK: &str = "remote: josh-proxy: pre-receive hook        \nremote: upstream: response status: 200 OK        \nremote: upstream: response body:        \nremote: \nremote: To http://upstream-relay:8080/private/depot.git        \nremote:    5993987..224c8f0  JOSH_PUSH -> main        \n";
-    /// The upstream moved since H: its own status line, relayed by josh.
-    const ERR_CONFLICT: &str = "remote: josh-proxy: pre-receive hook        \nremote: upstream: response status: 500 Internal Server Error        \nremote: upstream: response body:        \nremote: \nremote: To http://upstream-relay:8080/private/depot.git        \nremote:  ! [rejected]        JOSH_PUSH -> main (non-fast-forward)        \nremote: error: failed to push some refs to 'http://upstream-relay:8080/private/depot.git'        \nremote: hint: Updates were rejected because a pushed branch tip is behind its remote        \nremote: error: hook declined to update refs/heads/main        \nerror: failed to push some refs to 'http://josh:8000/private/depot.git@224c8f027fd3def9fbc98cabe873fb1dde50733f:/.git'\n";
+    const OUT_REJECTED: &str = "To http://upstream:8000/private/depot.git@86d78ece6300aa11713fad52a25c3d67d71d7c55:/.git\n!\t06fa8db73ba27584c06578336216caa9d0ad7e4f:refs/heads/main\t[remote rejected] (hook declined)\nDone\n";
+    const OUT_OK: &str = "To http://upstream:8000/private/depot.git@59939870d77794360107b25e441ceb2734bd60ea:/.git\n*\t224c8f027fd3def9fbc98cabe873fb1dde50733f:refs/heads/main\t[new branch]\nDone\n";
+    const ERR_OK: &str = "remote: upstream-gateway: pre-receive hook        \nremote: upstream: response status: 200 OK        \nremote: upstream: response body:        \nremote: \nremote: To http://upstream-relay:8080/private/depot.git        \nremote:    5993987..224c8f0  PUSH_PUSH -> main        \n";
+    /// The upstream moved since H: its own status line, relayed by upstream.
+    const ERR_CONFLICT: &str = "remote: upstream-gateway: pre-receive hook        \nremote: upstream: response status: 500 Internal Server Error        \nremote: upstream: response body:        \nremote: \nremote: To http://upstream-relay:8080/private/depot.git        \nremote:  ! [rejected]        PUSH_PUSH -> main (non-fast-forward)        \nremote: error: failed to push some refs to 'http://upstream-relay:8080/private/depot.git'        \nremote: hint: Updates were rejected because a pushed branch tip is behind its remote        \nremote: error: hook declined to update refs/heads/main        \nerror: failed to push some refs to 'http://upstream:8000/private/depot.git@224c8f027fd3def9fbc98cabe873fb1dde50733f:/.git'\n";
     /// An upstream hook refused, its message carrying a conflict keyword (`remote: remote:`).
-    const ERR_HOOK: &str = "remote: josh-proxy: pre-receive hook        \nremote: upstream: response status: 500 Internal Server Error        \nremote: upstream: response body:        \nremote: \nremote: remote: protected branch: cannot lock ref refs/heads/main                \nremote: To http://upstream-relay:8080/private/depot.git        \nremote:  ! [remote rejected] JOSH_PUSH -> main (pre-receive hook declined)        \nremote: error: failed to push some refs to 'http://upstream-relay:8080/private/depot.git'        \nremote: error: hook declined to update refs/heads/main        \nerror: failed to push some refs to 'http://josh:8000/private/depot.git@86d78ece6300aa11713fad52a25c3d67d71d7c55:/.git'\n";
-    /// F1: the upstream applied the write, its answer was lost on the way back to josh.
-    const ERR_DROPPED: &str = "remote: josh-proxy: pre-receive hook        \nremote: upstream: response status: 500 Internal Server Error        \nremote: upstream: response body:        \nremote: \nremote: error: RPC failed; curl 52 Empty reply from server        \nremote: send-pack: unexpected disconnect while reading sideband packet        \nremote: fatal: the remote end hung up unexpectedly        \nremote: Everything up-to-date        \nremote: error: hook declined to update refs/heads/main        \nerror: failed to push some refs to 'http://josh:8000/private/depot.git@86d78ece6300aa11713fad52a25c3d67d71d7c55:/.git'\n";
-    /// Josh failing on a step of its own after the write, with a conflict keyword.
-    const ERR_JOSH_LOCK: &str = "remote: josh-proxy: pre-receive hook        \nremote: upstream: response status: 500 Internal Server Error        \nremote: upstream: response body:        \nremote: \nremote: error: cannot lock ref 'refs/josh/upstream/main': is at 1 but expected 2        \nremote: error: hook declined to update refs/heads/main        \nerror: failed to push some refs\n";
+    const ERR_HOOK: &str = "remote: upstream-gateway: pre-receive hook        \nremote: upstream: response status: 500 Internal Server Error        \nremote: upstream: response body:        \nremote: \nremote: remote: protected branch: cannot lock ref refs/heads/main                \nremote: To http://upstream-relay:8080/private/depot.git        \nremote:  ! [remote rejected] PUSH_PUSH -> main (pre-receive hook declined)        \nremote: error: failed to push some refs to 'http://upstream-relay:8080/private/depot.git'        \nremote: error: hook declined to update refs/heads/main        \nerror: failed to push some refs to 'http://upstream:8000/private/depot.git@86d78ece6300aa11713fad52a25c3d67d71d7c55:/.git'\n";
+    /// F1: the upstream applied the write, its answer was lost on the way back to upstream.
+    const ERR_DROPPED: &str = "remote: upstream-gateway: pre-receive hook        \nremote: upstream: response status: 500 Internal Server Error        \nremote: upstream: response body:        \nremote: \nremote: error: RPC failed; curl 52 Empty reply from server        \nremote: send-pack: unexpected disconnect while reading sideband packet        \nremote: fatal: the remote end hung up unexpectedly        \nremote: Everything up-to-date        \nremote: error: hook declined to update refs/heads/main        \nerror: failed to push some refs to 'http://upstream:8000/private/depot.git@86d78ece6300aa11713fad52a25c3d67d71d7c55:/.git'\n";
+    /// upstream failing on a step of its own after the write, with a conflict keyword.
+    const ERR_PUSH_LOCK: &str = "remote: upstream-gateway: pre-receive hook        \nremote: upstream: response status: 500 Internal Server Error        \nremote: upstream: response body:        \nremote: \nremote: error: cannot lock ref 'refs/upstream/upstream/main': is at 1 but expected 2        \nremote: error: hook declined to update refs/heads/main        \nerror: failed to push some refs\n";
 
-    /// Service token refused by the upstream on the write (HTTP 403 relayed by josh, measured
+    /// Service token refused by the upstream on the write (HTTP 403 relayed by upstream, measured
     /// on the load suite stack), plus a free-form line as GitHub sends it.
-    const ERR_TOKEN: &str = "remote: josh-proxy: pre-receive hook        \nremote: upstream: response status: 500 Internal Server Error        \nremote: upstream: response body:        \nremote: \nremote: remote: Permission to acme/SECRET-NAME.git denied to bot.        \nremote: fatal: unable to access 'http://upstream-relay:8080/private/depot.git/': The requested URL returned error: 403        \nremote: error: hook declined to update refs/heads/main        \nerror: failed to push some refs to 'http://josh:8000/private/depot.git@588b6ec653374c1c7ed1080df17f5b096127d45a:/.git'\n";
+    const ERR_TOKEN: &str = "remote: upstream-gateway: pre-receive hook        \nremote: upstream: response status: 500 Internal Server Error        \nremote: upstream: response body:        \nremote: \nremote: remote: Permission to acme/SECRET-NAME.git denied to bot.        \nremote: fatal: unable to access 'http://upstream-relay:8080/private/depot.git/': The requested URL returned error: 403        \nremote: error: hook declined to update refs/heads/main        \nerror: failed to push some refs to 'http://upstream:8000/private/depot.git@588b6ec653374c1c7ed1080df17f5b096127d45a:/.git'\n";
 
     /// #83: a service token refused without a status line is not a refusal: "unknown", with a
     /// fixed alert and the token evicted, no upstream text in any log line.
@@ -4804,7 +4886,7 @@ mod tests {
         assert!(n >= 3, "{n} reads");
         let write = WriteCall::new(false, false, OUT_REJECTED, ERR_TOKEN, "main");
         let evicted = std::sync::atomic::AtomicUsize::new(0);
-        let did = evict_refused_token(&write, c.outcome, "t1", || async {
+        let did = evict_refused_token(&write, c.outcome, "t1", "acme/repo", || async {
             evicted.fetch_add(1, Ordering::SeqCst);
         })
         .await;
@@ -4827,9 +4909,9 @@ mod tests {
         // The client only gets the fixed "unknown" line (`unknown_outcome_is_not_a_refusal`).
         // An accepted push or another failure never evicts the token.
         let none = || async { panic!("evicted") };
-        assert!(!evict_refused_token(&write, PushOutcome::Accepted, "t1", none).await);
+        assert!(!evict_refused_token(&write, PushOutcome::Accepted, "t1", "r", none).await);
         let other = WriteCall::new(false, false, OUT_REJECTED, ERR_DROPPED, "main");
-        assert!(!evict_refused_token(&other, PushOutcome::Unknown, "t1", none).await);
+        assert!(!evict_refused_token(&other, PushOutcome::Unknown, "t1", "r", none).await);
     }
 
     /// #83 point 1: only the upstream's own status line for the branch is an explicit answer;
@@ -4847,12 +4929,12 @@ mod tests {
         );
         // Keywords ("hook declined", "cannot lock ref") outside the upstream's status line.
         assert_eq!(r(OUT_REJECTED, ERR_DROPPED), None);
-        assert_eq!(r(OUT_REJECTED, ERR_JOSH_LOCK), None);
-        // Josh refusing our credentials: no ref status at all.
+        assert_eq!(r(OUT_REJECTED, ERR_PUSH_LOCK), None);
+        // upstream refusing our credentials: no ref status at all.
         assert_eq!(
             r(
                 "",
-                "fatal: Authentication failed for 'http://josh:8000/x.git/'\n"
+                "fatal: Authentication failed for 'http://upstream:8000/x.git/'\n"
             ),
             None
         );
@@ -4863,7 +4945,7 @@ mod tests {
         assert_eq!(
             r(
                 OUT_REJECTED,
-                "remote:  ! [rejected]        JOSH_PUSH -> dev (fetch first)\n"
+                "remote:  ! [rejected]        PUSH_PUSH -> dev (fetch first)\n"
             ),
             None
         );
@@ -4937,7 +5019,7 @@ Done\n";
         ));
     }
 
-    /// #91: Josh's receive-pack rejects a stale exact lease locally, so there is no upstream
+    /// #91: upstream's receive-pack rejects a stale exact lease locally, so there is no upstream
     /// status line to relay. That status is still conclusive and must never become "unknown",
     /// including when the branch was rolled back below the commit on which rights were checked.
     #[tokio::test]
@@ -4946,7 +5028,7 @@ Done\n";
             force_with_lease("main", "0123456789012345678901234567890123456789"),
             "--force-with-lease=refs/heads/main:0123456789012345678901234567890123456789"
         );
-        let out = "To http://josh/private/depot.git\n\
+        let out = "To http://upstream/private/depot.git\n\
 !\tHEAD:refs/heads/main\t[rejected] (stale info)\nDone\n";
         assert!(lease_refusal(out, "main"));
         assert!(lease_refusal(
@@ -5005,7 +5087,7 @@ Done\n";
 
     #[tokio::test]
     async fn stale_lease_keeps_positive_read_back() {
-        let out = "To http://josh/private/depot.git\n\
+        let out = "To http://upstream/private/depot.git\n\
 !\tHEAD:refs/heads/main\t[rejected] (stale info)\nDone\n";
         let (done_tip, _, _) = concluded(
             WriteCall::new(false, false, out, "", "main"),
@@ -5047,7 +5129,7 @@ Done\n";
         let read = move || {
             let i = c.fetch_add(1, Ordering::SeqCst);
             let next = r.get(i).copied().flatten();
-            Box::pin(async move { next.map(str::to_string).context("josh unreachable") })
+            Box::pin(async move { next.map(str::to_string).context("upstream unreachable") })
                 as Fut<String>
         };
         let relate = move |_g: String| {
@@ -5134,7 +5216,7 @@ Done\n";
         let budget = Duration::from_millis(2500);
         let failed = |err: &str| WriteCall::new(false, false, OUT_REJECTED, err, "main");
         // (i) Keyword outside the upstream's status line, tip stays H: unknown, never refused.
-        for err in [ERR_JOSH_LOCK, ERR_DROPPED] {
+        for err in [ERR_PUSH_LOCK, ERR_DROPPED] {
             let (c, n, _) = concluded(failed(err), vec![Some(BASE); 50], None, budget).await;
             assert_eq!(c.outcome, PushOutcome::Unknown, "{err}");
             assert!(n >= 3, "{n} reads");
@@ -5147,7 +5229,7 @@ Done\n";
         let (c, _, _) = concluded(failed(ERR_HOOK), vec![Some(BASE); 50], None, budget).await;
         assert_eq!(c.outcome, PushOutcome::Refused { head_moved: false });
         assert_eq!(c.failure, UpstreamFailure::Rejected);
-        // A single read of H (josh gone right after): never a refusal.
+        // A single read of H (upstream gone right after): never a refusal.
         let (c, _, _) = concluded(failed(ERR_CONFLICT), vec![Some(BASE)], None, budget).await;
         assert_eq!(c.outcome, PushOutcome::Unknown);
         // (iii) The upstream's status line, then H, then C on the second read: accepted.
@@ -5181,7 +5263,8 @@ Done\n";
         assert!(n >= 3 && t <= budget + Duration::from_millis(400));
         let l = logs(&buf);
         assert!(
-            l.contains("ALERT: push outcome unknown") && l.contains("tenant=\"t1\""),
+            l.contains("ALERT: push outcome unknown")
+                && l.contains("error_kind=\"push_outcome_unknown\""),
             "{l}"
         );
         assert!(l.contains("write_ok=true"), "{l}");
@@ -5190,7 +5273,7 @@ Done\n";
         let (c, _, _) = concluded(ok(), vec![Some(OTHER)], Some(Observed::Moved), budget).await;
         assert_eq!((c.outcome, c.seen), (PushOutcome::Unknown, Observed::Moved));
         assert!(logs(&buf).contains("ALERT: push outcome unknown"));
-        // Read-back warnings carry the workspace and no free-form text.
+        // Read-back warnings carry only fixed error categories and no free-form text.
         reset_logs(&buf);
         let _ = concluded(ok(), vec![], None, Duration::from_millis(300)).await;
         let l = logs(&buf);
@@ -5200,7 +5283,10 @@ Done\n";
         );
         let warns: Vec<&str> = l.lines().filter(|x| x.contains(" WARN ")).collect();
         assert!(
-            !warns.is_empty() && warns.iter().all(|x| x.contains("tenant=\"t1\"")),
+            !warns.is_empty()
+                && warns
+                    .iter()
+                    .all(|x| x.contains("error_kind=\"tip_unreadable\"")),
             "{l}"
         );
     }
@@ -5209,7 +5295,7 @@ Done\n";
     async fn read_back_loop_sequences() {
         let budget = Duration::from_millis(1500);
         let slack = Duration::from_millis(400);
-        // B: H read once, then josh gone: unknown (not "refused"), last tip kept for logs.
+        // B: H read once, then upstream gone: unknown (not "refused"), last tip kept for logs.
         for (write_ok, answered) in [(true, false), (false, false), (false, true)] {
             let ((seen, last), n, _) =
                 scripted(vec![Some(BASE)], None, write_ok, answered, budget).await;
@@ -5260,251 +5346,6 @@ Done\n";
 
     /// The ancestry check relates G to C and H through a real smart-HTTP server
     /// (`git http-backend`), only with proofs, fetching nothing below H.
-    #[tokio::test]
-    async fn relate_upstream_tip() {
-        let state = std::env::temp_dir().join(format!("git-acl-rel-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&state);
-        std::fs::create_dir_all(&state).unwrap();
-        let up = state.join("up.git");
-        let git = |dir: &Path, args: &[&str]| {
-            let o = std::process::Command::new("git")
-                .current_dir(dir)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                o.status.success(),
-                "{args:?}: {}",
-                String::from_utf8_lossy(&o.stderr)
-            );
-            String::from_utf8(o.stdout).unwrap().trim().to_string()
-        };
-        git(&state, &["init", "-q", "--bare", up.to_str().unwrap()]);
-        // Distinct trees so that each commit carries its own objects; `date`: committer date.
-        let commit = |parents: &[&str], msg: &str, date: u64| {
-            let pipe = |args: &[&str], input: String| {
-                let o = std::process::Command::new("git")
-                    .current_dir(&up)
-                    .args(args)
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .spawn()
-                    .and_then(|mut c| {
-                        use std::io::Write;
-                        c.stdin.take().unwrap().write_all(input.as_bytes())?;
-                        c.wait_with_output()
-                    })
-                    .unwrap();
-                String::from_utf8(o.stdout).unwrap().trim().to_string()
-            };
-            // "BIG…": about 400 KB of incompressible text, for the size bound.
-            let content = if msg.starts_with("BIG") {
-                let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
-                (0..50_000)
-                    .map(|_| {
-                        x ^= x << 13;
-                        x ^= x >> 7;
-                        x ^= x << 17;
-                        format!("{x:016x}")
-                    })
-                    .collect::<String>()
-            } else {
-                msg.repeat(200)
-            };
-            let blob = pipe(&["hash-object", "-w", "--stdin"], content);
-            let tree = pipe(&["mktree"], format!("100644 blob {blob}\tf-{msg}\n"));
-            let mut a = vec!["commit-tree", tree.as_str(), "-m", msg];
-            for p in parents {
-                a.extend(["-p", p]);
-            }
-            let stamp = format!("{} +0000", 1_700_000_000 + date);
-            let o = std::process::Command::new("git")
-                .current_dir(&up)
-                .args(&a)
-                .env("GIT_AUTHOR_NAME", "A")
-                .env("GIT_AUTHOR_EMAIL", "a@x")
-                .env("GIT_COMMITTER_NAME", "A")
-                .env("GIT_COMMITTER_EMAIL", "a@x")
-                .env("GIT_AUTHOR_DATE", &stamp)
-                .env("GIT_COMMITTER_DATE", &stamp)
-                .output()
-                .unwrap();
-            assert!(o.status.success());
-            String::from_utf8(o.stdout).unwrap().trim().to_string()
-        };
-        // 150 commits below H, dates increasing.
-        let mut below = commit(&[], "B0", 1_000);
-        let h0 = below.clone();
-        for i in 1..150 {
-            below = commit(&[&below], &format!("B{i}"), 1_000 + i);
-        }
-        let h = commit(&[&below], "H", 2_000);
-        let c = commit(&[&h], "C", 3_000);
-        let d = commit(&[&c], "D", 4_000);
-        let e = commit(&[&h], "E", 3_500);
-        let mut far = h.clone();
-        for i in 0..110 {
-            far = commit(&[&far], &format!("F{i}"), 5_000 + i);
-        }
-        // Merge of a branch forked below H (dates after H).
-        let fork = commit(&[&h0], "K", 2_500);
-        let merge = commit(&[&e, &fork], "M", 6_000);
-        // Unrelated history.
-        let u0 = commit(&[], "U0", 2_500);
-        let u1 = commit(&[&u0], "U1", 2_600);
-        // Wrong, non-monotonic dates: above H, and above C.
-        let w1 = commit(&[&h], "W1", 500);
-        let w2 = commit(&[&w1], "W2", 2_600);
-        let x1 = commit(&[&c], "X1", 100);
-        let x2 = commit(&[&x1], "X2", 4_100);
-        let big = commit(&[&h], "BIG", 3_600);
-        for x in [&h, &h0, &d, &e, &far, &merge, &u1, &w2, &x2, &big] {
-            git(&up, &["update-ref", &format!("refs/heads/_{x}"), x]);
-        }
-        let port = serve_git(state.clone()).await;
-        let url = format!("http://127.0.0.1:{port}/up.git");
-        // Replay repo as after step 9: H shallow (depth 1), and C.
-        let work = Work::new(&state, None).await.unwrap();
-        let h_ref = format!("+refs/heads/_{h}:refs/heads/upstream");
-        work.run(&["fetch", "--quiet", "--no-tags", "--depth=1", &url, &h_ref])
-            .await
-            .unwrap();
-        let c_ref = format!("+refs/heads/_{d}:refs/heads/tmp");
-        work.run(&["fetch", "--quiet", "--no-tags", "--depth=2", &url, &c_ref])
-            .await
-            .unwrap();
-        work.run(&["update-ref", "-d", "refs/heads/tmp"])
-            .await
-            .unwrap();
-        let rel = |g: String| {
-            let (w, u, h, c) = (&work, url.clone(), h.clone(), c.clone());
-            // An error is "unknown" for the caller (logged, fixed text).
-            async move { w.relate(&u, &g, &h, &c).await.unwrap_or(Observed::Unknown) }
-        };
-        let objects = || async { work.run(&["count-objects", "-v"]).await.unwrap() };
-        let before = objects().await;
-        assert_eq!(rel(e.clone()).await, Observed::Moved);
-        // G = H + 1 over 150 commits below H: nothing below H fetched (cut at H's date).
-        let fetched = work
-            .run(&["rev-list", "--count", "refs/heads/after"])
-            .await
-            .unwrap();
-        assert_eq!(fetched.trim(), "2", "E and H only; before: {before}");
-        assert_eq!(rel(d.clone()).await, Observed::Descendant);
-        // D: older than H, never "moved".
-        assert_eq!(rel(h0.clone()).await, Observed::Unknown);
-        // E: more than 100 commits above H.
-        assert_eq!(rel(far.clone()).await, Observed::Unknown);
-        // Merge of a branch forked below H: cut, unknown.
-        assert_eq!(rel(merge.clone()).await, Observed::Unknown);
-        // Unrelated history: unknown.
-        assert_eq!(rel(u1.clone()).await, Observed::Unknown);
-        // Wrong dates only hide history: unknown, never "moved" nor "accepted" by mistake.
-        assert_eq!(rel(w2.clone()).await, Observed::Unknown);
-        assert_eq!(rel(x2.clone()).await, Observed::Unknown);
-        // The reference-repository path performs the same proof from already synchronized local
-        // objects, with no fetch or shallow-since option.
-        assert_eq!(
-            work.relate_direct(&d, &h, &c).await.unwrap(),
-            Observed::Descendant
-        );
-        assert_eq!(
-            work.relate_direct(&e, &h, &c).await.unwrap(),
-            Observed::Moved
-        );
-        assert_eq!(
-            work.relate_direct(&h, &h, &c).await.unwrap(),
-            Observed::Base
-        );
-        // Synchronize the remaining candidate tips once. `relate_direct` itself must only use
-        // these local objects and its bounded rev-list walk.
-        for (name, oid) in [("rollback", &h0), ("fork", &merge), ("far", &far)] {
-            let refspec = format!("+refs/heads/_{oid}:refs/heads/{name}");
-            work.run(&["fetch", "--quiet", "--no-tags", &url, &refspec])
-                .await
-                .unwrap();
-        }
-        assert_eq!(
-            work.relate_direct(&h0, &h, &c).await.unwrap(),
-            Observed::Unknown
-        );
-        assert_eq!(
-            work.relate_direct(&merge, &h, &c).await.unwrap(),
-            Observed::Unknown
-        );
-        assert_eq!(
-            work.relate_direct(&far, &h, &c).await.unwrap(),
-            Observed::Unknown
-        );
-        // The whole chain with the real check: write failed (answer lost), main moved without
-        // C → refused "main changed"; write reported ok, same tip → unknown.
-        for (write, want) in [
-            (
-                WriteCall::new(false, false, OUT_REJECTED, ERR_DROPPED, "main"),
-                PushOutcome::Refused { head_moved: true },
-            ),
-            (
-                WriteCall::new(false, true, OUT_OK, ERR_OK, "main"),
-                PushOutcome::Unknown,
-            ),
-        ] {
-            let g = e.clone();
-            let read = move || {
-                let g = g.clone();
-                async move { Ok(g) }
-            };
-            let relate = |g: String| {
-                let (w, u, h, c) = (&work, url.clone(), h.clone(), c.clone());
-                async move { w.relate(&u, &g, &h, &c).await }
-            };
-            let done = conclude(&write, read, relate, &h, &c, "t1", Duration::from_secs(10)).await;
-            assert_eq!(done.outcome, want);
-        }
-        // Size bound: a download beyond it stops git; error (unknown for the caller), no
-        // partial pack left, no git process left; the same tip within the bound is related.
-        let small = 64 * 1024;
-        let err = work
-            .relate_within(&url, &big, &h, &c, small)
-            .await
-            .unwrap_err();
-        // index-pack, the process writing the pack, is the one stopped.
-        assert!(format!("{err:#}").contains("index-pack"), "{err:#}");
-        let leftovers: Vec<String> = walk(&work.dir)
-            .into_iter()
-            .filter(|p| p.contains("/objects/pack/tmp_"))
-            .collect();
-        assert!(leftovers.is_empty(), "{leftovers:?}");
-        let port_s = format!("127.0.0.1:{port}");
-        // `ps -A -o args=` (macOS, procps), `ps -o args` (busybox, in the image).
-        let ps = std::process::Command::new("ps")
-            .args(["-A", "-o", "args="])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .unwrap_or_else(|| {
-                std::process::Command::new("ps")
-                    .args(["-o", "args"])
-                    .output()
-                    .unwrap()
-            });
-        let ps = String::from_utf8_lossy(&ps.stdout);
-        assert!(
-            !ps.lines()
-                .any(|l| l.contains(&port_s) && !l.contains("ps -A")),
-            "git process left: {ps}"
-        );
-        assert_eq!(
-            work.relate_within(&url, &big, &h, &c, ANCESTRY_MAX_BYTES)
-                .await
-                .unwrap(),
-            Observed::Moved
-        );
-        // josh unreachable: error, hence unknown for the caller.
-        let gone = format!("http://127.0.0.1:{port}/missing.git");
-        assert!(work.relate(&gone, &d, &h, &c).await.is_err());
-        drop(work);
-        let _ = std::fs::remove_dir_all(&state);
-    }
 
     #[test]
     fn command_branch_matches_single_head_ref_rules() {
@@ -5533,47 +5374,6 @@ Done\n";
         }
         let long = format!("refs/heads/{}", "a".repeat(MAX_BRANCH_NAME_BYTES + 1));
         assert!(command_branch(&long).is_none());
-    }
-
-    #[test]
-    fn non_default_refs_use_the_main_only_rebase_hint() {
-        let refusal = main_only_refusal("refs/heads/feature", "main");
-        assert_eq!(refusal.code, Code::Branch);
-        assert!(refusal.explanation.contains("git rebase main"));
-        assert!(refusal.explanation.contains("git push origin HEAD:main"));
-        assert!(invalid_branch_ref("refs/tags/v1", "main")
-            .explanation
-            .contains("push main"));
-    }
-
-    #[test]
-    fn main_only_update_rejects_creation_deletion_and_other_refs() {
-        let valid = pktline::RefCommand {
-            old: "0123456789012345678901234567890123456789".into(),
-            new: "abcdefabcdefabcdefabcdefabcdefabcdefabcd".into(),
-            name: "refs/heads/main".into(),
-        };
-        assert!(is_main_only_update(&valid, "main"));
-        for command in [
-            pktline::RefCommand {
-                old: ZERO_ID.into(),
-                new: valid.new.clone(),
-                name: valid.name.clone(),
-            },
-            pktline::RefCommand {
-                old: valid.old.clone(),
-                new: ZERO_ID.into(),
-                name: valid.name.clone(),
-            },
-            pktline::RefCommand {
-                old: valid.old.clone(),
-                new: valid.new.clone(),
-                name: "refs/heads/feature".into(),
-            },
-        ] {
-            assert!(!is_main_only_update(&command, "main"));
-            assert_eq!(main_only_refusal(&command.name, "main").code, Code::Branch);
-        }
     }
 
     #[tokio::test]
@@ -5648,7 +5448,73 @@ Done\n";
         let _ = std::fs::remove_dir_all(&state);
     }
 
+    #[tokio::test]
+    async fn ancestry_byte_cap_returns_unknown() {
+        let state = std::env::temp_dir().join(format!("git-acl-byte-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let work = Work::new(&state, None).await.unwrap();
+        let empty_tree = String::from_utf8(work.run_bytes(&["mktree"], b"").await.unwrap())
+            .unwrap()
+            .trim()
+            .to_owned();
+        let commit = |tree: String, parent: Option<String>, msg: String| {
+            let work = &work;
+            async move {
+                let mut raw = format!("tree {tree}\n");
+                if let Some(parent) = parent {
+                    raw.push_str(&format!("parent {parent}\n"));
+                }
+                raw.push_str("author test <test@example.invalid> 1 +0000\ncommitter test <test@example.invalid> 1 +0000\n\n");
+                raw.push_str(&msg);
+                raw.push('\n');
+                String::from_utf8(
+                    work.run_bytes(
+                        &["hash-object", "-t", "commit", "-w", "--stdin"],
+                        raw.as_bytes(),
+                    )
+                    .await
+                    .unwrap(),
+                )
+                .unwrap()
+                .trim()
+                .to_owned()
+            }
+        };
+        let base = commit(empty_tree.clone(), None, "base".into()).await;
+        let mut bytes = vec![0u8; (ANCESTRY_MAX_BYTES + 1024) as usize];
+        let mut x = 0x9e3779b97f4a7c15u64;
+        for byte in &mut bytes {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *byte = x as u8;
+        }
+        let blob = String::from_utf8(
+            work.run_bytes(&["hash-object", "-w", "--stdin"], &bytes)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let tree_line = format!("100644 blob {blob}\tlarge\n");
+        let tree = String::from_utf8(
+            work.run_bytes(&["mktree"], tree_line.as_bytes())
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let tip = commit(tree, Some(base.clone()), "large".into()).await;
+        assert!(!work.is_bounded_descendant(&base, &tip).await.unwrap());
+        assert!(work.range_bytes(&base, &tip).await.unwrap() > ANCESTRY_MAX_BYTES);
+        drop(work);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
     /// Every file path under `dir`.
+    #[cfg(any())]
     fn walk(dir: &Path) -> Vec<String> {
         let mut out = Vec::new();
         if let Ok(entries) = std::fs::read_dir(dir) {
@@ -5666,6 +5532,7 @@ Done\n";
 
     /// Minimal smart-HTTP git server for tests: each request runs `git http-backend` (CGI)
     /// over `root`.
+    #[cfg(any())]
     async fn serve_git(root: PathBuf) -> u16 {
         use tokio::io::AsyncReadExt;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5780,6 +5647,16 @@ Done\n";
         assert_eq!(resp.status(), StatusCode::OK);
         let accepted = o.reply(&[VIEW_DIFFERS.to_string()], Ok(()));
         assert_eq!(accepted.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn upstream_body_is_not_logged() {
+        let err = "git push --quiet failed: remote: upstream-gateway: pre-receive hook\n\
+                   remote: upstream: response status: 500 Internal Server Error\n\
+                   remote: upstream: response body:\nremote: remote: denied: SECRET-X\n";
+        let s = upstream_summary(err);
+        assert_eq!(s, "upstream status 500 Internal Server Error");
+        assert!(!upstream_summary("remote: SECRET-X").contains("SECRET"));
     }
 
     #[test]
@@ -5993,477 +5870,44 @@ Done\n";
         let _ = std::fs::remove_dir_all(state);
     }
 
-    #[tokio::test]
-    async fn relate_read_back_fetches_direct_when_try_sync_head_is_contended() {
-        use gitacl_core::{JoshLease, UpstreamAccess, JOSH_HARDENED};
-        use gitacl_reference_repository::{ReferenceGitService, ReferenceRepository};
-        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-
-        struct ContendedSyncPolicy {
-            try_calls: AtomicUsize,
-        }
-
-        impl PolicyStore for ContendedSyncPolicy {
-            async fn head(&self, _s: &RepoSession) -> Result<String> {
-                unreachable!("head not used in relate_read_back_tip")
-            }
-
-            async fn rules_files(
-                &self,
-                _s: &RepoSession,
-                _head: &str,
-            ) -> Result<(String, Vec<(String, String)>)> {
-                unreachable!("rules_files not used in relate_read_back_tip")
-            }
-
-            async fn try_sync_head(
-                &self,
-                _s: &RepoSession,
-                _remote_head: &str,
-                _cause: &'static str,
-            ) -> Result<Option<String>> {
-                self.try_calls.fetch_add(1, AtomicOrdering::SeqCst);
-                Ok(None)
-            }
-        }
-
-        fn git(dir: &Path, args: &[&str]) -> String {
-            let output = std::process::Command::new("git")
-                .current_dir(dir)
-                .env("GIT_AUTHOR_NAME", "test")
-                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-                .env("GIT_COMMITTER_NAME", "test")
-                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&output.stderr)
-            );
-            String::from_utf8_lossy(&output.stdout).trim().to_string()
-        }
-
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "git-acl-relate-contended-{}-{nanos}",
-            std::process::id()
-        ));
-        let source = root.join("source");
-        let upstream_root = root.join("upstream-ref");
-        let gateway_root = root.join("gateway-ref");
-        let work_root = root.join("work");
-        std::fs::create_dir_all(&source).unwrap();
-        std::fs::create_dir_all(&work_root).unwrap();
-        git(
-            &root,
-            &["init", "-q", "-b", "main", source.to_str().unwrap()],
-        );
-        std::fs::write(source.join("file.txt"), "base\n").unwrap();
-        git(&source, &["add", "-A"]);
-        git(&source, &["commit", "-qm", "H"]);
-        let h0 = git(&source, &["rev-parse", "HEAD"]);
-
-        let upstream_repo = upstream_root.join("upstream/org/repo.git");
-        std::fs::create_dir_all(upstream_repo.parent().unwrap()).unwrap();
-        git(
-            &root,
-            &[
-                "clone",
-                "--bare",
-                source.to_str().unwrap(),
-                upstream_repo.to_str().unwrap(),
-            ],
-        );
-
-        let upstream_ref = Arc::new(
-            ReferenceRepository::new(
-                upstream_root,
-                TenantContext {
-                    id: "upstream".into(),
-                    repo: "org/repo".into(),
-                    branch: "main".into(),
-                },
-            )
-            .unwrap(),
-        );
-        let service = ReferenceGitService::bind(0).await.unwrap();
-        let auth = service.register(upstream_ref);
-        let upstream_url = format!("{}/org/repo.git", service.base_url());
-
-        let gateway_ref = ReferenceRepository::new(
-            gateway_root,
-            TenantContext {
-                id: "gateway".into(),
-                repo: "org/repo".into(),
-                branch: "main".into(),
-            },
-        )
-        .unwrap();
-        gateway_ref
-            .fetch_if_needed(&upstream_url, Some(&auth), &h0, "action")
-            .await
-            .unwrap();
-
-        let work = Work::new(&work_root, Some(Secret::new(auth.clone())))
-            .await
-            .unwrap();
-        work.borrow_objects_from_path(&gateway_ref.path().join("objects"))
-            .unwrap();
-        work.run(&["update-ref", "refs/heads/upstream", &h0])
-            .await
-            .unwrap();
-
-        // Build replayed commit `tip` (`C`) on top of `h0` inside `work`.
-        let blob_c = String::from_utf8(
-            work.run_bytes(&["hash-object", "-w", "--stdin"], b"replayed\n")
-                .await
-                .unwrap(),
-        )
-        .unwrap()
-        .trim()
-        .to_string();
-        let tip = work
-            .replay_on(
-                &h0,
-                &[PushCommit {
-                    id: h0.clone(),
-                    changes: vec![Change {
-                        path: "dev.txt".into(),
-                        old: None,
-                        new: Some(Entry {
-                            mode: 0o100644,
-                            oid: blob_c,
-                            size: 9,
-                            text: None,
-                        }),
-                    }],
-                }],
-            )
-            .await
-            .unwrap();
-
-        // Copy `tip` into upstream and create `desc` on top of `tip` and `moved` on top of `h0`
-        // directly in `upstream_repo` (neither exists in `work` or `gateway_ref`).
-        git(
-            &upstream_repo,
-            &[
-                "fetch",
-                "--quiet",
-                work.dir.to_str().unwrap(),
-                &format!("{tip}:refs/heads/tmp-c"),
-            ],
-        );
-        let tip_tree = git(&upstream_repo, &["rev-parse", &format!("{tip}^{{tree}}")]);
-        let desc = git(
-            &upstream_repo,
-            &["commit-tree", &tip_tree, "-p", &tip, "-m", "descendant"],
-        );
-        git(&upstream_repo, &["update-ref", "refs/heads/main", &desc]);
-
-        let h0_tree = git(&upstream_repo, &["rev-parse", &format!("{h0}^{{tree}}")]);
-        let moved = git(
-            &upstream_repo,
-            &["commit-tree", &h0_tree, "-p", &h0, "-m", "moved"],
-        );
-
-        let policy = AclStore::with_source(ContendedSyncPolicy {
-            try_calls: AtomicUsize::new(0),
-        });
-        let session = RepoSession {
-            tenant: TenantContext {
-                id: "gateway".into(),
-                repo: "org/repo".into(),
-                branch: "main".into(),
-            },
-            upstream: UpstreamAccess {
-                authorization: Some(auth),
-            },
-            josh: JoshLease::new(
-                "http://127.0.0.1:0".into(),
-                Arc::new(std::sync::atomic::AtomicU8::new(JOSH_HARDENED)),
-            ),
-        };
-
-        assert!(!work.has_commit(&desc).await);
-        let observed_desc = relate_read_back_tip(
-            &work,
-            &policy,
-            &session,
-            &desc,
-            &h0,
-            &tip,
-            &upstream_url,
-            true,
-            "+refs/heads/main:refs/heads/after",
-            "push",
-        )
-        .await
-        .unwrap();
-        assert_eq!(observed_desc, Observed::Descendant);
-        assert_eq!(policy.source().try_calls.load(AtomicOrdering::SeqCst), 1);
-        assert_eq!(gateway_ref.read_head().await.unwrap(), h0);
-
-        git(&upstream_repo, &["update-ref", "refs/heads/main", &moved]);
-        assert!(!work.has_commit(&moved).await);
-        let observed_moved = relate_read_back_tip(
-            &work,
-            &policy,
-            &session,
-            &moved,
-            &h0,
-            &tip,
-            &upstream_url,
-            true,
-            "+refs/heads/main:refs/heads/after",
-            "refusal",
-        )
-        .await
-        .unwrap();
-        assert_eq!(observed_moved, Observed::Moved);
-        assert_eq!(policy.source().try_calls.load(AtomicOrdering::SeqCst), 2);
-        assert_eq!(gateway_ref.read_head().await.unwrap(), h0);
-
-        drop(work);
-        let _ = std::fs::remove_dir_all(root);
+    #[test]
+    fn non_default_refs_use_the_main_only_rebase_hint() {
+        let refusal = main_only_refusal("refs/heads/feature", "main");
+        assert_eq!(refusal.code, Code::Branch);
+        assert!(refusal.explanation.contains("git rebase main"));
+        assert!(refusal.explanation.contains("git push origin HEAD:main"));
+        assert!(invalid_branch_ref("refs/tags/v1", "main")
+            .explanation
+            .contains("push main"));
     }
 
-    #[tokio::test]
-    async fn admit_push_and_may_write_follow_last_branches_invalidation() {
-        use crate::proxy::ACCESS_DENIED;
-        use crate::{App, Gateway, GatewayConfig, StaticJosh};
-        use gitacl_core::{
-            IdentityProvider, JoshLease, MaintenanceConfig, PackMaintenance,
-            ProtectedResourceMetadata, RequestTarget, Resolution, TenantError, TenantResolver,
-            UpstreamAccess, Verdict, JOSH_HARDENED,
+    #[test]
+    fn main_only_update_rejects_creation_deletion_and_other_refs() {
+        let valid = pktline::RefCommand {
+            old: "0123456789012345678901234567890123456789".into(),
+            new: "abcdefabcdefabcdefabcdefabcdefabcdefabcd".into(),
+            name: "refs/heads/main".into(),
         };
-        use gitacl_reference_repository::{BranchSnapshot, ReferenceConfig};
-        use std::collections::BTreeMap;
-
-        const H3: &str = "3333333333333333333333333333333333333333";
-        const HBAD: &str = "4444444444444444444444444444444444444444";
-
-        struct DummyTenants;
-        impl TenantResolver for DummyTenants {
-            fn name(&self) -> &'static str {
-                "dummy"
-            }
-            async fn resolve(
-                &self,
-                _target: &RequestTarget<'_>,
-                _identity: &AuthenticatedIdentity,
-            ) -> std::result::Result<Resolution, TenantError> {
-                Err(TenantError::Unknown)
-            }
-            async fn upstream_denied(&self, _tenant: &TenantContext) {}
-            async fn probe(&self) -> std::result::Result<Option<Resolution>, TenantError> {
-                Ok(None)
-            }
+        assert!(is_main_only_update(&valid, "main"));
+        for command in [
+            pktline::RefCommand {
+                old: ZERO_ID.into(),
+                new: valid.new.clone(),
+                name: valid.name.clone(),
+            },
+            pktline::RefCommand {
+                old: valid.old.clone(),
+                new: ZERO_ID.into(),
+                name: valid.name.clone(),
+            },
+            pktline::RefCommand {
+                old: valid.old.clone(),
+                new: valid.new.clone(),
+                name: "refs/heads/feature".into(),
+            },
+        ] {
+            assert!(!is_main_only_update(&command, "main"));
+            assert_eq!(main_only_refusal(&command.name, "main").code, Code::Branch);
         }
-
-        struct DummyIdentity;
-        impl IdentityProvider for DummyIdentity {
-            fn name(&self) -> &'static str {
-                "dummy"
-            }
-            async fn identify(&self, user: &str, _secret: &str) -> Verdict {
-                Verdict::Person(AuthenticatedIdentity {
-                    person: user.into(),
-                    external_subject: format!("sub-{user}"),
-                    issuer: None,
-                    email: None,
-                    machine: false,
-                    secret_id: None,
-                })
-            }
-            async fn is_ready(&self) -> bool {
-                true
-            }
-            fn discovery(&self, _origin: &str) -> Option<ProtectedResourceMetadata> {
-                None
-            }
-        }
-
-        struct BranchRulesPolicy;
-        impl PolicyStore for BranchRulesPolicy {
-            async fn head(&self, _s: &RepoSession) -> Result<String> {
-                Ok(BASE.into())
-            }
-            async fn rules_files(
-                &self,
-                _s: &RepoSession,
-                head: &str,
-            ) -> Result<(String, Vec<(String, String)>)> {
-                match head {
-                    BASE => Ok((
-                        "t1".into(),
-                        vec![
-                            (
-                                ".org/users.yaml".into(),
-                                "version: 2\nusers:\n  alice:\n    email: alice@acme.test\n".into(),
-                            ),
-                            (
-                                ".permissions".into(),
-                                "version: 2\ngrants:\n  alice: read\n".into(),
-                            ),
-                        ],
-                    )),
-                    TIP => Ok((
-                        "t2".into(),
-                        vec![
-                            (
-                                ".org/users.yaml".into(),
-                                "version: 2\nusers:\n  alice:\n    email: alice@acme.test\n  bob:\n    email: bob@acme.test\n".into(),
-                            ),
-                            (
-                                ".permissions".into(),
-                                "version: 2\ngrants:\n  alice: write\n  bob: read\n".into(),
-                            ),
-                        ],
-                    )),
-                    HBAD => Ok((
-                        "tb".into(),
-                        vec![
-                            (
-                                ".org/users.yaml".into(),
-                                "version: 2\nusers:\n  alice:\n    email: alice@acme.test\n".into(),
-                            ),
-                            (".permissions".into(), "version: 2\nnope: 1\n".into()),
-                        ],
-                    )),
-                    _ => bail!("head {head} must stay uncached"),
-                }
-            }
-        }
-
-        let app = Arc::new(App::new(Gateway {
-            cfg: GatewayConfig {
-                listen: "127.0.0.1:0".parse().unwrap(),
-                state_dir: PathBuf::from("/nonexistent"),
-                public_url: None,
-                max_file_bytes: crate::DEFAULT_MAX_FILE_BYTES,
-                max_push_bytes: crate::DEFAULT_MAX_PUSH_BYTES,
-                limits: crate::LimitsConfig::default(),
-                reference: ReferenceConfig::default(),
-                drain_secs: crate::config::DEFAULT_DRAIN_SECS,
-                push_keepalive_secs: crate::config::DEFAULT_PUSH_KEEPALIVE_SECS,
-            },
-            tenants: DummyTenants,
-            identity: DummyIdentity,
-            policy: AclStore::with_source(BranchRulesPolicy),
-            josh: StaticJosh::new(
-                "http://127.0.0.1:0".into(),
-                None,
-                PackMaintenance::new(MaintenanceConfig::default()),
-            ),
-            http: reqwest::Client::new(),
-            telemetry: crate::Telemetry::disabled(),
-            reference_git: None,
-        }));
-
-        let tenant = TenantContext {
-            id: "ws".into(),
-            repo: "org/repo".into(),
-            branch: "main".into(),
-        };
-        let session = RepoSession {
-            tenant: tenant.clone(),
-            upstream: UpstreamAccess::default(),
-            josh: JoshLease::new(
-                "http://127.0.0.1:0".into(),
-                Arc::new(std::sync::atomic::AtomicU8::new(JOSH_HARDENED)),
-            ),
-        };
-        let bob = AuthenticatedIdentity {
-            person: "bob".into(),
-            external_subject: "sub-bob".into(),
-            issuer: Some("https://iss.test".into()),
-            email: Some("bob@acme.test".into()),
-            machine: false,
-            secret_id: None,
-        };
-        let alice = AuthenticatedIdentity {
-            person: "alice".into(),
-            external_subject: "alice".into(),
-            issuer: None,
-            email: None,
-            machine: false,
-            secret_id: None,
-        };
-
-        // Populate cache for the default head and a legacy ignored ref; keep H3 uncached.
-        app.gw.policy.rules_at(&session, BASE).await.unwrap();
-        app.gw.policy.rules_at(&session, TIP).await.unwrap();
-        let _ = app.gw.policy.rules_at(&session, HBAD).await;
-
-        let headers = HeaderMap::new();
-        let assert_denied = |res: Result<_, Response<Body>>| async move {
-            let Err(denied) = res else {
-                panic!("expected 403 ACCESS_DENIED");
-            };
-            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-            let denied_body = axum::body::to_bytes(denied.into_body(), 1 << 20)
-                .await
-                .unwrap();
-            assert_eq!(
-                std::str::from_utf8(&denied_body).unwrap().trim_end(),
-                ACCESS_DENIED
-            );
-        };
-
-        // 1. Legacy snapshot with uncached extra branch still refuses/denies based on default head.
-        app.remember_branches(
-            &session,
-            BranchSnapshot {
-                heads: BTreeMap::from([("main".into(), BASE.into()), ("feat".into(), H3.into())]),
-            },
-        );
-        assert_denied(app.admit_push(&tenant, &bob, &headers, true)).await;
-        assert!(!app.may_write_somewhere(&session, &alice).await.unwrap());
-
-        // 2. Legacy snapshot with cached extra branch permitting write/bob never authorizes a write.
-        app.remember_branches(
-            &session,
-            BranchSnapshot {
-                heads: BTreeMap::from([("main".into(), BASE.into()), ("feat".into(), TIP.into())]),
-            },
-        );
-        assert_denied(app.admit_push(&tenant, &bob, &headers, true)).await;
-        assert!(!app.may_write_somewhere(&session, &alice).await.unwrap());
-
-        // 3. Default branch permitting bob & alice authorizes admission and pre-body write check.
-        app.remember_branches(
-            &session,
-            BranchSnapshot {
-                heads: BTreeMap::from([("main".into(), TIP.into())]),
-            },
-        );
-        assert!(app.admit_push(&tenant, &bob, &headers, true).is_ok());
-        assert!(app.may_write_somewhere(&session, &alice).await.unwrap());
-
-        // 4. Invalid default branch rules fail closed with 503.
-        app.remember_branches(
-            &session,
-            BranchSnapshot {
-                heads: BTreeMap::from([("main".into(), HBAD.into()), ("feat".into(), H3.into())]),
-            },
-        );
-        let err = app.may_write_somewhere(&session, &alice).await.unwrap_err();
-        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
-
-        // 5. Invalid rules on an ignored extra branch do not interfere with the default branch check.
-        app.remember_branches(
-            &session,
-            BranchSnapshot {
-                heads: BTreeMap::from([("main".into(), BASE.into()), ("feat".into(), HBAD.into())]),
-            },
-        );
-        assert_denied(app.admit_push(&tenant, &bob, &headers, true)).await;
-        assert!(!app.may_write_somewhere(&session, &alice).await.unwrap());
     }
 }

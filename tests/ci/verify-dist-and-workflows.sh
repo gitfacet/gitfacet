@@ -339,7 +339,7 @@ assert len(public_rust) == 1 and (public_rust[0].get("with") or {}).get("shared-
 assert (public_rust[0].get("with") or {}).get("save-if") in (False, "false")
 
 # Endurance suite remains in the release deployment chain.
-# Endurance suite (josh pack maintenance): runs in cd-e2e-live on the release image, before the
+# Endurance suite (native Git pack maintenance): runs in cd-e2e-live on the release image, before the
 # live suite, so it gates every deployment.
 e2e_live = workflows["cd-e2e-live.yml"]["jobs"]
 live_runs = [str(s.get("run") or "") for s in e2e_live["live"]["steps"]]
@@ -605,7 +605,7 @@ commit_file() { # commit_file PATH CONTENT -> prints new commit
 g init -q -b main
 c0=$(commit_file server/src.rs base)
 commit_file web/page.ts base >/dev/null
-commit_file tests/phase0/versions.env JOSH_TAG=a >/dev/null
+commit_file tests/phase0/versions.env ALPINE_DIGEST=sha256:test-a >/dev/null
 c0=$(commit_file tests/phase0/upstream/Dockerfile base)
 s=$(commit_file server/src.rs release)                    # released commit S
 rel=$(commit_file dist/release/DIST_MANIFEST.txt "source_commit=$s")
@@ -631,11 +631,11 @@ expect "cd-dist: web only, S deployed" "$(STUB_DEMO_RUNS='9 success\n' STUB_ARTI
 expect "cd-dist: web only, last deploy failed" "$(STUB_DEMO_RUNS='9 failure\n8 success\n' STUB_ARTIFACT="deployed-release-$s" dist_scope "$web")" changed=true
 expect "cd-dist: web only, deployed release is older" "$(STUB_DEMO_RUNS='9 success\n' STUB_ARTIFACT="deployed-release-$c0" dist_scope "$web")" changed=true
 expect "cd-dist: web only, API error" "$(STUB_FAIL=1 dist_scope "$web")" changed=true
-# Finding 1 (cd-dist side): a josh version bump is shipped.
+# Finding 1 (cd-dist side): an Alpine runtime pin change is shipped.
 g checkout -q main
-josh=$(commit_file tests/phase0/versions.env JOSH_TAG=c)
-g update-ref refs/remotes/origin/main "$josh"
-expect "cd-dist: tests/phase0 change" "$(STUB_DEMO_RUNS='9 success\n' STUB_ARTIFACT="deployed-release-$s" dist_scope "$josh")" changed=true
+alpine=$(commit_file tests/phase0/versions.env ALPINE_DIGEST=sha256:test-c)
+g update-ref refs/remotes/origin/main "$alpine"
+expect "cd-dist: tests/phase0 change" "$(STUB_DEMO_RUNS='9 success\n' STUB_ARTIFACT="deployed-release-$s" dist_scope "$alpine")" changed=true
 # Finding 4: a re-run on a commit older than the release is refused.
 expect "cd-dist: re-run of an older commit" "$(STUB_DEMO_RUNS='9 success\n' STUB_ARTIFACT="deployed-release-$s" dist_scope "$c0")" exit=1
 : "$rel"
@@ -932,7 +932,7 @@ if [ -n "$IMG" ]; then
   docker run -d --name smoke-dev -p 127.0.0.1:19090:19090 \
     -e IDENTITY_PROVIDER=dev -e GITACL_DEV_ALLOW_REMOTE=1 \
     -e GITHUB_REPO=https://github.com/test/repo -e PORT=19090 \
-    -e JOSH_REMOTE=http://127.0.0.1:1 "$IMG" >/dev/null
+    -e GITACL_UPSTREAM_URL=http://127.0.0.1:1 "$IMG" >/dev/null
   hz=$(wait_http http://127.0.0.1:19090/healthz)
   rd=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19090/ready || true)
   [ "$hz" = 200 ] || { docker logs smoke-dev; echo "smoke-dev /healthz=$hz"; exit 1; }
@@ -949,7 +949,7 @@ if [ -n "$IMG" ]; then
     -e GITHUB_REPO=https://github.com/test/repo \
     -e PUBLIC_URL=https://gw.example.test \
     -e PORT=19091 \
-    -e JOSH_REMOTE=http://127.0.0.1:1 "$IMG" >/dev/null
+    -e GITACL_UPSTREAM_URL=http://127.0.0.1:1 "$IMG" >/dev/null
   hz=$(wait_http http://127.0.0.1:19091/healthz)
   rd=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19091/ready || true)
   wk=$(curl -fsS http://127.0.0.1:19091/.well-known/oauth-protected-resource)

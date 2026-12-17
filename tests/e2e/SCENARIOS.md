@@ -1,6 +1,6 @@
 # E2E Scenario Specification — `core` Module (`git-acl` Server)
 
-This document specifies **one by one** all end-to-end scenarios that the server module (`server/` + `josh-proxy`) must validate in CI, from simplest to most complex, so they can be reviewed, agreed on, and automated.
+This document specifies **one by one** all end-to-end scenarios that the server module (`server/` with native `FacetEngine` materialization) must validate in CI, from simplest to most complex, so they can be reviewed, agreed on, and automated.
 
 ---
 
@@ -15,19 +15,13 @@ The harness tests the full server as a **Git black box** with zero external depe
               │ HTTP Git Smart Protocol
               ▼
 ┌───────────────────────────┐
-│ Auth module (`dev` mode)  │  IDENTITY_PROVIDER=dev: returns <user> directly
-├───────────────────────────┤
-│ Core module (`server/`)   │  git-acl-gateway (crates/acl + crates/gateway)
-└─────────────┬─────────────┘
-              │ Pinned URL @<HEAD><filter>.git
-              ▼
-┌───────────────────────────┐
-│   josh-proxy (hardened)   │  uploadpack.allow*SHA1InWant = false
+│ Auth + gateway (`server/`)│  IDENTITY_PROVIDER=dev
+│ Native FacetEngine         │  materialized facets and ReaderGuard
 └─────────────┬─────────────┘
               │ HTTP + local service token
               ▼
 ┌───────────────────────────┐
-│ Upstream Git (container)  │  Local repo (lighttpd + git http-backend)
+│ Upstream Git (container)  │  lighttpd + git http-backend
 └───────────────────────────┘
 ```
 
@@ -151,7 +145,7 @@ Prerequisite: before any write, every user must receive only their exact view.
 | **L08** | `[~]` | `prestataire` *(no-`@all` variant)* | `git clone` | **OK**: sees only `company-brain/**` and `dev/**`. **Absent**: `README.md`, `.org/**`, `rh/**`, `users/**`, `juridique/**`. |
 | **L09** | `[ ]` | `zoe` *(no group, built-in `@all`)* | `git clone` | **OK**: sees `/` and all directories opened by `@all` without being listed in any group file; no restricted directory (`rh/direction/**`, `rh/archives/confidentiel/**`, `users/**`, `juridique/**`). |
 | **L10** | `[ ]` | `claire`, `carole`, `bob` | Inspect `.permissions` after `clone` | Each user sees `.permissions` only for directories where they have at least `read` (`claire` sees `rh/.permissions`, never `rh/direction/.permissions`; `bob` sees `users/bob/.permissions`, never `users/alice/.permissions`). |
-| **L11** | `[~]` | `bob` | `git fetch origin <sha_blob_grille_salaires>` and `<sha_upstream_commit>` | **Denied** (`not our ref` / `unadvertised object`), 0 hidden objects received (verifies `josh-proxy` hardening). |
+| **L11** | `[~]` | `bob` | `git fetch` and raw `POST /git-upload-pack` for hidden commit, tree, blob and abbreviated blob IDs | **Denied** for every alternate path, 0 hidden objects received. This verifies the native alternates barrier. |
 | **L12** | `[~]` | `antoine`, `bob` | `git ls-remote` while upstream also has a `brouillon` branch and a `v1` tag | Output contains **exactly** `HEAD` (-> `refs/heads/main`) and `refs/heads/main`; `git fetch origin brouillon` fails. |
 | **L13** | `[~]` | `alice` | Request to `.../depot.git:/.git`, `.../depot.git@<sha>.git`, `.../autre.git`, `.../depot.git/info/lfs/objects` | **HTTP `404`** after authentication. |
 | **L14** | `[~]` | `antoine`, `bob` | An invalid `.permissions` exists at upstream HEAD (injected directly upstream), then fixed | While invalid: **HTTP `503`** for everyone (even a repository admin) and `GET /ready` = **`503`**. After fix: automatic recovery without restart. |
@@ -233,7 +227,7 @@ Cases where the user tries to add a file over something that already exists (vis
 | ID | Status | Actor | Situation | Exact action | Expected client-side | Expected upstream-side |
 |---|---|---|---|---|---|---|
 | **C01** | `[ ]` | `claire` (and `bob`) | **File created at exact path of an existing hidden file** (`rh/direction/grille-salaires.md` is invisible in her clone) | Creates `rh/direction/grille-salaires.md` with other content + push | **Denied**: `rh/direction/grille-salaires.md: unauthorized` | `HEAD` unchanged; real `grille-salaires.md` strictly intact |
-| **C02** | `[ ]` | `claire` | **File created with exact name of an existing hidden directory** (`claire` has `write` on `rh/`, does not see `rh/direction/`) | Creates a **file** named `rh/direction` + push | **Denied**: `rh/direction: unauthorized` *(critical safeguard: without slashless exclusion + gateway check, josh would overwrite the hidden directory!)* | `HEAD` unchanged; `rh/direction/` directory and `grille-salaires.md` intact |
+| **C02** | `[ ]` | `claire` | **File created with exact name of an existing hidden directory** (`claire` has `write` on `rh/`, does not see `rh/direction/`) | Creates a **file** named `rh/direction` + push | **Denied**: `rh/direction: unauthorized` *(critical safeguard: without slashless exclusion + gateway check, facet-engine would overwrite the hidden directory!)* | `HEAD` unchanged; `rh/direction/` directory and `grille-salaires.md` intact |
 | **C03** | `[ ]` | `claire` | **File created with exact name of a hidden subdirectory** (`rh/archives/confidentiel/`) | Creates a **file** named `rh/archives/confidentiel` + push | **Denied**: `rh/archives/confidentiel: unauthorized` | `HEAD` unchanged; `rh/archives/confidentiel/audit.md` intact |
 | **C04** | `[ ]` | `claire` | **File created inside a hidden subdirectory** | Creates `rh/archives/confidentiel/faux.md` + push | **Denied**: `unauthorized` | `HEAD` unchanged; `rh/archives/confidentiel/` intact |
 | **C05** | `[ ]` | `alice` | **Collision on another user's personal space** | Creates a file `users/bob` or `users/bob/notes.md` + push | **Denied**: `unauthorized` | `HEAD` unchanged; `users/bob/` intact |
@@ -259,7 +253,7 @@ Cases where the user tries to add a file over something that already exists (vis
 | **X06** | `[ ]` | `carole` | **Move into a more open directory** | `git mv rh/direction/grille-salaires.md rh/grille-salaires.md` + push | **Denied**: `different-readers` | `HEAD` unchanged |
 | **X07** | `[~]` | `alice`, `bob` | **Branches & tags** | (a) `git push origin HEAD:refs/heads/essai`; (b) push to existing hidden branch `refs/heads/brouillon`; (c) `git push origin v1`; (d) `git push origin :refs/heads/main` | **Denied**: `branch: only the main branch is accepted` | `HEAD` and branches unchanged (`main` only) |
 | **X08** | `[ ]` | `bob` | **Force push** | `git commit --amend` then `git push --force origin main` | **Denied**: `fast-forward` | `HEAD` unchanged |
-| **X09** | `[ ]` | `bob` | **Push options** | `git push -o force origin main` and `git push -o base=main origin main` (including forged client sending push-options unadvertised) | **Denied**; no option forwarded to `josh-proxy` | `HEAD` unchanged; hidden commits intact |
+| **X09** | `[ ]` | `bob` | **Push options** | `git push -o force origin main` and `git push -o base=main origin main` (including forged client sending push-options unadvertised) | **Denied**; no option forwarded to `FacetEngine` | `HEAD` unchanged; hidden commits intact |
 | **X10** | `[ ]` | `bob` | **Merge commit** | Creates a merge commit (2 parents) on `dev/` + push | **Denied**: `merge: replay your work with git pull --rebase` | `HEAD` unchanged |
 | **X11** | `[ ]` | `bob` | **Symlink & submodule** | (a) `ln -s ../rh/direction/grille-salaires.md dev/lien` + push; (b) add `.gitmodules` + gitlink entry `dev/sm` + push | **Denied**: `format: symlinks and submodules are not allowed` | `HEAD` unchanged |
 | **X12** | `[ ]` | `bob` | **File size limit** | File > 100 MiB in `dev/` (or in a hidden directory -> `unauthorized` only) | **Denied**: `file-too-large` (or `unauthorized` if hidden directory) | `HEAD` unchanged |

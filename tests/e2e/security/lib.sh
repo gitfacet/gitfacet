@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # Security test harness helpers (docs/security/remediation-plan.md § 8.3). Loaded after
-# tests/e2e/core/lib.sh (upstream, josh, `dev` gateways, ok/ko/check assertions).
+# tests/e2e/core/lib.sh (upstream, facet-engine, `dev` gateways, ok/ko/check assertions).
 
 # shellcheck disable=SC2034 # used by the blocks (jwt.sh, dos.sh)
 SEC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -172,8 +172,7 @@ sec_gateway() {
   local name="$1" port state; shift
   port="$(free_port)"; state="${SEC_STATE:-$WORK/state-$name}"
   mkdir -p "$state"
-  env IDENTITY_PROVIDER=dev UPSTREAM_BACKEND=local-git GITACL_LISTEN="127.0.0.1:$port" GITACL_JOSH_URL="$JOSH" \
-    JOSH_REMOTE="http://127.0.0.1:$(upstream_port)" \
+  env IDENTITY_PROVIDER=dev UPSTREAM_BACKEND=local-git GITACL_LISTEN="127.0.0.1:$port" GITACL_CACHE_DIR="$state" GITACL_UPSTREAM_URL="http://127.0.0.1:$(upstream_port)" \
     GITACL_REPO=private/depot GITACL_STATE_DIR="$state" \
     GITACL_UPSTREAM_USER=svc GITACL_UPSTREAM_TOKEN=jeton-de-service-amont \
     RUST_LOG="${RUST_LOG:-info}" NO_COLOR=1 "$@" \

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Counting HTTP relay in front of josh-proxy (security harness, T-DOS-09).
+"""Counting HTTP relay in front of FacetEngine (security harness, T-DOS-09).
 
 Forwards each request as-is to the target and appends a "METHOD path" line to
 the log file for every request received.

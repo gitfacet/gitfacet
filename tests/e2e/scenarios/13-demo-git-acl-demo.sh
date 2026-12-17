@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Real repository etdej/git-acl-demo (a98ef33) served by the Rust gateway in front of hardened josh:
+# Real repository etdej/git-acl-demo (a98ef33) served by the Rust gateway in front of hardened facet-engine:
 # views of all six users, auth rejections, and denied pushes without mutating upstream.
 . "$(dirname "$0")/../lib/e2e.sh"
 scenario 13 "MUST HOLD" "Real repository etdej/git-acl-demo: views for 6 roles, auth rejections, and denied pushes without upstream mutation"

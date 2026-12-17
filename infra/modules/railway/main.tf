@@ -1,4 +1,4 @@
-# SaaS project: web app, gateway, managed Postgres, and josh cache, in ONE Railway environment.
+# SaaS project: web app, gateway, managed Postgres, and gateway_cache, in ONE Railway environment.
 # lachieh/railway scopes every setting per environment; custom domains go through
 # terraform-community-providers/railway (railwayc), which is the only provider that returns the
 # expected DNS records.
@@ -19,10 +19,10 @@ resource "railway_database" "postgres" {
   engine         = "postgres"
 }
 
-resource "railway_volume" "josh_cache" {
+resource "railway_volume" "gateway_cache" {
   environment_id = var.environment_id
-  name           = var.josh_cache_volume_name
-  size_mb        = var.josh_cache_size_mb
+  name           = var.gateway_cache_volume_name
+  size_mb        = var.gateway_cache_size_mb
   # Railway adds these alerts to every volume and keeps them: without them the plan proposes to
   # remove 80 and 95 on every run.
   usage_alerts = [80, 95, 100]
@@ -45,10 +45,9 @@ locals {
     # web over Railway's private network: plain http (the gateway accepts it for a
     # .railway.internal host) on web's own port. web listens on :: (HOSTNAME above), so it
     # answers over both IPv6 and IPv4.
-    GITFACET_CONTROL_URL  = "http://web.railway.internal:3000"
-    JOSH_POOL_MAX_WORKERS = tostring(var.josh_pool_max_workers)
-    JOSH_POOL_CACHE_DIR   = "/cache/josh"
-    GITACL_REFERENCE_DIR  = "/cache/reference"
+    GITFACET_CONTROL_URL = "http://web.railway.internal:3000"
+    GITACL_CACHE_DIR     = "/cache"
+    GITACL_UPSTREAM_URL  = "https://github.com"
     # Read by Railway, not by the image: start as root so dist/saas/entrypoint.sh can hand the
     # volume (mounted as root) to user git before dropping privileges.
     RAILWAY_RUN_UID                = "0"
@@ -115,7 +114,7 @@ resource "railway_service" "gateway" {
   variables                = local.gateway_variables
   secret_variables         = local.gateway_secret_variables
   secret_variables_version = var.secrets_version
-  volume_mounts            = { "/cache" = railway_volume.josh_cache.name }
+  volume_mounts            = { "/cache" = railway_volume.gateway_cache.name }
   # Never cached at the edge: git traffic and discovery stay uncached even if someone turns the
   # CDN on in the dashboard (an absent block would not undo that).
   cdn                 = { enabled = false }

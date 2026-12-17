@@ -8,7 +8,7 @@
 # - R3: real `gfct auth git-credential`: 401 -> erase (id_token cleared, refresh_token kept)
 #       -> automatic refresh -> git clone succeeds
 # - R4: OIDC_MAX_LIFETIME_SECS=3600 override rejects 86400s and accepts 3600s
-# - R5: upstream push refusal leaks no internal detail, upstream token, or josh URL
+# - R5: upstream push refusal leaks no internal detail, upstream token, or facet-engine URL
 #
 # Usage: tests/e2e/run-oidc-e2e.sh
 set -u -o pipefail
@@ -30,7 +30,6 @@ compose() {
     --env-file "$PHASE0_DIR/versions.env" --env-file "$HERE/versions.env" \
     -f "$HERE/compose.yaml" -f "$HERE/compose.dev.yaml" "$@"
 }
-josh_port() { compose port josh 8000 | sed -nE 's/.*:([0-9]+)$/\1/p'; }
 upstream_port() { compose port upstream 80 | sed -nE 's/.*:([0-9]+)$/\1/p'; }
 up_exec() { compose exec -T -u lighttpd upstream "$@"; }
 up_git() { up_exec git -C "$REPO_PATH" "$@"; }
@@ -86,10 +85,7 @@ ISSUER=$(python3 -c "import json; print(json.load(open('$WORK/idp/ready.json'))[
 TOKEN_ENDPOINT=$(python3 -c "import json; print(json.load(open('$WORK/idp/ready.json'))['token_endpoint'])")
 CA_CERT=$(python3 -c "import json; print(json.load(open('$WORK/idp/ready.json'))['ca_cert'])")
 
-compose up -d --build --quiet-pull upstream josh >"$WORK/compose.log" 2>&1 || { cat "$WORK/compose.log" >&2; exit 1; }
-JOSH_PORT="$(josh_port)"
-[ -n "$JOSH_PORT" ] || { echo "josh port not found" >&2; exit 1; }
-JOSH_URL="http://127.0.0.1:$JOSH_PORT"
+compose up -d --build --quiet-pull upstream >"$WORK/compose.log" 2>&1 || { cat "$WORK/compose.log" >&2; exit 1; }
 UPSTREAM_PORT="$(upstream_port)"
 [ -n "$UPSTREAM_PORT" ] || { echo "upstream port not found" >&2; exit 1; }
 UPSTREAM_URL="http://127.0.0.1:$UPSTREAM_PORT"
@@ -126,10 +122,9 @@ start_gw() {
     ORG_DOMAIN=externe.example \
     GITHUB_REPO=https://github.com/private/depot \
     UPSTREAM_BACKEND=local-git \
-    JOSH_REMOTE="$UPSTREAM_URL" \
     GITACL_UPSTREAM_USER=svc \
     GITACL_UPSTREAM_TOKEN=jeton-de-service-amont \
-    GITACL_JOSH_URL="$JOSH_URL" \
+    GITACL_CACHE_DIR="$state" GITACL_UPSTREAM_URL="$UPSTREAM_URL" \
     GITACL_LISTEN="127.0.0.1:$port" \
     GITACL_STATE_DIR="$state" \
     PUBLIC_URL="http://127.0.0.1:$port" \
@@ -247,7 +242,7 @@ else
   ko "R4 OIDC_MAX_LIFETIME_SECS=3600" "unexpected behavior"
 fi
 
-# R5: upstream write refusal (403/hook) leaks no upstream secret, raw error, or internal josh URL.
+# R5: upstream write refusal (403/hook) leaks no upstream secret, raw error, or internal facet-engine URL.
 up_exec sh -c "printf '#!/bin/sh\necho Write access to repository not granted: secret-amont-interdit-xyz >&2\nexit 1\n' > $REPO_PATH/hooks/pre-receive && chmod +x $REPO_PATH/hooks/pre-receive"
 HEAD_BEFORE="$(up_git rev-parse refs/heads/main | tr -d '\r')"
 printf 'new note\n' > "$WORK/c-r2-ok/dev/notes.md"
@@ -261,7 +256,7 @@ up_exec rm -f "$REPO_PATH/hooks/pre-receive"
 if grep -Eq 'git-acl: (denied: refs/heads/main: upstream:|refusé : refs/heads/main : amont :)' <<<"$push_out" && \
   grep -Eq "contact the administrator|prévenez l'administrateur" <<<"$push_out" && \
   ! grep -q 'pull --rebase' <<<"$push_out" && \
-  ! grep -qE 'secret-amont-interdit-xyz|jeton-de-service-amont|127\.0\.0\.1:'"$JOSH_PORT" <<<"$push_out" && \
+  ! grep -qE 'secret-amont-interdit-xyz|jeton-de-service-amont|127\.0\.0\.1:'"$UPSTREAM_PORT" <<<"$push_out" && \
   [ "$HEAD_BEFORE" = "$HEAD_AFTER" ]; then
   ok "R5 upstream push denial: upstream code, HEAD intact, zero secret/URL leak"
 else

@@ -36,7 +36,7 @@ must "existing clone: git fetch right after S, nothing from S received" "" \
   "$(list_markers "$WORK/avant" 'MARQUEUR-SECRET-S|MSG-CACHE-S|layoffs')"
 say "existing clone fetch: $(grep1 'forced|main|fatal')"
 
-# Every request forwarded to josh is pinned, and the filter matches rules at that same commit:
+# Every request forwarded to facet-engine is pinned, and the filter matches rules at that same commit:
 # at S, claire's filter excludes rh/.
 logS="$(gw_logs | grep 'user=claire ' | grep "head=$S")"
 must "claire requests at commit S: all use filter from S rules (rh/ excluded)" "filter=:/:exclude[::rh]" \

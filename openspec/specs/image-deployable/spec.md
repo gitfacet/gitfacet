@@ -4,28 +4,28 @@
 
 ## Purpose
 
-Define the single container image that delivers the git-acl MVP: what it contains, how it is configured (according to the chosen identity provider, `oidc` or `dev`, `identite` capability), when it stops and when it waits, how a platform (Railway, Docker) knows it is alive and ready, what it keeps, how it maintains josh-proxy and what it logs; and what the deployment must set on the upstream repository for its guarantees to hold.
+Define the single container image that delivers the git-acl MVP: what it contains, how it is configured (according to the chosen identity provider, `oidc` or `dev`, `identite` capability), when it stops and when it waits, how a platform (Railway, Docker) knows it is alive and ready, what it keeps, how it maintains FacetEngine and what it logs; and what the deployment must set on the upstream repository for its guarantees to hold.
 
 A "branch rule" (*ruleset* at GitHub) is a setting of the GitHub repository that restricts who can write on a branch; its "bypass list" names the only actors that escape it. An "administrator of the GitHub repository" is an account that has the administration role on the repository (or the owner role of the organization) at GitHub; they can modify or disable the rule.
 
-Terms: an "image" is the package that is deployed; an "instance" is a running copy. The "digest" of an image is its fingerprint, which designates an exact and immutable version. amd64 and arm64 are the two targeted processor families (Intel/AMD servers, and ARM chips such as recent Macs). An "unprivileged process" runs without the system's administrator rights. The "liveness check endpoint" says whether the process answers; the "readiness check endpoint" says whether it can serve Git operations. josh-proxy is the software placed behind the gateway that computes the filtered views. The "upstream token" is the service token that gives access to the GitHub repository. A "pack file" is a file in which Git stores compressed objects. HTTP codes cited: 200 success, 503 service unavailable.
+Terms: an "image" is the package that is deployed; an "instance" is a running copy. The "digest" of an image is its fingerprint, which designates an exact and immutable version. amd64 and arm64 are the two targeted processor families (Intel/AMD servers, and ARM chips such as recent Macs). An "unprivileged process" runs without the system's administrator rights. The "liveness check endpoint" says whether the process answers; the "readiness check endpoint" says whether it can serve Git operations. FacetEngine is the software placed behind the gateway that computes the filtered views. The "upstream token" is the service token that gives access to the GitHub repository. A "pack file" is a file in which Git stores compressed objects. HTTP codes cited: 200 success, 503 service unavailable.
 
 V1 is a thin gateway in front of the configured Git remote. GitHub remains the source of truth for upstream history and signed commits. Direct GitHub access, a second remote, or an upstream branch-ruleset bypass is the customer's responsibility and is outside the gateway guarantee. Secret rotation follows GitHub's standard revoke-and-replace practice. GPG/SSH signature verification, historical GDPR author scrubbing and an in-product approval workflow are outside V1. Governance is kept in `.permissions` and `.org/` files. Read and operator audit logs and indirect side-channel leakage follow the GitHub baseline. Pre-existing upstream symlinks, submodules and unsafe filenames are outside the gateway's historical scope.
 
 ## Requirements
 
-### Requirement: Content of the image
-The image SHALL contain the git-acl gateway, josh-proxy at version `r26.08.28` designated by its digest, unmodified, and git at a pinned version, written in the startup log (move detection depends on it). It MUST be published for amd64 and arm64 under the same name; all the base images MUST be designated by their digest. An upgrade of git SHALL be tested before being put into service.
+### Requirement: Content of the native image
 
-#### Scenario: same image on two architectures
-- **WHEN** the image is run on an amd64 server then on an arm64 Mac
-- **THEN** both instances start, and the josh-proxy version written in the startup log is `r26.08.28` in both cases
-- **AND** the git version written in the startup log is the same in both cases, the one pinned in the image
+The image SHALL contain the Rust gateway, `facet-engine`, `gix` and pinned Git helpers for amd64 and arm64. It MUST NOT contain a runtime Josh binary, Josh pool, mirror, lease manager or Josh environment variable. The startup log SHALL record the pinned Git version and native engine version without secrets.
+
+#### Scenario: native image contents
+- **WHEN** the image is inspected
+- **THEN** only the native gateway and Git helpers are present and no Josh executable or runtime configuration is shipped
 
 ### Requirement: Unprivileged process
 All the processes of the OSS image MUST run under a non-administrator user, without any additional system capability, and the image MUST work with a read-only file system except for the temporary folder `/tmp`.
 
-The SaaS image starts as root just long enough to prepare its volume (Railway volumes are mounted as root): `entrypoint.sh` MUST only create `/cache/josh`, `/cache/reference`, and the state folder, give them to the `git` user (UID 2001) if they do not already belong to it, then drop its privileges before launching anything else. Once started, processes of the SaaS image MUST NOT run as root; it MUST work with `--cap-drop=ALL` plus only the `CHOWN`, `SETUID` and `SETGID` capabilities, and no binary of the image SHALL keep a setuid or setgid bit.
+The SaaS image starts as root just long enough to prepare its volume (Railway volumes are mounted as root): `entrypoint.sh` MUST only create `/cache/<tenant>/<repo>/main.git`, `/cache/<tenant>/<repo>/facets.git`, and the transient state folder, give them to the `git` user (UID 2001) if they do not already belong to it, then drop its privileges before launching anything else. Once started, processes of the SaaS image MUST NOT run as root; it MUST work with `--cap-drop=ALL` plus only the `CHOWN`, `SETUID` and `SETGID` capabilities, and no binary of the image SHALL keep a setuid or setgid bit.
 
 #### Scenario: container user
 - **WHEN** the OSS image is run with `docker run --read-only --tmpfs /tmp …` (read-only file system, with an in-memory `/tmp` folder as the only writable location) then the processes are listed
@@ -37,44 +37,35 @@ The SaaS image starts as root just long enough to prepare its volume (Railway vo
 - **THEN** process no. 1 is `tini` and all processes, including `gitfacet-saas`, run as UID 2001
 
 ### Requirement: A single exposed port
-The gateway SHALL listen on the address given by `GITACL_LISTEN` (default `0.0.0.0:8080`), on all interfaces. josh-proxy MUST listen only on the container's local interface (`127.0.0.1`) and never be reachable from outside.
+The gateway SHALL listen on the address given by `GITACL_LISTEN` (default `0.0.0.0:8080`), on all interfaces. The native Git helpers MUST run as local child processes and never be reachable from outside.
 
-#### Scenario: josh unreachable from outside
+#### Scenario: native engine unreachable from outside
 - **GIVEN** an instance started with `GITACL_LISTEN=0.0.0.0:8080`
 - **WHEN** one lists from outside the container the ports open on its address
 - **THEN** only port 8080 answers
 
-### Requirement: Hardened josh-proxy
-josh-proxy MUST be started with `uploadpack.allowAnySHA1InWant`, `uploadpack.allowReachableSHA1InWant` and `uploadpack.allowTipSHA1InWant` set to `false`, imposed through the environment variables `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` (variables that Git reads as settings, before any configuration file). Otherwise these three settings allow obtaining a hidden object by its identifier.
+### Requirement: Hardened native upload-pack
 
-#### Scenario: hardened setting checked (12)
-- **WHEN** the `tests/phase0/` suite runs scenario 12 against josh-proxy as the image starts it
-- **THEN** the request for a hidden object by its identifier is refused
+Every local upload-pack child MUST receive `GIT_CONFIG_NOSYSTEM=1`, `GIT_DIR=facets.git`, `GIT_NAMESPACE=facets/<filter_hash>` and `uploadpack.allowAnySHA1InWant`, `uploadpack.allowReachableSHA1InWant` and `uploadpack.allowTipSHA1InWant` set to `false`. The gateway MUST validate every want before streaming it.
 
-### Requirement: Maintenance of josh's internal repository
-The gateway MUST repack live the pack files of each managed josh-proxy workspace (in the default
-`/tmp/josh-data` cache) as soon as they reach 20, with a margin below the limit of 32 beyond
-which every push fails (scenario 19), without stopping josh or changing the view identifiers,
-using the verified command cited in `tests/phase0/README.md`. `git repack -a -d` without `--cruft`,
-which deletes unreferenced objects, MUST NOT be run: it corrupts this repository.
+#### Scenario: hidden object blocked
+- **WHEN** a client requests a hidden object by identifier
+- **THEN** the native gateway refuses it and sends no object
 
-#### Scenario: repack threshold
-- **GIVEN** josh's internal repository has 19 pack files
-- **WHEN** a clone adds a twentieth one
-- **THEN** the gateway starts the repack, and only one pack file remains afterwards
+### Requirement: Native repository maintenance
 
-#### Scenario: long series of pushes on one instance
-- **GIVEN** a new instance
-- **WHEN** 45 acceptable pushes and 45 clones are chained through the gateway on this same instance
-- **THEN** all the pushes succeed, without the josh-proxy error `The slotmap turned out to be too small with 32 entries`
+The gateway MUST maintain `main.git` and `facets.git` independently with commit-graph, MIDX, atomic repack and
+grace-period pruning under the repository Writer lock. There is no 32-pack ceiling. A repack MUST
+retain packs needed by active upload-pack streams and MUST never run concurrently with a ref
+publication or push replay.
 
-#### Scenario: repack without effect on the views (19)
-- **GIVEN** josh's internal repository has 34 pack files and clones are in progress
-- **WHEN** the gateway starts the repack
-- **THEN** a single pack file remains, the clones in progress succeed, the view heads keep their identifiers and the next push succeeds
+#### Scenario: repack with active streams
+- **GIVEN** a native repack starts while a clone is streaming
+- **WHEN** the new pack set is published
+- **THEN** the clone completes from retained packs and the next push remains available
 
 ### Requirement: Repacking never concurrent with a push
-The maintenance of the reference repository (repack, pruning of unreachable objects) and the write of a push MUST exclude each other on an instance, through the per-repository write lock: a maintenance waits for the end of the write in progress, and a write waits for the end of the maintenance. Pushes are no longer forwarded to josh-proxy; the repack of josh-proxy's internal repository only runs alongside reads (scenario 19).
+The maintenance of `main.git` and `facets.git` and the write of a push MUST exclude each other through the per-repository Writer lock. A maintenance waits for an active write, and a write waits for maintenance. Native upload-pack reads continue from retained packs while a replacement set is prepared.
 
 #### Scenario: push arrived during a repack
 - **GIVEN** the gateway has started a maintenance of the reference repository
@@ -87,7 +78,7 @@ The maintenance of the reference repository (repack, pruning of unreachable obje
 - **THEN** no push fails because of the maintenance: each one is accepted
 
 ### Requirement: Mandatory variables
-The instance MUST always require `GITACL_REPO` (path of the upstream repository on the Git server that josh-proxy relays, for example `acme/company-brain`). With the `oidc` identity provider (`identite` capability), it MUST also require `OIDC_ISSUER` (issuer, in https), `OIDC_AUDIENCES` (accepted values for the token's `aud` recipient, separated by commas) and `ORG_DOMAIN` (domain of the accepted emails, in lowercase). A private upstream repository requires `GITACL_UPSTREAM_TOKEN` (upstream token).
+The instance MUST always require `GITACL_REPO` (path of the upstream repository on the Git server that the gateway synchronizes, for example `acme/company-brain`). With the `oidc` identity provider (`identite` capability), it MUST also require `OIDC_ISSUER` (issuer, in https), `OIDC_AUDIENCES` (accepted values for the token's `aud` recipient, separated by commas) and `ORG_DOMAIN` (domain of the accepted emails, in lowercase). A private upstream repository requires `GITACL_UPSTREAM_TOKEN` (upstream token).
 
 #### Scenario: mandatory variable missing
 - **GIVEN** `IDENTITY_PROVIDER` is not defined and `ORG_DOMAIN` is not defined
@@ -101,10 +92,9 @@ The instance MUST always require `GITACL_REPO` (path of the upstream repository 
 
 ### Requirement: Optional variables
 The instance SHALL accept `GITACL_LISTEN` (listening address, default `0.0.0.0:8080`),
-`GITACL_BRANCH` (default `main`), `GITACL_JOSH_URL` (external josh-proxy for composed mode,
-unset by default), `JOSH_POOL_CACHE_DIR` (managed cache, default `/tmp/josh-data`),
-`JOSH_POOL_MAX_WORKERS` (default `1`), `JOSH_PROXY_BIN`, `JOSH_REMOTE`, `GITACL_STATE_DIR`
-(temporary working folder), `GITACL_UPSTREAM_USER` (default `x-access-token`),
+`GITACL_BRANCH` (default `main`), `GITACL_STATE_DIR` (temporary working folder),
+`FACET_SYNC_BUDGET_SECS`, `FACET_MAX_HISTORY_COMMITS`, `FACET_MAX_RULE_BYTES`,
+`FACET_MAX_PERIODS` and `FACET_MAX_REBUILD_WALL_TIME_SECS` for explicit native engine budgets, `GITACL_UPSTREAM_USER` (default `x-access-token`),
 `IDENTITY_PROVIDER` (`oidc` or `dev`, default `oidc`) and, with `oidc` only: `OIDC_ORG_ID` (only
 accept the tokens of this organization, Clerk), `OIDC_CLI_CLIENT_ID` (public OAuth client of the
 `gfct` CLI, advertised by the discovery), `OIDC_CLI_CLIENT_SECRET` (non-confidential secret of a
@@ -158,7 +148,7 @@ A configuration error (missing or malformed variable, non-https address, adverti
 
 #### Scenario: instance ready
 - **WHEN** all the checks succeed
-- **THEN** `/ready` answers HTTP 200 without details, and the log records that hardened josh-proxy, the configured identity provider (with `oidc`, the issuer), and the upstream repository check succeeded, without secrets
+- **THEN** `/ready` answers HTTP 200 without details, and the log records that hardened FacetEngine, the configured identity provider (with `oidc`, the issuer), and the upstream repository check succeeded, without secrets
 - **AND** with `dev`, the startup log also carries the `IDENTITY_PROVIDER=dev` warning (`identite` capability)
 
 #### Scenario: ready under push load
@@ -196,48 +186,44 @@ Every response of the gateway MUST carry `Cache-Control: no-store, private` and 
 - **WHEN** bob runs `git fetch`
 - **THEN** each HTTP response of the gateway carries `Cache-Control: no-store, private` and `Vary: Authorization`
 
-### Requirement: No durable state
-The OSS image (`dist/Dockerfile`) MUST NOT require a database, a persistent volume, or an external cache: its reference repository (defaulting to `<GITACL_STATE_DIR>/reference` when `GITACL_REFERENCE_DIR` is unset) and josh-proxy cache live in the rebuildable temporary working folder (`<GITACL_STATE_DIR>` / `/tmp`), whose loss on restart has no functional consequence, and several OSS instances SHALL be able to serve the same upstream repository at the same time, coordinated solely by conditional upstream writes.
+### Requirement: Rebuildable local Git state
 
-The SaaS image (`dist/Dockerfile.saas`), preserving the `saas-josh-pool` exception, mounts a single encrypted-at-rest persistent Railway Volume at `/cache`, holding `/cache/josh` (`JOSH_POOL_CACHE_DIR`) for each workspace's josh cache and `/cache/reference/<tenant>.git` (`GITACL_REFERENCE_DIR=/cache/reference`, mode `0700`, owned by UID 2001, outside `josh-pool`'s `/cache/josh` LRU disk-reclamation scope) for reference repositories, while `GITACL_STATE_DIR=/tmp/git-acl` remains ephemeral for transient push working repositories (`SEC-03`), and the `web` control plane keeps its data in Postgres. The volume MUST remain strictly rebuildable working/cache state: **it MUST NOT hold any token or secret**, at each startup any retained local reference copy MUST be strictly re-synchronized and reset to GitHub's refs (and rebuilt from scratch if missing, empty, or invalid) before `/ready` returns 200, and losing the volume has no correctness consequence (only forfeiting warm startup speed). Because a Railway Volume cannot be shared across replicas, Stage 1 deploys one vertically scaled Railway `gateway` instance (`dist/Dockerfile.saas`), while rolling deploys and stateless conditional-write instances remain safe.
-
-Production SHALL use Railway only; Hetzner VMs are out of scope. A push SHALL be confirmed only once the upstream accepted it.
+The native engine SHALL use `main.git` and `facets.git` under `/cache/<tenant>/<repo>/` on a
+persistent local block volume in the Railway image. The volume contains rebuildable Git repositories
+and no token or secret. On startup, `main.git` is strictly synchronized with GitHub and `facets.git`
+is validated or rebuilt before `/ready` returns 200. Losing either repository has no correctness
+consequence. The OSS image MAY place the same layout in `<GITACL_STATE_DIR>` or `/tmp`, and multiple
+stateless instances remain safe through conditional upstream writes. Railway Stage 1 uses one
+vertically scaled gateway because a volume is not shared across replicas. Production uses Railway
+only.
 
 #### Scenario: Railway volume is disposable
-- **GIVEN** the Railway Volume is empty or its rebuildable files are lost
+- **GIVEN** the Railway volume is empty or its rebuildable Git repositories are lost
 - **WHEN** the gateway starts
-- **THEN** it rebuilds the reference repository and josh-proxy cache from the upstream before `/ready` returns 200, with no loss of confirmed upstream commits
+- **THEN** it synchronizes `main.git`, rebuilds `facets.git` from it and becomes ready without losing
+  confirmed upstream commits
 
 #### Scenario: SaaS image after loss of the volume
-- **GIVEN** an instance of the SaaS image (`dist/Dockerfile.saas`) whose Railway Volume (`/cache`, holding `/cache/josh` and `/cache/reference`) is new and empty
-- **WHEN** alice clones her organization's repository after startup completes
-- **THEN** the clone succeeds without any other action, and the volume contains only rebuildable josh caches and reference repositories (no token or secret file)
+- **GIVEN** a new empty `/cache` volume
+- **WHEN** alice clones after startup
+- **THEN** the clone succeeds and `/cache` contains only rebuildable local Git repositories, with no
+  token or secret file
 
 #### Scenario: operations spread over two instances
-- **GIVEN** two fresh instances of the OSS image behind the same address
-- **WHEN** bob clones on the first one then runs `git fetch` on the second one
-- **THEN** the fetch receives no commit and `origin/main` keeps the same identifier
-
-#### Scenario: first clone after starting from scratch (11)
-- **GIVEN** an instance that has just started with an empty temporary folder
-- **WHEN** alice clones
-- **THEN** the clone succeeds without any other action
-
-#### Scenario: restart right after an accepted push
-- **GIVEN** bob's push was accepted
-- **WHEN** the instance restarts and loses its temporary folder
-- **THEN** bob's commit is on `main` of the upstream repository and in the next clone
+- **GIVEN** two fresh stateless instances serve the same upstream
+- **WHEN** bob clones on one instance and fetches on the other
+- **THEN** the fetch receives no duplicate commit and conditional writes preserve upstream history
 
 ### Requirement: Confined upstream token
-The upstream token MUST only be used between the gateway and the upstream repository: never returned to a client, never written in the log, an error message or a `/ready` response, and never given to josh-proxy, whose upstream is the gateway's internal service (`reference-repository` capability). The credentials sent by a client MUST NOT be forwarded to the upstream repository.
+The upstream token MUST only be used between the gateway and GitHub: never returned to a client, never written in logs, errors or `/ready`, and never passed to an upload-pack child. The credentials sent by a client MUST NOT be forwarded to the upstream repository.
 
 #### Scenario: upstream repository error
 - **GIVEN** the upstream repository refuses a push by bob
 - **WHEN** the gateway relays the refusal
 - **THEN** neither the response to bob nor the log contain the upstream token, and the upstream repository only saw the upstream token
 
-#### Scenario: josh-proxy without the token
-- **WHEN** one reads the environment and the incoming request headers of josh-proxy in a running instance
+#### Scenario: upload-pack without the token
+- **WHEN** one reads the environment and request headers of a local upload-pack child
 - **THEN** the upstream token appears in neither
 
 ### Requirement: Branch writes reserved to the gateway
@@ -363,7 +349,7 @@ In fixed-repository mode, each `/ready` upstream check SHALL join or trigger the
 - **THEN** the shared check fails within `GITACL_HEAD_CHECK_SECS` (`3 s`), `/ready` answers HTTP 503 in under 4 s, and the next probe or action starts a new check
 
 ### Requirement: Graceful shutdown
-On SIGTERM or SIGINT, the instance MUST refuse new connections at once and SHALL let the requests in flight finish for at most `GITACL_DRAIN_SECS` seconds (default 30, from 1 to 30; any other value stops the startup), then exit with code 0. In the all-in-one image, josh-proxy MUST be stopped only after the gateway has exited.
+On SIGTERM or SIGINT, the instance MUST refuse new connections at once and SHALL let requests in flight finish for at most `GITACL_DRAIN_SECS` seconds (default 30, from 1 to 30; any other value stops startup), then exit with code 0. Native repository files remain consistent through the Writer lock.
 
 #### Scenario: read in flight during a restart (G1)
 - **GIVEN** a read in progress that needs about 12 s
@@ -373,7 +359,7 @@ On SIGTERM or SIGINT, the instance MUST refuse new connections at once and SHALL
 #### Scenario: request that never ends
 - **GIVEN** `GITACL_DRAIN_SECS=30` and a request in flight that does not end
 - **WHEN** the instance receives SIGTERM
-- **THEN** the gateway exits with code 0 about 30 s later, then josh-proxy is stopped
+- **THEN** the gateway exits with code 0 about 30 s later after active native streams drain
 
 ### Requirement: Host stop delay
 The deployment MUST give the instance at least `GITACL_DRAIN_SECS` plus a few seconds between the stop signal and a forced kill. The provided Railway templates (`dist/railway/railway.toml` and `dist/saas/railway.toml`) SHALL set `drainingSeconds = 40` and the provided Compose file `stop_grace_period: 40s`. OpenTofu-managed Railway deployments (`infra/modules/railway`) MUST enforce an equivalent drain delay (configuring it in `infra/modules/railway/main.tf` is tracked as an infra follow-up because the Railway Terraform provider resource currently omits `drainingSeconds`).
@@ -398,7 +384,7 @@ The image MUST return HTTP 404 for Git LFS endpoints. It MUST treat an LFS point
 - **THEN** the image returns HTTP 404 and does not contact an LFS object store
 
 ### Requirement: V1 operational roadmap and pre-production gates
-The V1 roadmap SHALL include Josh view-diff CI, a minimal deployable image and targeted security audits. GitHub Free CI is advisory and non-blocking for now. Before production activation, pre-production SHALL exercise GitHub App installation, callback proof validation and long-lived token renewal or revocation. The weekly-cap reviewer key may be documented with its owner and rotation procedure, but no secret value SHALL be stored, printed or exposed in this repository.
+The V1 roadmap SHALL include native view-diff CI, a minimal deployable image and targeted security audits. GitHub Free CI is advisory and non-blocking for now. Before production activation, pre-production SHALL exercise GitHub App installation, callback proof validation and long-lived token renewal or revocation. The weekly-cap reviewer key may be documented with its owner and rotation procedure, but no secret value SHALL be stored, printed or exposed in this repository.
 
 #### Scenario: pre-production GitHub App plan
 - **GIVEN** the staging GitHub App and its callback are configured
@@ -406,15 +392,15 @@ The V1 roadmap SHALL include Josh view-diff CI, a minimal deployable image and t
 - **THEN** it records the live callback payload and proves that a revoked or suspended installation cannot serve the repository before production activation
 
 ### Requirement: Readiness conditions
-The conditions of `/ready` SHALL be: josh-proxy answers locally with the three hardened settings; with `oidc`, the issuer's discovery and keys are loaded; the reference repository is filled and the served head has its rules loaded; the upstream repository answers with the upstream token and contains `main`, per requirements `"Readiness answered from memory"` and `"Readiness refresh time limit"`.
+The conditions of `/ready` SHALL be: native repository validation succeeds with the three hardened upload-pack settings; with `oidc`, the issuer's discovery and keys are loaded; `main.git` is synchronized, `facets.git` metadata is valid and the served head has its rules loaded; the upstream repository answers with the upstream token and contains `main`, per requirements `"Readiness answered from memory"` and `"Readiness refresh time limit"`.
 
 #### Scenario: main missing upstream
 - **GIVEN** the upstream repository answers with the upstream token but no longer contains `main`
 - **WHEN** the platform calls `/ready` after any prior successful action head check is older than `GITACL_READY_CHECK_SECS=10` (or after an action head check observes `main` missing)
 - **THEN** the response is HTTP 503 with an empty body
 
-#### Scenario: josh-proxy not hardened
-- **GIVEN** josh-proxy answers locally without one of its three hardened settings
+#### Scenario: native upload-pack not hardened
+- **GIVEN** a local upload-pack configuration lacks one of its three hardened settings
 - **WHEN** the platform calls `/ready`
 - **THEN** the response is HTTP 503 with an empty body
 
@@ -434,3 +420,15 @@ The conditions of `/ready` SHALL be: josh-proxy answers locally with the three h
 - **GIVEN** workspaces A and B on one instance, B's repository outside the envelope, and zoe repository admin of A only
 - **WHEN** zoe calls `GET /status`
 - **THEN** the response lists only A's repository and A's counters, nothing in it reveals that B exists, and a caller with no workspace gets the 404 of an unknown address
+
+### Requirement: Native FacetEngine deployment
+
+The production image SHALL be a Docker Alpine image containing the Rust gateway, `gix` and Git
+helpers. It MUST mount persistent local block storage at `/cache` for `main.git` and `facets.git`,
+remove runtime Josh binaries, leases, pool health checks, pinned URLs, legacy Josh environment variables variables and the
+32-pack ceiling, and keep all active processes unprivileged. Josh is permitted only in test images.
+
+#### Scenario: clean production image
+- **WHEN** the image manifest and environment are inspected
+- **THEN** no runtime Josh binary, URL, lease or legacy Josh environment variables variable exists and `/cache` is the native
+  repository volume

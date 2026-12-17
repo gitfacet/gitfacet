@@ -1,25 +1,15 @@
-# Distributable git-acl image: Rust gateway (server/) + hardened josh-proxy in a single
-# PRIVATE image (private GHCR, never public). Built from the repository root:
-#   docker build -f dist/Dockerfile -t git-acl .
-# Two modes, selected by dist/entrypoint.sh:
-#   - all-in-one (default): josh-proxy and the gateway in the same container;
-#   - composed: GITACL_JOSH_URL points to an external josh-proxy, only the gateway runs.
-# Versions: dist/versions.env (same values as tests/phase0 and tests/e2e).
+# Distributable git-acl image: Rust gateway and native Alpine Git runtime.
+# Built from the repository root with `docker build -f dist/Dockerfile -t git-acl .`.
 
-ARG RUST_TAG=1.91.1-alpine3.22
-ARG RUST_DIGEST=sha256:8efbfb788786eeb127adc581394349c5fb567712156e0f8c2e499acadbc23756
+ARG RUST_TAG=1.99.0-alpine3.22
+ARG RUST_DIGEST=sha256:c3a5ad77ff2e5ec99fffaf62cb518e61a9dcbd9e1d7526d281a380db0be3bb3b
 ARG CARGO_CHEF_VERSION=0.1.78
-ARG JOSH_TAG=r26.08.28
-ARG JOSH_DIGEST=sha256:3c4fa03fffcd1578d613660889bf1ea8f59388a38b8301b1fba82f786d6b5a4b
+ARG ALPINE_TAG=3.22
+ARG ALPINE_DIGEST=sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 
-# --- Build: musl binary compatible with the josh image's Alpine base. ---
-# Dependencies are compiled in their own layer (cargo-chef), keyed on the Cargo manifests and
-# lock file only: a change to the gateway's own sources reuses it and recompiles only the
-# workspace crates. Same flags in both steps (--release --locked -p), so the final binary is
-# the one a single `cargo build` gives.
+# Build the gateway as a static musl binary.
 FROM --platform=$BUILDPLATFORM rust:${RUST_TAG}@${RUST_DIGEST} AS chef-base
 ARG CARGO_CHEF_VERSION
-# Build stages only (never in the final image): musl headers for ring, pinned cargo-chef.
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git,sharing=locked \
     apk add --no-cache musl-dev \
@@ -63,52 +53,44 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharin
     if [ -f /etc/cross-env ]; then . /etc/cross-env; fi; \
     cargo chef cook --release --locked -p git-acl-gateway --no-default-features \
     ${RUST_TARGET:+--target "$RUST_TARGET"} \
-    --features "tenant-single,policy-josh,josh-pool,identity-dev,identity-oidc,upstream-github,upstream-local-git" \
+    --features "tenant-single,identity-dev,identity-oidc,upstream-github,upstream-local-git" \
     --recipe-path recipe.json
 COPY server/ ./
-# The public image deliberately omits the gateway's private `telemetry` feature.
+# The public image deliberately omits the private telemetry feature.
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=zig-cache,target=/tmp/zig-cache,sharing=locked \
     if [ -f /etc/cross-env ]; then . /etc/cross-env; fi; \
     cargo build --release --locked -p git-acl-gateway --no-default-features \
     ${RUST_TARGET:+--target "$RUST_TARGET"} \
-    --features "tenant-single,policy-josh,josh-pool,identity-dev,identity-oidc,upstream-github,upstream-local-git" \
+    --features "tenant-single,identity-dev,identity-oidc,upstream-github,upstream-local-git" \
  && install -D -m 0755 "target/${RUST_TARGET:+$RUST_TARGET/}release/git-acl-gateway" /out/git-acl-gateway \
  && rm -rf /src/target
 
-# --- Runtime: official josh-proxy image (Alpine 3.22, git 2.50 in /opt/git-install/bin,
-# already in PATH; non-root user git, UID/GID 2001). The gateway starts josh-proxy through
-# JoshPool, so the image's s6 supervisor is not used. ---
-FROM joshproject/josh-proxy:${JOSH_TAG}@${JOSH_DIGEST}
+FROM alpine:${ALPINE_TAG}@${ALPINE_DIGEST}
 
 COPY --from=build --chmod=0755 /out/git-acl-gateway /usr/local/bin/git-acl-gateway
 COPY --chmod=0755 dist/entrypoint.sh /usr/local/bin/entrypoint.sh
-# Upgrade Alpine packages in the josh image (CVEs fixed since its release, security-image gate);
-# tini as PID 1 reaps orphaned git/exec child processes; strip all setuid/setgid bits (SEC-23);
-# create private working directories.
 RUN apk upgrade --no-cache \
- && apk add --no-cache tini \
+ && apk add --no-cache git tini ca-certificates wget \
+ && addgroup -g 2001 git \
+ && adduser -D -u 2001 -G git -h /home/git git \
  && find / -xdev -type f -perm /6000 -exec chmod a-s {} + \
- && install -d -o 2001 -g 2001 -m 0700 /tmp/git-acl /tmp/josh-data
+ && install -d -o 2001 -g 2001 -m 0700 /cache /tmp/git-acl
 
 LABEL org.opencontainers.image.title="git-acl" \
-      org.opencontainers.image.description="git-acl gateway + hardened josh-proxy (private image)"
+      org.opencontainers.image.description="Git ACL gateway with native Git runtime"
 
-# Non-root git user from the josh image, numeric (verifiable without /etc/passwd).
 USER 2001:2001
 WORKDIR /home/git
-# RUST_LOG applies to both the gateway and josh-proxy (which defaults to TRACE otherwise).
+VOLUME ["/cache"]
 ENV HOME=/home/git \
+    GITACL_CACHE_DIR=/cache \
     GITACL_STATE_DIR=/tmp/git-acl \
-    JOSH_POOL_CACHE_DIR=/tmp/josh-data \
-    JOSH_POOL_MAX_WORKERS=1 \
-    JOSH_PROXY_BIN=/usr/bin/josh-proxy \
-    JOSH_REMOTE=https://github.com \
+    GITACL_UPSTREAM_URL=https://github.com \
     RUST_LOG=info \
     NO_COLOR=1
 EXPOSE 8080
-# Liveness only (/healthz): a failing josh must not trigger a restart loop.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=20s --retries=3 \
   CMD wget -q -O /dev/null "http://127.0.0.1:${PORT:-8080}/healthz" || exit 1
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

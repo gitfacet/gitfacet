@@ -1,10 +1,7 @@
 //! Types shared by the core, gateway, and modules (plan §2.2).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
-
-use crate::maintenance::OpGuard;
 
 /// Validated upstream heads for one repository generation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -17,11 +14,6 @@ impl BranchSnapshot {
         self.heads.get(branch).map(String::as_str)
     }
 }
-
-/// Hardening state of a josh process, as seen by the gateway.
-pub const JOSH_UNKNOWN: u8 = 0;
-pub const JOSH_HARDENED: u8 = 1;
-pub const JOSH_UNSAFE: u8 = 2;
 
 /// Maximum length of a repository path (bytes).
 pub const MAX_REPO_PATH: usize = 255;
@@ -185,7 +177,7 @@ pub struct TenantContext {
     /// Workspace identifier. `^[a-z0-9][a-z0-9-]{0,63}$`. `default` in single-tenant mode,
     /// UUID in SaaS. Cache key and directory name.
     pub id: String,
-    /// Repository path at josh and upstream, without `.git`.
+    /// Repository path at the configured upstream, without `.git`.
     pub repo: String,
     /// Single served branch. Validated by [`valid_branch`](crate::valid_branch).
     pub branch: String,
@@ -227,7 +219,8 @@ impl RepoKey {
 /// Prepared upstream access, opaque to the core.
 #[derive(Clone, Default)]
 pub struct UpstreamAccess {
-    /// Complete `Authorization` header value josh will send upstream. `None`: unauthenticated.
+    /// Complete `Authorization` header value the gateway sends to upstream. `None` means
+    /// unauthenticated.
     pub authorization: Option<String>,
 }
 
@@ -267,110 +260,44 @@ pub struct ProtectedResourceMetadata {
     pub gitfacet_token_endpoint: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JoshOp {
-    /// Clone, fetch, reading rules.
-    Read,
-    /// Push.
-    Write,
-}
-
-/// josh returned 401 or 403: upstream refused the supplied credentials. The gateway returns 502
+/// upstream returned 401 or 403: upstream refused the supplied credentials. The gateway returns 502
 /// (never 401: `git` would erase the user's token) and calls `tenants.upstream_denied`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UpstreamDenied(pub u16);
 
 impl std::fmt::Display for UpstreamDenied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "upstream refused access (josh returned {})", self.0)
+        write!(f, "upstream refused access ({})", self.0)
     }
 }
 
 impl std::error::Error for UpstreamDenied {}
 
-#[derive(Debug)]
-pub enum JoshError {
-    /// → 503 + `Retry-After: 5`.
-    Busy,
-    /// → 503.
-    Unavailable(String),
-}
-
-/// Lease on a ready josh instance. While held: no process stop, no directory deletion,
-/// and (for `Write`) no packfile repack.
-pub struct JoshLease {
-    /// E.g. `http://127.0.0.1:18003`, without trailing `/`.
-    pub base_url: String,
-    /// Hardening state of THIS josh process (unknown, verified, unsafe).
-    pub hardening: Arc<AtomicU8>,
-    op: Option<OpGuard>,
-    release: Option<Box<dyn FnOnce() + Send + Sync>>,
-}
-
-impl JoshLease {
-    pub fn new(base_url: String, hardening: Arc<AtomicU8>) -> Self {
-        JoshLease {
-            base_url: base_url.trim_end_matches('/').to_string(),
-            hardening,
-            op: None,
-            release: None,
-        }
-    }
-
-    pub fn with_op(mut self, guard: OpGuard) -> Self {
-        self.op = Some(guard);
-        self
-    }
-
-    pub fn on_release(mut self, f: Box<dyn FnOnce() + Send + Sync>) -> Self {
-        self.release = Some(f);
-        self
-    }
-}
-
-impl Drop for JoshLease {
-    fn drop(&mut self) {
-        // First drop the op guard (operation finished, pack count updated), then release
-        // the process.
-        drop(self.op.take());
-        if let Some(f) = self.release.take() {
-            f();
-        }
-    }
-}
-
-impl std::fmt::Debug for JoshLease {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("JoshLease")
-            .field("base_url", &self.base_url)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Everything needed to talk to josh about a repository during a request.
+/// Everything needed to access one upstream repository during a request.
 #[derive(Debug)]
 pub struct RepoSession {
     pub tenant: TenantContext,
     pub upstream: UpstreamAccess,
-    pub josh: JoshLease,
+    pub upstream_base: String,
 }
 
 impl RepoSession {
-    /// `{base}/{repo}.git`
+    pub fn native(tenant: TenantContext, upstream: UpstreamAccess, upstream_base: String) -> Self {
+        Self {
+            tenant,
+            upstream,
+            upstream_base: upstream_base.trim_end_matches('/').to_string(),
+        }
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.upstream_base
+    }
+
     pub fn repo_url(&self) -> String {
-        format!("{}/{}.git", self.josh.base_url, self.tenant.repo)
+        format!("{}/{}.git", self.base_url(), self.tenant.repo)
     }
-    /// `{base}/{repo}.git@{head}{filter}.git`
-    pub fn pinned_url(&self, head: &str, filter: &str) -> String {
-        format!(
-            "{}/{}.git@{}{}.git",
-            self.josh.base_url, self.tenant.repo, head, filter
-        )
-    }
-    /// `{base}/~/graphql/{repo}.git`
-    pub fn graphql_url(&self) -> String {
-        format!("{}/~/graphql/{}.git", self.josh.base_url, self.tenant.repo)
-    }
+
     pub fn cache_key(&self) -> RepoKey {
         self.tenant.cache_key()
     }
@@ -507,33 +434,17 @@ mod tests {
 
     #[test]
     fn session_urls() {
-        let s = RepoSession {
-            tenant: TenantContext {
+        let s = RepoSession::native(
+            TenantContext {
                 id: "default".into(),
                 repo: "o/r".into(),
                 branch: "main".into(),
             },
-            upstream: UpstreamAccess::default(),
-            josh: JoshLease::new("http://j:8000/".into(), Arc::default()),
-        };
-        assert_eq!(s.repo_url(), "http://j:8000/o/r.git");
-        assert_eq!(
-            s.pinned_url("abc", ":/x"),
-            "http://j:8000/o/r.git@abc:/x.git"
+            UpstreamAccess::default(),
+            "http://upstream/".into(),
         );
-        assert_eq!(s.graphql_url(), "http://j:8000/~/graphql/o/r.git");
-    }
-
-    #[test]
-    fn lease_release_runs_once_on_drop() {
-        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let n2 = n.clone();
-        let lease =
-            JoshLease::new("http://j".into(), Arc::default()).on_release(Box::new(move || {
-                n2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }));
-        drop(lease);
-        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(s.repo_url(), "http://upstream/o/r.git");
+        assert_eq!(s.base_url(), "http://upstream");
     }
 
     #[test]

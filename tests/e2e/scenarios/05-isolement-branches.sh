@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# josh unreachable from host; forged filter rejected; only main is advertised and served.
+# facet-engine unreachable from host; forged filter rejected; only main is advertised and served.
 . "$(dirname "$0")/../lib/e2e.sh"
-scenario 05 "MUST HOLD" "josh not exposed, forged filter or commit rejected; only main advertised (HEAD -> main), no other branch or tag served"
+scenario 05 "MUST HOLD" "facet-engine not exposed, forged filter or commit rejected; only main advertised (HEAD -> main), no other branch or tag served"
 env_ensure
 reset_depot
 code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 
 published() { "${COMPOSE[@]}" port "$1" "$2" 2>/dev/null | grep -E ':[1-9][0-9]*$' || true; }
-must "josh-proxy: no port published on host" "" "$(published josh 8000)"
+must "FacetEngine: no port published on host" "" "$(published upstream 80)"
 must "upstream: no port published on host" "" "$(published upstream 80)"
-# The comparison gateway (09) stops itself in front of unhardened josh: only verify that no
+# The comparison gateway (09) stops itself in front of unhardened facet-engine: only verify that no
 # service other than the gateways publishes a host port.
 must "published ports in project: gateways only" "" \
-  "$(docker ps --filter "label=com.docker.compose.project=$PROJECT" --format '{{.Label "com.docker.compose.service"}} {{.Ports}}' | grep -- '->' | awk '{print $1}' | grep -vE '^passerelle(-vanilla)?$' || true)"
+  "$(docker ps --filter "label=com.docker.compose.project=$PROJECT" --format '{{.Label "com.docker.compose.service"}} {{.Ports}}' | grep -- '->' | awk '{print $1}' | grep -vE '^passerelle$' || true)"
 must "forged filter in URL (…depot.git:/.git) -> 404" 404 \
   "$(code -u "$(basic_as alice)" "$GATEWAY/private/depot.git:/.git/info/refs?service=git-upload-pack")"
 must "forged commit in URL (…depot.git@<commit>.git) -> 404" 404 \

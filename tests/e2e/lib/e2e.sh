@@ -26,26 +26,20 @@ COMPOSE=(docker compose -p "$PROJECT" --env-file "$PHASE0_DIR/versions.env" --en
 REPO_PATH=/srv/private/depot.git
 
 resolve_ports() {
-  GW_PORT="$("${COMPOSE[@]}" port passerelle 8080 2>/dev/null | sed 's/.*://')"
-  GWV_PORT="$("${COMPOSE[@]}" port passerelle-vanilla 8080 2>/dev/null | sed 's/.*://')"
+  GW_PORT="$(${COMPOSE[@]} port passerelle 8080 2>/dev/null | sed 's/.*://')"
   GATEWAY="http://127.0.0.1:${GW_PORT}"
-  GATEWAY_VANILLA="http://127.0.0.1:${GWV_PORT}"
-  if [ -n "${E2E_EXPLORE:-}" ]; then
-    JOSH_PORT="$("${COMPOSE[@]}" port josh 8000 2>/dev/null | sed 's/.*://')"
-    JOSH="http://svc:jeton-de-service-amont@127.0.0.1:${JOSH_PORT}"
-  fi
-  export GW_PORT GWV_PORT GATEWAY GATEWAY_VANILLA
+  export GW_PORT GATEWAY
 }
 
 # Repository URL through the gateway for an identity (HTTP Basic password is a token from the mock
 # provider via token_for below; username defaults to "x" as 2nd arg and is ignored by the gateway).
 gw_url() { echo "http://${2:-x}:$(token_for "$1")@127.0.0.1:${GW_PORT}/private/depot.git"; }
-gwv_url() { echo "http://x:$(token_for "$1")@127.0.0.1:${GWV_PORT}/private/depot.git"; }
+gwv_url() { gw_url "$@"; }
 
 up_exec() { "${COMPOSE[@]}" exec -T upstream "$@"; }
 up_git() { "${COMPOSE[@]}" exec -T -u lighttpd upstream git -C "$REPO_PATH" "$@"; }
 
-# Writes a branch (main by default) from a local repo directly into upstream (bypassing josh):
+# Writes a branch (main by default) from a local repo directly into upstream (directly):
 # simulates "a commit pushed upstream". The upstream server is not exposed on the host: a Git
 # bundle is piped through docker exec stdin.
 up_push() { # up_push <dir> [local-ref] [upstream-ref]
@@ -56,8 +50,7 @@ up_push() { # up_push <dir> [local-ref] [upstream-ref]
 }
 new_depot() { up_exec new-repo private depot; }
 
-# Waits for the main gateway (hardened josh verified, HEAD rules valid). The comparison gateway in
-# front of unhardened josh never becomes ready: it refuses to start (scenario 09).
+# Waits for the main gateway and for its initial rules to load.
 wait_gateway() {
   local i
   for i in $(seq 1 120); do
@@ -69,7 +62,7 @@ wait_gateway() {
 
 env_up() {
   idp_files || return 1
-  echo "Starting environment ($PROJECT, josh-proxy $JOSH_TAG, Rust gateway from server/)..."
+  echo "Starting environment ($PROJECT, native FacetEngine gateway from server/)..."
   COMPOSE_PROGRESS=plain BUILDKIT_PROGRESS=plain "${COMPOSE[@]}" up -d --build --wait --quiet-pull >"$WORK/compose-up.log" 2>&1 || {
     cat "$WORK/compose-up.log" >&2; return 1; }
   resolve_ports

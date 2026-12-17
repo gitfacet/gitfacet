@@ -83,18 +83,18 @@ assert_hidden_absent() {
   fi
   # Captured output, not a pipe: with pipefail, `grep -q` exiting on the first match kills git by
   # SIGPIPE and the leak would be reported as absent.
-  names="$(git -C "$d" log --all --name-only --format=)" || { fail "$d: git log --all failed"; return 1; }
+  names="$(GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 git -C "$d" log --all --name-only --format=)" || { fail "$d: git log --all failed"; return 1; }
   if grep -Eq '^(direction|rh)/' <<<"$names"; then
     fail "$d: direction/ or rh/ in git log --all"
     return 1
   fi
-  objects="$(git -C "$d" rev-list --objects --all)" || { fail "$d: git rev-list --objects failed"; return 1; }
+  objects="$(GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 git -C "$d" rev-list --objects --all)" || { fail "$d: git rev-list --objects failed"; return 1; }
   for oid in $HIDDEN_OIDS; do
     if grep -q "^$oid" <<<"$objects"; then
       fail "$d: hidden object $oid in rev-list --objects"
       return 1
     fi
-    if git -C "$d" cat-file -e "$oid" 2>/dev/null; then
+    if GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 git -C "$d" cat-file -e "$oid" 2>/dev/null; then
       fail "$d: hidden object $oid present (cat-file -e)"
       return 1
     fi

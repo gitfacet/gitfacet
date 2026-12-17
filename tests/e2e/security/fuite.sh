@@ -4,7 +4,7 @@
 
 # UPLOAD_Q: defined in url.sh.
 # shellcheck disable=SC2153
-FUITE_INTERNAL='josh|127\.0\.0\.1|upstream|:exclude|::rh'
+FUITE_INTERNAL='facet-engine|127\.0\.0\.1|upstream|:exclude|::rh'
 
 # headers_ok <label> [vary]: Cache-Control no-store + private, Vary Authorization, no Server header.
 headers_ok() {
@@ -58,11 +58,11 @@ sc_T_FUITE_01() {
   expect_code "push refusal (julien)" 403 200; headers_ok "push refusal"
   raw_get anon /ready; expect_code "/ready" 200; headers_ok "/ready"
   raw_get anon /healthz; expect_code "/healthz" 200; headers_ok "/healthz" no-vary
-  # Unreachable josh: 502 on advertisement, 503 on /ready.
-  SEC_WAIT=healthz sec_gateway fuite01 GITACL_JOSH_URL=http://127.0.0.1:9 || { ko "gateway without josh"; return; }
+  # Unreachable facet-engine: 502 on advertisement, 503 on /ready.
+  SEC_WAIT=healthz sec_gateway fuite01 GITACL_CACHE_DIR="$WORK/state-fuite01" GITACL_UPSTREAM_URL=http://127.0.0.1:9 || { ko "gateway without facet-engine"; return; }
   local gw; gw="http://127.0.0.1:$(cat "$WORK/port-fuite01")"
-  GW_BASE="$gw" raw_get alice "/private/depot.git/info/refs?$UPLOAD_Q"; expect_code "josh unreachable" 502 503; headers_ok "50x advertisement"
-  GW_BASE="$gw" raw_get anon /ready; expect_code "/ready without josh" 503; headers_ok "503 /ready"
+  GW_BASE="$gw" raw_get alice "/private/depot.git/info/refs?$UPLOAD_Q"; expect_code "facet-engine unreachable" 502 503; headers_ok "50x advertisement"
+  GW_BASE="$gw" raw_get anon /ready; expect_code "/ready without facet-engine" 503; headers_ok "503 /ready"
   sec_stop fuite01
   jwt_up || { ko "oidc gateway"; return; }
   GW_BASE="$JWT_GW" raw_get anon /.well-known/oauth-protected-resource
@@ -104,7 +104,7 @@ sc_T_FUITE_04() {
   assert_no_marker "push output" "$WORK/fuite04.out"
   # Lines from gateway ("remote:"); other lines are the URL the client itself provided.
   local remote_lines; remote_lines="$(grep -a '^remote:' "$WORK/fuite04.out")"
-  if grep -a -q -i -E 'josh|127\.0\.0\.1|http://' <<<"$remote_lines"; then
+  if grep -a -q -i -E 'facet-engine|127\.0\.0\.1|http://' <<<"$remote_lines"; then
     ko "internal detail in output" "$OUT"; else ok; fi
   assert_no_marker "gateway log" "$WORK/gateway-main.log"
   if [ "$(up_head)" = "$BASE" ]; then ok; else ko "upstream modified despite refusal"; fi
@@ -172,13 +172,15 @@ print("; ".join(sorted(hits)))
 }
 sc_T_FUITE_09() {
   cont_up || { ko "container startup"; return; }
-  local env
-  # shellcheck disable=SC2016 # expanded inside container
-  env="$(cx sh -c 'for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = josh-proxy ] && { tr "\0" "\n" <$p/environ; exit 0; }; done; echo NOT_FOUND')"
-  case "$env" in NOT_FOUND*|"") ko "josh-proxy process not found" ;; *) ok ;; esac
-  if grep -q -E '^(GITACL_UPSTREAM_TOKEN|GITHUB_TOKEN|OIDC_CLI_CLIENT_SECRET|INTERNAL_API_SECRET)=' <<<"$env"; then
-    ko "secret in josh-proxy environment" "$(printf '%s\n' "$env" | cut -d= -f1 | tr '\n' ' ')"
+  local gateway_count
+  gateway_count="$(cx sh -c 'pgrep -f git-acl-gateway | wc -l' | tr -d '[:space:]')"
+  if [ "$gateway_count" -ge 1 ]; then ok; else ko "git-acl-gateway process not found"; fi
+  if cx sh -c 'pgrep -af "josh-proxy|FacetEngine" >/dev/null 2>&1'; then
+    ko "legacy josh-proxy or FacetEngine process found"
   else ok; fi
+  local hits
+  hits="$(cx sh -c 'for p in /proc/[0-9]*; do c=$(cat "$p/comm" 2>/dev/null || true); case "$c" in git-acl-gateway|tini|sh) continue;; esac; tr "\0" "\n" <"$p/environ" 2>/dev/null; done' | grep -E '^(GITACL_UPSTREAM_TOKEN|GITHUB_TOKEN|OIDC_CLI_CLIENT_SECRET|INTERNAL_API_SECRET)=' || true)"
+  if [ -n "$hits" ]; then ko "secret in non-gateway process" "$hits"; else ok; fi
 }
 sc_T_FUITE_10() {
   jwt_up || { ko "oidc gateway"; return; }

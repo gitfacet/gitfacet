@@ -33,9 +33,8 @@ site, infra, or internal docs does not open one.
 
 **Exported** (allowlist, Git-tracked files only):
 
-- `server/crates/{acl,core,gateway}` and the seven OSS modules: `identity-dev`,
-  `identity-oidc`, `tenant-single`, `upstream-github`, `upstream-local-git`, `policy-josh`;
-  `josh-pool`;
+- `server/crates/{acl,core,gateway,facet-engine}` and the five OSS modules: `identity-dev`,
+  `identity-oidc`, `tenant-single`, `upstream-github`, `upstream-local-git`;
 - `cli/` and the two helper scripts needed by its tests;
 - packaging: `Dockerfile`, `entrypoint.sh`, `docker-compose.yml`, `railway.toml`,
   `git-acl.example.env`, `versions.env`, `.dockerignore`;

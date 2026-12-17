@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end suite: git client -> Rust gateway from server/ -> hardened josh-proxy -> upstream.
+# End-to-end suite: git client -> Rust gateway from server/ -> hardened FacetEngine -> upstream.
 # Usage: tests/e2e/run.sh            all scenarios
 #        tests/e2e/run.sh 04 08      only the specified scenarios (by number)
 # Variable: STRICT_OBSERVATIONS=1 -> an observation mismatch also returns a non-zero exit code.
@@ -40,7 +40,7 @@ env_down
 TIMEFORMAT='%R'
 start_env=$SECONDS
 env_up || { echo "Unable to start environment." >&2; exit 3; }
-echo "Environment ready in $((SECONDS - start_env))s (josh-proxy $JOSH_TAG, gateway built from server/ with rust:$RUST_TAG)"
+echo "Environment ready in $((SECONDS - start_env))s (FacetEngine $RUST_TAG, gateway built from server/ with rust:$RUST_TAG)"
 
 for s in "${SCENARIOS[@]}"; do
   id="$(basename "$s" | cut -c1-2)"

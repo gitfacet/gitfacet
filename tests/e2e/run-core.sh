@@ -3,7 +3,7 @@
 # upstream repo), without OIDC or GitHub (IDENTITY_PROVIDER=dev, local Git upstream in Docker).
 #
 # Usage: tests/e2e/run-core.sh [ID…]      e.g. tests/e2e/run-core.sh L05 X04
-#   KEEP=1        keep josh and upstream running on exit (Docker project gitacl-core)
+#   KEEP=1        keep facet-engine and upstream running on exit (Docker project gitacl-core)
 #   RUST_LOG=…    gateway log level (.work/core/gateway-*.log)
 #   E2E_CORE_JOBS=N  run the scenarios in N parallel workers (own Docker project each)
 #   E2E_CORE_LOG_DIR=…  with E2E_CORE_JOBS>1, keep the workers' logs there

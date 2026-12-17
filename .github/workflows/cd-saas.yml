@@ -581,7 +581,7 @@ jobs:
         run: |
           set -euo pipefail
           source infra/scripts/tofu-env.sh
-          bash infra/scripts/railway-prepare-apply.sh infra/envs/staging "$GW" "$WEB" josh-cache-staging
+          bash infra/scripts/railway-prepare-apply.sh infra/envs/staging "$GW" "$WEB" git-acl-cache-staging
       - name: tofu apply staging (including web pre-deploy migrations)
         id: apply
         env:
@@ -1063,7 +1063,7 @@ jobs:
         run: |
           set -euo pipefail
           source infra/scripts/tofu-env.sh
-          bash infra/scripts/railway-prepare-apply.sh infra/envs/prod "$GW" "$WEB" josh-cache
+          bash infra/scripts/railway-prepare-apply.sh infra/envs/prod "$GW" "$WEB" git-acl-cache
       - name: tofu apply prod (including web pre-deploy migrations)
         env:
           TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache

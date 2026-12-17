@@ -48,7 +48,7 @@ impl std::fmt::Display for Secret {
     }
 }
 
-/// External text (token, issuer, josh) formatted safely for logs: escaped (`{:?}`, so
+/// External text (token, issuer, upstream) formatted safely for logs: escaped (`{:?}`, so
 /// no newlines) and truncated to `max` characters.
 pub fn loggable(text: &str, max: usize) -> String {
     let cut: String = text.chars().take(max).collect();

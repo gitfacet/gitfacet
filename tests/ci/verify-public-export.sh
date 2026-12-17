@@ -378,8 +378,7 @@ if m["versions"] != versions or not versions:
 expected = {
     "crates/acl", "crates/core", "crates/gateway",
     "modules/identity-dev", "modules/identity-oidc", "modules/tenant-single",
-    "modules/upstream-github", "modules/upstream-local-git", "modules/policy-josh",
-    "modules/reference-repository", "modules/josh-pool",
+    "modules/upstream-github", "modules/upstream-local-git", "crates/facet-engine",
 }
 cargo = (export / "server/Cargo.toml").read_text(encoding="utf-8")
 mm = re.search(r"(?m)^members = \[(.*)\]$", cargo)
@@ -450,7 +449,7 @@ user=$(docker inspect --format '{{.Config.User}}' "$IMG")
 docker run -d --name "$SMOKE_NAME" -p 127.0.0.1::19090 \
   -e IDENTITY_PROVIDER=dev -e GITACL_DEV_ALLOW_REMOTE=1 \
   -e GITHUB_REPO=https://github.com/test/repo -e PORT=19090 \
-  -e JOSH_REMOTE=http://127.0.0.1:1 "$IMG" >/dev/null
+  -e GITACL_UPSTREAM_URL=http://127.0.0.1:1 "$IMG" >/dev/null
 host_port=$(docker port "$SMOKE_NAME" 19090/tcp | head -1 | sed 's/.*://')
 code=000
 for _ in $(seq 1 30); do

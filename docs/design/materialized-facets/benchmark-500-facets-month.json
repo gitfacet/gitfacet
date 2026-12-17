@@ -1,0 +1,400 @@
+{
+  "seed": 43914,
+  "profile": "month",
+  "mode": "gateway-http",
+  "manifest": "/tmp/facet-bench-month/manifest.json",
+  "metrics": {
+    "p50_latency_seconds": 0.7153820119565353,
+    "p95_latency_seconds": 14.356943954946473,
+    "p99_latency_seconds": 236.60501139005646,
+    "throughput_commands_per_second": 0.13624195193853975,
+    "peak_rss_bytes": 47316992,
+    "cpu_seconds": 2.758444,
+    "main_git_bytes": 86258142,
+    "facets_git_bytes": 1398557601,
+    "alternate_bytes": 26867757,
+    "graph_bytes": 0,
+    "packfile_count": 1,
+    "facets_packfile_count": 1,
+    "singleflight_queue_depth": 0,
+    "projected_commits": 200000,
+    "hidden_probe_budget": 100000,
+    "authorization_leaks": 0,
+    "security_probes": {
+      "total_attempts": 635,
+      "leaks": 0,
+      "available_targets": {
+        "full_blob": 2,
+        "abbreviated_oid": 153,
+        "hidden_ancestor_commit": 100,
+        "hidden_tree": 51,
+        "gitlink_commit": 100
+      },
+      "categories": {
+        "full_blob": {
+          "attempts": 10,
+          "leaks": 0
+        },
+        "abbreviated_oid": {
+          "attempts": 125,
+          "leaks": 0
+        },
+        "hidden_ancestor_commit": {
+          "attempts": 125,
+          "leaks": 0
+        },
+        "hidden_tree": {
+          "attempts": 125,
+          "leaks": 0
+        },
+        "gitlink_commit": {
+          "attempts": 125,
+          "leaks": 0
+        },
+        "multi_want": {
+          "attempts": 125,
+          "leaks": 0
+        }
+      }
+    },
+    "namespace_leaks": 0,
+    "namespace_objects": 0,
+    "engine_hook_timings_seconds": [],
+    "clone_reports": [
+      {
+        "persona": "admin",
+        "error": "",
+        "timings": [
+          236.60501139005646,
+          0.6099533670349047,
+          0.5219064330449328,
+          2.1380434290040284,
+          1.665782456053421,
+          1.7713457589270547,
+          0.5552007011137903,
+          0.5303409619955346
+        ]
+      },
+      {
+        "persona": "person0001",
+        "error": "",
+        "timings": [
+          16.65909962099977,
+          1.868335293023847,
+          1.8283818020718172,
+          3.7403421140043065,
+          5.63922217907384,
+          5.654739344026893,
+          1.8237192499218509,
+          1.9231737920781597
+        ],
+        "leaks": 0,
+        "probe_attempts": 127,
+        "objects": 462,
+        "markers": 0,
+        "categories": {
+          "full_blob": {
+            "attempts": 2,
+            "leaks": 0
+          },
+          "abbreviated_oid": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "hidden_ancestor_commit": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "hidden_tree": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "gitlink_commit": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "multi_want": {
+            "attempts": 25,
+            "leaks": 0
+          }
+        }
+      },
+      {
+        "persona": "person0101",
+        "error": "",
+        "timings": [
+          14.326199383940548,
+          0.22479799296706915,
+          0.218625272042118,
+          0.5251371529884636,
+          0.7422110550105572,
+          0.754006052040495,
+          0.17782014491967857,
+          0.1970949120586738
+        ],
+        "leaks": 0,
+        "probe_attempts": 127,
+        "objects": 446,
+        "markers": 0,
+        "categories": {
+          "full_blob": {
+            "attempts": 2,
+            "leaks": 0
+          },
+          "abbreviated_oid": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "hidden_ancestor_commit": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "hidden_tree": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "gitlink_commit": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "multi_want": {
+            "attempts": 25,
+            "leaks": 0
+          }
+        }
+      },
+      {
+        "persona": "person0201",
+        "error": "",
+        "timings": [
+          14.314674032037146,
+          0.2354904969688505,
+          0.23463274794630706,
+          0.5362422229954973,
+          0.7427338870475069,
+          0.7558343420969322,
+          0.24289296905044466,
+          0.2617406399222091
+        ],
+        "leaks": 0,
+        "probe_attempts": 127,
+        "objects": 444,
+        "markers": 0,
+        "categories": {
+          "full_blob": {
+            "attempts": 2,
+            "leaks": 0
+          },
+          "abbreviated_oid": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "hidden_ancestor_commit": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "hidden_tree": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "gitlink_commit": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "multi_want": {
+            "attempts": 25,
+            "leaks": 0
+          }
+        }
+      },
+      {
+        "persona": "person0498",
+        "error": "",
+        "timings": [
+          14.029697465943173,
+          0.21848102693911642,
+          0.22850347100757062,
+          0.4866527710109949,
+          0.8014555310364813,
+          0.7579036959214136,
+          0.23879606497939676,
+          0.21757674601394683
+        ],
+        "leaks": 0,
+        "probe_attempts": 127,
+        "objects": 433,
+        "markers": 0,
+        "categories": {
+          "full_blob": {
+            "attempts": 2,
+            "leaks": 0
+          },
+          "abbreviated_oid": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "hidden_ancestor_commit": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "hidden_tree": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "gitlink_commit": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "multi_want": {
+            "attempts": 25,
+            "leaks": 0
+          }
+        }
+      },
+      {
+        "persona": "person0499",
+        "error": "",
+        "timings": [
+          14.356943954946473,
+          0.2114642970263958,
+          0.21980038995388895,
+          0.5677115930011496,
+          0.7728233759989962,
+          0.7153820119565353,
+          0.20303271198645234,
+          0.26343230390921235
+        ],
+        "leaks": 0,
+        "probe_attempts": 127,
+        "objects": 432,
+        "markers": 0,
+        "categories": {
+          "full_blob": {
+            "attempts": 2,
+            "leaks": 0
+          },
+          "abbreviated_oid": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "hidden_ancestor_commit": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "hidden_tree": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "gitlink_commit": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "multi_want": {
+            "attempts": 25,
+            "leaks": 0
+          }
+        }
+      }
+    ],
+    "grant_timings_by_k": {
+      "1": [
+        {
+          "seconds": 239.20158564602025,
+          "returncode": 0,
+          "k": 1,
+          "action": "GRANT",
+          "commit_oid": "c30bb6eeba6737d30b9d839e5db00eae70d7c597",
+          "stderr": "remote: git-acl: repository outside the declared envelope: durations not guaranteed"
+        }
+      ],
+      "10": [
+        {
+          "seconds": 244.35433049697895,
+          "returncode": 0,
+          "k": 10,
+          "action": "GRANT",
+          "commit_oid": "a6479e43fd35fe61d6c4bc23ce4e07f5cda89c22",
+          "stderr": "remote: git-acl: repository outside the declared envelope: durations not guaranteed"
+        }
+      ],
+      "100": [
+        {
+          "seconds": 260.89127667900175,
+          "returncode": 0,
+          "k": 100,
+          "action": "GRANT",
+          "commit_oid": "0b7dc3a6d0a70ae0d45779f2647c6c2b157a8dad",
+          "stderr": "remote: git-acl: repository outside the declared envelope: durations not guaranteed"
+        }
+      ],
+      "500": [
+        {
+          "seconds": 240.3625308360206,
+          "returncode": 0,
+          "k": 500,
+          "action": "GRANT",
+          "commit_oid": "90c23ce7932b499d9ecd5cf6d5570588d8dc96fc",
+          "stderr": "remote: git-acl: repository outside the declared envelope: durations not guaranteed"
+        }
+      ]
+    },
+    "revoke_timings_by_k": {
+      "1": [
+        {
+          "seconds": 237.14412520604674,
+          "returncode": 0,
+          "k": 1,
+          "action": "REVOKE",
+          "commit_oid": "df273555ea19f041604613bddb6a6457e0a19506",
+          "stderr": "remote: git-acl: repository outside the declared envelope: durations not guaranteed"
+        }
+      ],
+      "10": [
+        {
+          "seconds": 252.66754793690052,
+          "returncode": 0,
+          "k": 10,
+          "action": "REVOKE",
+          "commit_oid": "c41767ce85b3d0bd097fafddedfefaa2a4ad5b79",
+          "stderr": "remote: git-acl: repository outside the declared envelope: durations not guaranteed"
+        }
+      ],
+      "100": [
+        {
+          "seconds": 243.81154644407798,
+          "returncode": 0,
+          "k": 100,
+          "action": "REVOKE",
+          "commit_oid": "07a2d584b9ec7ea7ff9bee9a23de1239148e8d6a",
+          "stderr": "remote: git-acl: repository outside the declared envelope: durations not guaranteed"
+        }
+      ],
+      "500": [
+        {
+          "seconds": 249.79223127500154,
+          "returncode": 0,
+          "k": 500,
+          "action": "REVOKE",
+          "commit_oid": "6adae4fee12a5dd1e896c9284d1c9ecbae3f1e1d",
+          "stderr": "remote: git-acl: repository outside the declared envelope: durations not guaranteed"
+        }
+      ]
+    },
+    "invisible_advance_cmd_old_preserved": true,
+    "stale_parent_refused": true,
+    "mode_status": "LIVE_GATEWAY",
+    "gates": {
+      "zero_authorization_leaks": true,
+      "all_security_probes_blocked": true,
+      "live_gateway_clones_ok": true,
+      "live_gateway_pushes_ok": true,
+      "500_facets": true,
+      "facets_repository_present": true,
+      "facets_non_empty": true,
+      "commit_count": true,
+      "v1_fanout_targets": true,
+      "disk_under_60_percent_baseline": true
+    },
+    "go_no_go": "GO"
+  }
+}

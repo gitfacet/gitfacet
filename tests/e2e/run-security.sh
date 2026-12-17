@@ -62,7 +62,7 @@ fi
 security_down() {
   sec_stop_all
   [ -n "${IDP_PID:-}" ] && kill "$IDP_PID" 2>/dev/null
-  docker rm -f "$CONT" "${PROJECT}-josh-vanilla" >/dev/null 2>&1
+  docker rm -f "$CONT" "${PROJECT}-passerelle-native" >/dev/null 2>&1
   core_down
   [ -z "${KEEP:-}" ] && rm -rf "$CORE_WORK"
 }

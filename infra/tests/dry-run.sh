@@ -2288,8 +2288,8 @@ jq -n '{format_version: "1.0", values: {root_module: {child_modules: [{address: 
    values: {name: "web", railway_id: "svc-web-ok", environment_id: "env-dry"}},
   {address: "module.railway.railway_service.gateway", mode: "managed", type: "railway_service", name: "gateway", tainted: true,
    values: {name: "gateway", railway_id: "svc-failed-gateway", environment_id: "env-dry", variables: {PORT: "8080"}}},
-  {address: "module.railway.railway_volume.josh_cache", mode: "managed", type: "railway_volume", name: "josh_cache", tainted: true,
-   values: {name: "josh-cache"}}]}]}}}' >"$work/fake-state.json"
+  {address: "module.railway.railway_volume.gateway_cache", mode: "managed", type: "railway_volume", name: "gateway_cache", tainted: true,
+   values: {name: "git-acl-cache"}}]}]}}}' >"$work/fake-state.json"
 n=$(ncalls)
 TOFU=$fake_bin/tofu FAKE_TOFU_STATE=$work/fake-state.json bash "$root/infra/scripts/railway-deploy-logs.sh" infra/envs/staging \
   >"$work/logs.out" 2>"$work/logs.err" && rc=0 || rc=$?
@@ -2395,29 +2395,29 @@ prepare_fixture() {
   printf '%s\n' "$3" >"$work/mock/railway_orphans.json"
 }
 orphan_fixture() {
-  jq -n '{id:"p-bootstrap", services:{edges:[{node:{id:"s-web",name:"web"}},{node:{id:"s-gateway",name:"gateway"}},{node:{id:"s-postgres",name:"postgres"}}]}, volumes:{edges:[{node:{id:"v-josh",name:"josh-cache"}},{node:{id:"v-josh-att",name:"josh-cache"}},{node:{id:"v-post",name:"postgres-volume"}},{node:{id:"v-att",name:"attached"}}]}, environments:{edges:[{node:{id:"e-prod",serviceInstances:{edges:[{node:{serviceId:"s-postgres"}}]},volumeInstances:{edges:[{node:{volumeId:"v-josh-att",serviceId:"s-postgres"}},{node:{volumeId:"v-att",serviceId:"s-postgres"}}]}}}]}}'
+  jq -n '{id:"p-bootstrap", services:{edges:[{node:{id:"s-web",name:"web"}},{node:{id:"s-gateway",name:"gateway"}},{node:{id:"s-postgres",name:"postgres"}}]}, volumes:{edges:[{node:{id:"v-gateway_cache",name:"git-acl-cache"}},{node:{id:"v-gateway_cache-att",name:"git-acl-cache"}},{node:{id:"v-post",name:"postgres-volume"}},{node:{id:"v-att",name:"attached"}}]}, environments:{edges:[{node:{id:"e-prod",serviceInstances:{edges:[{node:{serviceId:"s-postgres"}}]},volumeInstances:{edges:[{node:{volumeId:"v-gateway_cache-att",serviceId:"s-postgres"}},{node:{volumeId:"v-att",serviceId:"s-postgres"}}]}}}]}}'
 }
 fixture=$(orphan_fixture)
 n=$(ncalls)
-prepare_fixture $'module.railway.railway_volume.josh_cache\nmodule.railway.railway_service.web\nmodule.railway.railway_service.gateway' p-bootstrap "$fixture"
+prepare_fixture $'module.railway.railway_volume.gateway_cache\nmodule.railway.railway_service.web\nmodule.railway.railway_service.gateway' p-bootstrap "$fixture"
 TOFU=$fake_bin/prepare-tofu RAILWAY_ORPHAN_POLL_INTERVAL_SECONDS=0 bash "$root/infra/scripts/railway-prepare-apply.sh" infra/envs/staging gw web
 check "bootstrap steady state fast-path: no GraphQL and no Phase 1 apply" test "$(ncalls)" = "$n" -a ! -s "$FAKE_APPLY_LOG"
 n=$(ncalls)
 prepare_fixture $'module.railway.railway_service.web\nmodule.railway.railway_service.gateway' p-bootstrap "$fixture"
 TOFU=$fake_bin/prepare-tofu RAILWAY_ORPHAN_POLL_INTERVAL_SECONDS=0 bash "$root/infra/scripts/railway-prepare-apply.sh" infra/envs/staging gw web
-check "staging recovery: only unattached josh-cache deleted, attached josh-cache kept, no Phase 1" \
-  test "$(jq -r '[.volumes.edges[].node.id] | join(",")' "$work/mock/railway_orphans.json")" = "v-josh-att,v-post,v-att" -a ! -s "$FAKE_APPLY_LOG"
+check "staging recovery: only unattached git-acl-cache deleted, attached git-acl-cache kept, no Phase 1" \
+  test "$(jq -r '[.volumes.edges[].node.id] | join(",")' "$work/mock/railway_orphans.json")" = "v-gateway_cache-att,v-post,v-att" -a ! -s "$FAKE_APPLY_LOG"
 n=$(ncalls)
 prod_fixture=$(jq 'del(.services.edges[] | select(.node.name == "gateway"))' <<<"$fixture")
-prepare_fixture module.railway.railway_volume.josh_cache p-bootstrap "$prod_fixture"
+prepare_fixture module.railway.railway_volume.gateway_cache p-bootstrap "$prod_fixture"
 TOFU=$fake_bin/prepare-tofu RAILWAY_ORPHAN_POLL_INTERVAL_SECONDS=0 bash "$root/infra/scripts/railway-prepare-apply.sh" infra/envs/prod gw web
-prod_bootstrap_kept_josh_and_disabled_cdn() {
+prod_bootstrap_kept_gateway_cache_and_disabled_cdn() {
   [[ $(jq -r '[.services.edges[].node.name] | join(",")' "$work/mock/railway_orphans.json") == "postgres" ]] &&
-    jq -e '[.volumes.edges[].node.name] | index("josh-cache") != null' "$work/mock/railway_orphans.json" >/dev/null &&
+    jq -e '[.volumes.edges[].node.name] | index("git-acl-cache") != null' "$work/mock/railway_orphans.json" >/dev/null &&
     [[ $(grep -c -- '-var web_cdn_enabled=false' "$FAKE_APPLY_LOG") == 1 ]]
 }
-check "prod bootstrap: web stub deleted, josh-cache kept, Phase 1 disables CDN" \
-  prod_bootstrap_kept_josh_and_disabled_cdn
+check "prod bootstrap: web stub deleted, git-acl-cache kept, Phase 1 disables CDN" \
+  prod_bootstrap_kept_gateway_cache_and_disabled_cdn
 n=$(ncalls)
 prepare_fixture '' '' "$fixture"
 TOFU=$fake_bin/prepare-tofu RAILWAY_ORPHAN_POLL_INTERVAL_SECONDS=0 bash "$root/infra/scripts/railway-prepare-apply.sh" infra/envs/staging gw web
@@ -2449,18 +2449,18 @@ TOFU=$fake_bin/prepare-tofu RAILWAY_ORPHAN_POLL_INTERVAL_SECONDS=0 \
 bad_api_answer_failed_closed() {
   [[ $rc != 0 ]] &&
     grep -Fq "unexpected Railway ProjectOrphans response shape" "$work/prepare-bad-api.out" &&
-    jq -e '[.volumes.edges[].node.id] | index("v-josh") != null' "$work/mock/railway_orphans.json" >/dev/null &&
+    jq -e '[.volumes.edges[].node.id] | index("v-gateway_cache") != null' "$work/mock/railway_orphans.json" >/dev/null &&
     jq -e '[.services.edges[].node.id] | index("s-web") != null' "$work/mock/railway_orphans.json" >/dev/null &&
     [[ ! -s $FAKE_APPLY_LOG ]]
 }
 check "unexpected ProjectOrphans shape fails closed: zero deletions, no Phase 1 apply" \
   bad_api_answer_failed_closed
-scoped_fixture=$(jq '.volumes.edges += [{node:{id:"v-josh-stg",name:"josh-cache-staging"}}]' <<<"$fixture")
+scoped_fixture=$(jq '.volumes.edges += [{node:{id:"v-gateway_cache-stg",name:"git-acl-cache-staging"}}]' <<<"$fixture")
 prepare_fixture $'module.railway.railway_service.web\nmodule.railway.railway_service.gateway' p-bootstrap "$scoped_fixture"
 TOFU=$fake_bin/prepare-tofu RAILWAY_ORPHAN_POLL_INTERVAL_SECONDS=0 \
-  bash "$root/infra/scripts/railway-prepare-apply.sh" infra/envs/staging gw web josh-cache-staging
-check "scoped volume arg: only unattached josh-cache-staging deleted, josh-cache preserved" \
-  test "$(jq -r '[.volumes.edges[].node.id] | join(",")' "$work/mock/railway_orphans.json")" = "v-josh,v-josh-att,v-post,v-att" -a ! -s "$FAKE_APPLY_LOG"
+  bash "$root/infra/scripts/railway-prepare-apply.sh" infra/envs/staging gw web git-acl-cache-staging
+check "scoped volume arg: only unattached git-acl-cache-staging deleted, git-acl-cache preserved" \
+  test "$(jq -r '[.volumes.edges[].node.id] | join(",")' "$work/mock/railway_orphans.json")" = "v-gateway_cache,v-gateway_cache-att,v-post,v-att" -a ! -s "$FAKE_APPLY_LOG"
 n=$(ncalls)
 prepare_fixture 'railway_project.saas' p-bootstrap "$fixture"
 rc=0
@@ -2468,7 +2468,7 @@ TOFU=$fake_bin/prepare-tofu RAILWAY_ORPHAN_POLL_INTERVAL_SECONDS=0 \
   bash "$root/infra/scripts/railway-prepare-apply.sh" infra/envs/staging gw web postgres-volume >/dev/null 2>"$work/prepare-bad-vol.out" || rc=$?
 bad_volume_arg_rejected() {
   [[ $rc == 2 && $(ncalls) == "$n" && ! -s $FAKE_APPLY_LOG ]] &&
-    grep -Fq "invalid josh cache volume name: postgres-volume" "$work/prepare-bad-vol.out"
+    grep -Fq "invalid gateway_cache volume name: postgres-volume" "$work/prepare-bad-vol.out"
 }
 check "postgres-volume argument refused immediately before state or API calls" \
   bad_volume_arg_rejected
@@ -2476,7 +2476,7 @@ reject_fixture=$(jq '.rejectDelete = true' <<<"$fixture")
 prepare_fixture $'module.railway.railway_service.web\nmodule.railway.railway_service.gateway' p-bootstrap "$reject_fixture"
 rc=0
 TOFU=$fake_bin/prepare-tofu RAILWAY_ORPHAN_POLL_INTERVAL_SECONDS=0 \
-  bash "$root/infra/scripts/railway-prepare-apply.sh" infra/envs/staging gw web josh-cache >/dev/null 2>"$work/prepare-reject-del.out" || rc=$?
+  bash "$root/infra/scripts/railway-prepare-apply.sh" infra/envs/staging gw web git-acl-cache >/dev/null 2>"$work/prepare-reject-del.out" || rc=$?
 reject_delete_failed_closed() {
   [[ $rc != 0 && ! -s $FAKE_APPLY_LOG ]] &&
     grep -Fq "volumeDelete failed" "$work/prepare-reject-del.out"
@@ -2520,15 +2520,15 @@ def hcl_block(text, pattern):
     raise AssertionError(f"unclosed block: {pattern}")
 
 vars_tf = (root / "infra/modules/railway/variables.tf").read_text(encoding="utf-8")
-var_block = hcl_block(vars_tf, r'variable\s+"josh_cache_volume_name"\s*\{')
+var_block = hcl_block(vars_tf, r'variable\s+"gateway_cache_volume_name"\s*\{')
 m_def = re.search(r'^\s*default\s*=\s*"([^"]+)"', var_block, re.M)
-assert m_def, "josh_cache_volume_name default not found"
+assert m_def, "gateway_cache_volume_name default not found"
 default_name = m_def.group(1)
 
 for job_name, env_dir in (("deploy-staging", "infra/envs/staging"), ("deploy-production", "infra/envs/prod")):
     env_tf = (root / env_dir / "main.tf").read_text(encoding="utf-8")
     mod_block = hcl_block(env_tf, r'module\s+"railway"\s*\{')
-    m_env = re.search(r'^\s*josh_cache_volume_name\s*=\s*"([^"]+)"', mod_block, re.M)
+    m_env = re.search(r'^\s*gateway_cache_volume_name\s*=\s*"([^"]+)"', mod_block, re.M)
     expected = m_env.group(1) if m_env else default_name
     steps = wf["jobs"][job_name]["steps"]
     prep_lines = [
@@ -2543,7 +2543,7 @@ for job_name, env_dir in (("deploy-staging", "infra/envs/staging"), ("deploy-pro
     assert actual == expected and actual, (job_name, actual, expected)
 PY2
 }
-check "cd-saas.yml: railway-prepare-apply.sh volume argument matches OpenTofu josh_cache_volume_name" \
+check "cd-saas.yml: railway-prepare-apply.sh volume argument matches OpenTofu gateway_cache_volume_name" \
   prepare_volume_arg_matches_tofu
 rollback_state_guard_behavior() {
   local prev_bin=$work/prev-bin prev_out=$work/prev.out
@@ -2599,8 +2599,8 @@ TOFU=$fake_bin/prepare-tofu FAKE_PROJECT_ID='' \
   bash "$root/infra/scripts/railway-deploy-logs.sh" infra/envs/prod >"$work/orphan-logs.out" 2>&1
 orphan_logs_showed_stubs() {
   grep -Fq "service web (s-web): zero service instances" "$work/orphan-logs.out" &&
-    grep -Fq "volume josh-cache (v-josh): unattached" "$work/orphan-logs.out" &&
-    ! grep -Fq "v-josh-att" "$work/orphan-logs.out"
+    grep -Fq "volume git-acl-cache (v-gateway_cache): unattached" "$work/orphan-logs.out" &&
+    ! grep -Fq "v-gateway_cache-att" "$work/orphan-logs.out"
 }
 check "empty-state deploy logs: orphan diagnostic fallback uses show -json" \
   orphan_logs_showed_stubs
@@ -2670,7 +2670,7 @@ check "table row: repository source and no deployment" grep -Fq \
 # shellcheck disable=SC2016 # literal backticks of the expected Markdown, and $1 of the child shell
 check "service without instance reported" grep -Fq 'services with no instance in any environment: `orphan`' <<<"$inv_out"
 # shellcheck disable=SC2016 # literal backticks of the expected Markdown, and $1 of the child shell
-check "volume with its mount" grep -Fq 'Volumes: `josh-cache` (`v-josh`, created 2026-12-01 10:03) production: web at `/cache`' <<<"$inv_out"
+check "volume with its mount" grep -Fq 'Volumes: `git-acl-cache` (`v-gateway_cache`, created 2026-12-01 10:03) production: web at `/cache`' <<<"$inv_out"
 check "same report appended to GITHUB_STEP_SUMMARY" test "$(cat "$work/inventory-summary.md")" = "$inv_out"
 rc=0
 inv_err=$(RAILWAY_API_TOKEN=canary-token-5f3a RAILWAY_WORKSPACE_ID=ws-denied "$inv" 2>&1) || rc=$?
@@ -2870,7 +2870,7 @@ railway_addresses() { # <plan dir> <plan file>
   "$tofu_bin" -chdir="$1" show -json "$2" 2>>"$work/tofu.log" |
     jq -c '[.resource_changes[] | select(.address | startswith("module.railway.")) | .address] | sort'
 }
-custom_addresses='["module.railway.railway_custom_domain.gateway","module.railway.railway_custom_domain.web","module.railway.railway_database.postgres","module.railway.railway_service.gateway","module.railway.railway_service.web","module.railway.railway_volume.josh_cache","module.railway.random_password.github_state_secret","module.railway.random_password.internal_api_secret"]'
+custom_addresses='["module.railway.railway_custom_domain.gateway","module.railway.railway_custom_domain.web","module.railway.railway_database.postgres","module.railway.railway_service.gateway","module.railway.railway_service.web","module.railway.railway_volume.gateway_cache","module.railway.random_password.github_state_secret","module.railway.random_password.internal_api_secret"]'
 for env in staging prod; do
   dir=$work/first-deploy-$env
   check "$env: custom domain mode keeps the module's resource addresses (no index, no service domain)" \

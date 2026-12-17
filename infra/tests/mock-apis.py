@@ -135,7 +135,7 @@ INVENTORY = {"projects": {"pageInfo": {"hasNextPage": False}, "edges": [{"node":
     "id": "p-saas", "name": "gitfacet-saas", "createdAt": "2026-12-01T10:00:00.000Z",
     "services": edges([{"id": "s-web", "name": "web", "createdAt": "2026-12-01T10:01:00.000Z"},
                        {"id": "s-orphan", "name": "orphan", "createdAt": "2026-12-01T10:02:00.000Z"}]),
-    "volumes": edges([{"id": "v-josh", "name": "josh-cache", "createdAt": "2026-12-01T10:03:00.000Z"}]),
+    "volumes": edges([{"id": "v-gateway_cache", "name": "git-acl-cache", "createdAt": "2026-12-01T10:03:00.000Z"}]),
     "environments": edges([
         {"id": "e-prod", "name": "production", "createdAt": "2026-12-01T10:00:00.000Z",
          "serviceInstances": edges([{
@@ -149,7 +149,7 @@ INVENTORY = {"projects": {"pageInfo": {"hasNextPage": False}, "edges": [{"node":
                                              "currentValue": "kwcn3rg7.up.railway.app",
                                              "status": "DNS_RECORD_STATUS_PROPAGATED"}]}}]},
              "latestDeployment": {"status": "SUCCESS", "createdAt": "2026-12-10T08:00:00.000Z"}}]),
-         "volumeInstances": edges([{"volumeId": "v-josh", "serviceId": "s-web", "mountPath": "/cache"}])},
+         "volumeInstances": edges([{"volumeId": "v-gateway_cache", "serviceId": "s-web", "mountPath": "/cache"}])},
         {"id": "e-staging", "name": "staging", "createdAt": "2026-12-01T10:00:00.000Z",
          "serviceInstances": edges([{
              "serviceId": "s-web", "serviceName": "web", "source": {"image": None, "repo": "gitfacet/gitfacet"},

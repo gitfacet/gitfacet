@@ -4,7 +4,7 @@
 Usage: metrics.py <relay base URL> <metric> [argument]
 
   ops               upstream Git operations: successful info/refs requests (each fetch,
-                    ls-remote or push from josh-proxy starts with one)
+                    ls-remote or push from FacetEngine starts with one)
   requests [kind]   HTTP requests (all kinds, or one kind)
   bytes [kind]      response bytes sent by the target (all kinds, or one kind)
   max-in-flight     most requests in flight at once

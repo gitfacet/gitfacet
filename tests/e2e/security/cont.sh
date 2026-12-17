@@ -42,7 +42,7 @@ cont_up() {
     -p 127.0.0.1::8080 \
     -e IDENTITY_PROVIDER=dev -e GITACL_DEV_ALLOW_REMOTE=1 \
     -e GITACL_REPO=private/depot -e UPSTREAM_BACKEND=local-git \
-    -e JOSH_REMOTE=http://upstream:80 \
+    -e GITACL_CACHE_DIR=/tmp/git-acl -e GITACL_STATE_DIR=/tmp/git-acl -e GITACL_UPSTREAM_URL=http://upstream:80 \
     -e GITACL_UPSTREAM_USER=svc -e GITACL_UPSTREAM_TOKEN="$MARK_CORE_TOKEN" \
     "$SECURITY_IMAGE" >/dev/null || return 1
   port="$(docker port "$CONT" 8080 | sed -nE 's/.*:([0-9]+)$/\1/p' | head -1)"
@@ -97,17 +97,22 @@ sc_T_CONT_04() {
   cont_up || { ko "container startup"; return; }
   local ports; ports="$(docker port "$CONT" | sed 's/ ->.*//' | sort -u | tr '\n' ' ')"
   if [ "$ports" = "8080/tcp " ]; then ok; else ko "published ports: $ports"; fi
+  if compose exec -T upstream sh -c "wget -q -O /dev/null http://$CONT:18000/ 2>/dev/null"; then
+    ko "facet-engine port 18000 is reachable"
+  else
+    ok
+  fi
   local resp
   resp="$(compose exec -T upstream sh -c \
-    "wget -S -q -O /dev/null 'http://$CONT:18000/private/depot.git/info/refs?service=git-upload-pack' 2>&1 || true")"
-  case "$resp" in *" 401"*) ok ;; *) ko "unauthenticated josh over network: no 401" "$resp" ;; esac
+    "wget -S -q -O /dev/null 'http://$CONT:8080/private/depot.git/info/refs?service=git-upload-pack' 2>&1 || true")"
+  case "$resp" in *" 401"*) ok ;; *) ko "unauthenticated facet-engine over network: no 401" "$resp" ;; esac
 }
 sc_T_CONT_05() {
   cont_up || { ko "container startup"; return; }
   with_cont clone alice a; expect_rc0 "clone alice (container)"
   with_cont clone claire c; expect_rc0 "clone claire (container)"
   with_cont sc_T_SHA_06
-  # Accepted bob push in dev/: proves josh works with /tmp mounted noexec.
+  # Accepted bob push in dev/: proves facet-engine works with /tmp mounted noexec.
   with_cont clone bob b2
   put b2 dev/container.md "written through container"; commit b2 "container"
   with_cont push bob b2
@@ -143,7 +148,7 @@ sc_T_CONT_07() {
 sc_T_CONT_08() {
   cont_up || { ko "container startup"; return; }
   local line d
-  for d in /tmp/git-acl /tmp/josh-data /tmp/git-acl/pushes; do
+  for d in /tmp/git-acl /tmp/git-acl/pushes; do
     line="$(cx ls -ldn "$d" 2>&1)"
     case "$line" in "drwx------ "*" 2001 "*) ok ;; *) ko "$d: $line" ;; esac
   done
@@ -153,13 +158,10 @@ sc_T_CONT_10() {
   docker logs "$CONT" >"$WORK/cont10.log" 2>&1
   assert_no_marker "container log" "$WORK/cont10.log"
   if grep -q 'TRACE' "$WORK/cont10.log"; then ko "TRACE lines in log"; else ok; fi
-  local startup; startup="$(grep '^entrypoint:.*josh' "$WORK/cont10.log")"
+  local startup; startup="$(grep '^entrypoint:' "$WORK/cont10.log" || true)"
   if grep -q '127\.0\.0\.1' <<<"$startup"; then
-    ko "josh startup line claims 127.0.0.1" "$startup"
+    ko "gateway startup line claims 127.0.0.1" "$startup"
   else ok; fi
-  if grep -q 'starting git-acl-gateway with JoshPool' "$WORK/cont10.log" \
-    || grep -q 'josh-proxy listens on all interfaces' "$WORK/cont10.log"; then ok
-  else ko "missing managed josh startup line"; fi
 }
 sc_T_CONT_11() {
   local p

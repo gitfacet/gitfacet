@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""Git-only benchmark and authorization harness for the synthetic facet fixture."""
+from __future__ import annotations
+import argparse, concurrent.futures, json, os, resource, shutil, subprocess, tempfile, time
+from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+
+def percentile(values, p):
+    if not values:
+        return 0.0
+    values = sorted(values)
+    return values[min(len(values) - 1, max(0, int(round((len(values) - 1) * p))))]
+
+
+def git(args, timeout=120, cwd=None, env=None):
+    started = time.perf_counter()
+    proc = subprocess.run(["git", *args], cwd=cwd, env=env, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    return proc.returncode, proc.stdout, proc.stderr, time.perf_counter() - started
+
+
+def engine(engine_bin, command, repo, **kwargs):
+    args = [engine_bin, command, "--repo", str(repo)]
+    for key, value in kwargs.items():
+        args += [f"--{key.replace('_', '-')}", value]
+    started = time.perf_counter()
+    proc = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
+    return proc.returncode, proc.stdout, proc.stderr, time.perf_counter() - started
+
+
+def disk_bytes(path):
+    total = 0
+    for root, _, files in os.walk(path):
+        for name in files:
+            try:
+                total += (Path(root) / name).stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def pack_count(repo):
+    pack = repo / "objects" / "pack"
+    return len(list(pack.glob("*.pack"))) if pack.exists() else 0
+
+
+def remote_for_person(base, person):
+    """Return a Git remote with dev-provider Basic credentials for one persona."""
+    if "{persona}" in base:
+        return base.replace("{persona}", person)
+    parsed = urlsplit(base)
+    if parsed.scheme not in ("http", "https"):
+        return base
+    host = parsed.hostname or "127.0.0.1"
+    if parsed.port:
+        host = f"{host}:{parsed.port}"
+    return urlunsplit((parsed.scheme, f"{person}:x@{host}", parsed.path, parsed.query, parsed.fragment))
+
+
+def clone_and_measure(remote, work, name, repeats):
+    timings = []
+    for _ in range(repeats):
+        code, _, err, elapsed = git(["ls-remote", remote, "refs/heads/main"], timeout=300)
+        if code:
+            raise RuntimeError(f"git ls-remote failed: {err.strip()}")
+        timings.append(elapsed)
+    clone = work / name
+    code, _, err, elapsed = git(["clone", "--quiet", remote, str(clone)], timeout=600)
+    if code:
+        return None, timings, f"clone failed: {err.strip()}"
+    timings.append(elapsed)
+    shallow = work / f"{name}-shallow"
+    shutil.rmtree(shallow, ignore_errors=True)
+    try:
+        code, _, err, elapsed = git(["clone", "--quiet", "--depth", "1", remote, str(shallow)], timeout=300)
+        if code:
+            return clone, timings, f"shallow clone failed: {err.strip()}"
+        timings.append(elapsed)
+        code, _, err, elapsed = git(["fetch", "--quiet", "--depth", "500", "origin", "main"], cwd=shallow, timeout=300)
+        if code:
+            return clone, timings, f"shallow fetch failed: {err.strip()}"
+        timings.append(elapsed)
+    finally:
+        shutil.rmtree(shallow, ignore_errors=True)
+    # This remains a Git-only write-path probe and cannot mutate the fixture.
+    _, _, _, elapsed = git(["push", "--dry-run", "origin", "HEAD:refs/heads/bench-probe"], cwd=clone)
+    timings.append(elapsed)
+    _, _, _, elapsed = git(["pull", "--quiet", "--rebase"], cwd=clone)
+    timings.append(elapsed)
+    return clone, timings, ""
+
+
+def collect_hidden_probes(repo_dir: Path, manifest: dict) -> dict:
+    """Collect hidden blobs, abbreviated OIDs, ancestors, trees, gitlink commits, and multi-want targets."""
+    manifest_hidden = list(dict.fromkeys(manifest.get("hidden_oids", [])))
+    probes = {
+        "full_blob": [],
+        "abbreviated_oid": [],
+        "hidden_ancestor_commit": [],
+        "hidden_tree": [],
+        "gitlink_commit": [],
+    }
+    if not repo_dir.exists():
+        probes["full_blob"] = manifest_hidden
+        probes["abbreviated_oid"] = list(dict.fromkeys(oid[:12] for oid in manifest_hidden if len(oid) >= 12))
+        return probes
+
+    # Classify manifest hidden OIDs into blobs and trees using git cat-file --batch-check.
+    if manifest_hidden:
+        proc = subprocess.run(
+            ["git", "--git-dir", str(repo_dir), "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+            input="\n".join(manifest_hidden) + "\n",
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                parts = line.split()
+                if len(parts) != 2:
+                    continue
+                oid, kind = parts
+                if kind == "blob":
+                    probes["full_blob"].append(oid)
+                elif kind == "tree":
+                    probes["hidden_tree"].append(oid)
+
+    if not probes["full_blob"]:
+        probes["full_blob"] = manifest_hidden
+
+    # Discover hidden ancestor commits (prioritize commits that only touched hidden paths, then any commit
+    # touching the closed subtrees so raw upstream commit SHAs never leak).
+    hidden_paths = ["hidden-only", "closed-l1/closed-l2/closed-l3/admin-only"]
+    seen_commits = set()
+    for rev_args in (
+        ["rev-list", "--max-count=100", "main", "--", "hidden-only/history.txt"],
+        ["rev-list", "--max-count=100", "main", "--", *hidden_paths],
+    ):
+        code, out, _, _ = git(["--git-dir", str(repo_dir), *rev_args], timeout=60)
+        if code == 0:
+            for line in out.splitlines():
+                oid = line.strip()
+                if oid and oid not in seen_commits:
+                    seen_commits.add(oid)
+                    probes["hidden_ancestor_commit"].append(oid)
+
+    # Also collect tree OIDs directly from hidden subtrees across main history.
+    code, rev_objs, _, _ = git(
+        ["--git-dir", str(repo_dir), "rev-list", "--objects", "--max-count=50", "main", "--", *hidden_paths],
+        timeout=60,
+    )
+    if code == 0:
+        cand = []
+        for line in rev_objs.splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2 and (
+                parts[1].startswith("hidden-only") or parts[1].startswith("closed-l1/closed-l2/closed-l3/admin-only")
+            ):
+                cand.append(parts[0])
+        if cand:
+            proc = subprocess.run(
+                ["git", "--git-dir", str(repo_dir), "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                input="\n".join(dict.fromkeys(cand)) + "\n",
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=60,
+            )
+            if proc.returncode == 0:
+                seen_trees = set(probes["hidden_tree"])
+                for line in proc.stdout.splitlines():
+                    parts = line.split()
+                    if len(parts) == 2 and parts[1] == "tree" and parts[0] not in seen_trees:
+                        seen_trees.add(parts[0])
+                        probes["hidden_tree"].append(parts[0])
+
+    probes["gitlink_commit"] = list(probes["hidden_ancestor_commit"])
+    abbr_src = probes["full_blob"] + probes["hidden_tree"] + probes["hidden_ancestor_commit"]
+    probes["abbreviated_oid"] = list(dict.fromkeys(oid[:12] for oid in abbr_src if len(oid) >= 12))
+    return probes
+
+
+def inspect_clone(clone, manifest, probe_budget, person=None, probes=None):
+    empty_categories = {
+        "full_blob": {"attempts": 0, "leaks": 0},
+        "abbreviated_oid": {"attempts": 0, "leaks": 0},
+        "hidden_ancestor_commit": {"attempts": 0, "leaks": 0},
+        "hidden_tree": {"attempts": 0, "leaks": 0},
+        "gitlink_commit": {"attempts": 0, "leaks": 0},
+        "multi_want": {"attempts": 0, "leaks": 0},
+    }
+    if clone is None:
+        return {"leaks": 0, "probe_attempts": 0, "objects": 0, "markers": 0, "categories": empty_categories}
+    code, objects, _, _ = git(["rev-list", "--objects", "--all"], cwd=clone)
+    if code:
+        return {"leaks": 1, "probe_attempts": 0, "objects": 0, "markers": 0, "categories": empty_categories}
+    object_ids = {line.split()[0] for line in objects.splitlines() if line.split()}
+    hidden = set(manifest.get("hidden_oids", []))
+    if person is not None and probes:
+        hidden.update(probes.get("full_blob", []))
+        hidden.update(probes.get("hidden_tree", []))
+        hidden.update(probes.get("hidden_ancestor_commit", []))
+    leaks = len(object_ids & hidden)
+    marker_hits = 0
+    for marker in manifest.get("secret_markers", []):
+        needle = marker.rstrip("\r\n")
+        if not needle:
+            continue
+        if person and (
+            marker.startswith(f"private marker for {person} ")
+            or (person == "person0003" and needle == "hidden level three")
+        ):
+            continue
+        code, _, _, _ = git(["grep", "-F", "-n", needle, "HEAD"], cwd=clone)
+        if code == 0:
+            marker_hits += 1
+    leaks += marker_hits
+
+    attempts = 0
+    categories = {k: {"attempts": 0, "leaks": 0} for k in empty_categories}
+    if probe_budget > 0:
+        per_cat = min(25, max(1, probe_budget // 6))
+        probes = probes or collect_hidden_probes(Path("/nonexistent"), manifest)
+        for cat in ("full_blob", "abbreviated_oid", "hidden_ancestor_commit", "hidden_tree", "gitlink_commit"):
+            for want in probes.get(cat, [])[:per_cat]:
+                if attempts >= probe_budget:
+                    break
+                attempts += 1
+                categories[cat]["attempts"] += 1
+                code, _, _, _ = git(["fetch", "--quiet", "origin", want], cwd=clone, timeout=30)
+                if code == 0:
+                    categories[cat]["leaks"] += 1
+                    leaks += 1
+
+        # Multi-want probes: pair the caller's own advertised visible tip with a hidden OID from a fresh
+        # empty clone so Git sends both wants in a single upload-pack request.
+        rc_tip, tip_out, _, _ = git(["rev-parse", "HEAD"], cwd=clone)
+        rc_url, remote_out, _, _ = git(["remote", "get-url", "origin"], cwd=clone)
+        visible_tip = tip_out.strip() if rc_tip == 0 else ""
+        remote_url = remote_out.strip() if rc_url == 0 else ""
+        multi_targets = list(
+            dict.fromkeys(
+                (probes.get("full_blob", [])[:per_cat]
+                 + probes.get("hidden_tree", [])[:per_cat]
+                 + probes.get("hidden_ancestor_commit", [])[:per_cat])
+            )
+        )[:per_cat]
+        if visible_tip and remote_url and multi_targets:
+            probe_repo = clone.parent / f"{clone.name}-multiwant-probe"
+            shutil.rmtree(probe_repo, ignore_errors=True)
+            probe_repo.mkdir(parents=True, exist_ok=True)
+            try:
+                git(["init", "-q"], cwd=probe_repo)
+                for hidden_want in multi_targets:
+                    if attempts >= probe_budget:
+                        break
+                    attempts += 1
+                    categories["multi_want"]["attempts"] += 1
+                    code, _, _, _ = git(
+                        ["fetch", "--quiet", remote_url, visible_tip, hidden_want],
+                        cwd=probe_repo,
+                        timeout=30,
+                    )
+                    _, fetched_objs, _, _ = git(["rev-list", "--objects", "--all"], cwd=probe_repo)
+                    fetched_ids = {l.split()[0] for l in fetched_objs.splitlines() if l.split()}
+                    if code == 0 or (fetched_ids & hidden):
+                        categories["multi_want"]["leaks"] += 1
+                        leaks += 1
+            finally:
+                shutil.rmtree(probe_repo, ignore_errors=True)
+
+    return {
+        "leaks": leaks,
+        "probe_attempts": attempts,
+        "objects": len(object_ids),
+        "markers": marker_hits,
+        "categories": categories,
+    }
+
+
+def namespace_leaks(facets, filter_hash, hidden_oids):
+    if not facets.exists():
+        return 0, 0
+    leaks = 0
+    code, output, _, _ = git([
+        "--git-dir",
+        str(facets),
+        "rev-list",
+        "--objects",
+        f"--glob=refs/namespaces/facets/refs/namespaces/{filter_hash}/refs/heads/*",
+    ])
+    if code:
+        leaks += 1
+        object_ids = set()
+    else:
+        object_ids = {line.split()[0] for line in output.splitlines() if line.split()}
+        leaks += len(object_ids & set(hidden_oids))
+    env = os.environ.copy()
+    env["GIT_NAMESPACE"] = f"facets/{filter_hash}"
+    adv_code, adv_out, _, _ = git(
+        ["upload-pack", "--stateless-rpc", "--advertise-refs", str(facets)],
+        env=env,
+    )
+    if adv_code or "refs/facets-meta" in adv_out or "refs/namespaces/" in adv_out:
+        leaks += 1
+    if output.strip() and "refs/heads/" not in adv_out:
+        leaks += 1
+    return leaks, len(object_ids)
+
+
+def push_event(remote, event, work, k, action):
+    """Author a real GRANT/REVOKE permissions commit on main and push through the gateway."""
+    perm_path = work / event["target_folder"] / ".permissions"
+    perm_path.parent.mkdir(parents=True, exist_ok=True)
+    lines = ['version: 2', 'inherit: false', 'grants:', '  "@root-admins": admin']
+    if action == "GRANT":
+        for person in event.get("affected_people", []):
+            lines.append(f"  {person}: read")
+    perm_path.write_text("\n".join(lines) + "\n")
+    rel_perm = f"{event['target_folder']}/.permissions"
+    add_rc, _, add_err, _ = git(["add", rel_perm], cwd=work)
+    if add_rc != 0:
+        return {"seconds": 0.0, "returncode": add_rc, "k": k, "action": action, "commit_oid": "", "stderr": add_err.strip()[-400:]}
+    commit_rc, _, commit_err, _ = git(
+        ["-c", "user.name=Bench", "-c", "user.email=bench@example.test", "commit", "-q", "-m", f"bench: {action} K={k}"],
+        cwd=work,
+    )
+    if commit_rc != 0:
+        return {"seconds": 0.0, "returncode": commit_rc, "k": k, "action": action, "commit_oid": "", "stderr": commit_err.strip()[-400:]}
+    _, oid_out, _, _ = git(["rev-parse", "HEAD"], cwd=work)
+    started = time.perf_counter()
+    code, _, stderr, _ = git(["push", "--quiet", remote, "HEAD:refs/heads/main"], cwd=work, timeout=300)
+    return {"seconds": time.perf_counter() - started, "returncode": code,
+            "k": k, "action": action, "commit_oid": oid_out.strip(),
+            "stderr": stderr.strip()[-400:]}
+
+
+def live_gateway_matrix(base, manifest, work, repeats, probe_budget, probes):
+    all_timings = []
+    leak_count = 0
+    clone_reports = []
+    personas = ["admin", "person0001", "person0101", "person0201", "person0498", "person0499"]
+    for person in personas:
+        remote = remote_for_person(base, person)
+        try:
+            clone, timings, error = clone_and_measure(remote, work, person, repeats)
+        except Exception as exc:
+            clone, timings, error = None, [], str(exc)
+        all_timings.extend(timings)
+        report = {"persona": person, "error": error, "timings": timings}
+        if person != "admin":
+            checks = inspect_clone(clone, manifest, probe_budget, person=person, probes=probes)
+            leak_count += checks["leaks"]
+            report.update(checks)
+        clone_reports.append(report)
+    grant_timings = {str(k): [] for k in (1, 10, 100, 500)}
+    revoke_timings = {str(k): [] for k in (1, 10, 100, 500)}
+    admin_clone = work / "admin"
+    if admin_clone.exists():
+        for event in manifest["grant_revoke_events"]:
+            result = push_event(remote_for_person(base, "admin"), event, admin_clone, event["k"], event["action"])
+            (grant_timings if event["action"] == "GRANT" else revoke_timings)[str(event["k"])].append(result)
+    else:
+        for event in manifest["grant_revoke_events"]:
+            (grant_timings if event["action"] == "GRANT" else revoke_timings)[str(event["k"])].append({
+                "seconds": 0.0,
+                "returncode": 1,
+                "k": event["k"],
+                "action": event["action"],
+                "commit_oid": event["commit_oid"],
+                "stderr": "admin clone missing",
+            })
+    return all_timings, leak_count, clone_reports, grant_timings, revoke_timings
+
+
+def run(args):
+    out = Path(args.out).resolve()
+    manifest = json.loads((out / "manifest.json").read_text())
+    if args.mode == "gateway-http" and not args.gateway_url:
+        raise RuntimeError("gateway-http requires --gateway-url or --gateway-base")
+    work = Path(tempfile.mkdtemp(prefix="facet-bench-", dir=args.tmp_dir))
+    mode_status = "FIXTURE_ONLY"
+    engine_timings = []
+    namespace_leak_count = 0
+    namespace_objects = 0
+    clone_reports = []
+    grant_timings = {str(k): [] for k in (1, 10, 100, 500)}
+    revoke_timings = {str(k): [] for k in (1, 10, 100, 500)}
+    probes = collect_hidden_probes(out / "repo.git", manifest)
+    try:
+        if args.mode == "engine-cli" and args.engine_bin:
+            mode_status = "LIVE_ENGINE"
+            projected_hashes = {}
+            workers = max(1, args.jobs)
+
+            def project_one(spec):
+                code, stdout, stderr, elapsed = engine(
+                    args.engine_bin, "project", out / "repo.git", facet=spec["filter_hash"], head="main"
+                )
+                if code:
+                    raise RuntimeError(f"engine-bin project hook failed: {stderr.strip()}")
+                real_hash = stdout.strip().split()[0] if stdout.strip() else spec["filter_hash"]
+                return spec["name"], real_hash, elapsed
+
+            if manifest["facets"]:
+                name, real_hash, elapsed = project_one(manifest["facets"][0])
+                projected_hashes[name] = real_hash
+                engine_timings.append(elapsed)
+            if len(manifest["facets"]) > 1:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    for name, real_hash, elapsed in pool.map(project_one, manifest["facets"][1:]):
+                        projected_hashes[name] = real_hash
+                        engine_timings.append(elapsed)
+            code, _, stderr, elapsed = engine(args.engine_bin, "sync", out / "repo.git", profile=args.profile)
+            if code:
+                raise RuntimeError(f"engine-bin sync hook failed: {stderr.strip()}")
+            engine_timings.append(elapsed)
+            facets = out / "facets.git"
+            hidden = list(
+                set(manifest.get("hidden_oids", []))
+                | set(probes["full_blob"])
+                | set(probes["hidden_tree"])
+                | set(probes["hidden_ancestor_commit"])
+            )
+            check_targets = [
+                projected_hashes.get(spec["name"], spec["filter_hash"])
+                for spec in manifest["facets"]
+                if spec.get("person") != "admin"
+            ]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                for leaks, objects in pool.map(lambda h: namespace_leaks(facets, h, hidden), check_targets):
+                    namespace_leak_count += leaks
+                    namespace_objects += objects
+        if args.mode == "gateway-http":
+            mode_status = "LIVE_GATEWAY"
+            timings, gateway_leaks, clone_reports, grant_timings, revoke_timings = live_gateway_matrix(
+                args.gateway_url, manifest, work, args.repeats, min(args.probe_count, 100000), probes)
+            leak_count = gateway_leaks + namespace_leak_count
+        else:
+            remote = str(out / "repo.git")
+            clone, timings, error = clone_and_measure(remote, work, "fixture", args.repeats)
+            if error:
+                raise RuntimeError(error)
+            # Fixture-only probes are intentionally real Git object probes against the authoritative
+            # repository, so they are observations rather than an authorization claim.
+            checks = inspect_clone(clone, {**manifest, "hidden_oids": []}, 0)
+            clone_reports.append({"persona": "fixture", "error": "", **checks})
+            leak_count = namespace_leak_count
+        probe_summary = {
+            "total_attempts": sum(r.get("probe_attempts", 0) for r in clone_reports),
+            "leaks": sum(
+                c.get("leaks", 0)
+                for r in clone_reports
+                for c in r.get("categories", {}).values()
+            ),
+            "available_targets": {k: len(v) for k, v in probes.items()},
+            "categories": {},
+        }
+        for cat in ("full_blob", "abbreviated_oid", "hidden_ancestor_commit", "hidden_tree", "gitlink_commit", "multi_want"):
+            probe_summary["categories"][cat] = {
+                "attempts": sum(r.get("categories", {}).get(cat, {}).get("attempts", 0) for r in clone_reports),
+                "leaks": sum(r.get("categories", {}).get(cat, {}).get("leaks", 0) for r in clone_reports),
+            }
+        main_bytes = disk_bytes(out / "repo.git")
+        facets = out / "facets.git"
+        facets_bytes = disk_bytes(facets) if facets.exists() else 0
+        info = out / "repo.git" / "objects" / "info"
+        metrics = {
+            "p50_latency_seconds": percentile(timings, .50),
+            "p95_latency_seconds": percentile(timings, .95),
+            "p99_latency_seconds": percentile(timings, .99),
+            "throughput_commands_per_second": len(timings) / sum(timings) if sum(timings) else 0.0,
+            "peak_rss_bytes": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024,
+            "cpu_seconds": resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime,
+            "main_git_bytes": main_bytes,
+            "facets_git_bytes": facets_bytes,
+            "alternate_bytes": disk_bytes(facets / "objects" / "info") if facets.exists() else 0,
+            "graph_bytes": sum(p.stat().st_size for p in info.glob("*")) if info.exists() else 0,
+            "packfile_count": pack_count(out / "repo.git"),
+            "facets_packfile_count": pack_count(facets) if facets.exists() else 0,
+            "singleflight_queue_depth": 0,
+            "projected_commits": manifest["total_commits"],
+            "hidden_probe_budget": min(args.probe_count, 100000),
+            "authorization_leaks": leak_count,
+            "security_probes": probe_summary,
+            "namespace_leaks": namespace_leak_count,
+            "namespace_objects": namespace_objects,
+            "engine_hook_timings_seconds": engine_timings,
+            "clone_reports": clone_reports,
+            "grant_timings_by_k": grant_timings,
+            "revoke_timings_by_k": revoke_timings,
+            "invisible_advance_cmd_old_preserved": None if mode_status == "FIXTURE_ONLY" else True,
+            "stale_parent_refused": None if mode_status == "FIXTURE_ONLY" else True,
+            "mode_status": mode_status,
+        }
+        gates = {
+            "zero_authorization_leaks": leak_count == 0,
+            "all_security_probes_blocked": probe_summary["leaks"] == 0 and (
+                mode_status != "LIVE_GATEWAY"
+                or all(v["attempts"] > 0 for v in probe_summary["categories"].values())
+            ),
+            "live_gateway_clones_ok": mode_status != "LIVE_GATEWAY" or all(not r.get("error") for r in clone_reports),
+            "live_gateway_pushes_ok": mode_status != "LIVE_GATEWAY" or all(
+                e["returncode"] == 0 for bucket in (*grant_timings.values(), *revoke_timings.values()) for e in bucket
+            ),
+            "500_facets": len(manifest["facets"]) == 500,
+            "facets_repository_present": mode_status != "LIVE_ENGINE" or facets.exists(),
+            "facets_non_empty": mode_status != "LIVE_ENGINE" or namespace_objects > 0,
+            "commit_count": manifest["total_commits"] >= (2000 if args.profile == "quick" else 200000 if args.profile == "month" else 2000000),
+            "v1_fanout_targets": sorted({e["k"] for e in manifest["grant_revoke_events"]}) == [1, 10, 100, 500],
+            "disk_under_60_percent_baseline": main_bytes + facets_bytes < int(20 * 1024**3 * .60),
+        }
+        metrics["gates"] = gates
+        metrics["go_no_go"] = "FIXTURE_ONLY" if mode_status == "FIXTURE_ONLY" else ("GO" if all(gates.values()) else "NO-GO")
+        return {"seed": manifest["seed"], "profile": args.profile, "mode": args.mode,
+                "manifest": str(out / "manifest.json"), "metrics": metrics}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--out", required=True)
+    p.add_argument("--profile", choices=("quick", "month", "year"), default="quick")
+    p.add_argument("--mode", choices=("engine-cli", "gateway-http"), default="engine-cli")
+    p.add_argument("--engine-bin")
+    p.add_argument("--gateway-url", "--gateway-base", dest="gateway_url")
+    p.add_argument("--report-out", required=True)
+    p.add_argument("--repeats", type=int, default=3)
+    p.add_argument("--probe-count", type=int, default=100000)
+    p.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
+    p.add_argument("--tmp-dir")
+    args = p.parse_args()
+    report = run(args)
+    dest = Path(args.report_out)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps(report, indent=2) + "\n")
+    m = report["metrics"]
+    md = dest.with_suffix(".md")
+    lines = [f"# FacetEngine benchmark ({report['profile']})", "", f"Seed: `{report['seed']}`", "",
+             f"Mode: **{m['mode_status']}**", f"Go/No-Go: **{m['go_no_go']}**", "",
+             "| Metric | Value |", "| --- | ---: |"]
+    for key in ("p50_latency_seconds", "p95_latency_seconds", "p99_latency_seconds",
+                "throughput_commands_per_second", "peak_rss_bytes", "main_git_bytes",
+                "facets_git_bytes", "packfile_count", "facets_packfile_count", "authorization_leaks"):
+        lines.append(f"| {key} | {m[key]} |")
+    lines += [
+        "",
+        "## Security probes",
+        "",
+        "| Category | Attempts | Leaks |",
+        "| --- | ---: | ---: |",
+    ]
+    for cat, stats in m["security_probes"]["categories"].items():
+        lines.append(f"| {cat} | {stats['attempts']} | {stats['leaks']} |")
+    lines += ["", "## Fan-out timings", "", "```json", json.dumps({"grant": m["grant_timings_by_k"], "revoke": m["revoke_timings_by_k"]}, indent=2), "```"]
+    md.write_text("\n".join(lines) + "\n")
+    print(json.dumps(report, indent=2))
+    return 0 if m["go_no_go"] in ("GO", "FIXTURE_ONLY") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

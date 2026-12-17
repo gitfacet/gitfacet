@@ -178,7 +178,7 @@ use super::*;
                 .unwrap(),
         )
         .into_owned();
-        // Upload-pack: the (fake) josh echoes the filter, so the streamed body carries the marker.
+        // Upload-pack: the (fake) upstream echoes the filter, so the streamed body carries the marker.
         let mut b = Vec::new();
         push_data(&mut b, format!("want {tip} side-band-64k\n").as_bytes());
         push_flush(&mut b);
@@ -245,7 +245,7 @@ use super::*;
             "gateway.authenticate",
             "directory.person",
             "acl.filter",
-            "josh.upload",
+            "facet.upload",
             "response.stream",
             "push.receive",
             "\"receive_pack\"",

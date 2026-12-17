@@ -11,7 +11,7 @@ Terms: the **suite** is the set of containers launched by `tests/e2e/run.sh`. **
 ## Requirements
 
 ### Requirement: Hermetic suite
-The suite SHALL run, in an isolated Docker project: a local upstream repository (Git server in a container, service account), hardened josh-proxy, and the gateway built from `server/`. Only the gateway MUST be reachable from the workstation, on `127.0.0.1`. The suite MUST NOT depend on an external service (identity provider, GitHub, private registry) to run, apart from downloading the pinned base images. Everything it starts MUST be destroyed at the end.
+The suite SHALL run, in an isolated Docker project: a local upstream repository (Git server in a container, service account), hardened FacetEngine, and the gateway built from `server/`. Only the gateway MUST be reachable from the workstation, on `127.0.0.1`. The suite MUST NOT depend on an external service (identity provider, GitHub, private registry) to run, apart from downloading the pinned base images. Everything it starts MUST be destroyed at the end.
 
 #### Scenario: suite without external network
 - **GIVEN** a workstation with Docker and the base images already present, without access to GitHub or to the identity provider
@@ -70,3 +70,15 @@ The suite SHALL be run in continuous integration (GitHub Actions, `.github/workf
 - **GIVEN** a modification of `server/` that serves a hidden file to `bob`
 - **WHEN** continuous integration runs the suite
 - **THEN** the suite exits with 1 and the pull request is marked as failed
+
+### Requirement: Native FacetEngine Git gates
+
+The hermetic suite SHALL run the native gateway and `tests/facet-engine/` through Git only. It MUST
+include the three-way incremental/rebuild/oracle property gate, hidden-object barrier attempts,
+repack and deleted-`facets.git` recovery. A native `run-facet-live-github.sh` gate SHALL exercise a
+real GitHub `identity-dev` repository separately. Josh MAY run only in the oracle comparison process,
+never in the client protocol path.
+
+#### Scenario: 500-facet gate
+- **WHEN** the deterministic 400–500 person benchmark runs at K=1, 10, 100 and 500
+- **THEN** the suite records p50/p95/p99, RSS, disk, queue depth and the Go/No-Go result

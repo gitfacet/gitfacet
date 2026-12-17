@@ -12,7 +12,7 @@ Docker image. MIT License.
 ## How it works
 
 ```text
-git (alice) ──HTTPS──▶ gateway ──pinned @H + filter──▶ hardened josh-proxy ──▶ upstream repo (GitHub)
+git (alice) ──HTTPS──▶ gateway ──pinned @H + filter──▶ native Git facet engine ──▶ upstream repo (GitHub)
                          │
                          ├─ identity: who is it? (OpenID Connect)
                          ├─ rules   : .org/ and **/.permissions read at commit H
@@ -22,7 +22,7 @@ git (alice) ──HTTPS──▶ gateway ──pinned @H + filter──▶ harde
 1. **Permissions live in the repo.** `.org/users.yaml` (required directory of people; `admin: true` marks the super-admins),
    `.org/groups/<name>.yaml` (groups), and one `.permissions` per folder (`read`, `write`,
    `admin`).
-2. **One view per person.** [josh-proxy](https://github.com/josh-project/josh) computes a valid
+2. **One view per person.** native Git facet engine computes a valid
    Git commit chain containing only what the person can read. The gateway reads HEAD `H` and
    the rules at that exact commit: a commit closing a folder is never served with old rules.
 3. **Controlled push.** A push is accepted or rejected atomically according to its author's
@@ -33,7 +33,7 @@ Full behavior and variable reference: [`server/README.md`](server/README.md).
 ## Quick start with Docker
 
 The image is public: `ghcr.io/gitfacet/gitfacet-server`. It includes the gateway and hardened
-josh-proxy, runs unprivileged (user 2001), and listens on port 8080.
+native Git facet engine, runs unprivileged (user 2001), and listens on port 8080.
 
 Local trial without an identity provider (the URL username is used as identity **with no
 verification**: never on a shared network):
@@ -90,7 +90,7 @@ docker build -t gitfacet-server .               # full image
 (cd cli && cargo test --locked)                 # CLI
 ```
 
-Rust and josh-proxy versions are pinned by digest in `versions.env`.
+Rust and native Git facet engine versions are pinned by digest in `versions.env`.
 
 ## Verify the image: signature and provenance
 
@@ -127,7 +127,7 @@ than `latest`. If a mirror is published on Docker Hub, it shares the same digest
 |---|---|
 | [`server/`](server/README.md) | Rust gateway: `crates/acl` (permissions), `crates/core`, `crates/gateway` (`git-acl-gateway` binary), and modules for identity, upstream access, and rule loading. |
 | [`cli/`](cli/README.md) | `gfct` CLI: sign-in and Git credential helper. |
-| `Dockerfile`, `entrypoint.sh`, `versions.env` | Image: gateway + hardened josh-proxy. |
+| `Dockerfile`, `entrypoint.sh`, `versions.env` | Image: gateway + native Git facet engine. |
 | `docker-compose.yml`, `git-acl.example.env`, `railway.toml` | Deployment examples. |
 | `tests/` | Mock identity provider used by CLI integration tests. |
 | `deny.toml` | Dependency policy (licenses, security advisories). |

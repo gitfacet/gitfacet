@@ -1,7 +1,7 @@
 # load-robustness — specification
 
 ## Purpose
-Budgets and behavior of an instance under load, restart and long operations. Terms: a **no-op command** is a `git ls-remote` or a `git fetch` that receives nothing new. An **upstream operation** is one Git exchange between josh-proxy and the upstream repository (reference advertisement, then optionally a pack). "In front of GitHub" means the production setting; "in the suite" means `tests/e2e/run-load.sh`, whose upstream answers each HTTP request after 150 ms (calibrated so that the current code gives the production values). Each requirement is marked **[EXISTING]** (already promised by a canonical specification) or **[NEW]** (product decision to validate).
+Budgets and behavior of an instance under load, restart and long operations. Terms: a **no-op command** is a `git ls-remote` or a `git fetch` that receives nothing new. An **upstream operation** is one Git exchange between FacetEngine and the upstream repository (reference advertisement, then optionally a pack). "In front of GitHub" means the production setting; "in the suite" means `tests/e2e/run-load.sh`, whose upstream answers each HTTP request after 150 ms (calibrated so that the current code gives the production values). Each requirement is marked **[EXISTING]** (already promised by a canonical specification) or **[NEW]** (product decision to validate).
 
 ## Requirements
 
@@ -40,12 +40,12 @@ The V1 performance guarantees apply inside a declared per-repository envelope of
 - **THEN** no read is refused with `git-acl: access rules unavailable`
 
 ### Requirement: Push cost
-[NEW] What the gateway reads from josh-proxy and the upstream for a push SHALL be bounded by the author's view and the pushed data, not by the size of the repository. A one-commit push MUST take less than 15 s at p95 in front of GitHub, and an instance MUST stay under 4 GiB of memory.
+[NEW] What the gateway reads from FacetEngine and the upstream for a push SHALL be bounded by the author's view and the pushed data, not by the size of the repository. A one-commit push MUST take less than 15 s at p95 in front of GitHub, and an instance MUST stay under 4 GiB of memory.
 
 #### Scenario: small push on a big repository (C1)
 - **GIVEN** a repository of 64 MiB (suite, small profile) or 1.2 GiB (large profile) and u01, whose view weighs V bytes
 - **WHEN** u01 pushes one commit adding a 1 KiB file
-- **THEN** the gateway reads at most 2 x V + 4 MiB from josh-proxy, the push takes at most 15 s, and the peak memory stays under 4 GiB
+- **THEN** the gateway reads at most 2 x V + 4 MiB from FacetEngine, the push takes at most 15 s, and the peak memory stays under 4 GiB
 
 ### Requirement: Push saturation
 [NEW] When the instance processes as many pushes as allowed (`GITACL_MAX_CONCURRENT_PUSHES`), an additional push MUST be refused in less than 1 s with HTTP 503 and `Retry-After`, before any upstream read; `/ready` MUST answer in less than 1 s; reads MUST stay within their budget.
@@ -56,7 +56,7 @@ The V1 performance guarantees apply inside a declared per-repository envelope of
 - **THEN** each extra push gets 503 with `Retry-After` in less than 1 s, `/ready` answers 200 in less than 1 s, each read takes at most 3 s, and the holding push succeeds
 
 ### Requirement: Graceful shutdown
-[NEW] On SIGTERM, the instance SHALL refuse new requests immediately (connection refused or 503) and complete the requests in flight, josh-proxy included, within 30 s, then exit with code 0.
+[NEW] On SIGTERM, the instance SHALL refuse new requests immediately (connection refused or 503) and complete the requests in flight, FacetEngine included, within 30 s, then exit with code 0.
 
 #### Scenario: read in flight during a restart (G1)
 - **GIVEN** a read in progress that needs about 12 s
@@ -110,3 +110,17 @@ The V1 performance guarantees apply inside a declared per-repository envelope of
 - **GIVEN** a new container, small (64 MiB) or large (1.2 GiB) repository
 - **WHEN** it starts
 - **THEN** `/ready` answers 200 within 60 s (small) or 600 s (large), the first clone of the `wide` view takes at most 30 s (small) or 120 s (large), and the repository admin's full clone matches the upstream tree
+
+### Requirement: Native 500-facet load envelope
+
+Load guarantees SHALL be measured against native `main.git` and `facets.git` repositories. The
+benchmark MUST exercise K=1, 10, 100 and 500 impacted facets, bounded single-flight work, native
+repack and recovery from deleted `facets.git`. There is no Josh process, upstream relay or 32-pack
+ceiling in the measured production path. V1 MUST update all impacted facets before silently enabling
+no lazy fan-out policy.
+
+#### Scenario: fan-out under load
+- **GIVEN** a deterministic write affects 500 facets
+- **WHEN** the native benchmark runs
+- **THEN** all impacted facets are accounted for, unaffected facets do no projection work and the
+  measured result is compared with the launch SLO

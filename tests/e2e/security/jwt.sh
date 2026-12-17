@@ -195,7 +195,7 @@ sc_T_JWT_15() {
 sc_T_DEV_01() {
   local port; port="$(free_port)"
   env -i PATH="$PATH" HOME="$HOME" IDENTITY_PROVIDER=dev GITACL_LISTEN="0.0.0.0:$port" \
-    GITACL_JOSH_URL="$JOSH" GITACL_REPO=private/depot GITACL_STATE_DIR="$WORK/state-dev01" \
+    GITACL_CACHE_DIR="$WORK/state-dev01" GITACL_UPSTREAM_URL="http://127.0.0.1:$(upstream_port)" GITACL_REPO=private/depot \
     timeout 20 "$GW_BIN" >"$WORK/gateway-dev01.log" 2>&1
   local rc=$?
   if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then ok; else ko "dev on 0.0.0.0 started (rc=$rc)"; fi

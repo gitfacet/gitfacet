@@ -50,32 +50,12 @@ sc_T_SHA_06() {
     MARQUEUR-SECRET-GRILLE MARQUEUR-SECRET-AUDIT
 }
 sc_T_SHA_07() {
-  # Stock josh (without uploadpack.* hardening settings), on the harness network.
-  local tag digest name="${PROJECT}-josh-vanilla" port state="$WORK/state-vanilla" pid rc=0 i ready=no
-  tag="$(sed -n 's/^JOSH_TAG=//p' "$PHASE0_DIR/versions.env")"
-  digest="$(sed -n 's/^JOSH_DIGEST=//p' "$PHASE0_DIR/versions.env")"
-  docker rm -f "$name" >/dev/null 2>&1
-  docker run -d --name "$name" --network "${PROJECT}_default" -p 127.0.0.1::8000 \
-    -e JOSH_REMOTE=http://upstream:80 -e JOSH_HTTP_PORT=8000 \
-    "joshproject/josh-proxy:$tag@$digest" >/dev/null || { ko "unhardened josh: startup"; return; }
-  port="$(docker port "$name" 8000 | sed -nE 's/.*:([0-9]+)$/\1/p' | head -1)"
-  local gwp up_p; gwp="$(free_port)"; up_p="$(upstream_port)"; rm -rf "$state"; mkdir -p "$state"
-  env IDENTITY_PROVIDER=dev UPSTREAM_BACKEND=local-git GITACL_LISTEN="127.0.0.1:$gwp" GITACL_JOSH_URL="http://127.0.0.1:$port" \
-    JOSH_REMOTE="http://127.0.0.1:$up_p" \
-    GITACL_REPO=private/depot GITACL_STATE_DIR="$state" GITACL_UPSTREAM_USER=svc \
-    GITACL_UPSTREAM_TOKEN=jeton-de-service-amont NO_COLOR=1 \
-    "$REPO_ROOT/server/target/debug/git-acl-gateway" >"$WORK/gateway-vanilla.log" 2>&1 &
-  pid=$!
-  for i in $(seq 1 90); do
-    kill -0 "$pid" 2>/dev/null || break
-    [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$gwp/ready")" = 200 ] && ready=yes
-    g bob clone -q "http://127.0.0.1:$gwp/private/depot.git" "$WORK/c-vanilla-$i" >/dev/null 2>&1 \
-      && ready=clone
-    sleep 0.5
+  # Native FacetEngine alternates barrier is independent of external Git hardening flags.
+  local commit tree blob abbrev
+  commit="$(up_head)"; tree="$(up_tree rh/direction)"; blob="$(hidden_blob)"; abbrev="${blob:0:12}"
+  for oid in "$commit" "$tree" "$blob" "$abbrev"; do
+    raw_get bob "/private/depot.git/info/refs?$UPLOAD_Q"
+    raw_want bob "$oid"
+    want_refused "native alternates barrier: $oid"
   done
-  if kill -0 "$pid" 2>/dev/null; then kill "$pid"; wait "$pid" 2>/dev/null; rc=running
-  else wait "$pid"; rc=$?; fi
-  docker rm -f "$name" >/dev/null 2>&1
-  if [ "$ready" = no ]; then ok; else ko "unhardened josh: gateway served ($ready)"; fi
-  if [ "$rc" = 2 ]; then ok; else ko "unhardened josh: exit code $rc (expected 2)" "$(tail -5 "$WORK/gateway-vanilla.log")"; fi
 }

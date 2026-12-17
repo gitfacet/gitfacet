@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Instrumented HTTP relay for the load and robustness suite (tests/e2e/run-load.sh).
 
-Placed in front of a Git HTTP server (the local upstream, josh-proxy or the gateway), it forwards
+Placed in front of a Git HTTP server (the local upstream, FacetEngine or the gateway), it forwards
 every request as-is and:
 
   (a) injects a configurable latency per request, to simulate a remote host such as GitHub;

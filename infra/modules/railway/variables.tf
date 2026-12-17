@@ -119,26 +119,20 @@ variable "web_cdn_enabled" {
   nullable    = false
 }
 
-variable "josh_pool_max_workers" {
-  description = "Number of josh-proxy worker processes."
-  type        = number
-  default     = 4
-}
-
-variable "josh_cache_size_mb" {
-  description = "Size of the josh cache volume, in MB."
+variable "gateway_cache_size_mb" {
+  description = "Size of the gateway_cache volume, in MB."
   type        = number
   default     = 20000
 }
 
-variable "josh_cache_volume_name" {
-  description = "Railway volume name for the gateway cache (mounted at /cache, with josh under /cache/josh and reference repositories under /cache/reference)."
+variable "gateway_cache_volume_name" {
+  description = "Railway volume name for the gateway_cache (mounted at /cache, with gateway_cache under /cache/gateway_cache and reference repositories under /cache/reference)."
   type        = string
-  default     = "josh-cache"
+  default     = "git-acl-cache"
   nullable    = false
   validation {
-    condition     = can(regex("^[a-z0-9][a-z0-9-]{0,62}$", var.josh_cache_volume_name)) && var.josh_cache_volume_name != "postgres-volume"
-    error_message = "josh_cache_volume_name must be a valid lowercase Railway volume name and not postgres-volume."
+    condition     = can(regex("^[a-z0-9][a-z0-9-]{0,62}$", var.gateway_cache_volume_name)) && var.gateway_cache_volume_name != "postgres-volume"
+    error_message = "gateway_cache_volume_name must be a valid lowercase Railway volume name and not postgres-volume."
   }
 }
 

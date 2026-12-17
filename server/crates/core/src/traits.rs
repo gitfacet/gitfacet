@@ -9,9 +9,13 @@ use std::sync::Arc;
 use anyhow::{bail, Result};
 
 use crate::acl_store::{CommitRenames, RightsLogEntry};
+use crate::facet_types::{
+    EngineError, EngineHealth, FacetKey, FanoutOutcome, FanoutRequest, FreshnessDecision,
+    FreshnessRequest, Oid, ProjectOutcome, ProjectRequest, ReplayOutcome, ReplayRequest,
+};
 use crate::types::{
-    AuthenticatedIdentity, BranchSnapshot, JoshError, JoshLease, JoshOp, ProtectedResourceMetadata,
-    RepoSession, RequestTarget, Resolution, TenantContext, TenantError, UpstreamAccess, Verdict,
+    AuthenticatedIdentity, BranchSnapshot, ProtectedResourceMetadata, RepoSession, RequestTarget,
+    Resolution, TenantContext, TenantError, UpstreamAccess, Verdict,
 };
 
 pub trait IdentityProvider: Send + Sync {
@@ -49,18 +53,106 @@ pub trait UpstreamBackend: Send + Sync {
         -> impl Future<Output = Result<UpstreamAccess>> + Send;
 }
 
-pub trait JoshRuntime: Send + Sync {
-    /// `static`, `pool`.
-    fn name(&self) -> &'static str;
-    fn lease(
+/// Native materialized-facet storage boundary.
+///
+/// Methods intentionally return `impl Future + Send` so implementations can remain generic and
+/// the core crate does not need an async-trait allocation or runtime dependency.
+pub trait FacetStore: Send + Sync {
+    fn main_repo_path(
         &self,
-        tenant: &TenantContext,
-        op: JoshOp,
-    ) -> impl Future<Output = Result<JoshLease, JoshError>> + Send;
-    /// For `/ready`, without spawning a process.
-    fn is_ready(&self) -> impl Future<Output = bool> + Send;
-    /// Clean shutdown of everything the implementation spawned.
-    fn shutdown(&self) -> impl Future<Output = ()> + Send;
+        repo: &crate::types::RepoKey,
+    ) -> impl Future<Output = Result<PathBuf, EngineError>> + Send;
+
+    fn facets_repo_path(
+        &self,
+        repo: &crate::types::RepoKey,
+    ) -> impl Future<Output = Result<PathBuf, EngineError>> + Send;
+
+    fn acquire_reader_guard(
+        &self,
+        repo: &crate::types::RepoKey,
+    ) -> impl Future<Output = Result<Arc<dyn Send + Sync>, EngineError>> + Send;
+
+    fn read_f2m(
+        &self,
+        key: &FacetKey,
+        facet_commit: Oid,
+    ) -> impl Future<Output = Result<Option<Oid>, EngineError>> + Send;
+
+    /// Registered facet namespaces for one repository. Readers use this list when a policy
+    /// change requires fencing every previously materialized identity view.
+    fn registered_facets(
+        &self,
+        _repo: &crate::types::RepoKey,
+    ) -> impl Future<Output = Result<Vec<(FacetKey, String)>, EngineError>> + Send {
+        async { Ok(Vec::new()) }
+    }
+
+    fn main_head(
+        &self,
+        repo: &crate::types::RepoKey,
+        branch: &str,
+    ) -> impl Future<Output = Result<Oid, EngineError>> + Send;
+
+    fn facet_ref(
+        &self,
+        key: &FacetKey,
+        branch: &str,
+    ) -> impl Future<Output = Result<Option<Oid>, EngineError>> + Send;
+
+    fn project_facet(
+        &self,
+        request: ProjectRequest,
+    ) -> impl Future<Output = Result<ProjectOutcome, EngineError>> + Send;
+
+    fn freshness(
+        &self,
+        request: FreshnessRequest,
+    ) -> impl Future<Output = Result<FreshnessDecision, EngineError>> + Send;
+
+    fn replay_onto_head(
+        &self,
+        request: ReplayRequest,
+    ) -> impl Future<Output = Result<ReplayOutcome, EngineError>> + Send;
+
+    fn publish_push_and_fanout(
+        &self,
+        request: FanoutRequest,
+    ) -> impl Future<Output = Result<FanoutOutcome, EngineError>> + Send;
+
+    fn arm_revocation_fence(
+        &self,
+        key: &FacetKey,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send;
+
+    fn clear_revocation_fence(
+        &self,
+        key: &FacetKey,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send;
+
+    /// Arm a revocation fence scoped to one facet identity and branch head.
+    fn arm_branch_revocation_fence(
+        &self,
+        key: &FacetKey,
+        branch: &str,
+        revoked_at: Oid,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send;
+
+    /// Clear a branch-head revocation fence after the identity is materialized again.
+    fn clear_branch_revocation_fence(
+        &self,
+        key: &FacetKey,
+        branch: &str,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send;
+
+    /// Remove one branch from a materialized facet namespace.
+    fn prune_facet_branch(
+        &self,
+        key: &FacetKey,
+        branch: &str,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send;
+
+    fn health(&self) -> impl Future<Output = Result<EngineHealth, EngineError>> + Send;
 }
 
 /// Rules source (formerly `RulesSource`), taking the repository session as its first parameter.

@@ -155,11 +155,11 @@ pub enum Phase {
     IdentityVerify(KeyCache),
     /// `TenantResolver::resolve`.
     TenantResolve,
-    /// `JoshRuntime::lease`.
-    JoshLease,
+    /// Native facet projection and freshness.
+    FacetProject,
     /// Mapping of the identity to a name of `.org/users.yaml`.
     Person,
-    /// Reading the branch tip through josh.
+    /// Reading the branch tip through upstream.
     Head,
     /// `AclStore::rules_at`, with the rules cache outcome.
     Rules(CacheUse),
@@ -167,12 +167,12 @@ pub enum Phase {
     View(CacheUse),
     /// `App::filter_at`: permission resolution and compilation for one identity.
     Filter,
-    /// Pinned advertisement read from josh (josh and upstream time together).
-    JoshAdvertisement,
+    /// Native facet advertisement generation.
+    FacetAdvertise,
     /// Reading the client's request body.
     RequestBody,
-    /// Upload-pack request to josh, until josh's response headers (josh and upstream time).
-    JoshUpload,
+    /// Upload-pack request until its response headers.
+    FacetUpload,
     /// `POST git-receive-pack` handling as a whole.
     PushReceive,
     /// Push validation and upstream write (`run_push`).
@@ -190,15 +190,15 @@ impl Phase {
             Phase::Authenticate => "gateway.authenticate",
             Phase::IdentityVerify(_) => "identity.verify",
             Phase::TenantResolve => "tenant.resolve",
-            Phase::JoshLease => "josh.lease",
+            Phase::FacetProject => "facet.project",
             Phase::Person => "directory.person",
             Phase::Head => "upstream.head",
             Phase::Rules(_) => "acl.rules",
             Phase::View(_) => "acl.view",
             Phase::Filter => "acl.filter",
-            Phase::JoshAdvertisement => "josh.advertisement",
+            Phase::FacetAdvertise => "facet.advertise",
             Phase::RequestBody => "request.body",
-            Phase::JoshUpload => "josh.upload",
+            Phase::FacetUpload => "facet.upload",
             Phase::PushReceive => "push.receive",
             Phase::PushRun => "push.run",
             Phase::PushReplay => "push.replay",
@@ -511,6 +511,7 @@ impl Telemetry {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn with_exporters(
         spans: opentelemetry_sdk::trace::InMemorySpanExporter,
         metrics: opentelemetry_sdk::metrics::InMemoryMetricExporter,
@@ -527,6 +528,7 @@ impl Telemetry {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn flush(&self) {
         if let Some(e) = &self.0 {
             e.tracers.force_flush().unwrap();
@@ -1407,6 +1409,8 @@ pub(crate) struct Deferred;
 
 /// Times `fut` as `phase` of the current request, with the outcome of the response it returns
 /// ([`of_response`]), unless the response carries [`Deferred`].
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) async fn timed_response<F>(phase: Phase, fut: F) -> Response<Body>
 where
     F: Future<Output = Response<Body>>,
@@ -1466,6 +1470,7 @@ impl Carried {
 }
 
 /// Outcome of a step that returns a ready response on failure.
+#[allow(dead_code)]
 pub(crate) fn of_result<T>(r: &Result<T, Response<Body>>) -> PhaseOutcome {
     match r {
         Ok(_) => PhaseOutcome::Ok,
@@ -1474,6 +1479,8 @@ pub(crate) fn of_result<T>(r: &Result<T, Response<Body>>) -> PhaseOutcome {
 }
 
 /// Outcome of a step that returns a response.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn of_response(r: &Response<Body>) -> PhaseOutcome {
     PhaseOutcome::of_status(r.status())
 }

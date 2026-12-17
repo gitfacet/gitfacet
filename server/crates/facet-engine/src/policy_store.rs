@@ -1,0 +1,792 @@
+//! PolicyStore backed by a local bare main.git repository.
+use anyhow::{bail, Result};
+use gitacl_core::{BranchSnapshot, CommitRenames, PolicyStore, RepoSession, RightsLogEntry};
+use gix::bstr::ByteSlice;
+use sha2::Digest;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tokio::sync::Notify;
+
+#[derive(Debug)]
+struct SnapshotFlight {
+    result: tokio::sync::Mutex<Option<Result<(), String>>>,
+    done: Notify,
+}
+
+struct SnapshotLeaderGuard {
+    flights: Arc<tokio::sync::Mutex<HashMap<String, Arc<SnapshotFlight>>>>,
+    key: Option<String>,
+    flight: Arc<SnapshotFlight>,
+}
+
+impl SnapshotLeaderGuard {
+    fn disarm(mut self) {
+        self.key = None;
+    }
+}
+
+impl Drop for SnapshotLeaderGuard {
+    fn drop(&mut self) {
+        let Some(key) = self.key.take() else { return };
+        let flights = self.flights.clone();
+        let flight = self.flight.clone();
+        tokio::spawn(async move {
+            *flight.result.lock().await = Some(Err("snapshot refresh cancelled".to_string()));
+            flight.done.notify_waiters();
+            flights.lock().await.remove(&key);
+        });
+    }
+}
+
+use crate::layout::MainRepository;
+use crate::sync::SyncOptions;
+
+#[derive(Clone, Debug)]
+pub struct NativePolicyStore {
+    pub root: PathBuf,
+    pub(crate) locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    repos: Arc<Mutex<HashMap<String, Arc<MainRepository>>>>,
+    shared_repositories: Option<Arc<Mutex<crate::RepositoryMap>>>,
+    upstream_base: Option<String>,
+    sync_options: SyncOptions,
+    local_only: bool,
+    max_branches: usize,
+    snapshot_flights: Arc<tokio::sync::Mutex<HashMap<String, Arc<SnapshotFlight>>>>,
+}
+impl NativePolicyStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            locks: Arc::new(Mutex::new(HashMap::new())),
+            repos: Arc::new(Mutex::new(HashMap::new())),
+            shared_repositories: None,
+            upstream_base: None,
+            sync_options: SyncOptions::default(),
+            local_only: false,
+            max_branches: 100,
+            snapshot_flights: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub(crate) fn from_shared(
+        root: PathBuf,
+        shared_repositories: Arc<Mutex<crate::RepositoryMap>>,
+        upstream_base: Option<String>,
+        sync_options: SyncOptions,
+    ) -> Self {
+        Self {
+            root,
+            locks: Arc::new(Mutex::new(HashMap::new())),
+            repos: Arc::new(Mutex::new(HashMap::new())),
+            shared_repositories: Some(shared_repositories),
+            upstream_base,
+            sync_options,
+            local_only: false,
+            max_branches: 100,
+            snapshot_flights: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn with_max_branches(mut self, max_branches: usize) -> Self {
+        self.max_branches = max_branches.max(1);
+        self
+    }
+    pub fn with_upstream_base(mut self, base: impl Into<String>) -> Self {
+        self.upstream_base = Some(base.into());
+        self
+    }
+    pub fn with_sync_options(mut self, options: SyncOptions) -> Self {
+        self.sync_options = options;
+        self
+    }
+    pub fn local_only(mut self) -> Self {
+        self.local_only = true;
+        self
+    }
+    fn path(&self, s: &RepoSession) -> Result<PathBuf> {
+        if !gitacl_core::valid_tenant_id(&s.tenant.id) {
+            bail!("invalid tenant identifier");
+        }
+        if gitacl_core::RepoPath::parse(&s.tenant.repo).is_none() {
+            bail!("invalid repository identifier");
+        }
+        if self.root.file_name().and_then(|v| v.to_str()) == Some("main.git") {
+            Ok(self.root.clone())
+        } else {
+            Ok(self
+                .root
+                .join(&s.tenant.id)
+                .join(&s.tenant.repo)
+                .join("main.git"))
+        }
+    }
+    fn main_repository(&self, s: &RepoSession) -> Result<Arc<MainRepository>> {
+        let key = s.cache_key().as_str().to_owned();
+        if let Some(shared) = &self.shared_repositories {
+            let mut repos = shared.lock().expect("repository map poisoned");
+            if let Some((main, facet)) = repos.get(&key) {
+                if crate::main_repo_intact(main.path()) {
+                    let main = main.clone();
+                    if crate::facet_repo_intact(facet.path()) {
+                        return Ok(main);
+                    }
+                    drop(repos);
+                    let rebuilt_facet = crate::layout::FacetRepository::new(&main)
+                        .map_err(|_| anyhow::anyhow!("facet repository unavailable"))?;
+                    let mut all = shared.lock().expect("repository map poisoned");
+                    all.insert(key, (main.clone(), Arc::new(rebuilt_facet)));
+                    return Ok(main);
+                }
+                repos.remove(&key);
+            }
+        }
+        {
+            let mut repos = self.repos.lock().expect("repository map poisoned");
+            if let Some(repo) = repos.get(&key) {
+                if crate::main_repo_intact(repo.path()) {
+                    return Ok(repo.clone());
+                }
+                repos.remove(&key);
+            }
+        }
+        let repo = Arc::new(
+            MainRepository::new(self.root.clone(), &s.tenant.id, &s.tenant.repo)
+                .map_err(|_| anyhow::anyhow!("main repository unavailable"))?,
+        );
+        self.repos
+            .lock()
+            .expect("repository map poisoned")
+            .insert(key.clone(), repo.clone());
+        if let Some(shared) = &self.shared_repositories {
+            let mut all = shared.lock().expect("repository map poisoned");
+            if let Some((main, facet)) = all.get(&key) {
+                if crate::main_repo_intact(main.path()) && crate::facet_repo_intact(facet.path()) {
+                    return Ok(main.clone());
+                }
+            }
+            let facet = crate::layout::FacetRepository::new(&repo)
+                .map_err(|_| anyhow::anyhow!("facet repository unavailable"))?;
+            all.insert(key, (repo.clone(), Arc::new(facet)));
+        }
+        Ok(repo)
+    }
+
+    fn cap_heads(
+        &self,
+        mut heads: BTreeMap<String, String>,
+        default_branch: &str,
+    ) -> BTreeMap<String, String> {
+        heads
+            .remove(default_branch)
+            .map(|head| BTreeMap::from([(default_branch.to_string(), head)]))
+            .unwrap_or_default()
+    }
+    fn remote(&self, s: &RepoSession) -> String {
+        self.upstream_base
+            .as_ref()
+            .map(|base| format!("{}/{}.git", base.trim_end_matches('/'), s.tenant.repo))
+            .unwrap_or_else(|| s.repo_url())
+    }
+    fn options(&self, s: &RepoSession) -> SyncOptions {
+        let mut options = self.sync_options.clone();
+        options.max_branches = options.max_branches.min(self.max_branches);
+        options.authorization = s.upstream.authorization.clone();
+        options
+    }
+    fn engine_error(error: crate::EngineError) -> anyhow::Error {
+        match error {
+            crate::EngineError::UpstreamDenied(code) => {
+                anyhow::Error::new(gitacl_core::UpstreamDenied(code))
+            }
+            other => anyhow::anyhow!(other.to_string()),
+        }
+    }
+    async fn remote_heads(&self, s: &RepoSession) -> Result<BTreeMap<String, gitacl_core::Oid>> {
+        let remote = self.remote(s);
+        crate::sync::ls_remote_heads(&remote, s.tenant.default_branch(), &self.options(s))
+            .await
+            .map_err(Self::engine_error)
+    }
+    async fn ensure_synced(&self, s: &RepoSession) -> Result<Arc<MainRepository>> {
+        let main = self.main_repository(s)?;
+        let branch = s.tenant.default_branch();
+        let heads = self.remote_heads(s).await?;
+        let local = self.local_heads(s)?;
+        let needs_fetch = local.len() != heads.len()
+            || heads
+                .iter()
+                .any(|(branch, head)| local.get(branch) != Some(&head.to_hex()));
+        if needs_fetch {
+            crate::sync::sync_main_with_options(&main, &self.remote(s), branch, &self.options(s))
+                .await
+                .map_err(Self::engine_error)?;
+        }
+        Ok(main)
+    }
+
+    async fn shared_ensure_synced(&self, s: &RepoSession) -> Result<Arc<MainRepository>> {
+        let key = s.cache_key().as_str().to_string();
+        let (flight, leader) = {
+            let mut flights = self.snapshot_flights.lock().await;
+            if let Some(flight) = flights.get(&key) {
+                (flight.clone(), false)
+            } else {
+                let flight = Arc::new(SnapshotFlight {
+                    result: tokio::sync::Mutex::new(None),
+                    done: Notify::new(),
+                });
+                flights.insert(key.clone(), flight.clone());
+                (flight, true)
+            }
+        };
+        if leader {
+            let guard = SnapshotLeaderGuard {
+                flights: self.snapshot_flights.clone(),
+                key: Some(key.clone()),
+                flight: flight.clone(),
+            };
+            let result = self.ensure_synced(s).await;
+            let status = result.as_ref().map(|_| ()).map_err(|e| e.to_string());
+            *flight.result.lock().await = Some(status);
+            flight.done.notify_waiters();
+            self.snapshot_flights.lock().await.remove(&key);
+            guard.disarm();
+            result
+        } else {
+            loop {
+                let notified = flight.done.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Some(result) = flight.result.lock().await.clone() {
+                    result.map_err(anyhow::Error::msg)?;
+                    return self.main_repository(s);
+                }
+                notified.await;
+            }
+        }
+    }
+    fn local_heads(&self, s: &RepoSession) -> Result<BTreeMap<String, String>> {
+        let out = self.run(
+            s,
+            &[
+                "for-each-ref",
+                "--format=%(refname:strip=2) %(objectname)",
+                "refs/heads",
+            ],
+        )?;
+        let mut heads = BTreeMap::new();
+        for line in String::from_utf8(out)?.lines() {
+            let mut fields = line.split_whitespace();
+            if let (Some(branch), Some(head)) = (fields.next(), fields.next()) {
+                if gitacl_core::valid_branch(branch) && Self::valid_oid(head) {
+                    heads.insert(branch.to_string(), head.to_string());
+                }
+            }
+        }
+        Ok(heads)
+    }
+    fn run(&self, s: &RepoSession, args: &[&str]) -> Result<Vec<u8>> {
+        let out = crate::git_command()
+            .arg("--git-dir")
+            .arg(self.path(s)?)
+            .args(args)
+            .output()?;
+        if out.status.success() {
+            Ok(out.stdout)
+        } else {
+            bail!("git operation failed")
+        }
+    }
+    fn open(&self, s: &RepoSession) -> Result<gix::Repository> {
+        Ok(gix::open(self.path(s)?)?)
+    }
+    fn valid_oid(v: &str) -> bool {
+        v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+}
+fn is_policy_path(path: &[u8]) -> bool {
+    path == b".permissions" || path.ends_with(b"/.permissions") || path.starts_with(b".org/")
+}
+type TreeEntries = Vec<(String, Vec<u8>, gix::ObjectId)>;
+type RenameEntry = (
+    String,
+    Vec<String>,
+    Vec<(String, String)>,
+    Vec<(String, String)>,
+);
+
+fn walk_tree_paths(
+    repo: &gix::Repository,
+    id: gix::ObjectId,
+    prefix: &mut Vec<u8>,
+    out: &mut Vec<(String, gix::ObjectId)>,
+) -> Result<()> {
+    let tree = repo.find_tree(id)?;
+    for entry in tree.decode()?.entries {
+        let old = prefix.len();
+        prefix.extend_from_slice(entry.filename.as_bytes());
+        if entry.mode.is_tree() {
+            prefix.push(b'/');
+            walk_tree_paths(repo, entry.oid.to_owned(), prefix, out)?;
+            prefix.truncate(old);
+        } else {
+            out.push((String::from_utf8(prefix.clone())?, entry.oid.to_owned()));
+            prefix.truncate(old);
+        }
+    }
+    Ok(())
+}
+fn walk_policy_tree(
+    repo: &gix::Repository,
+    id: gix::ObjectId,
+    prefix: &mut Vec<u8>,
+    out: &mut TreeEntries,
+) -> Result<()> {
+    let tree = repo.find_tree(id)?;
+    for entry in tree.decode()?.entries {
+        let old = prefix.len();
+        prefix.extend_from_slice(entry.filename.as_bytes());
+        if entry.mode.is_tree() {
+            prefix.push(b'/');
+            walk_policy_tree(repo, entry.oid.to_owned(), prefix, out)?;
+            prefix.truncate(old);
+        } else {
+            if is_policy_path(prefix) {
+                let body = repo.find_blob(entry.oid.to_owned())?.data.clone();
+                out.push((
+                    String::from_utf8(prefix.clone())?,
+                    body,
+                    entry.oid.to_owned(),
+                ));
+            }
+            prefix.truncate(old);
+        }
+    }
+    Ok(())
+}
+fn commit_id(repo: &gix::Repository, head: &str) -> Result<gix::ObjectId> {
+    let id = gix::ObjectId::from_hex(head.as_bytes())?;
+    let commit = repo.find_commit(id)?;
+    Ok(commit.tree_id()?.detach())
+}
+impl PolicyStore for NativePolicyStore {
+    fn branches(
+        &self,
+        s: &RepoSession,
+    ) -> impl std::future::Future<Output = Result<BranchSnapshot>> + Send {
+        let me = self.clone();
+        let tenant = s.tenant.clone();
+        async move {
+            if !me.local_only {
+                me.shared_ensure_synced(s).await?;
+            }
+            let out = me.run(
+                s,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname:strip=2) %(objectname)",
+                    "refs/heads",
+                ],
+            )?;
+            let mut heads = std::collections::BTreeMap::new();
+            for l in String::from_utf8(out)?.lines() {
+                let mut p = l.split_whitespace();
+                if let (Some(b), Some(o)) = (p.next(), p.next()) {
+                    if gitacl_core::valid_branch(b) && Self::valid_oid(o) {
+                        heads.insert(b.to_string(), o.to_string());
+                    }
+                }
+            }
+            if !heads.contains_key(tenant.default_branch()) {
+                bail!("default branch missing")
+            }
+            heads = me.cap_heads(heads, tenant.default_branch());
+            Ok(BranchSnapshot { heads })
+        }
+    }
+    fn branches_locked(
+        &self,
+        s: &RepoSession,
+    ) -> impl std::future::Future<Output = Result<BranchSnapshot>> + Send {
+        let me = self.clone();
+        let default_branch = s.tenant.default_branch().to_string();
+        async move {
+            if !me.local_only {
+                me.ensure_synced(s).await?;
+            }
+            let heads = me.local_heads(s)?;
+            if !heads.contains_key(&default_branch) {
+                bail!("default branch missing")
+            }
+            let heads = me.cap_heads(heads, &default_branch);
+            Ok(BranchSnapshot { heads })
+        }
+    }
+    fn branches_only(
+        &self,
+        s: &RepoSession,
+    ) -> impl std::future::Future<Output = Result<BranchSnapshot>> + Send {
+        let me = self.clone();
+        async move {
+            if me.local_only {
+                me.branches(s).await
+            } else {
+                let heads = me.remote_heads(s).await?;
+                if !heads.contains_key(s.tenant.default_branch()) {
+                    bail!("default branch missing")
+                }
+                let heads = heads.into_iter().map(|(b, o)| (b, o.to_hex())).collect();
+                Ok(BranchSnapshot {
+                    heads: me.cap_heads(heads, s.tenant.default_branch()),
+                })
+            }
+        }
+    }
+    fn head(&self, s: &RepoSession) -> impl std::future::Future<Output = Result<String>> + Send {
+        let me = self.clone();
+        let branch = s.tenant.default_branch().to_string();
+        async move {
+            if !me.local_only {
+                me.ensure_synced(s).await?;
+            }
+            let out = me.run(s, &["rev-parse", &format!("refs/heads/{branch}")])?;
+            let h = String::from_utf8(out)?.trim().to_string();
+            if !Self::valid_oid(&h) {
+                bail!("invalid head")
+            }
+            Ok(h)
+        }
+    }
+    fn head_locked(
+        &self,
+        s: &RepoSession,
+    ) -> impl std::future::Future<Output = Result<String>> + Send {
+        let me = self.clone();
+        let branch = s.tenant.default_branch().to_string();
+        async move {
+            if !me.local_only {
+                me.ensure_synced(s).await?;
+            }
+            let out = me.run(s, &["rev-parse", &format!("refs/heads/{branch}")])?;
+            let h = String::from_utf8(out)?.trim().to_string();
+            if !Self::valid_oid(&h) {
+                bail!("invalid head")
+            }
+            Ok(h)
+        }
+    }
+    fn head_only(
+        &self,
+        s: &RepoSession,
+    ) -> impl std::future::Future<Output = Result<String>> + Send {
+        let me = self.clone();
+        async move {
+            if me.local_only {
+                me.head(s).await
+            } else {
+                let heads = me.remote_heads(s).await?;
+                heads
+                    .get(s.tenant.default_branch())
+                    .map(|h| h.to_hex())
+                    .ok_or_else(|| anyhow::anyhow!("default branch missing"))
+            }
+        }
+    }
+    fn rules_files(
+        &self,
+        s: &RepoSession,
+        head: &str,
+    ) -> impl std::future::Future<Output = Result<(String, Vec<(String, String)>)>> + Send {
+        let me = self.clone();
+        let h = head.to_string();
+        async move {
+            if !Self::valid_oid(&h) {
+                bail!("invalid head")
+            }
+            let repo = me.open(s)?;
+            let tree = commit_id(&repo, &h)?;
+            let mut entries = Vec::new();
+            walk_policy_tree(&repo, tree, &mut Vec::new(), &mut entries)?;
+            let mut canonical_entries = Vec::new();
+            let mut files = Vec::new();
+            for (path, body, oid) in entries {
+                canonical_entries.push((path.clone(), oid, body.clone()));
+                files.push((path, String::from_utf8(body)?));
+            }
+            canonical_entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut canonical = Vec::new();
+            for (path, oid, _) in canonical_entries {
+                canonical.extend_from_slice(path.as_bytes());
+                canonical.push(0);
+                canonical.extend_from_slice(oid.as_bytes());
+                canonical.push(0);
+            }
+            let hash = sha2::Digest::finalize(sha2::Sha256::new_with_prefix(canonical));
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok((hex::encode(hash), files))
+        }
+    }
+    fn rules_files_of(
+        &self,
+        s: &RepoSession,
+        filtered: &str,
+    ) -> impl std::future::Future<Output = Result<(String, Vec<(String, String)>)>> + Send {
+        self.rules_files(s, filtered)
+    }
+    fn rights_log(
+        &self,
+        s: &RepoSession,
+        head: &str,
+        limit: usize,
+    ) -> impl std::future::Future<Output = Result<Vec<RightsLogEntry>>> + Send {
+        let me = self.clone();
+        let h = head.to_string();
+        async move {
+            let n = limit.to_string();
+            let out = me.run(
+                s,
+                &[
+                    "rev-list",
+                    "--first-parent",
+                    "--parents",
+                    &format!("--max-count={n}"),
+                    &h,
+                    "--",
+                    ".org",
+                    ".permissions",
+                    ":(glob)**/.permissions",
+                ],
+            )?;
+            let mut r = Vec::new();
+            for line in String::from_utf8(out)?.lines() {
+                let mut p = line.split_whitespace();
+                let Some(c) = p.next() else { continue };
+                let parents = p.map(str::to_string).collect();
+                r.push(RightsLogEntry {
+                    filtered: c.to_string(),
+                    original: c.to_string(),
+                    parents,
+                });
+            }
+            Ok(r)
+        }
+    }
+    fn first_parent_history(
+        &self,
+        s: &RepoSession,
+        from: &str,
+        limit: usize,
+    ) -> impl std::future::Future<Output = Result<Vec<(String, Vec<String>)>>> + Send {
+        let me = self.clone();
+        let h = from.to_string();
+        async move {
+            let n = limit.to_string();
+            let out = me.run(
+                s,
+                &[
+                    "rev-list",
+                    "--first-parent",
+                    "--parents",
+                    &format!("--max-count={n}"),
+                    &h,
+                ],
+            )?;
+            Ok(String::from_utf8(out)?
+                .lines()
+                .map(|l| {
+                    let mut p = l.split_whitespace();
+                    (
+                        p.next().unwrap_or_default().to_string(),
+                        p.map(str::to_string).collect(),
+                    )
+                })
+                .collect())
+        }
+    }
+    fn exact_renames_at(
+        &self,
+        s: &RepoSession,
+        from: &str,
+        limit: usize,
+    ) -> impl std::future::Future<Output = Result<Vec<CommitRenames>>> + Send {
+        let me = self.clone();
+        let h = from.to_string();
+        async move {
+            let n = limit.to_string();
+            let out = me.run(
+                s,
+                &[
+                    "log",
+                    "--first-parent",
+                    "--max-count",
+                    &n,
+                    "--raw",
+                    "--no-renames",
+                    "-z",
+                    "--format=commit %H %P",
+                    &h,
+                ],
+            )?;
+            let records: Vec<&[u8]> = out.split(|b| *b == 0).collect();
+            let mut result = Vec::new();
+            let mut current: Option<RenameEntry> = None;
+            let finish = |x: Option<RenameEntry>, r: &mut Vec<CommitRenames>| {
+                if let Some((commit, parents, d, a)) = x {
+                    r.push(CommitRenames {
+                        commit,
+                        parents,
+                        renames: gitacl_core::pair_renames(&d, &a),
+                    });
+                }
+            };
+            let mut i = 0;
+            while i < records.len() {
+                let rec = String::from_utf8_lossy(records[i])
+                    .trim_start_matches(['\n', '\r'])
+                    .to_string();
+                if let Some(rest) = rec.strip_prefix("commit ") {
+                    finish(current.take(), &mut result);
+                    let mut f = rest.split_whitespace();
+                    current = Some((
+                        f.next().unwrap_or_default().to_string(),
+                        f.map(str::to_string).collect(),
+                        Vec::new(),
+                        Vec::new(),
+                    ));
+                    i += 1;
+                    continue;
+                }
+                let Some((_, _, d, a)) = current.as_mut() else {
+                    i += 1;
+                    continue;
+                };
+                let fields: Vec<_> = rec
+                    .strip_prefix(':')
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .collect();
+                if fields.len() >= 5 && i + 1 < records.len() {
+                    let path = String::from_utf8_lossy(records[i + 1]).to_string();
+                    match fields[4].as_bytes().first().copied() {
+                        Some(b'D') => d.push((path, fields[2].to_string())),
+                        Some(b'A') => a.push((path, fields[3].to_string())),
+                        _ => {}
+                    }
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            finish(current, &mut result);
+            Ok(result)
+        }
+    }
+    fn all_paths_at(
+        &self,
+        s: &RepoSession,
+        head: &str,
+    ) -> impl std::future::Future<Output = Result<Vec<String>>> + Send {
+        let me = self.clone();
+        let h = head.to_string();
+        async move {
+            let repo = me.open(s)?;
+            let tree = commit_id(&repo, &h)?;
+            let mut entries = Vec::new();
+            walk_tree_paths(&repo, tree, &mut Vec::new(), &mut entries)?;
+            Ok(entries.into_iter().map(|(p, _)| p).collect())
+        }
+    }
+    fn permissions_changed(
+        &self,
+        s: &RepoSession,
+        before: &str,
+        after: &str,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send {
+        let me = self.clone();
+        let a = before.to_string();
+        let b = after.to_string();
+        async move {
+            let out = me.run(
+                s,
+                &["diff-tree", "--no-commit-id", "--name-only", "-r", &a, &b],
+            )?;
+            Ok(String::from_utf8(out)?
+                .lines()
+                .any(|p| is_policy_path(p.as_bytes())))
+        }
+    }
+    fn push_lock(&self, s: &RepoSession) -> Arc<tokio::sync::Mutex<()>> {
+        if let Ok(main) = self.main_repository(s) {
+            return main.push_lock.clone();
+        }
+        let key = s.cache_key().as_str().to_owned();
+        let mut locks = self.locks.lock().expect("policy lock map poisoned");
+        locks
+            .entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+    fn reference_path(&self, s: &RepoSession) -> Option<PathBuf> {
+        self.path(s).ok()
+    }
+    fn upstream_url(&self, s: &RepoSession) -> Option<String> {
+        Some(self.remote(s))
+    }
+    fn sync_head(
+        &self,
+        s: &RepoSession,
+        _remote_head: &str,
+        _cause: &'static str,
+    ) -> impl std::future::Future<Output = Result<String>> + Send {
+        let me = self.clone();
+        let branch = s.tenant.default_branch().to_string();
+        let remote = me.remote(s);
+        let options = me.options(s);
+        async move {
+            let main = me.main_repository(s)?;
+            if me.local_only {
+                return Ok(crate::sync::main_head(&main, &branch)
+                    .map_err(Self::engine_error)?
+                    .to_hex());
+            }
+            let report = crate::sync::sync_main_with_options(&main, &remote, &branch, &options)
+                .await
+                .map_err(Self::engine_error)?;
+            Ok(report.head.to_hex())
+        }
+    }
+    fn try_sync_head(
+        &self,
+        s: &RepoSession,
+        remote_head: &str,
+        cause: &'static str,
+    ) -> impl std::future::Future<Output = Result<Option<String>>> + Send {
+        let me = self.clone();
+        let branch = s.tenant.default_branch().to_string();
+        let remote = me.remote(s);
+        let options = me.options(s);
+        let requested = remote_head.to_string();
+        let _ = cause;
+        async move {
+            let main = me.main_repository(s)?;
+            if me.local_only {
+                return Ok(Some(
+                    crate::sync::main_head(&main, &branch)
+                        .map_err(Self::engine_error)?
+                        .to_hex(),
+                ));
+            }
+            let report = crate::sync::try_sync_main_with_options(&main, &remote, &branch, &options)
+                .await
+                .map_err(Self::engine_error)?;
+            Ok(report.map(|r| {
+                if r.head.to_hex() == requested {
+                    requested.clone()
+                } else {
+                    r.head.to_hex()
+                }
+            }))
+        }
+    }
+}

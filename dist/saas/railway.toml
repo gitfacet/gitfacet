@@ -1,25 +1,12 @@
-# Railway `gateway` service for GitFacet SaaS (see README.md alongside this file):
-# multi-tenant gitfacet-saas gateway, built from the repository root.
-#
-# Topology: `gateway` (this file) + `web` (image from web/Dockerfile, deployed by OpenTofu,
-# infra/modules/railway) + Railway-managed Postgres.
-# A Railway volume must be mounted at /cache; `gateway` stays at ONE instance
-# (a Railway volume cannot be shared across instances).
-# SaaS continuous deployment workflows are tracked under issue #13.
-
+# Railway gateway service for GitFacet SaaS.
+# A persistent Railway volume is mounted at /cache for native Git repositories.
 [build]
 builder = "DOCKERFILE"
 dockerfilePath = "dist/Dockerfile.saas"
 
 [deploy]
-# /ready returns 200 when identity is ready, `web` responds on /api/health, and the josh pool
-# can spawn a process (writable cache, disk below critical threshold): Railway switches traffic
-# only once ready.
 healthcheckPath = "/ready"
-healthcheckTimeout = 60
+healthcheckTimeout = 120
 restartPolicyType = "ON_FAILURE"
 restartPolicyMaxRetries = 10
-# Time between SIGTERM and SIGKILL when a deployment is replaced or stopped (#84): at least
-# GITACL_DRAIN_SECS (default 30 s) plus a few seconds, so that the gateway can finish the
-# requests in flight before forced termination.
 drainingSeconds = 40

@@ -27,7 +27,7 @@ env:
   CARGO_TERM_COLOR: always
   CI_CACHE_SALT: ${{ vars.CI_CACHE_SALT }}
   CI_HEAVY_RUNNER: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
-  RUST_TOOLCHAIN: 1.91.1
+  RUST_TOOLCHAIN: 1.99.0
   TRIVY_VERSION: 0.76.2
   TRIVY_SHA256: bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
   TRIVY_SHA256_ARM64: ab9d51f86e6a5fb936f605faff6b593ac51bc378fff4d3e8b9d58358b9c367c3
@@ -351,6 +351,17 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
+      - name: Pin Rust toolchain on PATH
+        run: |
+          set -euo pipefail
+          if command -v rustup >/dev/null 2>&1 && tc_rustc=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustc 2>/dev/null); then
+            tc_bin=$(dirname "$tc_rustc")
+            echo "$tc_bin" >>"$GITHUB_PATH"
+            echo "RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN" >>"$GITHUB_ENV"
+            "$tc_bin/rustc" --version | grep -qF "$RUST_TOOLCHAIN"
+          else
+            rustc --version | grep -qF "$RUST_TOOLCHAIN"
+          fi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.runner_env.outputs.local_cache != 'true'
         with:

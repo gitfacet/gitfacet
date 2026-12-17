@@ -1,12 +1,12 @@
 # shellcheck shell=bash
 # Load and robustness suite (tests/e2e/run-load.sh): harness helpers.
 #
-#   git client -> [client relay] -> gateway (dist image) -> josh-proxy -> upstream relay -> upstream
+#   git client -> [client relay] -> gateway (dist image) -> FacetEngine -> upstream relay -> upstream
 #
 # Reuses tests/e2e/core/lib.sh (git client isolation, upstream helpers, clone/put/commit/push)
 # with this suite's Docker project. Gateways run the distributable image (dist/, production
 # entrypoint) in `IDENTITY_PROVIDER=dev`; the upstream relay (relay.py) injects latency and write
-# faults and counts what josh-proxy asks of the upstream. Compatible with bash 3.2 (macOS).
+# faults and counts what FacetEngine asks of the upstream. Compatible with bash 3.2 (macOS).
 
 LOAD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export GITACL_CORE_PROJECT="${GITACL_LOAD_PROJECT:-gitacl-load}"
@@ -69,11 +69,11 @@ note() { echo "    $*"; }
 # ---------------------------------------------------------------------------
 # Relays (control API published on 127.0.0.1).
 # ---------------------------------------------------------------------------
-relay_base() { # relay_base <upstream|josh|client>
+relay_base() { # relay_base <upstream|facet-engine|client>
   local svc port
   case "$1" in
     upstream) svc=upstream-relay ;;
-    josh) svc=josh-relay ;;
+    facet-engine) svc=upstream-relay ;;
     client) port="$(docker port "$CLIENT_RELAY" 8080 | sed -nE 's/.*:([0-9]+)$/\1/p' | head -1)"; echo "http://127.0.0.1:$port"; return ;;
   esac
   port="$(compose port "$svc" 8080 | sed -nE 's/.*:([0-9]+)$/\1/p')"
@@ -120,10 +120,10 @@ marker_of() { awk -F'\t' -v f="$1" '$1 == f {print $4}' "$DATA/manifest.tsv"; }
 first_owned() { owned_by "$1" | head -1; }
 
 # ---------------------------------------------------------------------------
-# Gateway: distributable image, all-in-one (production) or composed (in front of josh-relay).
+# Gateway: distributable image, all-in-one (production) or composed (in front of upstream-relay).
 # ---------------------------------------------------------------------------
 GW=""; URL=""
-# gw_start <aio|composed> [VAR=value…]: fresh container (cold josh), waits for /ready.
+# gw_start <aio|composed> [VAR=value…]: fresh container (cold facet-engine), waits for /ready.
 gw_start() {
   local mode="$1"; shift
   local envs=() kv tmp
@@ -132,9 +132,9 @@ gw_start() {
     -e UPSTREAM_BACKEND=local-git -e GITACL_UPSTREAM_USER=svc -e GITACL_UPSTREAM_TOKEN=jeton-de-service-amont
     -e GITACL_PUSHES_PER_MINUTE=600)
   if [ "$mode" = composed ]; then
-    envs+=(-e GITACL_JOSH_URL=http://josh-relay:8080 -e JOSH_REMOTE=http://upstream-relay:8080)
+    envs+=(-e GITACL_CACHE_DIR=/tmp/git-acl -e GITACL_STATE_DIR=/tmp/git-acl -e GITACL_UPSTREAM_URL=http://upstream-relay:8080)
   else
-    envs+=(-e JOSH_REMOTE=http://upstream-relay:8080)
+    envs+=(-e GITACL_CACHE_DIR=/tmp/git-acl -e GITACL_STATE_DIR=/tmp/git-acl -e GITACL_UPSTREAM_URL=http://upstream-relay:8080)
   fi
   for kv in "$@"; do envs+=(-e "$kv"); done
   if [ "$PROFILE" = large ]; then
@@ -260,8 +260,8 @@ load_up() {
     command -v "$tool" >/dev/null || { echo "missing prerequisite: $tool" >&2; return 1; }
   done
   dataset_build || return 1
-  echo "Starting upstream, relays and josh ($PROJECT)…"
-  compose up -d --build --quiet-pull upstream upstream-relay josh josh-relay >"$WORK/compose-up.log" 2>&1 \
+  echo "Starting upstream, relays and facet-engine ($PROJECT)…"
+  compose up -d --build --quiet-pull upstream upstream-relay >"$WORK/compose-up.log" 2>&1 \
     || { cat "$WORK/compose-up.log" >&2; return 1; }
   local i
   for i in $(seq 1 50); do
@@ -285,8 +285,8 @@ setup_test() {
   REASONS=""
   rm -rf "$WORK/c/$SC"; mkdir -p "$WORK/c/$SC"
   dataset_load || { fail_reason setup "dataset loading failed"; return 1; }
-  relay_clean upstream; relay_clean josh
+  relay_clean upstream
   gw_start "$@" || { fail_reason setup "gateway did not become ready"; return 1; }
   gx admin ls-remote "$URL" >/dev/null 2>&1 || { fail_reason setup "warm-up read failed"; return 1; }
-  relay_reset upstream; relay_reset josh
+  relay_reset upstream
 }

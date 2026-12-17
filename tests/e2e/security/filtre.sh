@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# FILTRE block — josh filter injection via permission files (remediation-plan.md § 8.4).
+# FILTRE block — facet-engine filter injection via permission files (remediation-plan.md § 8.4).
 
 IDENTITIES="alice bob carole claire julien antoine etienne prestataire"
 
