@@ -144,18 +144,6 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - name: Pin Rust toolchain on PATH
-        run: |
-          set -euo pipefail
-          if command -v rustup >/dev/null 2>&1 && tc_rustc=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustc 2>/dev/null); then
-            tc_bin=$(dirname "$tc_rustc")
-            echo "$tc_bin" >>"$GITHUB_PATH"
-            echo "RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN" >>"$GITHUB_ENV"
-            "$tc_bin/rustc" --version | grep -qF "$RUST_TOOLCHAIN"
-          else
-            rustc --version | grep -qF "$RUST_TOOLCHAIN"
-          fi
-
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: steps.runner_env.outputs.local_cache != 'true'
         with:
@@ -163,7 +151,15 @@ jobs:
           save-if: false
 
       - name: Build gfct
-        run: cargo build --release --locked --manifest-path cli/Cargo.toml
+        run: |
+          set -euo pipefail
+          if command -v rustup >/dev/null 2>&1 && tc_rustc=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustc 2>/dev/null); then
+            tc_bin=$(dirname "$tc_rustc")
+            export PATH="$tc_bin:$PATH"
+            export RUSTUP_TOOLCHAIN="$RUST_TOOLCHAIN"
+          fi
+          rustc --version | grep -qF "$RUST_TOOLCHAIN"
+          cargo build --release --locked --manifest-path cli/Cargo.toml
 
       - name: Use remote BuildKit
         id: remote_buildkit
