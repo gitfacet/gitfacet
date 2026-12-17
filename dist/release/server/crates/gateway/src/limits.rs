@@ -1,6 +1,6 @@
 //! Resource limits (SEC-04, SEC-05, SEC-12, SEC-15) behind a small interface: each limit
-//! receives a key (workspace then identity, SEC-10). Josh packfile maintenance lives in
-//! `gitacl_core::maintenance` (#16).
+//! receives a key (workspace then identity, SEC-10). Native facet storage has its own bounded
+//! maintenance and disk controls.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -18,7 +18,7 @@ pub struct LimitsConfig {
     pub max_connections: usize,
     /// Maximum duration of a `git` command (`GITACL_GIT_TIMEOUT_SECS`).
     pub git_timeout_secs: u64,
-    /// Maximum inactivity on a josh call (`GITACL_UPSTREAM_TIMEOUT_SECS`).
+    /// Maximum inactivity on an upstream call (`GITACL_UPSTREAM_TIMEOUT_SECS`).
     pub upstream_timeout_secs: u64,
     /// Pushes accepted per identity per minute (`GITACL_PUSHES_PER_MINUTE`).
     pub pushes_per_minute: usize,

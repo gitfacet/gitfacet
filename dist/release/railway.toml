@@ -1,23 +1,12 @@
-# Railway template for the git-acl service (see README.md alongside this file).
-# During assembly by `dist/assemble.sh`, this file becomes `railway.toml` at the root of the
-# standalone distributable folder `dist/release/` (with `dockerfilePath = "Dockerfile"`).
-#
-# For a Railway service built from this folder. The project's own demo does not read this file: it
-# runs the private image built from `dist/release/` by `.github/workflows/cd-demo.yml` and
-# deployed by OpenTofu (`infra/envs/oss-demo`), which sets the same healthcheck.
-
+# Railway template for the native GitFacet gateway image.
 [build]
 builder = "DOCKERFILE"
 dockerfilePath = "Dockerfile"
 
 [deploy]
-# /ready returns 200 only when the gateway can serve (hardened josh-proxy verified, identity
-# issuer keys loaded): Railway switches traffic only once ready.
+# /ready returns 200 when identity and upstream checks allow traffic.
 healthcheckPath = "/ready"
 healthcheckTimeout = 60
 restartPolicyType = "ON_FAILURE"
 restartPolicyMaxRetries = 10
-# Time between SIGTERM and SIGKILL when a deployment is replaced or stopped (#84): at least
-# GITACL_DRAIN_SECS (default 30 s) plus a few seconds, so that the gateway can finish the
-# requests in flight and josh-proxy is stopped after it.
 drainingSeconds = 40

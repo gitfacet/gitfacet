@@ -23,7 +23,7 @@ pub fn private_dir(dir: &Path) -> Result<()> {
         bail!("{} is not a directory", dir.display());
     }
     // SAFETY: geteuid takes no arguments and has no side effects.
-    let me = unsafe { libc_geteuid() };
+    let me = current_uid();
     if meta.uid() != me {
         bail!(
             "{} is owned by user {}, not current user {me}",
@@ -39,6 +39,12 @@ pub fn private_dir(dir: &Path) -> Result<()> {
         tracing::warn!("{}: permissions {mode:o} tightened to 0700", dir.display());
     }
     Ok(())
+}
+
+/// Returns the effective user ID of the current process.
+pub fn current_uid() -> u32 {
+    // SAFETY: geteuid takes no arguments and has no side effects.
+    unsafe { libc_geteuid() }
 }
 
 extern "C" {

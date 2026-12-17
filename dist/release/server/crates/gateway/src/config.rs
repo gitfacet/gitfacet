@@ -1,14 +1,12 @@
-//! Gateway configuration from environment variables (module-independent settings:
-//! listen address, state directory, public URL, size limits, resource limits).
+//! Gateway configuration from environment variables.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use gitacl_core::private_dir;
+use gitacl_core::{current_uid, private_dir};
 
 use crate::limits::LimitsConfig;
-use gitacl_reference_repository::ReferenceConfig;
 
 /// Default maximum file size: 100 MiB.
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 104_857_600;
@@ -16,8 +14,7 @@ pub const DEFAULT_MAX_FILE_BYTES: u64 = 104_857_600;
 pub const DEFAULT_MAX_PUSH_BYTES: u64 = 268_435_456;
 /// Default maximum drain on shutdown: 30 s.
 pub const DEFAULT_DRAIN_SECS: u64 = 30;
-/// The all-in-one image gives the gateway 40 seconds before a forced kill. The entrypoint keeps
-/// up to 5 seconds for stopping josh-proxy after the gateway drains, so leave a further margin.
+/// Maximum graceful drain duration supported by the deployment.
 pub const MAX_DRAIN_SECS: u64 = 30;
 /// Default interval of the keepalive packets sent while a push is processed: 5 s, the default
 /// of Git's own `receive.keepAlive` (#85).
@@ -32,6 +29,16 @@ pub struct GatewayConfig {
     pub listen: SocketAddr,
     /// `GITACL_STATE_DIR`: private directory (temporary push repos, rule clones).
     pub state_dir: PathBuf,
+    /// Native facet cache directory (`GITACL_CACHE_DIR`, or the state directory when omitted).
+    pub cache_dir: PathBuf,
+    /// Upstream base URL used by the native policy store.
+    pub upstream_url: String,
+    /// Maximum number of branches advertised for one repository.
+    pub max_branches: usize,
+    /// Native readiness and freshness bounds.
+    pub ready_check: std::time::Duration,
+    pub rules_fail: std::time::Duration,
+    pub head_check: std::time::Duration,
     /// `PUBLIC_URL`: public origin, without trailing `/`. Sole source of the URL advertised
     /// by discovery (never derived from the `Host` header, SEC-13).
     pub public_url: Option<String>,
@@ -41,8 +48,6 @@ pub struct GatewayConfig {
     pub max_push_bytes: u64,
     /// Resource limits (concurrent pushes, connections, timeouts, rate limit).
     pub limits: LimitsConfig,
-    /// Reference repository head, readiness, and rules-load bounds.
-    pub reference: ReferenceConfig,
     /// `GITACL_DRAIN_SECS` (default 30): on SIGTERM or SIGINT, the gateway stops accepting
     /// connections and lets requests in flight finish for at most this long, then exits.
     /// The host's delay before a forced stop must be at least as long.
@@ -82,11 +87,31 @@ impl GatewayConfig {
             state_dir: var("GITACL_STATE_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| std::env::temp_dir().join("git-acl")),
+            cache_dir: var("GITACL_CACHE_DIR")
+                .or_else(|| var("GITACL_STATE_DIR"))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::temp_dir().join("git-acl")),
+            upstream_url: var("GITACL_UPSTREAM_URL")
+                .unwrap_or_else(|| "https://github.com".to_string())
+                .trim()
+                .trim_end_matches('/')
+                .to_string(),
+            max_branches: match var("GITACL_MAX_BRANCHES") {
+                None => 100,
+                Some(value) => value
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| anyhow::anyhow!("invalid GITACL_MAX_BRANCHES: {value:?}"))?,
+            },
+            ready_check: duration_secs(var, "GITACL_READY_CHECK_SECS", 5)?,
+            rules_fail: duration_secs(var, "GITACL_RULES_FAIL_SECS", 30)?,
+            head_check: duration_secs(var, "GITACL_HEAD_CHECK_SECS", 30)?,
             public_url: var("PUBLIC_URL").map(|u| u.trim().trim_end_matches('/').to_string()),
             max_file_bytes: bytes("GITACL_MAX_FILE_BYTES", DEFAULT_MAX_FILE_BYTES)?,
             max_push_bytes: bytes("GITACL_MAX_PUSH_BYTES", DEFAULT_MAX_PUSH_BYTES)?,
             limits: LimitsConfig::from_lookup(var)?,
-            reference: ReferenceConfig::from_lookup(var)?,
             drain_secs: match var("GITACL_DRAIN_SECS") {
                 None => DEFAULT_DRAIN_SECS,
                 Some(v) => match v.trim().parse::<u64>() {
@@ -119,6 +144,7 @@ impl GatewayConfig {
     /// removed (SEC-05). Called by [`crate::serve`].
     pub fn prepare_state_dir(&self) -> Result<()> {
         private_dir(&self.state_dir)?;
+        prepare_cache_dir(&self.cache_dir)?;
         let pushes = self.state_dir.join("pushes");
         if let Ok(meta) = std::fs::symlink_metadata(&pushes) {
             if meta.file_type().is_symlink() {
@@ -145,6 +171,51 @@ impl GatewayConfig {
             r.with_context(|| format!("cleaning {}", uploads.display()))?;
         }
         private_dir(&uploads)
+    }
+}
+
+fn prepare_cache_dir(cache_dir: &Path) -> Result<()> {
+    prepare_cache_dir_for_uid(cache_dir, current_uid())
+}
+
+fn prepare_cache_dir_for_uid(cache_dir: &Path, me: u32) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::symlink_metadata(cache_dir) {
+        Err(_) => private_dir(cache_dir)?,
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("{} is a symlink: refused", cache_dir.display());
+            }
+            if !meta.is_dir() {
+                bail!("{} is not a directory", cache_dir.display());
+            }
+            // Bind-mounted container cache roots (e.g. `-v /host:/cache` into UID 2001) keep the
+            // mountpoint's UID, while all tenant/repo/staging subdirectories created inside it
+            // remain strictly UID-owned 0700.
+            if meta.uid() == me {
+                private_dir(cache_dir)?;
+            }
+        }
+    }
+    private_dir(&cache_dir.join("staging"))
+}
+
+fn duration_secs(
+    var: impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: u64,
+) -> Result<std::time::Duration> {
+    match var(name) {
+        None => Ok(std::time::Duration::from_secs(default)),
+        Some(value) => value
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|value| *value > 0)
+            .map(std::time::Duration::from_secs)
+            .ok_or_else(|| {
+                anyhow::anyhow!("invalid {name}: {value:?} (positive seconds expected)")
+            }),
     }
 }
 
@@ -176,6 +247,33 @@ mod tests {
         let c = cfg(&[("PUBLIC_URL", " https://git.acme.test/ ")]).unwrap();
         assert_eq!(c.public_url.as_deref(), Some("https://git.acme.test"));
         assert_eq!(cfg(&[]).unwrap().public_url, None);
+    }
+
+    #[test]
+    fn native_engine_settings_have_safe_defaults_and_trim_urls() {
+        let c = cfg(&[]).unwrap();
+        assert_eq!(c.upstream_url, "https://github.com");
+        assert_eq!(c.max_branches, 100);
+        assert_eq!(c.ready_check, std::time::Duration::from_secs(5));
+        assert_eq!(c.rules_fail, std::time::Duration::from_secs(30));
+        assert_eq!(c.head_check, std::time::Duration::from_secs(30));
+        let c = cfg(&[
+            ("GITACL_CACHE_DIR", "/tmp/cache"),
+            ("GITACL_UPSTREAM_URL", " https://git.example/ "),
+            ("GITACL_MAX_BRANCHES", "12"),
+            ("GITACL_READY_CHECK_SECS", "2"),
+            ("GITACL_RULES_FAIL_SECS", "9"),
+            ("GITACL_HEAD_CHECK_SECS", "4"),
+        ])
+        .unwrap();
+        assert_eq!(c.cache_dir, PathBuf::from("/tmp/cache"));
+        assert_eq!(c.upstream_url, "https://git.example");
+        assert_eq!(c.max_branches, 12);
+        assert_eq!(c.ready_check, std::time::Duration::from_secs(2));
+        assert_eq!(c.rules_fail, std::time::Duration::from_secs(9));
+        assert_eq!(c.head_check, std::time::Duration::from_secs(4));
+        assert!(cfg(&[("GITACL_MAX_BRANCHES", "0")]).is_err());
+        assert!(cfg(&[("GITACL_READY_CHECK_SECS", "0")]).is_err());
     }
 
     #[test]
@@ -230,9 +328,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let mut c = cfg(&[]).unwrap();
         c.state_dir = root.join("s");
+        c.cache_dir = root.join("c");
         c.prepare_state_dir().unwrap();
         let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&c.state_dir), 0o700);
+        assert_eq!(mode(&c.cache_dir), 0o700);
+        assert_eq!(mode(&c.cache_dir.join("staging")), 0o700);
         // Leftovers from an interrupted push: removed at startup.
         std::fs::create_dir_all(c.state_dir.join("pushes/123-0-1/objects")).unwrap();
         c.prepare_state_dir().unwrap();
@@ -260,6 +361,44 @@ mod tests {
         std::os::unix::fs::symlink(&c.state_dir, root.join("link")).unwrap();
         c.state_dir = root.join("link");
         assert!(c.prepare_state_dir().is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cache_dir_supports_foreign_mountpoint_with_private_staging_and_refuses_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("git-acl-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Owned cache_dir is tightened to 0700 and creates a 0700 staging directory.
+        let owned = root.join("owned");
+        std::fs::create_dir_all(&owned).unwrap();
+        std::fs::set_permissions(&owned, std::fs::Permissions::from_mode(0o755)).unwrap();
+        prepare_cache_dir(&owned).unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&owned), 0o700);
+        assert_eq!(mode(&owned.join("staging")), 0o700);
+
+        // Foreign mountpoint UID succeeds when writable and keeps staging 0700 owned by current UID.
+        let foreign = root.join("foreign");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let other_uid = current_uid().wrapping_add(1);
+        prepare_cache_dir_for_uid(&foreign, other_uid).unwrap();
+        assert_eq!(mode(&foreign), 0o777);
+        assert_eq!(mode(&foreign.join("staging")), 0o700);
+
+        // Symlink cache_dir is always refused, even under a foreign UID.
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&owned, &link).unwrap();
+        assert!(prepare_cache_dir(&link).is_err());
+        assert!(prepare_cache_dir_for_uid(&link, other_uid).is_err());
+
+        // Non-directory cache_dir is refused.
+        let file = root.join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(prepare_cache_dir(&file).is_err());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

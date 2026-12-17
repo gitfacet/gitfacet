@@ -3,6 +3,7 @@
 
 mod compile;
 mod directory;
+pub mod facet_periods;
 mod model;
 mod parse;
 mod periods;
@@ -11,6 +12,7 @@ mod resolve;
 
 pub use compile::{check as check_filter_path, CompileError, ACL_FILTER, ALL};
 pub use directory::{Claimed, DirectoryError, Person};
+pub use facet_periods::{NativePeriodRule, NativeView};
 pub use model::{
     Acl, HistoryOnGrant, IdentityKind, PermFile, PushMode, Role, Scope, UserEntry, ALL_GROUP,
 };

@@ -1,12 +1,12 @@
 //! `/ready` answered from memory (#81).
 //!
-//! The readiness check used to read the branch tip through josh-proxy while holding a lock, so
-//! under push saturation it waited behind josh-proxy's queue and stayed silent for minutes.
-//! Now the network checks (identity provider, tenant resolver, josh lease and hardening, tip,
+//! The readiness check used to read the branch tip through upload-pack while holding a lock, so
+//! under push saturation it waited behind upload-pack's queue and stayed silent for minutes.
+//! Now the network checks (identity provider, tenant resolver, upstream reachability, tip, and
 //! rules at the tip) run in a background **refresh**, one at a time, and the probe answers from
 //! the last refresh and from what requests observed:
 //!
-//! - josh-proxy hardened and usable: checked on every probe, locally (no network);
+//! - native facet storage is usable and its safety checks pass;
 //! - last refresh successful, and a successful read of the tip (by the refresh or by a request)
 //!   less than [`READY_MAX_AGE`] ago;
 //! - rules at the tip last seen by requests not known to be invalid (in-memory rules cache).
@@ -14,7 +14,7 @@
 //! A probe never performs a network call. It starts a refresh when the last one is older than
 //! [`READY_TTL`], failed, or describes another tip than the one requests see; it then waits for
 //! that refresh at most [`READY_WAIT`] when a recent success is known (so the answer stays under
-//! one second whatever josh-proxy is doing), or [`READY_WAIT_UNKNOWN`] when nothing good is
+//! one second whatever upload-pack is doing), or [`READY_WAIT_UNKNOWN`] when nothing good is
 //! known yet (cold start, outage, invalid rules: the answer would otherwise be 503 while the
 //! service may already have recovered).
 //!
@@ -471,7 +471,7 @@ mod tests {
             }
         );
         assert_eq!(wait_for(Some(&last), Tip::Same, None, now), READY_WAIT);
-        // Refresh still running after the wait (josh-proxy saturated): last success holds.
+        // Refresh still running after the wait (upload-pack saturated): last success holds.
         assert_eq!(answer(Some(&last), Tip::Same, None, now), Ok(()));
     }
 

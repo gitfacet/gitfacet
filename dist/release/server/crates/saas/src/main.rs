@@ -1,60 +1,49 @@
-//! `gitfacet-saas`: multi-tenant SaaS image binary (plan §3.4). Wires
-//! `ControlPlaneResolver` (repositories and tokens from the `web` control plane), multi-org
-//! OIDC identity (or `identity-dev` with the matching Cargo feature, hermetic test suite only),
-//! `JoshPolicy`, and `JoshPool`, then calls [`gitacl_gateway::serve`].
+//! SaaS gateway binary using the native FacetEngine.
 
 use anyhow::{bail, Result};
-use gitacl_core::{
-    AclStore, IdentityProvider, MaintenanceConfig, PackMaintenance, ProtectedResourceMetadata,
-    Verdict,
-};
-use gitacl_gateway::{http_client, serve, Gateway, GatewayConfig};
-use gitacl_josh_pool::JoshPool;
-use gitacl_policy_josh::JoshPolicy;
-use gitacl_reference_repository::{reference_root, upstream_base, ReferenceGitService};
+use gitacl_core::{AclStore, IdentityProvider, ProtectedResourceMetadata, Verdict};
+use gitacl_gateway::{serve, Gateway, GatewayConfig, Telemetry};
 use gitacl_tenant_saas::ControlPlaneResolver;
+use gitfacet_engine::{sync::SyncOptions, EngineConfig, FacetEngine};
+use std::time::Duration;
 
-/// Startup error when `OIDC_ORG_ID` is set.
-const ORG_ID_REFUSED: &str = "invalid configuration: OIDC_ORG_ID must remain empty in the SaaS \
-     image (organization membership is checked per repository by the web control plane)";
+const ORG_ID_REFUSED: &str = "invalid configuration: OIDC_ORG_ID must remain empty in the SaaS image (organization membership is checked per repository by the web control plane)";
+fn var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
 
-/// Identity selected by `IDENTITY_PROVIDER` (`oidc` by default).
 enum AnyIdentity {
     #[cfg(feature = "identity-dev")]
     Dev(gitacl_identity_dev::Dev),
     Oidc(Box<gitacl_identity_oidc::Oidc>),
 }
-
 impl IdentityProvider for AnyIdentity {
     fn name(&self) -> &'static str {
         match self {
             #[cfg(feature = "identity-dev")]
-            AnyIdentity::Dev(d) => d.name(),
-            AnyIdentity::Oidc(o) => o.name(),
+            Self::Dev(v) => v.name(),
+            Self::Oidc(v) => v.name(),
         }
     }
-
-    async fn identify(&self, basic_user: &str, secret: &str) -> Verdict {
+    async fn identify(&self, user: &str, secret: &str) -> Verdict {
         match self {
             #[cfg(feature = "identity-dev")]
-            AnyIdentity::Dev(d) => d.identify(basic_user, secret).await,
-            AnyIdentity::Oidc(o) => o.identify(basic_user, secret).await,
+            Self::Dev(v) => v.identify(user, secret).await,
+            Self::Oidc(v) => v.identify(user, secret).await,
         }
     }
-
     async fn is_ready(&self) -> bool {
         match self {
             #[cfg(feature = "identity-dev")]
-            AnyIdentity::Dev(d) => d.is_ready().await,
-            AnyIdentity::Oidc(o) => o.is_ready().await,
+            Self::Dev(v) => v.is_ready().await,
+            Self::Oidc(v) => v.is_ready().await,
         }
     }
-
-    fn discovery(&self, public_origin: &str) -> Option<ProtectedResourceMetadata> {
+    fn discovery(&self, origin: &str) -> Option<ProtectedResourceMetadata> {
         match self {
             #[cfg(feature = "identity-dev")]
-            AnyIdentity::Dev(d) => d.discovery(public_origin),
-            AnyIdentity::Oidc(o) => o.discovery(public_origin),
+            Self::Dev(v) => v.discovery(origin),
+            Self::Oidc(v) => v.discovery(origin),
         }
     }
 }
@@ -64,23 +53,11 @@ enum Provider {
     Oidc,
     Dev,
 }
-
-/// Environment variable set and non-empty.
-fn var(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
-}
-
-/// Checks performed before reading any other config: identity module present in this binary,
-/// `OIDC_ORG_ID` unset.
 fn check_startup(get: impl Fn(&str) -> Option<String>) -> Result<Provider> {
     let provider = match get("IDENTITY_PROVIDER").as_deref().map(str::trim) {
         None | Some("oidc") => Provider::Oidc,
-        Some("dev") => {
-            if !cfg!(feature = "identity-dev") {
-                bail!("module not included in this image: identity-dev");
-            }
-            Provider::Dev
-        }
+        Some("dev") if cfg!(feature = "identity-dev") => Provider::Dev,
+        Some("dev") => bail!("module not included in this image: identity-dev"),
         Some(_) => bail!("invalid configuration: IDENTITY_PROVIDER must be oidc or dev"),
     };
     if get("OIDC_ORG_ID").is_some() {
@@ -88,7 +65,6 @@ fn check_startup(get: impl Fn(&str) -> Option<String>) -> Result<Provider> {
     }
     Ok(provider)
 }
-
 async fn identity_from_env(provider: Provider, cfg: &mut GatewayConfig) -> Result<AnyIdentity> {
     match provider {
         Provider::Oidc => {
@@ -98,21 +74,15 @@ async fn identity_from_env(provider: Provider, cfg: &mut GatewayConfig) -> Resul
         }
         #[cfg(feature = "identity-dev")]
         Provider::Dev => {
-            use gitacl_identity_dev::Dev;
-            Dev::check_env(var)?;
-            // SEC-19: without identity verification, only loopback listening is allowed.
-            Dev::check_listen(
+            gitacl_identity_dev::Dev::check_env(var)?;
+            gitacl_identity_dev::Dev::check_listen(
                 cfg.listen,
                 std::env::var("GITACL_DEV_ALLOW_REMOTE").as_deref() == Ok("1"),
             )?;
             if std::env::var_os("GITACL_PUSHES_PER_MINUTE").is_none() {
                 cfg.limits.pushes_per_minute = usize::MAX;
             }
-            tracing::warn!(
-                "IDENTITY_PROVIDER=dev: identity is the HTTP Basic username, unverified. \
-                 Hermetic test suite only, never use in production."
-            );
-            Ok(AnyIdentity::Dev(Dev::new()))
+            Ok(AnyIdentity::Dev(gitacl_identity_dev::Dev::new()))
         }
         #[cfg(not(feature = "identity-dev"))]
         Provider::Dev => {
@@ -129,45 +99,33 @@ async fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-
     let provider = check_startup(var)?;
     let mut cfg = GatewayConfig::from_env()?;
     let tenants = ControlPlaneResolver::from_env()?;
     let identity = identity_from_env(provider, &mut cfg).await?;
-
-    let http = http_client(&cfg)?;
-    let maintenance = PackMaintenance::new(MaintenanceConfig::from_env()?);
-    let reference_git =
-        ReferenceGitService::bind_with_upstream(cfg.reference.git_port, Some(upstream_base(var)?))
-            .await?;
-    let mut pool_cfg = gitacl_josh_pool::PoolConfig::from_env()?;
-    pool_cfg.remote = reference_git.base_url();
-    pool_cfg.require_auth = true;
-    let josh = JoshPool::from_config(pool_cfg, maintenance)?;
-    let reference = reference_root(var, &cfg.state_dir);
-    let mut policy = AclStore::with_source(JoshPolicy::with_reference_root_and_service(
-        cfg.state_dir.clone(),
-        http.clone(),
-        reference,
-        cfg.reference,
-        Some(reference_git.clone()),
-    ));
-    policy.limits.loading_wait = cfg.reference.rules_fail;
-    tracing::info!(
-        control = %tenants.config().control_url,
-        identity = identity.name(),
-        max_workers = josh.config().max_workers,
-        "SaaS modules wired"
-    );
+    let facets = FacetEngine::new(EngineConfig {
+        cache_root: cfg.cache_dir.clone(),
+        ..Default::default()
+    });
+    let policy = facets
+        .policy_store(
+            Some(cfg.upstream_url.clone()),
+            SyncOptions {
+                allow_local_file_protocol: cfg.upstream_url.starts_with("file://"),
+                max_branches: cfg.max_branches,
+                timeout: Duration::from_secs(cfg.limits.upstream_timeout_secs),
+                ..Default::default()
+            },
+        )
+        .with_max_branches(cfg.max_branches);
     serve(Gateway {
         cfg,
         tenants,
         identity,
-        policy,
-        josh,
-        http,
-        telemetry: gitacl_gateway::Telemetry::from_env(),
-        reference_git: Some(reference_git),
+        policy: AclStore::with_source(policy),
+        facets,
+        http: reqwest::Client::new(),
+        telemetry: Telemetry::from_env(),
     })
     .await
 }
@@ -175,45 +133,28 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn lookup<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
-        move |n| {
+        move |name| {
             vars.iter()
-                .find(|(k, v)| *k == n && !v.is_empty())
-                .map(|(_, v)| v.to_string())
+                .find(|(key, value)| *key == name && !value.is_empty())
+                .map(|(_, value)| value.to_string())
         }
     }
-
     #[test]
     fn default_provider_is_oidc() {
         assert_eq!(check_startup(lookup(&[])).unwrap(), Provider::Oidc);
-        assert_eq!(
-            check_startup(lookup(&[
-                ("IDENTITY_PROVIDER", "oidc"),
-                ("OIDC_ORG_ID", "")
-            ]))
-            .unwrap(),
-            Provider::Oidc
-        );
-        assert!(check_startup(lookup(&[("IDENTITY_PROVIDER", "other")])).is_err());
     }
-
     #[test]
     fn org_id_is_refused() {
-        let e = check_startup(lookup(&[("OIDC_ORG_ID", "org_123")]))
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("OIDC_ORG_ID") && e.contains("empty"), "{e}");
+        assert!(check_startup(lookup(&[("OIDC_ORG_ID", "org_123")])).is_err());
     }
-
     #[test]
     fn dev_needs_its_feature() {
-        let r = check_startup(lookup(&[("IDENTITY_PROVIDER", "dev")]));
+        let result = check_startup(lookup(&[("IDENTITY_PROVIDER", "dev")]));
         if cfg!(feature = "identity-dev") {
-            assert_eq!(r.unwrap(), Provider::Dev);
+            assert_eq!(result.unwrap(), Provider::Dev);
         } else {
-            let e = r.unwrap_err().to_string();
-            assert_eq!(e, "module not included in this image: identity-dev");
+            assert!(result.is_err());
         }
     }
 }

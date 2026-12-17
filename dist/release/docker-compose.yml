@@ -1,30 +1,9 @@
-# Deployment example for the distributable git-acl image (PRIVATE image, never public).
-#
-# All-in-one mode (default): single container, hardened josh-proxy + gateway.
-#   cp git-acl.example.env git-acl.local.env   # fill in (git-ignored)
+# Deployment example for the distributable git-acl image (private image, never public).
+# Copy git-acl.example.env to git-acl.local.env, fill it in, then run:
 #   docker compose -f docker-compose.yml up --build
 #
-# Composed mode ("compose" profile): josh-proxy in its own container; the same image then runs
-# only the gateway (GITACL_JOSH_URL set). Useful for sharing a josh-proxy across gateways or
-# placing it in front of a local upstream instead of GitHub:
-#   docker compose -f docker-compose.yml --profile compose up --build git-acl-gateway
-# For a local upstream (e.g., tests/phase0/upstream), set josh's JOSH_REMOTE to its address on
-# the project network (e.g., http://upstream:80).
-# In composed mode, the gateway does not repack the separate josh's packs (GITACL_JOSH_DIR
-# unset, warning at startup): josh-proxy runs with --gc, monitor under heavy load.
-#
-# Image: built locally from the repository root, or pulled from the private registry with
-#   GITACL_IMAGE=ghcr.io/<owner>/git-acl:latest docker compose ... up
-# (after `docker login ghcr.io` with a token holding read:packages).
-#
-# Hardening (SEC-23): each service runs read-only, with all capabilities dropped, no new
-# privileges, user 2001, and an in-memory /tmp. tmpfs pages count against mem_limit (4g covers
-# the 3g /tmp tmpfs plus process headroom); the default 2 * size + 2 GiB free-space check fits
-# repositories up to ~300 MiB in RAM. For larger repositories (up to the 2 GiB envelope, needing
-# >= 6 GiB free disk), mount named volumes on /tmp/josh-data and /tmp/git-acl/reference (or
-# GITACL_REFERENCE_DIR).
-# All of /tmp is noexec, including josh's cache: josh-proxy executes nothing there (verified
-# by T-CONT-05).
+# Hardening keeps the gateway read-only with all capabilities dropped, no new privileges,
+# user 2001, and an in-memory /tmp. The persistent cache is mounted at /cache.
 name: git-acl
 
 x-image: &image
@@ -43,7 +22,6 @@ x-hardening: &hardening
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
   user: "2001:2001"
-  # Minimal init as PID 1: reaps orphaned child processes from josh-proxy.
   init: true
   pids_limit: 512
   mem_limit: 4g
@@ -52,16 +30,16 @@ x-hardening: &hardening
   restart: unless-stopped
 
 services:
-  # --- All-in-one mode. ---
   git-acl:
     <<: [*image, *env-file, *hardening]
-    # Settings (identity, repo, token): in git-acl.local.env. Any variable listed here would
-    # override the env file, so keep this strictly minimal.
     environment:
       PORT: "8080"
+      GITACL_CACHE_DIR: /cache
+      GITACL_UPSTREAM_URL: ${GITACL_UPSTREAM_URL:-https://github.com}
+    volumes:
+      - git-acl-cache:/cache
     ports:
       - "127.0.0.1:8080:8080"
-    # At least GITACL_DRAIN_SECS (30 s) plus a margin: requests in flight finish on stop.
     stop_grace_period: 40s
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
@@ -70,66 +48,5 @@ services:
       start_period: 20s
       retries: 3
 
-  # --- Composed mode: separate josh-proxy, hardened with the same Git settings as the image. ---
-  # Started directly (without the image's s6 supervisor, which requires root), no published port,
-  # reachable only by the gateway (internal network).
-  josh:
-    <<: *hardening
-    profiles: [compose]
-    image: joshproject/josh-proxy:r26.08.28@sha256:3c4fa03fffcd1578d613660889bf1ea8f59388a38b8301b1fba82f786d6b5a4b
-    entrypoint:
-      - /usr/bin/josh-proxy
-      - --local
-      - /tmp/josh-data
-      - --remote
-      - ${JOSH_REMOTE:-https://github.com}
-      - --port
-      - "8000"
-      - --gc
-    environment:
-      HOME: /tmp
-      RUST_LOG: info
-      GIT_CONFIG_COUNT: "6"
-      GIT_CONFIG_KEY_0: uploadpack.allowAnySHA1InWant
-      GIT_CONFIG_VALUE_0: "false"
-      GIT_CONFIG_KEY_1: uploadpack.allowReachableSHA1InWant
-      GIT_CONFIG_VALUE_1: "false"
-      GIT_CONFIG_KEY_2: uploadpack.allowTipSHA1InWant
-      GIT_CONFIG_VALUE_2: "false"
-      GIT_CONFIG_KEY_3: http.followRedirects
-      GIT_CONFIG_VALUE_3: "false"
-      GIT_CONFIG_KEY_4: protocol.file.allow
-      GIT_CONFIG_VALUE_4: never
-      GIT_CONFIG_KEY_5: protocol.ext.allow
-      GIT_CONFIG_VALUE_5: never
-    networks: [josh-internal, default]
-    healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8000/version"]
-      interval: 30s
-      timeout: 3s
-      start_period: 20s
-      retries: 3
-
-  git-acl-gateway:
-    <<: [*image, *env-file, *hardening]
-    profiles: [compose]
-    environment:
-      GITACL_JOSH_URL: http://josh:8000
-    ports:
-      - "127.0.0.1:8081:8080"
-    # Keep the host alive for the gateway drain before Docker can force-kill it.
-    stop_grace_period: 40s
-    networks: [josh-internal, default]
-    depends_on:
-      - josh
-    healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
-      interval: 30s
-      timeout: 3s
-      start_period: 20s
-      retries: 3
-
-networks:
-  default: {}
-  josh-internal:
-    internal: true
+volumes:
+  git-acl-cache:
