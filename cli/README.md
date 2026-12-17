@@ -133,11 +133,3 @@ gfct auth logout --url https://git.acme.test --profile personal
 gfct auth logout --url https://git.acme.test --all
 gfct auth logout --all
 ```
-
-## Releasing `gfct`
-
-Cross-platform archives (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`), `SHA256SUMS`, and the Homebrew formula `Formula/gfct.rb` are built and published to [`gitfacet/homebrew-tap`](https://github.com/gitfacet/homebrew-tap) by [`.github/workflows/release-cli.yml`](../.github/workflows/release-cli.yml):
-
-1. Bump `version` in `cli/Cargo.toml` and merge to `main`.
-2. Push tag `cli-v<version>` (matching `cli/Cargo.toml`) or trigger `release-cli` via `workflow_dispatch` on `main`.
-3. The `publish` job uses the `HOMEBREW_TAP_TOKEN` secret from the `cli-release` GitHub environment (a fine-grained PAT scoped to `gitfacet/homebrew-tap` with `Contents: Read and write`).
