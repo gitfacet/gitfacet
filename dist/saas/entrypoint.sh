@@ -40,11 +40,12 @@ done
 if [ "$(id -u)" = 0 ]; then
   for d in "$cache_dir" "$state_dir"; do
     mkdir -p "$d"
-    # chmod first keeps this compatible with containers that drop all capabilities.
-    chmod 0700 "$d"
-    if [ "$(stat -c %u "$d")" != "$GIT_UID" ]; then
+    if [ "$(stat -c %u "$d")" != "$GIT_UID" ] || [ "$(stat -c %g "$d")" != "$GIT_GID" ]; then
       chown "$GIT_UID:$GIT_GID" "$d"
     fi
+    # Tighten mode as the target UID so containers without CAP_FOWNER succeed both when
+    # cache_dir == state_dir and on restarts against an already UID-2001-owned volume.
+    su-exec "$GIT_UID:$GIT_GID" chmod 0700 "$d"
   done
   export HOME=/home/git
   exec su-exec "$GIT_UID:$GIT_GID" /sbin/tini -g -- /usr/local/bin/gitfacet-saas "$@"
