@@ -154,6 +154,10 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
               GitFacet speaks the Git protocol over HTTPS. Clone, pull and push as you would with any remote: your
               editor, your agents and your CI keep working as they are. Only what each of them receives changes.
             </p>
+            <p className="gf-lead">
+              Your repo, your code. It stays a standard Git repository: export your code to GitHub, GitLab or any
+              other Git server whenever you want.
+            </p>
             <p className="gf-note">
               Sign in once with <code>gfct</code>, which sets up git&apos;s credentials. After that, it is plain git: no
               SDK, no plugin, no sync client.

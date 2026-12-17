@@ -135,7 +135,8 @@ When someone asks whether they need GitFacet at all, answer plainly:
 
 GitFacet is used as a hosted service, GitFacet Cloud, at [https://gitfacet.com](https://gitfacet.com):
 connect a repository from your Git host, list people and agents in \`.org/identities.yaml\`, add \`.permissions\`
-files, and sign in once.
+files, and sign in once. The repository and its code stay yours: it remains a standard Git repository on your
+Git host, and you can export your code to GitHub, GitLab or any other Git server whenever you want.
 
 The [blueprint](https://github.com/gitfacet/gitfacet-server)
 explains the mechanism and lists the 49 problems a correct implementation has to solve. Building the
