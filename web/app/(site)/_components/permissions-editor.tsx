@@ -150,27 +150,35 @@ const INITIAL: FolderRules = { inherit: true, grants: { "@all": "read", "@hr": "
 type Cursor = { phase: "idle" | "start" | "move" | "click" | "gone"; x: number; y: number };
 
 /**
- * The first time the box scrolls into view, a fake cursor moves to "Share" and clicks it, so the
- * menu that writes the file is seen without looking for it. Skipped with reduced motion, and as
- * soon as the visitor touches the box themselves.
+ * Each time the box scrolls into view, a fake cursor moves to "Share" and clicks it, so the menu
+ * that writes the file is seen without looking for it. Leaving the box resets it for the next
+ * visit. Skipped with reduced motion, and for good as soon as the visitor touches the box.
  */
 function useShareDemo(
   box: React.RefObject<HTMLElement | null>,
   trigger: React.RefObject<HTMLElement | null>,
   openMenu: () => void,
+  closeMenu: () => void,
 ) {
   const [cursor, setCursor] = useState<Cursor>({ phase: "idle", x: 0, y: 0 });
   const openRef = useRef(openMenu);
+  const closeRef = useRef(closeMenu);
   useEffect(() => {
     openRef.current = openMenu;
+    closeRef.current = closeMenu;
   });
 
   useEffect(() => {
     const el = box.current;
     if (!el || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    const timers: number[] = [];
+    let timers: number[] = [];
     const later = (ms: number, f: () => void) => timers.push(window.setTimeout(f, ms));
+    const stop = () => {
+      timers.forEach(clearTimeout);
+      timers = [];
+    };
     const play = () => {
+      stop();
       const b = el.getBoundingClientRect();
       const t = trigger.current?.getBoundingClientRect();
       if (!t) return;
@@ -184,15 +192,20 @@ function useShareDemo(
     };
     const observer = new IntersectionObserver(
       ([entry]) => {
-        if (!entry.isIntersecting) return;
-        observer.disconnect();
-        play();
+        if (entry.isIntersecting) {
+          play();
+        } else {
+          // Mostly out of view: close the menu the demo opened and hide the cursor, ready to play again.
+          stop();
+          closeRef.current();
+          setCursor((c) => ({ ...c, phase: "idle" }));
+        }
       },
       { threshold: 0.7 },
     );
     const cancel = () => {
       observer.disconnect();
-      timers.forEach(clearTimeout);
+      stop();
       setCursor((c) => (c.phase === "idle" ? c : { ...c, phase: "gone" }));
     };
     observer.observe(el);
@@ -200,7 +213,7 @@ function useShareDemo(
     el.addEventListener("keydown", cancel, { once: true });
     return () => {
       observer.disconnect();
-      timers.forEach(clearTimeout);
+      stop();
       el.removeEventListener("pointerdown", cancel);
       el.removeEventListener("keydown", cancel);
     };
@@ -219,10 +232,15 @@ export function PermissionsEditor() {
   const [demo, setDemo] = useState(false);
   const box = useRef<HTMLElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
-  const cursor = useShareDemo(box, trigger, () => {
-    setDemo(true);
-    setOpen(true);
-  });
+  const cursor = useShareDemo(
+    box,
+    trigger,
+    () => {
+      setDemo(true);
+      setOpen(true);
+    },
+    () => setOpen(false),
+  );
   const lines = fileLines(rules);
 
   // The menu floats above the page: close it once the box has scrolled out of view.
