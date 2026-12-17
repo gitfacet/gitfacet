@@ -107,7 +107,7 @@ export default async function ManagedReaderPage({
   if (node.type === "dir" && path === GROUPS_DIR) {
     return (
       <Page crumbs={crumbs(path, name, link)} wide readOnly={!groupAdmin}>
-        <GroupsSection repoId={ctx.record.id} model={ctx.model} tree={ctx.tree} admin={groupAdmin} link={link} initial={sp.group ?? null} />
+        <GroupsSection repoId={ctx.record.id} model={ctx.model} me={ctx.me ?? ""} admin={groupAdmin} link={link} initial={sp.group ?? null} />
       </Page>
     );
   }

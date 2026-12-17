@@ -1,24 +1,23 @@
 import { Users } from "lucide-react";
 import { GroupsEditor } from "@/components/reader/groups-editor";
 import type { RepoModel } from "@/lib/acl";
-import { findNode, type ReaderNode } from "@/lib/reader";
-import { groupRows, identitiesOf } from "@/lib/groups";
+import { groupRows, identitiesOf, readsRules } from "@/lib/groups";
 
 /**
- * The page at `.org/groups`, in either reader route. Grants are only listed on folders the reader may
- * open: a hidden folder answers like a missing one. The editor is offered to repository admins of this
+ * The page at `.org/groups`, in either reader route. Grants are only listed where the reader may read
+ * the folder's rules: a hidden folder answers like a missing one. The editor is offered to repository admins of this
  * head; the server checks it again on every change.
  */
-export function GroupsSection({ repoId, model, tree, admin, link, initial }: {
+export function GroupsSection({ repoId, model, me, admin, link, initial }: {
   repoId: string;
   model: RepoModel;
-  tree: ReaderNode;
+  /** The reader's name in the directory, "" if they aren't in it. */
+  me: string;
   admin: boolean;
   link: (path: string) => string;
   initial: string | null;
 }) {
-  const visible = (dir: string) => findNode(tree, dir)?.type === "dir";
-  const rows = groupRows(model, visible).map((r) => (admin ? r : { ...r, hiddenGrants: false }));
+  const rows = groupRows(model, readsRules(model, me)).map((r) => (admin ? r : { ...r, hiddenGrants: false }));
   const links = Object.fromEntries(rows.flatMap((r) => r.grants.map((g) => [g.dir, link(g.dir)])));
   const empty = rows.length === 1; // only the built-in @all
   return (

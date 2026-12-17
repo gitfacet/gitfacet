@@ -125,7 +125,7 @@ export default async function ReaderPage({ params, searchParams }: { params: Pro
   if (groupsPage) {
     return (
       <Page crumbs={crumbs(path, repoName, link)} wide readOnly={!groupAdmin}>
-        <GroupsSection repoId={ctx.record.id} model={ctx.model} tree={ctx.tree} admin={groupAdmin} link={link} initial={sp.group ?? null} />
+        <GroupsSection repoId={ctx.record.id} model={ctx.model} me={ctx.me ?? ""} admin={groupAdmin} link={link} initial={sp.group ?? null} />
       </Page>
     );
   }
