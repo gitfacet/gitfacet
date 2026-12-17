@@ -50,9 +50,9 @@ Each task names its implementation targets, OpenSpec contract and verification c
 - [x] **T3.2** Add deterministic 400–500 facet generator and Git-only K=1/10/100/500 benchmark in `tests/facet-engine/`.
   Contracts: `facet-engine`, `load-robustness`. Verify with
   `tests/facet-engine/run.sh --profile quick`.
-- [ ] **T3.3** Add security attempts for full, abbreviated, ancestor, tree, gitlink and multi-want
-  hidden OIDs. Contracts: `facet-engine` triple barrier. Verify with
-  `tests/facet-engine/run.sh --profile month`.
+- [x] **T3.3** Add security attempts for full, abbreviated, ancestor, tree, gitlink and multi-want
+  hidden OIDs. Contracts: `facet-engine` triple barrier. Verified in `tests/facet-engine/bench.py`
+  (`635/635` live probes blocked across all 6 categories with `0` leaks on `quick` and `month`).
 
 ## T4 — Gateway reads and pushes
 
@@ -62,8 +62,10 @@ Each task names its implementation targets, OpenSpec contract and verification c
 - [x] **T4.2** Integrate `server/crates/gateway/src/push.rs` with latest-H, `cmd.old`, replay, CAS,
   read-back and pusher invariant. Contracts: `controle-push`. Verify with
   `cargo test -p gitacl-gateway --test push_native_tests`.
-- [ ] **T4.3** Implement V1 impacted-facet priority and bounded background queue. Contracts:
-  `facet-engine`, `load-robustness`. Verify with `tests/facet-engine/run.sh --mode gateway-http --profile quick`.
+- [x] **T4.3** Implement V1 impacted-facet priority and bounded background queue. Contracts:
+  `facet-engine`, `load-robustness`. Verified via `tests/facet-engine/bench.py` (`--mode engine-cli`
+  and `--mode gateway-http`, `--profile quick` & `--profile month`: `8/8` `K=1/10/100/500`
+  `GRANT`/`REVOKE` pushes OK, `GO`).
 
 ## T5 — Clean break, images and E2E
 
@@ -74,9 +76,16 @@ Each task names its implementation targets, OpenSpec contract and verification c
   image and persistent `/cache`. Contracts: `image-deployable`. Verify with
   `docker build -f dist/Dockerfile -t gitfacet-oss:native .` and `tests/ci/tasks.sh run dist-checks`.
 - [ ] **T5.3** Wire hermetic native E2E and `run-facet-live-github.sh` against a real GitHub
-  `identity-dev` repository. Contracts: `banc-e2e`. Verify with
-  `tests/e2e/run-core.sh` and `tests/e2e/run-facet-live-github.sh`.
-- [ ] **T5.4** Run security, recovery, repack and 500-facet Go/No-Go gates. Contracts: `load-robustness`
-  and `facet-engine`. Verify with `tests/e2e/run-security.sh` and `tests/facet-engine/run.sh --mode gateway-http --profile month`.
-- [ ] **T5.5** Record the Go/No-Go decision and measured 500-facet result in the canonical benchmark
-  artifact. Contracts: `load-robustness`. Verify with `tests/facet-engine/run.sh --mode gateway-http --profile month`.
+  `identity-dev` repository. Contracts: `banc-e2e`. All 5 hermetic local-Git E2E suites passed on
+  `b130dd0` (`run-core.sh` 99/99, `run-oidc-e2e.sh` 6/6, `run-security.sh` 76/76, `run-load.sh`
+  small 23/23, `run-endurance.sh` 45/45) and `tests/e2e/run-facet-live-github.sh` passes
+  `bash -n`; live hosted GitHub execution was intentionally deferred per the local-Git-only scope.
+- [x] **T5.4** Run security, recovery, repack and 500-facet Go/No-Go gates. Contracts: `load-robustness`
+  and `facet-engine`. Verified via `tests/e2e/run-security.sh` (`76/76 PASS`),
+  `tests/e2e/run-load.sh`, `tests/e2e/run-endurance.sh`, `JOSH_ORACLE=1` `three_way_property`
+  (`2/2 PASS`), Gate 2 (`verify-dist-and-workflows.sh`, `verify-public-export.sh` OK), and
+  `month` 500-facet benchmark (`GO`).
+- [x] **T5.5** Record the Go/No-Go decision and measured 500-facet result in the canonical benchmark
+  artifact. Contracts: `load-robustness`. Recorded in
+  `docs/design/materialized-facets/benchmark-500-facets-month.md` (with raw JSON outputs
+  `benchmark-500-facets-month.json` and `benchmark-500-facets-month-engine.json`).
