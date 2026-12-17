@@ -7,6 +7,7 @@ import { isMap, isScalar, isSeq, parseDocument, type Document, type YAMLMap } fr
 import type { PermFile, RepoModel } from "./acl.ts";
 import { applyChange, IDENTITIES_PATH, IdentityError, parseIdentities, USERS_PATH, type DirectoryFile, type IdentityEdit } from "./identities.ts";
 import { commitPreview, type CommitPreview, type FileChange } from "./commit-preview.ts";
+import { dropOwners } from "./group-file.ts";
 import { parseList, parsePermissions } from "./parse.ts";
 
 const GROUP_RE = /^\.org\/groups\/([^/]+)\.ya?ml$/;
@@ -62,9 +63,10 @@ export function dropFromPermissions(path: string, text: string, name: string): s
 
 export function dropFromGroup(path: string, text: string, name: string): string {
   const { doc, root } = load(path, text);
-  for (const key of ["owners", "members"]) {
-    const list = root.get(key, true);
-    if (!isSeq(list)) continue;
+  // `owners` goes as a whole: the gateway refuses the key, so a file keeping it couldn't be pushed.
+  dropOwners(root);
+  const list = root.get("members", true);
+  if (isSeq(list)) {
     list.items = list.items.filter((i) => !(isScalar(i) && String(i.value) === name));
     if (list.items.length === 0) list.flow = true;
   }

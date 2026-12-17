@@ -40,6 +40,18 @@ export const REPOS = {
       "README.md": "# Acme handbook\n\nEverything a new hire needs.\n\n## Contents\n\n- [Onboarding](onboarding.md)\n- [Holidays](policies/holidays.md)\n",
       "onboarding.md": "# Onboarding\n\nWelcome to Acme. Your first week, day by day.\n",
       "policies/holidays.md": "# Holidays\n\n25 days a year, plus public holidays.\n",
+      // Groups, to try the group editor at /read/.org/groups. `leads` keeps the legacy `owners:`
+      // key, which a save from the editor removes.
+      ".org/groups/editors.yaml": "version: 1\nmembers:\n  - ada\n  - alice\n",
+      ".org/groups/new-hires.yaml": "version: 1\nmembers:\n  - bob\n",
+      ".org/groups/leads.yaml": "version: 1\nowners:\n  - ada\nmembers:\n  - ada\n",
+      ".org/groups/reviewers.yaml": "version: 1\nmembers: []\n",
+      "policies/.permissions": 'version: 2\ninherit: true\ngrants:\n  "@editors": write\n',
+      "onboarding/.permissions": 'version: 2\ninherit: true\ngrants:\n  "@new-hires": read\n  "@editors": write\n',
+      "onboarding/first-week.md": "# First week\n\nWho to meet and what to read.\n",
+      // Only leads (and ada) can open it: members don't see it, nor that @leads is used there.
+      "people/.permissions": 'version: 2\ninherit: false\ngrants:\n  "@leads": admin\n  ada: admin\n',
+      "people/reviews.md": "# Reviews\n\nTwice a year.\n",
     },
   },
   "acme/engineering": {
@@ -47,7 +59,9 @@ export const REPOS = {
     enabled: true,
     files: {
       ".org/identities.yaml": identities(["ada", "alice", "bob"]),
-      ".permissions": "version: 2\ngrants:\n  alice: read\n  ada: admin\n",
+      ".permissions": 'version: 2\ngrants:\n  alice: read\n  ada: admin\n  "@backend": write\n',
+      ".org/groups/backend.yaml": "version: 1\nmembers:\n  - alice\n",
+      ".org/groups/platform.yaml": "version: 1\nmembers:\n  - ada\n  - bob\n",
       "README.md": "# Engineering\n\nHow we build and ship.\n",
       "architecture.md": "# Architecture\n\nA gateway, a control plane and a reader.\n",
     },

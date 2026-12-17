@@ -34,6 +34,11 @@ Open <http://localhost:3100/sign-in>. Every person's password is `PASSWORD` in
 `acme/finance` is readable by Ada only, and `acme/archive` isn't served, so neither shows up for
 members.
 
+Groups: `acme/handbook` and `acme/engineering` have some in `.org/groups/`. Open
+<http://localhost:3100/acme/gh/acme/handbook/read/.org/groups> as Ada to edit them, or as Alice or
+Bob for the read-only view, which doesn't list `@leads`'s grant on `people/`, a folder they can't
+open. The diff shows before you commit; the commit itself fails locally (see below).
+
 ## What's fake
 
 - **GitHub** ([`fake-github.mjs`](fake-github.mjs)) serves only the read endpoints the app uses:
