@@ -96,7 +96,7 @@ export default async function ReplicaPage({
         currentIdentity(),
       ]);
       const me = identity
-        ? directoryName(data.model.org, identity.sub, identity.emails)
+        ? directoryName(data.model.org, identity.sub, identity.emails, identity.iss)
         : null;
       offerSetup = !me && admin;
       explorer = (

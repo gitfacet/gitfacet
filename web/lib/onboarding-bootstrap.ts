@@ -204,7 +204,9 @@ function validDirectory(text: string, format: "identities" | "users"): { entries
 
 function matchDirectoryCaller(entries: Identity[], identity: BootstrapIdentity, issuerUrl?: string | null): Identity | null {
   const normIss = normalizeIssuer(issuerUrl);
-  const issMatches = (e: Identity) => !e.iss || !normIss || e.iss === normIss;
+  // Keep the gateway rule: legacy entries without `iss` match any issuer, while an entry that
+  // declares one fails closed when the caller's issuer is absent.
+  const issMatches = (e: Identity) => !e.iss || (!!normIss && e.iss === normIss);
   const users = entries.filter((e) => e.type === "user");
   const bySub = users.find((e) => e.sub === identity.sub && issMatches(e));
   if (bySub) return bySub;

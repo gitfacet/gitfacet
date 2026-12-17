@@ -95,7 +95,7 @@ export default async function ManagedRepoPage({
       token: await readTokenForRepo(record),
     };
     const [data, identity] = await Promise.all([loadRepo(source), currentIdentity()]);
-    const me = identity ? directoryName(data.model.org, identity.sub, identity.emails) : null;
+    const me = identity ? directoryName(data.model.org, identity.sub, identity.emails, identity.iss) : null;
     explorer = (
       <Explorer
         model={data.model}

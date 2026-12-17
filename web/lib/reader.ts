@@ -423,7 +423,7 @@ export type ReaderCoreContext<Source = unknown> =
 
 /** Session-free reader core shared by the browser reader and the MCP connector. */
 export async function resolveReaderCore<Source>(
-  identity: { sub: string; emails: string[] },
+  identity: { sub: string; emails: string[]; iss?: string },
   _slug: string,
   repoFullName: string,
   verified: { workspace: { slug: string; name: string }; record: RepoRecord },
@@ -439,7 +439,7 @@ export async function resolveReaderCore<Source>(
   try {
     const source = await deps.buildSource(record);
     const { sha, model } = await deps.loadRepo(source);
-    const me = directoryName(model.org, identity.sub, identity.emails);
+    const me = directoryName(model.org, identity.sub, identity.emails, identity.iss);
     return { kind: "ok", workspace, record, source, sha, model, me, tree: visibleTree(model, me ?? "") };
   } catch (err) {
     deps.onError?.(err);

@@ -27,7 +27,7 @@ export type IdentityDeps = {
 
 export type IdentityReadDeps = Pick<IdentityDeps, "loadHead" | "readText" | "statusOf">;
 
-export type Caller = { sub: string; emails: string[] };
+export type Caller = { sub: string; emails: string[]; iss?: string };
 
 export type Failure = { ok: false; status: number; error: string; message: string };
 export type SaveOutcome = { ok: true; commitSha: string; attempts: number } | Failure;
@@ -45,7 +45,7 @@ export async function directoryAt(deps: Pick<IdentityDeps, "readText">, sha: str
 
 /** Who the caller is in the directory of this head, and whether they are a repository admin. */
 export function callerIn(model: RepoModel, caller: Caller): { me: string | null; superAdmin: boolean } {
-  const me = directoryName(model.org, caller.sub, caller.emails);
+  const me = directoryName(model.org, caller.sub, caller.emails, caller.iss);
   return { me, superAdmin: !!me && model.org.admins.includes(me) };
 }
 

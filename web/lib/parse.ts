@@ -80,6 +80,6 @@ export function parseList(text: string, key: string): string[] {
 /** Entries of the directory (`.org/identities.yaml`, or legacy `.org/users.yaml`) with the fields
  * that bind a name to a signed-in identity. */
 export function parseDirectory(text: string): DirectoryEntry[] {
-  return parseIdentities(text).map(({ name, type, sub, email, owner }) => ({ name, type, sub, email, owner }));
+  return parseIdentities(text).map(({ name, type, iss, sub, email, owner }) => ({ name, type, iss, sub, email, owner }));
 }
 

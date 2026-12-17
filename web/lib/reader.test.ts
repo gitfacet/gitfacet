@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { buildModel } from "./model.ts";
-import { canReadFile, findNode, isSafePath, pageNode, pageTitle, parseInline, parseMarkdown, readmeOf, resolveRelative, visibleTree } from "./reader.ts";
+import { canReadFile, findNode, isSafePath, pageNode, pageTitle, parseInline, parseMarkdown, readmeOf, resolveReaderCore, resolveRelative, visibleTree } from "./reader.ts";
 
 const FILES: Record<string, string> = {
   ".org/users.yaml": "version: 2\nusers:\n  root:\n    sub: user_r\n",
@@ -46,6 +46,37 @@ test("file rights come from the resolver", () => {
   assert.deepEqual(model.org.admins, ["root"]);
   assert.equal(canReadFile(model, "root", "README.md"), true);
   assert.equal(canReadFile(model, "root", "hr/salaries.md"), false);
+});
+
+test("reader core rejects the same subject from another issuer", async () => {
+  const issuerModel = await buildModel(
+    [
+      { path: ".org/users.yaml", type: "file" },
+      { path: ".permissions", type: "file" },
+      { path: "README.md", type: "file" },
+    ],
+    async (p) =>
+      p === ".org/users.yaml"
+        ? "version: 2\nusers:\n  root:\n    iss: https://issuer-a.example/\n    sub: user_r\n"
+        : p === ".permissions"
+          ? 'version: 2\ngrants:\n  root: admin\n'
+          : "# Acme\n",
+  );
+  const result = await resolveReaderCore(
+    { sub: "user_r", emails: [], iss: "https://issuer-b.example" },
+    "acme",
+    "owner/repo",
+    {
+      workspace: { slug: "acme", name: "Acme" },
+      record: { id: "repo", workspaceId: "ws", installationId: 1, githubRepo: "owner/repo", githubRepoId: 1, defaultBranch: "main", private: true, enabled: true },
+    },
+    {
+      buildSource: async () => ({}),
+      loadRepo: async () => ({ sha: "a".repeat(40), model: issuerModel }),
+    },
+  );
+  assert.equal(result.kind, "ok");
+  assert.equal(result.kind === "ok" ? result.me : null, null);
 });
 
 test("reader page: a hidden path and a missing one get the same answer, whatever the extension", () => {

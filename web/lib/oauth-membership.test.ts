@@ -12,6 +12,7 @@ test("currentIdentity rejects a Better Auth session after its last workspace mem
 test("currentIdentity keeps a verified identity while a workspace membership is active", async () => {
   const membership = async () => true;
   assert.deepEqual(await currentIdentityFromSession({ user }, membership), { sub: user.id, emails: [user.email] });
+  assert.deepEqual(await currentIdentityFromSession({ user }, membership, "https://issuer.example"), { sub: user.id, emails: [user.email], iss: "https://issuer.example" });
 });
 
 test("OIDC ID-token issuance rejects a removed member before claims are returned", async () => {

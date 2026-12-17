@@ -6,6 +6,7 @@ import { readableRepos } from "@/lib/member-home";
 import type { RepoRecord } from "@/lib/store";
 import { isValidRepo } from "@/lib/repo-token";
 import { currentIdentity } from "./session";
+import { issuerUrl } from "./auth";
 import { githubApiUrl } from "./env";
 import { readTokenForRepo } from "./github-token";
 import { findOrgManagedRepo, findOrgRepo } from "./repo-access";
@@ -101,12 +102,12 @@ export const myReadableRepos = cache(
 
 /** Session-free reader core. The browser-session wrapper above delegates here. */
 export async function readerContextCore(
-  identity: { sub: string; emails: string[] },
+  identity: { sub: string; emails: string[]; iss?: string },
   slug: string,
   repoFullName: string,
   verified: { workspace: { slug: string; name: string }; record: RepoRecord },
 ): Promise<ReaderCoreContext<RepoSource>> {
-  return resolveReaderCore(identity, slug, repoFullName, verified, {
+  return resolveReaderCore({ ...identity, iss: identity.iss ?? issuerUrl() }, slug, repoFullName, verified, {
     buildSource,
     loadRepo,
     onError: () => console.error("reader: unavailable"),
