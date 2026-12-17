@@ -266,7 +266,7 @@ facet_git() {
     GIT_CONFIG_VALUE_0="Authorization: Basic ${basic_b64}" \
     GIT_CONFIG_KEY_1=credential.helper \
     GIT_CONFIG_VALUE_1='' \
-    git "$@"
+    git -c "user.name=$id CD" -c "user.email=$id@externe.example" "$@"
 }
 
 FACET_OUT=""
@@ -407,7 +407,8 @@ case_g2f() {
   printf 'merge side\n' >>"$CLONE/dev/notes.md"
   commit_all "$CLONE" alice "G2f: side commit" || return 1
   git -C "$CLONE" checkout -q main
-  git -C "$CLONE" merge --no-ff -q -m 'G2f: merge commit' g2-side || return 1
+  git -C "$CLONE" -c user.name='alice CD' -c user.email=alice@externe.example \
+    merge --no-ff -q -m 'G2f: merge commit' g2-side || return 1
   facet_run alice -C "$CLONE" push origin HEAD:main || rc=$?
   assert_refused "$rc" && assert_main "$SEED_SHA"
 }
@@ -501,6 +502,11 @@ YAML
   revoke_sha="$(git -C "$ADMIN" rev-parse HEAD)"
   printf 'G4c race write\n' >>"$CLONE/dev/notes.md"
   commit_all "$CLONE" alice 'G4c: write after out-of-band revoke' || return 1
+  facet_run alice -C "$CLONE" push origin HEAD:main || rc=$?
+  [ "$rc" -ne 0 ] || { fail "G4c stale post-revoke push accepted"; return 1; }
+  assert_main "$revoke_sha" || return 1
+  facet_run alice -C "$CLONE" pull -q --rebase origin main || { fail "G4c pull --rebase failed"; return 1; }
+  rc=0
   facet_run alice -C "$CLONE" push origin HEAD:main || rc=$?
   assert_refused "$rc" || return 1
   assert_main "$revoke_sha"

@@ -41,6 +41,14 @@ pub(crate) fn git_command() -> std::process::Command {
     command
 }
 
+pub(crate) fn main_repo_intact(path: &std::path::Path) -> bool {
+    path.join("HEAD").exists()
+}
+
+pub(crate) fn facet_repo_intact(path: &std::path::Path) -> bool {
+    path.join("HEAD").exists() && path.join("objects/info/alternates").exists()
+}
+
 /// Runtime budgets and storage settings for [`FacetEngine`].
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
@@ -124,24 +132,34 @@ impl FacetEngine {
         key: &gitacl_core::RepoKey,
     ) -> Result<(Arc<layout::MainRepository>, Arc<layout::FacetRepository>), EngineError> {
         let key_string = key.as_str().to_string();
-        if let Some(found) = self
-            .repositories
-            .lock()
-            .expect("repository map poisoned")
-            .get(&key_string)
-            .cloned()
-        {
-            return Ok(found);
-        }
-        let (tenant, repo) = key.as_str().split_once('\0').ok_or(EngineError::Internal)?;
-        let (main, facet) = layout::repositories(
-            &self.config.cache_root,
-            &gitacl_core::TenantContext {
-                id: tenant.to_string(),
-                repo: repo.to_string(),
-                branch: "main".to_string(),
-            },
-        )?;
+        let cached_main = {
+            let repos = self.repositories.lock().expect("repository map poisoned");
+            if let Some((main, facet)) = repos.get(&key_string) {
+                let main_ok = main_repo_intact(main.path());
+                let facet_ok = facet_repo_intact(facet.path());
+                if main_ok && facet_ok {
+                    return Ok((main.clone(), facet.clone()));
+                }
+                main_ok.then(|| main.clone())
+            } else {
+                None
+            }
+        };
+        let (main, facet) = if let Some(main) = cached_main {
+            let facet = Arc::new(layout::FacetRepository::new(&main)?);
+            (main, facet)
+        } else {
+            let (tenant, repo) = key.as_str().split_once('\0').ok_or(EngineError::Internal)?;
+            let (main, facet) = layout::repositories(
+                &self.config.cache_root,
+                &gitacl_core::TenantContext {
+                    id: tenant.to_string(),
+                    repo: repo.to_string(),
+                    branch: "main".to_string(),
+                },
+            )?;
+            (Arc::new(main), Arc::new(facet))
+        };
         // Validate persisted facet metadata before exposing the pair. Corrupt namespaces are
         // removed by the validator and are therefore never handed to request-time readers.
         let _ = refs::scan_and_validate_namespaces(
@@ -150,12 +168,54 @@ impl FacetEngine {
             self.config.max_periods,
             self.config.max_rule_bytes,
         )?;
-        let found = (Arc::new(main), Arc::new(facet));
+        let found = (main, facet);
         self.hydrate_persisted_fanout(key, &found.1).await?;
         self.repositories
             .lock()
             .expect("repository map poisoned")
             .insert(key_string, found.clone());
+        Ok(found)
+    }
+
+    fn main_repository_only(
+        &self,
+        key: &gitacl_core::RepoKey,
+    ) -> Result<Arc<layout::MainRepository>, EngineError> {
+        let key_string = key.as_str().to_string();
+        if let Some((main, _)) = self
+            .repositories
+            .lock()
+            .expect("repository map poisoned")
+            .get(&key_string)
+            .cloned()
+        {
+            if main_repo_intact(main.path()) {
+                return Ok(main);
+            }
+        }
+        let (tenant, repo) = key.as_str().split_once('\0').ok_or(EngineError::Internal)?;
+        Ok(Arc::new(layout::MainRepository::new(
+            &self.config.cache_root,
+            tenant,
+            repo,
+        )?))
+    }
+
+    fn existing_repositories(
+        &self,
+        key: &gitacl_core::RepoKey,
+    ) -> Result<(Arc<layout::MainRepository>, Arc<layout::FacetRepository>), EngineError> {
+        let key_string = key.as_str().to_string();
+        let found = self
+            .repositories
+            .lock()
+            .expect("repository map poisoned")
+            .get(&key_string)
+            .cloned()
+            .ok_or(EngineError::Unavailable)?;
+        if !main_repo_intact(found.0.path()) || !facet_repo_intact(found.1.path()) {
+            return Err(EngineError::Unavailable);
+        }
         Ok(found)
     }
 
@@ -434,9 +494,9 @@ impl gitacl_core::FacetStore for FacetEngine {
             let old_head = None;
             let config = this.config.clone();
             let index = this.fanout.clone();
-            let (main, _) = {
+            let main = {
                 let first = request.targets.first().ok_or(EngineError::Unavailable)?;
-                this.repositories(&first.key.repo).await?
+                this.main_repository_only(&first.key.repo)?
             };
             let registered = this.registered_periods.clone();
             let gate = this.gate.clone();
@@ -452,7 +512,13 @@ impl gitacl_core::FacetStore for FacetEngine {
                     let registered = registered.clone();
                     let gate = gate.clone();
                     async move {
-                        let (_main, facets) = this.repositories(&target.key.repo).await?;
+                        let (_main, facets) = match this.existing_repositories(&target.key.repo) {
+                            Ok(pair) => pair,
+                            Err(error) => {
+                                gate.arm_branch_fence(&target.key, &target.branch, upstream_head);
+                                return Err(error);
+                            }
+                        };
                         let periods = registered
                             .lock()
                             .await

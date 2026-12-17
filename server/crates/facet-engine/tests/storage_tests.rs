@@ -1,6 +1,10 @@
+use gitacl_core::{
+    FacetKey, FacetPeriods, FacetStore, FreshnessDecision, FreshnessRequest, ProjectRequest,
+    ProjectionMode, TenantContext,
+};
 use gitfacet_engine::{
     layout::{FacetRepository, MainRepository},
-    periods_codec, refs, Oid, PeriodRule, Sha256,
+    periods_codec, refs, EngineConfig, FacetEngine, Oid, PeriodRule, Sha256,
 };
 use std::collections::HashSet;
 use std::process::Command;
@@ -439,4 +443,145 @@ async fn syncs_a_local_bare_remote_and_reports_current_head() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn runtime_facets_deletion_rebuilds_deterministically_without_restart() {
+    let dir = tempdir().unwrap();
+    let cache_root = dir.path().join("cache");
+    let main = MainRepository::new(&cache_root, "tenant", "org/repo").unwrap();
+
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(work.join("visible")).unwrap();
+    std::fs::create_dir_all(work.join("hidden")).unwrap();
+    std::fs::write(work.join("visible/file.txt"), b"visible-content").unwrap();
+    std::fs::write(work.join("hidden/secret.txt"), b"hidden-content").unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.name", "Test"][..],
+        &["config", "user.email", "test@example.invalid"][..],
+        &["add", "."][..],
+        &["commit", "-m", "seed"][..],
+    ] {
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&work)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let head_hex = String::from_utf8(
+        Command::new("git")
+            .arg("-C")
+            .arg(&work)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let head = Oid::from_hex(head_hex.trim()).unwrap();
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&work)
+        .args(["push", main.path().to_str().unwrap(), "main"])
+        .status()
+        .unwrap()
+        .success());
+
+    let rule = PeriodRule {
+        rule_id: Sha256([9; 32]),
+        start_main: None,
+        include_dirs: vec!["visible/".into()],
+        include_files: Vec::new(),
+        exclude_paths: Vec::new(),
+        history_no_splice: false,
+    };
+    let (canonical_blob, filter_hash) = periods_codec::encode(std::slice::from_ref(&rule));
+    let periods = FacetPeriods {
+        rules: vec![rule],
+        canonical_blob,
+        canonical_blob_oid: Oid::ZERO,
+        filter_hash,
+    };
+    let repo_key = TenantContext {
+        id: "tenant".into(),
+        repo: "org/repo".into(),
+        branch: "main".into(),
+    }
+    .cache_key();
+    let key = FacetKey {
+        repo: repo_key.clone(),
+        filter_hash,
+    };
+
+    let engine = FacetEngine::new(EngineConfig {
+        cache_root,
+        ..EngineConfig::default()
+    });
+    let policy = engine.policy_store(None, Default::default()).local_only();
+
+    let first = engine
+        .project_facet(ProjectRequest {
+            key: key.clone(),
+            branch: "main".into(),
+            target_head: head,
+            periods: periods.clone(),
+            checkpoint: None,
+            mode: ProjectionMode::Rebuild,
+        })
+        .await
+        .unwrap();
+    let tip_before = first.facet_tip.expect("initial facet tip");
+
+    let facets_path = engine.facets_repo_path(&repo_key).await.unwrap();
+    assert!(facets_path.join("HEAD").exists());
+    std::fs::remove_dir_all(&facets_path).unwrap();
+    assert!(!facets_path.exists());
+
+    let session = gitacl_core::RepoSession::native(
+        TenantContext {
+            id: "tenant".into(),
+            repo: "org/repo".into(),
+            branch: "main".into(),
+        },
+        Default::default(),
+        String::new(),
+    );
+    // Policy store and freshness must recover without restarting the engine.
+    let acl_head = gitacl_core::PolicyStore::head(&policy, &session)
+        .await
+        .unwrap();
+    assert_eq!(acl_head, head.to_hex());
+
+    let decision = engine
+        .freshness(FreshnessRequest {
+            key: key.clone(),
+            branch: "main".into(),
+            remote_head: head,
+            periods: periods.clone(),
+            identity_binding_version: 0,
+            allow_content_lag: false,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(decision, FreshnessDecision::UpdateFirst { .. }),
+        "expected UpdateFirst after runtime facets.git deletion, got {decision:?}"
+    );
+
+    let rebuilt = engine
+        .project_facet(ProjectRequest {
+            key,
+            branch: "main".into(),
+            target_head: head,
+            periods,
+            checkpoint: None,
+            mode: ProjectionMode::Incremental,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rebuilt.facet_tip, Some(tip_before));
+    assert!(facets_path.join("objects/info/alternates").exists());
 }

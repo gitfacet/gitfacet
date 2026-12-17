@@ -124,31 +124,50 @@ impl NativePolicyStore {
     fn main_repository(&self, s: &RepoSession) -> Result<Arc<MainRepository>> {
         let key = s.cache_key().as_str().to_owned();
         if let Some(shared) = &self.shared_repositories {
-            let repos = shared.lock().expect("repository map poisoned");
-            if let Some((main, _)) = repos.get(&key) {
-                return Ok(main.clone());
+            let mut repos = shared.lock().expect("repository map poisoned");
+            if let Some((main, facet)) = repos.get(&key) {
+                if crate::main_repo_intact(main.path()) {
+                    let main = main.clone();
+                    if crate::facet_repo_intact(facet.path()) {
+                        return Ok(main);
+                    }
+                    drop(repos);
+                    let rebuilt_facet = crate::layout::FacetRepository::new(&main)
+                        .map_err(|_| anyhow::anyhow!("facet repository unavailable"))?;
+                    let mut all = shared.lock().expect("repository map poisoned");
+                    all.insert(key, (main.clone(), Arc::new(rebuilt_facet)));
+                    return Ok(main);
+                }
+                repos.remove(&key);
             }
         }
-        let mut repos = self.repos.lock().expect("repository map poisoned");
-        if let Some(repo) = repos.get(&key) {
-            return Ok(repo.clone());
+        {
+            let mut repos = self.repos.lock().expect("repository map poisoned");
+            if let Some(repo) = repos.get(&key) {
+                if crate::main_repo_intact(repo.path()) {
+                    return Ok(repo.clone());
+                }
+                repos.remove(&key);
+            }
         }
         let repo = Arc::new(
             MainRepository::new(self.root.clone(), &s.tenant.id, &s.tenant.repo)
                 .map_err(|_| anyhow::anyhow!("main repository unavailable"))?,
         );
-        repos.insert(key, repo.clone());
+        self.repos
+            .lock()
+            .expect("repository map poisoned")
+            .insert(key.clone(), repo.clone());
         if let Some(shared) = &self.shared_repositories {
             let mut all = shared.lock().expect("repository map poisoned");
-            if let Some((main, _)) = all.get(&s.cache_key().as_str().to_owned()) {
-                return Ok(main.clone());
+            if let Some((main, facet)) = all.get(&key) {
+                if crate::main_repo_intact(main.path()) && crate::facet_repo_intact(facet.path()) {
+                    return Ok(main.clone());
+                }
             }
             let facet = crate::layout::FacetRepository::new(&repo)
                 .map_err(|_| anyhow::anyhow!("facet repository unavailable"))?;
-            all.insert(
-                s.cache_key().as_str().to_owned(),
-                (repo.clone(), Arc::new(facet)),
-            );
+            all.insert(key, (repo.clone(), Arc::new(facet)));
         }
         Ok(repo)
     }
