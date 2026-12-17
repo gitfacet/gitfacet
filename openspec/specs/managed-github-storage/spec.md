@@ -213,8 +213,8 @@ MUST NOT be interchangeable.
 ### Requirement: simplified managed onboarding
 
 Workspace creation MUST start private managed-repository provisioning automatically. Onboarding MUST
-have exactly `Workspace`, `Team`, and `Done` steps. `Done` MUST show the stable clone URL and a “Start from an existing repository” section
-using `git remote set-url origin` followed by pull and push. Optional customer BYO
+have exactly `Workspace`, `Team`, and `Done` steps. `Done` MUST show the stable clone URL and only the commands to clone it
+(`gfct auth login --url` followed by `git clone`). Optional customer BYO
 GitHub MUST be moved to Workspace Settings as a Phase 2 backup origin and MUST NOT be required for
 managed onboarding.
 
@@ -222,7 +222,7 @@ managed onboarding.
 
 - **GIVEN** a new workspace and successful provisioning
 - **WHEN** the owner completes `Workspace` and `Team`
-- **THEN** `Done` shows the public clone URL and a “Start from an existing repository” section with checkout instructions
+- **THEN** `Done` shows the public clone URL and the commands to clone it, and nothing else to copy
 - **AND** it does not show the storage organization or opaque storage name
 
 #### Scenario: provisioning is pending
