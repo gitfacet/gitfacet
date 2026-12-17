@@ -56,10 +56,10 @@ Each task names its implementation targets, OpenSpec contract and verification c
 
 ## T4 — Gateway reads and pushes
 
-- [ ] **T4.1** Refactor `server/crates/gateway/src/{lib,proxy,readiness}.rs` to
+- [x] **T4.1** Refactor `server/crates/gateway/src/{lib,proxy,readiness}.rs` to
   `Gateway<T,I,P,F>` and namespaced local upload-pack. Contracts: `vue-filtree`,
   `reference-repository`. Verify with `cargo test -p gitacl-gateway`.
-- [ ] **T4.2** Integrate `server/crates/gateway/src/push.rs` with latest-H, `cmd.old`, replay, CAS,
+- [x] **T4.2** Integrate `server/crates/gateway/src/push.rs` with latest-H, `cmd.old`, replay, CAS,
   read-back and pusher invariant. Contracts: `controle-push`. Verify with
   `cargo test -p gitacl-gateway --test push_native_tests`.
 - [ ] **T4.3** Implement V1 impacted-facet priority and bounded background queue. Contracts:
@@ -67,10 +67,10 @@ Each task names its implementation targets, OpenSpec contract and verification c
 
 ## T5 — Clean break, images and E2E
 
-- [ ] **T5.1** Delete runtime `server/modules/{josh-pool,policy-josh,reference-repository}`, `mirror/`, Josh traits,
+- [x] **T5.1** Delete runtime `server/modules/{josh-pool,policy-josh,reference-repository}`, `mirror/`, Josh traits,
   leases and maintenance ceiling. Contracts: `pool-josh` retirement and `image-deployable`.
   Verify with `rg -n 'josh-proxy|JOSH_|josh-pool|32.pack' server dist infra`.
-- [ ] **T5.2** Update `dist/Dockerfile*`, Railway configuration and scripts for Docker Alpine native
+- [x] **T5.2** Update `dist/Dockerfile*`, Railway configuration and scripts for Docker Alpine native
   image and persistent `/cache`. Contracts: `image-deployable`. Verify with
   `docker build -f dist/Dockerfile -t gitfacet-oss:native .` and `tests/ci/tasks.sh run dist-checks`.
 - [ ] **T5.3** Wire hermetic native E2E and `run-facet-live-github.sh` against a real GitHub
