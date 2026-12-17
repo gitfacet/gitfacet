@@ -68,7 +68,9 @@ export function SignUpForm({ providers }: { providers: SocialProviders }) {
 
   if (step === "code") {
     return (
-      <AuthShell title="Verify your email" subtitle={`Enter the code we sent to ${email}.`}>
+      // The server never says whether an address may sign up (invite-only beta): an address
+      // without an invitation simply gets no code.
+      <AuthShell title="Verify your email" subtitle={`Enter the code we sent to ${email}. No code? Use the address your invitation was sent to.`}>
         <form onSubmit={submitCode} className="space-y-4">
           <Field id="code" label="Verification code" inputMode="numeric" autoComplete="one-time-code" autoFocus required value={code} onChange={(e) => setCode(e.target.value)} />
           <FormError message={error} />
@@ -106,7 +108,7 @@ export function SignUpForm({ providers }: { providers: SocialProviders }) {
   return (
     <AuthShell
       title="Create your GitFacet account"
-      subtitle="Share filtered views of your GitHub repositories with your team."
+      subtitle="Share filtered views of your Git repositories with your team."
       footer={
         <>
           Already have an account?{" "}

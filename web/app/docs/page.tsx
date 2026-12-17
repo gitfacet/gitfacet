@@ -75,7 +75,7 @@ export default function DocsPage() {
           <h1 className="text-3xl font-semibold tracking-tight">The permissions language</h1>
           <p className="text-muted-foreground">
             GitFacet gives every person a filtered clone of one repository. Who sees what is decided by small YAML files that live in the
-            repository itself, versioned and reviewed like any other change.
+            repository itself, versioned and checked before it reaches the main branch.
           </p>
         </header>
 
@@ -99,7 +99,7 @@ export default function DocsPage() {
             private with <Code>inherit: false</Code>. Nobody has access unless a rule grants it.
           </p>
           <Note>
-            Rules are read from the latest commit on <Code>main</Code>. Change them by committing on GitHub; GitFacet applies the new rules
+            Rules are read from the latest commit on <Code>main</Code>. Change them by committing on your Git host; GitFacet applies the new rules
             on the next clone or fetch.
           </Note>
         </section>
@@ -112,7 +112,7 @@ export default function DocsPage() {
             workspace&apos;s connector address and the steps for each assistant. Access is checked again on every call, so removing a person
             from the workspace takes effect immediately.
           </p>
-          <Note>Repository content is data for Claude to inspect. The connector never accepts writes and never changes GitHub.</Note>
+          <Note>Repository content is data for Claude to inspect. The connector never accepts writes and never changes anything on your Git host.</Note>
           <p>
             The connector exposes <Code>search</Code>, <Code>fetch</Code>, <Code>list_repositories</Code> and <Code>list_files</Code>. Search
             ranks pages by relevance across every repository you can read. Results come from the latest <Code>main</Code> commit and follow
@@ -312,8 +312,8 @@ identities:
     sub: mch_3def             # its machine id`}</Pre>
           <p>
             A service account&apos;s name starts with <Code>agent-</Code>. It signs in with short-lived machine tokens created from
-            the team settings, is never a repository admin, is not part of <Code>@all</Code>, can&apos;t join groups, and gets at most{" "}
-            <Code>write</Code>: grant it folders by name. Repositories created before this format may still have{" "}
+            the team settings, is never a repository admin, gets at most <Code>write</Code> (even through <Code>@all</Code> or a group),
+            and can join groups and inherit <Code>@all</Code> grants just like a person. Repositories created before this format may still have{" "}
             <Code>.org/users.yaml</Code> (<Code>version: 2</Code>, <Code>users:</Code>); it keeps working, and the first change from the
             app renames it.
           </p>
@@ -327,7 +327,8 @@ identities:
               A folder they can&apos;t read but that leads to a folder they can read appears only as a path, with no files of its own.
             </li>
             <li>
-              History is filtered too: commits, file contents and messages are limited to what the person can read. A folder shared today
+              History is filtered too: commits and file contents are limited to what the person can read. A commit that touched only
+              hidden folders is absent, message included; one that also changed a readable file keeps its original message. A folder shared today
               shows up from today on; a folder taken away disappears from their history.
             </li>
             <li>
@@ -335,8 +336,9 @@ identities:
             </li>
           </ul>
           <Note>
-            Pushing through GitFacet is not available yet: change files and rules directly on GitHub for now. When pushes open, each one
-            will be checked against these same rules before it reaches GitHub.
+            A push through GitFacet is checked against these same rules before it reaches your Git host: it lands only if the pusher may
+            write every path it changes. A change made directly on the Git host skips that check, so protect the <Code>main</Code> branch
+            there.
           </Note>
         </section>
 
@@ -459,7 +461,7 @@ grants:
             </span>
           </H2>
           <p>
-            Want an assistant (Claude, ChatGPT, Copilot…) to write or review your rules? Paste the instructions below into the conversation,
+            Want an assistant (Claude, ChatGPT, Copilot…) to write or check your rules? Paste the instructions below into the conversation,
             or point a tool at{" "}
             <Link href="/llms.txt" className="inline-flex items-center gap-1 font-medium underline-offset-4 hover:underline">
               /llms.txt <ExternalLink className="size-3" />

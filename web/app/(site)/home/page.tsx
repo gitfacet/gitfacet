@@ -5,9 +5,10 @@ import { redirect } from "next/navigation";
 import { DittoLogo } from "../_components/ditto-logo";
 import { CloneTerminal } from "../_components/clone-terminal";
 import { FacetViewer } from "../_components/facet-viewer";
+import { McpConnector } from "../_components/mcp-connector";
 import { PermissionsEditor } from "../_components/permissions-editor";
 import { TypedTerminal, type TerminalLine } from "../_components/typed-terminal";
-import { ClosingCta, OSS_REPO_URL } from "../site-chrome";
+import { BLUEPRINT_URL, ClosingCta } from "../site-chrome";
 
 export const metadata: Metadata = {
   title: "GitFacet — A Git server that enforces permissions per folder, not per repo",
@@ -48,19 +49,19 @@ const knowledgeAndMemory = [
     href: "/product/memory",
     label: "The loop",
     title: "Memory becomes knowledge.",
-    text: "A useful lesson moves from an agent's memory into the knowledge base through a pull request, reviewed like any other page.",
+    text: "A useful lesson moves from an agent's memory into the knowledge base through a commit on main, checked by GitFacet before it is accepted.",
   },
 ];
 
 
 /** Why .permissions files beat an admin console. */
-const permissionsAsCode = ["Reviewed in pull requests", "Versioned in git log", "Checked on every push"];
+const permissionsAsCode = ["Checked before a commit reaches main", "Versioned in git log", "Checked on every push"];
 
 const steps = [
   {
     n: "01",
-    title: "Connect GitHub or GitLab",
-    text: "Connect your GitHub or GitLab account. Each repository you pick gets a replica in your workspace.",
+    title: "Connect your Git host",
+    text: "Connect your Git host account. Each repository you pick gets a replica in your workspace.",
   },
   {
     n: "02",
@@ -99,7 +100,7 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
               <Link href="/manifesto">Read the manifesto →</Link>
             </p>
             <div className="gf-actions">
-              <Link className="gf-button gf-button-primary" href="/sign-up">
+              <Link className="gf-button gf-button-primary" href="/request-access">
                 Create a workspace
               </Link>
             </div>
@@ -124,6 +125,26 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
         </section>
       )}
 
+      <section className="gf-section" aria-labelledby="perms-title">
+        <div className="gf-container gf-split">
+          <div>
+            <p className="gf-label">Permissions as code</p>
+            <h2 id="perms-title">Access rules live in the repo.</h2>
+            <p className="gf-lead">
+              One <code>.permissions</code> file per folder. Changed like code, reviewed like code.
+            </p>
+            <ul className="gf-proofs">
+              {permissionsAsCode.map((p) => (
+                <li key={p}>{p}</li>
+              ))}
+            </ul>
+          </div>
+          <PermissionsEditor />
+        </div>
+      </section>
+
+      <McpConnector />
+
       <section className="gf-section" aria-labelledby="git-server-title">
         <div className="gf-container gf-split">
           <div>
@@ -132,6 +153,10 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
             <p className="gf-lead">
               GitFacet speaks the Git protocol over HTTPS. Clone, pull and push as you would with any remote: your
               editor, your agents and your CI keep working as they are. Only what each of them receives changes.
+            </p>
+            <p className="gf-lead">
+              Your repo, your code. It stays a standard Git repository on your Git host: export your code to GitHub,
+              GitLab or any other Git server whenever you want.
             </p>
             <p className="gf-note">
               Sign in once with <code>gfct</code>, which sets up git&apos;s credentials. After that, it is plain git: no
@@ -152,25 +177,7 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
         </div>
       </section>
 
-      <section className="gf-section gf-section-alt" aria-labelledby="perms-title">
-        <div className="gf-container gf-split">
-          <div>
-            <p className="gf-label">Permissions as code</p>
-            <h2 id="perms-title">Access rules live in the repo.</h2>
-            <p className="gf-lead">
-              One <code>.permissions</code> file per folder. Changed like code, reviewed like code.
-            </p>
-            <ul className="gf-proofs">
-              {permissionsAsCode.map((p) => (
-                <li key={p}>{p}</li>
-              ))}
-            </ul>
-          </div>
-          <PermissionsEditor />
-        </div>
-      </section>
-
-      <section className="gf-section" aria-labelledby="facets-title">
+      <section className="gf-section gf-section-alt" aria-labelledby="facets-title">
         <div className="gf-container">
           <div className="gf-section-head">
             <div>
@@ -186,7 +193,7 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
         </div>
       </section>
 
-      <section className="gf-section gf-section-alt" aria-labelledby="memory-title">
+      <section className="gf-section" aria-labelledby="memory-title">
         <div className="gf-container">
           <div className="gf-section-head">
             <div>
@@ -213,7 +220,7 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
         </div>
       </section>
 
-      <section className="gf-section" aria-labelledby="how-title">
+      <section className="gf-section gf-section-alt" aria-labelledby="how-title">
         <div className="gf-container">
           <p className="gf-label">How it works</p>
           <h2 id="how-title">Live in three steps.</h2>
@@ -234,7 +241,7 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
         text="One repository for the whole company, readable by every team and every AI agent within the exact limits of their permissions."
       />
       <p className="gf-container gf-fineprint">
-        Open source: <a href={OSS_REPO_URL}>{OSS_REPO_URL.replace("https://", "")}</a>
+        How it works, and what building it takes: <a href={BLUEPRINT_URL}>the blueprint</a>
       </p>
     </>
   );

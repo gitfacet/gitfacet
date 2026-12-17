@@ -26,7 +26,7 @@ pub use facet_types::{
     ReplayOutcome, ReplayRequest, Sha256,
 };
 pub use fsutil::{private_dir, valid_branch};
-pub use secret::{loggable, mask_credentials, Secret};
+pub use secret::{log_id, loggable, mask_credentials, Secret};
 pub use traits::{FacetStore, IdentityProvider, PolicyStore, TenantResolver, UpstreamBackend};
 pub use types::{
     is_external_subject, is_person_id, parse_git_path, person_id_from_email_local, valid_tenant_id,

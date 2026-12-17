@@ -42,6 +42,23 @@ export type NewInstallation = Omit<InstallationRow, "workspaceId" | "orgId" | "s
 
 export type RepoUpsert = { githubRepoId: number; githubRepo: string; defaultBranch: string; private: boolean };
 
+export type DetachSecretInfo = { id: string; name: string; createdAt: string; lastUsedAt: string | null };
+
+export type DetachServiceAccountImpact = {
+  machineId: string;
+  clientId: string;
+  repoId: string;
+  githubRepo: string;
+  secrets: DetachSecretInfo[];
+};
+
+export type InstallationDetachImpact = {
+  installationId: number;
+  accountLogin: string;
+  repos: { id: string; githubRepo: string; enabled: boolean }[];
+  serviceAccounts: DetachServiceAccountImpact[];
+};
+
 export interface Store {
   withTransaction<T>(fn: (tx: Store) => Promise<T>): Promise<T>;
 
@@ -56,6 +73,7 @@ export interface Store {
 
   // Installations
   getInstallation(installationId: number): Promise<InstallationRow | null>;
+  getInstallationDetachImpact(installationId: number): Promise<InstallationDetachImpact | null>;
   listInstallations(workspaceId: string): Promise<InstallationRow[]>;
   /** Inserts, or updates if it already belongs to the same workspace. */
   linkInstallation(ws: WorkspaceRow, inst: NewInstallation): Promise<"ok" | "already_linked">;

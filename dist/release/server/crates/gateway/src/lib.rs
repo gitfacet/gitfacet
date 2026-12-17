@@ -28,6 +28,7 @@ use gitacl_reference_repository::ReferenceGitService;
 use tokio::sync::Semaphore;
 
 pub use config::{GatewayConfig, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_PUSH_BYTES};
+pub use gitacl_core::log_id;
 pub use limits::LimitsConfig;
 pub use proxy::App;
 pub use static_josh::StaticJosh;

@@ -1,6 +1,6 @@
 # format-permissions — specification
 
-> **Canonical specification** (source of truth). Derived from `openspec/changes/mvp-phase-1/specs/format-permissions/spec.md`, consolidated on December 9, 2026 with the decisions in [`docs/adr/`](../../../docs/adr/README.md) (ADR-001: folder granularity, built-in `@all`, agents out of scope) and the scenarios of [`tests/e2e/SCENARIOS.md`](../../../tests/e2e/SCENARIOS.md) (`M12`, `A15`, `S09`, `S10`, `M14`, `C08`). Implementation status: the parser in `server/crates/acl` already reads the permission files; the push-time validation described here is to be built with push control. Built-in `@all` and the refusal of `.org/groups/all.yaml` remain to be wired into the code.
+> **Canonical specification** (source of truth). Derived from `openspec/changes/mvp-phase-1/specs/format-permissions/spec.md`, consolidated on December 16, 2026 with the decisions in [`docs/adr/`](../../../docs/adr/README.md) (folder granularity, built-in `@all`, uniform human and service identities) and the scenarios of [`tests/e2e/SCENARIOS.md`](../../../tests/e2e/SCENARIOS.md) (`M12`, `A15`, `S09`, `S10`, `M14`, `C08`). Implementation status: the parser and push-time validation in `server/crates/acl` enforce this format, including built-in `@all` and the refusal of `.org/groups/all.yaml`.
 
 ## Purpose
 
@@ -13,7 +13,7 @@ Push refusals follow the format of the `controle-push` capability (`remote: git-
 ## Requirements
 
 ### Requirement: Recognized permission files
-The gateway SHALL treat as permission files exactly: the required directory `.org/users.yaml` (ADR-011, ADR-012), `.org/groups/<name>.yaml`, and any file named exactly `.permissions` placed in a folder outside `.org/`, including the root. Any other file under `.org/` (including a `.permissions`, `.org/agents.yaml`, agents being out of scope, and the former `.org/admins.yaml`) MUST be refused at push time; deleting a former `.org/admins.yaml` is accepted. A file whose name equals `.permissions` up to case without being exactly `.permissions` MUST be refused everywhere.
+The gateway SHALL treat as permission files exactly: the required identity directory `.org/identities.yaml` (or legacy `.org/users.yaml`), `.org/groups/<name>.yaml`, and any file named exactly `.permissions` placed in a folder outside `.org/`, including the root. Any other file under `.org/` (including a `.permissions`, `.org/agents.yaml`, and the former `.org/admins.yaml`) MUST be refused at push time; deleting a former `.org/admins.yaml` is accepted. A file whose name equals `.permissions` up to case without being exactly `.permissions` MUST be refused everywhere.
 
 #### Scenario: ordinary file under .org refused
 - **GIVEN** etienne, repository admin, has a clone of his view
@@ -121,8 +121,8 @@ On read only (clone, fetch), the gateway SHALL accept permission files in the hi
 - **WHEN** an admin of the folder pushes a modification of this `.permissions` that keeps `files:`
 - **THEN** the push is refused with the `format` code (requirement "Keys not supported at push time")
 
-### Requirement: Directory of people (.org/users.yaml)
-The directory is required: it MUST exist at the head of `main`, and a state of the rules without it is invalid (requirement "Invalid permission files at the head of main"). It SHALL have the form `version: 2` then `users:`, a map name → entry. An entry has the keys `admin` (boolean, optional, accepted and ignored: a leftover of the time when it made the name a repository admin; ADR-019), `iss` (OIDC issuer, optional: absent, any issuer accepted by the gateway), `sub` (`sub` claim at the issuer) and `email` (verified email, for a pending link), and at least `sub` or `email`. Any other key MUST be refused. A name MUST follow the rule for names (lowercase, no `agent-` prefix). Two entries MUST NOT share the same (`iss`, `sub`) pair or the same email (case ignored). Every person cited by a group or a `grants` key MUST be declared, `agent-…` names excepted. Only a repository admin writes the directory, like all of `.org/`. A directory error MUST be a push refusal (code `format`), since the pushed head would otherwise make the repository unavailable. There is no `.org/admins.yaml` any more (ADR-012): a leftover one grants nothing.
+### Requirement: Directory of identities (.org/identities.yaml)
+The directory is required: it MUST exist at the head of `main`, and a state of the rules without it is invalid (requirement "Invalid permission files at the head of main"). It SHALL have the form `version: 3` then `identities:`, a map name → entry, with the legacy `version: 2` / `users:` format accepted for compatibility. A user entry has `admin` (boolean, optional, accepted and ignored for repository administration), `iss`, `sub` and `email` as applicable. A service entry has `type: service`, a required `sub`, and an optional `owner` naming a user. The owner is metadata and does not affect grants or group membership. Service entries never have an email or hold `admin`; service identities can be members of groups and are covered by `@all`. Any other key MUST be refused. Repository admins are the users granted `admin` in the root `.permissions`, by name, group, or `@all`; the directory `admin` flag does not create a repository admin. A name MUST follow the rule for names, with the `agent-` prefix reserved for service accounts. Two entries MUST NOT share the same (`iss`, `sub`) pair or the same email (case ignored). Every identity cited by a group or a `grants` key MUST be declared, including service accounts. Only a repository admin writes the directory, like all of `.org/`. A directory error MUST be a push refusal (code `format`), since the pushed head would otherwise make the repository unavailable. There is no `.org/admins.yaml` any more (ADR-012): a leftover one grants nothing.
 
 #### Scenario: deletion refused (S09)
 - **WHEN** antoine pushes `git rm .org/users.yaml`
@@ -183,7 +183,7 @@ The role keywords in `.permissions` files SHALL stay `read`, `write` and `admin`
 | `write` | Can edit | Read and edit |
 | `read` | Can view | Read only |
 
-`admin` on a folder means "manage who has access here", as GitHub's Admin does on a repository. It is shown as "Full access" because on a single folder "Admin" reads as control over the whole workspace. The word "Admin" SHALL be kept for the workspace administrator role of the web app (`org:admin`). A repository admin (`admin` on the root `.permissions`, which also lets them change `.org/`) is shown with the folder label, "Full access"; the text around it may call them a repository admin. An access explanation SHALL name the source of the role, for example "Full access · via @dev on dev/".
+`admin` on a folder means "manage who has access here", as GitHub's Admin does on a repository. It is shown as "Full access" because on a single folder "Admin" reads as control over the whole workspace. The word "Admin" SHALL be kept for the two roles that do not apply to a folder: the repository admin (the root `.permissions` grant) and the workspace administrator role of the web app (`org:admin`). An access explanation SHALL name the source of the role, for example "Full access · via repository admin" or "Full access · via @dev on dev/".
 
 Background (GitHub, for reference): repository roles are Read (`pull` in the API), Triage, Write (`push`), Maintain and Admin; Admin is the only one that can manage access. Organization roles are Owner, Member and specialized roles (Moderator, Billing manager, Security manager), plus outside collaborators who are not members. An organization's base permission gives every member a minimum role on every repository, which teams and individual grants can raise but never lower. If git-acl ever needs a level between `write` and `admin`, GitHub's Maintain ("can change settings, cannot grant access") is the precedent; if the repository admin is renamed, "Owner" is the GitHub equivalent.
 
@@ -198,7 +198,7 @@ Background (GitHub, for reference): repository roles are Read (`pull` in the API
 - **THEN** it carries the badge "Full access", and his access to `/` is shown as "Full access · via etienne on /"
 
 ### Requirement: Built-in @all group
-`@all` SHALL designate any identity authenticated by the identity building block (`identite` capability), without a file and without a list to keep up to date. The file `.org/groups/all.yaml` MUST be refused at push time, since this name is reserved. On read (compatibility, requirement above), a historical `.org/groups/all.yaml` SHALL be ignored: `@all` stays built in.
+`@all` SHALL designate every authenticated directory identity, humans and service accounts, without a file or a list to keep up to date. The file `.org/groups/all.yaml` MUST be refused at push time, since this name is reserved. On read (compatibility, requirement above), a historical `.org/groups/all.yaml` SHALL be ignored: `@all` stays built in.
 
 #### Scenario: all.yaml refused (A15c)
 - **WHEN** antoine, repository admin, pushes a commit that creates `.org/groups/all.yaml`
@@ -210,7 +210,7 @@ Background (GitHub, for reference): repository roles are Read (`pull` in the API
 - **THEN** she receives the rights granted to `@all`
 
 ### Requirement: Group files
-A `.org/groups/<name>.yaml` file SHALL have a `<name>` matching `^[a-z0-9][a-z0-9-]*$` (lowercase letters, digits, hyphens, no hyphen at the start), other than `all`, and accept exactly `version` (integer, mandatory, only value `1`) and `members` (list of identifiers, optional, default empty). The `owners` key MUST be refused: only repository admins modify `.org/`. Duplicates and nested groups (`@x`) MUST be refused in `members`.
+A `.org/groups/<name>.yaml` file SHALL have a `<name>` matching `^[a-z0-9][a-z0-9-]*$` (lowercase letters, digits, hyphens, no hyphen at the start), other than `all`, and accept exactly `version` (integer, mandatory, only value `1`) and `members` (list of identifiers, optional, default empty). The `owners` key MUST be refused: only repository admins modify `.org/`. Duplicates and nested groups (`@x`) MUST be refused in `members`; service accounts are valid members.
 
 #### Scenario: valid group
 - **WHEN** etienne pushes `.org/groups/rh.yaml` containing `version: 1` and `members: [carole, claire]`
@@ -218,7 +218,7 @@ A `.org/groups/<name>.yaml` file SHALL have a `<name>` matching `^[a-z0-9][a-z0-
 
 #### Scenario: owners refused
 - **WHEN** etienne pushes a `.org/groups/rh.yaml` that contains `owners: [carole]`
-- **THEN** the push is refused with the `format` code and the message `key "owners" is not supported in the MVP (only repository admins modify .org/)`
+ - **THEN** the push is refused with the `format` code and the message `key "owners" is not supported in the MVP (only repository admins modify .org/)`
 
 #### Scenario: nested group refused
 - **WHEN** etienne pushes a `.org/groups/rh.yaml` whose `members` contains `@rh-directors`

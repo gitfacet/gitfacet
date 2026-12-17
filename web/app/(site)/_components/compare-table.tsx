@@ -3,10 +3,10 @@
 type Cell = { text: string; good?: boolean };
 
 const columns: { name: string; examples?: string }[] = [
-  { name: "GitFacet", examples: "Open source, or hosted" },
+  { name: "GitFacet", examples: "Hosted service" },
   { name: "Wikis", examples: "Notion, Confluence, Slite" },
   { name: "Enterprise AI search", examples: "Glean, Copilot" },
-  { name: "Plain Git", examples: "GitHub, GitLab" },
+  { name: "Plain Git", examples: "Git hosts" },
 ];
 
 const rows: { label: string; compact?: boolean; cells: Cell[] }[] = [
@@ -57,15 +57,6 @@ const rows: { label: string; compact?: boolean; cells: Cell[] }[] = [
       { text: "Page by page in the admin UI" },
       { text: "In each source tool" },
       { text: "Repository collaborators" },
-    ],
-  },
-  {
-    label: "Self-hosting",
-    cells: [
-      { text: "Open-source server", good: true },
-      { text: "No (Confluence Data Center aside)" },
-      { text: "Rarely" },
-      { text: "Yes", good: true },
     ],
   },
   {

@@ -631,8 +631,11 @@ impl ControlPlaneResolver {
             let r = request.send().await;
             match r {
                 Ok(resp) => break resp,
-                Err(e) if attempt < 2 => {
-                    tracing::warn!(%repo, "control plane unreachable, retrying: {}", describe(&e));
+                Err(_) if attempt < 2 => {
+                    tracing::warn!(
+                        error_kind = "control_plane_unreachable",
+                        "control plane unreachable, retrying"
+                    );
                 }
                 Err(e) => {
                     return Outcome::Unavailable(format!(
@@ -650,7 +653,7 @@ impl ControlPlaneResolver {
                 return Outcome::Unknown;
             }
             400 => {
-                tracing::error!(%repo, "control plane rejected request as malformed (400): gateway bug");
+                tracing::error!("control plane rejected request as malformed (400): gateway bug");
                 return Outcome::Unknown;
             }
             401 => {
@@ -907,7 +910,6 @@ impl TenantResolver for ControlPlaneResolver {
         }
         tracing::warn!(
             tenant = %tenant.id,
-            repo = %tenant.repo,
             "upstream token denied: evicted, next call will request a fresh token"
         );
     }

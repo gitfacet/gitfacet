@@ -182,6 +182,12 @@ async fn main() -> Result<()> {
             },
         )
         .with_max_branches(cfg.max_branches);
+    tracing::info!(
+        facets = "native",
+        identity = identity.name(),
+        upstream = tenants.upstream().kind(),
+        "modules wired"
+    );
     serve(Gateway {
         cfg,
         tenants,

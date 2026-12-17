@@ -1,6 +1,6 @@
 # identite — specification
 
-> **Canonical specification** (source of truth). Derived from `openspec/changes/mvp-phase-1/specs/identite/spec.md`, consolidated with the decisions in [`docs/adr/`](../../../docs/adr/README.md) and the code of `server/modules/identity-oidc/src/lib.rs`. The gateway supports human identities and the service-account identity model of ADR-015. Service accounts use Git and `gfct`; they do not use the MCP connector in V1. There is no web sign-in page (sign-in goes through the `gfct` CLI, `cli` capability); the issuer is generic OIDC (Better Auth, Clerk, Google, or another provider); in `dev`, the identity is the HTTP Basic user name. Implementation status: in place in `server/` (`dev` and `oidc` providers, RFC 9728 discovery).
+> **Canonical specification** (source of truth). Derived from `openspec/changes/mvp-phase-1/specs/identite/spec.md`, consolidated on December 16, 2026 with the decisions in [`docs/adr/`](../../../docs/adr/README.md) (ADR-005: dual `dev` / OIDC authentication, ADR-015: user and service identities) and the code of `server/modules/identity-dev/src/lib.rs` and `server/modules/identity-oidc/src/lib.rs`. The directory now covers users and service accounts, while the legacy `.org/users.yaml` format remains readable. There is no web sign-in page (sign-in goes through the `gfct` CLI, `cli` capability); the OIDC issuer is generic (Better Auth, Clerk, Google, or another provider); in `dev`, the identity is the HTTP Basic user name. Implementation status: in place in `server/` (`dev` and `oidc` providers, RFC 9728 discovery).
 
 ## Purpose
 
@@ -25,7 +25,7 @@ For each Git request, the gateway SHALL ask the identity building block a single
 - **THEN** the gateway answers HTTP 503 without `WWW-Authenticate`; `git` does not erase the stored token (it only does so after a 401)
 
 ### Requirement: Shape of the returned identity
-The building block SHALL return a directory identity matching `^[a-z0-9][a-z0-9._-]*$` (lowercase letter or digit at the start, then lowercase letters, digits, dots, hyphens or underscores). Human identifiers exclude the reserved `agent-` prefix (rejected by the `dev` provider) and are covered by `@all` when the permission model grants it. Service accounts use the `agent-` prefix, are never implicitly covered by `@all`, and receive only explicit grants from ADR-015. Any other value MUST be treated as a refusal.
+The building block SHALL return a directory identity matching `^[a-z0-9][a-z0-9._-]*$` (lowercase letter or digit at the start, then lowercase letters, digits, dots, hyphens or underscores). Human identifiers exclude the reserved `agent-` prefix, while service accounts use that prefix and are resolved from declared entries. Every returned directory identity, including a service account, SHALL be covered by `@all`. Any other value MUST be treated as a refusal.
 
 #### Scenario: refused identifiers (L02)
 - **GIVEN** the `dev` provider is active
@@ -33,7 +33,7 @@ The building block SHALL return a directory identity matching `^[a-z0-9][a-z0-9.
 - **THEN** the gateway answers HTTP 401
 
 ### Requirement: Name taken from the directory
-The building block SHALL return, in addition to the computed identifier, the token issuer (`iss`), the subject (`sub`) and the email if it is verified. The `dev` provider returns no issuer: its identifier is taken as is. From the required directory `.org/users.yaml` of the state at the last head seen (ADR-012), the gateway SHALL pick as the name, in order: the name of the entry whose (`iss`, `sub`) matches; otherwise the name of the entry without `sub` whose email equals the verified email (pending link, reported in the log with the `sub` to add); otherwise the computed identifier. If that computed identifier is declared in the directory for another person, the gateway MUST answer HTTP 403: another account never inherits the permissions of an assigned name. A state without a directory is invalid: the gateway answers 503 and never falls back to the derived name.
+The building block SHALL return, in addition to the computed identifier, the token issuer (`iss`), the subject (`sub`) and the email if it is verified. The `dev` provider returns no issuer: its identifier is taken as is. Machine identities are resolved only against `type: service` entries. From the required directory `.org/identities.yaml` (or the legacy `.org/users.yaml`) of the state at the last head seen (ADR-012), the gateway SHALL pick as the name, in order: the name of the entry whose (`iss`, `sub`) matches; otherwise the name of the entry without `sub` whose email equals the verified email (pending link, reported in the log with the `sub` to add); otherwise the computed identifier. If that computed identifier is declared in the directory for another person, the gateway MUST answer HTTP 403: another account never inherits the permissions of an assigned name. A state without a directory is invalid: the gateway answers 503 and never falls back to the derived name.
 
 #### Scenario: same local email, other account
 - **GIVEN** the directory links `etienne` to the `sub` `user_1` of the gateway's issuer

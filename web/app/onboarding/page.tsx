@@ -20,6 +20,7 @@ import { onboarding } from "@/lib/onboarding";
 import { loadOrgView, type OrgView } from "@/lib/org";
 import type { Team } from "@/lib/team";
 import { getOrg, listUserOrgIds, teamClient } from "@/lib/server/session";
+import { canCreateWorkspace } from "@/lib/server/admin";
 import { gatewayUrl, githubWebUrl } from "@/lib/server/env";
 import { store } from "@/lib/server/store";
 
@@ -37,7 +38,7 @@ export default async function OnboardingPage({ searchParams }: { searchParams: P
   const params = await searchParams;
   const { userId, orgId, orgRole } = await requireSession();
   // Invited members have nothing to set up and go straight to the dashboard
-  // (they may still create a workspace of their own).
+  // (with a GitFacet enrollment, they may still create a workspace of their own).
   if (orgId && orgRole !== "org:admin" && params.step !== "workspace") redirect("/");
 
   let view: OrgView = { workspace: null, installations: [] };
@@ -83,7 +84,7 @@ export default async function OnboardingPage({ searchParams }: { searchParams: P
         </div>
       )}
 
-      {current === "workspace" && <WorkspaceStep showExisting={!orgId && hasOtherOrgs} />}
+      {current === "workspace" && <WorkspaceStep showExisting={!orgId && hasOtherOrgs} canCreate={await canCreateWorkspace()} />}
       {current === "github" && <GithubStep view={view} configured={githubAppConfigured()} />}
       {current === "repos" && <ReposStep view={view} enabledCount={enabled.length} setup={params.setup} viewer={{ userId, workspaceId: view.workspace?.id ?? "" }} />}
       {current === "team" && <TeamStep team={team} me={userId} />}
@@ -92,17 +93,27 @@ export default async function OnboardingPage({ searchParams }: { searchParams: P
   );
 }
 
-function WorkspaceStep({ showExisting }: { showExisting: boolean }) {
+function WorkspaceStep({ showExisting, canCreate }: { showExisting: boolean; canCreate: boolean }) {
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Create your team&apos;s workspace</CardTitle>
+        <CardTitle>{canCreate ? "Create your team\u2019s workspace" : "Workspaces are invite-only during the beta"}</CardTitle>
         <CardDescription>
-          A workspace groups your GitHub repositories and the people who can access them. Name it after your team or company.
+          {canCreate ? (
+            "A workspace groups your GitHub repositories and the people who can access them. Name it after your team or company."
+          ) : (
+            <>
+              To join your team&apos;s workspace, ask one of its admins for an invitation. To create a workspace for your organization,{" "}
+              <Link href="/request-access" className="font-medium text-foreground underline underline-offset-4">
+                request access
+              </Link>
+              .
+            </>
+          )}
         </CardDescription>
       </CardHeader>
       <CardContent>
-        <CreateWorkspace showExisting={showExisting} />
+        <CreateWorkspace showExisting={showExisting} canCreate={canCreate} />
       </CardContent>
     </Card>
   );

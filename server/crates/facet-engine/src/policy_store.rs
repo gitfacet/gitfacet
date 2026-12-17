@@ -158,18 +158,10 @@ impl NativePolicyStore {
         mut heads: BTreeMap<String, String>,
         default_branch: &str,
     ) -> BTreeMap<String, String> {
-        if heads.len() <= self.max_branches {
-            return heads;
-        }
-        let default = heads.remove(default_branch);
-        heads = heads
-            .into_iter()
-            .take(self.max_branches.saturating_sub(1))
-            .collect();
-        if let Some(head) = default {
-            heads.insert(default_branch.to_string(), head);
-        }
         heads
+            .remove(default_branch)
+            .map(|head| BTreeMap::from([(default_branch.to_string(), head)]))
+            .unwrap_or_default()
     }
     fn remote(&self, s: &RepoSession) -> String {
         self.upstream_base
@@ -193,7 +185,7 @@ impl NativePolicyStore {
     }
     async fn remote_heads(&self, s: &RepoSession) -> Result<BTreeMap<String, gitacl_core::Oid>> {
         let remote = self.remote(s);
-        crate::sync::ls_remote_heads(&remote, &self.options(s))
+        crate::sync::ls_remote_heads(&remote, s.tenant.default_branch(), &self.options(s))
             .await
             .map_err(Self::engine_error)
     }

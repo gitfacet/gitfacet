@@ -90,7 +90,7 @@ export default function TeamsPage() {
         </div>
       </section>
 
-      <ClosingCta title="Give each team its folder." text="Connect GitHub, add .permissions, invite your team." />
+      <ClosingCta title="Give each team its folder." text="Connect your repository, add .permissions, invite your team." />
     </>
   );
 }

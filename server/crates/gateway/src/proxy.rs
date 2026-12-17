@@ -22,7 +22,7 @@ use axum::http::{header, HeaderMap, Method, Request, Response, StatusCode};
 use base64::Engine;
 use gitacl_core::BranchSnapshot;
 use gitacl_core::{
-    gitcmd, loggable, parse_git_path, private_dir, AuthenticatedIdentity, Bounded, FacetKey,
+    gitcmd, log_id, parse_git_path, private_dir, AuthenticatedIdentity, Bounded, FacetKey,
     FacetStore, FreshnessDecision, FreshnessRequest, IdentityProvider, NeverServeReason, Oid,
     PolicyStore, ProjectRequest, ProjectionMode, RepoKey, RepoPath, RepoSession, RequestTarget,
     RulesError, TenantError, TenantResolver, Verdict, ViewError,
@@ -76,6 +76,12 @@ pub const TENANTS_UNAVAILABLE: &str = "git-acl: service unavailable";
 /// Refusal of an identity absent from `.org/users.yaml` (or whose name belongs to someone else).
 pub const ACCESS_DENIED: &str =
     "git-acl: access denied: account not authorized for this repository";
+
+/// Process-keyed identifier for filter text that may contain private paths.
+#[allow(dead_code)]
+pub(crate) fn filter_id(filter: &str) -> String {
+    log_id(filter)
+}
 
 /// CLI discovery (RFC 9728): OIDC issuer and OAuth client for `gfct auth login`.
 pub const PROTECTED_RESOURCE_PATH: &str = "/.well-known/oauth-protected-resource";
@@ -674,20 +680,20 @@ where
         .await;
         let identity = match verdict {
             Verdict::Person(id) => id,
-            Verdict::Refused(why) => {
+            Verdict::Refused(_why) => {
                 tracing::info!(
                     provider = self.gw.identity.name(),
-                    "token refused: {}",
-                    loggable(&why, 200)
+                    error_kind = "token_refused",
+                    "token refused"
                 );
                 return unauthorized();
             }
-            Verdict::Unavailable(why) => {
+            Verdict::Unavailable(_why) => {
                 // No WWW-Authenticate: git must not erase the saved token.
                 tracing::error!(
                     provider = self.gw.identity.name(),
-                    "identity unavailable: {}",
-                    loggable(&why, 200)
+                    error_kind = "identity_provider_unavailable",
+                    "identity unavailable"
                 );
                 return text(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -696,7 +702,7 @@ where
             }
         };
         let user = identity.person.clone();
-        tracing::info!(%user, secret_id = identity.secret_id.as_deref().unwrap_or(""), "authenticated request");
+        tracing::info!(user_id = %log_id(&user), "authenticated request");
 
         // 3. Tenant.
         let host = req
@@ -725,14 +731,14 @@ where
                 r
             }
             Err(TenantError::Unknown) => {
-                tracing::info!(%user, repo = %repo_path.as_str(), "unknown repository or access denied");
+                tracing::info!(user_id = %log_id(&user), "unknown repository or access denied");
                 return text(StatusCode::NOT_FOUND, UNKNOWN_REPO);
             }
-            Err(TenantError::Unavailable(why)) => {
+            Err(TenantError::Unavailable(_why)) => {
                 tracing::error!(
                     tenants = self.gw.tenants.name(),
-                    "tenants unavailable: {}",
-                    loggable(&why, 300)
+                    error_kind = "tenant_resolver_unavailable",
+                    "tenants unavailable"
                 );
                 return text(StatusCode::SERVICE_UNAVAILABLE, TENANTS_UNAVAILABLE);
             }
@@ -1172,16 +1178,16 @@ where
         };
         match acl.resolve_person(claimed) {
             Ok(acl::Person::Pending(name)) => {
-                tracing::warn!(user = %name, "pending binding: add this sub to .org/identities.yaml");
+                tracing::warn!(user_id = %log_id(&name), "pending binding: add this sub to .org/identities.yaml");
                 Ok(name)
             }
             Ok(person) => Ok(person.name().to_string()),
             Err(acl::DirectoryError::Unlisted) => {
-                tracing::warn!(user = %identity.person, "access denied: account absent from directory");
+                tracing::warn!(user_id = %log_id(&identity.person), "access denied: account absent from directory");
                 Err(text(StatusCode::FORBIDDEN, ACCESS_DENIED))
             }
             Err(acl::DirectoryError::NameTaken(_)) => {
-                tracing::warn!(user = %identity.person, "access denied: account name already bound");
+                tracing::warn!(user_id = %log_id(&identity.person), "access denied: account name already bound");
                 Err(text(StatusCode::FORBIDDEN, ACCESS_DENIED))
             }
         }
@@ -1247,11 +1253,14 @@ where
     /// run in a single background refresh, which a probe waits for at most
     /// `READY_WAIT` (recent success known) or `READY_WAIT_UNKNOWN` (SEC-15, #81).
     pub(crate) async fn ready(self: &Arc<Self>) -> Response<Body> {
-        let not_ready = |why: &str| {
+        let not_ready = |_why: &str| {
             // The reason is useful to operators, but the public probe body must not disclose
             // which dependency is unavailable. Keep the response status-only and log a fixed
             // reason class instead.
-            tracing::warn!(reason = why, "/ready: service unavailable");
+            tracing::warn!(
+                error_kind = "readiness_unavailable",
+                "/ready: service unavailable"
+            );
             no_store(
                 Response::builder()
                     .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -1411,7 +1420,10 @@ where
                 }
             }
             Err(_) => {
-                tracing::warn!("/ready: tenants unavailable");
+                tracing::warn!(
+                    error_kind = "upstream_probe_unavailable",
+                    "/ready: tenants unavailable"
+                );
                 return failed("tenants unavailable");
             }
         };
@@ -1472,10 +1484,10 @@ where
             _ => {
                 let _ = e;
                 if default_branch {
-                    tracing::error!(tenant = %s.tenant.id, "ALERT rules unavailable");
+                    tracing::error!(error_kind = "rules_unavailable", "ALERT rules unavailable");
                 } else {
                     tracing::error!(
-                        tenant = %s.tenant.id,
+                        error_kind = "rules_unavailable",
                         "ALERT branch rules unavailable"
                     );
                 }
@@ -1493,7 +1505,7 @@ where
     /// Upstream refused a read with the supplied credentials.
     pub(crate) async fn upstream_read_denied(&self, s: &RepoSession, user: &str, code: u16) {
         tracing::error!(
-            %user, tenant = %s.tenant.id, repo = %s.tenant.repo, status = code,
+            user_id = %log_id(user), status = code,
             "ALERT upstream configuration: upstream refused read with service credentials"
         );
         self.gw.tenants.upstream_denied(&s.tenant).await;
@@ -1551,7 +1563,9 @@ where
         let resolved = telemetry::timed(
             Phase::Head,
             async {
-                let snapshot = fetch.await?;
+                let mut snapshot = fetch.await?;
+                let default_branch = s.tenant.default_branch().to_string();
+                snapshot.heads.retain(|branch, _| branch == &default_branch);
                 if snapshot.default_head(s.tenant.default_branch()).is_none() {
                     return Err(RulesError::Unavailable(
                         "upstream default branch is missing".into(),
@@ -1560,9 +1574,9 @@ where
                 let max_branches = self.gw.cfg.max_branches;
                 if snapshot.heads.len() > max_branches {
                     tracing::error!(
-                        tenant = %s.tenant.id,
                         branches = snapshot.heads.len(),
                         branches_limit = max_branches,
+                        error_kind = "branches_ceiling",
                         "ALERT branches ceiling"
                     );
                     return Err(RulesError::Unavailable("branches ceiling".into()));
@@ -1586,11 +1600,7 @@ where
             }
             Err(error) => {
                 if !matches!(error, RulesError::UpstreamDenied(_)) {
-                    tracing::error!(
-                        tenant = %s.tenant.id,
-                        "tip of {} unreadable: {error}",
-                        s.tenant.default_branch()
-                    );
+                    tracing::error!(error_kind = "tip_unreadable", "tip unreadable");
                 }
                 self.readiness.fail(match &error {
                     RulesError::UpstreamDenied(_) => "upstream unavailable",
@@ -1614,8 +1624,12 @@ where
         };
         let mut views = Vec::new();
         let mut listed = 0usize;
-        for (branch, head) in snapshot.heads {
-            match self.ensure_facet_view(s, identity, &branch, &head).await {
+        let default_branch = s.tenant.default_branch();
+        if let Some(head) = snapshot.heads.get(default_branch) {
+            match self
+                .ensure_facet_view(s, identity, default_branch, head)
+                .await
+            {
                 Ok(BranchState::Visible(view)) => {
                     listed += 1;
                     views.push(view);
@@ -1686,7 +1700,10 @@ where
         let acl = match self.gw.policy.rules_at(s, head).await {
             Ok(acl) => acl,
             Err(_e @ RulesError::Invalid { .. }) if !default => {
-                tracing::error!("ALERT branch rules unavailable");
+                tracing::error!(
+                    error_kind = "rules_unavailable",
+                    "ALERT branch rules unavailable"
+                );
                 return Ok(BranchState::Hidden);
             }
             Err(e) => return Err(self.rules_failure_scoped(s, "-", &e, default).await),
@@ -1940,9 +1957,12 @@ where
             Ok(value) => value,
             Err(response) => return response,
         };
-        let mut branch_views = Vec::with_capacity(snapshot.heads.len());
-        for (branch, head) in &snapshot.heads {
-            match self.ensure_facet_view(&s, identity, branch, head).await {
+        let mut branch_views = Vec::with_capacity(1);
+        if let Some(head) = snapshot.heads.get(s.tenant.default_branch()) {
+            match self
+                .ensure_facet_view(&s, identity, s.tenant.default_branch(), head)
+                .await
+            {
                 Ok(BranchState::Visible(view)) => branch_views.push(view),
                 Ok(BranchState::Empty | BranchState::Hidden) => {}
                 Err(response) => return response,
@@ -1969,6 +1989,9 @@ where
             if !announced.is_empty() {
                 let mut restored = None;
                 for entry in announced {
+                    if entry.branch != s.tenant.default_branch() {
+                        continue;
+                    }
                     let Some(arrival) = snapshot.heads.get(&entry.branch) else {
                         continue;
                     };
@@ -2052,7 +2075,7 @@ where
                 }
                 return view_changed();
             }
-            tracing::warn!(%user, "request for unadvertised objects refused");
+            tracing::warn!(user_id = %log_id(user), "request for unadvertised objects refused");
             return text(StatusCode::FORBIDDEN, "git-acl: unadvertised object");
         }
         pairs.sort_by(|a, b| {
@@ -2436,6 +2459,32 @@ fn available_memory_bytes() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Default)]
+    struct StdoutLogCapture(std::sync::Arc<std::sync::Mutex<String>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for StdoutLogCapture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Visitor<'a>(&'a mut String);
+            impl tracing::field::Visit for Visitor<'_> {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push_str(&format!("{}={value:?} ", field.name()));
+                }
+            }
+            let mut output = self.0.lock().unwrap();
+            event.record(&mut Visitor(&mut output));
+            output.push('\n');
+        }
+    }
+
     #[test]
     fn route_parsing() {
         assert_eq!(
@@ -2446,5 +2495,28 @@ mod tests {
             route(&Method::POST, "/git-upload-pack", None),
             Route::Upload
         );
+    }
+
+    #[test]
+    fn stdout_logs_never_leak_sensitive_markers() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        const USER: &str = "canary-user@example.com";
+        const FILTER: &str = "history=secret-folder";
+        let capture = StdoutLogCapture::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(user_id = %log_id(USER), filter_id = %filter_id(FILTER), "authenticated request");
+            tracing::warn!(error_kind = "rules_unavailable", "rules unavailable");
+        });
+        let output = capture.0.lock().unwrap().clone();
+        assert!(output.contains("authenticated request"));
+        assert!(output.contains("rules unavailable"));
+        for marker in [USER, FILTER, "secret-folder"] {
+            assert!(
+                !output.contains(marker),
+                "sensitive marker {marker:?} leaked: {output}"
+            );
+        }
     }
 }

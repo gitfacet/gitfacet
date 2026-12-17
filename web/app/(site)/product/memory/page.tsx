@@ -40,7 +40,7 @@ const loop = [
   {
     n: "03",
     title: "A person promotes the best of it",
-    text: "A useful lesson moves into the knowledge base through a pull request, reviewed like any other page.",
+    text: "A useful lesson moves into the knowledge base through a commit on main, checked by GitFacet before it is accepted.",
   },
 ];
 
@@ -126,7 +126,7 @@ export default function MemoryPage() {
 
       <ClosingCta
         title="Give your agents a memory you can audit."
-        text="Connect a GitHub repository, give each agent a memory folder, and review what they learn as commits."
+        text="Connect a repository from your Git host, give each agent a memory folder, and review what they learn as commits."
       />
     </>
   );

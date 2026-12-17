@@ -62,6 +62,24 @@ async function ownedInstallation(session: OrgSession, rawId: string, store: Stor
   return ws && inst && inst.workspaceId === ws.id && inst.status !== "deleted" ? inst : null;
 }
 
+export async function getOrgInstallationImpact(session: OrgSession | null, rawId: string, store: Store): Promise<ApiResult> {
+  if (!session?.orgId) return err(403, "forbidden");
+  if (!isAdmin(session)) return err(403, "not_admin");
+  const installation = await ownedInstallation(session, rawId, store);
+  if (!installation) return err(404, "not_found");
+  const impact = await store.getInstallationDetachImpact(installation.installationId);
+  if (!impact) return err(404, "not_found");
+  return {
+    status: 200,
+    body: {
+      ...impact,
+      repoCount: impact.repos.length,
+      serviceAccountCount: impact.serviceAccounts.length,
+      secretCount: impact.serviceAccounts.reduce((total, account) => total + account.secrets.length, 0),
+    },
+  };
+}
+
 export type MutationCtx = { session: OrgSession | null; origin: string | null; appUrl: string | undefined; store: Store };
 
 function guard(ctx: MutationCtx): ApiResult | null {

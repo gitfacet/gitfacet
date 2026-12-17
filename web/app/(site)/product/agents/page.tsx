@@ -17,7 +17,7 @@ const reasons = [
   {
     label: "Least privilege",
     title: "Each agent is a named principal.",
-    text: "Grant support-bot the support folder and the shared skills, nothing else. Its clone holds exactly that, history and commit messages included.",
+    text: "Grant support-bot the support folder and the shared skills, nothing else. Its clone holds exactly that, with the history of those folders.",
   },
   {
     label: "Not metered",
@@ -115,7 +115,7 @@ export default function AgentsPage() {
 
       <ClosingCta
         title="Give each agent its facet."
-        text="Connect a GitHub repository, add a .permissions file, and point your agent at its clone."
+        text="Connect a repository from your Git host, add a .permissions file, and point your agent at its clone."
       />
     </>
   );

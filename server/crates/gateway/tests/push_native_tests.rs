@@ -405,22 +405,6 @@ fn seed_fixture_upstream(root: &Path) -> (PathBuf, PathBuf, String, String) {
         &[("public/readme.txt", Some("public v2\n"))],
         "public v2",
     );
-    // Add dev branch where alice also sees `extra/`, giving a distinct filter hash.
-    git(&seed, &["checkout", "-q", "-b", "dev"]);
-    commit_files(
-        &seed,
-        &[
-            (
-                "extra/.permissions",
-                Some(
-                    "version: 2\ninherit: false\ngrants:\n  \"admin\": admin\n  \"alice\": write\n",
-                ),
-            ),
-            ("extra/notes.txt", Some("dev extra\n")),
-        ],
-        "dev extra",
-    );
-    git(&seed, &["checkout", "-q", "main"]);
     git(
         root,
         &[
@@ -616,28 +600,10 @@ async fn native_clone_depth_partial_multi_want_and_triple_barrier() {
         );
     }
 
-    // 5. Multi-want fetch across main and dev (different filter hashes) exercises upload_multi_want
-    // and leaves zero staging directories behind.
-    git(
-        &alice_full,
-        &[
-            "fetch",
-            "-q",
-            "origin",
-            "refs/heads/main:refs/remotes/origin/main",
-            "refs/heads/dev:refs/remotes/origin/dev",
-        ],
-    );
-    let dev_notes = git(
-        &alice_full,
-        &["show", "refs/remotes/origin/dev:extra/notes.txt"],
-    );
-    assert_eq!(dev_notes, "dev extra");
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    let leftover = std::fs::read_dir(root.path().join("state/uploads"))
-        .unwrap()
-        .count();
-    assert_eq!(leftover, 0, "staging uploads dir must be cleaned up");
+    // 5. The gateway advertises and serves only the configured default branch.
+    let advertised = git(root.path(), &["ls-remote", &alice_url]);
+    assert!(advertised.contains("refs/heads/main"));
+    assert!(!advertised.contains("refs/heads/dev"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -861,13 +827,9 @@ async fn native_push_ff_invisible_advance_hidden_subtree_and_revocation_fence() 
         .send()
         .await
         .unwrap();
-    assert_eq!(partial_adv.status(), StatusCode::OK);
-    let partial_body = partial_adv.text().await.unwrap();
-    assert!(!partial_body.contains("refs/heads/main"));
-    assert!(partial_body.contains("refs/heads/dev"));
+    assert_eq!(partial_adv.status(), StatusCode::FORBIDDEN);
 
-    // Re-granting alice on main advances main past the revoked head, automatically clearing the
-    // branch+head fence on main while keeping dev intact.
+    // Re-granting alice on main advances main past the revoked head and clears the fence.
     commit_files(
         &admin_work,
         &[(
@@ -894,9 +856,9 @@ async fn native_push_ff_invisible_advance_hidden_subtree_and_revocation_fence() 
         regranted_body.contains("refs/heads/main"),
         "alice must regain main immediately after re-grant"
     );
-    assert!(regranted_body.contains("refs/heads/dev"));
+    assert!(!regranted_body.contains("refs/heads/dev"));
 
-    // Revoke alice again on both main and dev so alice has no remaining access anywhere.
+    // Revoke alice again on main so alice has no remaining access.
     commit_files(
         &admin_work,
         &[(
@@ -909,35 +871,6 @@ async fn native_push_ff_invisible_advance_hidden_subtree_and_revocation_fence() 
         &admin_work,
         &["push", "-q", "origin", "HEAD:refs/heads/main"],
     );
-
-    // Also revoke alice on dev so alice has no remaining access anywhere in the repository.
-    let admin_dev = root.path().join("admin-dev");
-    git(
-        root.path(),
-        &[
-            "clone",
-            "-q",
-            "-b",
-            "dev",
-            &admin_url,
-            admin_dev.to_str().unwrap(),
-        ],
-    );
-    commit_files(
-        &admin_dev,
-        &[
-            (
-                "public/.permissions",
-                Some("version: 2\ninherit: false\ngrants:\n  \"admin\": admin\n"),
-            ),
-            (
-                "extra/.permissions",
-                Some("version: 2\ninherit: false\ngrants:\n  \"admin\": admin\n"),
-            ),
-        ],
-        "revoke alice on dev",
-    );
-    git(&admin_dev, &["push", "-q", "origin", "HEAD:refs/heads/dev"]);
 
     let denied_resp = reqwest::Client::new()
         .get(format!(

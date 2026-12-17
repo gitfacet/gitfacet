@@ -53,15 +53,16 @@ grep -q "migration applied: 0002_github_installations" "$TMP/run1.log" || fail "
 grep -q "migration applied: 0003_service_accounts" "$TMP/run1.log" || fail "0003 not applied"
 grep -q "migration applied: 0004_client_credentials" "$TMP/run1.log" || fail "0004 not applied"
 grep -q "migration applied: 0005_better_auth" "$TMP/run1.log" || fail "0005 not applied"
+grep -q "migration applied: 0006_workspace_enrollments" "$TMP/run1.log" || fail "0006 not applied"
 
 echo "== 2nd pass (nothing to apply)"
 node db/migrate.mjs | tee "$TMP/run2.log"
 grep -q "migration applied" "$TMP/run2.log" && fail "second pass applied something"
 grep -q "database up to date" "$TMP/run2.log" || fail "second pass did not report database up to date"
-[ "$(psql_q 'SELECT count(*) FROM schema_migrations')" = "5" ] || fail "schema_migrations must contain 5 rows"
+[ "$(psql_q 'SELECT count(*) FROM schema_migrations')" = "6" ] || fail "schema_migrations must contain 6 rows"
 
 echo "== Schema"
-for t in github_installations github_webhook_deliveries workspace_service_accounts workspace_service_account_secrets schema_migrations user session organization member invitation jwks oauthClient; do
+for t in github_installations github_webhook_deliveries workspace_service_accounts workspace_service_account_secrets schema_migrations user session organization member invitation jwks oauthClient workspace_enrollments; do
   [ "$(psql_q "SELECT to_regclass('public.\"$t\"') IS NOT NULL")" = "t" ] || fail "table $t missing"
 done
 for c in github_repo_id default_branch private enabled updated_at; do

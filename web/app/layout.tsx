@@ -11,7 +11,7 @@ const geistMono = Geist_Mono({ subsets: ["latin"], variable: "--font-mono" });
 
 export const metadata: Metadata = {
   title: "GitFacet",
-  description: "GitHub repositories filtered by permissions, for your whole team",
+  description: "Git repositories filtered by permissions, for your whole team",
 };
 
 // Follows the system theme (shadcn uses the .dark class).

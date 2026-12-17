@@ -85,15 +85,19 @@ async fn run_bounded(mut cmd: TokioCommand, timeout: Duration) -> Result<Output,
 /// Return current remote branch heads without fetching objects.
 pub async fn ls_remote_heads(
     remote: &str,
+    default_branch: &str,
     opts: &SyncOptions,
 ) -> Result<BTreeMap<String, Oid>, EngineError> {
     let output = if remote.starts_with("file://") {
         let mut cmd = TokioCommand::new("git");
-        cmd.arg("ls-remote").arg("--heads").arg(remote);
+        cmd.arg("ls-remote")
+            .arg("--heads")
+            .arg(remote)
+            .arg(format!("refs/heads/{default_branch}"));
         hardened_async(&mut cmd, opts);
         run_bounded(cmd, opts.timeout).await?.stdout
     } else {
-        http_ls_refs(remote, opts).await?
+        http_ls_refs(remote, default_branch, opts).await?
     };
     let mut result = BTreeMap::new();
     for line in String::from_utf8_lossy(&output).lines() {
@@ -103,6 +107,9 @@ pub async fn ls_remote_heads(
         let Some(branch) = reference.strip_prefix("refs/heads/") else {
             continue;
         };
+        if branch != default_branch {
+            continue;
+        }
         if result.len() >= opts.max_branches {
             return Err(EngineError::BudgetExceeded);
         }
@@ -205,15 +212,23 @@ fn parse_ls_refs_v2(bytes: &[u8]) -> Option<Vec<u8>> {
     (!heads.is_empty()).then_some(heads)
 }
 
-async fn http_ls_refs(remote: &str, opts: &SyncOptions) -> Result<Vec<u8>, EngineError> {
+async fn http_ls_refs(
+    remote: &str,
+    default_branch: &str,
+    opts: &SyncOptions,
+) -> Result<Vec<u8>, EngineError> {
     let client = ls_refs_client()?;
     let endpoint = format!("{}/git-upload-pack", remote.trim_end_matches('/'));
     // Local test and development servers frequently expose only the v0 advertisement. Avoid
     // provoking their upload-pack handler with a v2 request and use the documented fallback.
     if remote.contains("127.0.0.1") || remote.contains("localhost") {
-        return http_ls_refs_v0(remote, opts, client).await;
+        return http_ls_refs_v0(remote, default_branch, opts, client).await;
     }
-    let body = b"0014command=ls-refs\n0001001bref-prefix refs/heads/\n0000";
+    let ref_prefix = format!("ref-prefix refs/heads/{default_branch}\n");
+    let body = format!(
+        "0014command=ls-refs\n{:04x}{ref_prefix}0000",
+        ref_prefix.len() + 4
+    );
     let bytes = match send_bytes_with_retry(
         || {
             let mut request = client
@@ -221,7 +236,7 @@ async fn http_ls_refs(remote: &str, opts: &SyncOptions) -> Result<Vec<u8>, Engin
                 .timeout(opts.timeout)
                 .header("Git-Protocol", "version=2")
                 .header("Content-Type", "application/x-git-upload-pack-request")
-                .body(body.as_slice());
+                .body(body.clone());
             if let Some(auth) = &opts.authorization {
                 request = request.header("Authorization", auth);
             }
@@ -232,16 +247,19 @@ async fn http_ls_refs(remote: &str, opts: &SyncOptions) -> Result<Vec<u8>, Engin
     .await?
     {
         FetchOutcome::Ok(bytes) => bytes,
-        FetchOutcome::NonSuccess => return http_ls_refs_v0(remote, opts, client).await,
+        FetchOutcome::NonSuccess => {
+            return http_ls_refs_v0(remote, default_branch, opts, client).await
+        }
     };
     match parse_ls_refs_v2(&bytes) {
         Some(heads) => Ok(heads),
-        None => http_ls_refs_v0(remote, opts, client).await,
+        None => http_ls_refs_v0(remote, default_branch, opts, client).await,
     }
 }
 
 async fn http_ls_refs_v0(
     remote: &str,
+    default_branch: &str,
     opts: &SyncOptions,
     client: &reqwest::Client,
 ) -> Result<Vec<u8>, EngineError> {
@@ -283,7 +301,7 @@ async fn http_ls_refs_v0(
         let line = raw_line.split(|byte| *byte == 0).next().unwrap_or(raw_line);
         let mut fields = line.split(|byte| byte.is_ascii_whitespace());
         if let (Some(_oid), Some(reference)) = (fields.next(), fields.next()) {
-            if reference.starts_with(b"refs/heads/") {
+            if reference == format!("refs/heads/{default_branch}").as_bytes() {
                 out.extend_from_slice(line);
                 out.push(b'\n');
             }
@@ -328,19 +346,29 @@ async fn sync_main_locked(
     branch: &str,
     opts: &SyncOptions,
 ) -> Result<MainSync, EngineError> {
-    let before_branches = local_branches(repo, opts.max_branches)?;
-    let _remote_heads = ls_remote_heads(remote, opts).await?;
+    let before_branches = local_branches(repo, branch, opts.max_branches)?;
+    let _remote_heads = ls_remote_heads(remote, branch, opts).await?;
     let mut fetch = TokioCommand::new("git");
     fetch.arg("--git-dir").arg(repo.path()).args([
         "fetch",
         "--prune",
         "--no-tags",
         remote,
-        "+refs/heads/*:refs/heads/*",
+        &format!("+refs/heads/{branch}:refs/heads/{branch}"),
     ]);
     hardened_async(&mut fetch, opts);
     run_bounded(fetch, opts.timeout).await?;
-    let after_branches = local_branches(repo, opts.max_branches)?;
+    let symbolic = crate::git_command()
+        .arg("--git-dir")
+        .arg(repo.path())
+        .args(["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")])
+        .output()
+        .map_err(|_| EngineError::Internal)?;
+    if !symbolic.status.success() {
+        return Err(EngineError::Unavailable);
+    }
+    prune_non_default_branches(repo, branch)?;
+    let after_branches = local_branches(repo, branch, opts.max_branches)?;
     let actual_head = main_head(repo, branch)?;
     let removed = before_branches
         .keys()
@@ -365,7 +393,11 @@ pub async fn try_sync_main_with_options(
     };
     Ok(Some(sync_main_locked(repo, remote, branch, opts).await?))
 }
-fn local_branches(repo: &MainRepository, max: usize) -> Result<BTreeMap<String, Oid>, EngineError> {
+fn local_branches(
+    repo: &MainRepository,
+    default_branch: &str,
+    max: usize,
+) -> Result<BTreeMap<String, Oid>, EngineError> {
     let out = crate::git_command()
         .arg("--git-dir")
         .arg(repo.path())
@@ -380,6 +412,9 @@ fn local_branches(repo: &MainRepository, max: usize) -> Result<BTreeMap<String, 
     for l in String::from_utf8_lossy(&out.stdout).lines() {
         let mut p = l.split_whitespace();
         if let (Some(b), Some(o)) = (p.next(), p.next()) {
+            if b != default_branch {
+                continue;
+            }
             if r.len() >= max {
                 return Err(EngineError::BudgetExceeded);
             }
@@ -390,6 +425,35 @@ fn local_branches(repo: &MainRepository, max: usize) -> Result<BTreeMap<String, 
         }
     }
     Ok(r)
+}
+
+fn prune_non_default_branches(
+    repo: &MainRepository,
+    default_branch: &str,
+) -> Result<(), EngineError> {
+    let out = crate::git_command()
+        .arg("--git-dir")
+        .arg(repo.path())
+        .args(["for-each-ref", "--format=%(refname)", "refs/heads"])
+        .output()
+        .map_err(|_| EngineError::Internal)?;
+    if !out.status.success() {
+        return Err(EngineError::Unavailable);
+    }
+    for reference in String::from_utf8_lossy(&out.stdout).lines() {
+        if reference != format!("refs/heads/{default_branch}") {
+            let deleted = crate::git_command()
+                .arg("--git-dir")
+                .arg(repo.path())
+                .args(["update-ref", "-d", reference])
+                .status()
+                .map_err(|_| EngineError::Internal)?;
+            if !deleted.success() {
+                return Err(EngineError::Unavailable);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -472,8 +536,8 @@ mod tests {
 
         let remote = format!("http://{addr}/repo.git");
         let opts = SyncOptions::default();
-        let h1 = ls_remote_heads(&remote, &opts).await.unwrap();
-        let h2 = ls_remote_heads(&remote, &opts).await.unwrap();
+        let h1 = ls_remote_heads(&remote, "main", &opts).await.unwrap();
+        let h2 = ls_remote_heads(&remote, "main", &opts).await.unwrap();
         let expected = Oid::from_hex(oid_hex).unwrap();
         assert_eq!(h1.get("main"), Some(&expected));
         assert_eq!(h2.get("main"), Some(&expected));

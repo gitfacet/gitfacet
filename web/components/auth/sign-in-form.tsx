@@ -10,6 +10,8 @@ import { SignedInNotice } from "@/components/auth/signed-in-notice";
 import { authClient } from "@/lib/auth-client";
 import type { SocialProviders } from "@/lib/social-providers";
 import { authMessage, safeRedirect } from "@/lib/auth-redirect";
+import { isInvitationRedirect } from "@/lib/request-access";
+import { INVITE_ONLY_CODE, INVITE_ONLY_MESSAGE } from "@/lib/enrollment";
 
 type Step = "password" | "code-email" | "code";
 
@@ -35,7 +37,13 @@ export function SignInForm({ providers }: { providers: SocialProviders }) {
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState<null | "password" | "google" | "github" | "send" | "code">(null);
-  const [error, setError] = useState<string | null>(null);
+  // A Google or GitHub sign-in refused by the server comes back here with ?error=<code>.
+  const [error, setError] = useState<string | null>(() => {
+    const code = params.get("error");
+    if (!code) return null;
+    // Never echo error_description: anyone can put text in a link.
+    return code === INVITE_ONLY_CODE ? INVITE_ONLY_MESSAGE : "Sign-in failed. Please try again.";
+  });
   const [notice, setNotice] = useState<string | null>(null);
   const [finishing, setFinishing] = useState(false);
 
@@ -57,7 +65,9 @@ export function SignInForm({ providers }: { providers: SocialProviders }) {
     follow(data, target);
   };
 
-  const signUpHref = params.get("redirect_url") ? `/sign-up?redirect_url=${encodeURIComponent(params.get("redirect_url")!)}` : "/sign-up";
+  // Invite-only beta: account creation is offered only to people following an invitation link.
+  const invited = isInvitationRedirect(params.get("redirect_url"));
+  const signUpHref = invited ? `/sign-up?redirect_url=${encodeURIComponent(params.get("redirect_url")!)}` : "/request-access";
 
   if (session && !finishing && !oauth) return <SignedInNotice target={target} />;
 
@@ -105,9 +115,9 @@ export function SignInForm({ providers }: { providers: SocialProviders }) {
       subtitle="Welcome back. Sign in to reach your team's repositories."
       footer={
         <>
-          New to GitFacet?{" "}
+          {invited ? "New to GitFacet?" : "No access yet?"}{" "}
           <Link href={signUpHref} className="font-medium text-foreground underline-offset-4 hover:underline">
-            Create an account
+            {invited ? "Create an account" : "Request access"}
           </Link>
         </>
       }

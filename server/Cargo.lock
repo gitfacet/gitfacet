@@ -825,6 +825,7 @@ version = "0.1.0"
 dependencies = [
  "acl",
  "anyhow",
+ "ring",
  "serde_json",
  "tokio",
  "tracing",

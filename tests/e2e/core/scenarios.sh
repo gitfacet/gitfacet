@@ -9,6 +9,19 @@ NOT_ALLOWED="unauthorized: write not allowed on this path"
 NO_ADMIN="the root .permissions must grant admin to at least one person (the repository admins)"
 NO_INHERIT="inherit is required: write inherit: true or inherit: false"
 NO_LOCAL_ADMIN="inherit: false needs at least one admin in this file: repository admins don't see inside"
+MAIN_ONLY_HINT="only refs/heads/main is accepted; rebase locally onto main and push main (for example, git rebase main && git push origin HEAD:main)"
+
+# Same refusal assertions as refused, while allowing a directly seeded non-default upstream ref
+# to remain until the caller checks its unchanged OID and removes it.
+refused_branch() {
+  local label="$1" want="$2"; shift 2
+  expect_rcfail "$label"
+  expect_out "$label" "remote: git-acl: denied: $want"
+  local n
+  for n in "$@"; do expect_no_out "$label" "$n"; done
+  if [ "$(up_head)" = "$BASE" ]; then ok; else ko "$label: upstream HEAD changed"; fi
+  trees_unchanged
+}
 
 # ---------------------------------------------------------------------------
 # Block 0 — Authentication and reads.
@@ -95,14 +108,20 @@ sc_L11() {
 }
 sc_L12() {
   up_git branch draft main; up_git tag v1 main
-  local u lines
+  local u lines draft_oid
+  draft_oid="$(up_git rev-parse refs/heads/draft | tr -d '\r')"
   for u in antoine bob; do
     g "$u" ls-remote "$URL"; expect_rc0 "ls-remote $u"
     lines="$(printf '%s\n' "$OUT" | awk '{print $2}' | sort | tr '\n' ' ')"
-    if [ "$lines" = "HEAD refs/heads/draft refs/heads/main " ]; then ok; else ko "$u: advertised refs" "$OUT"; fi
+    if [ "$lines" = "HEAD refs/heads/main " ]; then ok; else ko "$u: advertised refs" "$OUT"; fi
+    expect_no_out "$u advertisement" refs/heads/draft
+    expect_no_out "$u advertisement" refs/tags/v1
   done
   clone bob b
-  gi bob b fetch origin draft; expect_rc0 "fetch draft branch"
+  gi bob b fetch origin draft; expect_rcfail "fetch draft branch"
+  gi bob b fetch origin "$draft_oid"; expect_rcfail "fetch draft commit"
+  up_git update-ref -d refs/heads/draft; up_git tag -d v1 >/dev/null
+  only_main
 }
 sc_L13() {
   local p code
@@ -384,98 +403,58 @@ sc_M14() {
 }
 
 # ---------------------------------------------------------------------------
-# Block M2 — Branch-local upload-pack behavior.
+# Block M2 — Main-only upload-pack behavior.
 # ---------------------------------------------------------------------------
 sc_M15() {
-  up_git branch zeta main; up_git branch alpha main
-  local lines
+  up_git branch alpha main; up_git branch zeta main; up_git branch secret main
+  up_git branch feat/hidden main; up_git tag v1 main
+  local lines alpha_oid secret_oid
+  alpha_oid="$(up_git rev-parse refs/heads/alpha | tr -d '\r')"
+  secret_oid="$(up_git rev-parse refs/heads/secret | tr -d '\r')"
   g bob ls-remote "$URL"; expect_rc0 "M15 bob advertisement"
   lines="$(printf '%s\n' "$OUT" | awk '{print $2}' | sort | tr '\n' ' ')"
-  if [ "$lines" = "HEAD refs/heads/alpha refs/heads/main refs/heads/zeta " ]; then
-    ok
-  else
-    ko "M15 sorted visible branches" "$OUT"
-  fi
-  if printf '%s' "$OUT" | grep -q 'refs/tags'; then
-    ko "M15 no tags" "$OUT"
-  else
-    ok
-  fi
+  if [ "$lines" = "HEAD refs/heads/main " ]; then ok; else ko "M15 main-only advertisement" "$OUT"; fi
+  expect_no_out "M15 no alpha" refs/heads/alpha
+  expect_no_out "M15 no zeta" refs/heads/zeta
+  expect_no_out "M15 no secret" refs/heads/secret
+  expect_no_out "M15 no feat branch" refs/heads/feat/hidden
+  expect_no_out "M15 no tag" refs/tags/v1
+  clone bob b
+  gi bob b fetch origin alpha; expect_rcfail "M15 fetch alpha refused"
+  gi bob b fetch origin "$alpha_oid"; expect_rcfail "M15 fetch alpha commit refused"
+  gi bob b fetch origin secret; expect_rcfail "M15 fetch secret refused"
+  gi bob b fetch origin "$secret_oid"; expect_rcfail "M15 fetch secret commit refused"
+  up_git update-ref -d refs/heads/alpha; up_git update-ref -d refs/heads/zeta
+  up_git update-ref -d refs/heads/secret; up_git update-ref -d refs/heads/feat/hidden
+  up_git tag -d v1 >/dev/null
+  only_main
 }
 
 sc_M16() {
-  up_exec sh -c 'set -e; rm -rf /tmp/m2-secret; git clone -q /srv/private/depot.git /tmp/m2-secret; cd /tmp/m2-secret; git checkout -q -b secret; printf "version: 3\nidentities:\n  alice:\n    sub: user_alice\n  carole:\n    sub: user_carole\n  claire:\n    sub: user_claire\n  etienne:\n    sub: user_etienne\n  antoine:\n    sub: user_antoine\n" > .org/identities.yaml; printf "version: 1\nmembers:\n  - alice\n" > .org/groups/dev.yaml; git add .org; git -c user.name=setup -c user.email=setup@example.test commit -q -m "m2 hidden branch"; git push -q origin HEAD:secret; rm -rf /tmp/m2-secret'
-  local hidden
-  hidden="$(up_git rev-parse secret | tr -d '\r')"
-  g bob ls-remote "$URL"; expect_rc0 "M16 bob advertisement"
-  if printf '%s' "$OUT" | grep -q 'refs/heads/secret'; then
-    ko "M16 hidden branch name absent" "$OUT"
-  else
-    ok
-  fi
-  if printf '%s' "$OUT" | grep -q "$hidden"; then
-    ko "M16 hidden branch oid absent" "$OUT"
-  else
-    ok
-  fi
-  clone bob b
-  gi bob b fetch origin "$hidden"; expect_rcfail "M16 hidden branch object refused"
-  check "M16 object refusal" out_has "unadvertised"
+  up_git branch feat/alpha main; up_git branch feat/zeta main
+  local lines
+  g antoine ls-remote "$URL"; expect_rc0 "M16 admin advertisement"
+  lines="$(printf '%s\n' "$OUT" | awk '{print $2}' | sort | tr '\n' ' ')"
+  if [ "$lines" = "HEAD refs/heads/main " ]; then ok; else ko "M16 feature branches hidden" "$OUT"; fi
+  clone antoine a
+  gi antoine a fetch origin feat/alpha; expect_rcfail "M16 fetch feature branch refused"
+  gi antoine a fetch origin feat/zeta; expect_rcfail "M16 fetch second feature branch refused"
+  up_git update-ref -d refs/heads/feat/alpha; up_git update-ref -d refs/heads/feat/zeta
+  only_main
 }
 
 sc_M17() {
-  up_exec sh -c 'set -e
-    rm -rf /tmp/m2-branches
-    git clone -q /srv/private/depot.git /tmp/m2-branches
-    cd /tmp/m2-branches
-    git config user.name setup
-    git config user.email setup@example.test
-    git checkout -q -b feat/closed
-    mkdir -p branch-public branch-secret
-    printf "version: 2\\ninherit: false\\ngrants:\\n  bob: admin\\n" > branch-public/.permissions
-    printf "branch public\\n" > branch-public/allowed.md
-    printf "version: 2\\ninherit: false\\ngrants:\\n  alice: admin\\n" > branch-secret/.permissions
-    printf "branch secret\\n" > branch-secret/forbidden.md
-    git add -A
-    git commit -q -m "M17 filtered branch"
-    git push -q origin HEAD:feat/closed
-    git checkout -q main
-    git checkout -q -b feat/broken
-    printf "version: 2\\ngrants: [\\n  broken\\n" > rh/.permissions
-    git add rh/.permissions
-    git commit -q -m "M17 broken branch"
-    git push -q origin HEAD:feat/broken
-    rm -rf /tmp/m2-branches'
-  g bob ls-remote "$URL"; expect_rc0 "M17 bob advertisement"
-  if printf '%s' "$OUT" | grep -q 'refs/heads/feat/closed'; then
-    ok
-  else
-    ko "M17 independent-view branch visible" "$OUT"
-  fi
-  if printf '%s' "$OUT" | grep -q 'refs/heads/feat/broken'; then
-    ko "M17 broken branch omitted" "$OUT"
-  else
-    ok
-  fi
-  clone bob b
-  gi bob b fetch origin feat/closed; expect_rc0 "M17 independent branch fetch"
-  local branch_files
-  branch_files="$(git -C "$(D b)" ls-tree -r --name-only FETCH_HEAD)"
-  if printf '%s' "$branch_files" | grep -q '^branch-public/allowed.md$'; then
-    ok
-  else
-    ko "M17 allowed branch file visible" "$branch_files"
-  fi
-  if printf '%s' "$branch_files" | grep -q '^branch-secret/forbidden.md$'; then
-    ko "M17 forbidden branch file leaked" "$branch_files"
-  else
-    ok
-  fi
-  local code
-  code="$(curl -s -o /dev/null -w '%{http_code}' "$GW/ready")"
-  if [ "$code" = 200 ]; then ok; else ko "M17 /ready: expected 200, got $code"; fi
-  up_git update-ref -d refs/heads/feat/closed
-  up_git update-ref -d refs/heads/feat/broken
+  up_git branch alpha main; up_git branch zeta main; up_git tag v1 main
+  local before refs
+  before="$(up_refs)"
+  g bob ls-remote "$URL" refs/heads/alpha refs/heads/zeta refs/tags/v1
+  expect_rc0 "M17 explicit non-default refs"
+  expect_no_out "M17 alpha absent" refs/heads/alpha
+  expect_no_out "M17 zeta absent" refs/heads/zeta
+  expect_no_out "M17 tag absent" refs/tags/v1
+  refs="$(up_refs)"
+  check "M17 upstream refs unchanged" test "$refs" = "$before"
+  up_git update-ref -d refs/heads/alpha; up_git update-ref -d refs/heads/zeta; up_git tag -d v1 >/dev/null
   only_main
 }
 
@@ -484,228 +463,122 @@ sc_M18() {
   parent="$BASE"
   clone bob b
   gi bob b fetch origin "$parent"; expect_rcfail "M18 ancestor refused"
-  check "M18 ancestor refusal" out_has "unadvertised"
+  expect_out "M18 ancestor refusal" "unadvertised"
+  only_main
 }
 
 sc_M19() {
   clone bob b
   up_change "M19 main commit" "printf 'main M19\\n' > m19-main.md"
-  up_exec sh -c 'set -e
-    rm -rf /tmp/m2-multi
-    git clone -q /srv/private/depot.git /tmp/m2-multi
-    cd /tmp/m2-multi
-    git config user.name setup
-    git config user.email setup@example.test
-    git checkout -q -b feat/multi
-    printf "feature M19\\n" > m19-feature.md
-    git add m19-feature.md
-    git commit -q -m "M19 feature commit"
-    git push -q origin HEAD:feat/multi
-    rm -rf /tmp/m2-multi'
-  gi bob b fetch origin main feat/multi; expect_rc0 "M19 multi-branch fetch"
-  check "M19 main commit present" git -C "$(D b)" cat-file -e refs/remotes/origin/main:m19-main.md
-  check "M19 feature commit present" git -C "$(D b)" cat-file -e refs/remotes/origin/feat/multi:m19-feature.md
-  check "M19 upload staging cleaned" test -z "$(find "$WORK/state-main/uploads" -mindepth 1 -maxdepth 1 -type d -print)"
-  up_git update-ref -d refs/heads/feat/multi
+  gi bob b fetch origin main; expect_rc0 "M19 main fetch"
+  check "M19 main commit present" git -C "$(D b)" cat-file -e FETCH_HEAD:m19-main.md
   only_main
 }
 
 # ---------------------------------------------------------------------------
-# Block M3 — receive-pack branch updates, creation, deletion, and guarded rewrites.
+# Block M3 — Main-only receive-pack branch updates, creation, deletion, and rewrites.
 # ---------------------------------------------------------------------------
 sc_M20() {
   up_git branch feat/m3-update main
-  clone bob b
-  gi bob b fetch -q origin feat/m3-update
-  git -C "$(D b)" checkout -q -B feat/m3-update FETCH_HEAD
-  put b dev/m3-update.md "feature update"; commit b "M3 ordinary update"
+  clone bob b; put b dev/m3-update.md "feature update"; commit b "M20 ordinary update"
   push bob b origin HEAD:refs/heads/feat/m3-update
-  expect_rc0 "M20 ordinary feature update"
-  check "M20 feature file upstream" up_git show refs/heads/feat/m3-update:dev/m3-update.md
+  refused_branch "M20 non-default update" "refs/heads/feat/m3-update: branch: $MAIN_ONLY_HINT" dev/m3-update.md
+  check "M20 existing branch unchanged" test "$(up_git rev-parse refs/heads/feat/m3-update)" = "$BASE"
   up_git update-ref -d refs/heads/feat/m3-update
   only_main
 }
 
 sc_M21() {
-  clone bob b
-  git -C "$(D b)" checkout -q -b m3-create
-  put b dev/m3-create.md "created branch"; commit b "M3 branch creation"
+  clone bob b; put b dev/m3-create.md "created branch"; commit b "M21 branch creation"
   push bob b origin HEAD:refs/heads/feat/m3-create
-  expect_rc0 "M21 branch creation"
-  check "M21 created branch" up_git show refs/heads/feat/m3-create:dev/m3-create.md
-  up_git update-ref -d refs/heads/feat/m3-create
-  only_main
+  refused "M21 non-default creation" "refs/heads/feat/m3-create: branch: $MAIN_ONLY_HINT" dev/m3-create.md
+  if up_git show refs/heads/feat/m3-create >/dev/null 2>&1; then ko "M21 branch was created"; else ok; fi
 }
 
 sc_M22() {
   up_git branch feat/m3-delete main
   clone bob b; push bob b origin :refs/heads/main
-  expect_rcfail "M22 default deletion"; expect_out "M22 default deletion" "the default branch cannot be deleted"
+  refused_branch "M22 main deletion" "refs/heads/main: branch: $MAIN_ONLY_HINT"
   clone antoine a; push antoine a origin :refs/heads/feat/m3-delete
-  expect_rc0 "M22 repository admin feature deletion"
-  local deleted_refs; deleted_refs="$(up_refs)"
-  if printf '%s\n' "$deleted_refs" | grep -Fxq 'refs/heads/feat/m3-delete'; then
-    ko "M22 feature deleted" "$deleted_refs"
-  else
-    ok
-  fi
+  refused_branch "M22 non-default deletion" "refs/heads/feat/m3-delete: branch: $MAIN_ONLY_HINT"
+  check "M22 non-default branch unchanged" test "$(up_git rev-parse refs/heads/feat/m3-delete)" = "$BASE"
+  up_git update-ref -d refs/heads/feat/m3-delete
   only_main
 }
 
 sc_M23() {
-  up_git branch feat/m3-force main
-  clone bob b
-  gi bob b fetch -q origin feat/m3-force
-  git -C "$(D b)" checkout -q -B feat/m3-force FETCH_HEAD
-  put b dev/m3-force.md "one"; commit b "M3 force base"
-  push bob b origin HEAD:refs/heads/feat/m3-force
-  expect_rc0 "M23 feature base"
-  git -C "$(D b)" commit --amend -q -m "M3 force rewrite"
-  push bob b --force origin HEAD:refs/heads/feat/m3-force
-  expect_rcfail "M23 non-admin force"
-  expect_out "M23 non-admin force" "refs/heads/feat/m3-force: fast-forward"
-  up_git update-ref -d refs/heads/feat/m3-force
-  only_main
+  clone bob b; put b dev/m3-force.md "one"; commit b "M23 force base"
+  push bob b; accepted "M23 main base" bob b 1 dev/m3-force.md
+  git -C "$(D b)" commit --amend -q -m "M23 force rewrite"
+  push bob b --force origin HEAD:main
+  refused "M23 main force-push" "refs/heads/main: fast-forward: run git pull --rebase and push again"
 }
 
 sc_M24() {
-  up_git branch feat/m3-a main; up_git branch feat/m3-b main
-  clone bob ba; gi bob ba fetch -q origin feat/m3-a
-  git -C "$(D ba)" checkout -q -B feat/m3-a FETCH_HEAD
-  put ba dev/m3-a.md "a"; commit ba "M3 branch a"
-  push bob ba origin HEAD:refs/heads/feat/m3-a; expect_rc0 "M24 branch a"
-  clone bob bb; gi bob bb fetch -q origin feat/m3-b
-  git -C "$(D bb)" checkout -q -B feat/m3-b FETCH_HEAD
-  put bb dev/m3-b.md "b"; commit bb "M3 branch b"
-  push bob bb origin HEAD:refs/heads/feat/m3-b; expect_rc0 "M24 branch b"
-  check "M24 branch a independent" up_git show refs/heads/feat/m3-a:dev/m3-a.md
-  check "M24 branch b independent" up_git show refs/heads/feat/m3-b:dev/m3-b.md
-  up_git update-ref -d refs/heads/feat/m3-a; up_git update-ref -d refs/heads/feat/m3-b
+  clone bob b; clone alice a
+  put a dev/m3-stale.md "alice"; commit a "M24 alice"
+  push alice a; accepted "M24 first main push" alice a 1 dev/m3-stale.md
+  put b dev/m3-stale-bob.md "bob"; commit b "M24 stale bob"
+  push bob b
+  expect_rcfail "M24 non-fast-forward main"
+  if out_has "fast-forward" || out_has "fetch first"; then ok; else ko "M24 expected fast-forward refusal" "$OUT"; fi
+  check "M24 upstream remains alice" up_has dev/m3-stale.md
   only_main
 }
 
 sc_M25() {
-  clone bob b; put b dev/m3-multi.md "multi"; commit b "M3 multi-ref"
+  clone bob b; put b dev/m3-multi.md "multi"; commit b "M25 multi-ref"
   push bob b origin HEAD:refs/heads/feat/m3-one HEAD:refs/heads/feat/m3-two
-  expect_rcfail "M25 multi-ref push"
-  expect_out "M25 multi-ref push" "only one branch command per push is accepted"
-  local refs; refs="$(up_refs)"
-  if printf '%s\n' "$refs" | grep -Fxq 'refs/heads/feat/m3-one'; then
-    ko "M25 no first ref" "$refs"
-  else
-    ok
-  fi
-  if printf '%s\n' "$refs" | grep -Fxq 'refs/heads/feat/m3-two'; then
-    ko "M25 no second ref" "$refs"
-  else
-    ok
-  fi
-  only_main
+  refused "M25 multi-ref push" "refs/heads/feat/m3-one: branch: $MAIN_ONLY_HINT" dev/m3-multi.md
+  if up_git show refs/heads/feat/m3-one >/dev/null 2>&1; then ko "M25 first ref was created"; else ok; fi
+  if up_git show refs/heads/feat/m3-two >/dev/null 2>&1; then ko "M25 second ref was created"; else ok; fi
 }
 
 sc_M26() {
   up_git branch feat/m3-admin main
-  clone antoine a; gi antoine a fetch -q origin feat/m3-admin
-  git -C "$(D a)" checkout -q -B feat/m3-admin FETCH_HEAD
-  put a dev/m3-admin.md "one"; commit a "M3 admin base"
-  push antoine a origin HEAD:refs/heads/feat/m3-admin; expect_rc0 "M26 admin base"
-  git -C "$(D a)" commit --amend -q -m "M3 admin rewrite"
-  push antoine a --force origin HEAD:refs/heads/feat/m3-admin
-  # Since ADR-019 a repository admin doesn't see closed folders that don't grant them: their view
-  # is filtered, and a rewrite needs a view of the whole tree.
-  expect_rcfail "M26 admin rewrite from a filtered view"
-  expect_out "M26 admin rewrite from a filtered view" "refs/heads/feat/m3-admin: fast-forward: rewriting history needs a view of the whole repository"
-  check "M26 branch unchanged" test "$(up_git rev-parse refs/heads/feat/m3-admin)" != "$(git -C "$(D a)" rev-parse HEAD)"
+  clone antoine a; put a dev/m3-admin.md "admin"; commit a "M26 admin update"
+  push antoine a origin HEAD:refs/heads/feat/m3-admin
+  refused_branch "M26 admin non-default update" "refs/heads/feat/m3-admin: branch: $MAIN_ONLY_HINT" dev/m3-admin.md
+  check "M26 admin branch unchanged" test "$(up_git rev-parse refs/heads/feat/m3-admin)" = "$BASE"
   up_git update-ref -d refs/heads/feat/m3-admin
   only_main
 }
 
 sc_M27() {
-  reset_depot sans-all
-  clone bob b
-  local upstream_main; upstream_main="$BASE"
-  local source; source="$(git -C "$(D b)" rev-parse HEAD)"
-  push bob b origin "$source:refs/heads/feat/m3-zero"
-  expect_rc0 "M27 zero-commit writer"
-  check "M27 zero-commit tip" test "$(up_git rev-parse refs/heads/feat/m3-zero)" = "$upstream_main"
-  clone julien j
-  local reader; reader="$(git -C "$(D j)" rev-parse HEAD)"
-  push julien j origin "$reader:refs/heads/feat/m3-zero-reader"
-  expect_rcfail "M27 zero-commit reader"
-  expect_out "M27 zero-commit reader" "refs/heads/feat/m3-zero-reader: unauthorized"
-  up_exec sh -c 'set -e
-    rm -rf /tmp/m3-hidden-collision
-    git clone -q /srv/private/depot.git /tmp/m3-hidden-collision
-    cd /tmp/m3-hidden-collision
-    git checkout -q -b feat/m3-hidden-collision
-    rm -rf .org/groups
-    printf "version: 2\\ninherit: false\\ngrants:\\n  bob: write\\n" > .permissions
-    git add -A
-    git -c user.name=setup -c user.email=setup@example.test commit -q -m "M27 hidden collision"
-    git push -q origin HEAD:refs/heads/feat/m3-hidden-collision
-    rm -rf /tmp/m3-hidden-collision'
-  local hidden; hidden="$(up_git rev-parse refs/heads/feat/m3-hidden-collision | tr -d '\r')"
-  g julien ls-remote "$URL"; expect_rc0 "M27 hidden collision advertisement"
-  expect_no_out "M27 hidden collision advertisement" "refs/heads/feat/m3-hidden-collision"
-  expect_no_out "M27 hidden collision advertisement" "$hidden"
-  up_git update-ref -d refs/heads/feat/m3-zero
-  up_git update-ref -d refs/heads/feat/m3-hidden-collision
+  up_git branch feat/m3-delete-admin main
+  clone antoine a; push antoine a origin :refs/heads/feat/m3-delete-admin
+  refused_branch "M27 admin non-default deletion" "refs/heads/feat/m3-delete-admin: branch: $MAIN_ONLY_HINT"
+  check "M27 admin branch unchanged" test "$(up_git rev-parse refs/heads/feat/m3-delete-admin)" = "$BASE"
+  up_git update-ref -d refs/heads/feat/m3-delete-admin
   only_main
 }
 
 sc_M28() {
-  up_git branch feat/m3-off main
-  up_exec sh -c 'set -e
-    rm -rf /tmp/m3-off
-    git clone -q /srv/private/depot.git /tmp/m3-off
-    cd /tmp/m3-off
-    git checkout -q -b feat/m3-off
-    printf "version: 2\ninherit: true\ngrants:\n  bob: write\n" > dev/.permissions
-    git add dev/.permissions
-    git -c user.name=setup -c user.email=setup@example.test commit -q -m "M28 feature-local grant"
-    git push -q origin HEAD:refs/heads/feat/m3-off
-    rm -rf /tmp/m3-off'
-  up_change "M28 main offboarding" "printf 'version: 2\ninherit: true\ngrants:\n  alice: write\n' > dev/.permissions"
-  clone bob b
-  put b dev/m3-main.md "offboarded on main"; commit b "M28 main push"
-  push bob b; expect_rcfail "M28 main offboarding"
-  clone bob f
-  gi bob f fetch -q origin feat/m3-off; expect_rc0 "M28 feature fetch"
-  git -C "$(D f)" checkout -q -B feat/m3-off FETCH_HEAD
-  put f dev/m3-feature.md "still writable on feature"; commit f "M28 feature push"
-  push bob f origin HEAD:refs/heads/feat/m3-off
-  expect_rc0 "M28 feature remains writable"
-  check "M28 feature file" up_git show refs/heads/feat/m3-off:dev/m3-feature.md
-  up_git update-ref -d refs/heads/feat/m3-off
-  only_main
+  clone bob b; put b dev/m3-tag.md "tag"; commit b "M28 tag"
+  git -C "$(D b)" tag v-m3
+  push bob b origin refs/tags/v-m3
+  refused "M28 tag push" "refs/tags/v-m3: branch: $MAIN_ONLY_HINT" dev/m3-tag.md
+  if up_git show refs/tags/v-m3 >/dev/null 2>&1; then ko "M28 tag was created"; else ok; fi
 }
 
 sc_M29() {
-  up_exec sh -c 'set -e
-    rm -rf /tmp/m3-status
-    git clone -q /srv/private/depot.git /tmp/m3-status
-    cd /tmp/m3-status
-    git checkout -q -b feat/m3-status
-    printf "version: 2\\ngrants:\\n  bob: admin\\n" > .permissions
-    git add .permissions
-    git -c user.name=setup -c user.email=setup@example.test commit -q -m "M29 feature admin"
-    git push -q origin HEAD:refs/heads/feat/m3-status
-    rm -rf /tmp/m3-status'
-  local code; code="$(http_code bob /status)"
-  if [ "$code" = 404 ]; then ok; else ko "M29 status remains guarded by main" "$code"; fi
-  up_git update-ref -d refs/heads/feat/m3-status
+  up_git branch feat/m3-hidden main
+  local before; before="$(up_refs)"
+  clone bob b; put b dev/m3-hidden.md "hidden"; commit b "M29 hidden branch"
+  push bob b origin HEAD:refs/heads/feat/m3-hidden
+  refused_branch "M29 hidden branch creation" "refs/heads/feat/m3-hidden: branch: $MAIN_ONLY_HINT" dev/m3-hidden.md
+  check "M29 refs unchanged" test "$(up_refs)" = "$before"
+  up_git update-ref -d refs/heads/feat/m3-hidden
   only_main
 }
 
 sc_M30() {
-  up_git branch feat/m3-delete-auth main
-  clone bob b; push bob b origin :refs/heads/feat/m3-delete-auth
-  expect_rcfail "M30 non-admin deletion"
-  expect_out "M30 non-admin deletion" "refs/heads/feat/m3-delete-auth: unauthorized"
-  clone bob b2; push bob b2 origin :refs/heads/feat/m3-does-not-exist
-  expect_rcfail "M30 absent deletion"
-  expect_out "M30 absent deletion" "refs/heads/feat/m3-does-not-exist: unauthorized"
-  up_git update-ref -d refs/heads/feat/m3-delete-auth
+  up_git branch feat/m3-last main
+  clone bob b; put b dev/m3-last.md "last"; commit b "M30 last branch"
+  push bob b origin HEAD:refs/heads/feat/m3-last
+  refused_branch "M30 final non-default push" "refs/heads/feat/m3-last: branch: $MAIN_ONLY_HINT" dev/m3-last.md
+  check "M30 final branch unchanged" test "$(up_git rev-parse refs/heads/feat/m3-last)" = "$BASE"
+  up_git update-ref -d refs/heads/feat/m3-last
   only_main
 }
 
@@ -835,9 +708,9 @@ sc_X07() {
   clone alice a; put a dev/test.md "test"; commit a X07
   git -C "$(D a)" tag v1
   push alice a origin v1
-  expect_rcfail "X07 (a)"; expect_out "X07 (a)" "denied: refs/tags/v1: branch: only valid refs/heads/<branch> names are accepted"
+  expect_rcfail "X07 (a)"; expect_out "X07 (a)" "denied: refs/tags/v1: branch: $MAIN_ONLY_HINT"
   clone bob b; push bob b origin :refs/heads/main
-  expect_rcfail "X07 (b)"; expect_out "X07 (b)" "denied: refs/heads/main: branch: the default branch cannot be deleted"
+  expect_rcfail "X07 (b)"; expect_out "X07 (b)" "denied: refs/heads/main: branch: $MAIN_ONLY_HINT"
   check "HEAD unchanged" test "$(up_head)" = "$BASE"
   check "refs unchanged" test "$(up_refs)" = "$refs_before"
 }

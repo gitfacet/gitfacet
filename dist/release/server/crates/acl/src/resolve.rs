@@ -78,14 +78,12 @@ impl Acl {
         })
     }
 
-    /// `@all` (built-in) matches every authenticated person, without a group file. Service
-    /// accounts are not part of it: they only get what is granted to them by name.
+    /// `@all` (built-in) matches every directory identity, without a group file. This includes
+    /// service accounts. Named groups use the same identity set and may contain services.
     pub(crate) fn matches(&self, principal: &str, user: &str) -> bool {
         match principal.strip_prefix('@') {
-            Some(crate::model::ALL_GROUP) => !self.is_service(user),
-            Some(g) => {
-                !self.is_service(user) && self.groups.get(g).is_some_and(|m| m.contains(user))
-            }
+            Some(crate::model::ALL_GROUP) => !user.is_empty(),
+            Some(g) => self.groups.get(g).is_some_and(|m| m.contains(user)),
             None => principal == user,
         }
     }

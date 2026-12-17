@@ -1,13 +1,13 @@
 # reference-repository — specification
 
 ## Purpose
-Defines the gateway's local bare reference repository, shared upstream `ls-refs` branch-snapshot checks, atomic served-head switching tied to permission-rules loading, the native `MainRepository` and `FacetRepository`, upstream outage and envelope thresholds, and per-workspace isolation.
+Defines the gateway's local bare reference repository, a shared upstream `ls-refs` check for the configured default branch, atomic served-head switching tied to permission-rules loading, the native `MainRepository` and `FacetRepository`, upstream outage and envelope thresholds, and per-workspace isolation.
 
 ## Requirements
 
 ### Requirement: One commit per operation
-Every operation SHALL be tied to one commit X of the target branch per Git HTTP request so that rights decisions never lag behind served content or the write base. The #90 `main` behavior is the default-branch specialization; branch B uses H_B and its own first-parent history:
-- For an advertisement (`GET info/refs`), the advertised view and its rights MUST both be computed at the head X announced by that request's upstream head check.
+Every operation SHALL be tied to one commit X of the configured default branch per Git HTTP request so that rights decisions never lag behind served content or the write base:
+- For an advertisement (`GET info/refs`), the advertised view and its rights MUST both be computed at X announced by that request's upstream head check.
 - For a push (`POST git-receive-pack`), every check and the base of the rebuilt commit MUST both be computed at the head X checked upstream when acquiring the per-repository write lock.
 - For a pack transfer (`POST git-upload-pack`), the transfer MUST be authorized under the rights of its own head check X': if `X' == X` (the previously advertised head) or no permission file changed between X and X' (so effective rights at X' are identical to X), the advertised view at X MAY be served per `"Upload served under the rights of its check"`; if any permission file changed between X and X', rights computed at X are void and MUST be recomputed at X' (refusing any object no longer in the view at X' with retryable HTTP 503).
 Rights computed at X MUST NEVER be applied to content or a write base whose effective rights differ from X.
@@ -50,7 +50,7 @@ The served head SHALL switch from X to a new head X' only once X' is in the refe
 - **THEN** he is served at X' without any rules load
 
 ### Requirement: Head check on every action
-Each Git HTTP request that serves repository data SHALL start with one shared head check of the upstream `refs/heads/*` snapshot by the Git protocol (one or two HTTP requests, task 3.2b), started after the request arrived — specifically:
+Each Git HTTP request that serves repository data SHALL start with one shared head check of the upstream `refs/heads/<default_branch>` snapshot by the Git protocol (one or two HTTP requests, task 3.2b), started after the request arrived — specifically:
 - `git ls-remote` and a no-change `git fetch` (whose client view is already up to date, so Git sends only `GET info/refs?service=git-upload-pack` and no `POST git-upload-pack`) perform **one** head check.
 - A `git fetch` that transfers objects sends `GET info/refs?service=git-upload-pack` and then `POST git-upload-pack`, performing **two** head checks (one at each Git HTTP request).
 - A `git push` performs **two** head checks: one at arrival of `GET info/refs?service=git-receive-pack` to serve its push advertisement, and a second for `POST git-receive-pack` when it takes the per-repository write lock (establishing `X` for checks and replay).
@@ -67,7 +67,7 @@ Simultaneous requests SHALL share the next check, one in flight per repository. 
 - **THEN** the upstream repository receives at most two head checks and no other request
 
 ### Requirement: Upload served under the rights of its check
-A pack transfer (`git-upload-pack`) SHALL be served only if the rights at the head of its own branch check, made at the start of the request, still allow it; a head change during the sending MUST NOT interrupt it: same head, or no permission file changed since the advertised head, served; otherwise the view is recomputed at the new head and a request for objects no longer in it MUST be refused with a retryable error. Only the advertised view tip MAY be requested; any other identifier MUST be refused.
+A pack transfer (`git-upload-pack`) SHALL be served only if the rights at the default-branch head check, made at the start of the request, still allow it; a head change during the sending MUST NOT interrupt it: same head, or no permission file changed since the advertised head, served; otherwise the view is recomputed at the new head and a request for objects no longer in it MUST be refused with a retryable error. Only the advertised view tip MAY be requested; any other identifier MUST be refused.
 
 #### Scenario: right removed between the advertisement and the transfer
 - **GIVEN** julien's `git fetch` received the advertisement of his view with `rh/` at X
@@ -84,10 +84,7 @@ A pack transfer (`git-upload-pack`) SHALL be served only if the rights at the he
 - **THEN** the request is refused and nothing is sent
 
 ### Requirement: Rules of a new head that cannot be loaded
-Rule-loading failures follow branch-scoped isolation so a broken non-default branch never takes `/ready` or healthy branches down, while `default_branch` remains fail-closed:
-- **Default branch (`default_branch`)**: An action whose check announced a new `default_branch` head `X'` SHALL wait for the fetch of `X'` and, if a permission file changed, the load of its rules, at most `GITACL_RULES_FAIL_SECS=15` in all; if the load fails deterministically (`RulesError::Invalid`, `ViewError::Period`, `ViewError::NonLinear`) or times out, the action gets HTTP 503 with the generic message (or, for a `git-receive-pack` push where `#85` keepalive has already opened HTTP 200, a failed side-band Git status carrying that generic message), MUST never be served with old rules of `X`, `/ready` SHALL answer `503`, and the log SHALL carry `ALERT rules unavailable` without paths. Service resumes automatically once a valid `default_branch` head loads.
-- **Non-default branch (`B != default_branch`)**: If a non-default branch `B` fails deterministically (`RulesError::Invalid`, `ViewError::Period`, `ViewError::NonLinear`), the gateway MUST isolate the failure to `B` — omitting `B` from advertisements, refusing `git-receive-pack` requests explicitly targeting `B` with generic HTTP 503 (or a failed side-band Git status after keepalive), logging `ALERT branch rules unavailable` without paths or identities, and keeping `/ready` at `200` with all healthy branches served.
-- **Transient failures (`RulesError::Unavailable`, `UpstreamDenied`, or load timeout exceeding `GITACL_RULES_FAIL_SECS=15`)**: remain request-level 503/502 outcomes and MUST never fall back to stale rules of `X`.
+Rule-loading failures on the configured default branch remain fail-closed. An action whose check announced a new default-branch head `X'` SHALL wait for the fetch of `X'` and, if a permission file changed, the load of its rules, at most `GITACL_RULES_FAIL_SECS=15` in all. If the load fails deterministically (`RulesError::Invalid`, `ViewError::Period`, `ViewError::NonLinear`) or times out, the action gets HTTP 503 with the generic message (or a failed side-band Git status after keepalive), MUST never be served with old rules of `X`, `/ready` SHALL answer `503`, and the log SHALL carry `ALERT rules unavailable` without paths. Transient failures remain request-level 503/502 outcomes and MUST never fall back to stale rules.
 
 #### Scenario: invalid permission file written directly on GitHub
 - **GIVEN** a commit with a broken `dev/.permissions` is written directly on GitHub (new head X')
@@ -104,11 +101,6 @@ Rule-loading failures follow branch-scoped isolation so a broken non-default bra
 - **WHEN** a commit that fixes `dev/.permissions` becomes the head X''
 - **THEN** the next action loads the rules of X'', reads and pushes are served again at X'' without restart, and `/ready` answers 200
 
-#### Scenario: invalid permission file on a non-default branch keeps readiness 200
-- **GIVEN** a commit with a broken `dev/.permissions` is written directly on GitHub to `feat/broken`, while `main` is healthy
-- **WHEN** bob runs `git ls-remote` or `git fetch`, sends `git-receive-pack` targeting `feat/broken`, and `/ready` is polled
-- **THEN** `feat/broken` is omitted from reads while `main` remains served, the push targeting `feat/broken` gets generic 503, the log carries `ALERT branch rules unavailable` without paths, and `/ready` stays `200`
-
 ### Requirement: No-op reads with one upstream check and no native projection call
 A no-op command (`git ls-remote`, or a no-change `git fetch` whose client view is already up to date so Git sends only `GET info/refs?service=git-upload-pack` and no `POST git-upload-pack`) makes one Git HTTP request serving repository data and therefore SHALL make **one** head check in all, shared when requests are simultaneous, and be answered from the advertisement of the view at `(head, filter)`, cached because it never changes. It MUST cause no projection rebuild once the view at that head has been advertised once.
 
@@ -118,6 +110,8 @@ A no-op command (`git ls-remote`, or a no-change `git fetch` whose client view i
 - **THEN** each command sends only `GET info/refs?service=git-upload-pack`, makes one head check and no projection rebuild, and the median duration is at most 0.6 s (settled; task 3.10 verifies)
 
 ### Requirement: FacetEngine reads native repositories
+The gateway uses the in-process `FacetEngine` and requires no runtime Josh process, Josh URL, Josh pool, or legacy Josh environment variable.
+
 
 The gateway SHALL read and write `main.git` and `facets.git` directly through `FacetStore`. No loopback runtime process, filtered URL, upstream relay or external metadata service is used. The only serving path is a namespaced local upload-pack after the Freshness Gate.
 
@@ -151,7 +145,7 @@ A head check MUST end within `GITACL_HEAD_CHECK_SECS=3`. When it fails or times 
 - **THEN** bob's `git push` ends with `push outcome unknown`, not a refusal
 
 ### Requirement: Synchronization after an accepted push
-When the upstream repository accepts a push written by the gateway, the gateway SHALL update the reference repository to the written commit C on the target branch, load the rules of C and switch the served head to C **before** answering the client. A right removed by that push therefore applies to the next request. If the rules of C cannot be loaded, the push MUST still be announced accepted, since it is on the upstream, and the served head follows "Rules of a new head that cannot be loaded".
+When the upstream repository accepts a push written by the gateway, the gateway SHALL update the reference repository to the written commit C on the default branch, load the rules of C and switch the served head to C **before** answering the client. A right removed by that push therefore applies to the next request. If the rules of C cannot be loaded, the push MUST still be announced accepted, since it is on the upstream, and the served head follows "Rules of a new head that cannot be loaded".
 
 #### Scenario: right removed through the gateway
 - **GIVEN** carole, `admin` on `rh/`, removes julien from `rh/.permissions` and her push is accepted
@@ -218,50 +212,27 @@ Every lock, reverse index, namespace and mapping key MUST include the tenant and
 - **WHEN** a caller for A requests an object or namespace belonging to B
 - **THEN** the request is refused and nothing from B is sent
 
-### Requirement: Branch snapshot and all-head synchronization
-The reference repository SHALL obtain one shared upstream `ls-refs` response with `ref-prefix refs/heads/`, parse a `BranchSnapshot` (`BTreeMap<String, String>` of branch name to lower-case 40-hex commit), and synchronize all heads with `+refs/heads/*:refs/heads/*`, `--prune`, and `--no-tags`. Tags and non-head namespaces MUST remain absent. A malformed snapshot, duplicate branch with conflicting OIDs, missing default branch, or `GITACL_MAX_BRANCHES` overflow MUST fail safely before advertising any partial result. The upstream snapshot remains authoritative after rewinds and deletions.
+### Requirement: Default-branch snapshot and synchronization
+The reference repository SHALL request and parse only `refs/heads/<default_branch>` (by default `refs/heads/main`) from upstream. Synchronization SHALL fetch only `+refs/heads/<default_branch>:refs/heads/<default_branch>`, set `HEAD` to that branch, prune every other local `refs/heads/*`, and never advertise or serve a non-default branch. Tags and non-head namespaces MUST remain absent. The HTTP ls-refs client keeps a two-second idle pool timeout and retries one non-timeout transport failure.
 
-#### Scenario: feature branches mirror without tags
-- **GIVEN** the upstream has `main`, `feat/x`, and tag `v1`
-- **WHEN** the shared head checker synchronizes the tenant
-- **THEN** `BranchSnapshot` contains `main` and `feat/x`, the bare mirror has both `refs/heads/*`, and no `refs/tags/v1` is fetched
-
-#### Scenario: deletion is pruned
-- **GIVEN** `feat/x` was present in the local mirror and is absent from a later upstream snapshot
+#### Scenario: non-default refs are ignored
+- **GIVEN** upstream has `main`, `feat/x`, and tag `v1`
 - **WHEN** synchronization completes
-- **THEN** `refs/heads/feat/x` is pruned locally before the snapshot is published
+- **THEN** the snapshot and local `main.git` contain only `main`, with no tag or feature branch
 
-### Requirement: Branch-count envelope
-The reference repository SHALL enforce `GITACL_MAX_BRANCHES`, default `200`, before publishing a snapshot. A repository with at most `50` heads MAY be inside the declared envelope. Above `50` and at or below `GITACL_MAX_BRANCHES` (including `branches == 200`), it remains served with `ALERT envelope`, `/status` counters, and the fixed push notice so reads, updates to existing branches, and repository admin deletions stay operational. Strictly above `GITACL_MAX_BRANCHES` (`branches > GITACL_MAX_BRANCHES`, reachable only via external upstream writes because gateway creations stop before reaching the ceiling), it returns a generic capacity or rules-unavailable `503` without exposing the branch list.
+### Requirement: Default-branch capacity envelope
+The reference repository SHALL enforce the configured storage and request envelopes for the single default branch before publishing a snapshot. Capacity failures MUST return a generic `503` without exposing repository paths, object identifiers, or hidden references.
 
-#### Scenario: 51 to 200 branches remain served with envelope alert
-- **GIVEN** the upstream snapshot has 60 heads (above 50 and within `GITACL_MAX_BRANCHES=200`)
-- **WHEN** a client fetches or pushes and `/status` is queried
-- **THEN** reads and writes remain operational with `ALERT envelope`, `/status` `envelope_exceeded`, and the fixed push notice
-
-#### Scenario: more than GITACL_MAX_BRANCHES returns 503 without leaking names
-- **GIVEN** 201 heads were written externally upstream with default `GITACL_MAX_BRANCHES=200`
-- **WHEN** a client runs `git ls-remote`
-- **THEN** the gateway returns generic HTTP `503` without exposing any branch list
-
-### Requirement: Branch-aware native service
-
-The native `FacetRepository` SHALL serve synchronized branch namespaces directly through local
-upload-pack. It MUST preserve tenant and repository isolation, mode `0700`, no upstream token in a
-child process and no receive-pack endpoint. A client request MUST be authorized against a
-branch-local facet before an object is sent.
-
-#### Scenario: native feature branch isolation
-- **GIVEN** synchronized `main` and `feat/x` in tenant A
-- **WHEN** a client requests `feat/x` through its authorized namespace
-- **THEN** objects are served, while a receive-pack request or cross-tenant path is refused
+#### Scenario: capacity failure does not leak references
+- **WHEN** the default-branch repository exceeds a configured envelope
+- **THEN** the gateway returns generic HTTP `503` without exposing any reference list
 
 ### Requirement: Multi-want native isolation
 
-A multi-want request with distinct facet tips SHALL be validated against each caller namespace and served only by isolated native upload-pack staging when required. Staging MUST use a private `0700` directory, no alternates to a broader repository, hardened configuration and deterministic cleanup on completion, timeout or disconnect.
+A multi-want request with distinct facet tips SHALL be validated against each caller facet and served only by isolated native upload-pack staging when required. Staging MUST use a private `0700` directory, no alternates to a broader repository, hardened configuration and deterministic cleanup on completion, timeout or disconnect.
 
 #### Scenario: two native facet wants
-- **GIVEN** a request contains two authorized branch tips
+- **GIVEN** a request contains two authorized facet tips
 - **WHEN** the gateway stages the request
 - **THEN** each tip is validated in its own namespace and staging is removed after the stream
 

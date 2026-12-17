@@ -74,26 +74,6 @@
 .gf-nav a { text-decoration: none; }
 @media (max-width: 61.99rem) { .gf-nav .gf-nav-section { display: none; } }
 .gf-nav { align-items: center; flex: 1; gap: var(--space-6); }
-/* GitHub button: logo and star count in a compact bordered button */
-.gf-brand .gf-github {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  height: 2.25rem;
-  padding: 0 var(--space-3);
-  border-radius: 6px;
-  color: var(--color-muted);
-  font-size: var(--text-sm);
-  font-weight: var(--weight-medium);
-  text-decoration: none;
-  white-space: nowrap;
-  transition: color 120ms ease, background-color 120ms ease;
-}
-.gf-brand .gf-github:hover { color: var(--color-text); background: var(--color-line); text-decoration: none; }
-.gf-brand .gf-github svg { color: inherit; }
-.gf-github svg { width: 1.25rem; height: 1.25rem; flex: none; }
-.gf-github-stars { font-variant-numeric: tabular-nums; }
-
 /* Hero */
 .gf-hero {
   position: relative;
@@ -501,6 +481,9 @@
 .gf-page-hero { padding-block: var(--space-16); }
 @media (min-width: 62rem) { .gf-page-hero { padding-block: var(--space-24) var(--space-16); } }
 .gf-page-hero h1 { max-width: 48rem; }
+/* Pricing: the plans must show without scrolling. */
+.gf-page-hero.gf-page-hero-compact { padding-block: var(--space-10) var(--space-8); }
+@media (min-width: 62rem) { .gf-page-hero.gf-page-hero-compact { padding-block: var(--space-12) var(--space-10); } }
 
 .gf-cards { display: grid; gap: var(--space-6); margin: var(--space-10) 0 0; padding: 0; list-style: none; }
 .gf-section-head + .gf-cards { margin-top: 0; }
@@ -660,9 +643,8 @@
   .gf-menu-panel { top: calc(100% - var(--space-2)); left: var(--gutter); right: var(--gutter); width: auto; max-width: none; }
 }
 
-/* Header right side: GitHub, Sign in, Create a workspace */
+/* Header right side: Sign in, Create a workspace */
 .gf-header-actions { display: flex; align-items: center; gap: var(--space-3); margin-left: auto; }
-.gf-header-actions .gf-github { margin-right: var(--space-1); }
 .gf-brand .gf-header-button {
   display: inline-flex;
   align-items: center;
@@ -683,6 +665,211 @@
 .gf-brand .gf-header-button-primary:hover { opacity: 0.88; }
 @media (max-width: 47.99rem) {
   .gf-header .gf-container { gap: var(--space-5); }
-  .gf-brand .gf-header-actions .gf-github, .gf-brand .gf-header-button-primary { display: none; }
+  .gf-brand .gf-header-button-primary { display: none; }
 }
 .gf-page-hero .gf-lead a, .gf-hero-grid .gf-lead a { color: var(--color-text); font-weight: var(--weight-semibold); text-decoration: underline; text-decoration-thickness: 2px; text-decoration-color: var(--color-auth); text-underline-offset: 4px; }
+
+/* Pricing (/pricing): plan cards, comparison table, "Talk to us" dialog */
+/* Monthly / yearly switch above the plan cards. */
+.gf-billing {
+  display: inline-flex;
+  margin: 0 0 var(--space-6);
+  padding: var(--space-1);
+  border: var(--border-strong) solid var(--color-line-strong);
+  border-radius: var(--radius);
+  background: var(--color-surface);
+}
+.gf-billing button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--color-muted);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-bold);
+  cursor: pointer;
+}
+.gf-billing button[aria-pressed="true"] { background: var(--color-text); color: var(--color-on-ink); }
+.gf-billing-save {
+  padding: 0 var(--space-2);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--color-auth) 22%, var(--color-surface));
+  color: var(--color-auth-text);
+  font-size: var(--text-xs);
+}
+.gf-billing button[aria-pressed="true"] .gf-billing-save { background: var(--color-auth); color: var(--color-on-ink); }
+
+
+.gf-section.gf-section-plans { padding-top: var(--space-8); }
+.gf-plans { display: grid; gap: var(--space-6); margin: 0; padding: 0; list-style: none; }
+@media (min-width: 52rem) { .gf-plans { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.gf-plans > li {
+  display: flex;
+  flex-direction: column;
+  padding: var(--space-6);
+  border: var(--border-strong) solid var(--color-line-strong);
+  border-radius: var(--radius);
+  background: var(--color-surface);
+}
+.gf-plans > li[data-featured] { box-shadow: var(--offset-shadow) var(--offset-shadow) 0 var(--color-auth); }
+.gf-plans .gf-label { margin: 0 0 var(--space-3); }
+.gf-plan-price { margin: 0 0 var(--space-4); min-height: 3.5em; color: var(--color-muted); font-size: var(--text-sm); line-height: 1.4; }
+.gf-plan-price b { color: var(--color-text); font-size: var(--text-2xl); font-weight: var(--weight-black); letter-spacing: var(--tracking-tight); }
+.gf-plan-price span { font-size: var(--text-xs); }
+.gf-plan-blurb { margin: 0 0 var(--space-4); color: var(--color-muted); }
+.gf-plans .gf-checklist { margin-bottom: var(--space-6); }
+.gf-plan-cta { margin-top: auto; }
+.gf-plan-cta > .gf-button { width: 100%; justify-content: center; cursor: pointer; font-family: inherit; }
+
+.gf-pricing { table-layout: fixed; min-width: 44rem; }
+.gf-pricing .gf-pricing-label { width: 34%; }
+.gf-pricing thead th { border-bottom: var(--border-strong) solid var(--color-line-strong); }
+.gf-pricing tbody td { color: var(--color-muted); }
+.gf-pricing tbody td[data-us] { background: color-mix(in srgb, var(--color-auth) 10%, var(--color-surface)); color: var(--color-text); }
+.gf-pricing tbody th { font-weight: var(--weight-normal); }
+.gf-pricing tbody tr:last-child > * { border-bottom: var(--border-width) solid var(--color-line); }
+.gf-pricing tbody:last-of-type tr:last-child > * { border-bottom: 0; }
+.gf-pricing .gf-pricing-group th { padding-top: var(--space-6); font-weight: var(--weight-bold); background: var(--color-surface); }
+.gf-pricing code { font-family: var(--font-mono); font-size: 0.9em; padding: 0 0.25em; border-radius: var(--radius); background: var(--color-sunken); }
+.gf-yes { display: inline-grid; place-items: center; width: 1.25rem; height: 1.25rem; border-radius: 50%; color: var(--color-surface); background: var(--color-success); }
+.gf-yes svg { width: 0.8rem; height: 0.8rem; fill: none; stroke: currentColor; stroke-width: 2.8; stroke-linecap: round; stroke-linejoin: round; }
+.gf-no { color: var(--color-muted); }
+.gf-link-button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--color-text);
+  font: inherit;
+  font-weight: var(--weight-semibold);
+  text-decoration: underline;
+  text-decoration-color: var(--color-auth);
+  text-underline-offset: 0.2em;
+  cursor: pointer;
+}
+
+.gf-dialog {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(32rem, calc(100vw - 2 * var(--gutter)));
+  height: fit-content;
+  max-height: calc(100dvh - 2 * var(--gutter));
+  overflow-y: auto;
+  padding: 0;
+  border: var(--border-strong) solid var(--color-line-strong);
+  border-radius: var(--radius);
+  background: var(--color-surface);
+  color: var(--color-text);
+  box-shadow: var(--offset-shadow) var(--offset-shadow) 0 var(--color-auth);
+  /* The dialog sits inside a plan card or a table cell: reset what it would inherit. */
+  font-size: var(--text-base);
+  font-weight: var(--weight-normal);
+  line-height: var(--leading-normal);
+  text-align: left;
+}
+.gf-dialog::backdrop { background: rgb(21 24 27 / 0.45); }
+.gf-dialog-body { display: grid; gap: var(--space-4); padding: var(--space-6); }
+.gf-dialog-body .gf-label { margin: 0; }
+.gf-dialog-body h2 { margin: 0; font-size: var(--text-xl); }
+.gf-dialog-lead { margin: 0; color: var(--color-muted); }
+.gf-field { display: grid; gap: var(--space-2); font-size: var(--text-sm); font-weight: var(--weight-semibold); }
+.gf-field input, .gf-field textarea {
+  width: 100%;
+  padding: var(--space-2) var(--space-3);
+  border: var(--border-width) solid var(--color-line-strong);
+  border-radius: var(--radius);
+  background: var(--color-bg);
+  color: var(--color-text);
+  font: inherit;
+  font-weight: var(--weight-normal);
+  resize: vertical;
+}
+.gf-field input:focus-visible, .gf-field textarea:focus-visible { outline: 2px solid var(--color-skills); outline-offset: 1px; }
+.gf-field [aria-invalid] { border-color: var(--color-danger); }
+.gf-field-error { margin: 0; color: var(--color-danger); font-size: var(--text-sm); }
+.gf-honeypot { position: absolute; left: -10000px; width: 1px; height: 1px; opacity: 0; }
+.gf-dialog-actions { display: flex; justify-content: flex-end; gap: var(--space-3); }
+.gf-dialog-actions .gf-button { cursor: pointer; font-family: inherit; }
+.gf-dialog-actions .gf-button:disabled { opacity: 0.6; cursor: progress; }
+
+/* Demo cursor that clicks "Share" when the permissions box scrolls into view (PermissionsEditor) */
+.gf-pe { position: relative; }
+.gf-pe-cursor {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 2;
+  width: 1.25rem;
+  height: 1.5rem;
+  pointer-events: none;
+  transition: transform 1s var(--ease-in-out), opacity var(--duration) var(--ease-out);
+}
+.gf-pe-cursor svg { display: block; width: 100%; height: 100%; fill: #fff; stroke: #15181b; stroke-width: 1.2; stroke-linejoin: round; filter: drop-shadow(0 2px 3px rgb(0 0 0 / 0.35)); }
+.gf-pe-cursor[data-phase="start"] { opacity: 0; transition: none; }
+.gf-pe-cursor[data-phase="gone"] { opacity: 0; }
+/* The click: the arrow presses down and a ring spreads from its tip. */
+.gf-pe-cursor[data-phase="click"] svg { transform: scale(0.85); transform-origin: 0 0; transition: transform 120ms var(--ease-out); }
+.gf-pe-cursor[data-phase="click"]::before {
+  content: "";
+  position: absolute;
+  top: -0.75rem;
+  left: -0.75rem;
+  width: 1.5rem;
+  height: 1.5rem;
+  border: 2px solid var(--color-auth);
+  border-radius: 50%;
+  animation: gf-pe-click 500ms var(--ease-out) forwards;
+}
+@keyframes gf-pe-click { from { transform: scale(0.3); opacity: 1; } to { transform: scale(1.6); opacity: 0; } }
+
+/* MCP connector block (McpConnector): an assistant conversation that reads, writes and is refused */
+.gf-mcp-clients { margin: var(--space-6) 0 0; }
+.gf-mcp-more { margin: var(--space-5) 0 0; font-weight: var(--weight-semibold); }
+.gf-mcp-chat {
+  margin: 0;
+  border: var(--border-strong) solid var(--color-line-strong);
+  border-radius: var(--radius);
+  background: var(--color-surface);
+  box-shadow: var(--offset-shadow) var(--offset-shadow) 0 var(--color-skills);
+  min-width: 0;
+}
+.gf-mcp-chat figcaption {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: var(--border-width) solid var(--color-line);
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+}
+.gf-mcp-chat figcaption b { color: var(--color-text); }
+.gf-mcp-dot { width: 0.5rem; height: 0.5rem; border-radius: 50%; background: var(--color-success); }
+.gf-mcp-chat ol { display: grid; gap: var(--space-2); margin: 0; padding: var(--space-4); list-style: none; font-size: var(--text-sm); }
+.gf-mcp-user {
+  justify-self: end;
+  max-width: 85%;
+  margin-bottom: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius);
+  background: var(--color-sunken);
+}
+.gf-mcp-assistant { margin-top: var(--space-2); line-height: var(--leading-snug); }
+.gf-mcp-tool {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-1) var(--space-3);
+  border-left: 2px solid var(--color-success);
+  background: color-mix(in srgb, var(--color-success) 7%, transparent);
+  font-size: var(--text-xs);
+}
+.gf-brand .gf-mcp-tool code { padding: 0; border: 0; background: none; font-family: var(--font-mono); font-size: inherit; min-width: 0; overflow-wrap: anywhere; }
+.gf-mcp-tool code span { color: var(--color-muted); }
+.gf-mcp-result { flex: none; color: var(--color-success); font-weight: var(--weight-semibold); }
+.gf-mcp-tool[data-denied] { border-left-color: var(--color-danger); background: color-mix(in srgb, var(--color-danger) 7%, transparent); }
+.gf-mcp-tool[data-denied] .gf-mcp-result { color: var(--color-danger); }

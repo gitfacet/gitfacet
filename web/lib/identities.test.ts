@@ -99,10 +99,10 @@ test("the legacy `admin: true` flag without a root grant makes no repository adm
   assert.deepEqual(log, []);
 });
 
-test("service accounts are not in @all and never more than write", async () => {
+test("service accounts are in @all and never more than write", async () => {
   const m = await model({ ".org/identities.yaml": IDS, ".permissions": ROOT, "dev/.permissions": 'version: 2\ngrants:\n  agent-ci: admin\n' });
   assert.equal(resolve(m, "bob", "", "dir").role, "read");
-  assert.equal(resolve(m, "agent-ci", "", "dir").role, "none");
+  assert.equal(resolve(m, "agent-ci", "", "dir").role, "read");
   assert.equal(resolve(m, "agent-ci", "dev", "dir").role, "write");
 });
 

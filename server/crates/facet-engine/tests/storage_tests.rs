@@ -423,7 +423,9 @@ async fn syncs_a_local_bare_remote_and_reports_current_head() {
         ..SyncOptions::default()
     };
     let remote_url = format!("file://{}", remote.display());
-    let heads = sync::ls_remote_heads(&remote_url, &options).await.unwrap();
+    let heads = sync::ls_remote_heads(&remote_url, "main", &options)
+        .await
+        .unwrap();
     let expected = heads["main"];
     let report = sync::sync_main_with_options(&main, &remote_url, "main", &options)
         .await

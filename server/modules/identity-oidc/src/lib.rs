@@ -535,8 +535,11 @@ impl Oidc {
     pub async fn preload(&self) -> Result<()> {
         match self.refresh_keys().await {
             Ok(()) => Ok(()),
-            Err(Fetch::Network(e)) => {
-                tracing::warn!("OIDC issuer unreachable at startup: {e:#}");
+            Err(Fetch::Network(_)) => {
+                tracing::warn!(
+                    error_kind = "oidc_issuer_unreachable",
+                    "OIDC issuer unreachable at startup"
+                );
                 Ok(())
             }
             Err(Fetch::Config(e)) => Err(e),
@@ -743,17 +746,10 @@ pub fn verify_with_key(cfg: &OidcConfig, token: &str, key: &DecodingKey, now: i6
     };
     match check_claims(cfg, &claims, now) {
         Ok(id) => {
-            // Never log the token: only the identity, issuer subject, and domain.
-            let email_domain = claims
-                .email
-                .as_deref()
-                .and_then(|e| e.rsplit_once('@'))
-                .map(|(_, d)| d.to_lowercase())
-                .unwrap_or_default();
+            // Never log the token or raw identity values: only process-keyed tags.
             tracing::info!(
-                user = %id.person,
-                sub = %loggable(&id.external_subject, 200),
-                email_domain = %loggable(&email_domain, 200),
+                user_id = %gitacl_core::log_id(&id.person),
+                sub_id = %gitacl_core::log_id(&id.external_subject),
                 "identity verified"
             );
             Verdict::Person(id)

@@ -9,6 +9,8 @@ Design docs: [`docs/design/infra-iac-cicd-blueprint.md`](../docs/design/infra-ia
 (specification), and [`docs/design/wave2-reconciliation.md`](../docs/design/wave2-reconciliation.md)
 (reconciliation decisions — authoritative in case of discrepancy).
 
+PostgreSQL backup and recovery operations: [`docs/runbooks/postgres-backup-restore.md`](../docs/runbooks/postgres-backup-restore.md).
+
 Vocabulary: a **root** is a directory `envs/<name>/` applied as a unit with its own **state** (the
 registry of what OpenTofu has created); a **digest** is the `sha256:…` identifier of a Docker image.
 
@@ -69,6 +71,8 @@ bash infra/bootstrap/create-tfstate-db.sh --print-only --print   # connection st
 | `RESEND_DKIM_PUBLIC_KEY` / `RESEND_REGION` (production environment variables) | `TF_VAR_resend_dkim_public_key` / `TF_VAR_resend_region` (default `eu-west-1`) → Resend DNS records in Cloudflare (`modules/resend`, production only) |
 | `GOOGLE_CLIENT_ID` (environment variable) / `GOOGLE_CLIENT_SECRET` (environment secret) | `TF_VAR_google_client_id` / `TF_VAR_google_client_secret` |
 | `GH_OAUTH_CLIENT_ID` (environment variable) / `GH_OAUTH_CLIENT_SECRET` (environment secret; GitHub Actions forbids names starting with `GITHUB_`) | `TF_VAR_github_oauth_client_id` / `TF_VAR_github_oauth_client_secret` → `GITHUB_OAUTH_CLIENT_ID` / `GITHUB_OAUTH_CLIENT_SECRET` of `web` |
+| `SLACK_BOT_TOKEN` (environment secret, optional) | `TF_VAR_slack_bot_token` → `SLACK_BOT_TOKEN` of `web` (posts "request access" submissions to Slack) |
+| `GITFACET_ADMIN_ORG_ID` (environment variable, optional) | `TF_VAR_gitfacet_admin_org_id` → `GITFACET_ADMIN_ORG_ID` of `web` (GitFacet's own workspace: its admins run `/admin`) |
 | `CLOUDFLARE_API_TOKEN` (secret) | `TF_VAR_cloudflare_api_token` (Cloudflare provider; token scoped to the `gitfacet.com` zone) |
 | `CLOUDFLARE_ZONE_ID` (repository variable) | `TF_VAR_cloudflare_zone_id` |
 | `CLOUDFLARE_ACCOUNT_ID` (repository variable) | `TF_VAR_cloudflare_account_id`, set directly by `infra-ci.yml` (`envs/apex-bridge` only) |
@@ -431,6 +435,17 @@ Set in each GitHub environment (`staging` and `production`), never at repository
   client with redirect URI `https://<web domain>/api/auth/callback/google`.
 - `GH_OAUTH_CLIENT_ID` (variable) and `GH_OAUTH_CLIENT_SECRET` (secret), optional: a GitHub OAuth
   App (separate from the GitHub App) with callback URL `https://<web domain>/api/auth/callback/github`.
+- `SLACK_BOT_TOKEN` (secret), optional: a Slack bot token (`xoxb-…`, scope `chat:write`, bot
+  invited to the channel). The "Request access" form on the website posts each submission to
+  channel `C0CU24RH2P2` (override with the web variable `REQUEST_ACCESS_SLACK_CHANNEL`). Without
+  it the form answers with an error.
+- `GITFACET_ADMIN_ORG_ID` (variable), optional: the organization id (`org_…`) of GitFacet's own
+  workspace. The beta is invite-only: the owners and admins of that workspace (verified emails)
+  are the GitFacet admins. They open `/admin` and enroll clients; an enrollment lets one email
+  create an account and one workspace. Pinned by id, never by slug: a workspace admin can rename
+  a slug, and another tenant could then take the old one. Add or remove GitFacet admins from that
+  workspace's own team settings. Bootstrap a new environment with
+  `node web/scripts/enroll.mjs <email>` (see that script).
 
 ### Resend
 

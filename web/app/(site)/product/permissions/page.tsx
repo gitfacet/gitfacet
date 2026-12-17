@@ -9,7 +9,7 @@ export const metadata: Metadata = {
 };
 
 const roles = [
-  { role: "none", text: "The folder is absent from the clone: not in the tree, not in the history, not in commit messages." },
+  { role: "none", text: "The folder is absent from the clone: not in the tree, not in the history. A commit that touched only hidden folders is absent too, message included." },
   { role: "read", text: "Clone and fetch the folder, with its full history." },
   { role: "write", text: "Read, and push changes to files in the folder." },
   { role: "admin", text: "Write, and change the folder's .permissions file: who may read, write or administer it." },
@@ -152,7 +152,7 @@ export default function PermissionsPage() {
 
       <ClosingCta
         title="Write your first .permissions file."
-        text="Connect a GitHub repository, add a .permissions file to one folder, and clone it as someone else."
+        text="Connect a repository from your Git host, add a .permissions file to one folder, and clone it as someone else."
       />
     </>
   );

@@ -1,6 +1,6 @@
 //! Native Git maintenance with reader and writer safety.
 use crate::{layout::FacetRepository, refs, EngineError};
-use gitacl_core::{EngineHealth, Sha256};
+use gitacl_core::{log_id, EngineHealth, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -38,15 +38,15 @@ pub fn maintain_report(path: &Path, active_readers: usize) -> MaintenanceReport 
         .as_ref(),
     );
     if !graph {
-        tracing::warn!(repository=%path.display(), fallback=true, "commit graph maintenance fell back");
+        tracing::warn!(repo_id = %log_id(&path.to_string_lossy()), fallback=true, "commit graph maintenance fell back");
     }
     let midx = run(path, ["multi-pack-index", "write", "--bitmap"].as_ref());
     if !midx {
-        tracing::warn!(repository=%path.display(), fallback=true, "multi-pack-index maintenance fell back");
+        tracing::warn!(repo_id = %log_id(&path.to_string_lossy()), fallback=true, "multi-pack-index maintenance fell back");
     }
     let skipped = active_readers > 0;
     let repack = if skipped {
-        tracing::warn!(repository=%path.display(), active_readers, "repack deferred while readers hold pack descriptors");
+        tracing::warn!(repo_id = %log_id(&path.to_string_lossy()), active_readers, "repack deferred while readers hold pack descriptors");
         false
     } else {
         run(path, ["repack", "-Adl"].as_ref())

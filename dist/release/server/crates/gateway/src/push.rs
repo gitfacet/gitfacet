@@ -1,11 +1,11 @@
 //! Push handling: full validation by the gateway, local replay, then one conditional upstream
 //! write.
 //!
-//! `GET info/refs?service=git-receive-pack` advertises only the served branch at the
+//! `GET info/refs?service=git-receive-pack` advertises only the configured default branch at the
 //! identity's view commit SHA for commit H (without push options). `POST git-receive-pack`:
 //!
-//! 1. size check, command parsing; refuse push options, any ref other than the served branch,
-//!    and branch deletion (`branch`);
+//! 1. size check, command parsing; refuse push options, any ref other than the default branch,
+//!    branch creation, and branch deletion (`branch`);
 //! 2. read H, rules at H, identity's view at H, all upstream paths at H, and permission files
 //!    at H;
 //! 3. temporary bare repo (`state_dir/pushes/`, mode 0700, removed on completion);
@@ -18,7 +18,7 @@
 //! 9. write: each commit is replayed onto H's full tree (same author, dates, and message;
 //!    first parent H) in a repository borrowing only the temporary push objects and the local
 //!    reference objects. The replay repository pushes once, directly to the upstream URL, with
-//!    `--force-with-lease=refs/heads/<branch>:<H>` and no retry or force override.
+//!    `--force-with-lease=refs/heads/<default_branch>:<H>` and no retry or force override.
 //! 10. after any write attempt (succeeded, failed, or interrupted), read the upstream tip G
 //!     back, uncached, with retries, 10 s in all (#83). G is the written commit C or descends
 //!     from it (bounded ancestry check in the replay repo) → accepted; a view of C that differs
@@ -59,13 +59,14 @@ use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, Response, StatusCode};
 use gitacl_core::gitcmd::{self, Input};
 use gitacl_core::{
-    is_commit_id, mask_credentials, private_dir, AclStore, AuthenticatedIdentity, IdentityProvider,
-    JoshRuntime, PolicyStore, RepoSession, RulesError, Secret, TenantContext, TenantResolver,
+    is_commit_id, private_dir, AclStore, AuthenticatedIdentity, IdentityProvider, JoshRuntime,
+    PolicyStore, RepoSession, RulesError, Secret, TenantContext, TenantResolver,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::limits::{PushPermit, PUSH_RETRY_AFTER_SECS};
+use crate::log_id;
 use crate::pktline;
 use crate::proxy::{
     advertisement_caps, bad_gateway, no_store, text, unavailable, App, ACCESS_DENIED,
@@ -144,20 +145,14 @@ where
         let mut refs: Vec<(String, Option<String>)> = Vec::new();
         let mut listed = 0usize;
         let mut caps = String::new();
-        for (branch, head) in snapshot.heads {
+        let default = s.tenant.default_branch();
+        for (branch, head) in snapshot
+            .heads
+            .into_iter()
+            .filter(|(branch, _)| branch == default)
+        {
             let acl = match self.gw.policy.rules_at(s, &head).await {
                 Ok(acl) => acl,
-                Err(e) if branch != s.tenant.default_branch() => {
-                    if matches!(e, RulesError::Invalid { .. }) {
-                        let _ = self
-                            .rules_failure_scoped(s, &identity.person, &e, false)
-                            .await;
-                        continue;
-                    }
-                    return self
-                        .rules_failure_scoped(s, &identity.person, &e, false)
-                        .await;
-                }
                 Err(e) => return self.rules_failure(s, &identity.person, &e).await,
             };
             let person = match Self::resolve_branch_person(&acl, identity) {
@@ -198,7 +193,7 @@ where
             .iter()
             .map(|(branch, tip)| (branch.as_str(), tip.as_deref()))
             .collect();
-        tracing::info!(user = %identity.person, tenant = %s.tenant.id, branches = refs.len(), rest = %"info/refs", "push: advertise");
+        tracing::info!(user_id = %log_id(&identity.person), tenant = %s.tenant.id, branches = refs.len(), rest = %"info/refs", "push: advertise");
         no_store(
             Response::builder()
                 .status(StatusCode::OK)
@@ -242,26 +237,13 @@ where
         post: bool,
     ) -> Result<Option<(PushPermit, String)>, Response<Body>> {
         let repo = tenant.cache_key();
-        // Admission can reject from memory only when every known branch has cached rules and
-        // every cached branch rejects the identity. An uncached head keeps the full check open.
+        // Admission can reject from memory when the configured default branch head has cached rules
+        // and rejects the identity. Any ignored non-default refs in a legacy snapshot never admit a
+        // push; an uncached default head keeps the full check open.
         if let Some((snapshot, _)) = self.last_branches.lock().unwrap().get(&repo) {
-            let mut all_cached = true;
-            let mut any_allowed = false;
-            let mut first_denial = None;
-            for head in snapshot.heads.values() {
-                match self.gw.policy.cached_rules(&repo, head) {
-                    Some(Ok(acl)) => match Self::name_in(&acl, identity) {
-                        Ok(_) => any_allowed = true,
-                        Err(response) => {
-                            first_denial.get_or_insert(response);
-                        }
-                    },
-                    _ => all_cached = false,
-                }
-            }
-            if all_cached && !any_allowed {
-                if let Some(response) = first_denial {
-                    return Err(response);
+            if let Some(default_head) = snapshot.default_head(tenant.default_branch()) {
+                if let Some(Ok(acl)) = self.gw.policy.cached_rules(&repo, default_head) {
+                    Self::name_in(&acl, identity)?;
                 }
             }
         }
@@ -277,7 +259,7 @@ where
             identity.external_subject
         );
         if let Err(wait) = self.limits.check_push(&key) {
-            tracing::info!(user = %identity.person, "push refused: rate limit");
+            tracing::info!(user_id = %log_id(&identity.person), "push refused: rate limit");
             let branch_ref = format!("refs/heads/{}", tenant.default_branch());
             return Err(retry_later(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -292,7 +274,7 @@ where
             .limits
             .try_push_for_repo(tenant.cache_key().as_str())
             .ok_or_else(|| {
-                tracing::info!(user = %identity.person, "push refused: too many concurrent pushes");
+                tracing::info!(user_id = %log_id(&identity.person), "push refused: too many concurrent pushes");
                 retry_later(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "git-acl: too many pushes in progress, try again",
@@ -338,7 +320,7 @@ where
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok());
         if declared.is_some_and(|n| n > limit) {
-            tracing::info!(%user, "push too large (declared Content-Length)");
+            tracing::info!(user_id = %log_id(user), "push too large (declared Content-Length)");
             return too_big(&branch_ref);
         }
         let gzip = match parts
@@ -365,8 +347,8 @@ where
         };
         let work = match Work::new(&app.gw.cfg.state_dir, josh_secret(app, s)).await {
             Ok(w) => w,
-            Err(e) => {
-                tracing::error!(%user, "push failed: {e:#}");
+            Err(_e) => {
+                tracing::error!(user_id = %log_id(user), error_kind = "push_setup_failed", "push failed");
                 return bad_gateway();
             }
         };
@@ -396,15 +378,15 @@ where
         match read {
             Ok(()) => {}
             Err(BodyError::TooBig) if !may_write => {
-                tracing::info!(%user, "push refused: no write permission (body not read)");
+                tracing::info!(user_id = %log_id(user), "push refused: no write permission (body not read)");
                 return refuse_no_write(&branch_ref);
             }
             Err(BodyError::TooBig) => {
-                tracing::info!(%user, "push too large");
+                tracing::info!(user_id = %log_id(user), "push too large");
                 return too_big(&branch_ref);
             }
-            Err(BodyError::Io(e)) => {
-                tracing::info!(%user, "push interrupted: {e}");
+            Err(BodyError::Io(_e)) => {
+                tracing::info!(user_id = %log_id(user), error_kind = "push_interrupted", "push interrupted");
                 return text(StatusCode::BAD_REQUEST, "git-acl: unreadable request");
             }
         }
@@ -415,12 +397,12 @@ where
                 Ok(Ok(())) => {}
                 Ok(Err(BodyError::TooBig)) if !may_write => return refuse_no_write(&branch_ref),
                 Ok(Err(BodyError::TooBig)) => return too_big(&branch_ref),
-                Ok(Err(BodyError::Io(e))) => {
-                    tracing::info!(%user, "unreadable push: {e}");
+                Ok(Err(BodyError::Io(_e))) => {
+                    tracing::info!(user_id = %log_id(user), error_kind = "push_unreadable", "unreadable push");
                     return text(StatusCode::BAD_REQUEST, "git-acl: unreadable request");
                 }
-                Err(e) => {
-                    tracing::error!(%user, "decompression failed: {e}");
+                Err(_e) => {
+                    tracing::error!(user_id = %log_id(user), error_kind = "decompression_failed", "decompression failed");
                     return bad_gateway();
                 }
             }
@@ -431,15 +413,15 @@ where
         };
         let total = match std::fs::metadata(&plain_path) {
             Ok(m) => m.len(),
-            Err(e) => {
-                tracing::error!(%user, "push body unreadable: {e}");
+            Err(_e) => {
+                tracing::error!(user_id = %log_id(user), error_kind = "push_body_unreadable", "push body unreadable");
                 return bad_gateway();
             }
         };
         let head_bytes = match read_head(&plain_path, COMMANDS_SLACK) {
             Ok(b) => b,
-            Err(e) => {
-                tracing::error!(%user, "push body unreadable: {e}");
+            Err(_e) => {
+                tracing::error!(user_id = %log_id(user), error_kind = "push_body_unreadable", "push body unreadable");
                 return bad_gateway();
             }
         };
@@ -449,8 +431,8 @@ where
         }
         let request = match pktline::parse_receive_request(&head_bytes) {
             Ok(r) => r,
-            Err(e) => {
-                tracing::info!(%user, "unreadable push: {e}");
+            Err(_e) => {
+                tracing::info!(user_id = %log_id(user), error_kind = "push_unreadable", "unreadable push");
                 return text(StatusCode::BAD_REQUEST, "git-acl: unreadable request");
             }
         };
@@ -493,29 +475,24 @@ where
                     .map(|c| c.name.clone())
                     .unwrap_or(branch_ref.clone()),
                 Code::Branch,
-                "only one branch command per push is accepted",
+                main_only_hint(s.tenant.default_branch()),
             ));
         }
         for c in &request.commands {
             if command_branch(&c.name).is_none() {
-                refusals.push(invalid_branch_ref(&c.name));
+                refusals.push(invalid_branch_ref(&c.name, s.tenant.default_branch()));
             }
         }
         if request.shallow && refusals.is_empty() {
             refusals.push(Refusal::new(branch_ref.clone(), Code::FastForward));
         }
         if !refusals.is_empty() {
-            tracing::info!(%user, "push refused: {}", codes(&refusals));
+            tracing::info!(user_id = %log_id(user), refusal_codes = %codes(&refusals), "push refused");
             return outcome.respond(&refusals);
         }
         let command = request.commands[0].clone();
-        let target_branch = command_branch(&command.name).expect("validated command branch");
-        if command.is_delete() && target_branch == s.tenant.default_branch() {
-            return outcome.respond(&[Refusal::with(
-                command.name,
-                Code::Branch,
-                "the default branch cannot be deleted",
-            )]);
+        if !is_main_only_update(&command, s.tenant.default_branch()) {
+            return outcome.respond(&[main_only_refusal(&command.name, s.tenant.default_branch())]);
         }
         // Count only a push whose body and command have passed the cheap checks above. The
         // admission check was deliberately non-recording, so a saturated permit or malformed
@@ -524,7 +501,7 @@ where
         // any upstream write and the permit is released with the response.
         if let Some(key) = rate_key {
             if let Err(_wait) = app.limits.allow_push(&key) {
-                tracing::info!(%user, "push refused: rate limit");
+                tracing::info!(user_id = %log_id(user), "push refused: rate limit");
                 return outcome.respond(&[Refusal::with(branch_ref, Code::RateLimit, TOO_MANY)]);
             }
         }
@@ -562,7 +539,7 @@ where
             done = &mut task => return done.response(&outcome),
             _ = tokio::time::sleep_until((body_done + every).into()) => {}
         }
-        tracing::info!(%user, "push: processing longer than the keepalive interval, response started");
+        tracing::info!(user_id = %log_id(user), "push: processing longer than the keepalive interval, response started");
         Streamed::response(task, every, outcome, received)
     }
 
@@ -599,8 +576,8 @@ where
         .await;
         let pushed = pushed.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         match pushed {
-            Ok(Verdict::Accepted { head, new, note }) => {
-                tracing::info!(%user, tenant = %s.tenant.id, base = %head, commit = %new, "push accepted");
+            Ok(Verdict::Accepted { note }) => {
+                tracing::info!(user_id = %log_id(user), tenant = %s.tenant.id, "push accepted");
                 let mut messages: Vec<String> = note.iter().map(|n| n.to_string()).collect();
                 if let Some(notice) = self.envelope_notice(&s.tenant).await {
                     messages.push(notice);
@@ -611,7 +588,7 @@ where
                 }
             }
             Ok(Verdict::Unknown) => {
-                tracing::warn!(%user, tenant = %s.tenant.id, "push outcome unknown");
+                tracing::warn!(user_id = %log_id(user), tenant = %s.tenant.id, "push outcome unknown");
                 let branch = command_branch(&command.name).unwrap_or(s.tenant.default_branch());
                 let mut finished = Finished::unknown_for(branch);
                 if let Finished::Report { messages, .. } = &mut finished {
@@ -622,7 +599,7 @@ where
                 finished
             }
             Ok(Verdict::Refused(r)) => {
-                tracing::info!(%user, tenant = %s.tenant.id, "push refused: {}", codes(&r));
+                tracing::info!(user_id = %log_id(user), tenant = %s.tenant.id, refusal_codes = %codes(&r), "push refused");
                 let mut finished = Finished::refused(&r);
                 if let Finished::Report { messages, .. } = &mut finished {
                     if let Some(notice) = self.envelope_notice(&s.tenant).await {
@@ -632,86 +609,44 @@ where
                 finished
             }
             Ok(Verdict::Http(resp)) => Finished::http(resp).await,
-            Err(e) => {
-                tracing::error!(%user, "push failed: {e:#}");
+            Err(_e) => {
+                tracing::error!(user_id = %log_id(user), error_kind = "push_failed", "push failed");
                 Finished::http(bad_gateway()).await
             }
         }
     }
 
-    /// Whether `user` may write somewhere, from the default branch rules (loaded if not yet
-    /// cached) plus any cached rules of other known branches in `last_branches`.
+    /// Whether `identity` may write on the configured default branch, from its current rules.
     ///
-    /// On a multi-branch repository, if the default branch is read-only for `user` and another
-    /// known branch is not yet cached in memory, this fails open (`Ok(true)`) only for the
-    /// pre-body `NO_WRITE_BODY_CAP` sizing check (design §2.1 / §6.6); authoritative branch-local
-    /// authorization still runs in `run_push` once the target branch is parsed.
+    /// Legacy cached snapshots may still contain ignored non-default refs, but they never
+    /// authorize a write. Authoritative authorization runs in `run_push` after the request has
+    /// been parsed.
     async fn may_write_somewhere(
         &self,
         s: &RepoSession,
         identity: &AuthenticatedIdentity,
     ) -> Result<bool, Response<Body>> {
-        let repo = s.cache_key();
-        let default_branch = s.tenant.default_branch();
-        let mut snapshot = self
+        let cached_head = self
             .last_branches
             .lock()
             .unwrap()
-            .get(&repo)
-            .map(|(snapshot, _)| snapshot);
-        let default_head = match snapshot
-            .as_ref()
-            .and_then(|snap| snap.default_head(default_branch))
-            .map(str::to_string)
-            .or_else(|| self.known_head(s))
-        {
+            .get(&s.cache_key())
+            .and_then(|(snap, _)| {
+                snap.default_head(s.tenant.default_branch())
+                    .map(str::to_string)
+            })
+            .or_else(|| self.known_head(s));
+        let default_head = match cached_head {
             Some(head) => head,
-            None => {
-                let head = self.current_head(s).await?;
-                snapshot = self
-                    .last_branches
-                    .lock()
-                    .unwrap()
-                    .get(&repo)
-                    .map(|(snapshot, _)| snapshot);
-                head
-            }
+            None => self.current_head(s).await?,
         };
         let default_acl = match self.gw.policy.rules_at(s, &default_head).await {
             Ok(acl) => acl,
             Err(e) => return Err(self.rules_failure(s, &identity.person, &e).await),
         };
-        let default_person = Self::resolve_branch_person(&default_acl, identity);
-        if default_person
+        Ok(Self::resolve_branch_person(&default_acl, identity)
             .as_deref()
-            .is_some_and(|person| default_acl.may_write_somewhere(person))
-        {
-            return Ok(true);
-        }
-        let Some(snapshot) = snapshot else {
-            return Ok(true);
-        };
-        if snapshot.heads.is_empty() {
-            return Ok(true);
-        }
-        for (branch, head) in &snapshot.heads {
-            if branch == default_branch || head == &default_head {
-                continue;
-            }
-            match self.gw.policy.cached_rules(&repo, head) {
-                Some(Ok(acl)) => {
-                    if Self::resolve_branch_person(&acl, identity)
-                        .as_deref()
-                        .is_some_and(|person| acl.may_write_somewhere(person))
-                    {
-                        return Ok(true);
-                    }
-                }
-                Some(Err(_)) => return Ok(true),
-                None => return Ok(true),
-            }
-        }
-        Ok(false)
+            .is_some_and(|person| default_acl.may_write_somewhere(person)))
     }
 
     async fn run_push(
@@ -767,6 +702,12 @@ where
         // snapshot is read under the same repository lock as the eventual write, so unrelated
         // branches do not share a false lease.
         let target_branch = command_branch(&cmd.name).context("validated branch command")?;
+        if !is_main_only_update(cmd, s.tenant.default_branch()) {
+            return Ok(Verdict::Refused(vec![main_only_refusal(
+                &cmd.name,
+                s.tenant.default_branch(),
+            )]));
+        }
         let snapshot = match app.gw.policy.branches_locked(s).await {
             Ok(snapshot) => snapshot,
             Err(e) => return Ok(Verdict::Http(app.rules_failure(s, user, &e).await)),
@@ -913,8 +854,8 @@ where
             )]))
         };
         if pack.len > 0 {
-            if let Err(e) = work.index_pack(pack, app.gw.cfg.max_push_bytes).await {
-                tracing::info!(%user, "pack rejected: {e:#}");
+            if let Err(_e) = work.index_pack(pack, app.gw.cfg.max_push_bytes).await {
+                tracing::info!(user_id = %log_id(user), error_kind = "pack_rejected", "pack rejected");
                 return bad_pack();
             }
         }
@@ -922,13 +863,12 @@ where
             return refuse(Code::FastForward);
         }
         if !work.is_complete(&cmd.new, base.as_deref()).await? {
-            tracing::info!(%user, "pack rejected: missing objects");
+            tracing::info!(user_id = %log_id(user), "pack rejected: missing objects");
             return bad_pack();
         }
 
-        // 7. Ancestry and linear history. Rewrites are restricted to branch-local
-        // repository admins on non-default branches and are replayed onto the nearest upstream
-        // anchor, never onto the current branch tip H_B.
+        // 7. Ancestry and linear history. V1 accepts only fast-forward updates to the
+        // configured default branch.
         let mut replay_base = base.clone();
         let rewrite = match base.as_deref() {
             Some(v) => !work.is_ancestor(v, &cmd.new).await?,
@@ -1145,7 +1085,7 @@ where
         .await?;
         let replay_ms = replay_started.elapsed().as_millis() as u64;
         let target = format!("{tip}:refs/heads/{target_branch}");
-        // Condition Git's ref update on `refs/heads/<branch> == H` (catching both prior rollbacks
+        // Condition Git's ref update on `refs/heads/<default_branch> == H` (catching both prior rollbacks
         // and advances before sending any packfile). Still confirm via read-back below: `(stale
         // info)` settles conflicts cleanly, while a positive read-back (`Tip`/`Descendant`) still
         // accepts if the exact same commit landed concurrently.
@@ -1157,7 +1097,7 @@ where
         // whose response was dropped just before stops here, nothing written: its task is being
         // aborted, which takes effect at this await (nothing recorded, as for any cancellation).
         if !write_starting() {
-            tracing::info!(%user, tenant = %s.tenant.id, "push cancelled before the upstream write: nothing written");
+            tracing::info!(user_id = %log_id(user), tenant = %s.tenant.id, "push cancelled before the upstream write: nothing written");
             return std::future::pending().await;
         }
         let write_started = Instant::now();
@@ -1181,13 +1121,8 @@ where
                 &String::from_utf8_lossy(&o.stderr),
                 target_branch,
             ),
-            Err(e) => {
-                tracing::warn!(%user, tenant = %s.tenant.id, %head, "write call to upstream failed");
-                tracing::debug!(
-                    tenant = %s.tenant.id,
-                    "write call: {}",
-                    mask_credentials(&format!("{e:#}"))
-                );
+            Err(_e) => {
+                tracing::warn!(user_id = %log_id(user), tenant = %s.tenant.id, error_kind = "upstream_write_failed", "write call to upstream failed");
                 WriteCall::failed()
             }
         };
@@ -1195,7 +1130,12 @@ where
         if !write.ok && !write.stderr.is_empty() {
             // At warn level, only HTTP status codes reported by josh: the upstream response body
             // is free-form text (T-FUITE-04, SEC-25).
-            tracing::warn!(%user, tenant = %s.tenant.id, %head, answered = write.refusal.is_some(), "write rejected by josh: {}", upstream_summary(&write.stderr));
+            tracing::warn!(
+                user_id = %log_id(user),
+                tenant = %s.tenant.id,
+                answered = write.refusal.is_some(),
+                "write rejected by josh"
+            );
         }
 
         // 10. The upstream decides (#83): read its tip back, whatever the write call returned.
@@ -1255,10 +1195,6 @@ where
         let read_back_ms = read_back_started.elapsed().as_millis() as u64;
         tracing::info!(
             tenant = %s.tenant.id,
-            x = %head,
-            c = %tip,
-            base = %head,
-            replayed = %tip,
             outcome = ?done.outcome,
             queue_wait_ms,
             check_ms,
@@ -1268,8 +1204,7 @@ where
             bytes_sent = pack.len,
             "push outcome"
         );
-        let after = done.after.as_deref().unwrap_or("unreadable");
-        evict_refused_token(&write, done.outcome, &s.tenant.id, &s.tenant.repo, || {
+        evict_refused_token(&write, done.outcome, &s.tenant.id, || {
             app.gw.tenants.upstream_denied(&s.tenant)
         })
         .await;
@@ -1277,12 +1212,12 @@ where
             PushOutcome::Accepted => {
                 if !write.ok {
                     tracing::warn!(
-                        %user, tenant = %s.tenant.id, base = %head, %tip, %after,
+                        user_id = %log_id(user), tenant = %s.tenant.id,
                         "write call failed but the upstream tip contains the replayed commit: push accepted"
                     );
                 }
                 if done.seen == Observed::Descendant {
-                    tracing::info!(%user, tenant = %s.tenant.id, %tip, %after, "replayed commit already below a newer upstream tip");
+                    tracing::info!(user_id = %log_id(user), tenant = %s.tenant.id, "replayed commit already below a newer upstream tip");
                 }
                 if done.after.is_some() {
                     match app.gw.policy.branches(s).await {
@@ -1291,7 +1226,7 @@ where
                             app.mark_rules_unavailable();
                             tracing::warn!(
                                 tenant = %s.tenant.id,
-                                branch = target_branch,
+                                branch_id = %log_id(target_branch),
                                 "reference repository synchronization unavailable after accepted push"
                             );
                         }
@@ -1303,11 +1238,7 @@ where
                 let note = app
                     .view_check(s, &branch_user, &tip, &cmd.new, target_branch)
                     .await;
-                Ok(Verdict::Accepted {
-                    head,
-                    new: cmd.new.clone(),
-                    note,
-                })
+                Ok(Verdict::Accepted { note })
             }
             PushOutcome::Unknown => Ok(Verdict::Unknown),
             PushOutcome::Refused { .. } => {
@@ -1339,13 +1270,8 @@ where
                 }
                 let cause = done.failure.cause();
                 tracing::warn!(
-                    %user, tenant = %s.tenant.id, repo = %s.tenant.repo, cause,
+                    user_id = %log_id(user), tenant = %s.tenant.id, cause,
                     "write rejected by upstream"
-                );
-                tracing::debug!(
-                    tenant = %s.tenant.id, cause,
-                    "git push output: {}",
-                    mask_credentials(&write.stderr)
                 );
                 let refusal = if code == Code::FastForward {
                     Refusal::new(branch_ref, Code::FastForward)
@@ -1365,9 +1291,8 @@ where
         }
     }
 
-    /// Deletes a non-default branch after branch-local repository admin authorization and a fresh
-    /// exact lease. Absence, hidden branches, and healthy unauthorized branches intentionally
-    /// share the same refusal line.
+    /// Defensive legacy helper for branch deletion. Main-only command validation rejects this
+    /// path before it can reach an upstream write.
     async fn run_branch_deletion(
         &self,
         s: &RepoSession,
@@ -1511,7 +1436,7 @@ where
         } else {
             PushOutcome::Unknown
         };
-        evict_refused_token(&write, outcome, &s.tenant.id, &s.tenant.repo, || {
+        evict_refused_token(&write, outcome, &s.tenant.id, || {
             self.gw.tenants.upstream_denied(&s.tenant)
         })
         .await;
@@ -1528,11 +1453,7 @@ where
             if let Ok(snapshot) = self.gw.policy.branches(s).await {
                 self.remember_branches(s, snapshot);
             }
-            return Ok(Verdict::Accepted {
-                head,
-                new: ZERO_ID.to_string(),
-                note: None,
-            });
+            return Ok(Verdict::Accepted { note: None });
         }
         if !write.ok && write.refusal.is_some() {
             let failure = write
@@ -1561,8 +1482,8 @@ where
         Ok(Verdict::Unknown)
     }
 
-    /// Creates a branch from one of the caller's visible source views. The source selection is
-    /// deterministic and the upstream write is create-only (`--force-with-lease=<ref>:`).
+    /// Defensive legacy helper for branch creation. Main-only command validation rejects this
+    /// path before it can reach an upstream write.
     #[allow(clippy::too_many_arguments)]
     async fn run_branch_creation(
         &self,
@@ -2037,19 +1958,11 @@ where
                     if let Ok(synced) = self.gw.policy.branches(s).await {
                         self.remember_branches(s, synced);
                     }
-                    evict_refused_token(
-                        &write,
-                        PushOutcome::Accepted,
-                        &s.tenant.id,
-                        &s.tenant.repo,
-                        || self.gw.tenants.upstream_denied(&s.tenant),
-                    )
+                    evict_refused_token(&write, PushOutcome::Accepted, &s.tenant.id, || {
+                        self.gw.tenants.upstream_denied(&s.tenant)
+                    })
                     .await;
-                    return Ok(Verdict::Accepted {
-                        head: source_head,
-                        new: cmd.new.clone(),
-                        note: None,
-                    });
+                    return Ok(Verdict::Accepted { note: None });
                 }
                 if !write.ok && write.refusal.is_some() {
                     if write.lease_conflict && got.is_some() {
@@ -2084,7 +1997,7 @@ where
         } else {
             PushOutcome::Unknown
         };
-        evict_refused_token(&write, outcome, &s.tenant.id, &s.tenant.repo, || {
+        evict_refused_token(&write, outcome, &s.tenant.id, || {
             self.gw.tenants.upstream_denied(&s.tenant)
         })
         .await;
@@ -2128,13 +2041,13 @@ where
         };
         match view {
             None => {
-                tracing::warn!(%user, tenant = %s.tenant.id, %tip, "view of the written commit not computable after an accepted push");
+                tracing::warn!(user_id = %log_id(user), tenant = %s.tenant.id, "view of the written commit not computable after an accepted push");
                 None
             }
             Some(a) if a.tip.as_deref() == Some(new) => None,
             Some(_) => {
                 tracing::error!(
-                    %user, tenant = %s.tenant.id, %tip, commit = %new,
+                    user_id = %log_id(user), tenant = %s.tenant.id,
                     "ALERT: push written but the identity's view of the written commit is not the pushed commit"
                 );
                 Some(VIEW_DIFFERS)
@@ -2699,23 +2612,6 @@ fn retry_later(status: StatusCode, msg: &str, secs: u64) -> Response<Body> {
     r
 }
 
-/// Log-safe summary of an upstream write refusal: only the "response status" lines added by
-/// josh, without the upstream response body (free-form, potentially sensitive text).
-fn upstream_summary(err: &str) -> String {
-    let statuses: Vec<&str> = err
-        .lines()
-        .filter_map(|l| {
-            let i = l.find("response status:")?;
-            Some(l[i + "response status:".len()..].trim())
-        })
-        .collect();
-    if statuses.is_empty() {
-        "git push failed (upstream detail not logged)".to_string()
-    } else {
-        format!("upstream status {}", statuses.join(", "))
-    }
-}
-
 /// Received packfile, stored in a file inside the temporary repo.
 struct PackFile {
     path: PathBuf,
@@ -2753,7 +2649,7 @@ async fn preflight(user: &str, body: Body, gzip: bool) -> Response<Body> {
     use http_body_util::BodyExt;
     let unreadable = || text(StatusCode::BAD_REQUEST, "git-acl: unreadable request");
     if gzip {
-        tracing::info!(%user, "push refused: compressed pre-flight request");
+        tracing::info!(user_id = %log_id(user), "push refused: compressed pre-flight request");
         return unreadable();
     }
     let read = async {
@@ -2788,15 +2684,15 @@ async fn preflight(user: &str, body: Body, gzip: bool) -> Response<Body> {
     match read {
         Ok(b) if b == b"0000" => preflight_ok(),
         Ok(_) => {
-            tracing::info!(%user, "push refused: not a pre-flight request");
+            tracing::info!(user_id = %log_id(user), "push refused: not a pre-flight request");
             unreadable()
         }
         Err(BodyError::TooBig) => {
-            tracing::info!(%user, "push refused: body longer than its pre-flight declaration");
+            tracing::info!(user_id = %log_id(user), "push refused: body longer than its pre-flight declaration");
             unreadable()
         }
-        Err(BodyError::Io(e)) => {
-            tracing::info!(%user, "pre-flight request interrupted: {e}");
+        Err(BodyError::Io(_e)) => {
+            tracing::info!(user_id = %log_id(user), error_kind = "preflight_interrupted", "pre-flight request interrupted");
             unreadable()
         }
     }
@@ -2930,19 +2826,29 @@ fn command_branch(name: &str) -> Option<&str> {
     Some(branch)
 }
 
-fn invalid_branch_ref(name: &str) -> Refusal {
-    Refusal::with(
-        name,
-        Code::Branch,
-        "only valid refs/heads/<branch> names are accepted",
+fn invalid_branch_ref(name: &str, default_branch: &str) -> Refusal {
+    main_only_refusal(name, default_branch)
+}
+
+fn main_only_hint(default_branch: &str) -> String {
+    format!(
+        "only refs/heads/{default_branch} is accepted; rebase locally onto {default_branch} and push {default_branch} (for example, git rebase {default_branch} && git push origin HEAD:{default_branch})"
     )
+}
+
+fn main_only_refusal(name: &str, default_branch: &str) -> Refusal {
+    Refusal::with(name, Code::Branch, main_only_hint(default_branch))
+}
+
+fn is_main_only_update(command: &pktline::RefCommand, default_branch: &str) -> bool {
+    command_branch(&command.name) == Some(default_branch)
+        && command.old != ZERO_ID
+        && !command.is_delete()
 }
 
 enum Verdict {
     /// Written: the upstream tip is the replayed commit. `note`: fixed warning for the client.
     Accepted {
-        head: String,
-        new: String,
         note: Option<&'static str>,
     },
     Refused(Vec<Refusal>),
@@ -3174,8 +3080,10 @@ where
     };
     if outcome == PushOutcome::Unknown {
         tracing::error!(
-            tenant, base, tip, after = after.as_deref().unwrap_or("unreadable"),
-            write_ok = write.ok, answered, ?seen,
+            tenant,
+            write_ok = write.ok,
+            answered,
+            seen = ?seen,
             "ALERT: push outcome unknown: upstream tip unreadable, ancestry not checkable, or written commit missing"
         );
     }
@@ -3195,7 +3103,6 @@ async fn evict_refused_token<E, EF>(
     write: &WriteCall,
     outcome: PushOutcome,
     tenant: &str,
-    repo: &str,
     evict: E,
 ) -> bool
 where
@@ -3209,7 +3116,6 @@ where
     }
     tracing::error!(
         tenant,
-        repo,
         "ALERT upstream configuration: service token cannot write to upstream repository"
     );
     evict().await;
@@ -3284,14 +3190,8 @@ where
                     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
                     match tokio::time::timeout(left, relate(g.clone())).await {
                         Ok(Ok(o)) => o,
-                        Ok(Err(e)) => {
-                            // Free-form git and upstream text: debug level only (SEC-25).
+                        Ok(Err(_e)) => {
                             tracing::warn!(tenant, "ancestry check failed");
-                            tracing::debug!(
-                                tenant,
-                                "ancestry check: {}",
-                                mask_credentials(&format!("{e:#}"))
-                            );
                             Observed::Unknown
                         }
                         Err(_) => {
@@ -3303,13 +3203,8 @@ where
                 last_tip = Some(g);
                 observed
             }
-            Ok(Err(e)) => {
+            Ok(Err(_e)) => {
                 tracing::warn!(tenant, "tip unreadable after write");
-                tracing::debug!(
-                    tenant,
-                    "tip read-back: {}",
-                    mask_credentials(&format!("{e:#}"))
-                );
                 Observed::Unknown
             }
             Err(_) => {
@@ -3333,7 +3228,7 @@ where
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         if left.is_zero() {
             if seen == Observed::Unknown {
-                tracing::warn!(tenant, after = last_tip.as_deref().unwrap_or("unreadable"), "upstream tip unreadable or not related to the replayed commit within the budget");
+                tracing::warn!(tenant, "upstream tip unreadable or not related to the replayed commit within the budget");
             }
             return (seen, last_tip);
         }
@@ -4909,7 +4804,7 @@ mod tests {
         assert!(n >= 3, "{n} reads");
         let write = WriteCall::new(false, false, OUT_REJECTED, ERR_TOKEN, "main");
         let evicted = std::sync::atomic::AtomicUsize::new(0);
-        let did = evict_refused_token(&write, c.outcome, "t1", "acme/repo", || async {
+        let did = evict_refused_token(&write, c.outcome, "t1", || async {
             evicted.fetch_add(1, Ordering::SeqCst);
         })
         .await;
@@ -4932,9 +4827,9 @@ mod tests {
         // The client only gets the fixed "unknown" line (`unknown_outcome_is_not_a_refusal`).
         // An accepted push or another failure never evicts the token.
         let none = || async { panic!("evicted") };
-        assert!(!evict_refused_token(&write, PushOutcome::Accepted, "t1", "r", none).await);
+        assert!(!evict_refused_token(&write, PushOutcome::Accepted, "t1", none).await);
         let other = WriteCall::new(false, false, OUT_REJECTED, ERR_DROPPED, "main");
-        assert!(!evict_refused_token(&other, PushOutcome::Unknown, "t1", "r", none).await);
+        assert!(!evict_refused_token(&other, PushOutcome::Unknown, "t1", none).await);
     }
 
     /// #83 point 1: only the upstream's own status line for the branch is an explicit answer;
@@ -5640,6 +5535,47 @@ Done\n";
         assert!(command_branch(&long).is_none());
     }
 
+    #[test]
+    fn non_default_refs_use_the_main_only_rebase_hint() {
+        let refusal = main_only_refusal("refs/heads/feature", "main");
+        assert_eq!(refusal.code, Code::Branch);
+        assert!(refusal.explanation.contains("git rebase main"));
+        assert!(refusal.explanation.contains("git push origin HEAD:main"));
+        assert!(invalid_branch_ref("refs/tags/v1", "main")
+            .explanation
+            .contains("push main"));
+    }
+
+    #[test]
+    fn main_only_update_rejects_creation_deletion_and_other_refs() {
+        let valid = pktline::RefCommand {
+            old: "0123456789012345678901234567890123456789".into(),
+            new: "abcdefabcdefabcdefabcdefabcdefabcdefabcd".into(),
+            name: "refs/heads/main".into(),
+        };
+        assert!(is_main_only_update(&valid, "main"));
+        for command in [
+            pktline::RefCommand {
+                old: ZERO_ID.into(),
+                new: valid.new.clone(),
+                name: valid.name.clone(),
+            },
+            pktline::RefCommand {
+                old: valid.old.clone(),
+                new: ZERO_ID.into(),
+                name: valid.name.clone(),
+            },
+            pktline::RefCommand {
+                old: valid.old.clone(),
+                new: valid.new.clone(),
+                name: "refs/heads/feature".into(),
+            },
+        ] {
+            assert!(!is_main_only_update(&command, "main"));
+            assert_eq!(main_only_refusal(&command.name, "main").code, Code::Branch);
+        }
+    }
+
     #[tokio::test]
     async fn relate_direct_rewrite_preserves_unknown_for_deep_descendants() {
         let state = std::env::temp_dir().join(format!("git-acl-rewrite-{}", std::process::id()));
@@ -5844,16 +5780,6 @@ Done\n";
         assert_eq!(resp.status(), StatusCode::OK);
         let accepted = o.reply(&[VIEW_DIFFERS.to_string()], Ok(()));
         assert_eq!(accepted.status(), StatusCode::OK);
-    }
-
-    #[test]
-    fn upstream_body_is_not_logged() {
-        let err = "git push --quiet failed: remote: josh-proxy: pre-receive hook\n\
-                   remote: upstream: response status: 500 Internal Server Error\n\
-                   remote: upstream: response body:\nremote: remote: denied: SECRET-X\n";
-        let s = upstream_summary(err);
-        assert_eq!(s, "upstream status 500 Internal Server Error");
-        assert!(!upstream_summary("remote: SECRET-X").contains("SECRET"));
     }
 
     #[test]
@@ -6470,54 +6396,57 @@ Done\n";
             secret_id: None,
         };
 
-        // Populate cache for BASE (main) and TIP (feat); keep H3 uncached.
+        // Populate cache for the default head and a legacy ignored ref; keep H3 uncached.
         app.gw.policy.rules_at(&session, BASE).await.unwrap();
         app.gw.policy.rules_at(&session, TIP).await.unwrap();
+        let _ = app.gw.policy.rules_at(&session, HBAD).await;
 
         let headers = HeaderMap::new();
+        let assert_denied = |res: Result<_, Response<Body>>| async move {
+            let Err(denied) = res else {
+                panic!("expected 403 ACCESS_DENIED");
+            };
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+            let denied_body = axum::body::to_bytes(denied.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert_eq!(
+                std::str::from_utf8(&denied_body).unwrap().trim_end(),
+                ACCESS_DENIED
+            );
+        };
 
-        // 1. Branch added with uncached head: fail-open on both admission and pre-body cap.
+        // 1. Legacy snapshot with uncached extra branch still refuses/denies based on default head.
         app.remember_branches(
             &session,
             BranchSnapshot {
                 heads: BTreeMap::from([("main".into(), BASE.into()), ("feat".into(), H3.into())]),
             },
         );
-        assert!(app.admit_push(&tenant, &bob, &headers, true).is_ok());
-        assert!(app.may_write_somewhere(&session, &alice).await.unwrap());
+        assert_denied(app.admit_push(&tenant, &bob, &headers, true)).await;
+        assert!(!app.may_write_somewhere(&session, &alice).await.unwrap());
 
-        // 2. Multi-branch snapshot all cached where feat grants bob membership and alice write.
+        // 2. Legacy snapshot with cached extra branch permitting write/bob never authorizes a write.
         app.remember_branches(
             &session,
             BranchSnapshot {
                 heads: BTreeMap::from([("main".into(), BASE.into()), ("feat".into(), TIP.into())]),
             },
         );
-        assert!(app.admit_push(&tenant, &bob, &headers, true).is_ok());
-        assert!(app.may_write_somewhere(&session, &alice).await.unwrap());
+        assert_denied(app.admit_push(&tenant, &bob, &headers, true)).await;
+        assert!(!app.may_write_somewhere(&session, &alice).await.unwrap());
 
-        // 3. Branch deletion drops feat immediately without waiting for any TTL.
+        // 3. Default branch permitting bob & alice authorizes admission and pre-body write check.
         app.remember_branches(
             &session,
             BranchSnapshot {
-                heads: BTreeMap::from([("main".into(), BASE.into())]),
+                heads: BTreeMap::from([("main".into(), TIP.into())]),
             },
         );
-        let Err(denied) = app.admit_push(&tenant, &bob, &headers, true) else {
-            panic!("expected 403 ACCESS_DENIED after branch deletion");
-        };
-        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-        let denied_body = axum::body::to_bytes(denied.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        assert_eq!(
-            std::str::from_utf8(&denied_body).unwrap().trim_end(),
-            ACCESS_DENIED
-        );
-        assert!(!app.may_write_somewhere(&session, &alice).await.unwrap());
+        assert!(app.admit_push(&tenant, &bob, &headers, true).is_ok());
+        assert!(app.may_write_somewhere(&session, &alice).await.unwrap());
 
-        // 4. Default branch rules are always loaded/checked even with uncached extra branches,
-        // and deterministically invalid cached branches do not trigger fail-open.
+        // 4. Invalid default branch rules fail closed with 503.
         app.remember_branches(
             &session,
             BranchSnapshot {
@@ -6527,14 +6456,14 @@ Done\n";
         let err = app.may_write_somewhere(&session, &alice).await.unwrap_err();
         assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-        // `HBAD` is now deterministically cached as `RulesError::Invalid`: it is not a valid
-        // rules cache entry, so pre-body admission stays fail-open.
+        // 5. Invalid rules on an ignored extra branch do not interfere with the default branch check.
         app.remember_branches(
             &session,
             BranchSnapshot {
                 heads: BTreeMap::from([("main".into(), BASE.into()), ("feat".into(), HBAD.into())]),
             },
         );
-        assert!(app.may_write_somewhere(&session, &alice).await.unwrap());
+        assert_denied(app.admit_push(&tenant, &bob, &headers, true)).await;
+        assert!(!app.may_write_somewhere(&session, &alice).await.unwrap());
     }
 }
