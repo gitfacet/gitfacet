@@ -57,7 +57,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
         console.error(`groups: save refused (${outcome.error}) on ${repo.githubRepo}`);
       return fail(outcome.status, outcome.error, outcome.message);
     }
-    return noStore({ commitSha: outcome.commitSha, commitUrl: `${githubWebUrl()}/${repo.githubRepo}/commit/${outcome.commitSha}` });
+    return noStore({ commitSha: outcome.commitSha, commitUrl: repo.storageProvider === "managed_github" ? null : `${githubWebUrl()}/${repo.githubRepo}/commit/${outcome.commitSha}` });
   } catch (err) {
     console.error("groups:", (err as Error).message);
     return fail(503, "unavailable", PUSH_FAILURE_TEXT.unavailable);

@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { IdentityDeps } from "./identities-save.ts";
-import { groupRows } from "./groups.ts";
+import { groupRows, withGroupsFolder } from "./groups.ts";
+import { visibleTree } from "./reader.ts";
 import { parseGroupRequest, planGroupChange, previewGroupChange, saveGroupChange } from "./groups-save.ts";
 import { buildModel } from "./model.ts";
 
@@ -112,4 +113,18 @@ test("rows list @all first and only grants on folders the reader can open", asyn
   assert.deepEqual(rows[0].members, ["etienne", "alice", "bob", "agent-ci"]);
   const dev = rows.find((r) => r.name === "dev")!;
   assert.deepEqual([dev.grants, dev.hiddenGrants], [[{ dir: "src", role: "write" }], true]);
+});
+
+test("the reader offers .org/groups to whoever sees .org, even before the first group", async () => {
+  const files = { ".org/identities.yaml": FILES[".org/identities.yaml"], ".permissions": 'version: 2\ngrants:\n  etienne: admin\n', "a.md": "" };
+  // As GitHub lists them: folders are entries too.
+  const treeOf = (f: Record<string, string>) =>
+    buildModel([{ path: ".org", type: "dir" as const }, ...Object.keys(f).map((path) => ({ path, type: "file" as const }))], async (p) => f[p]);
+  const model = await treeOf(files);
+  const org = (name: string) => withGroupsFolder(visibleTree(model, name)).children!.find((c) => c.path === ".org");
+  assert.deepEqual(org("etienne")!.children!.map((c) => [c.path, c.type]), [[".org/groups", "dir"], [".org/identities.yaml", "file"]]);
+  // Nothing added for someone who can't see .org, and nothing doubled where groups exist.
+  assert.equal(org("alice"), undefined);
+  const withGroups = withGroupsFolder(visibleTree(await treeOf(FILES), "etienne"));
+  assert.equal(withGroups.children!.find((c) => c.path === ".org")!.children!.filter((c) => c.path === ".org/groups").length, 1);
 });

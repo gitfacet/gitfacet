@@ -2,6 +2,7 @@
 // change must follow. Zero server dependencies: imported by the page and by the browser editor. The
 // gateway (server/crates/acl, `validate_group`) has the final word on every rule here.
 import type { RepoModel, Role } from "./acl.ts";
+import type { ReaderNode } from "./reader.ts";
 
 export const GROUPS_DIR = ".org/groups";
 export const GROUP_RE = /^\.org\/groups\/([^/]+)\.ya?ml$/;
@@ -68,3 +69,18 @@ export type GroupRequest =
   | { action: "create"; name: string; members: string[] }
   | { action: "update"; name: string; members: string[] }
   | { action: "delete"; name: string };
+
+/**
+ * The reader's tree with `.org/groups` in it, empty when the repository has no group yet, so a
+ * repository admin can open the group editor and create the first one. Only added under a `.org`
+ * the person already sees: it reveals nothing they couldn't read.
+ */
+export function withGroupsFolder(tree: ReaderNode): ReaderNode {
+  const org = tree.children?.find((c) => c.path === ".org" && c.type === "dir");
+  if (!org || org.children?.some((c) => c.path === GROUPS_DIR)) return tree;
+  const groups: ReaderNode = { path: GROUPS_DIR, name: "groups", type: "dir", children: [] };
+  const children = [groups, ...(org.children ?? [])].sort((a, b) =>
+    a.type !== b.type ? (a.type === "dir" ? -1 : 1) : a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true }),
+  );
+  return { ...tree, children: tree.children!.map((c) => (c === org ? { ...org, children } : c)) };
+}

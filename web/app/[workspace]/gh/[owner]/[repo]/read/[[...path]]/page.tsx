@@ -19,8 +19,8 @@ import {
   type ReaderNode,
 } from "@/lib/reader";
 import { folderAccess } from "@/lib/folder-access";
-import { GroupsEditor } from "@/components/reader/groups-editor";
-import { GROUP_RE, GROUPS_DIR, groupRows, identitiesOf } from "@/lib/groups";
+import { GroupsSection } from "@/components/reader/groups-section";
+import { GROUP_RE, GROUPS_DIR } from "@/lib/groups";
 import { AddYourself } from "@/components/onboarding/add-yourself";
 import { flashFrom } from "@/components/dashboard/dashboard-view";
 import { githubWebUrl } from "@/lib/server/env";
@@ -123,23 +123,9 @@ export default async function ReaderPage({ params, searchParams }: { params: Pro
   const githubHref = `${githubWebUrl()}/${ctx.record.githubRepo}/${node.type === "dir" ? "tree" : "blob"}/${ctx.record.defaultBranch}/${path}`;
 
   if (groupsPage) {
-    // Grants are only listed on folders the reader may open: a hidden folder answers like a missing one.
-    const visible = (dir: string) => findNode(ctx.tree, dir)?.type === "dir";
-    const rows = groupRows(ctx.model, visible).map((r) => (groupAdmin ? r : { ...r, hiddenGrants: false }));
-    const links = Object.fromEntries(rows.flatMap((r) => r.grants.map((g) => [g.dir, link(g.dir)])));
     return (
       <Page crumbs={crumbs(path, repoName, link)} wide readOnly={!groupAdmin}>
-        <header className="mb-8">
-          <div className="mb-4 flex size-[72px] items-center justify-center rounded-xl bg-muted/70">
-            <NodeIcon node={node} className="size-9 text-foreground/70" />
-          </div>
-          <h1 className="text-[2.5rem] leading-[1.15] font-bold tracking-tight">Groups</h1>
-          <p className="mt-3 max-w-2xl text-sm text-muted-foreground">
-            A group gives the same access to everyone in it: share a folder with <span className="font-mono">@name</span> once, then change who&apos;s in it
-            here. {groupAdmin ? "Each change is one commit, reviewed before it's written." : "Only repository admins can change them."}
-          </p>
-        </header>
-        <GroupsEditor repoId={ctx.record.id} rows={rows} identities={identitiesOf(ctx.model)} links={links} editable={groupAdmin} initial={sp.group ?? null} />
+        <GroupsSection repoId={ctx.record.id} model={ctx.model} tree={ctx.tree} admin={groupAdmin} link={link} initial={sp.group ?? null} />
       </Page>
     );
   }
