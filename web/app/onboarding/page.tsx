@@ -12,7 +12,7 @@ import { InviteForm } from "@/components/team/invite-form";
 import { TeamList } from "@/components/team/team-list";
 import { ProvisionWorkspace } from "@/components/onboarding/provision-workspace";
 import { repoCommandsFor } from "@/lib/commands";
-import { managedRepoName } from "@/lib/workspace-paths";
+import { isManagedRepoSlug, managedRepoName } from "@/lib/workspace-paths";
 import { DEFAULT_MANAGED_REPO_SLUG } from "@/lib/managed-provisioning";
 import { onboarding } from "@/lib/onboarding";
 import { loadOrgView, type OrgView } from "@/lib/org";
@@ -24,7 +24,7 @@ import { store } from "@/lib/server/store";
 
 export const dynamic = "force-dynamic";
 
-type Search = { step?: string; setup?: string; connected?: string; github?: string; github_error?: string };
+type Search = { step?: string; setup?: string; connected?: string; github?: string; github_error?: string; repo?: string };
 
 export default async function OnboardingPage({ searchParams }: { searchParams: Promise<Search> }) {
   const params = await searchParams;
@@ -79,7 +79,16 @@ export default async function OnboardingPage({ searchParams }: { searchParams: P
 
       {current === "workspace" && <WorkspaceStep showExisting={!orgId && hasOtherOrgs} canCreate={await canCreateWorkspace()} gateway={gatewayUrl()} />}
       {current === "team" && <TeamStep team={team} me={userId} />}
-      {current === "done" && <DoneStep managed={view.managedRepos[0]} fallback={enabled[0]} workspace={view.workspace?.slug ?? null} gateway={gatewayUrl()} invited={team.invitations.length} />}
+      {current === "done" && (
+        <DoneStep
+          managed={view.managedRepos[0]}
+          requestedRepo={params.repo && isManagedRepoSlug(params.repo) ? params.repo : undefined}
+          fallback={enabled[0]}
+          workspace={view.workspace?.slug ?? null}
+          gateway={gatewayUrl()}
+          invited={team.invitations.length}
+        />
+      )}
     </main>
   );
 }
@@ -146,7 +155,7 @@ function TeamStep({ team, me }: { team: Team; me: string }) {
   );
 }
 
-function DoneStep({ managed, fallback, workspace, gateway, invited }: { managed?: OrgView["managedRepos"][number]; fallback?: OrgView["installations"][number]["repos"][number]; workspace: string | null; gateway: string; invited: number }) {
+function DoneStep({ managed, requestedRepo, fallback, workspace, gateway, invited }: { managed?: OrgView["managedRepos"][number]; requestedRepo?: string; fallback?: OrgView["installations"][number]["repos"][number]; workspace: string | null; gateway: string; invited: number }) {
   const ready = managed ? managed.provisioningState === "ready" && managed.enabled : !!fallback?.enabled;
   const first = managed ?? fallback;
   return (
@@ -165,7 +174,7 @@ function DoneStep({ managed, fallback, workspace, gateway, invited }: { managed?
         <CardContent>
           <ProvisionWorkspace
             workspaceSlug={workspace}
-            repoSlug={managed?.repoSlug ?? DEFAULT_MANAGED_REPO_SLUG}
+            repoSlug={managed?.repoSlug ?? requestedRepo ?? DEFAULT_MANAGED_REPO_SLUG}
             initialState={managed?.provisioningState ?? "missing"}
             initialError={managed?.provisioningError ?? null}
           />

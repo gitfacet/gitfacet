@@ -16,12 +16,6 @@ import {
   type ManagedRepoSlugProblem,
   type SlugProblem,
 } from "@/lib/workspace-paths";
-import { normalizeOrgHandle } from "@/lib/org-handle";
-
-/** Kept as a compatibility export for callers that used the old name. */
-export function orgSlug(name: string): string {
-  return suggestOrgHandle(name);
-}
 
 const SLUG_PROBLEMS: Record<SlugProblem, string> = {
   too_short: "Use at least 2 characters.",
@@ -72,7 +66,10 @@ export function CreateWorkspace({ showExisting, canCreate, gateway }: { showExis
       fetch(`/api/org/handle-available?slug=${encodeURIComponent(handle)}`, { signal: controller.signal })
         .then(async (res) => ({ ok: res.ok, body: (await res.json().catch(() => ({}))) as { available?: boolean } }))
         .then(({ ok, body }) => {
-          if (!controller.signal.aborted) setAvailability(ok && body.available ? "available" : "taken");
+          if (!controller.signal.aborted) {
+            if (!ok) setAvailability("idle");
+            else setAvailability(body.available ? "available" : "taken");
+          }
         })
         .catch(() => {
           if (!controller.signal.aborted) setAvailability("idle");
@@ -96,7 +93,7 @@ export function CreateWorkspace({ showExisting, canCreate, gateway }: { showExis
     setBusy("create");
     setError(null);
     const cleanName = name.trim();
-    const normalizedHandle = normalizeOrgHandle(handle);
+    const normalizedHandle = handle.trim().toLowerCase();
     if (cleanName.length < 2 || cleanName.length > 64) {
       setError("Enter a workspace name between 2 and 64 characters.");
       setBusy(null);
@@ -124,12 +121,13 @@ export function CreateWorkspace({ showExisting, canCreate, gateway }: { showExis
       if (created.error || !created.data) throw created.error ?? new Error("The workspace could not be created.");
       const active = await authClient.organization.setActive({ organizationId: created.data.id });
       if (active.error) throw active.error;
-      await fetch("/api/org/repos/provision", {
+      const prov = await fetch("/api/org/repos/provision", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ repoSlug }),
-      }).catch(() => undefined);
-      router.replace("/onboarding");
+      }).catch(() => null);
+      const nextUrl = prov?.ok ? "/onboarding" : `/onboarding?step=done&repo=${encodeURIComponent(repoSlug)}`;
+      router.replace(nextUrl);
       router.refresh();
     } catch (err) {
       setError(authMessage(err, "The workspace couldn't be created. Please try again."));
