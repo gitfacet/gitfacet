@@ -12,7 +12,7 @@ Define the complete lifecycle and edge-case behavior of SaaS workspace onboardin
 
 During onboarding, the workspace creator MUST be allowed to choose both the public organization handle (`<workspace_slug>`) and the initial repository name (`<repo_slug>`, defaulting to `workspace`) without forcing a random suffix on the public handle. Both identifiers MUST be validated strictly before persistence:
 
-- `<workspace_slug>` MUST be 2 to 39 characters long, match `^[a-z0-9-]+$` with no leading hyphen, trailing hyphen, or consecutive `--`, and MUST NOT collide with reserved application or gateway routes (`RESERVED_WORKSPACE_SLUGS`).
+- `<workspace_slug>` MUST be 2 to 39 characters long, match `^[a-z0-9-]+$` with no leading hyphen, trailing hyphen, or consecutive `--`, and MUST NOT collide with reserved application or gateway routes (`RESERVED_WORKSPACE_SLUGS`). Since `slugProblem` is strictly narrower than `workspaces_slug_check` and the gateway's `is_workspace_slug` (which both allow trailing or consecutive hyphens), application validation is authoritative and MUST run before persistence.
 - `<repo_slug>` MUST be 1 to 100 characters long, match `^[a-z0-9][a-z0-9._-]{0,99}$`, MUST NOT contain `..` or end with `.git`, and MUST NOT collide with reserved workspace section segments (`settings`, `integrations`, `gh`, `mcp`).
 - The backing private repository in `gitfacet-repos` MUST remain generated and opaque (`^r-[0-9a-hjkmnp-tv-z]{26}$`), stored internally in `workspace_repos` and resolved via I4 `upstream_repo`, and MUST NOT be disclosed to browsers, Git clients, or MCP outputs.
 
@@ -30,13 +30,13 @@ During onboarding, the workspace creator MUST be allowed to choose both the publ
 
 ### Requirement: enrollment isolation and non-consumption on failure
 
-A GitFacet beta enrollment link (`/enroll/<id>`) MUST be bound to a single recipient email and allow at most one workspace creation. Any other signed-in user opening the link MUST receive the same generic refusal shown for an unknown, expired, or revoked enrollment (no account or enrollment enumeration). Organization handle syntax validation and uniqueness checks across both `workspaces.slug` and Better Auth `organization.slug` MUST run before claiming the enrollment, AND the enrollment claim MUST either execute atomically with `organization`/`workspaces` persistence or be rolled back (`used_at = NULL`, `organization_id = NULL`) if organization or workspace creation fails (including under a concurrent unique-constraint race), so rejected or racing handles never burn or strand the creator's enrollment.
+A GitFacet beta enrollment link (`/enroll/<id>`) MUST be bound to a single recipient email and allow at most one workspace creation. Any other signed-in user opening the link MUST receive the same generic refusal shown for an unknown, expired, or revoked enrollment (no account or enrollment enumeration). Organization handle syntax validation and uniqueness checks across both `workspaces.slug` and Better Auth `organization.slug` MUST run before claiming the enrollment, AND the enrollment claim MUST either execute atomically with `organization`/`workspaces` persistence or roll back `used_at = NULL` **only when no `organization` row was created for that enrollment** (`organization_id IS NULL`, `revoked_at IS NULL`, and `NOT EXISTS` matching `"organization"` row carrying its `enrollmentId`, preserving the same guard as `renewEnrollment`), so rejected or losing concurrent handles never burn an enrollment while an already-created organization can never be re-armed for a second workspace.
 
 #### Scenario: handle collision does not burn an enrollment
 
-- **GIVEN** an enrolled user with a pending enrollment submits an already-taken handle such as `ovrsea`
+- **GIVEN** an enrolled user with a pending enrollment submits an already-taken handle such as `ovrsea` (or a syntactically invalid handle)
 - **WHEN** `beforeCreateOrganization` checks handle syntax and uniqueness across `workspaces` and `organization`
-- **THEN** creation fails with `400` (`SLUG_IS_TAKEN`) before claiming the enrollment
+- **THEN** creation fails with `409` (`slug_taken`) on collision — or `400` (`invalid_slug`) on syntax/reserved errors — before claiming the enrollment
 - **AND** the enrollment remains `pending` so the user can retry with another handle without admin intervention
 
 #### Scenario: a second teammate opens the first member's enrollment link
@@ -50,7 +50,8 @@ A GitFacet beta enrollment link (`/enroll/<id>`) MUST be bound to a single recip
 
 - **GIVEN** `alice@company.com` and `bob@company.com` each hold their own pending enrollment for the same company
 - **WHEN** Alice and Bob concurrently attempt to create a workspace using the same handle `company` instead of one inviting the other
-- **THEN** at most one succeeds on `company`, and any losing racer rejected on pre-check or unique constraint has its enrollment claim rolled back cleanly so it remains `pending` (not `incomplete`)
+- **THEN** at most one succeeds on `company`, and any losing racer rejected on pre-check or unique constraint before an `organization` row exists for their enrollment has its claim rolled back (`used_at = NULL`) so it remains `pending` (not `incomplete`)
+- **AND** any failure after an `organization` row was inserted never re-arms that enrollment
 - **AND** if Bob subsequently submits a different handle, Alice and Bob end up in two separate workspaces rather than merging automatically
 
 ### Requirement: team invitations require an existing workspace

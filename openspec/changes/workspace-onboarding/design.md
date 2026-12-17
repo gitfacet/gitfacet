@@ -2,15 +2,15 @@
 
 ## 1. Public Handles vs. Opaque Internal Mapping
 
-- `<workspace_slug>` is validated using `slugProblem` (length 2–39, lowercase `^[a-z0-9-]+$`, no leading/trailing/consecutive hyphens, and disjoint from `RESERVED_WORKSPACE_SLUGS`), matching PostgreSQL `workspaces_slug_check` (`0001_workspaces.sql`, `0002_github_installations.sql`) and the gateway's `is_workspace_slug`.
-- `<repo_slug>` defaults to `workspace` and is validated against `0007_managed_github_storage.sql` `workspace_repos_storage_shape_check` (`^[a-z0-9][a-z0-9._-]{0,99}$`, no `..`, not ending in `.git`, and disjoint from `settings`, `integrations`, `gh`, `mcp`).
+- `<workspace_slug>` is validated at the application layer by `slugProblem` (length 2–39, lowercase `^[a-z0-9-]+$`, no leading hyphen, trailing hyphen, or `--`, and disjoint from `RESERVED_WORKSPACE_SLUGS`). `slugProblem` is **strictly narrower and authoritative**: Postgres `workspaces_slug_check` (`web/db/migrations/0002_github_installations.sql:14-17`) and the gateway's `is_workspace_slug` (`server/modules/tenant-saas/src/lib.rs:307-313`) both allow trailing or consecutive hyphens (`acme-`, `acme--x`), and the SQL constraint only reserves nine gateway paths, so callers MUST NOT rely on the DB constraint or gateway to reject invalid handles.
+- `<repo_slug>` defaults to `workspace` and is validated by `managedRepoSlugProblem` against `web/db/migrations/0007_managed_github_storage.sql` `workspace_repos_storage_shape_check` (`^[a-z0-9][a-z0-9._-]{0,99}$`, no `..`, not ending in `.git`, and disjoint from `settings`, `integrations`, `gh`, `mcp`).
 - `workspace_repos` maps `(workspace_slug, repo_slug)` to `(storage_org, storage_repo_name = r-<ULID>)`, supplied privately to the gateway as I4 `upstream_repo` and never exposed publicly.
 
 ## 2. Enrollment Isolation & Concurrent Handle Race Safety
 
 - `/enroll/<id>` strictly matches the signed-in account email against `enrollment.email` (case-insensitive) and returns the same generic error page for unknown, expired, revoked, used, or mismatched-email links.
-- Checking handle syntax and uniqueness across `workspaces.slug` and Better Auth `"organization".slug` before calling `claimEnrollment` rejects obvious invalid/taken submissions cheaply.
-- Because a pre-check alone has a TOCTOU race if two enrolled users simultaneously submit the same free handle, `beforeCreateOrganization` / workspace creation must treat the enrollment claim and `organization`/`workspaces` insert atomically (or roll back the claimed enrollment `used_at = NULL`, `organization_id = NULL` whenever creation fails on a `23505` unique violation or upstream error) so the losing racer's enrollment stays `pending` instead of getting stranded as `incomplete`.
+- Checking handle syntax (`400` `invalid_slug`) and uniqueness across `workspaces.slug` and Better Auth `"organization".slug` (`409` `slug_taken`) before calling `claimEnrollment` rejects invalid/taken submissions before touching enrollments.
+- Because a pre-check alone has a TOCTOU race if two enrolled users simultaneously submit the same free handle, the request handler clears `used_at = NULL` **strictly when no `"organization"` row was created for that enrollment** (`organization_id IS NULL AND revoked_at IS NULL AND NOT EXISTS` matching `"organization"` metadata entry with that `enrollmentId`, matching `renewEnrollment`), so a losing racer on a unique-constraint failure keeps its enrollment `pending` without ever re-arming an already-created workspace's enrollment.
 
 ## 3. Team Invitations & Early Acceptance (`provisioning` / `failed` / no `.permissions`)
 
