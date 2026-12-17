@@ -1,7 +1,7 @@
 // Groups of a repository (`.org/groups/<name>.yaml`) as the reader shows them, and the rules a group
 // change must follow. Zero server dependencies: imported by the page and by the browser editor. The
 // gateway (server/crates/acl, `validate_group`) has the final word on every rule here.
-import type { RepoModel, Role } from "./acl.ts";
+import { resolve, type RepoModel, type Role } from "./acl.ts";
 import type { ReaderNode } from "./reader.ts";
 
 export const GROUPS_DIR = ".org/groups";
@@ -44,8 +44,16 @@ export function grantsOf(model: RepoModel, name: string): GroupGrant[] {
 }
 
 /**
- * The groups of a model, `@all` first, with only the grants on folders `visible` says the reader may
- * see: a hidden folder gets the same answer as a missing one.
+ * Whose grants `user` may learn: those of a folder whose `.permissions` they can read, the rule of
+ * the Permissions menu (folder-access.ts). Seeing a folder is not enough: one shown only on the way
+ * to a folder shared inside it ("traverse") keeps its rules to itself.
+ */
+export const readsRules = (model: RepoModel, user: string) => (dir: string) =>
+  !!user && resolve(model, user, dir ? `${dir}/.permissions` : ".permissions", "file").role !== "none";
+
+/**
+ * The groups of a model, `@all` first, with only the grants `visible` says the reader may learn
+ * (see `readsRules`): a hidden folder gets the same answer as a missing one.
  */
 export function groupRows(model: RepoModel, visible: (dir: string) => boolean): GroupRow[] {
   const row = (name: string, members: string[]): GroupRow => {

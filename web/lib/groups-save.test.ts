@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { IdentityDeps } from "./identities-save.ts";
-import { groupRows, withGroupsFolder } from "./groups.ts";
-import { visibleTree } from "./reader.ts";
+import { groupRows, readsRules, withGroupsFolder } from "./groups.ts";
+import { findNode, visibleTree } from "./reader.ts";
 import { parseGroupRequest, planGroupChange, previewGroupChange, saveGroupChange } from "./groups-save.ts";
 import { buildModel } from "./model.ts";
 
@@ -127,4 +127,21 @@ test("the reader offers .org/groups to whoever sees .org, even before the first 
   assert.equal(org("alice"), undefined);
   const withGroups = withGroupsFolder(visibleTree(await treeOf(FILES), "etienne"));
   assert.equal(withGroups.children!.find((c) => c.path === ".org")!.children!.filter((c) => c.path === ".org/groups").length, 1);
+});
+
+test("a folder seen only on the way to a shared one doesn't show its grants", async () => {
+  // vault/ only opens to @dev, not to etienne (a repository admin), but vault/shared/ is shared with him:
+  // vault/ appears in his tree to reach it.
+  const files: Record<string, string> = {
+    ...FILES,
+    "vault/shared/.permissions": "version: 2\ninherit: false\ngrants:\n  etienne: admin\n",
+    "vault/shared/c.md": "",
+  };
+  const model = await buildModel(
+    [{ path: "vault", type: "dir" as const }, { path: "vault/shared", type: "dir" as const }, ...Object.keys(files).map((path) => ({ path, type: "file" as const }))],
+    async (p) => files[p],
+  );
+  assert.equal(findNode(visibleTree(model, "etienne"), "vault")?.type, "dir"); // traverse only
+  const dev = groupRows(model, readsRules(model, "etienne")).find((r) => r.name === "dev")!;
+  assert.deepEqual([dev.grants, dev.hiddenGrants], [[{ dir: "src", role: "write" }], true]);
 });
