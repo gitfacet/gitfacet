@@ -12,6 +12,14 @@ export function cliCurlInstall(appOrigin = "https://gitfacet.com"): string {
   return `curl -fsSL ${appOrigin.replace(/\/+$/, "")}/install.sh | sh`;
 }
 
+export function skillAddCommand(appOrigin = "https://gitfacet.com"): string {
+  return `npx skills add ${appOrigin.replace(/\/+$/, "")}`;
+}
+
+export function skillCurlCommand(appOrigin = "https://gitfacet.com"): string {
+  return `mkdir -p ~/.agents/skills/gitfacet && curl -fsSL ${appOrigin.replace(/\/+$/, "")}/skill.md -o ~/.agents/skills/gitfacet/SKILL.md`;
+}
+
 export function repoOrigin(gateway: string): string {
   return gateway.replace(/\/+$/, "");
 }
@@ -52,12 +60,15 @@ export type RepoConnectPlan = {
   appOrigin: string;
   installBrew: string;
   installScript: string;
+  skillUrl: string;
+  skillCommand: string;
+  skillCurlCommand: string;
   loginCommand: string;
   cloneCommand: string;
   agentPrompt: string;
 };
 
-/** Full CLI install, OIDC sign-in, clone commands, and AI agent onboarding prompt for a repository. */
+/** Full CLI install, OIDC sign-in, clone commands, Agent Skill commands, and AI agent onboarding prompt for a repository. */
 export function repoConnectPlan({
   gateway,
   workspaceSlug,
@@ -77,6 +88,9 @@ export function repoConnectPlan({
     : replicaName(workspaceSlug, repo.githubRepo ?? "");
   const installBrew = CLI_BREW_INSTALL;
   const installScript = cliCurlInstall(normalizedApp);
+  const skillUrl = `${normalizedApp}/skill.md`;
+  const skillCommand = skillAddCommand(normalizedApp);
+  const skillCurl = skillCurlCommand(normalizedApp);
   const loginCommand = `gfct auth login --url ${cloneUrl}`;
   const cloneCommand = `git clone ${cloneUrl}`;
 
@@ -100,7 +114,7 @@ export function repoConnectPlan({
     ``,
     `4. Inspect the repository:`,
     `   - List the visible folders and summarize what is in the repository (including \`.permissions\` and \`.org/identities.yaml\` if present).`,
-    `   - Before creating or editing any \`.permissions\` or \`.org/\` files, read ${normalizedApp}/llms.txt so the rules match GitFacet's exact format.`,
+    `   - For durable GitFacet rules and CLI guidance, install the GitFacet skill (\`${skillCommand}\`) or read ${skillUrl} (and ${normalizedApp}/llms.txt) before creating or editing any \`.permissions\` or \`.org/\` files.`,
   ].join("\n");
 
   return {
@@ -110,6 +124,9 @@ export function repoConnectPlan({
     appOrigin: normalizedApp,
     installBrew,
     installScript,
+    skillUrl,
+    skillCommand,
+    skillCurlCommand: skillCurl,
     loginCommand,
     cloneCommand,
     agentPrompt,

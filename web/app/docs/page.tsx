@@ -483,13 +483,18 @@ grants:
             </span>
           </H2>
           <p>
-            Want an assistant (Claude, ChatGPT, Copilot…) to write or check your rules? Paste the instructions below into the conversation,
-            or point a tool at{" "}
+            Want an assistant (Claude Code, Codex, Cursor, ChatGPT…) to install <Code>gfct</Code>, clone your workspace, or write and check
+            rules? Install the GitFacet Agent Skill, paste the instructions below, or point a tool at{" "}
+            <Link href="/skill.md" className="inline-flex items-center gap-1 font-medium underline-offset-4 hover:underline">
+              /skill.md <ExternalLink className="size-3" />
+            </Link>{" "}
+            or{" "}
             <Link href="/llms.txt" className="inline-flex items-center gap-1 font-medium underline-offset-4 hover:underline">
               /llms.txt <ExternalLink className="size-3" />
             </Link>
             . They describe the format exactly, so the assistant won&apos;t invent keys GitFacet would reject.
           </p>
+          <Pre title="Install the GitFacet agent skill">{`npx skills add https://gitfacet.com`}</Pre>
           <p className="text-sm text-muted-foreground">
             Good requests name people and folders: &quot;Give the design group read access to <Code>product/</Code>, and make{" "}
             <Code>product/pricing/</Code> visible only to dana and the finance group.&quot;

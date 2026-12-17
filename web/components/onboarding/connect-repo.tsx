@@ -1,6 +1,6 @@
 "use client";
 
-import { Bot, Terminal } from "lucide-react";
+import { Bot, ExternalLink, Terminal } from "lucide-react";
 import { CopyCommand } from "@/components/dashboard/copy-command";
 import { CopyBlock } from "@/components/docs/copy-block";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -14,7 +14,7 @@ function StepNumber({ step }: { step: number }) {
   );
 }
 
-/** Interactive CLI installation, sign-in, and AI coding agent prompt for connecting Git to a repository. */
+/** Interactive CLI installation, sign-in, Agent Skill, and AI coding agent prompt for connecting Git to a repository. */
 export function ConnectRepo({
   plan,
   defaultTab = "manual",
@@ -99,19 +99,60 @@ export function ConnectRepo({
         </ol>
       </TabsContent>
 
-      <TabsContent value="agent" className="space-y-3 pt-1">
-        <p className="text-sm text-muted-foreground">
-          Give this prompt to Claude Code, Codex, Cursor, or another coding agent. It installs{" "}
-          <code className="font-mono text-xs">gfct</code> if needed, connects Git to{" "}
-          <span className="font-mono text-foreground">{plan.repoName}</span>, clones the repository,
-          and loads the <code className="font-mono text-xs">.permissions</code> reference so you can
-          start right away.
-        </p>
-        <CopyBlock text={plan.agentPrompt} label="Copy prompt" wrap maxHeight="24rem" />
-        <p className="text-xs text-muted-foreground">
-          Sign-in still happens under your own account: your browser will open once, or the agent will
-          show a one-time code to approve at <code className="font-mono">/device</code>.
-        </p>
+      <TabsContent value="agent" className="space-y-5 pt-1">
+        <ol className="space-y-5">
+          <li className="space-y-2.5">
+            <div className="flex items-start gap-2.5">
+              <StepNumber step={1} />
+              <div className="space-y-0.5">
+                <p className="text-sm font-medium leading-5">Install the GitFacet skill</p>
+                <p className="text-xs text-muted-foreground">
+                  Gives Claude Code, Codex, Cursor, and other coding agents durable instructions for{" "}
+                  <code className="font-mono">gfct</code> and <code className="font-mono">.permissions</code>.{" "}
+                  <a
+                    href={plan.skillUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 font-medium text-foreground underline underline-offset-4"
+                  >
+                    View SKILL.md <ExternalLink className="size-3" />
+                  </a>
+                </p>
+              </div>
+            </div>
+            <div className="space-y-2 pl-7">
+              <div className="space-y-1">
+                <p className="text-xs font-medium text-muted-foreground">With npx skills (Claude Code, Codex, Cursor…)</p>
+                <CopyCommand command={plan.skillCommand} />
+              </div>
+              <div className="space-y-1">
+                <p className="text-xs font-medium text-muted-foreground">Without npx</p>
+                <CopyCommand command={plan.skillCurlCommand} />
+              </div>
+            </div>
+          </li>
+
+          <li className="space-y-2.5">
+            <div className="flex items-start gap-2.5">
+              <StepNumber step={2} />
+              <div className="space-y-0.5">
+                <p className="text-sm font-medium leading-5">Start with a setup prompt</p>
+                <p className="text-xs text-muted-foreground">
+                  Paste this prompt into your coding agent. It installs <code className="font-mono">gfct</code> if needed,
+                  connects Git to <span className="font-mono text-foreground">{plan.repoName}</span>, clones the
+                  repository, and gets you ready to work.
+                </p>
+              </div>
+            </div>
+            <div className="space-y-2 pl-7">
+              <CopyBlock text={plan.agentPrompt} label="Copy prompt" wrap maxHeight="22rem" />
+              <p className="text-xs text-muted-foreground">
+                Sign-in still happens under your own account: your browser will open once, or the agent will
+                show a one-time code to approve at <code className="font-mono">/device</code>.
+              </p>
+            </div>
+          </li>
+        </ol>
       </TabsContent>
     </Tabs>
   );

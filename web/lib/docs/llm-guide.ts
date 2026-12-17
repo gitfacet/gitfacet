@@ -133,6 +133,7 @@ Standard Git clones and pushes go through the \`gfct\` CLI:
 - Sign in non-interactively (after confirming the repository URL with the user): \`gfct auth login --url <repo-url> --yes\`
 - In a headless or remote environment without a local browser callback: \`gfct auth login --url <repo-url> --device --no-browser --yes\` (display the verification URL and one-time code for the user to approve)
 - Clone the repository: \`git clone <repo-url>\`
+- Install the reusable GitFacet agent skill for Claude Code, Codex, or Cursor: \`npx skills add https://gitfacet.com\` (or fetch \`https://gitfacet.com/skill.md\`)
 
 ## Choosing an approach
 
