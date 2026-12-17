@@ -14,15 +14,7 @@ fn ioerr(_: impl std::fmt::Debug) -> EngineError {
     EngineError::Internal
 }
 fn private(path: &Path) -> Result<(), EngineError> {
-    std::fs::create_dir_all(path).map_err(ioerr)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if fs::metadata(path).map_err(ioerr)?.permissions().mode() & 0o7777 != 0o700 {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(ioerr)?;
-        }
-    }
-    Ok(())
+    gitacl_core::private_dir(path).map_err(ioerr)
 }
 fn run_git(dir: &Path, args: &[&str]) -> Result<(), EngineError> {
     let status = crate::git_command()
@@ -184,8 +176,12 @@ impl MainRepository {
             return Err(EngineError::Internal);
         };
         let rp = RepoPath::parse(repo).ok_or(EngineError::Internal)?;
-        let base = cache_root.into().join(tenant).join(rp.as_str());
+        let mut base = cache_root.into().join(tenant);
         private(&base)?;
+        for segment in rp.as_str().split('/') {
+            base.push(segment);
+            private(&base)?;
+        }
         let path = base.join("main.git");
         private(&path)?;
         if !path.join("HEAD").exists() {

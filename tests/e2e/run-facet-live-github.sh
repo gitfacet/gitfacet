@@ -228,7 +228,6 @@ GITHUB_TOKEN="$CD_E2E_GITHUB_TOKEN" docker run -d --name "$CONTAINER" --network 
   -e IDENTITY_PROVIDER=dev \
   -e GITACL_DEV_ALLOW_REMOTE=1 \
   -e GITACL_REPO="$CD_E2E_REPO" \
-  -e GITACL_STATE_DIR=/cache \
   -e GITACL_UPSTREAM_TOKEN \
   -e GITHUB_TOKEN \
   -e GITACL_LISTEN="0.0.0.0:$GW_PORT" \
@@ -561,17 +560,13 @@ case_g6() {
   fresh_clone alice g6-before || return 1
   before="$(git -C "$CLONE" rev-parse HEAD)"
   before_log="$(git -C "$CLONE" log --format=%H)"
-  found="$(find "$WORK/cache" -name facets.git -type d -print 2>/dev/null || true)"
+  found="$(docker exec "$CONTAINER" sh -c 'find /cache -name facets.git -type d -print 2>/dev/null' || true)"
   [ -n "$found" ] || { fail "G6 facets.git was not found in mounted cache"; return 1; }
   if ! docker exec "$CONTAINER" sh -c 'find /cache -type d -name facets.git -prune -exec rm -rf {} +'; then
     docker exec --user 0 "$CONTAINER" sh -c 'find /cache -type d -name facets.git -prune -exec rm -rf {} +'
   fi
-  if find "$WORK/cache" -name facets.git -type d -print -quit 2>/dev/null | grep -q .; then
-    while IFS= read -r found; do
-      chmod -R u+rwX,go+rX "$found" 2>/dev/null || true
-      rm -rf "$found"
-    done < <(find "$WORK/cache" -name facets.git -type d -print 2>/dev/null)
-  fi
+  found="$(docker exec "$CONTAINER" sh -c 'find /cache -name facets.git -type d -print 2>/dev/null' || true)"
+  [ -z "$found" ] || { fail "G6 facets.git still exists after removal: $found"; return 1; }
   fresh_clone alice g6-after || return 1
   after="$(git -C "$CLONE" rev-parse HEAD)"
   after_log="$(git -C "$CLONE" log --format=%H)"

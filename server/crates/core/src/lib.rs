@@ -25,7 +25,7 @@ pub use facet_types::{
     Oid, PeriodRule, ProjectOutcome, ProjectRequest, ProjectionMode, ReplayCommitInput,
     ReplayOutcome, ReplayRequest, Sha256,
 };
-pub use fsutil::{private_dir, valid_branch};
+pub use fsutil::{current_uid, private_dir, valid_branch};
 pub use secret::{log_id, loggable, mask_credentials, Secret};
 pub use traits::{FacetStore, IdentityProvider, PolicyStore, TenantResolver, UpstreamBackend};
 pub use types::{

@@ -219,19 +219,13 @@ impl Drop for ReplayStaging {
 
 fn staging_path(config: &EngineConfig) -> Result<PathBuf, EngineError> {
     let root = config.cache_root.join("staging");
-    std::fs::create_dir_all(&root).map_err(|_| EngineError::Internal)?;
+    gitacl_core::private_dir(&root).map_err(|_| EngineError::Internal)?;
     let path = root.join(format!(
         "replay-{}-{}",
         STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed),
         std::process::id()
     ));
-    std::fs::create_dir_all(&path).map_err(|_| EngineError::Internal)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-            .map_err(|_| EngineError::Internal)?;
-    }
+    gitacl_core::private_dir(&path).map_err(|_| EngineError::Internal)?;
     Ok(path)
 }
 
