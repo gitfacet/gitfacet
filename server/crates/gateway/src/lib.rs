@@ -1,8 +1,4 @@
-//! `gitacl_gateway`: Git Smart HTTP gateway in front of josh-proxy (filtered fetch and
-//! identity-controlled push), generic over its pluggable modules.
-//!
-//! Processing pipeline (plan §2.4): fixed routes, path (`RepoPath`), identity, tenant,
-//! josh lease and hardening, permissions, relay. Binaries select the modules and call [`serve`].
+//! `gitacl_gateway`: Git Smart HTTP gateway backed by native materialized facets.
 
 pub mod config;
 pub mod limits;
@@ -10,7 +6,6 @@ pub mod pktline;
 pub mod proxy;
 pub mod push;
 pub mod readiness;
-pub mod static_josh;
 pub mod telemetry;
 
 use std::future::IntoFuture;
@@ -23,31 +18,27 @@ use axum::extract::State;
 use axum::http::{header, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
-use gitacl_core::{AclStore, IdentityProvider, JoshRuntime, PolicyStore, TenantResolver};
-use gitacl_reference_repository::ReferenceGitService;
+use gitacl_core::{AclStore, FacetStore, IdentityProvider, PolicyStore, TenantResolver};
 use tokio::sync::Semaphore;
 
 pub use config::{GatewayConfig, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_PUSH_BYTES};
 pub use limits::LimitsConfig;
 pub use proxy::App;
-pub use static_josh::StaticJosh;
 pub use telemetry::Telemetry;
 
 /// Assembled modules and shared configuration.
-pub struct Gateway<T, I, P, J> {
+pub struct Gateway<T, I, P, F> {
     pub cfg: GatewayConfig,
     pub tenants: T,
     pub identity: I,
     pub policy: AclStore<P>,
-    pub josh: J,
+    pub facets: F,
     pub http: reqwest::Client,
     /// Optional OpenTelemetry export ([`Telemetry::from_env`]); disabled by default.
     pub telemetry: Telemetry,
-    /// Internal loopback upstream used by managed JoshPool. `None` preserves composed mode.
-    pub reference_git: Option<Arc<ReferenceGitService>>,
 }
 
-/// HTTP client to josh: bounded timeouts, no redirects followed (SEC-05, SEC-20).
+/// Shared HTTP client for upstream integrations with bounded timeouts and no redirects.
 pub fn http_client(cfg: &GatewayConfig) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
@@ -61,19 +52,19 @@ pub fn http_client(cfg: &GatewayConfig) -> Result<reqwest::Client> {
 /// request limit (SEC-05); everything else under that limit. Admission is deliberately
 /// non-blocking. A saturated instance fails fast instead of queueing an unbounded number of
 /// sockets behind the semaphore.
-pub fn router<T, I, P, J>(app: Arc<App<T, I, P, J>>) -> axum::Router
+pub fn router<T, I, P, F>(app: Arc<App<T, I, P, F>>) -> axum::Router
 where
     T: TenantResolver + 'static,
     I: IdentityProvider + 'static,
     P: PolicyStore + 'static,
-    J: JoshRuntime + 'static,
+    F: FacetStore + 'static,
 {
     let max = app.gw.cfg.limits.max_connections;
     let probes = app.clone();
     let connection_slots = Arc::new(Semaphore::new(max));
     let limited = axum::Router::new()
         .fallback(
-            |axum::extract::State(app): axum::extract::State<Arc<App<T, I, P, J>>>,
+            |axum::extract::State(app): axum::extract::State<Arc<App<T, I, P, F>>>,
              req: axum::http::Request<axum::body::Body>| async move {
                 telemetry::admitted();
                 app.handle(req).await
@@ -149,27 +140,24 @@ async fn try_acquire_connection(
 /// returned by `tenants.probe()` (single-tenant), once per second until verified; an unhardened
 /// josh aborts the process (exit code 2). Without a fixed repository, verification happens on
 /// the first use of each josh instance.
-pub async fn serve<T, I, P, J>(gw: Gateway<T, I, P, J>) -> Result<()>
+pub async fn serve<T, I, P, F>(gw: Gateway<T, I, P, F>) -> Result<()>
 where
     T: TenantResolver + 'static,
     I: IdentityProvider + 'static,
     P: PolicyStore + 'static,
-    J: JoshRuntime + 'static,
+    F: FacetStore + 'static,
 {
     gw.cfg.prepare_state_dir()?;
     gitacl_core::gitcmd::set_timeout(gw.cfg.limits.git_timeout_secs);
     let listen = gw.cfg.listen;
     let app = Arc::new(App::new(gw));
 
-    let probe = app.clone();
-    tokio::spawn(async move { probe.hardening_probe().await });
-
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(
         %listen,
         tenants = app.gw.tenants.name(),
         identity = app.gw.identity.name(),
-        josh = app.gw.josh.name(),
+        facets = "native",
         "git-acl ready"
     );
     let drain = Duration::from_secs(app.gw.cfg.drain_secs);
@@ -191,7 +179,6 @@ where
     };
     drain_bounded(server, stopped, drain).await?;
     app.gw.telemetry.shutdown().await;
-    app.gw.josh.shutdown().await;
     Ok(())
 }
 

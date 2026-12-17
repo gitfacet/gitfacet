@@ -1,5 +1,4 @@
-//! Gateway configuration from environment variables (module-independent settings:
-//! listen address, state directory, public URL, size limits, resource limits).
+//! Gateway configuration from environment variables.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -8,7 +7,6 @@ use anyhow::{bail, Context, Result};
 use gitacl_core::private_dir;
 
 use crate::limits::LimitsConfig;
-use gitacl_reference_repository::ReferenceConfig;
 
 /// Default maximum file size: 100 MiB.
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 104_857_600;
@@ -16,8 +14,7 @@ pub const DEFAULT_MAX_FILE_BYTES: u64 = 104_857_600;
 pub const DEFAULT_MAX_PUSH_BYTES: u64 = 268_435_456;
 /// Default maximum drain on shutdown: 30 s.
 pub const DEFAULT_DRAIN_SECS: u64 = 30;
-/// The all-in-one image gives the gateway 40 seconds before a forced kill. The entrypoint keeps
-/// up to 5 seconds for stopping josh-proxy after the gateway drains, so leave a further margin.
+/// Maximum graceful drain duration supported by the deployment.
 pub const MAX_DRAIN_SECS: u64 = 30;
 /// Default interval of the keepalive packets sent while a push is processed: 5 s, the default
 /// of Git's own `receive.keepAlive` (#85).
@@ -51,8 +48,6 @@ pub struct GatewayConfig {
     pub max_push_bytes: u64,
     /// Resource limits (concurrent pushes, connections, timeouts, rate limit).
     pub limits: LimitsConfig,
-    /// Reference repository head, readiness, and rules-load bounds.
-    pub reference: ReferenceConfig,
     /// `GITACL_DRAIN_SECS` (default 30): on SIGTERM or SIGINT, the gateway stops accepting
     /// connections and lets requests in flight finish for at most this long, then exits.
     /// The host's delay before a forced stop must be at least as long.
@@ -117,7 +112,6 @@ impl GatewayConfig {
             max_file_bytes: bytes("GITACL_MAX_FILE_BYTES", DEFAULT_MAX_FILE_BYTES)?,
             max_push_bytes: bytes("GITACL_MAX_PUSH_BYTES", DEFAULT_MAX_PUSH_BYTES)?,
             limits: LimitsConfig::from_lookup(var)?,
-            reference: ReferenceConfig::from_lookup(var)?,
             drain_secs: match var("GITACL_DRAIN_SECS") {
                 None => DEFAULT_DRAIN_SECS,
                 Some(v) => match v.trim().parse::<u64>() {

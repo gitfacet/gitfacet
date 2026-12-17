@@ -14,10 +14,7 @@ git-acl-gateway = { path = "../gateway", version = "0.1.0", default-features = f
 gitacl-core = { path = "../core", version = "0.1.0" }
 gitfacet-engine = { path = "../facet-engine", version = "0.1.0" }
 gitacl-identity-oidc = { path = "../../modules/identity-oidc", version = "0.1.0" }
-gitacl-policy-josh = { path = "../../modules/policy-josh", version = "0.1.0" }
-gitacl-reference-repository = { path = "../../modules/reference-repository", version = "0.1.0" }
 gitacl-tenant-saas = { path = "../../modules/tenant-saas", version = "0.1.0" }
-gitacl-josh-pool = { path = "../../modules/josh-pool", version = "0.1.0" }
 gitacl-identity-dev = { path = "../../modules/identity-dev", version = "0.1.0", optional = true }
 anyhow = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots", "stream"] }

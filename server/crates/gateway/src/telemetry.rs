@@ -1,4 +1,5 @@
 //! Compile-time telemetry boundary for the gateway.
+#![allow(dead_code)]
 //!
 //! OpenTelemetry is only compiled when the `telemetry` feature is enabled. The public gateway
 //! uses this module's no-op implementation, which contains no OTLP dependencies or `OTEL_*`

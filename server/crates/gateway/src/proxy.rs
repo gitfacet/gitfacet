@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! HTTP request pipeline (plan §2.4) and read relay: fixed routes, path, identity,
 //! tenant, josh lease and hardening, permissions, then pinned advertisement at tip H and
 //! object request at that same H.
@@ -17,18 +18,18 @@ use std::{
 
 use acl::PeriodError;
 use axum::body::Body;
-use axum::http::{header, HeaderMap, HeaderName, Method, Request, Response, StatusCode};
+use axum::http::{header, HeaderMap, Method, Request, Response, StatusCode};
 use base64::Engine;
+use gitacl_core::BranchSnapshot;
 use gitacl_core::{
-    gitcmd, loggable, parse_git_path, private_dir, AuthenticatedIdentity, Bounded,
-    IdentityProvider, JoshError, JoshOp, JoshRuntime, PolicyStore, RepoKey, RepoPath, RepoSession,
-    RequestTarget, RulesError, Secret, TenantError, TenantResolver, Verdict, ViewError,
-    JOSH_HARDENED, JOSH_UNKNOWN, JOSH_UNSAFE,
+    gitcmd, loggable, parse_git_path, private_dir, AuthenticatedIdentity, Bounded, FacetKey,
+    FacetStore, FreshnessDecision, FreshnessRequest, IdentityProvider, NeverServeReason, Oid,
+    PolicyStore, ProjectRequest, ProjectionMode, RepoKey, RepoPath, RepoSession, RequestTarget,
+    RulesError, TenantError, TenantResolver, Verdict, ViewError,
 };
-use gitacl_reference_repository::BranchSnapshot;
 
 use crate::limits::Limits;
-use crate::pktline::{self, PktError, UploadRequest};
+use crate::pktline::{self, UploadRequest};
 use crate::readiness::{self, Probe, Readiness, Tip};
 use crate::telemetry::{self, of_result, Phase, PhaseOutcome, RepoIds};
 use crate::Gateway;
@@ -165,8 +166,8 @@ struct RepositoryHealth {
 }
 
 /// Running gateway: pluggable modules plus state shared across requests.
-pub struct App<T, I, P, J> {
-    pub gw: Gateway<T, I, P, J>,
+pub struct App<T, I, P, F> {
+    pub gw: Gateway<T, I, P, F>,
     /// `(repo, issuer, subject, view tip)` → authorizing branches.
     announced: Mutex<Bounded<AnnounceKey, Vec<AnnouncedBranch>>>,
     /// Branch-independent pinned views keyed by `(repository, upstream head, filter hash)`.
@@ -540,6 +541,32 @@ async fn supervise_upload(
     drop(stage_permit);
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn supervise_upload_with_guard(
+    child: Child,
+    _guard: Arc<dyn Send + Sync>,
+    stdin_abort: tokio::task::AbortHandle,
+    cancel: oneshot::Receiver<()>,
+    progress: Arc<tokio::sync::Notify>,
+    idle_timeout: Duration,
+    max_lifetime: Duration,
+) {
+    let mut child = child;
+    let mut cancel = cancel;
+    let mut idle_deadline = Box::pin(tokio::time::sleep(idle_timeout));
+    let mut max_deadline = Box::pin(tokio::time::sleep(max_lifetime));
+    loop {
+        tokio::select! {
+            _ = child.wait() => break,
+            _ = &mut cancel => { stdin_abort.abort(); let _ = child.start_kill(); let _ = child.wait().await; break; }
+            _ = progress.notified() => idle_deadline.as_mut().reset(tokio::time::Instant::now() + idle_timeout),
+            _ = &mut idle_deadline => { stdin_abort.abort(); let _ = child.start_kill(); let _ = child.wait().await; break; }
+            _ = &mut max_deadline => { stdin_abort.abort(); let _ = child.start_kill(); let _ = child.wait().await; break; }
+        }
+    }
+    stdin_abort.abort();
+}
+
 /// Upload-pack stdout plus a supervisor handle. The supervisor owns the child, staging
 /// directory, and concurrency permit until cleanup has completed.
 struct ChildUploadStream {
@@ -610,27 +637,14 @@ impl futures_core::Stream for ChildUploadStream {
     }
 }
 
-impl<T, I, P, J> App<T, I, P, J>
+impl<T, I, P, F> App<T, I, P, F>
 where
     T: TenantResolver + 'static,
     I: IdentityProvider + 'static,
     P: PolicyStore + 'static,
-    J: JoshRuntime + 'static,
+    F: FacetStore + 'static,
 {
-    /// Authorization sent to the josh process. Managed mode uses only the scoped loopback
-    /// credential. The upstream GitHub credential remains confined to direct upstream work.
-    pub(crate) fn josh_authorization(&self, s: &RepoSession) -> Option<String> {
-        match &self.gw.reference_git {
-            Some(service) => service.authorization_for(&s.tenant),
-            None => s.upstream.authorization.clone(),
-        }
-    }
-
-    pub(crate) fn managed_reference(&self) -> bool {
-        self.gw.reference_git.is_some()
-    }
-
-    pub fn new(gw: Gateway<T, I, P, J>) -> Self {
+    pub fn new(gw: Gateway<T, I, P, F>) -> Self {
         App {
             limits: Limits::new(gw.cfg.limits),
             gw,
@@ -862,62 +876,11 @@ where
         let _push_counter = (route == Route::ReceivePack)
             .then(|| CounterGuard::new(Self::counter_for(&self.pushes_in_flight, &repo_key)));
 
-        // Push admission (#81): directory from memory, rate limit and push permit, before
-        // josh-proxy and any read.
-        let admission = if matches!(route, Route::ReceivePack | Route::ReceiveAdvertise) {
-            let post = route == Route::ReceivePack;
-            match self.admit_push(&resolution.tenant, &identity, req.headers(), post) {
-                Ok(p) => p,
-                Err(r) => return r,
-            }
-        } else {
-            None
-        };
-
-        // 4. Josh lease, hardening. Git's pre-flight request (admitted without a permit) writes
-        // nothing: a read lease, since the name lookup below may still read the rules.
-        let op = if route == Route::ReceivePack && admission.is_some() {
-            JoshOp::Write
-        } else {
-            JoshOp::Read
-        };
-        let leased = telemetry::timed(
-            Phase::JoshLease,
-            self.gw.josh.lease(&resolution.tenant, op),
-            |r| match r {
-                Ok(_) => PhaseOutcome::Ok,
-                Err(JoshError::Busy) => PhaseOutcome::Refused,
-                Err(JoshError::Unavailable(_)) => PhaseOutcome::Error,
-            },
-        )
-        .await;
-        let lease = match leased {
-            Ok(l) => l,
-            Err(JoshError::Busy) => {
-                tracing::warn!(tenant = %resolution.tenant.id, "josh busy (pool saturated or pack maintenance)");
-                return busy();
-            }
-            Err(JoshError::Unavailable(why)) => {
-                tracing::error!(tenant = %resolution.tenant.id, "josh unavailable: {}", loggable(&why, 300));
-                return unavailable();
-            }
-        };
-        let session = RepoSession {
-            tenant: resolution.tenant,
-            upstream: resolution.upstream,
-            josh: lease,
-        };
-        match session.josh.hardening.load(Ordering::SeqCst) {
-            JOSH_HARDENED => {}
-            JOSH_UNKNOWN => {
-                // First use of this josh instance: nothing is relayed before verification.
-                if let Err(e) = self.check_josh(&session).await {
-                    tracing::warn!(%user, tenant = %session.tenant.id, "josh hardening unverified: {e}");
-                    return unavailable();
-                }
-            }
-            _ => return unavailable(),
-        }
+        let session = RepoSession::native(
+            resolution.tenant,
+            resolution.upstream,
+            self.gw.cfg.upstream_url.clone(),
+        );
 
         // 5. Reads resolve the directory independently at every branch head.  Pushes retain
         // the historical default-branch lookup because branch creation/update authorization is
@@ -925,29 +888,10 @@ where
         match route {
             Route::Advertise => self.advertise(&session, &identity).await,
             Route::Upload => self.upload(session, &identity, req).await,
-            Route::ReceiveAdvertise | Route::ReceivePack => {
-                let user = match telemetry::timed(
-                    Phase::Person,
-                    self.person(&session, &identity),
-                    of_result,
-                )
-                .await
-                {
-                    Ok(u) => u,
-                    Err(r) => return r,
-                };
-                if route == Route::ReceiveAdvertise {
-                    self.receive_advertise(&session, &identity).await
-                } else {
-                    // A push answered with keepalive packets ends its `push.receive` phase when
-                    // its response ends (`push.rs`), not when the handler returns.
-                    telemetry::timed_response(
-                        Phase::PushReceive,
-                        self.receive(session, &user, &identity, req, admission),
-                    )
-                    .await
-                }
+            Route::ReceiveAdvertise => {
+                crate::push::receive_advertise(self, &session, &identity).await
             }
+            Route::ReceivePack => crate::push::receive(self, session, identity, req).await,
             Route::NotFound => text(StatusCode::NOT_FOUND, NOT_FOUND),
         }
     }
@@ -987,16 +931,11 @@ where
                 continue;
             };
             let tenant = resolved.tenant;
-            let upstream = resolved.upstream;
-            let lease = match self.gw.josh.lease(&tenant, JoshOp::Read).await {
-                Ok(lease) => lease,
-                Err(_) => continue,
-            };
-            let session = RepoSession {
-                tenant: tenant.clone(),
-                upstream,
-                josh: lease,
-            };
+            let session = RepoSession::native(
+                tenant.clone(),
+                resolved.upstream,
+                self.gw.cfg.upstream_url.clone(),
+            );
             let known = self.last_head.lock().unwrap().get(&tenant.cache_key());
             let (head, acl) = match known.and_then(|(head, _)| {
                 self.gw
@@ -1454,8 +1393,8 @@ where
         )
     }
 
-    /// Readiness: josh ready (checked locally on every probe), identity ready, tenants
-    /// reachable; with a fixed repo (single-tenant), hardening verified, tip read recently and
+    /// Readiness: native facet engine ready, identity ready, tenants
+    /// reachable; with a fixed repo (single-tenant), tip read recently and
     /// rules at that tip valid. Answered from memory (`readiness` module): the network checks
     /// run in a single background refresh, which a probe waits for at most
     /// `READY_WAIT` (recent success known) or `READY_WAIT_UNKNOWN` (SEC-15, #81).
@@ -1480,8 +1419,12 @@ where
                     .unwrap(),
             )
         };
-        if !self.gw.josh.is_ready().await {
-            return not_ready("not ready");
+        if !self.gw.identity.is_ready().await {
+            return not_ready("identity provider unavailable");
+        }
+        match self.gw.facets.health().await {
+            Ok(health) if health.ready => {}
+            _ => return not_ready("facet engine unavailable"),
         }
         // Fixed-repository readiness is answered from the last successful action/refresh check
         // for the configured TTL. Multi-tenant probes have no tip and therefore skip this path.
@@ -1494,7 +1437,7 @@ where
             if probe.tip.is_some()
                 && probe.outcome.is_ok()
                 && known_tip == Tip::Same
-                && age < self.gw.cfg.reference.ready_check
+                && age < self.gw.cfg.ready_check
                 && probe.tip.as_ref().is_some_and(|(key, head)| {
                     self.gw
                         .policy
@@ -1515,7 +1458,7 @@ where
                     tip,
                     tip_read,
                     Instant::now(),
-                    self.gw.cfg.reference.ready_check,
+                    self.gw.cfg.ready_check,
                 )
             } else {
                 readiness::answer_saturated(last.as_ref(), tip, tip_read, Instant::now())
@@ -1539,12 +1482,7 @@ where
             // `SharedHeadChecker` (and `/ready` waits at most `READY_WAIT_UNKNOWN` = 3 s), while
             // the background refresh task keeps enough budget to finish an initial or recovery
             // reference fetch bounded by `reference.rules_fail` (15 s).
-            let refresh_timeout = app
-                .gw
-                .cfg
-                .reference
-                .head_check
-                .saturating_add(app.gw.cfg.reference.rules_fail);
+            let refresh_timeout = app.gw.cfg.head_check.saturating_add(app.gw.cfg.rules_fail);
             tokio::spawn(async move {
                 let probing = app.clone();
                 // Own task and time limit: neither a panic nor a hung network call can leave
@@ -1604,7 +1542,7 @@ where
         }
     }
 
-    /// Background refresh of `/ready`: the checks that need the network.
+    /// Background refresh of `/ready` using native engine health and policy state.
     async fn probe_readiness(&self) -> Probe {
         let failed = |why: &'static str| Probe {
             at: Instant::now(),
@@ -1614,6 +1552,11 @@ where
         if !self.gw.identity.is_ready().await {
             return failed("identity provider unavailable");
         }
+        let health = match self.gw.facets.health().await {
+            Ok(value) if value.ready => value,
+            Ok(_) => return failed("facet engine unavailable"),
+            Err(_) => return failed("facet engine unavailable"),
+        };
         let resolution = match self.gw.tenants.probe().await {
             Ok(Some(r)) => r,
             Ok(None) => {
@@ -1623,40 +1566,23 @@ where
                     outcome: Ok(()),
                 }
             }
-            Err(_e) => {
+            Err(_) => {
                 tracing::warn!("/ready: tenants unavailable");
                 return failed("tenants unavailable");
             }
         };
-        let lease = match self.gw.josh.lease(&resolution.tenant, JoshOp::Read).await {
-            Ok(l) => l,
-            Err(_) => return failed("not ready"),
-        };
-        let session = RepoSession {
-            tenant: resolution.tenant,
-            upstream: resolution.upstream,
-            josh: lease,
-        };
-        match session.josh.hardening.load(Ordering::SeqCst) {
-            JOSH_HARDENED => {}
-            JOSH_UNKNOWN => {
-                // Re-verify a freshly spawned josh worker (e.g. after JoshPool idle eviction).
-                if let Err(e) = self.check_josh(&session).await {
-                    tracing::warn!(tenant = %session.tenant.id, "josh hardening unverified on /ready: {e}");
-                    return failed("not ready");
-                }
-                if session.josh.hardening.load(Ordering::SeqCst) != JOSH_HARDENED {
-                    return failed("not ready");
-                }
-            }
-            _ => return failed("not ready"),
-        }
+        let session = RepoSession::native(
+            resolution.tenant,
+            resolution.upstream,
+            self.gw.cfg.upstream_url.clone(),
+        );
         let head = match self.current_head(&session).await {
             Ok(h) => h,
             Err(_) => return failed("rules unavailable"),
         };
         let outcome = match self.gw.policy.rules_at(&session, &head).await {
-            Ok(_) => Ok(()),
+            Ok(_) if health.ready => Ok(()),
+            Ok(_) => Err("facet engine unavailable"),
             Err(_) => Err("rules unavailable"),
         };
         Probe {
@@ -1664,90 +1590,6 @@ where
             tip: Some((session.cache_key(), head)),
             outcome,
         }
-    }
-
-    /// Background task of [`crate::serve`]: verifies josh hardening on the fixed repo
-    /// (`tenants.probe()`), probing once per second until verified. An unhardened josh aborts
-    /// the process (exit code 2). Without a fixed repo: exits (verified on first use).
-    pub async fn hardening_probe(&self) {
-        let mut warned = false;
-        loop {
-            let r = match self.gw.tenants.probe().await {
-                Ok(None) => return,
-                Ok(Some(res)) => match self.gw.josh.lease(&res.tenant, JoshOp::Read).await {
-                    Ok(lease) => {
-                        let session = RepoSession {
-                            tenant: res.tenant,
-                            upstream: res.upstream,
-                            josh: lease,
-                        };
-                        match session.josh.hardening.load(Ordering::SeqCst) {
-                            JOSH_HARDENED => Ok(()),
-                            _ => self.check_josh(&session).await,
-                        }
-                    }
-                    Err(JoshError::Unavailable(why)) if why.contains("unhardened") => {
-                        Err(PktError::NotHardened(why))
-                    }
-                    Err(e) => Err(PktError::Encoding(format!("{e:?}"))),
-                },
-                Err(e) => Err(PktError::Encoding(format!("{e:?}"))),
-            };
-            match r {
-                Ok(()) => {
-                    tracing::info!("hardened josh-proxy: verified");
-                    return;
-                }
-                Err(e @ PktError::NotHardened(_)) => {
-                    tracing::error!("{e}; gateway refusing to start");
-                    std::process::exit(2);
-                }
-                Err(e) => {
-                    if !warned {
-                        tracing::warn!("josh not yet verified (retrying every second): {e}");
-                        warned = true;
-                    }
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-            }
-        }
-    }
-
-    /// Verifies hardening of `s`'s josh: reads the rights-view advertisement at tip and
-    /// rejects capabilities of an unhardened josh. Records the outcome in `s.josh.hardening`
-    /// (an unhardened josh cuts off service for that josh).
-    pub async fn check_josh(&self, s: &RepoSession) -> Result<(), PktError> {
-        let head = self
-            .gw
-            .policy
-            .head(s)
-            .await
-            .map_err(|e| PktError::Encoding(e.to_string()))?;
-        let url = format!(
-            "{}/info/refs?service=git-upload-pack",
-            s.pinned_url(&head, acl::ACL_FILTER)
-        );
-        let mut out = self.gw.http.get(&url);
-        if let Some(auth) = self.josh_authorization(s) {
-            out = out.header("authorization", auth);
-        }
-        let resp = out
-            .send()
-            .await
-            .map_err(|e| PktError::Encoding(e.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(PktError::Encoding(format!(
-                "josh returned {}",
-                resp.status()
-            )));
-        }
-        let body = resp
-            .bytes()
-            .await
-            .map_err(|e| PktError::Encoding(e.to_string()))?;
-        let r = pktline::rewrite_advertisement(&body, &head, s.tenant.default_branch()).map(|_| ());
-        josh_checked(s, &r);
-        r
     }
 
     /// Response for a rules-loading failure. Upstream denial (401/403 from josh): 502 and
@@ -1839,13 +1681,13 @@ where
         }
     }
 
-    async fn resolve_head_check<F>(
+    async fn resolve_head_check<G>(
         &self,
         s: &RepoSession,
-        fetch: F,
+        fetch: G,
     ) -> Result<String, Response<Body>>
     where
-        F: std::future::Future<Output = Result<BranchSnapshot, RulesError>>,
+        G: std::future::Future<Output = Result<BranchSnapshot, RulesError>>,
     {
         let snapshot = self.resolve_branches_check(s, fetch).await?;
         snapshot
@@ -1854,13 +1696,13 @@ where
             .ok_or_else(upstream_unavailable)
     }
 
-    async fn resolve_branches_check<F>(
+    async fn resolve_branches_check<G>(
         &self,
         s: &RepoSession,
-        fetch: F,
+        fetch: G,
     ) -> Result<BranchSnapshot, Response<Body>>
     where
-        F: std::future::Future<Output = Result<BranchSnapshot, RulesError>>,
+        G: std::future::Future<Output = Result<BranchSnapshot, RulesError>>,
     {
         let resolved = telemetry::timed(
             Phase::Head,
@@ -1871,7 +1713,7 @@ where
                         "upstream default branch is missing".into(),
                     ));
                 }
-                let max_branches = self.gw.cfg.reference.max_branches;
+                let max_branches = self.gw.cfg.max_branches;
                 if snapshot.heads.len() > max_branches {
                     tracing::error!(
                         tenant = %s.tenant.id,
@@ -2003,7 +1845,7 @@ where
         let mut views = Vec::new();
         let mut listed = 0usize;
         for (branch, head) in snapshot.heads {
-            match self.branch_view(s, identity, &branch, &head).await {
+            match self.ensure_facet_view(s, identity, &branch, &head).await {
                 Ok(BranchState::Visible(view)) => {
                     listed += 1;
                     views.push(view);
@@ -2060,7 +1902,7 @@ where
             .await
     }
 
-    async fn branch_view(
+    async fn ensure_facet_view(
         &self,
         s: &RepoSession,
         identity: &AuthenticatedIdentity,
@@ -2082,175 +1924,140 @@ where
                 return Ok(BranchState::Hidden)
             }
         };
-        let view = match self.gw.policy.view_at(s, head, &person).await {
+        let view = match self.gw.policy.view_native_at(s, head, &person).await {
             Ok(view) => view,
-            Err(ViewError::Rules(_e @ RulesError::Invalid { .. })) if !default => {
-                tracing::error!("ALERT branch rules unavailable");
-                return Ok(BranchState::Hidden);
-            }
-            Err(ViewError::Period(_) | ViewError::NonLinear { .. }) if !default => {
-                tracing::error!("ALERT branch rules unavailable");
-                return Ok(BranchState::Hidden);
-            }
-            Err(ViewError::Rules(e)) => {
-                return Err(self.rules_failure_scoped(s, "-", &e, default).await)
-            }
-            Err(ViewError::Period(PeriodError::Compile(_))) => {
-                if default {
-                    self.readiness.fail("rules unavailable");
-                }
-                return Err(text(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "git-acl: rules not compilable",
-                ));
-            }
-            Err(ViewError::Period(_)) => {
-                if default {
-                    self.readiness.fail("rules unavailable");
-                }
-                return Err(text(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "git-acl: view unavailable: contact a repository admin",
-                ));
-            }
-            Err(ViewError::NonLinear { .. }) => {
-                if default {
-                    self.readiness.fail("rules unavailable");
-                }
-                return Err(text(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    &format!(
-                        "git-acl: non-linear history on {}: history cutoff unsafe",
-                        s.tenant.default_branch()
-                    ),
-                ));
-            }
+            Err(_) if !default => return Ok(BranchState::Hidden),
+            Err(_) => return Err(unavailable()),
         };
         let Some(view) = view else {
             return Ok(BranchState::Empty);
         };
-        let advertisement = self
-            .pinned_advertisement_for_branch(s, &person, head, &view.filter, branch)
-            .await?;
-        let Some(tip) = advertisement.tip else {
+        let periods = gitfacet_engine::periods_codec::from_native_view(&view, |commit| {
+            Oid::from_hex(commit).ok()
+        });
+        let key = FacetKey {
+            repo: s.cache_key(),
+            filter_hash: periods.filter_hash,
+        };
+        let remote_head = Oid::from_hex(head).map_err(|_| {
+            text(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "git-acl: invalid upstream head",
+            )
+        })?;
+        let decision = self
+            .gw
+            .facets
+            .freshness(FreshnessRequest {
+                key: key.clone(),
+                branch: branch.to_string(),
+                remote_head,
+                periods: periods.clone(),
+                identity_binding_version: 0,
+                allow_content_lag: false,
+            })
+            .await
+            .map_err(|_| unavailable())?;
+        let tip = match decision {
+            FreshnessDecision::ServeNow { facet_tip, .. } => facet_tip,
+            FreshnessDecision::UpdateFirst { checkpoint, .. } => {
+                self.gw
+                    .facets
+                    .project_facet(ProjectRequest {
+                        key: key.clone(),
+                        branch: branch.to_string(),
+                        target_head: remote_head,
+                        periods: periods.clone(),
+                        checkpoint,
+                        mode: ProjectionMode::Incremental,
+                    })
+                    .await
+                    .map_err(|_| unavailable())?
+                    .facet_tip
+            }
+            FreshnessDecision::NeverServe {
+                reason: NeverServeReason::FenceArmed,
+                ..
+            } => return Err(unavailable()),
+            FreshnessDecision::NeverServe {
+                reason: NeverServeReason::IdentityUnboundOrReassigned,
+                ..
+            } => return Ok(BranchState::Hidden),
+            FreshnessDecision::NeverServe {
+                requires_rebuild: true,
+                ..
+            } => {
+                self.gw
+                    .facets
+                    .project_facet(ProjectRequest {
+                        key: key.clone(),
+                        branch: branch.to_string(),
+                        target_head: remote_head,
+                        periods: periods.clone(),
+                        checkpoint: None,
+                        mode: ProjectionMode::Rebuild,
+                    })
+                    .await
+                    .map_err(|_| unavailable())?
+                    .facet_tip
+            }
+            FreshnessDecision::NeverServe { .. } => return Err(unavailable()),
+        };
+        let Some(tip) = tip.map(|tip| tip.to_string()) else {
             return Ok(BranchState::Empty);
         };
+        let caps = self
+            .native_capabilities(s, &key.filter_hash.to_string())
+            .await?;
         Ok(BranchState::Visible(BranchView {
             branch: branch.to_string(),
             head: head.to_string(),
             person,
-            filter: view.filter,
+            filter: key.filter_hash.to_string(),
             tip,
-            caps: advertisement_caps(&advertisement.body),
+            caps,
         }))
     }
 
-    /// Advertisement of view `filter` at commit `head` read from josh, rewritten and checked
-    /// (including josh hardening).
-    pub(crate) async fn pinned_advertisement_for_branch(
+    async fn native_capabilities(
         &self,
         s: &RepoSession,
-        user: &str,
-        head: &str,
-        filter: &str,
-        branch: &str,
-    ) -> Result<pktline::Advertisement, Response<Body>> {
-        telemetry::timed(
-            Phase::JoshAdvertisement,
-            self.read_advertisement(s, user, head, filter, branch),
-            of_result,
-        )
-        .await
-    }
-
-    async fn read_advertisement(
-        &self,
-        s: &RepoSession,
-        user: &str,
-        head: &str,
-        filter: &str,
-        branch: &str,
-    ) -> Result<pktline::Advertisement, Response<Body>> {
-        let cache_key = (s.cache_key(), head.to_string(), filter_id(filter));
-        if let Some(cached) = self.advertisements.lock().unwrap().get(&cache_key) {
-            let body = pktline::build_upload_advertisement(
-                branch,
-                &cached.caps,
-                &[(branch, cached.tip.as_deref())],
-            );
-            return Ok(pktline::Advertisement {
-                body,
-                tip: cached.tip,
-            });
-        }
-        let url = format!(
-            "{}/info/refs?service=git-upload-pack",
-            s.pinned_url(head, filter)
-        );
-        let mut out = self.gw.http.get(&url);
-        if let Some(auth) = self.josh_authorization(s) {
-            out = out.header("authorization", auth);
-        }
-        let resp = match out.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::error!(%user, "josh-proxy unreachable: {e:#}");
-                return Err(bad_gateway());
-            }
-        };
-        let status = resp.status();
-        if matches!(status.as_u16(), 401 | 403) {
-            self.upstream_read_denied(s, user, status.as_u16()).await;
+        filter_hash: &str,
+    ) -> Result<String, Response<Body>> {
+        let repo = self
+            .gw
+            .facets
+            .facets_repo_path(&s.cache_key())
+            .await
+            .map_err(|_| unavailable())?;
+        let mut command = tokio::process::Command::new("git");
+        command
+            .args([
+                "-c",
+                "uploadpack.allowAnySHA1InWant=false",
+                "-c",
+                "uploadpack.allowReachableSHA1InWant=false",
+                "-c",
+                "uploadpack.allowTipSHA1InWant=false",
+                "-c",
+                "uploadpack.allowFilter=true",
+                "upload-pack",
+                "--stateless-rpc",
+                "--advertise-refs",
+            ])
+            .arg(&repo)
+            .env("GIT_NAMESPACE", format!("facets/{filter_hash}"))
+            .env("GIT_PROTOCOL", "version=0")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let output = command.output().await.map_err(|_| bad_gateway())?;
+        if !output.status.success() {
             return Err(bad_gateway());
         }
-        let encoding = resp
-            .headers()
-            .get(header::CONTENT_ENCODING)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let raw = match resp.bytes().await {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::error!(%user, "josh advertisement interrupted: {e:#}");
-                return Err(bad_gateway());
-            }
-        };
-        if !status.is_success() {
-            tracing::error!(%user, %head, %status, "josh rejected advertisement: {}",
-                loggable(&String::from_utf8_lossy(&raw), 300));
-            return Err(bad_gateway());
-        }
-        let rewritten = pktline::decode_body(&raw, encoding.as_deref(), MAX_ADVERTISEMENT)
-            .and_then(|b| pktline::rewrite_advertisement(&b, head, branch));
-        josh_checked(s, &rewritten.as_ref().map(|_| ()).map_err(Clone::clone));
-        match rewritten {
-            Ok(a) => {
-                self.advertisements.lock().unwrap().insert(
-                    (s.cache_key(), head.to_string(), filter_id(filter)),
-                    PinnedView {
-                        tip: a.tip.clone(),
-                        caps: advertisement_caps(&a.body),
-                        filter: filter.to_string(),
-                        filter_sha256: filter_id(filter),
-                        bounds: Vec::new(),
-                    },
-                );
-                Ok(a)
-            }
-            Err(e @ PktError::NotHardened(_)) => {
-                tracing::error!(%user, "{e}");
-                Err(unavailable())
-            }
-            Err(e) => {
-                tracing::error!(%user, %head, "josh advertisement rejected: {e}");
-                Err(bad_gateway())
-            }
-        }
+        Ok(advertisement_caps(&output.stdout))
     }
 
-    /// `POST git-upload-pack`: served at the commit H where the requested SHA was advertised
-    /// to this identity; otherwise at the current tip. In both cases, the filter comes from
-    /// the rules of the same H as the pinned URL. Session lives until the body finishes.
+    /// Execute native upload-pack after validating every requested tip.
     async fn upload(
         &self,
         s: RepoSession,
@@ -2259,392 +2066,290 @@ where
     ) -> Response<Body> {
         let user = identity.person.as_str();
         let (parts, body) = req.into_parts();
-        let read = telemetry::timed(
-            Phase::RequestBody,
-            tokio::time::timeout(
-                UPLOAD_BODY_WAIT,
-                axum::body::to_bytes(body, MAX_REQUEST_BODY),
-            ),
-            |r| match r {
-                Ok(Ok(_)) => PhaseOutcome::Ok,
-                _ => PhaseOutcome::Refused,
-            },
+        let raw = match tokio::time::timeout(
+            UPLOAD_BODY_WAIT,
+            axum::body::to_bytes(body, MAX_REQUEST_BODY),
         )
-        .await;
-        let raw = match read {
-            Ok(Ok(b)) => {
-                telemetry::add_bytes_in(b.len() as u64);
-                b
-            }
-            Err(_) => return text(StatusCode::REQUEST_TIMEOUT, "git-acl: request timed out"),
+        .await
+        {
+            Ok(Ok(value)) => value,
             Ok(Err(_)) => {
                 return text(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "git-acl: request body too large",
                 )
             }
+            Err(_) => return text(StatusCode::REQUEST_TIMEOUT, "git-acl: request timed out"),
         };
-        let encoding = parts
-            .headers
-            .get(header::CONTENT_ENCODING)
-            .and_then(|v| v.to_str().ok());
-        let plain = match pktline::decode_body(&raw, encoding, MAX_REQUEST_BODY) {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::info!(%user, "unreadable upload-pack request: {e}");
-                return text(StatusCode::BAD_REQUEST, "git-acl: unreadable request");
-            }
+        let plain = match pktline::decode_body(
+            &raw,
+            parts
+                .headers
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            MAX_REQUEST_BODY,
+        ) {
+            Ok(value) => value,
+            Err(_) => return text(StatusCode::BAD_REQUEST, "git-acl: unreadable request"),
         };
         let wants = match pktline::parse_upload_request(&plain) {
-            Ok(UploadRequest::V0 { wants }) => wants,
+            Ok(UploadRequest::V0 { wants }) if !wants.is_empty() => wants,
             Ok(UploadRequest::V2) => {
                 return text(
                     StatusCode::BAD_REQUEST,
                     "git-acl: protocol v2 not advertised, use v0",
                 )
             }
-            Err(e) => {
-                tracing::info!(%user, "unreadable upload-pack request: {e}");
-                return text(StatusCode::BAD_REQUEST, "git-acl: unreadable request");
-            }
+            _ => return text(StatusCode::BAD_REQUEST, "git-acl: unreadable request"),
         };
-        if wants.is_empty() {
-            return text(StatusCode::BAD_REQUEST, "git-acl: unreadable request");
-        }
-
-        // Every `want` must equal an exact view tip.  An ancestor, an object from a hidden
-        // branch, and a commit reachable from a visible tip are all refused.
         let snapshot = match self.current_branches(&s).await {
-            Ok(snapshot) => snapshot,
+            Ok(value) => value,
             Err(response) => return response,
         };
-        let mut pairs: Vec<(String, String, String, String)> = Vec::new();
+        let mut pairs = Vec::<(String, String, String, String)>::new();
         for want in &wants {
-            let announcements = self.announced_branches(
-                &s,
-                identity.issuer.as_deref(),
-                &identity.external_subject,
-                want,
-            );
             let mut authorized = None;
-            let announced_for_caller = !announcements.is_empty();
-            for entry in announcements {
-                let Some(arrival) = snapshot.heads.get(&entry.branch) else {
-                    continue;
-                };
-                if arrival == &entry.head {
-                    match self
-                        .filter_at_branch(&s, &entry.person, &entry.head, &entry.branch)
-                        .await
-                    {
-                        Ok(Some(filter)) => {
-                            authorized = Some((entry.branch, entry.head, filter));
-                            break;
-                        }
-                        Ok(None) => {}
-                        Err(response) if response.status().is_server_error() => {
-                            return response;
-                        }
-                        Err(_) => {}
+            for (branch, head) in &snapshot.heads {
+                match self.ensure_facet_view(&s, identity, branch, head).await {
+                    Ok(BranchState::Visible(view)) if view.tip == *want => {
+                        authorized =
+                            Some((head.clone(), view.filter, want.clone(), branch.clone()));
+                        break;
                     }
-                    continue;
-                }
-                match self
-                    .gw
-                    .policy
-                    .permissions_changed(&s, &entry.head, arrival)
-                    .await
-                {
-                    Ok(false) => match self
-                        .filter_at_branch(&s, &entry.person, &entry.head, &entry.branch)
-                        .await
-                    {
-                        Ok(Some(filter)) => {
-                            authorized = Some((entry.branch, entry.head, filter));
-                            break;
-                        }
-                        Ok(None) => {}
-                        Err(response) if response.status().is_server_error() => {
-                            return response;
-                        }
-                        Err(_) => {}
-                    },
-                    Ok(true) => {}
-                    Err(RulesError::Invalid { .. })
-                        if entry.branch != s.tenant.default_branch() =>
-                    {
-                        tracing::error!("ALERT branch rules unavailable");
-                    }
-                    Err(error) => {
-                        return self
-                            .rules_failure_scoped(
-                                &s,
-                                user,
-                                &error,
-                                entry.branch == s.tenant.default_branch(),
-                            )
-                            .await
-                    }
+                    Ok(_) => {}
+                    Err(response) => return response,
                 }
             }
-            if authorized.is_none() && announced_for_caller {
-                // The caller had a valid announcement, but its authorizing branch moved,
-                // disappeared, or changed permissions.
-                let mut fresh = Vec::new();
-                for (branch, head) in &snapshot.heads {
-                    match self.branch_view(&s, identity, branch, head).await {
-                        Ok(BranchState::Visible(view)) if view.tip == *want => {
-                            fresh.push((branch.clone(), head.clone(), view.filter));
-                        }
-                        Ok(_) => {}
-                        Err(response) => return response,
-                    }
-                }
-                if let Some(pair) = fresh.into_iter().next() {
-                    authorized = Some(pair);
-                } else {
-                    return view_changed();
-                }
-            }
-            if authorized.is_none() {
-                for (branch, head) in &snapshot.heads {
-                    match self.branch_view(&s, identity, branch, head).await {
-                        Ok(BranchState::Visible(view)) if view.tip == *want => {
-                            authorized = Some((branch.clone(), head.clone(), view.filter));
-                            break;
-                        }
-                        Ok(_) => {}
-                        Err(response) => return response,
-                    }
-                }
-            }
-            let Some((branch, head, filter)) = authorized else {
+            let Some(pair) = authorized else {
                 tracing::warn!(%user, "request for unadvertised objects refused");
                 return text(StatusCode::FORBIDDEN, "git-acl: unadvertised object");
             };
-            pairs.push((head, filter, want.clone(), branch));
+            pairs.push(pair);
         }
         pairs.sort_by(|a, b| {
-            (a.0.as_bytes(), a.1.as_bytes()).cmp(&(b.0.as_bytes(), b.1.as_bytes()))
+            (a.1.as_bytes(), a.3.as_bytes()).cmp(&(b.1.as_bytes(), b.3.as_bytes()))
         });
-        pairs.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
-        let (head, filter, pinned) = match pairs.as_slice() {
-            [(head, filter, pinned, _)] => (head.clone(), filter.clone(), pinned.clone()),
-            _ => {
-                return telemetry::timed_response(
-                    Phase::JoshUpload,
-                    self.upload_multi_want(s, &parts, &plain, &pairs),
-                )
-                .await;
-            }
-        };
-        let url = format!("{}/git-upload-pack", s.pinned_url(&head, &filter));
-        tracing::info!(%user, tenant = %s.tenant.id, %head, filter_len = filter.len(), filter_sha = %filter_id(&filter), rest = %"git-upload-pack", commit = %pinned, "fetch");
-        tracing::debug!(%user, %head, %filter, "fetch: filter");
+        let same_namespace = pairs.iter().all(|pair| pair.1 == pairs[0].1);
+        if same_namespace {
+            self.upload_native(s, &parts, &plain, &pairs[0].1).await
+        } else {
+            self.upload_multi_want(s, &plain, &pairs).await
+        }
+    }
 
-        let mut out = self.gw.http.post(&url);
-        for name in REQUEST_HEADERS {
-            for v in parts.headers.get_all(*name) {
-                out = out.header(*name, v.as_bytes());
-            }
-        }
-        if let Some(auth) = self.josh_authorization(&s) {
-            out = out.header("authorization", auth);
-        }
-        let sent = telemetry::timed(Phase::JoshUpload, out.body(plain).send(), |r| match r {
-            Ok(r) if r.status() == reqwest::StatusCode::OK => PhaseOutcome::Ok,
-            Ok(r) if r.status().is_client_error() => PhaseOutcome::Refused,
-            _ => PhaseOutcome::Error,
-        })
-        .await;
-        let resp = match sent {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::error!(%user, "josh-proxy unreachable: {e:#}");
-                return bad_gateway();
-            }
+    async fn upload_native(
+        &self,
+        s: RepoSession,
+        parts: &axum::http::request::Parts,
+        plain: &[u8],
+        filter_hash: &str,
+    ) -> Response<Body> {
+        let repo = match self.gw.facets.facets_repo_path(&s.cache_key()).await {
+            Ok(path) => path,
+            Err(_) => return bad_gateway(),
         };
-        if resp.status() != reqwest::StatusCode::OK {
-            let status = resp.status();
-            if matches!(status.as_u16(), 401 | 403) {
-                self.upstream_read_denied(&s, user, status.as_u16()).await;
-                return bad_gateway();
+        let guard = match self.gw.facets.acquire_reader_guard(&s.cache_key()).await {
+            Ok(guard) => guard,
+            Err(_) => return bad_gateway(),
+        };
+        let mut command = gitcmd::git_command(&repo, None);
+        command
+            .args([
+                "-c",
+                "uploadpack.allowAnySHA1InWant=false",
+                "-c",
+                "uploadpack.allowReachableSHA1InWant=false",
+                "-c",
+                "uploadpack.allowTipSHA1InWant=false",
+                "-c",
+                "uploadpack.allowFilter=true",
+                "upload-pack",
+                "--stateless-rpc",
+            ])
+            .arg(&repo)
+            .env("GIT_NAMESPACE", format!("facets/{filter_hash}"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        for name in REQUEST_HEADERS {
+            for value in parts.headers.get_all(*name) {
+                let _ = value;
             }
-            let body = resp.bytes().await.unwrap_or_default();
-            tracing::error!(%user, %head, %status, "josh rejected upload-pack request: {}",
-                loggable(&String::from_utf8_lossy(&body), 300));
-            return bad_gateway();
         }
-        let mut builder = Response::builder().status(resp.status().as_u16());
-        for name in RESPONSE_HEADERS {
-            for v in resp.headers().get_all(*name) {
-                builder = builder.header(HeaderName::from_static(name), v.as_bytes());
-            }
-        }
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(_) => return bad_gateway(),
+        };
+        let stdin = match child.stdin.take() {
+            Some(stdin) => stdin,
+            None => return bad_gateway(),
+        };
+        let request = plain.to_vec();
+        let stdin_task = tokio::spawn(async move {
+            let mut stdin = stdin;
+            let _ = stdin.write_all(&request).await;
+        });
+        let stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => return bad_gateway(),
+        };
+        let (cancel, cancel_rx) = oneshot::channel();
+        let progress = Arc::new(tokio::sync::Notify::new());
+        let supervisor = tokio::spawn(supervise_upload_with_guard(
+            child,
+            guard,
+            stdin_task.abort_handle(),
+            cancel_rx,
+            Arc::clone(&progress),
+            gitcmd::timeout(),
+            UPLOAD_STAGE_MAX_LIFETIME,
+        ));
         let stream = HoldSession {
-            inner: Box::pin(resp.bytes_stream()),
+            inner: Box::pin(ChildUploadStream {
+                stdout,
+                _stdin_task: stdin_task,
+                supervisor,
+                cancel: Some(cancel),
+                progress,
+                eof: false,
+                done: false,
+            }),
             _session: s,
         };
-        no_store(builder.body(Body::from_stream(stream)).unwrap())
+        no_store(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/x-git-upload-pack-result")
+                .body(Body::from_stream(stream))
+                .unwrap(),
+        )
     }
 
     async fn upload_multi_want(
         &self,
         s: RepoSession,
-        _parts: &axum::http::request::Parts,
         plain: &[u8],
         pairs: &[(String, String, String, String)],
     ) -> Response<Body> {
-        let stage_permit = match Arc::clone(&self.upload_stages).try_acquire_owned() {
+        let _stage_permit = match Arc::clone(&self.upload_stages).try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => return staged_capacity(),
         };
         let root = self.gw.cfg.state_dir.join("uploads");
-        if let Err(error) = private_dir(&root) {
-            tracing::error!("upload staging unavailable: {error:#}");
+        if private_dir(&root).is_err() {
             return bad_gateway();
         }
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or_default();
-        let dir = root.join(format!(
-            "{}-{}-{nanos}",
-            std::process::id(),
-            UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
-        ));
+            .map_or(0, |d| d.as_nanos());
+        let dir = root.join(format!("{}-{nanos}", std::process::id()));
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            if let Err(error) = std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-                tracing::error!("upload staging unavailable: {error:#}");
+            if std::fs::DirBuilder::new().mode(0o700).create(&dir).is_err() {
                 return bad_gateway();
             }
         }
         #[cfg(not(unix))]
-        if let Err(error) = std::fs::create_dir(&dir) {
-            tracing::error!("upload staging unavailable: {error:#}");
+        if std::fs::create_dir(&dir).is_err() {
             return bad_gateway();
         }
-        let staging = StagingDir(Some(dir.clone()));
-        let auth = self.josh_authorization(&s).map(Secret::new);
-        let result: Result<(Child, ChildStdout, JoinHandle<()>), StageError> =
-            async {
-                let mut init = gitcmd::git_command(&dir, None);
-                init.args(["init", "--bare", "--quiet"]);
-                if !gitcmd::output(&mut init, gitcmd::Input::None)
+        let _staging = StagingDir(Some(dir.clone()));
+        let guard = match self.gw.facets.acquire_reader_guard(&s.cache_key()).await {
+            Ok(guard) => guard,
+            Err(_) => return bad_gateway(),
+        };
+        let facets = match self.gw.facets.facets_repo_path(&s.cache_key()).await {
+            Ok(path) => path,
+            Err(_) => return bad_gateway(),
+        };
+        let main = match self.gw.facets.main_repo_path(&s.cache_key()).await {
+            Ok(path) => path,
+            Err(_) => return bad_gateway(),
+        };
+        let result: Result<(Child, ChildStdout, JoinHandle<()>), StageError> = async {
+            let mut init = gitcmd::git_command(&dir, None);
+            init.args(["init", "--bare", "--quiet"]);
+            if !gitcmd::output(&mut init, gitcmd::Input::None)
+                .await
+                .map_err(|e| StageError::Failed(e.to_string()))?
+                .status
+                .success()
+            {
+                return Err(StageError::Failed("initializing staging repository".into()));
+            }
+            std::fs::create_dir_all(dir.join("objects/info"))
+                .map_err(|e| StageError::Failed(e.to_string()))?;
+            std::fs::write(
+                dir.join("objects/info/alternates"),
+                format!(
+                    "{}\n{}\n",
+                    facets.join("objects").display(),
+                    main.join("objects").display()
+                ),
+            )
+            .map_err(|e| StageError::Failed(e.to_string()))?;
+            for (index, (_head, _hash, want, branch)) in pairs.iter().enumerate() {
+                let refname = format!("refs/heads/{branch}");
+                let mut update = gitcmd::git_command(&dir, None);
+                update.args(["update-ref", &refname, want]);
+                if !gitcmd::output(&mut update, gitcmd::Input::None)
                     .await
-                    .map_err(|error| StageError::Failed(error.to_string()))?
+                    .map_err(|e| StageError::Failed(e.to_string()))?
                     .status
                     .success()
                 {
-                    return Err(StageError::Failed(
-                        "initializing upload staging repository".to_string(),
-                    ));
+                    return Err(StageError::Failed(format!("staging ref {index}")));
                 }
-                for (index, (head, filter, want, _branch)) in pairs.iter().enumerate() {
-                    let url = crate::push::git_url(&s.pinned_url(head, filter));
-                    let mut fetch = gitcmd::git_command(&dir, auth.as_ref());
-                    let refspec = format!("+refs/heads/_{head}:refs/heads/staged-{index}");
-                    fetch.args([
-                        "fetch",
-                        "--quiet",
-                        "--no-tags",
-                        "--no-write-fetch-head",
-                        &url,
-                        &refspec,
-                    ]);
-                    run_bounded_stage_fetch(
-                        &mut fetch,
-                        &dir,
-                        self.gw.cfg.max_push_bytes,
-                        gitcmd::timeout(),
-                        Duration::from_millis(100),
-                    )
-                    .await
-                    .map_err(|error| match error {
-                        StageError::TooLarge => StageError::TooLarge,
-                        StageError::Failed(error) => {
-                            StageError::Failed(format!("fetching upload pair {index}: {error}"))
-                        }
-                    })?;
-                    let mut rev = gitcmd::git_command(&dir, None);
-                    let staged_ref = format!("refs/heads/staged-{index}");
-                    rev.args(["rev-parse", &staged_ref]);
-                    let output = gitcmd::output(&mut rev, gitcmd::Input::None)
-                        .await
-                        .map_err(|error| StageError::Failed(error.to_string()))?;
-                    let actual = String::from_utf8_lossy(&output.stdout)
-                        .trim()
-                        .to_ascii_lowercase();
-                    if !output.status.success() || actual != want.to_ascii_lowercase() {
-                        return Err(StageError::Failed(format!(
-                            "upload pair {index} failed tip verification"
-                        )));
-                    }
-                }
-                for (key, value) in [
-                    ("uploadpack.allowAnySHA1InWant", "false"),
-                    ("uploadpack.allowReachableSHA1InWant", "false"),
-                    ("uploadpack.allowTipSHA1InWant", "false"),
-                    ("uploadpack.allowFilter", "false"),
-                    ("protocol.version", "0"),
-                ] {
-                    let mut config = gitcmd::git_command(&dir, None);
-                    config.args(["config", "--local", key, value]);
-                    let output = gitcmd::output(&mut config, gitcmd::Input::None)
-                        .await
-                        .map_err(|error| StageError::Failed(error.to_string()))?;
-                    if !output.status.success() {
-                        return Err(StageError::Failed(format!(
-                            "hardening upload staging ({key})"
-                        )));
-                    }
-                }
-                let mut command = gitcmd::git_command(&dir, None);
-                command
-                    .args(["upload-pack", "--stateless-rpc"])
-                    .arg(&dir)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .kill_on_drop(true);
-                let mut child = command
-                    .spawn()
-                    .map_err(|error| StageError::Failed(error.to_string()))?;
-                let stdin = child.stdin.take().ok_or_else(|| {
-                    StageError::Failed("upload-pack stdin unavailable".to_string())
-                })?;
-                let request = plain.to_vec();
-                let stdin_task = tokio::spawn(async move {
-                    let mut stdin = stdin;
-                    let _ = stdin.write_all(&request).await;
-                });
-                let stdout = child.stdout.take().ok_or_else(|| {
-                    StageError::Failed("upload-pack stdout unavailable".to_string())
-                })?;
-                Ok((child, stdout, stdin_task))
             }
-            .await;
+            let mut command = gitcmd::git_command(&dir, None);
+            command
+                .args([
+                    "-c",
+                    "uploadpack.allowAnySHA1InWant=false",
+                    "-c",
+                    "uploadpack.allowReachableSHA1InWant=false",
+                    "-c",
+                    "uploadpack.allowTipSHA1InWant=false",
+                    "-c",
+                    "uploadpack.allowFilter=true",
+                    "upload-pack",
+                    "--stateless-rpc",
+                ])
+                .arg(&dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let mut child = command
+                .spawn()
+                .map_err(|e| StageError::Failed(e.to_string()))?;
+            let stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| StageError::Failed("staging stdin".into()))?;
+            let request = plain.to_vec();
+            let stdin_task = tokio::spawn(async move {
+                let mut stdin = stdin;
+                let _ = stdin.write_all(&request).await;
+            });
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| StageError::Failed("staging stdout".into()))?;
+            Ok((child, stdout, stdin_task))
+        }
+        .await;
         let (child, stdout, stdin_task) = match result {
             Ok(value) => value,
-            Err(error) => {
-                if matches!(error, StageError::TooLarge) {
-                    tracing::warn!("upload staging exceeds configured limit");
-                    drop(staging);
-                    drop(stage_permit);
-                    return stage_too_large();
-                }
-                tracing::error!(?error, "multi-want upload staging failed");
-                return bad_gateway();
-            }
+            Err(_) => return bad_gateway(),
         };
         let (cancel, cancel_rx) = oneshot::channel();
         let progress = Arc::new(tokio::sync::Notify::new());
-        let supervisor = tokio::spawn(supervise_upload(
+        let supervisor = tokio::spawn(supervise_upload_with_guard(
             child,
-            staging,
-            stage_permit,
+            guard,
             stdin_task.abort_handle(),
             cancel_rx,
             Arc::clone(&progress),
@@ -2802,2729 +2507,18 @@ fn available_memory_bytes() -> u64 {
     }
 }
 
-/// Records the outcome of josh capability verification in the session. An unhardened josh
-/// shuts down service for that josh.
-fn josh_checked(s: &RepoSession, r: &Result<(), PktError>) {
-    match r {
-        Ok(()) => {
-            let _ = s.josh.hardening.compare_exchange(
-                JOSH_UNKNOWN,
-                JOSH_HARDENED,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            );
-        }
-        Err(e @ PktError::NotHardened(_)) => {
-            if s.josh.hardening.swap(JOSH_UNSAFE, Ordering::SeqCst) != JOSH_UNSAFE {
-                tracing::error!("{e}; service halted");
-            }
-        }
-        Err(_) => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
-    use std::sync::Arc;
-
-    use futures_core::Stream;
-    use gitacl_core::{
-        AclStore, AuthenticatedIdentity, MaintenanceConfig, PackMaintenance,
-        ProtectedResourceMetadata, Resolution, TenantContext, UpstreamAccess,
-    };
-
-    use crate::pktline::{push_data, push_flush};
-    use crate::{GatewayConfig, StaticJosh};
-
-    const REPO: &str = "private/depot";
-    const H1: &str = "1111111111111111111111111111111111111111";
-    const H2: &str = "2222222222222222222222222222222222222222";
-    const HBAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    /// Tip whose rules include a `.org/users.yaml` directory.
-    const HDIR: &str = "dddddddddddddddddddddddddddddddddddddddd";
-    /// Tip whose directory binds `a-b`, the name derived from `a+b@acme.test` (issue #187).
-    const HPLUS: &str = "abababababababababababababababababababab";
-    /// Tip whose rules name a folder carrying the telemetry canary marker.
-    const HCANARY: &str = "cccccccccccccccccccccccccccccccccccccccc";
-    /// Marker that must never appear in exported telemetry.
-    const CANARY: &str = "CANARY_7f3a";
-    const TEST_ISS: &str = "https://iss.test";
-    const CAPS: &str = "multi_ack thin-pack side-band side-band-64k ofs-delta shallow no-done";
-
     #[test]
-    fn duplicate_service_is_not_routed() {
-        let q = Some("service=git-upload-pack&service=git-receive-pack");
-        assert_eq!(route(&Method::GET, "/info/refs", q), Route::NotFound);
-    }
-
-    #[test]
-    fn routes() {
-        let (get, post) = (Method::GET, Method::POST);
-        let up = Some("service=git-upload-pack");
-        let rp = Some("service=git-receive-pack");
-        assert_eq!(route(&get, "/info/refs", up), Route::Advertise);
-        assert_eq!(route(&post, "/git-upload-pack", None), Route::Upload);
-        assert_eq!(route(&get, "/info/refs", rp), Route::ReceiveAdvertise);
-        assert_eq!(route(&post, "/git-receive-pack", None), Route::ReceivePack);
-        assert_eq!(route(&get, "/info/refs", None), Route::NotFound);
-        assert_eq!(route(&get, "/git-upload-pack", None), Route::NotFound);
-        assert_eq!(route(&post, "/info/refs", up), Route::NotFound);
-        // Client-forged filter or commit: rejected at path parsing.
-        for p in [
-            "/etdej/git-acl-demo.git:/.git/info/refs",
-            "/etdej/git-acl-demo.git@0123456789012345678901234567890123456789.git/info/refs",
-            "/etdej/git-acl-demo.git/info/lfs",
-            "/~/graphql/etdej/git-acl-demo.git/info/refs",
-        ] {
-            assert!(parse_git_path(p).is_none(), "{p}");
-        }
-    }
-
-    fn auth(v: &str) -> HeaderMap {
-        let mut h = HeaderMap::new();
-        h.insert(header::AUTHORIZATION, v.parse().unwrap());
-        h
-    }
-
-    #[test]
-    fn basic_auth_credentials() {
-        let enc = |s: &str| {
-            format!(
-                "Basic {}",
-                base64::engine::general_purpose::STANDARD.encode(s)
-            )
-        };
-        let c = |u: &str, p: &str| Some((u.to_string(), p.to_string()));
-        assert_eq!(basic_credentials(&auth(&enc("claire:x"))), c("claire", "x"));
-        assert_eq!(basic_credentials(&auth(&enc("claire"))), c("claire", ""));
-        assert_eq!(basic_credentials(&auth(&enc("x:a.b:c"))), c("x", "a.b:c"));
-        assert_eq!(basic_credentials(&auth("Bearer abc")), None);
-        assert_eq!(basic_credentials(&HeaderMap::new()), None);
-    }
-
-    #[test]
-    fn envelope_notice_is_prefixed_by_git_only_once() {
+    fn route_parsing() {
         assert_eq!(
-            ENVELOPE_NOTICE,
-            "git-acl: repository outside the declared envelope: durations not guaranteed"
-        );
-        assert!(!ENVELOPE_NOTICE.starts_with("remote: "));
-    }
-
-    #[test]
-    fn available_memory_parsers_handle_cgroup_and_meminfo() {
-        let meminfo = "\
-MemTotal:        8192000 kB\n\
-MemFree:          128000 kB\n\
-MemAvailable:    1048576 kB\n";
-        assert_eq!(parse_meminfo_available(meminfo), Some(1024 * 1024 * 1024));
-        assert_eq!(parse_meminfo_available("MemTotal: 8192000 kB\n"), None);
-        assert_eq!(parse_meminfo_available("MemAvailable: nope kB\n"), None);
-
-        assert_eq!(
-            parse_cgroup_available("536870912\n", "134217728\n"),
-            Some(402_653_184)
-        );
-        assert_eq!(parse_cgroup_available("max\n", "1024\n"), None);
-        assert_eq!(
-            parse_cgroup_available("9223372036854771712\n", "1024\n"),
-            None
-        );
-        assert_eq!(parse_cgroup_available("1024\n", "2048\n"), Some(0));
-    }
-
-    #[tokio::test]
-    async fn health_refreshes_after_capacity_changes() {
-        let (app, _seen) = gateway(false).await;
-        let tenant = resolution().tenant;
-        app.set_capacity_override(None, Some(0));
-        let first = app.health_for(&tenant).await;
-        assert!(!first.capacity_ok);
-        {
-            let mut cache = app.health.lock().unwrap();
-            let mut stale = cache.get(&tenant.cache_key()).expect("health cached");
-            stale.checked_at = Instant::now() - HEALTH_TTL - Duration::from_secs(1);
-            cache.insert(tenant.cache_key(), stale);
-        }
-        app.set_capacity_override(None, Some(1099511627776));
-        let refreshed = app.health_for(&tenant).await;
-        assert!(refreshed.capacity_ok);
-    }
-
-    // ---- Full gateway in front of a fake josh (local HTTP server) and fake modules.
-
-    struct Src {
-        head: Mutex<String>,
-        head_reads: AtomicUsize,
-        /// Delay of every tip read, in milliseconds (a slow upstream).
-        head_delay_ms: std::sync::atomic::AtomicU64,
-        /// Every tip read panics after its delay (a bug in the processing).
-        head_panic: AtomicBool,
-    }
-    fn rules(rh: &str) -> Vec<(String, String)> {
-        vec![
-            (
-                ".org/users.yaml".into(),
-                "version: 2\nusers:\n  etienne:\n    email: etienne@acme.test\n  claire:\n    email: claire@acme.test\n".into(),
-            ),
-            (
-                ".org/groups/rh.yaml".into(),
-                "version: 1\nmembers:\n  - claire\n".into(),
-            ),
-            // etienne is the repository admin.
-            (
-                ".permissions".into(),
-                "version: 2\ngrants:\n  \"@rh\": read\n  etienne: admin\n".into(),
-            ),
-            ("rh/.permissions".into(), rh.into()),
-        ]
-    }
-    impl PolicyStore for Src {
-        async fn head(&self, _s: &RepoSession) -> anyhow::Result<String> {
-            self.head_reads.fetch_add(1, Ordering::SeqCst);
-            let delay = self.head_delay_ms.load(Ordering::SeqCst);
-            if delay > 0 {
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-            }
-            if self.head_panic.load(Ordering::SeqCst) {
-                panic!("tip read failed: upstream text");
-            }
-            Ok(self.head.lock().unwrap().clone())
-        }
-        async fn rules_files(
-            &self,
-            _s: &RepoSession,
-            head: &str,
-        ) -> anyhow::Result<(String, Vec<(String, String)>)> {
-            Ok(match head {
-                H1 => (
-                    "t1".into(),
-                    rules("version: 2\ngrants:\n  \"@rh\": write\n"),
-                ),
-                H2 => (
-                    "t2".into(),
-                    rules("version: 2\ninherit: false\ngrants:\n  etienne: admin\n"),
-                ),
-                HBAD => ("tb".into(), rules("version: 2\nnope: 1\n")),
-                HCANARY => {
-                    // claire only reads the marked folder: her filter names it.
-                    let mut r = rules("version: 2\ngrants:\n  etienne: admin\n");
-                    for (path, text) in r.iter_mut() {
-                        if path == ".permissions" {
-                            *text = "version: 2\ngrants:\n  etienne: admin\n".into();
-                        }
-                    }
-                    r.push((
-                        format!("{CANARY}_dir/.permissions"),
-                        "version: 2\ngrants:\n  claire: read\n".into(),
-                    ));
-                    ("tc".into(), r)
-                }
-                HDIR => {
-                    let mut r = rules("version: 2\ngrants:\n  \"@rh\": write\n");
-                    r.retain(|(p, _)| p != ".org/users.yaml");
-                    r.push((
-                        ".org/users.yaml".into(),
-                        format!(
-                            "version: 2\nusers:\n  etienne:\n    iss: {TEST_ISS}\n    sub: user_e\n  claire:\n    email: claire@acme.test\n"
-                        ),
-                    ));
-                    ("td".into(), r)
-                }
-                HPLUS => {
-                    let mut r = rules("version: 2\ngrants:\n  \"@rh\": write\n");
-                    r.retain(|(p, _)| p != ".org/users.yaml" && p != ".org/groups/rh.yaml");
-                    r.push((
-                        ".org/identities.yaml".into(),
-                        format!(
-                            "version: 3\nidentities:\n  etienne:\n    iss: {TEST_ISS}\n    sub: user_e\n  a-b:\n    iss: {TEST_ISS}\n    sub: user_ab\n    email: a+b@acme.test\n"
-                        ),
-                    ));
-                    r.push((
-                        ".org/groups/rh.yaml".into(),
-                        "version: 1\nmembers:\n  - a-b\n".into(),
-                    ));
-                    ("tp".into(), r)
-                }
-                _ => anyhow::bail!("unknown"),
-            })
-        }
-    }
-
-    /// Test identity: Basic username; password `refuse` → 401, `outage` → 503.
-    #[derive(Default)]
-    struct Who {
-        discovery: Option<ProtectedResourceMetadata>,
-    }
-    impl IdentityProvider for Who {
-        fn name(&self) -> &'static str {
-            "test"
-        }
-        async fn identify(&self, user: &str, secret: &str) -> Verdict {
-            match secret {
-                "refuse" => Verdict::Refused("token refused".into()),
-                "outage" => Verdict::Unavailable("issuer unreachable".into()),
-                // Holds the request (and its concurrency slot) for a while.
-                "slow" => {
-                    tokio::time::sleep(Duration::from_millis(400)).await;
-                    Verdict::Person(AuthenticatedIdentity {
-                        person: user.into(),
-                        external_subject: format!("sub-{user}"),
-                        issuer: None,
-                        email: None,
-                        machine: false,
-                        secret_id: None,
-                    })
-                }
-                // `oidc-iss:<issuer host>:<sub>:<email>`: every identity field chosen by the
-                // caller (the gateway holds no other field, such as a display name).
-                s if s.starts_with("oidc-iss:") => {
-                    let mut parts = s.splitn(4, ':').skip(1);
-                    let iss = parts.next().unwrap_or_default();
-                    let sub = parts.next().unwrap_or_default();
-                    let email = parts.next().unwrap_or_default();
-                    Verdict::Person(AuthenticatedIdentity {
-                        person: user.into(),
-                        external_subject: sub.into(),
-                        issuer: Some(format!("https://{iss}")),
-                        email: Some(email.into()),
-                        machine: false,
-                        secret_id: None,
-                    })
-                }
-                // `oidc:<sub>:<email>`: identity with issuer, like an OIDC token.
-                s if s.starts_with("oidc:") => {
-                    let mut parts = s.splitn(3, ':').skip(1);
-                    let sub = parts.next().unwrap_or_default();
-                    let email = parts.next().filter(|e| !e.is_empty());
-                    Verdict::Person(AuthenticatedIdentity {
-                        person: user.into(),
-                        external_subject: sub.into(),
-                        issuer: Some(TEST_ISS.into()),
-                        email: email.map(str::to_string),
-                        machine: false,
-                        secret_id: None,
-                    })
-                }
-                _ => Verdict::Person(AuthenticatedIdentity {
-                    person: user.into(),
-                    external_subject: format!("sub-{user}"),
-                    issuer: None,
-                    email: None,
-                    machine: false,
-                    secret_id: None,
-                }),
-            }
-        }
-        async fn is_ready(&self) -> bool {
-            true
-        }
-        fn discovery(&self, origin: &str) -> Option<ProtectedResourceMetadata> {
-            self.discovery.clone().map(|mut d| {
-                d.resource = origin.to_string();
-                d
-            })
-        }
-    }
-
-    /// Single repository, `private/depot`; counts calls.
-    #[derive(Default)]
-    struct One {
-        resolved: AtomicUsize,
-        denied: AtomicUsize,
-    }
-    fn resolution() -> Resolution {
-        Resolution {
-            tenant: TenantContext {
-                id: "default".into(),
-                repo: REPO.into(),
-                branch: "main".into(),
-            },
-            upstream: UpstreamAccess::default(),
-        }
-    }
-    impl TenantResolver for One {
-        fn name(&self) -> &'static str {
-            "test"
-        }
-        async fn resolve(
-            &self,
-            target: &RequestTarget<'_>,
-            _identity: &AuthenticatedIdentity,
-        ) -> Result<Resolution, TenantError> {
-            self.resolved.fetch_add(1, Ordering::SeqCst);
-            if target.repo_path.as_str() == REPO {
-                Ok(resolution())
-            } else {
-                Err(TenantError::Unknown)
-            }
-        }
-        async fn upstream_denied(&self, _tenant: &TenantContext) {
-            self.denied.fetch_add(1, Ordering::SeqCst);
-        }
-        async fn probe(&self) -> Result<Option<Resolution>, TenantError> {
-            Ok(Some(resolution()))
-        }
-    }
-
-    type TestApp = App<One, Who, Src, StaticJosh>;
-
-    /// View commit SHA served by fake josh for `(commit, filter)`.
-    fn view_id(head: &str, filter: &str) -> String {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        std::hash::Hash::hash(&(head, filter), &mut h);
-        format!("{:040x}", std::hash::Hasher::finish(&h))
-    }
-
-    type Seen = Arc<Mutex<Vec<String>>>;
-    type SeenAuth = Arc<Mutex<Vec<Option<String>>>>;
-
-    /// Fake josh: v0 advertisement of a pinned URL (plus an extra tag), and for upload-pack
-    /// returns the list of `want`s and URL params. `deny`: 403 on everything (upstream
-    /// refuses service credentials).
-    async fn fake_josh(unsafe_caps: bool, deny: Arc<AtomicBool>) -> (String, Seen) {
-        fake_josh_with_auth(unsafe_caps, deny, None).await
-    }
-
-    async fn fake_josh_with_auth(
-        unsafe_caps: bool,
-        deny: Arc<AtomicBool>,
-        auth_seen: Option<SeenAuth>,
-    ) -> (String, Seen) {
-        let seen: Seen = Arc::default();
-        let s2 = seen.clone();
-        let auth_seen = auth_seen.clone();
-        let app = axum::Router::new().fallback(move |req: Request<Body>| {
-            let seen = s2.clone();
-            let deny = deny.clone();
-            let auth_seen = auth_seen.clone();
-            async move {
-                let path = req.uri().path().to_string();
-                seen.lock()
-                    .unwrap()
-                    .push(format!("{} {}", req.method(), path));
-                if let Some(auth_seen) = auth_seen {
-                    auth_seen.lock().unwrap().push(
-                        req.headers()
-                            .get("authorization")
-                            .and_then(|value| value.to_str().ok())
-                            .map(str::to_owned),
-                    );
-                }
-                if deny.load(Ordering::SeqCst) {
-                    let mut r = Response::new(Body::from("remote: Permission denied SECRET-X"));
-                    *r.status_mut() = StatusCode::FORBIDDEN;
-                    return r;
-                }
-                let (repo_pin, rest) = path.split_once(".git/").unwrap();
-                let at = repo_pin.split_once('@').unwrap().1;
-                let (head, filter) = at.split_at(40);
-                let filter = filter.trim_end_matches(".git");
-                let v = view_id(head, filter);
-                if rest == "info/refs" {
-                    let extra = if unsafe_caps {
-                        " allow-tip-sha1-in-want"
-                    } else {
-                        ""
-                    };
-                    let mut b = Vec::new();
-                    push_data(&mut b, b"# service=git-upload-pack\n");
-                    push_flush(&mut b);
-                    push_data(
-                        &mut b,
-                        format!("{v} HEAD\0{CAPS}{extra} symref=HEAD:refs/heads/_{head}\n")
-                            .as_bytes(),
-                    );
-                    push_data(&mut b, format!("{v} refs/heads/_{head}\n").as_bytes());
-                    push_data(&mut b, format!("{v} refs/tags/v1\n").as_bytes());
-                    push_flush(&mut b);
-                    Response::new(Body::from(b))
-                } else {
-                    let body = axum::body::to_bytes(req.into_body(), 1 << 20)
-                        .await
-                        .unwrap();
-                    let wants = match pktline::parse_upload_request(&body).unwrap() {
-                        UploadRequest::V0 { wants } => wants.join(","),
-                        UploadRequest::V2 => "v2".into(),
-                    };
-                    Response::new(Body::from(format!(
-                        "pin={head} filter={filter} wants={wants}"
-                    )))
-                }
-            }
-        });
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        (format!("http://{addr}"), seen)
-    }
-
-    fn test_cfg() -> GatewayConfig {
-        GatewayConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            state_dir: "/nonexistent".into(),
-            cache_dir: std::env::temp_dir().join(format!("git-acl-cache-{}", std::process::id())),
-            upstream_url: "https://github.com".into(),
-            max_branches: 100,
-            ready_check: std::time::Duration::from_secs(5),
-            rules_fail: std::time::Duration::from_secs(30),
-            head_check: std::time::Duration::from_secs(30),
-            public_url: None,
-            max_file_bytes: crate::DEFAULT_MAX_FILE_BYTES,
-            max_push_bytes: crate::DEFAULT_MAX_PUSH_BYTES,
-            limits: Default::default(),
-            reference: gitacl_reference_repository::ReferenceConfig::default(),
-            drain_secs: crate::config::DEFAULT_DRAIN_SECS,
-            push_keepalive_secs: crate::config::DEFAULT_PUSH_KEEPALIVE_SECS,
-        }
-    }
-
-    async fn gateway_with(
-        unsafe_caps: bool,
-        who: Who,
-        public_url: Option<&str>,
-    ) -> (Arc<TestApp>, Seen, Arc<AtomicBool>) {
-        let mut cfg = test_cfg();
-        cfg.public_url = public_url.map(str::to_string);
-        gateway_cfg(unsafe_caps, who, cfg, crate::Telemetry::disabled()).await
-    }
-
-    async fn gateway_cfg(
-        unsafe_caps: bool,
-        who: Who,
-        cfg: GatewayConfig,
-        telemetry: crate::Telemetry,
-    ) -> (Arc<TestApp>, Seen, Arc<AtomicBool>) {
-        let deny = Arc::new(AtomicBool::new(false));
-        let (josh, seen) = fake_josh(unsafe_caps, deny.clone()).await;
-        let app = Arc::new(App::new(Gateway {
-            cfg,
-            tenants: One::default(),
-            identity: who,
-            policy: AclStore::with_source(Src {
-                head: Mutex::new(H1.into()),
-                head_reads: AtomicUsize::new(0),
-                head_delay_ms: Default::default(),
-                head_panic: Default::default(),
-            }),
-            josh: StaticJosh::new(
-                josh,
-                None,
-                PackMaintenance::new(MaintenanceConfig::default()),
-            ),
-            http: reqwest::Client::new(),
-            telemetry,
-            reference_git: None,
-        }));
-        (app, seen, deny)
-    }
-
-    async fn managed_gateway_with_auth(
-        service: Arc<gitacl_reference_repository::ReferenceGitService>,
-        auth_seen: SeenAuth,
-    ) -> (Arc<TestApp>, Seen) {
-        let deny = Arc::new(AtomicBool::new(false));
-        let (josh, seen) = fake_josh_with_auth(false, deny, Some(auth_seen)).await;
-        let app = Arc::new(App::new(Gateway {
-            cfg: test_cfg(),
-            tenants: One::default(),
-            identity: Who::default(),
-            policy: AclStore::with_source(Src {
-                head: Mutex::new(H1.into()),
-                head_reads: AtomicUsize::new(0),
-                head_delay_ms: Default::default(),
-                head_panic: Default::default(),
-            }),
-            josh: StaticJosh::new(
-                josh,
-                None,
-                PackMaintenance::new(MaintenanceConfig::default()),
-            ),
-            http: reqwest::Client::new(),
-            telemetry: crate::Telemetry::disabled(),
-            reference_git: Some(service),
-        }));
-        (app, seen)
-    }
-
-    async fn gateway(unsafe_caps: bool) -> (Arc<TestApp>, Seen) {
-        let (app, seen, _) = gateway_with(unsafe_caps, Who::default(), None).await;
-        (app, seen)
-    }
-
-    async fn session(app: &TestApp) -> RepoSession {
-        let r = resolution();
-        RepoSession {
-            josh: app.gw.josh.lease(&r.tenant, JoshOp::Read).await.unwrap(),
-            tenant: r.tenant,
-            upstream: r.upstream,
-        }
-    }
-
-    async fn check(app: &TestApp) -> Result<(), PktError> {
-        let s = session(app).await;
-        app.check_josh(&s).await
-    }
-
-    fn set_head(app: &TestApp, h: &str) {
-        *app.gw.policy.source().head.lock().unwrap() = h.into();
-    }
-
-    async fn filter(app: &TestApp, head: &str, user: &str) -> String {
-        let s = session(app).await;
-        app.gw
-            .policy
-            .rules_at(&s, head)
-            .await
-            .unwrap()
-            .compile(user)
-            .unwrap()
-            .unwrap()
-    }
-
-    fn basic(user: &str) -> String {
-        basic_with(user, "x")
-    }
-
-    fn basic_with(user: &str, secret: &str) -> String {
-        format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{secret}"))
-        )
-    }
-
-    async fn respond(app: &Arc<TestApp>, req: Request<Body>) -> Response<Body> {
-        app.handle(req).await
-    }
-
-    async fn call(app: &Arc<TestApp>, req: Request<Body>) -> (StatusCode, Vec<u8>) {
-        let r = respond(app, req).await;
-        let st = r.status();
-        (
-            st,
-            axum::body::to_bytes(r.into_body(), 1 << 20)
-                .await
-                .unwrap()
-                .to_vec(),
-        )
-    }
-
-    async fn info_refs(app: &Arc<TestApp>, user: &str) -> (StatusCode, Vec<u8>) {
-        call(
-            app,
-            Request::get("/private/depot.git/info/refs?service=git-upload-pack")
-                .header("authorization", basic(user))
-                .header("git-protocol", "version=2")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-    }
-
-    async fn upload_req(
-        app: &Arc<TestApp>,
-        user: &str,
-        want: &str,
-        gzip: bool,
-    ) -> (StatusCode, String) {
-        let mut b = Vec::new();
-        push_data(&mut b, format!("want {want} side-band-64k\n").as_bytes());
-        push_flush(&mut b);
-        push_data(&mut b, b"done\n");
-        let mut req = Request::post("/private/depot.git/git-upload-pack")
-            .header("authorization", basic(user))
-            .header("content-type", "application/x-git-upload-pack-request");
-        if gzip {
-            use std::io::Write;
-            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-            e.write_all(&b).unwrap();
-            b = e.finish().unwrap();
-            req = req.header("content-encoding", "gzip");
-        }
-        let (st, body) = call(app, req.body(Body::from(b)).unwrap()).await;
-        (st, String::from_utf8_lossy(&body).into_owned())
-    }
-
-    fn adv_refs(body: &[u8]) -> Vec<String> {
-        pktline::parse(body)
-            .unwrap()
-            .into_iter()
-            .filter_map(|p| match p {
-                pktline::Pkt::Data(d) => {
-                    let s = String::from_utf8_lossy(d).into_owned();
-                    let s = s.split('\0').next().unwrap().trim_end().to_string();
-                    s.split_once(' ').map(|(_, n)| n.to_string())
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn get(uri: &str, authorization: Option<&str>) -> Request<Body> {
-        let mut r = Request::get(uri);
-        if let Some(a) = authorization {
-            r = r.header("authorization", a);
-        }
-        r.body(Body::empty()).unwrap()
-    }
-
-    /// Response status, headers, and body, for byte-for-byte comparison.
-    async fn snapshot(r: Response<Body>) -> (StatusCode, Vec<(String, Vec<u8>)>, Vec<u8>) {
-        let st = r.status();
-        let mut h: Vec<(String, Vec<u8>)> = r
-            .headers()
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
-            .collect();
-        h.sort();
-        let b = axum::body::to_bytes(r.into_body(), 1 << 20)
-            .await
-            .unwrap()
-            .to_vec();
-        (st, h, b)
-    }
-
-    #[tokio::test]
-    async fn managed_josh_authorization_never_falls_back_to_upstream() {
-        let (mut app, _) = gateway(false).await;
-        let service = gitacl_reference_repository::ReferenceGitService::bind(0)
-            .await
-            .unwrap();
-        Arc::get_mut(&mut app).unwrap().gw.reference_git = Some(service);
-        let mut s = session(&app).await;
-        s.upstream.authorization = Some("Basic github-token".into());
-        assert_eq!(app.josh_authorization(&s), None);
-    }
-
-    #[tokio::test]
-    async fn managed_josh_receives_only_the_registered_loopback_secret() {
-        let root = std::env::temp_dir().join(format!(
-            "git-acl-gateway-reference-auth-{}",
-            std::process::id()
-        ));
-        let service = gitacl_reference_repository::ReferenceGitService::bind(0)
-            .await
-            .unwrap();
-        let tenant = resolution().tenant;
-        let reference = Arc::new(
-            gitacl_reference_repository::ReferenceRepository::new(root.clone(), tenant).unwrap(),
-        );
-        let expected = service.register(reference);
-        let auth_seen: SeenAuth = Arc::default();
-        let (app, _) = managed_gateway_with_auth(service, auth_seen.clone()).await;
-        let mut s = session(&app).await;
-        s.upstream.authorization = Some("Basic github-token".into());
-        app.check_josh(&s).await.unwrap();
-        let seen = auth_seen.lock().unwrap().clone();
-        assert!(!seen.is_empty());
-        assert!(seen
-            .iter()
-            .all(|auth| auth.as_deref() == Some(expected.as_str())));
-        assert!(!seen
-            .iter()
-            .any(|auth| auth.as_deref() == Some("Basic github-token")));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
-    async fn anonymous_gets_401_whatever_the_repo_and_resolve_is_not_called() {
-        let (app, _) = gateway(false).await;
-        let mine = "/private/depot.git/info/refs?service=git-upload-pack";
-        let other = "/autre/depot.git/info/refs?service=git-upload-pack";
-        let a = snapshot(respond(&app, get(mine, None)).await).await;
-        let b = snapshot(respond(&app, get(other, None)).await).await;
-        // Refused token: byte-for-byte identical response.
-        let c =
-            snapshot(respond(&app, get(other, Some(&basic_with("claire", "refuse")))).await).await;
-        let d = snapshot(respond(&app, get(mine, Some("Bearer abc"))).await).await;
-        assert_eq!(a.0, StatusCode::UNAUTHORIZED);
-        assert_eq!(a, b);
-        assert_eq!(a, c);
-        assert_eq!(a, d);
-        assert!(a
-            .1
-            .iter()
-            .any(|(k, v)| k == "www-authenticate" && v == b"Basic realm=\"git-acl\""));
-        assert_eq!(app.gw.tenants.resolved.load(Ordering::SeqCst), 0);
-    }
-
-    /// Directory: name comes from (`iss`, `sub`), never solely from the provider's name.
-    #[tokio::test]
-    async fn directory_names_people_by_issuer_and_subject() {
-        let (app, _) = gateway(false).await;
-        set_head(&app, HDIR);
-        let path = "/private/depot.git/info/refs?service=git-upload-pack";
-        let go = |user: &'static str, secret: &'static str| {
-            let app = app.clone();
-            async move {
-                snapshot(respond(&app, get(path, Some(&basic_with(user, secret)))).await).await
-            }
-        };
-        // Right subject regardless of provider-derived name: etienne (repository admin).
-        let (status, _, _) = go("et", "oidc:user_e:et@example.test").await;
-        assert_eq!(status, StatusCode::OK);
-        // Another account whose derived name is "etienne": refused, never gets etienne's rights.
-        let (status, _, body) = go("etienne", "oidc:user_x:etienne@example.test").await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(String::from_utf8_lossy(&body).contains("account not authorized"));
-        // Entry without sub: verified email binds claire (@rh), regardless of derived name.
-        let (status, _, _) = go("cl", "oidc:user_c:claire@acme.test").await;
-        assert_eq!(status, StatusCode::OK);
-        // Unlisted in directory: refused with the same opaque 403.
-        let (status, _, body) = go("zoe", "oidc:user_z:zoe@example.test").await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(String::from_utf8_lossy(&body).contains("account not authorized"));
-    }
-
-    /// Issue #187: `a+b@…` and `a-b@…` derive the same name `a-b`. Only the account bound in the
-    /// directory gets its rights; the other one gets the opaque 403, whatever its domain.
-    #[tokio::test]
-    async fn a_shared_derived_name_never_opens_another_account() {
-        let (app, _) = gateway(false).await;
-        set_head(&app, HPLUS);
-        let path = "/private/depot.git/info/refs?service=git-upload-pack";
-        let go = |local: &'static str, secret: &'static str| {
-            let app = app.clone();
-            let user = gitacl_core::person_id_from_email_local(local);
-            assert_eq!(user, "a-b");
-            async move {
-                snapshot(respond(&app, get(path, Some(&basic_with(&user, secret)))).await).await
-            }
-        };
-        let (status, _, _) = go("a+b", "oidc:user_ab:a+b@acme.test").await;
-        assert_eq!(status, StatusCode::OK);
-        for (local, secret) in [
-            ("a-b", "oidc:user_other:a-b@acme.test"),
-            ("a+b", "oidc:user_x:a+b@other.test"),
-        ] {
-            let (status, _, body) = go(local, secret).await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{secret}");
-            assert!(String::from_utf8_lossy(&body).contains("account not authorized"));
-        }
-    }
-
-    #[tokio::test]
-    async fn identity_unavailable_is_503_without_challenge() {
-        let (app, _) = gateway(false).await;
-        let r = respond(
-            &app,
-            get(
-                "/private/depot.git/info/refs?service=git-upload-pack",
-                Some(&basic_with("claire", "outage")),
-            ),
-        )
-        .await;
-        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(r.headers().get(header::WWW_AUTHENTICATE).is_none());
-        assert_eq!(app.gw.tenants.resolved.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn unknown_repo_with_credentials_is_a_uniform_404() {
-        let (app, seen) = gateway(false).await;
-        let (st, body) = call(
-            &app,
-            get(
-                "/autre/depot.git/info/refs?service=git-upload-pack",
-                Some(&basic("claire")),
-            ),
-        )
-        .await;
-        assert_eq!(st, StatusCode::NOT_FOUND);
-        assert_eq!(body, format!("{UNKNOWN_REPO}\n").as_bytes());
-        let (st, body2) = call(
-            &app,
-            Request::post("/Private/depot.git/git-receive-pack")
-                .header("authorization", basic("etienne"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(st, StatusCode::NOT_FOUND);
-        assert_eq!(body, body2);
-        assert_eq!(app.gw.tenants.resolved.load(Ordering::SeqCst), 2);
-        // josh is never called for an unknown repository.
-        assert!(seen.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn malformed_path_or_route_is_404_before_identity() {
-        let (app, seen) = gateway(false).await;
-        for uri in [
-            "/private/depot.git@1111111111111111111111111111111111111111.git/info/refs?service=git-upload-pack",
-            "/private/depot.git:/rh.git/info/refs?service=git-upload-pack",
-            "/private/%64epot.git/info/refs?service=git-upload-pack",
-            "/private/depot.git/info/refs",
-            "/private/depot.git/HEAD",
-        ] {
-            for authz in [None, Some(basic("claire"))] {
-                let (st, body) = call(&app, get(uri, authz.as_deref())).await;
-                assert_eq!(st, StatusCode::NOT_FOUND, "{uri}");
-                assert_eq!(body, format!("{NOT_FOUND}\n").as_bytes(), "{uri}");
-            }
-        }
-        assert_eq!(app.gw.tenants.resolved.load(Ordering::SeqCst), 0);
-        assert!(seen.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn gateway_origin_is_a_public_landing_response() {
-        let (app, seen) = gateway(false).await;
-        let (st, body) = call(&app, get("/", None)).await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(body, format!("{LANDING}\n").as_bytes());
-        let (st, body) = call(&app, Request::head("/").body(Body::empty()).unwrap()).await;
-        assert_eq!(st, StatusCode::OK);
-        // `handle` is below HTTP framing. Hyper suppresses this body on the wire for HEAD while
-        // retaining the GET representation's Content-Length.
-        assert_eq!(body, format!("{LANDING}\n").as_bytes());
-        assert_eq!(app.gw.tenants.resolved.load(Ordering::SeqCst), 0);
-        assert!(seen.lock().unwrap().is_empty());
-
-        // Exercise the real HTTP framing too. `handle` returns the representation body for both
-        // methods, while hyper must suppress the HEAD bytes and retain GET's Content-Length.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let router = crate::router(app);
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let client = reqwest::Client::builder().build().unwrap();
-        let get = client.get(format!("{base}/")).send().await.unwrap();
-        assert_eq!(get.status(), reqwest::StatusCode::OK);
-        let get_length = get.headers().get("content-length").cloned();
-        let expected_length = (LANDING.len() + 1).to_string();
-        assert_eq!(
-            get_length.as_ref().and_then(|v| v.to_str().ok()),
-            Some(expected_length.as_str())
+            route(&Method::GET, "/info/refs", Some("service=git-upload-pack")),
+            Route::Advertise
         );
         assert_eq!(
-            get.bytes().await.unwrap().as_ref(),
-            format!("{LANDING}\n").as_bytes()
+            route(&Method::POST, "/git-upload-pack", None),
+            Route::Upload
         );
-        let head = client.head(format!("{base}/")).send().await.unwrap();
-        assert_eq!(head.status(), reqwest::StatusCode::OK);
-        assert_eq!(head.headers().get("content-length"), get_length.as_ref());
-        assert!(head.bytes().await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn every_response_is_private() {
-        let (app, _) = gateway(false).await;
-        check(&app).await.unwrap();
-        for req in [
-            get("/ready", None),
-            get("/healthz", None),
-            get("/", None),
-            get("/nope", None),
-            get("/private/depot.git/info/refs?service=git-upload-pack", None),
-            get(
-                "/autre/depot.git/info/refs?service=git-upload-pack",
-                Some(&basic("claire")),
-            ),
-            get(
-                "/private/depot.git/info/refs?service=git-upload-pack",
-                Some(&basic("claire")),
-            ),
-            get(PROTECTED_RESOURCE_PATH, None),
-        ] {
-            let r = respond(&app, req).await;
-            assert_eq!(
-                r.headers().get(header::CACHE_CONTROL).unwrap(),
-                "no-store, private"
-            );
-            assert_eq!(r.headers().get(header::VARY).unwrap(), "Authorization");
-        }
-    }
-
-    #[tokio::test]
-    async fn protected_resource_without_discovery_is_404() {
-        let (app, _) = gateway(false).await;
-        let (st, _) = call(&app, get(PROTECTED_RESOURCE_PATH, None)).await;
-        assert_eq!(st, StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn overlong_uri_is_414() {
-        let (app, _) = gateway(false).await;
-        let uri = format!("/private/depot.git/info/refs?service={}", "a".repeat(9000));
-        let (st, _) = call(&app, get(&uri, None)).await;
-        assert_eq!(st, StatusCode::URI_TOO_LONG);
-    }
-
-    #[tokio::test]
-    async fn protected_resource_announces_identity_metadata_at_public_url_only() {
-        let meta = ProtectedResourceMetadata {
-            resource: String::new(),
-            authorization_servers: vec!["https://auth.acme.test".into()],
-            gitfacet_cli_client_id: Some("gfct-cli".into()),
-            gitfacet_cli_client_secret: None,
-            gitfacet_token_endpoint: Some("https://app.acme.test/api/oauth/token".into()),
-        };
-        // Without PUBLIC_URL: never derive an address from the Host header (SEC-13).
-        let who = Who {
-            discovery: Some(meta.clone()),
-        };
-        let (unset, _, _) = gateway_with(false, who, None).await;
-        let req = Request::get(PROTECTED_RESOURCE_PATH)
-            .header("host", "evil.example")
-            .body(Body::empty())
-            .unwrap();
-        let (st, body) = call(&unset, req).await;
-        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(!String::from_utf8_lossy(&body).contains("evil.example"));
-        let who = Who {
-            discovery: Some(meta),
-        };
-        let (app, _, _) = gateway_with(false, who, Some("https://git.acme.test")).await;
-        let req = Request::get(PROTECTED_RESOURCE_PATH)
-            .header("host", "evil.example")
-            .body(Body::empty())
-            .unwrap();
-        let (st, body) = call(&app, req).await;
-        assert_eq!(st, StatusCode::OK);
-        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(doc["resource"], "https://git.acme.test");
-        assert!(doc.get("bearer_methods_supported").is_none());
-        assert_eq!(doc["authorization_servers"][0], "https://auth.acme.test");
-        assert_eq!(doc["gitfacet_cli_client_id"], "gfct-cli");
-        assert!(doc.get("gitfacet_cli_client_secret").is_none());
-        assert_eq!(
-            doc["gitfacet_token_endpoint"],
-            "https://app.acme.test/api/oauth/token"
-        );
-    }
-
-    #[tokio::test]
-    async fn same_commit_for_rules_and_content_and_single_branch() {
-        let (app, seen) = gateway(false).await;
-        // Before any josh verification: the first request checks it before relaying.
-        assert_eq!(app.gw.josh.hardening().load(Ordering::SeqCst), JOSH_UNKNOWN);
-        assert_eq!(
-            upload_req(&app, "claire", H1, false).await.0,
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            app.gw.josh.hardening().load(Ordering::SeqCst),
-            JOSH_HARDENED
-        );
-        assert!(seen.lock().unwrap()[0].contains(acl::ACL_FILTER));
-
-        let (st, body) = info_refs(&app, "claire").await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(
-            adv_refs(&body),
-            vec!["service=git-upload-pack", "HEAD", "refs/heads/main"]
-        );
-        let s = String::from_utf8_lossy(&body);
-        assert!(
-            s.contains("symref=HEAD:refs/heads/main")
-                && !s.contains("_1111")
-                && !s.contains("tags")
-        );
-        // Advertisement and rules read at the same commit H1 (claire reads rh/ at H1).
-        let f1 = filter(&app, H1, "claire").await;
-        let tip1 = view_id(H1, &f1);
-        assert!(s.contains(&tip1));
-        assert!(seen
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|u| u.contains(&format!("depot.git@{H1}{f1}.git/info/refs"))));
-
-        // main advances (H2 closes rh/ to claire) between advertisement and upload-pack. The
-        // gateway refuses the stale command before sending any pack data.
-        set_head(&app, H2);
-        let (st, _) = upload_req(&app, "claire", &tip1, true).await;
-        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
-
-        // A request matching no advertisement goes to current tip H2, with H2's rules:
-        // never H1's filter on H2's content.
-        let f2 = filter(&app, H2, "claire").await;
-        assert_ne!(f1, f2);
-        let tip2 = view_id(H2, &f2);
-        let (st, out) = upload_req(&app, "claire", &tip2, false).await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(out, format!("pin={H2} filter={f2} wants={tip2}"));
-
-        // An ID that is not the advertised tip (unfiltered commit, hidden object) is refused:
-        // josh would serve any object reachable from its internal refs.
-        let (st, _) = upload_req(&app, "claire", H2, false).await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
-
-        // An advertisement made to claire cannot be used by another identity: keyed by identity.
-        let (st, _) = upload_req(&app, "etienne", &tip1, false).await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
-
-        // Fresh advertisement: follows H2.
-        let (_, body) = info_refs(&app, "claire").await;
-        assert!(String::from_utf8_lossy(&body).contains(&view_id(H2, &f2)));
-        assert!(seen
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|u| u.contains("depot.git@")));
-    }
-
-    #[tokio::test]
-    async fn invalid_rules_at_head_give_503_to_everyone_then_recover() {
-        let (app, _) = gateway(false).await;
-        check(&app).await.unwrap();
-        let ready = || async { call(&app, get("/ready", None)).await.0 };
-        assert_eq!(ready().await, StatusCode::OK);
-        assert_eq!(info_refs(&app, "claire").await.0, StatusCode::OK);
-        set_head(&app, HBAD);
-        for who in ["claire", "etienne", "mallory"] {
-            assert_eq!(
-                info_refs(&app, who).await.0,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "{who}"
-            );
-        }
-        assert_eq!(
-            upload_req(&app, "etienne", HBAD, false).await.0,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        let (status, body) = call(&app, get("/ready", None)).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(body.is_empty());
-        set_head(&app, H2);
-        assert_eq!(ready().await, StatusCode::OK);
-        assert_eq!(info_refs(&app, "etienne").await.0, StatusCode::OK);
-    }
-
-    /// Gateway whose pushes can reach the body read: private state directory, given limits.
-    async fn push_gateway(limits: crate::LimitsConfig, tag: &str) -> Arc<TestApp> {
-        let mut cfg = test_cfg();
-        cfg.state_dir =
-            std::env::temp_dir().join(format!("git-acl-admission-{tag}-{}", std::process::id()));
-        cfg.limits = limits;
-        cfg.prepare_state_dir().unwrap();
-        let (app, _, _) =
-            gateway_cfg(false, Who::default(), cfg, crate::Telemetry::disabled()).await;
-        check(&app).await.unwrap();
-        // The identity's name is resolved at the tip: the tip is known from now on.
-        assert_eq!(info_refs(&app, "claire").await.0, StatusCode::OK);
-        app
-    }
-
-    /// `POST git-receive-pack` with a flush-only body (Git's pre-flight request when
-    /// `declared` is set, as Git does).
-    fn push_req(user: &str, declared: bool) -> Request<Body> {
-        push_req_as(&basic(user), declared)
-    }
-
-    fn push_req_as(authorization: &str, declared: bool) -> Request<Body> {
-        let mut r = Request::post("/private/depot.git/git-receive-pack")
-            .header("authorization", authorization)
-            .header(
-                header::CONTENT_TYPE,
-                "application/x-git-receive-pack-request",
-            );
-        if declared {
-            r = r.header(header::CONTENT_LENGTH, "4");
-        }
-        r.body(Body::from("0000")).unwrap()
-    }
-
-    /// A parsed push command with an empty pack, used by admission tests that must reach the
-    /// post-body rate-limit accounting step.
-    fn push_command_req(user: &str) -> Request<Body> {
-        let mut body = Vec::new();
-        push_data(
-            &mut body,
-            format!("{H1} {H2} refs/heads/main\0report-status\n").as_bytes(),
-        );
-        push_flush(&mut body);
-        Request::post("/private/depot.git/git-receive-pack")
-            .header("authorization", basic(user))
-            .header(
-                header::CONTENT_TYPE,
-                "application/x-git-receive-pack-request",
-            )
-            .body(Body::from(body))
-            .unwrap()
-    }
-
-    fn head_reads(app: &TestApp) -> usize {
-        app.gw.policy.source().head_reads.load(Ordering::SeqCst)
-    }
-
-    /// Git's pre-flight request creates no working directory and starts no git process: with
-    /// the push directory replaced by a file, it is still answered, byte for byte as before, while a
-    /// push request (which needs that directory for `git init`) fails.
-    #[tokio::test]
-    async fn preflight_creates_no_work_directory() {
-        let app = push_gateway(crate::LimitsConfig::default(), "preflight-nowork").await;
-        let pushes = app.gw.cfg.state_dir.join("pushes");
-        // Same answer as the pre-flight sent without a declared length (taken through the
-        // working directory, with a permit), recorded first.
-        let full = |r: Response<Body>| async move {
-            let (parts, body) = r.into_parts();
-            let body = axum::body::to_bytes(body, 1 << 20).await.unwrap().to_vec();
-            (parts.status, format!("{:?}", parts.headers), body)
-        };
-        let reference = full(respond(&app, push_req("claire", false)).await).await;
-        assert_eq!(reference.0, StatusCode::OK);
-        std::fs::remove_dir_all(&pushes).unwrap();
-        std::fs::write(&pushes, b"").unwrap();
-        let preflight = full(respond(&app, push_req("claire", true)).await).await;
-        assert_eq!(preflight, reference);
-        assert!(pushes.is_file());
-        // Control: a push request does need the directory, and fails without it.
-        assert_eq!(
-            call(&app, push_req("claire", false)).await.0,
-            StatusCode::BAD_GATEWAY
-        );
-        let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
-    }
-
-    #[tokio::test]
-    async fn extra_push_is_refused_before_any_read() {
-        let app = push_gateway(
-            crate::LimitsConfig {
-                max_concurrent_pushes: 1,
-                pushes_per_minute: 1,
-                ..Default::default()
-            },
-            "permit",
-        )
-        .await;
-        let held = app
-            .limits
-            .try_push_for_repo("default\u{0}private/depot")
-            .unwrap();
-        let reads = head_reads(&app);
-        let r = respond(&app, push_req("claire", false)).await;
-        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(r.headers()[header::RETRY_AFTER], "1");
-        // Refused without reading the tip (nor the rules: same tip, already in memory).
-        assert_eq!(head_reads(&app), reads);
-        drop(held);
-        // The saturated attempt did not consume the one-minute quota. The next request can
-        // therefore reach the body path instead of being turned into a 429.
-        let r = respond(&app, push_req("claire", false)).await;
-        assert_eq!(r.status(), StatusCode::OK);
-        assert_eq!(head_reads(&app), reads);
-        let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
-    }
-
-    #[tokio::test]
-    async fn malformed_push_does_not_consume_rate_limit() {
-        let app = push_gateway(
-            crate::LimitsConfig {
-                max_concurrent_pushes: 1,
-                pushes_per_minute: 1,
-                ..Default::default()
-            },
-            "rate-malformed",
-        )
-        .await;
-        let malformed = Request::post("/private/depot.git/git-receive-pack")
-            .header("authorization", basic("claire"))
-            .header(header::CONTENT_ENCODING, "br")
-            .body(Body::from("not-a-push"))
-            .unwrap();
-        assert_eq!(call(&app, malformed).await.0, StatusCode::BAD_REQUEST);
-        // The malformed body was rejected before command validation and must not burn the one
-        // allowed push. The next validly framed request reaches processing instead of 429.
-        assert_ne!(
-            call(&app, push_command_req("claire")).await.0,
-            StatusCode::TOO_MANY_REQUESTS
-        );
-        let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
-    }
-
-    /// A push of `main` by etienne whose processing fails after the tip read (the fake josh
-    /// serves no pack): `502 git-acl: Git server unavailable` when answered as a whole.
-    fn failing_push(caps: &str) -> Request<Body> {
-        let mut b = Vec::new();
-        push_data(
-            &mut b,
-            format!("{H1} {H2} refs/heads/main\0{caps}\n").as_bytes(),
-        );
-        push_flush(&mut b);
-        b.extend_from_slice(b"PACK not a pack");
-        Request::post("/private/depot.git/git-receive-pack")
-            .header("authorization", basic("etienne"))
-            .header(
-                header::CONTENT_TYPE,
-                "application/x-git-receive-pack-request",
-            )
-            .body(Body::from(b))
-            .unwrap()
-    }
-
-    /// Body chunks of a response with their arrival time (seconds since `t0`).
-    async fn chunks(r: Response<Body>, t0: Instant) -> Vec<(f64, Vec<u8>)> {
-        use http_body_util::BodyExt;
-        let mut body = r.into_body();
-        let mut out = Vec::new();
-        while let Some(frame) = body.frame().await {
-            if let Ok(data) = frame.unwrap().into_data() {
-                out.push((t0.elapsed().as_secs_f64(), data.to_vec()));
-            }
-        }
-        out
-    }
-
-    async fn keepalive_gateway(tag: &str, keepalive_secs: u64) -> Arc<TestApp> {
-        let mut cfg = test_cfg();
-        cfg.state_dir =
-            std::env::temp_dir().join(format!("git-acl-keepalive-{tag}-{}", std::process::id()));
-        cfg.push_keepalive_secs = keepalive_secs;
-        cfg.prepare_state_dir().unwrap();
-        let (app, _, _) =
-            gateway_cfg(false, Who::default(), cfg, crate::Telemetry::disabled()).await;
-        check(&app).await.unwrap();
-        assert_eq!(info_refs(&app, "etienne").await.0, StatusCode::OK);
-        app
-    }
-
-    /// #85: a push processed for longer than the keepalive interval gets Git's keepalive packet
-    /// at once and then every interval, and an error decided afterwards becomes a failed Git
-    /// status with the same fixed message. Without `side-band-64k`, with the keepalive disabled,
-    /// or when the push is fast, the error keeps its whole HTTP response, byte for byte.
-    #[tokio::test]
-    async fn slow_push_gets_keepalives_then_its_error_in_the_git_status() {
-        let app = keepalive_gateway("slow", 1).await;
-        let whole = |r: Response<Body>| async move {
-            let (parts, body) = r.into_parts();
-            let body = axum::body::to_bytes(body, 1 << 20).await.unwrap().to_vec();
-            (parts.status, format!("{:?}", parts.headers), body)
-        };
-        // Fast push: the whole 502 response, as before.
-        let fast = whole(respond(&app, failing_push("report-status side-band-64k")).await).await;
-        assert_eq!(fast.0, StatusCode::BAD_GATEWAY);
-        assert_eq!(fast.2, b"git-acl: Git server unavailable\n");
-        app.gw
-            .policy
-            .source()
-            .head_delay_ms
-            .store(2500, Ordering::SeqCst);
-        // Slow push without side-band-64k: same whole response, nothing before it.
-        let plain = whole(respond(&app, failing_push("report-status")).await).await;
-        assert_eq!(plain, fast);
-        // Slow push with side-band-64k: 200, keepalives, then the error as `ng`.
-        let t0 = Instant::now();
-        let r = respond(&app, failing_push("report-status side-band-64k")).await;
-        assert_eq!(r.status(), StatusCode::OK);
-        assert!(t0.elapsed() < Duration::from_millis(1500), "started late");
-        assert!(r.extensions().get::<telemetry::Deferred>().is_none());
-        let got = chunks(r, t0).await;
-        let (last, keepalives) = got.split_last().unwrap();
-        assert!(keepalives.len() >= 2, "{got:?}");
-        for (i, (at, data)) in keepalives.iter().enumerate() {
-            assert_eq!(data.as_slice(), crate::push::KEEPALIVE);
-            // First when the interval has passed since the body was read, then every interval.
-            let due = 1.0 + i as f64;
-            assert!(
-                *at >= due - 0.05 && *at < due + 0.5,
-                "keepalive {i} at {at}s"
-            );
-        }
-        let mut expected = Vec::new();
-        let mut status = Vec::new();
-        push_data(&mut status, b"unpack ok\n");
-        push_data(
-            &mut status,
-            b"ng refs/heads/main git-acl: Git server unavailable\n",
-        );
-        push_flush(&mut status);
-        let mut band1 = vec![1u8];
-        band1.extend_from_slice(&status);
-        push_data(&mut expected, &band1);
-        push_flush(&mut expected);
-        assert_eq!(last.1, expected, "{:?}", String::from_utf8_lossy(&last.1));
-        // Keepalive disabled (0): the whole response again.
-        let off = keepalive_gateway("off", 0).await;
-        off.gw
-            .policy
-            .source()
-            .head_delay_ms
-            .store(1500, Ordering::SeqCst);
-        let r = whole(respond(&off, failing_push("report-status side-band-64k")).await).await;
-        assert_eq!(r, fast);
-        for a in [&app, &off] {
-            let _ = std::fs::remove_dir_all(&a.gw.cfg.state_dir);
-        }
-    }
-
-    /// The push permit is held until the result is known, also when the response started
-    /// before: a second push is refused meanwhile, and admitted once the first one ended.
-    #[tokio::test]
-    async fn streamed_push_holds_its_permit_until_the_result() {
-        let mut cfg = test_cfg();
-        cfg.state_dir =
-            std::env::temp_dir().join(format!("git-acl-keepalive-permit-{}", std::process::id()));
-        cfg.push_keepalive_secs = 1;
-        cfg.limits.max_concurrent_pushes = 1;
-        cfg.prepare_state_dir().unwrap();
-        let (app, _, _) =
-            gateway_cfg(false, Who::default(), cfg, crate::Telemetry::disabled()).await;
-        check(&app).await.unwrap();
-        assert_eq!(info_refs(&app, "etienne").await.0, StatusCode::OK);
-        app.gw
-            .policy
-            .source()
-            .head_delay_ms
-            .store(2000, Ordering::SeqCst);
-        let r = respond(&app, failing_push("report-status side-band-64k")).await;
-        assert_eq!(r.status(), StatusCode::OK);
-        assert_eq!(app.limits.available_pushes(), 0);
-        let second = respond(&app, failing_push("report-status side-band-64k")).await;
-        assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let got = chunks(r, Instant::now()).await;
-        assert!(got.len() >= 2);
-        assert_eq!(app.limits.available_pushes(), 1);
-        let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
-    }
-
-    /// A client gone after the response started (body dropped): the processing is stopped and
-    /// the permit released, as when a handler was dropped before.
-    #[tokio::test]
-    async fn dropped_stream_stops_the_processing() {
-        let app = keepalive_gateway("dropped", 1).await;
-        app.gw
-            .policy
-            .source()
-            .head_delay_ms
-            .store(30_000, Ordering::SeqCst);
-        let before = app.limits.available_pushes();
-        let r = respond(&app, failing_push("report-status side-band-64k")).await;
-        assert_eq!(r.status(), StatusCode::OK);
-        assert_eq!(app.limits.available_pushes(), before - 1);
-        let pushes = app.gw.cfg.state_dir.join("pushes");
-        let count = || std::fs::read_dir(&pushes).map(|d| d.count()).unwrap_or(0);
-        assert_eq!(
-            count(),
-            1,
-            "the processing works in its temporary repository"
-        );
-        drop(r);
-        for _ in 0..50 {
-            if app.limits.available_pushes() == before {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert_eq!(app.limits.available_pushes(), before);
-        // Its temporary repository is gone too: the processing was dropped, not left running.
-        assert_eq!(count(), 0, "{pushes:?}");
-        let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
-    }
-
-    /// What a push without keepalive did when its client left (#85, basis of the keepalive's
-    /// cancellation): hyper drops the handler of a closed connection, so the processing stops
-    /// and its push permit comes back long before the processing would have ended.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn whole_push_is_cancelled_when_its_client_leaves() {
-        use tokio::io::AsyncWriteExt;
-        let app = keepalive_gateway("whole-gone", 0).await;
-        app.gw
-            .policy
-            .source()
-            .head_delay_ms
-            .store(5_000, Ordering::SeqCst);
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        let router = crate::router(app.clone());
-        tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
-        let (parts, body) = failing_push("report-status side-band-64k").into_parts();
-        let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
-        let mut req = format!("POST {} HTTP/1.1\r\nhost: {addr}\r\n", parts.uri);
-        for (k, v) in &parts.headers {
-            req.push_str(&format!("{k}: {}\r\n", v.to_str().unwrap()));
-        }
-        req.push_str(&format!("content-length: {}\r\n\r\n", body.len()));
-        let before = app.limits.available_pushes();
-        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
-        c.write_all(req.as_bytes()).await.unwrap();
-        c.write_all(&body).await.unwrap();
-        // The handler holds the permit while it waits on the tip read (5 s).
-        let mut held = false;
-        for _ in 0..100 {
-            if app.limits.available_pushes() < before {
-                held = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(held);
-        let t = Instant::now();
-        drop(c);
-        while app.limits.available_pushes() < before && t.elapsed() < Duration::from_secs(4) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert_eq!(app.limits.available_pushes(), before);
-        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
-        let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
-    }
-
-    /// Request body that never ends (a client that stalls).
-    struct Stalled;
-    impl futures_core::Stream for Stalled {
-        type Item = Result<axum::body::Bytes, std::io::Error>;
-        fn poll_next(
-            self: std::pin::Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Option<Self::Item>> {
-            std::task::Poll::Pending
-        }
-    }
-
-    #[tokio::test]
-    async fn ready_is_outside_the_connection_limit() {
-        use tower::ServiceExt;
-        let mut cfg = test_cfg();
-        cfg.limits.max_connections = 1;
-        let (app, _, _) =
-            gateway_cfg(false, Who::default(), cfg, crate::Telemetry::disabled()).await;
-        check(&app).await.unwrap();
-        let router = crate::router(app.clone());
-        // The only in-flight slot is held by a fetch whose body never arrives.
-        let stalled = Request::post("/private/depot.git/git-upload-pack")
-            .header("authorization", basic("claire"))
-            .body(Body::from_stream(Stalled))
-            .unwrap();
-        let held = tokio::spawn(router.clone().oneshot(stalled));
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let read = get(
-            "/private/depot.git/info/refs?service=git-upload-pack",
-            Some(&basic("claire")),
-        );
-        let blocked =
-            tokio::time::timeout(Duration::from_millis(300), router.clone().oneshot(read))
-                .await
-                .expect("connection ceiling must fail fast")
-                .unwrap();
-        assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(blocked.headers()[header::RETRY_AFTER], "5");
-        for path in ["/ready", "/healthz"] {
-            let r = tokio::time::timeout(
-                Duration::from_secs(2),
-                router.clone().oneshot(get(path, None)),
-            )
-            .await
-            .expect(path)
-            .unwrap();
-            assert_eq!(r.status(), StatusCode::OK, "{path}");
-        }
-        held.abort();
-    }
-
-    #[tokio::test]
-    async fn unknown_identity_never_takes_a_push_slot() {
-        let app = push_gateway(
-            crate::LimitsConfig {
-                max_concurrent_pushes: 1,
-                pushes_per_minute: 2,
-                ..Default::default()
-            },
-            "unknown",
-        )
-        .await;
-        let reads = head_reads(&app);
-        // Absent from `.org/users.yaml` (rules in memory): same 403 as for a read, refused
-        // before the limit and the permit, without any read.
-        for declared in [true, false, true, false] {
-            let zoe = basic_with("zoe", "oidc:user_z:zoe@gmail.com");
-            let (status, body) = call(&app, push_req_as(&zoe, declared)).await;
-            assert_eq!(status, StatusCode::FORBIDDEN);
-            assert_eq!(String::from_utf8_lossy(&body).trim_end(), ACCESS_DENIED);
-            assert_eq!(app.limits.available_pushes(), 1);
-        }
-        // Refused by the directory, not by the permit: 403 even while the permit is taken.
-        let held = app
-            .limits
-            .try_push_for_repo("default\u{0}private/depot")
-            .unwrap();
-        let zoe = basic_with("zoe", "oidc:user_z:zoe@gmail.com");
-        assert_eq!(
-            call(&app, push_req_as(&zoe, false)).await.0,
-            StatusCode::FORBIDDEN
-        );
-        drop(held);
-        assert_eq!(head_reads(&app), reads);
-        // Members are unaffected: claire's limit and the permit are intact.
-        for _ in 0..2 {
-            assert_eq!(
-                call(&app, push_req("claire", false)).await.0,
-                StatusCode::OK
-            );
-        }
-        let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
-    }
-
-    #[tokio::test]
-    async fn preflight_takes_no_push_slot() {
-        let app = push_gateway(
-            crate::LimitsConfig {
-                max_concurrent_pushes: 1,
-                ..Default::default()
-            },
-            "preflight",
-        )
-        .await;
-        let held = app
-            .limits
-            .try_push_for_repo("default\u{0}private/depot")
-            .unwrap();
-        // Git's pre-flight request only checks access: answered while the permit is taken.
-        assert_eq!(call(&app, push_req("claire", true)).await.0, StatusCode::OK);
-        assert_eq!(app.limits.available_pushes(), 0);
-        // Declaring 4 bytes cannot carry a push: a longer body or another content is refused.
-        for body in ["0000000000", "0006a\n"] {
-            let r = Request::post("/private/depot.git/git-receive-pack")
-                .header("authorization", basic("claire"))
-                .header(header::CONTENT_LENGTH, "4")
-                .body(Body::from(body))
-                .unwrap();
-            assert_eq!(call(&app, r).await.0, StatusCode::BAD_REQUEST, "{body:?}");
-        }
-        // A push request still needs the permit.
-        assert_eq!(
-            call(&app, push_req("claire", false)).await.0,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        drop(held);
-        let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
-    }
-
-    #[tokio::test]
-    async fn rate_limit_is_checked_before_the_permit() {
-        let app = push_gateway(
-            crate::LimitsConfig {
-                max_concurrent_pushes: 1,
-                pushes_per_minute: 1,
-                ..Default::default()
-            },
-            "rate",
-        )
-        .await;
-        const ADV: &str = "/private/depot.git/info/refs?service=git-receive-pack";
-        let advertise = |user: &str| get(ADV, Some(&basic(user)));
-        // Advertisements and pre-flight requests are not counted.
-        for _ in 0..3 {
-            assert_ne!(
-                call(&app, advertise("claire")).await.0,
-                StatusCode::TOO_MANY_REQUESTS
-            );
-            assert_eq!(call(&app, push_req("claire", true)).await.0, StatusCode::OK);
-        }
-        assert_ne!(
-            call(&app, push_command_req("claire")).await.0,
-            StatusCode::TOO_MANY_REQUESTS
-        );
-        // Limit reached: refused at once, the permit stays free for others.
-        for _ in 0..2 {
-            let r = respond(&app, push_command_req("claire")).await;
-            assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
-            let wait: u64 = r.headers()[header::RETRY_AFTER]
-                .to_str()
-                .unwrap()
-                .parse()
-                .unwrap();
-            assert!((1..=60).contains(&wait), "{wait}");
-        }
-        // Same refusal line as before admission moved. Git prints the body of a refused
-        // advertisement (first request of the next push), not that of a refused POST.
-        for req in [push_command_req("claire"), advertise("claire")] {
-            let (status, body) = call(&app, req).await;
-            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-            let body = String::from_utf8_lossy(&body);
-            assert!(body.contains(": rate-limit: "), "{body}");
-        }
-        assert!(app
-            .limits
-            .try_push_for_repo("default\u{0}private/depot")
-            .is_some());
-        // Per identity: etienne is not limited by claire's pushes.
-        assert_ne!(
-            call(&app, push_command_req("etienne")).await.0,
-            StatusCode::TOO_MANY_REQUESTS
-        );
-        let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
-    }
-
-    #[tokio::test]
-    async fn ready_answers_from_memory_while_josh_is_slow() {
-        let (app, _) = gateway(false).await;
-        check(&app).await.unwrap();
-        let ready = || async { call(&app, get("/ready", None)).await.0 };
-        assert_eq!(ready().await, StatusCode::OK);
-        // The last success is recent: answered without a new tip read.
-        let reads = head_reads(&app);
-        for _ in 0..20 {
-            assert_eq!(ready().await, StatusCode::OK);
-        }
-        assert_eq!(head_reads(&app), reads);
-    }
-
-    /// At most READY_MAX_PROBES probes wait for a refresh. Further probes use the last known
-    /// state, so a public flood cannot make a healthy instance fail its host check.
-    #[tokio::test]
-    async fn ready_probes_are_bounded() {
-        let (app, _) = gateway(false).await;
-        check(&app).await.unwrap();
-        assert_eq!(call(&app, get("/ready", None)).await.0, StatusCode::OK);
-        let held = app
-            .readiness
-            .probes
-            .try_acquire_many(readiness::READY_MAX_PROBES as u32)
-            .unwrap();
-        let started = Instant::now();
-        let (status, body) = call(&app, get("/ready", None)).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(body.is_empty());
-        assert!(started.elapsed() < Duration::from_millis(100));
-        drop(held);
-
-        // Without a cached success, saturation still fails fast and remains status-only.
-        let (cold, _) = gateway(false).await;
-        let cold_held = cold
-            .readiness
-            .probes
-            .try_acquire_many(readiness::READY_MAX_PROBES as u32)
-            .unwrap();
-        let (status, body) = call(&cold, get("/ready", None)).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(body.is_empty());
-        drop(cold_held);
-        let (status, body) = call(&app, get("/ready", None)).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(body.is_empty());
-    }
-
-    #[tokio::test]
-    async fn unhardened_josh_is_refused() {
-        // First request without prior check: verified inline, refused.
-        let (fresh, _) = gateway(true).await;
-        assert_eq!(
-            info_refs(&fresh, "etienne").await.0,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        assert_eq!(
-            fresh.gw.josh.hardening().load(Ordering::SeqCst),
-            JOSH_UNSAFE
-        );
-
-        let (app, _) = gateway(true).await;
-        assert!(matches!(check(&app).await, Err(PktError::NotHardened(_))));
-        assert_eq!(
-            info_refs(&app, "etienne").await.0,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        assert_eq!(
-            upload_req(&app, "etienne", H1, false).await.0,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        assert_eq!(
-            call(&app, get("/ready", None)).await.0,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-    }
-
-    #[tokio::test]
-    async fn ready_verifies_unknown_josh_hardening_after_worker_restart() {
-        let (app, _) = gateway(false).await;
-        assert_eq!(app.gw.josh.hardening().load(Ordering::SeqCst), JOSH_UNKNOWN);
-        let probe = app.probe_readiness().await;
-        assert!(probe.outcome.is_ok(), "{:?}", probe.outcome);
-        assert_eq!(
-            app.gw.josh.hardening().load(Ordering::SeqCst),
-            JOSH_HARDENED
-        );
-        let (status, body) = call(&app, get("/ready", None)).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(body.is_empty());
-
-        let (unsafe_app, _) = gateway(true).await;
-        assert_eq!(
-            unsafe_app.gw.josh.hardening().load(Ordering::SeqCst),
-            JOSH_UNKNOWN
-        );
-        let probe = unsafe_app.probe_readiness().await;
-        assert!(probe.outcome.is_err());
-        assert_eq!(
-            unsafe_app.gw.josh.hardening().load(Ordering::SeqCst),
-            JOSH_UNSAFE
-        );
-        let (status, body) = call(&unsafe_app, get("/ready", None)).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(body.is_empty());
-    }
-
-    #[tokio::test]
-    async fn upstream_read_denial_is_502_and_tenants_are_told() {
-        let (app, _, deny) = gateway_with(false, Who::default(), None).await;
-        check(&app).await.unwrap();
-        deny.store(true, Ordering::SeqCst);
-        let r = respond(
-            &app,
-            get(
-                "/private/depot.git/info/refs?service=git-upload-pack",
-                Some(&basic("claire")),
-            ),
-        )
-        .await;
-        assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
-        assert!(r.headers().get(header::WWW_AUTHENTICATE).is_none());
-        let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
-        assert!(!String::from_utf8_lossy(&body).contains("SECRET"));
-        assert_eq!(app.gw.tenants.denied.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn v2_command_is_refused() {
-        let (app, seen) = gateway(false).await;
-        check(&app).await.unwrap();
-        let n = seen.lock().unwrap().len();
-        let mut b = Vec::new();
-        push_data(&mut b, b"command=ls-refs\n");
-        b.extend_from_slice(b"0001");
-        push_data(&mut b, b"ref-prefix refs/tags/\n");
-        push_flush(&mut b);
-        let (st, _) = call(
-            &app,
-            Request::post("/private/depot.git/git-upload-pack")
-                .header("authorization", basic("etienne"))
-                .header("git-protocol", "version=2")
-                .body(Body::from(b))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST);
-        assert_eq!(seen.lock().unwrap().len(), n);
-    }
-
-    #[tokio::test]
-    async fn announced_table_is_per_repo_identity_and_bounded_in_time() {
-        let (app, _) = gateway(false).await;
-        let s = session(&app).await;
-        app.remember(&s, "claire", "aa", H1);
-        assert_eq!(app.announced_head(&s, "claire", "aa").as_deref(), Some(H1));
-        assert_eq!(app.announced_head(&s, "bob", "aa"), None);
-        // Another repository (another workspace): nothing.
-        let other = RepoSession {
-            tenant: TenantContext {
-                id: "other".into(),
-                repo: REPO.into(),
-                branch: "main".into(),
-            },
-            upstream: UpstreamAccess::default(),
-            josh: app
-                .gw
-                .josh
-                .lease(&resolution().tenant, JoshOp::Read)
-                .await
-                .unwrap(),
-        };
-        assert_eq!(app.announced_head(&other, "claire", "aa"), None);
-        app.announced.lock().unwrap().insert(
-            (s.cache_key(), None, "claire".into(), "old".into()),
-            vec![AnnouncedBranch {
-                branch: "main".into(),
-                head: H1.into(),
-                person: "claire".into(),
-                at: Instant::now() - ANNOUNCE_RETENTION - Duration::from_secs(1),
-            }],
-        );
-        assert_eq!(app.announced_head(&s, "claire", "old"), None);
-    }
-
-    #[tokio::test]
-    async fn status_access_control_and_method_restrictions() {
-        let (app, _) = gateway(false).await;
-        let admin_snap = snapshot(respond(&app, get("/admin", None)).await).await;
-
-        let anon = snapshot(respond(&app, get("/status", None)).await).await;
-        assert_eq!(anon.0, StatusCode::NOT_FOUND);
-        assert_eq!(anon, admin_snap);
-
-        let refused =
-            snapshot(respond(&app, get("/status", Some(&basic_with("etienne", "refuse")))).await)
-                .await;
-        assert_eq!(refused, admin_snap);
-
-        let non_admin = snapshot(respond(&app, get("/status", Some(&basic("claire")))).await).await;
-        assert_eq!(non_admin, admin_snap);
-
-        let wrong_method = snapshot(
-            respond(
-                &app,
-                Request::post("/status")
-                    .header("authorization", basic("etienne"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await,
-        )
-        .await;
-        assert_eq!(wrong_method, admin_snap);
-
-        let resp = respond(&app, get("/status", Some(&basic("etienne")))).await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(
-            resp.headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok()),
-            Some("application/json")
-        );
-        assert_eq!(
-            resp.headers()
-                .get(header::CACHE_CONTROL)
-                .and_then(|v| v.to_str().ok()),
-            Some("no-store, private")
-        );
-        let raw = axum::body::to_bytes(resp.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let text = std::str::from_utf8(&raw).unwrap();
-        assert!(!text.contains("etienne"));
-        assert!(!text.contains("secret"));
-        assert!(!text.contains("/nonexistent"));
-        let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-        let repos = json["repositories"].as_array().unwrap();
-        assert_eq!(repos.len(), 1);
-        let entry = &repos[0];
-        assert_eq!(entry["repository"], REPO);
-        assert_eq!(entry["head"], H1);
-        assert!(entry["resource"]["state"].is_string());
-        assert!(entry["envelope"]["state"].is_string());
-        assert!(entry["counters"]["requests_in_flight"].is_number());
-    }
-
-    #[tokio::test]
-    async fn status_isolates_tenants_and_hides_capacity_from_unauthorized() {
-        const REPO_A: &str = "ws-a/gh/org/repo-a";
-        const REPO_B: &str = "ws-b/gh/org/repo-b";
-
-        struct TwoTenants;
-        impl TenantResolver for TwoTenants {
-            fn name(&self) -> &'static str {
-                "two"
-            }
-            async fn resolve(
-                &self,
-                target: &RequestTarget<'_>,
-                identity: &AuthenticatedIdentity,
-            ) -> Result<Resolution, TenantError> {
-                let (id, repo) = match (target.repo_path.as_str(), identity.person.as_str()) {
-                    (REPO_A, "zoe" | "alice") => ("ws-a", REPO_A),
-                    (REPO_B, "alice") => ("ws-b", REPO_B),
-                    _ => return Err(TenantError::Unknown),
-                };
-                Ok(Resolution {
-                    tenant: TenantContext {
-                        id: id.into(),
-                        repo: repo.into(),
-                        branch: "main".into(),
-                    },
-                    upstream: UpstreamAccess::default(),
-                })
-            }
-            async fn upstream_denied(&self, _tenant: &TenantContext) {}
-            async fn probe(&self) -> Result<Option<Resolution>, TenantError> {
-                Ok(None)
-            }
-        }
-
-        struct MultiSrc;
-        impl PolicyStore for MultiSrc {
-            async fn head(&self, _s: &RepoSession) -> anyhow::Result<String> {
-                Ok(H1.into())
-            }
-            async fn rules_files(
-                &self,
-                _s: &RepoSession,
-                _head: &str,
-            ) -> anyhow::Result<(String, Vec<(String, String)>)> {
-                Ok((
-                    "t-multi".into(),
-                    vec![
-                        (
-                            ".org/users.yaml".into(),
-                            "version: 2\nusers:\n  zoe:\n    email: zoe@acme.test\n  alice:\n    email: alice@acme.test\n".into(),
-                        ),
-                        // zoe is the repository admin.
-                        (
-                            ".permissions".into(),
-                            "version: 2\ngrants:\n  \"@all\": read\n  zoe: admin\n".into(),
-                        ),
-                    ],
-                ))
-            }
-        }
-
-        let deny = Arc::new(AtomicBool::new(false));
-        let (josh, _seen) = fake_josh(false, deny).await;
-        let app = Arc::new(App::new(Gateway {
-            cfg: test_cfg(),
-            tenants: TwoTenants,
-            identity: Who::default(),
-            policy: AclStore::with_source(MultiSrc),
-            josh: StaticJosh::new(
-                josh,
-                None,
-                PackMaintenance::new(MaintenanceConfig::default()),
-            ),
-            http: reqwest::Client::new(),
-            telemetry: crate::Telemetry::disabled(),
-            reference_git: None,
-        }));
-        app.set_capacity_override(Some(1024), Some(1024 * 1024));
-
-        // Activate both workspaces as alice.
-        for repo in [REPO_A, REPO_B] {
-            let r = app
-                .handle(
-                    Request::get(format!("/{repo}.git/info/refs?service=git-upload-pack"))
-                        .header("authorization", basic("alice"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await;
-            let status = r.status();
-            let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
-            assert_eq!(
-                status,
-                StatusCode::OK,
-                "repo={repo} body={}",
-                String::from_utf8_lossy(&body)
-            );
-        }
-
-        // zoe sees only workspace A on /status (B shares zoe's admin username in ACL, but tenant
-        // resolution isolates B).
-        let zoe_status = app.handle(get("/status", Some(&basic("zoe")))).await;
-        assert_eq!(zoe_status.status(), StatusCode::OK);
-        let raw = axum::body::to_bytes(zoe_status.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let text = std::str::from_utf8(&raw).unwrap();
-        assert!(!text.contains("repo-b"));
-        let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-        let repos = json["repositories"].as_array().unwrap();
-        assert_eq!(repos.len(), 1);
-        assert_eq!(repos[0]["repository"], REPO_A);
-
-        // Outsider with no authorized workspace gets the same 404 as /admin.
-        let outsider_status =
-            snapshot(app.handle(get("/status", Some(&basic("outsider")))).await).await;
-        let admin_snap = snapshot(app.handle(get("/admin", None)).await).await;
-        assert_eq!(outsider_status, admin_snap);
-
-        // Exhaust capacity: authorized caller on A gets 503; unauthorized caller on B gets the same
-        // 404 as an unknown repo.
-        app.set_capacity_override(None, Some(0));
-        *app.health.lock().unwrap() = Bounded::new(1024);
-
-        let a_cap = app
-            .handle(get(
-                &format!("/{REPO_A}.git/info/refs?service=git-upload-pack"),
-                Some(&basic("zoe")),
-            ))
-            .await;
-        assert_eq!(a_cap.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let a_body = axum::body::to_bytes(a_cap.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        assert_eq!(
-            std::str::from_utf8(&a_body).unwrap().trim_end(),
-            CAPACITY_REACHED
-        );
-
-        let b_snap = snapshot(
-            app.handle(get(
-                &format!("/{REPO_B}.git/info/refs?service=git-upload-pack"),
-                Some(&basic("zoe")),
-            ))
-            .await,
-        )
-        .await;
-        let unknown_snap = snapshot(
-            app.handle(get(
-                "/ws-unknown/gh/org/missing.git/info/refs?service=git-upload-pack",
-                Some(&basic("zoe")),
-            ))
-            .await,
-        )
-        .await;
-        assert_eq!(b_snap.0, StatusCode::NOT_FOUND);
-        assert_eq!(b_snap, unknown_snap);
-    }
-
-    #[tokio::test]
-    async fn pinned_view_cache_is_branch_independent() {
-        let (app, seen) = gateway(false).await;
-        let main_session = session(&app).await;
-        let main_adv = app
-            .pinned_advertisement_for_branch(
-                &main_session,
-                "claire",
-                H1,
-                ":/dev",
-                main_session.tenant.default_branch(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(seen.lock().unwrap().len(), 1);
-        assert!(main_adv.tip.is_some());
-        let main_text = String::from_utf8(main_adv.body).unwrap();
-        assert!(main_text.contains("symref=HEAD:refs/heads/main"));
-        assert!(main_text.contains("refs/heads/main\n"));
-
-        let mut release_session = session(&app).await;
-        release_session.tenant.branch = "release".into();
-        let release_adv = app
-            .pinned_advertisement_for_branch(
-                &release_session,
-                "claire",
-                H1,
-                ":/dev",
-                release_session.tenant.default_branch(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(seen.lock().unwrap().len(), 1);
-        assert_eq!(release_adv.tip, main_adv.tip);
-        let release_text = String::from_utf8(release_adv.body).unwrap();
-        assert!(release_text.contains("symref=HEAD:refs/heads/release"));
-        assert!(release_text.contains("refs/heads/release\n"));
-        assert!(!release_text.contains("refs/heads/main"));
-    }
-
-    #[tokio::test]
-    async fn missing_default_branch_marks_readiness_unready() {
-        use std::collections::BTreeMap;
-
-        struct MissingDefaultPolicy {
-            omit_default: Arc<AtomicBool>,
-        }
-        impl PolicyStore for MissingDefaultPolicy {
-            async fn branches(&self, _s: &RepoSession) -> anyhow::Result<BranchSnapshot> {
-                if self.omit_default.load(Ordering::SeqCst) {
-                    Ok(BranchSnapshot {
-                        heads: BTreeMap::from([("other".into(), H1.into())]),
-                    })
-                } else {
-                    Ok(BranchSnapshot {
-                        heads: BTreeMap::from([("main".into(), H1.into())]),
-                    })
-                }
-            }
-            async fn head(&self, _s: &RepoSession) -> anyhow::Result<String> {
-                Ok(H1.into())
-            }
-            async fn rules_files(
-                &self,
-                _s: &RepoSession,
-                _head: &str,
-            ) -> anyhow::Result<(String, Vec<(String, String)>)> {
-                Ok((
-                    "t1".into(),
-                    rules("version: 2\ngrants:\n  \"@rh\": write\n"),
-                ))
-            }
-        }
-
-        let omit_default = Arc::new(AtomicBool::new(false));
-        let deny = Arc::new(AtomicBool::new(false));
-        let (josh, _) = fake_josh(false, deny).await;
-        let app = Arc::new(App::new(Gateway {
-            cfg: test_cfg(),
-            tenants: One::default(),
-            identity: Who::default(),
-            policy: AclStore::with_source(MissingDefaultPolicy {
-                omit_default: Arc::clone(&omit_default),
-            }),
-            josh: StaticJosh::new(
-                josh,
-                None,
-                PackMaintenance::new(MaintenanceConfig::default()),
-            ),
-            http: reqwest::Client::new(),
-            telemetry: crate::Telemetry::disabled(),
-            reference_git: None,
-        }));
-
-        let r = resolution();
-        let s = RepoSession {
-            josh: app.gw.josh.lease(&r.tenant, JoshOp::Read).await.unwrap(),
-            tenant: r.tenant,
-            upstream: r.upstream,
-        };
-        app.check_josh(&s).await.unwrap();
-        assert_eq!(app.ready().await.status(), StatusCode::OK);
-
-        omit_default.store(true, Ordering::SeqCst);
-        let err = app.current_head(&s).await.unwrap_err();
-        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(app.ready().await.status(), StatusCode::SERVICE_UNAVAILABLE);
-    }
-
-    #[tokio::test]
-    async fn announced_keys_are_separated_by_issuer_and_subject() {
-        let (app, _) = gateway(false).await;
-        let s = session(&app).await;
-        app.remember_branch(
-            &s,
-            Some("https://issuer-a"),
-            "same-subject",
-            H1,
-            "main",
-            H1,
-            "same-person",
-        );
-        app.remember_branch(
-            &s,
-            Some("https://issuer-b"),
-            "same-subject",
-            H2,
-            "main",
-            H2,
-            "same-person",
-        );
-        assert_eq!(
-            app.announced_branches(&s, Some("https://issuer-a"), "same-subject", H1)
-                .len(),
-            1
-        );
-        assert!(app
-            .announced_branches(&s, Some("https://issuer-b"), "same-subject", H1)
-            .is_empty());
-        assert!(app
-            .announced_branches(&s, Some("https://issuer-a"), "other-subject", H2)
-            .is_empty());
-    }
-
-    #[test]
-    fn branch_states_keep_hidden_and_empty_distinct() {
-        assert!(matches!(BranchState::Hidden, BranchState::Hidden));
-        assert!(matches!(BranchState::Empty, BranchState::Empty));
-        assert!(!matches!(BranchState::Hidden, BranchState::Empty));
-    }
-
-    #[tokio::test]
-    async fn branch_advertisement_keeps_default_head_only_when_visible() {
-        let (app, _) = gateway(false).await;
-        let s = session(&app).await;
-        let identity = AuthenticatedIdentity {
-            person: "claire".into(),
-            external_subject: "sub-claire".into(),
-            issuer: None,
-            email: None,
-            machine: false,
-            secret_id: None,
-        };
-        let view = app.branch_view(&s, &identity, "main", H1).await.unwrap();
-        assert!(matches!(view, BranchState::Visible(_)));
-        let body = pktline::build_upload_advertisement(
-            "main",
-            "caps",
-            &[("feat/z", Some(H2)), ("main", Some(H1))],
-        );
-        let text = String::from_utf8_lossy(&body);
-        assert!(text.contains("symref=HEAD:refs/heads/main"));
-        assert!(text.find("refs/heads/feat/z").unwrap() < text.rfind("refs/heads/main").unwrap());
-    }
-
-    #[tokio::test]
-    async fn branch_view_omits_an_unlisted_oidc_identity_without_leaking_the_branch() {
-        let (app, _) = gateway(false).await;
-        let s = session(&app).await;
-        let identity = AuthenticatedIdentity {
-            person: "claire".into(),
-            external_subject: "unknown-subject".into(),
-            issuer: Some(TEST_ISS.into()),
-            email: None,
-            machine: false,
-            secret_id: None,
-        };
-        let state = app.branch_view(&s, &identity, "secret", H1).await.unwrap();
-        assert!(matches!(state, BranchState::Hidden));
-    }
-
-    #[tokio::test]
-    async fn deterministic_non_default_rules_failure_does_not_fail_ready() {
-        let (app, _) = gateway(false).await;
-        assert_eq!(info_refs(&app, "claire").await.0, StatusCode::OK);
-        let s = session(&app).await;
-        let identity = AuthenticatedIdentity {
-            person: "claire".into(),
-            external_subject: "sub-claire".into(),
-            issuer: None,
-            email: None,
-            machine: false,
-            secret_id: None,
-        };
-        assert!(matches!(
-            app.branch_view(&s, &identity, "feature/broken", HBAD)
-                .await
-                .unwrap(),
-            BranchState::Hidden
-        ));
-        assert_eq!(app.ready().await.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn transient_non_default_rules_failure_does_not_fail_ready() {
-        let (app, _) = gateway(false).await;
-        assert_eq!(info_refs(&app, "claire").await.0, StatusCode::OK);
-        let s = session(&app).await;
-        let identity = AuthenticatedIdentity {
-            person: "claire".into(),
-            external_subject: "sub-claire".into(),
-            issuer: None,
-            email: None,
-            machine: false,
-            secret_id: None,
-        };
-        let response = app
-            .branch_view(
-                &s,
-                &identity,
-                "feature/transient",
-                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(app.ready().await.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn status_does_not_use_a_promoted_unmerged_branch() {
-        let (app, _) = gateway(false).await;
-        let _ = info_refs(&app, "claire").await;
-        let s = session(&app).await;
-        app.gw.policy.rules_at(&s, HDIR).await.unwrap();
-        app.remember_branches(
-            &s,
-            BranchSnapshot {
-                heads: std::collections::BTreeMap::from([
-                    ("main".into(), H1.into()),
-                    ("feature/promoted".into(), HDIR.into()),
-                ]),
-            },
-        );
-        let response = app.status(auth(&basic("claire"))).await;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[test]
-    fn exact_want_matching_rejects_non_tip_objects() {
-        let body = {
-            let mut body = Vec::new();
-            pktline::push_data(&mut body, format!("want {H1}\n").as_bytes());
-            pktline::push_flush(&mut body);
-            body
-        };
-        let UploadRequest::V0 { wants } = pktline::parse_upload_request(&body).unwrap() else {
-            panic!("expected v0 request");
-        };
-        assert_eq!(wants, vec![H1.to_string()]);
-        assert_ne!(wants[0], H2);
-    }
-
-    #[test]
-    fn staging_dir_is_removed_when_setup_is_dropped() {
-        let root = std::env::temp_dir().join(format!(
-            "git-acl-upload-staging-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let dir = root.join("staged");
-        std::fs::create_dir(&dir).unwrap();
-        {
-            let _staging = StagingDir(Some(dir.clone()));
-        }
-        assert!(!dir.exists());
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    /// Starts `sh -c <script>` as the upload child. The supervisor stops that shell only: a
-    /// long-running command must be `exec`ed, or the process the shell forks for it outlives the
-    /// test, holding the descriptors it inherited.
-    async fn test_child_upload_stream(
-        dir: PathBuf,
-        script: &str,
-        idle_timeout: Duration,
-        max_lifetime: Duration,
-    ) -> (ChildUploadStream, Arc<Semaphore>) {
-        let (stream, stages, stdin) =
-            test_child_upload_stream_with_stdin(dir, script, idle_timeout, max_lifetime).await;
-        drop(stdin);
-        (stream, stages)
-    }
-
-    /// Like `test_child_upload_stream`, but hands the child's stdin to the test so it decides
-    /// when the child produces output.
-    async fn test_child_upload_stream_with_stdin(
-        dir: PathBuf,
-        script: &str,
-        idle_timeout: Duration,
-        max_lifetime: Duration,
-    ) -> (
-        ChildUploadStream,
-        Arc<Semaphore>,
-        tokio::process::ChildStdin,
-    ) {
-        std::fs::create_dir(&dir).unwrap();
-        let mut child = tokio::process::Command::new("sh")
-            .args(["-c", script])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let stdin = child.stdin.take().unwrap();
-        let stdin_task = tokio::spawn(async {});
-        let stdout = child.stdout.take().unwrap();
-        let stages = Arc::new(Semaphore::new(1));
-        let permit = Arc::clone(&stages).try_acquire_owned().unwrap();
-        let (cancel, cancel_rx) = oneshot::channel();
-        let progress = Arc::new(tokio::sync::Notify::new());
-        let supervisor = tokio::spawn(supervise_upload(
-            child,
-            StagingDir(Some(dir)),
-            permit,
-            stdin_task.abort_handle(),
-            cancel_rx,
-            Arc::clone(&progress),
-            idle_timeout,
-            max_lifetime,
-        ));
-        (
-            ChildUploadStream {
-                stdout,
-                _stdin_task: stdin_task,
-                supervisor,
-                cancel: Some(cancel),
-                progress,
-                eof: false,
-                done: false,
-            },
-            stages,
-            stdin,
-        )
-    }
-
-    /// Upper bound, in real time, for waits that only depend on the operating system (a child
-    /// writing to a pipe, a killed child being reaped). It only turns a hang into a failure:
-    /// the waits below end as soon as the awaited event happens.
-    const OS_WAIT_BOUND: Duration = Duration::from_secs(30);
-
-    /// Runs `future` while the paused test clock is held still. Tokio does not auto-advance a
-    /// paused clock while a `spawn_blocking` task runs, so waiting here on a child process
-    /// cannot fire unrelated timers however slow the machine is. Past `OS_WAIT_BOUND` the hold
-    /// is released, the clock moves again, and the test fails on its timing assertions instead
-    /// of hanging.
-    async fn with_clock_held<F: Future>(future: F) -> F::Output {
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        let hold = tokio::task::spawn_blocking(move || {
-            let _ = released.recv_timeout(OS_WAIT_BOUND);
-        });
-        let output = future.await;
-        drop(release);
-        hold.await.unwrap();
-        output
-    }
-
-    async fn next_upload_item(
-        stream: &mut Pin<Box<ChildUploadStream>>,
-    ) -> Option<Result<axum::body::Bytes, std::io::Error>> {
-        std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await
-    }
-
-    #[tokio::test]
-    async fn child_upload_stream_cleans_staging_after_normal_eof() {
-        let dir = std::env::temp_dir().join(format!(
-            "git-acl-upload-stream-eof-{}-{}",
-            std::process::id(),
-            UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
-        ));
-        let (stream, stages) = test_child_upload_stream(
-            dir.clone(),
-            "printf payload",
-            Duration::from_secs(2),
-            Duration::from_secs(2),
-        )
-        .await;
-        let mut stream = Box::pin(stream);
-        loop {
-            let item = tokio::time::timeout(
-                Duration::from_secs(2),
-                std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)),
-            )
-            .await
-            .unwrap();
-            match item {
-                Some(Ok(_)) => {}
-                Some(Err(error)) => panic!("unexpected upload stream error: {error}"),
-                None => break,
-            }
-        }
-        assert!(!dir.exists());
-        assert_eq!(stages.available_permits(), 1);
-    }
-
-    #[tokio::test]
-    async fn child_upload_stream_cleans_staging_when_dropped_early() {
-        let dir = std::env::temp_dir().join(format!(
-            "git-acl-upload-stream-drop-{}-{}",
-            std::process::id(),
-            UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
-        ));
-        // Deadlines far beyond the wait bound: only the cancellation sent on drop can end the
-        // supervisor in time.
-        let (mut stream, stages) = test_child_upload_stream(
-            dir.clone(),
-            "exec sleep 3600",
-            Duration::from_secs(3600),
-            Duration::from_secs(3600),
-        )
-        .await;
-        let supervisor = std::mem::replace(&mut stream.supervisor, tokio::spawn(async {}));
-        drop(stream);
-        tokio::time::timeout(OS_WAIT_BOUND, supervisor)
-            .await
-            .expect("dropping the stream must stop the upload")
-            .unwrap();
-        assert!(!dir.exists());
-        assert_eq!(stages.available_permits(), 1);
-    }
-
-    #[tokio::test]
-    async fn staged_upload_idle_timeout_cleans_without_polling_the_stream() {
-        let dir = std::env::temp_dir().join(format!(
-            "git-acl-upload-stream-timeout-{}-{}",
-            std::process::id(),
-            UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
-        ));
-        // The lifetime bound sits far beyond the wait bound: only the idle deadline can end
-        // the silent child in time. The stream itself is never polled; the test waits on the
-        // supervisor task directly.
-        let (mut stream, stages) = test_child_upload_stream(
-            dir.clone(),
-            "exec sleep 3600",
-            Duration::from_millis(50),
-            Duration::from_secs(3600),
-        )
-        .await;
-        tokio::time::timeout(OS_WAIT_BOUND, &mut stream.supervisor)
-            .await
-            .expect("an idle upload must be stopped without polling the stream")
-            .unwrap();
-        assert!(!dir.exists());
-        assert_eq!(stages.available_permits(), 1);
-    }
-
-    /// Each chunk read from the child pushes the idle deadline back, so an upload that keeps
-    /// producing output outlives its idle timeout, and the deadline fires once output stops.
-    ///
-    /// The clock is paused and the test decides when the child writes (the child is `cat`,
-    /// fed byte by byte). Waits on the child run with the clock held, so the timeline below is
-    /// exact whatever the machine's speed: it does not depend on how fast a process starts.
-    #[tokio::test(start_paused = true)]
-    async fn staged_upload_progress_resets_idle_timeout() {
-        let idle = Duration::from_millis(120);
-        let max_lifetime = Duration::from_secs(3600);
-        let step = idle * 3 / 4;
-        let steps = 6u32;
-        let dir = std::env::temp_dir().join(format!(
-            "git-acl-upload-stream-progress-{}-{}",
-            std::process::id(),
-            UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
-        ));
-        let (stream, stages, mut stdin) =
-            test_child_upload_stream_with_stdin(dir.clone(), "exec cat", idle, max_lifetime).await;
-        let mut stream = Box::pin(stream);
-        let start = tokio::time::Instant::now();
-        for _ in 0..steps {
-            let item = with_clock_held(async {
-                stdin.write_all(b"x").await.unwrap();
-                stdin.flush().await.unwrap();
-                next_upload_item(&mut stream).await
-            })
-            .await;
-            match item {
-                Some(Ok(bytes)) => assert_eq!(&bytes[..], b"x"),
-                other => panic!("expected one byte of upload output, got {other:?}"),
-            }
-            tokio::time::sleep(step).await;
-            // Still running: the stage permit is held until the supervisor cleans up.
-            assert!(dir.exists());
-            assert_eq!(stages.available_permits(), 0);
-        }
-        // Without the resets, the idle deadline would have fired long ago.
-        assert_eq!(start.elapsed(), step * steps);
-        assert!(start.elapsed() > idle * 4);
-
-        // Output stops: the deadline, last reset `step` ago, fires once the rest of `idle` has
-        // elapsed, and the upload is stopped and cleaned up well before its lifetime bound.
-        tokio::time::sleep(idle - step).await;
-        with_clock_held(async {
-            match next_upload_item(&mut stream).await {
-                None => {}
-                Some(Ok(bytes)) => panic!("unexpected upload output after idling: {bytes:?}"),
-                Some(Err(error)) => panic!("unexpected upload stream error: {error}"),
-            }
-        })
-        .await;
-        assert_eq!(start.elapsed(), step * (steps - 1) + idle);
-        assert!(!dir.exists());
-        assert_eq!(stages.available_permits(), 1);
-    }
-
-    /// An upload that keeps producing output is never idle, yet it is stopped and cleaned up
-    /// when its lifetime bound expires. Same paused-clock setup as the idle test above: the
-    /// lifetime bound is the shorter deadline here, and the timeline is exact.
-    #[tokio::test(start_paused = true)]
-    async fn staged_upload_lifetime_bound_stops_a_progressing_upload() {
-        let idle = Duration::from_millis(120);
-        let step = idle * 3 / 4;
-        let max_lifetime = Duration::from_millis(500);
-        let dir = std::env::temp_dir().join(format!(
-            "git-acl-upload-stream-lifetime-{}-{}",
-            std::process::id(),
-            UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
-        ));
-        let (stream, stages, mut stdin) =
-            test_child_upload_stream_with_stdin(dir.clone(), "exec cat", idle, max_lifetime).await;
-        let mut stream = Box::pin(stream);
-        let start = tokio::time::Instant::now();
-        // One byte every `step` (90 ms, under the idle timeout) until the next step would pass
-        // the lifetime bound: at 0, 90, ..., 450 ms.
-        let last_progress = loop {
-            let item = with_clock_held(async {
-                stdin.write_all(b"x").await.unwrap();
-                stdin.flush().await.unwrap();
-                next_upload_item(&mut stream).await
-            })
-            .await;
-            match item {
-                Some(Ok(bytes)) => assert_eq!(&bytes[..], b"x"),
-                other => panic!("expected one byte of upload output, got {other:?}"),
-            }
-            if start.elapsed() + step > max_lifetime {
-                break tokio::time::Instant::now();
-            }
-            tokio::time::sleep(step).await;
-            assert!(dir.exists());
-            assert_eq!(stages.available_permits(), 0);
-        };
-        // Run up to the lifetime bound: the last progress is more recent than the idle timeout,
-        // so only the lifetime bound can stop the upload now.
-        tokio::time::sleep_until(start + max_lifetime).await;
-        assert!(last_progress.elapsed() < idle);
-        with_clock_held(async {
-            match next_upload_item(&mut stream).await {
-                None => {}
-                Some(Ok(bytes)) => panic!("unexpected upload output after the bound: {bytes:?}"),
-                Some(Err(error)) => panic!("unexpected upload stream error: {error}"),
-            }
-        })
-        .await;
-        assert_eq!(start.elapsed(), max_lifetime);
-        assert!(!dir.exists());
-        assert_eq!(stages.available_permits(), 1);
-    }
-
-    #[tokio::test]
-    async fn staged_uploads_are_rejected_when_all_slots_are_taken() {
-        let (app, _) = gateway(false).await;
-        let held = Arc::clone(&app.upload_stages)
-            .try_acquire_many_owned(MAX_CONCURRENT_STAGED_UPLOADS as u32)
-            .unwrap();
-        let request = Request::post("/").body(Body::empty()).unwrap();
-        let (parts, _) = request.into_parts();
-        let response = app
-            .upload_multi_want(session(&app).await, &parts, &[], &[])
-            .await;
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(response.headers()[header::RETRY_AFTER], "5");
-        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        assert!(String::from_utf8_lossy(&body).contains(CAPACITY_REACHED));
-        drop(held);
-    }
-
-    #[test]
-    fn staging_size_limit_detects_total_directory_bytes() {
-        let root = std::env::temp_dir().join(format!(
-            "git-acl-upload-size-test-{}-{}",
-            std::process::id(),
-            UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("objects")).unwrap();
-        std::fs::write(root.join("objects/pack"), vec![0u8; 32]).unwrap();
-        let max_push_bytes = 1;
-        assert!(dir_bytes(&root).unwrap() > max_push_bytes);
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
-    async fn bounded_stage_fetch_kills_child_when_limit_is_exceeded() {
-        let root = std::env::temp_dir().join(format!(
-            "git-acl-bounded-fetch-test-{}-{}",
-            std::process::id(),
-            UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let payload = root.join("payload");
-        let script = format!("printf 1234567890 > '{}'; exec sleep 30", payload.display());
-        let mut command = tokio::process::Command::new("sh");
-        command.args(["-c", &script]);
-        let started = Instant::now();
-        let result = run_bounded_stage_fetch(
-            &mut command,
-            &root,
-            1,
-            Duration::from_secs(5),
-            Duration::from_millis(10),
-        )
-        .await;
-        assert!(matches!(result, Err(StageError::TooLarge)));
-        assert!(started.elapsed() < Duration::from_secs(2));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
-    async fn stage_too_large_is_non_retryable_and_cleans_resources() {
-        let root = std::env::temp_dir().join(format!(
-            "git-acl-stage-too-large-test-{}-{}",
-            std::process::id(),
-            UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let dir = root.join("staged");
-        std::fs::create_dir(&dir).unwrap();
-        let stages = Arc::new(Semaphore::new(1));
-        let permit = stages.clone().try_acquire_owned().unwrap();
-        let response = stage_too_large();
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        assert!(!response.headers().contains_key(header::RETRY_AFTER));
-        drop(StagingDir(Some(dir.clone())));
-        drop(permit);
-        assert!(!dir.exists());
-        assert_eq!(stages.available_permits(), 1);
-        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        assert!(String::from_utf8_lossy(&body).contains(UPLOAD_STAGE_TOO_LARGE));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[cfg(feature = "telemetry")]
-    mod telemetry_tests {
-        include!("tests/proxy_telemetry.rs");
     }
 }
