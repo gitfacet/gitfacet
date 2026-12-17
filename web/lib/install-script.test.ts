@@ -12,7 +12,7 @@ function hostTarget(): string {
   if (process.platform === "darwin" && process.arch === "arm64") return "aarch64-apple-darwin";
   if (process.platform === "darwin" && process.arch === "x64") return "x86_64-apple-darwin";
   if (process.platform === "linux" && process.arch === "x64") return "x86_64-unknown-linux-musl";
-  if (process.platform === "linux" && process.arch === "arm64") return "aarch64-unknown-linux-gnu";
+  if (process.platform === "linux" && process.arch === "arm64") return "aarch64-unknown-linux-musl";
   throw new Error(`Unsupported test host: ${process.platform}/${process.arch}`);
 }
 

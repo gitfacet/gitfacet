@@ -12,7 +12,8 @@ import {
 import { repoConnectPlan } from "@/lib/commands";
 import { isEmptyRepo, loadRepo, type RepoSource } from "@/lib/github";
 import { isValidRepo } from "@/lib/repo-token";
-import { appUrl, gatewayUrl, githubApiUrl, githubWebUrl } from "@/lib/server/env";
+import { appUrl } from "@/lib/server/auth";
+import { gatewayUrl, githubApiUrl, githubWebUrl } from "@/lib/server/env";
 import { readTokenForRepo } from "@/lib/server/github-token";
 import { findOrgRepo } from "@/lib/server/repo-access";
 import { workspaceAccess } from "@/lib/server/workspace";

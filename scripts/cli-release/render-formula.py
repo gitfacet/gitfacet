@@ -16,7 +16,7 @@ TARGETS = (
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
     "x86_64-unknown-linux-musl",
-    "aarch64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl",
 )
 
 
@@ -68,7 +68,7 @@ def render_formula(version: str, checksums: dict[str, str], repo: str) -> str:
     base = f"https://github.com/{repo}/releases/download/v{version}"
     mac_arm_sha = checksums["aarch64-apple-darwin"]
     mac_intel_sha = checksums["x86_64-apple-darwin"]
-    linux_arm_sha = checksums["aarch64-unknown-linux-gnu"]
+    linux_arm_sha = checksums["aarch64-unknown-linux-musl"]
     linux_intel_sha = checksums["x86_64-unknown-linux-musl"]
 
     return (
@@ -94,7 +94,7 @@ def render_formula(version: str, checksums: dict[str, str], repo: str) -> str:
         "\n"
         "  on_linux do\n"
         "    on_arm do\n"
-        f'      url "{base}/gfct-v{version}-aarch64-unknown-linux-gnu.tar.gz"\n'
+        f'      url "{base}/gfct-v{version}-aarch64-unknown-linux-musl.tar.gz"\n'
         f'      sha256 "{linux_arm_sha}"\n'
         "    end\n"
         "    on_intel do\n"

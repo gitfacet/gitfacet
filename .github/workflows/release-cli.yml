@@ -107,7 +107,7 @@ jobs:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
             native: "true"
-          - target: aarch64-unknown-linux-gnu
+          - target: aarch64-unknown-linux-musl
             os: ubuntu-latest
             native: "false"
     runs-on: ${{ matrix.os }}
@@ -117,29 +117,17 @@ jobs:
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        if: matrix.target != 'aarch64-unknown-linux-musl'
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
 
-      - name: Install Linux cross-compilation toolchain
-        if: runner.os == 'Linux'
-        env:
-          TARGET: ${{ matrix.target }}
+      - name: Install Linux musl toolchain
+        if: matrix.target == 'x86_64-unknown-linux-musl'
         run: |
           set -euo pipefail
           sudo apt-get update
-          case "$TARGET" in
-            x86_64-unknown-linux-musl)
-              sudo apt-get install -y --no-install-recommends musl-tools
-              ;;
-            aarch64-unknown-linux-gnu)
-              sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
-              ;;
-            *)
-              echo "::error::unexpected Linux target: $TARGET" >&2
-              exit 1
-              ;;
-          esac
+          sudo apt-get install -y --no-install-recommends musl-tools
 
       - name: Build gfct release binary
         env:
@@ -149,20 +137,71 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
           set -euo pipefail
-          case "$TARGET" in
-            x86_64-unknown-linux-musl)
+          bin_dir="$RUNNER_TEMP/bin"
+          rm -rf "$bin_dir"
+          mkdir -p "$bin_dir"
+          bin="$bin_dir/gfct"
+
+          if [ "$TARGET" = "aarch64-unknown-linux-musl" ]; then
+            rust_tag=$(awk -F= '$1=="RUST_TAG"{print $2}' dist/versions.env)
+            rust_digest=$(awk -F= '$1=="RUST_DIGEST"{print $2}' dist/versions.env)
+            test -n "$rust_tag" && test -n "$rust_digest"
+            docker run --rm -i \
+              -v "$PWD/cli:/src/cli:ro" \
+              -v "$bin_dir:/out" \
+              -e "OUT_UID=$(id -u)" \
+              -e "OUT_GID=$(id -g)" \
+              "rust:${rust_tag}@${rust_digest}" \
+              sh -eu <<'CONTAINER'
+          apk add --no-cache zig >/dev/null
+          rustup target add aarch64-unknown-linux-musl
+          printf '%s\n' \
+            '#!/bin/sh' \
+            'n=$#' \
+            'while [ "$n" -gt 0 ]; do' \
+            '  arg=$1' \
+            '  shift' \
+            '  n=$((n - 1))' \
+            '  case "$arg" in' \
+            '    --target=*) ;;' \
+            '    *) set -- "$@" "$arg" ;;' \
+            '  esac' \
+            'done' \
+            'exec zig cc -target aarch64-linux-musl "$@"' \
+            >/usr/local/bin/cross-cc
+          printf '#!/bin/sh\nexec zig ar "$@"\n' >/usr/local/bin/cross-ar
+          chmod +x /usr/local/bin/cross-cc /usr/local/bin/cross-ar
+          export CARGO_TARGET_DIR=/tmp/target
+          export CC_aarch64_unknown_linux_musl=/usr/local/bin/cross-cc
+          export AR_aarch64_unknown_linux_musl=/usr/local/bin/cross-ar
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C linker-flavor=ld.lld -C target-feature=+crt-static"
+          export ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache
+          cargo build --manifest-path /src/cli/Cargo.toml --release --locked --target aarch64-unknown-linux-musl
+          install -m 0755 /tmp/target/aarch64-unknown-linux-musl/release/gfct /out/gfct
+          chown "$OUT_UID:$OUT_GID" /out/gfct
+          CONTAINER
+          else
+            if [ "$TARGET" = "x86_64-unknown-linux-musl" ]; then
               export CC_x86_64_unknown_linux_musl=musl-gcc
-              ;;
-            aarch64-unknown-linux-gnu)
-              export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
-              export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
-              export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+            fi
+            cargo build --manifest-path cli/Cargo.toml --release --locked --target "$TARGET"
+            cp "cli/target/${TARGET}/release/gfct" "$bin"
+            chmod 755 "$bin"
+          fi
+
+          test -x "$bin"
+          case "$TARGET" in
+            *-linux-musl)
+              if command -v readelf >/dev/null 2>&1; then
+                if readelf -d "$bin" 2>/dev/null | grep -q "(NEEDED)" || readelf -l "$bin" 2>/dev/null | grep -q "INTERP"; then
+                  echo "::error::expected static musl binary for $TARGET, found dynamic linkage:" >&2
+                  readelf -l "$bin" >&2
+                  exit 1
+                fi
+              fi
               ;;
           esac
-
-          cargo build --manifest-path cli/Cargo.toml --release --locked --target "$TARGET"
-          bin="cli/target/${TARGET}/release/gfct"
-          test -x "$bin"
           if [ "$NATIVE" = "true" ]; then
             out=$("$bin" --version)
             printf '%s\n' "$out"
@@ -186,7 +225,7 @@ jobs:
           rm -rf "$stage" "$out"
           mkdir -p "$stage" "$out"
 
-          cp "cli/target/${TARGET}/release/gfct" "$stage/gfct"
+          cp "$RUNNER_TEMP/bin/gfct" "$stage/gfct"
           chmod 755 "$stage/gfct"
           cp cli/README.md "$stage/README.md"
           cp dist/public-repo/LICENSE "$stage/LICENSE"
@@ -329,7 +368,7 @@ jobs:
             "$release_dir/gfct-v${VERSION}-aarch64-apple-darwin.tar.gz"
             "$release_dir/gfct-v${VERSION}-x86_64-apple-darwin.tar.gz"
             "$release_dir/gfct-v${VERSION}-x86_64-unknown-linux-musl.tar.gz"
-            "$release_dir/gfct-v${VERSION}-aarch64-unknown-linux-gnu.tar.gz"
+            "$release_dir/gfct-v${VERSION}-aarch64-unknown-linux-musl.tar.gz"
             "$release_dir/SHA256SUMS"
           )
 

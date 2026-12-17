@@ -19,7 +19,8 @@ import { loadOrgView, type OrgView } from "@/lib/org";
 import type { Team } from "@/lib/team";
 import { getOrg, listUserOrgIds, teamClient } from "@/lib/server/session";
 import { canCreateWorkspace } from "@/lib/server/admin";
-import { appUrl, gatewayUrl } from "@/lib/server/env";
+import { appUrl } from "@/lib/server/auth";
+import { gatewayUrl } from "@/lib/server/env";
 import { store } from "@/lib/server/store";
 
 export const dynamic = "force-dynamic";

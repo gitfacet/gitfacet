@@ -38,7 +38,7 @@ case "\${os}:\${arch}" in
     target="x86_64-unknown-linux-musl"
     ;;
   Linux:aarch64|Linux:arm64)
-    target="aarch64-unknown-linux-gnu"
+    target="aarch64-unknown-linux-musl"
     ;;
   *)
     fail "unsupported platform: \${os} \${arch} (supported: macOS arm64/x86_64, Linux x86_64/aarch64)"

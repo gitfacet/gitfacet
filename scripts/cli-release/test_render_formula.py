@@ -21,7 +21,7 @@ SAMPLE_DIGESTS = {
     "aarch64-apple-darwin": "a" * 64,
     "x86_64-apple-darwin": "b" * 64,
     "x86_64-unknown-linux-musl": "c" * 64,
-    "aarch64-unknown-linux-gnu": "d" * 64,
+    "aarch64-unknown-linux-musl": "d" * 64,
 }
 
 
@@ -75,7 +75,7 @@ class RenderFormulaTest(unittest.TestCase):
             )
             self.assertIn(f'sha256 "{"c" * 64}"', content)
             self.assertIn(
-                'url "https://github.com/gitfacet/homebrew-tap/releases/download/v0.1.0/gfct-v0.1.0-aarch64-unknown-linux-gnu.tar.gz"',
+                'url "https://github.com/gitfacet/homebrew-tap/releases/download/v0.1.0/gfct-v0.1.0-aarch64-unknown-linux-musl.tar.gz"',
                 content,
             )
             self.assertIn(f'sha256 "{"d" * 64}"', content)

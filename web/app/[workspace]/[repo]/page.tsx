@@ -9,7 +9,8 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { directoryName } from "@/lib/acl";
 import { repoConnectPlan } from "@/lib/commands";
 import { isEmptyRepo, loadRepo, type RepoSource } from "@/lib/github";
-import { appUrl, githubApiUrl, gatewayUrl } from "@/lib/server/env";
+import { appUrl } from "@/lib/server/auth";
+import { githubApiUrl, gatewayUrl } from "@/lib/server/env";
 import { readTokenForRepo } from "@/lib/server/github-token";
 import { currentIdentity, currentSession } from "@/lib/server/session";
 import { findOrgManagedRepo } from "@/lib/server/repo-access";
