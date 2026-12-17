@@ -1,8 +1,8 @@
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { currentSession, getOrg, listUserOrgIds } from "@/lib/server/session";
-import { DashboardView } from "@/components/dashboard/dashboard-view";
 import { ActivateWorkspace } from "@/components/workspace/activate-workspace";
+import { MemberWaitingState } from "@/components/workspace/member-waiting-state";
 import { LAST_WORKSPACE_COOKIE, pickWorkspaceOrg } from "@/lib/last-workspace";
 import { store } from "@/lib/server/store";
 import { keepQuery, workspacePath } from "@/lib/workspace-paths";
@@ -36,5 +36,5 @@ export default async function Root({ searchParams }: { searchParams: Promise<Sea
   // The workspace gets its slug (and URL) when its first GitHub account is connected.
   if (orgRole === "org:admin") redirect("/onboarding");
   const { name } = await getOrg(orgId);
-  return <DashboardView orgName={name} view={{ workspace: null, installations: [], managedRepos: [] }} admin={false} flash={null} />;
+  return <MemberWaitingState workspaceName={name} />;
 }
