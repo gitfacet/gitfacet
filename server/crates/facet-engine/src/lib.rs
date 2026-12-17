@@ -92,6 +92,8 @@ pub struct FacetEngine {
     fanout: fanout::FanoutIndex,
     pub(crate) repositories: Arc<std::sync::Mutex<RepositoryMap>>,
     pending_evictions: Arc<std::sync::Mutex<RepositoryMap>>,
+    pending_tenant_evictions: Arc<std::sync::Mutex<HashSet<String>>>,
+    active_drains: Arc<std::sync::Mutex<HashSet<String>>>,
     registered_periods: Arc<AsyncMutex<HashMap<(FacetKey, String), FacetPeriods>>>,
     repository_gates: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     tenant_gates: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
@@ -109,6 +111,8 @@ impl FacetEngine {
             fanout: fanout::FanoutIndex::new(),
             repositories: Arc::new(Mutex::new(HashMap::new())),
             pending_evictions: Arc::new(Mutex::new(HashMap::new())),
+            pending_tenant_evictions: Arc::new(Mutex::new(HashSet::new())),
+            active_drains: Arc::new(Mutex::new(HashSet::new())),
             registered_periods: Arc::new(AsyncMutex::new(HashMap::new())),
             repository_gates: Arc::new(Mutex::new(HashMap::new())),
             tenant_gates: Arc::new(Mutex::new(HashMap::new())),
@@ -174,13 +178,13 @@ impl FacetEngine {
         key: &gitacl_core::RepoKey,
     ) -> Result<(Arc<layout::MainRepository>, Arc<layout::FacetRepository>), EngineError> {
         let key_string = key.as_str().to_string();
-        if self
-            .pending_evictions
+        let (tenant, repo) = key.as_str().split_once('\0').ok_or(EngineError::Internal)?;
+        self.pending_tenant_evictions
             .lock()
-            .expect("pending eviction map poisoned")
-            .contains_key(&key_string)
-        {
-            return Err(EngineError::Busy);
+            .expect("pending tenant map poisoned")
+            .remove(tenant);
+        if self.try_evict_pending_repo_locked(tenant, repo)? {
+            self.evict_memory(&key_string, false).await;
         }
         let cached_main = {
             let repos = self.repositories.lock().expect("repository map poisoned");
@@ -243,6 +247,36 @@ impl FacetEngine {
             return Err(EngineError::Unavailable);
         }
         Ok(found)
+    }
+
+    fn try_existing_reader_guard(
+        &self,
+        key: &gitacl_core::RepoKey,
+    ) -> Result<Option<layout::ReaderGuard>, EngineError> {
+        let key_string = key.as_str().to_string();
+        let found = self
+            .repositories
+            .lock()
+            .expect("repository map poisoned")
+            .get(&key_string)
+            .cloned();
+        let Some((main, facets)) = found else {
+            return Ok(None);
+        };
+        if !main_repo_intact(main.path()) || !facet_repo_intact(facets.path()) {
+            return Ok(None);
+        }
+        let guard = facets.reader_guard();
+        if !self
+            .repositories
+            .lock()
+            .expect("repository map poisoned")
+            .contains_key(&key_string)
+        {
+            drop(guard);
+            return Err(EngineError::Busy);
+        }
+        Ok(Some(guard))
     }
 
     async fn hydrate_persisted_fanout(
@@ -329,14 +363,23 @@ impl FacetEngine {
         key: &gitacl_core::RepoKey,
     ) -> Result<Arc<layout::MainRepository>, EngineError> {
         let key_string = key.as_str().to_string();
+        let (tenant, repo) = key.as_str().split_once('\0').ok_or(EngineError::Internal)?;
         if self
             .pending_evictions
             .lock()
             .expect("pending eviction map poisoned")
             .contains_key(&key_string)
         {
-            return Err(EngineError::Busy);
+            let gate = self.repository_gate(&key_string);
+            let Ok(_gate) = gate.try_lock() else {
+                return Err(EngineError::Busy);
+            };
+            let _ = self.try_evict_pending_repo_locked(tenant, repo)?;
         }
+        self.pending_tenant_evictions
+            .lock()
+            .expect("pending tenant map poisoned")
+            .remove(tenant);
         if let Some((main, _)) = self
             .repositories
             .lock()
@@ -348,7 +391,6 @@ impl FacetEngine {
                 return Ok(main);
             }
         }
-        let (tenant, repo) = key.as_str().split_once('\0').ok_or(EngineError::Internal)?;
         Ok(Arc::new(layout::MainRepository::new(
             &self.config.cache_root,
             tenant,
@@ -356,8 +398,149 @@ impl FacetEngine {
         )?))
     }
 
-    /// Purge one repository. RAM eviction is completed even when active readers make the disk
-    /// removal retryable, so a later request cannot reuse stale authorization or view state.
+    /// Attempts a non-blocking eviction for one repository queued in `pending_evictions`.
+    /// Must be called only while holding `repository_gate` for `tenant_id\0repository`.
+    fn try_evict_pending_repo_locked(
+        &self,
+        tenant_id: &str,
+        repository: &str,
+    ) -> Result<bool, EngineError> {
+        let key = format!("{tenant_id}\0{repository}");
+        let pair = self
+            .pending_evictions
+            .lock()
+            .expect("pending eviction map poisoned")
+            .get(&key)
+            .cloned();
+        let Some((main, facets)) = pair else {
+            return Ok(false);
+        };
+        {
+            let Ok(_fetch) = main.fetch_lock.try_lock() else {
+                return Err(EngineError::Busy);
+            };
+            let Ok(_push) = main.push_lock.try_lock() else {
+                return Err(EngineError::Busy);
+            };
+            let Ok(_writer) = facets.writer_lock.try_lock() else {
+                return Err(EngineError::Busy);
+            };
+            let _eviction = main.eviction_lock.lock().expect("eviction lock poisoned");
+            if main.active_readers() != 0 {
+                return Err(EngineError::Busy);
+            }
+            layout::safe_repository_root(&self.config.cache_root, tenant_id, repository)
+                .and_then(|root| remove_repository_tree(&root))?;
+        }
+        self.pending_evictions
+            .lock()
+            .expect("pending eviction map poisoned")
+            .remove(&key);
+        Ok(true)
+    }
+
+    fn spawn_pending_eviction_drain(&self, tenant_id: String, repository: String) {
+        struct DrainGuard {
+            active: Arc<Mutex<HashSet<String>>>,
+            key: String,
+        }
+        impl Drop for DrainGuard {
+            fn drop(&mut self) {
+                self.active
+                    .lock()
+                    .expect("active drain map poisoned")
+                    .remove(&self.key);
+            }
+        }
+
+        let key = format!("{tenant_id}\0{repository}");
+        {
+            let mut active = self
+                .active_drains
+                .lock()
+                .expect("active drain map poisoned");
+            if !active.insert(key.clone()) {
+                return;
+            }
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.active_drains
+                .lock()
+                .expect("active drain map poisoned")
+                .remove(&key);
+            return;
+        };
+        let engine = self.clone();
+        let active_drains = self.active_drains.clone();
+        handle.spawn(async move {
+            let _guard = DrainGuard {
+                active: active_drains,
+                key: key.clone(),
+            };
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+            let mut delay = Duration::from_millis(20);
+            loop {
+                let outcome = {
+                    let tenant_gate = engine.tenant_gate(&tenant_id);
+                    let _tenant_gate = tenant_gate.lock().await;
+                    let gate = engine.repository_gate(&key);
+                    let _gate = gate.lock().await;
+                    let res = engine.try_evict_pending_repo_locked(&tenant_id, &repository);
+                    if let Ok(evicted) = res {
+                        if evicted {
+                            engine.evict_memory(&key, false).await;
+                        }
+                        if engine
+                            .pending_tenant_evictions
+                            .lock()
+                            .expect("pending tenant map poisoned")
+                            .contains(&tenant_id)
+                        {
+                            let prefix = format!("{tenant_id}\0");
+                            let has_live = engine
+                                .repositories
+                                .lock()
+                                .expect("repository map poisoned")
+                                .keys()
+                                .any(|k| k.starts_with(&prefix));
+                            let has_pending = engine
+                                .pending_evictions
+                                .lock()
+                                .expect("pending eviction map poisoned")
+                                .keys()
+                                .any(|k| k.starts_with(&prefix));
+                            if !has_live && !has_pending {
+                                engine
+                                    .pending_tenant_evictions
+                                    .lock()
+                                    .expect("pending tenant map poisoned")
+                                    .remove(&tenant_id);
+                                let _ =
+                                    layout::safe_tenant_root(&engine.config.cache_root, &tenant_id)
+                                        .and_then(|root| remove_repository_tree(&root));
+                                engine.evict_memory(&tenant_id, true).await;
+                            }
+                        }
+                    }
+                    res
+                };
+                match outcome {
+                    Ok(_) => break,
+                    Err(EngineError::Busy) => {
+                        if tokio::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(Duration::from_millis(500));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+
+    /// Purge one repository. RAM eviction is completed even when active readers or writers make
+    /// disk removal deferred, using `try_lock` so callers holding `push_lock` never deadlock.
     pub async fn purge_repo(&self, tenant_id: &str, repository: &str) -> Result<(), EngineError> {
         let tenant_gate = self.tenant_gate(tenant_id);
         let _tenant_gate = tenant_gate.lock().await;
@@ -383,27 +566,40 @@ impl FacetEngine {
                     .expect("pending eviction map poisoned")
                     .remove(&key)
             });
-        let disk_result = if let Some((main, facets)) = pair.clone() {
-            let _fetch = main.fetch_lock.lock().await;
-            let _push = main.push_lock.lock().await;
-            let _writer = facets.writer_lock.lock().await;
-            let _eviction = main.eviction_lock.lock().expect("eviction lock poisoned");
-            if main.active_readers() != 0 {
+        let (disk_result, busy) = if let Some((main, facets)) = pair {
+            let busy = {
+                let fetch = main.fetch_lock.try_lock();
+                let push = main.push_lock.try_lock();
+                let writer = facets.writer_lock.try_lock();
+                match (fetch, push, writer) {
+                    (Ok(_fetch), Ok(_push), Ok(_writer)) => {
+                        let _eviction = main.eviction_lock.lock().expect("eviction lock poisoned");
+                        main.active_readers() != 0
+                    }
+                    _ => true,
+                }
+            };
+            if busy {
                 self.pending_evictions
                     .lock()
                     .expect("pending eviction map poisoned")
-                    .insert(key.clone(), (main.clone(), facets.clone()));
-                Err(EngineError::Busy)
+                    .insert(key.clone(), (main, facets));
+                (Err(EngineError::Busy), true)
             } else {
-                layout::safe_repository_root(&self.config.cache_root, tenant_id, repository)
-                    .and_then(|root| remove_repository_tree(&root))
+                let res =
+                    layout::safe_repository_root(&self.config.cache_root, tenant_id, repository)
+                        .and_then(|root| remove_repository_tree(&root));
+                (res, false)
             }
         } else {
-            layout::safe_repository_root(&self.config.cache_root, tenant_id, repository)
-                .and_then(|root| remove_repository_tree(&root))
+            let res = layout::safe_repository_root(&self.config.cache_root, tenant_id, repository)
+                .and_then(|root| remove_repository_tree(&root));
+            (res, false)
         };
         self.evict_memory(&key, false).await;
-        if disk_result.is_ok() {
+        if busy {
+            self.spawn_pending_eviction_drain(tenant_id.to_string(), repository.to_string());
+        } else if disk_result.is_ok() {
             self.pending_evictions
                 .lock()
                 .expect("pending eviction map poisoned")
@@ -447,8 +643,16 @@ impl FacetEngine {
             }
         }
         let remove_result = if first_error.is_some() {
+            self.pending_tenant_evictions
+                .lock()
+                .expect("pending tenant map poisoned")
+                .insert(tenant_id.to_string());
             Err(EngineError::Busy)
         } else {
+            self.pending_tenant_evictions
+                .lock()
+                .expect("pending tenant map poisoned")
+                .remove(tenant_id);
             layout::safe_tenant_root(&self.config.cache_root, tenant_id)
                 .and_then(|root| remove_repository_tree(&root))
         };
@@ -673,7 +877,9 @@ impl gitacl_core::FacetStore for FacetEngine {
             let index = this.fanout.clone();
             let mut _readers = Vec::with_capacity(request.targets.len());
             for target in &request.targets {
-                _readers.push(self.acquire_reader_guard(&target.key.repo).await?);
+                if let Some(guard) = this.try_existing_reader_guard(&target.key.repo)? {
+                    _readers.push(guard);
+                }
             }
             let first = request.targets.first().ok_or(EngineError::Unavailable)?;
             let main = this.main_repository_only(&first.key.repo)?;
@@ -887,5 +1093,58 @@ impl gitacl_core::FacetStore for FacetEngine {
         let this = self.clone();
         let tenant_id = tenant_id.to_string();
         async move { this.purge_tenant(&tenant_id).await }
+    }
+}
+
+#[cfg(test)]
+mod purge_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn purge_during_active_push_lock_does_not_deadlock_and_drains_after_release() {
+        let dir = tempdir().unwrap();
+        let engine = FacetEngine::new(EngineConfig {
+            cache_root: dir.path().join("cache"),
+            ..Default::default()
+        });
+        let repo_key = gitacl_core::TenantContext {
+            id: "tenant".into(),
+            repo: "org/repo".into(),
+            branch: "main".into(),
+        }
+        .cache_key();
+        let (main, _) = engine.repositories(&repo_key).await.unwrap();
+        let root =
+            layout::safe_repository_root(&engine.config.cache_root, "tenant", "org/repo").unwrap();
+        std::fs::write(root.join("sentinel"), b"stale").unwrap();
+
+        let push_guard = main.push_lock.lock().await;
+        let purge = tokio::time::timeout(
+            Duration::from_secs(2),
+            engine.purge_repo("tenant", "org/repo"),
+        )
+        .await
+        .expect("purge_repo must not deadlock with active push_lock");
+        assert_eq!(purge, Err(EngineError::Busy));
+
+        let blocked_open =
+            tokio::time::timeout(Duration::from_secs(2), engine.repositories(&repo_key))
+                .await
+                .expect("repositories must not deadlock behind purge while push_lock is held");
+        assert!(matches!(blocked_open, Err(EngineError::Busy)));
+
+        drop(push_guard);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while root.join("sentinel").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("background drain must remove stale repository tree after push_lock drops");
+
+        assert!(engine.repositories(&repo_key).await.is_ok());
+        assert!(!root.join("sentinel").exists());
     }
 }

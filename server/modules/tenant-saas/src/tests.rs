@@ -486,7 +486,7 @@ async fn managed_grant_keeps_membership_on_the_requested_path_and_token_on_the_u
         c.memberships[&("user_1".into(), MANAGED_PATH.into())].grant,
         Some((WS.into(), STORAGE_REPO.into(), "main".into()))
     );
-    assert_eq!(c.last_upstream[MANAGED_PATH], STORAGE_REPO);
+    assert_eq!(c.last_upstream[MANAGED_PATH].upstream_repo, STORAGE_REPO);
 }
 
 #[tokio::test]
@@ -841,7 +841,7 @@ async fn managed_refresh_clears_the_previous_upstream_after_a_remap() {
     assert!(r.token_life(WS, STORAGE_REPO).is_none());
     assert!(r.token_life(WS, replacement).is_some());
     let c = r.caches.lock().unwrap();
-    assert_eq!(c.last_upstream[MANAGED_PATH], replacement);
+    assert_eq!(c.last_upstream[MANAGED_PATH].upstream_repo, replacement);
     assert!(c.refresh.is_empty());
 }
 
@@ -954,4 +954,125 @@ async fn probe_follows_health() {
     fake.inner.lock().unwrap().health = 503;
     assert!(matches!(r.probe().await, Err(TenantError::Unavailable(_))));
     assert_eq!(r.name(), "saas");
+}
+
+#[tokio::test]
+async fn purge_tenant_evicts_slug_keyed_managed_and_byo_caches() {
+    let (_fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
+    let other_ws = "org_999999999999999999999999";
+
+    {
+        let mut c = r.caches.lock().unwrap();
+        c.tokens.insert(
+            (WS.into(), STORAGE_REPO.into()),
+            TokenEntry {
+                token: UpstreamToken {
+                    authorization: Some("Basic tok1".into()),
+                },
+                until: Instant::now() + Duration::from_secs(600),
+                at: Instant::now(),
+            },
+        );
+        c.tokens.insert(
+            (other_ws.into(), "other-org/other-repo".into()),
+            TokenEntry {
+                token: UpstreamToken {
+                    authorization: Some("Basic tok2".into()),
+                },
+                until: Instant::now() + Duration::from_secs(600),
+                at: Instant::now(),
+            },
+        );
+        c.memberships.insert(
+            ("user_1".into(), "ovrsea/workspace".into()),
+            Membership {
+                grant: Some((WS.into(), STORAGE_REPO.into(), "main".into())),
+                until: Instant::now() + Duration::from_secs(60),
+                at: Instant::now(),
+            },
+        );
+        c.memberships.insert(
+            ("user_2".into(), "ovrsea/gh/acme/repo".into()),
+            Membership {
+                grant: None,
+                until: Instant::now() + Duration::from_secs(60),
+                at: Instant::now(),
+            },
+        );
+        c.memberships.insert(
+            ("user_3".into(), "other/gh/other-org/other-repo".into()),
+            Membership {
+                grant: Some((
+                    other_ws.into(),
+                    "other-org/other-repo".into(),
+                    "main".into(),
+                )),
+                until: Instant::now() + Duration::from_secs(60),
+                at: Instant::now(),
+            },
+        );
+        c.last_upstream.insert(
+            "ovrsea/workspace".into(),
+            LastUpstream {
+                workspace_id: WS.into(),
+                upstream_repo: STORAGE_REPO.into(),
+            },
+        );
+        c.last_upstream.insert(
+            "ovrsea/gh/acme/repo".into(),
+            LastUpstream {
+                workspace_id: WS.into(),
+                upstream_repo: "acme/repo".into(),
+            },
+        );
+        c.last_upstream.insert(
+            "other/gh/other-org/other-repo".into(),
+            LastUpstream {
+                workspace_id: other_ws.into(),
+                upstream_repo: "other-org/other-repo".into(),
+            },
+        );
+        c.refresh.insert(STORAGE_REPO.into());
+        c.refresh.insert("ovrsea/gh/acme/repo".into());
+        c.refresh.insert("other-org/other-repo".into());
+    }
+    r.inflight
+        .lock()
+        .unwrap()
+        .insert(("user_1".into(), "ovrsea/workspace".into()), Arc::default());
+    r.inflight.lock().unwrap().insert(
+        ("user_3".into(), "other/gh/other-org/other-repo".into()),
+        Arc::default(),
+    );
+
+    r.purge_tenant(WS).await.unwrap();
+
+    let c = r.caches.lock().unwrap();
+    assert!(!c.tokens.contains_key(&(WS.into(), STORAGE_REPO.into())));
+    assert!(c
+        .tokens
+        .contains_key(&(other_ws.into(), "other-org/other-repo".into())));
+    assert!(!c
+        .memberships
+        .contains_key(&("user_1".into(), "ovrsea/workspace".into())));
+    assert!(!c
+        .memberships
+        .contains_key(&("user_2".into(), "ovrsea/gh/acme/repo".into())));
+    assert!(c
+        .memberships
+        .contains_key(&("user_3".into(), "other/gh/other-org/other-repo".into())));
+    assert!(!c.last_upstream.contains_key("ovrsea/workspace"));
+    assert!(!c.last_upstream.contains_key("ovrsea/gh/acme/repo"));
+    assert!(c
+        .last_upstream
+        .contains_key("other/gh/other-org/other-repo"));
+    assert!(!c.refresh.contains(STORAGE_REPO));
+    assert!(!c.refresh.contains("ovrsea/gh/acme/repo"));
+    assert!(c.refresh.contains("other-org/other-repo"));
+    drop(c);
+
+    let inflight = r.inflight.lock().unwrap();
+    assert!(!inflight.contains_key(&("user_1".into(), "ovrsea/workspace".into())));
+    assert!(inflight.contains_key(&("user_3".into(), "other/gh/other-org/other-repo".into())));
 }

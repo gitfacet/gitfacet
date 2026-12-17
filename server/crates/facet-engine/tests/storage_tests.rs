@@ -35,6 +35,46 @@ async fn busy_purge_clears_retryable_state_and_deletes_after_reader_release() {
     assert!(!main.exists());
 }
 
+#[tokio::test]
+async fn busy_purge_recovers_and_deletes_disk_after_active_reader_drops() {
+    let dir = tempdir().unwrap();
+    let engine = FacetEngine::new(EngineConfig {
+        cache_root: dir.path().join("cache"),
+        ..Default::default()
+    });
+    let tenant = TenantContext {
+        id: "tenant".into(),
+        repo: "org/repo".into(),
+        branch: "main".into(),
+    };
+    let key = tenant.cache_key();
+    let main = engine.main_repo_path(&key).await.unwrap();
+    let sentinel = main.join("stale-marker");
+    std::fs::write(&sentinel, b"old").unwrap();
+
+    let reader = engine.acquire_reader_guard(&key).await.unwrap();
+    assert_eq!(
+        engine.purge_repo("tenant", "org/repo").await,
+        Err(gitacl_core::EngineError::Busy)
+    );
+    assert!(sentinel.exists());
+    drop(reader);
+
+    // Without issuing a second purge call, background drain removes the stale tree and live
+    // requests recover cleanly without returning Busy forever.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while sentinel.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("deferred purge must drain disk after reader drops");
+
+    let reopened = engine.main_repo_path(&key).await.unwrap();
+    assert!(reopened.join("HEAD").exists());
+    assert!(!sentinel.exists());
+}
+
 #[test]
 fn layout_is_private_and_rejects_traversal() {
     let dir = tempdir().unwrap();
