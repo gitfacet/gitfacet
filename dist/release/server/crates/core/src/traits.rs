@@ -44,6 +44,20 @@ pub trait TenantResolver: Send + Sync {
     /// For `/ready`. `Ok(Some(r))`: fixed repo to probe (single-tenant). `Ok(None)`: no fixed
     /// repo, the tenant source responds (SaaS).
     fn probe(&self) -> impl Future<Output = Result<Option<Resolution>, TenantError>> + Send;
+
+    /// Evict control-plane membership and upstream-token state for one repository.
+    fn purge_repo(
+        &self,
+        _tenant_id: &str,
+        _repo: &str,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Evict all control-plane state for one workspace.
+    fn purge_tenant(&self, _tenant_id: &str) -> impl Future<Output = Result<(), String>> + Send {
+        async { Ok(()) }
+    }
 }
 
 pub trait UpstreamBackend: Send + Sync {
@@ -153,11 +167,42 @@ pub trait FacetStore: Send + Sync {
     ) -> impl Future<Output = Result<(), EngineError>> + Send;
 
     fn health(&self) -> impl Future<Output = Result<EngineHealth, EngineError>> + Send;
+
+    /// Evict one repository from disk and every engine cache.
+    fn purge_repo(
+        &self,
+        _tenant_id: &str,
+        _repo: &str,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Evict one workspace from disk and every engine cache.
+    fn purge_tenant(
+        &self,
+        _tenant_id: &str,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send {
+        async { Ok(()) }
+    }
 }
 
 /// Rules source (formerly `RulesSource`), taking the repository session as its first parameter.
 /// The optional reference-aware methods have default implementations (for mock test sources).
 pub trait PolicyStore: Send + Sync {
+    /// Evict policy-source state for one repository.
+    fn purge_repo(
+        &self,
+        _tenant_id: &str,
+        _repo: &str,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Evict policy-source state for one workspace.
+    fn purge_tenant(&self, _tenant_id: &str) -> impl Future<Output = Result<(), String>> + Send {
+        async { Ok(()) }
+    }
+
     fn branches(&self, s: &RepoSession) -> impl Future<Output = Result<BranchSnapshot>> + Send {
         async move {
             let head = self.head(s).await?;

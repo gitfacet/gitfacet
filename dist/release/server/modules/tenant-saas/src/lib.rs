@@ -449,12 +449,17 @@ struct TokenEntry {
     at: Instant,
 }
 
+struct LastUpstream {
+    workspace_id: String,
+    upstream_repo: String,
+}
+
 #[derive(Default)]
 struct Caches {
     memberships: HashMap<(String, String), Membership>,
     tokens: HashMap<(String, String), TokenEntry>,
-    /// Keep the last upstream per target path so refresh survives membership expiry.
-    last_upstream: HashMap<String, String>,
+    /// Keep the workspace and last upstream per target path so refresh and tenant purges survive membership expiry.
+    last_upstream: HashMap<String, LastUpstream>,
     /// Repositories whose next call will send `"refresh": true` (after `upstream_denied`).
     refresh: HashSet<String>,
 }
@@ -606,7 +611,7 @@ impl ControlPlaneResolver {
             c.refresh.contains(repo)
                 || c.last_upstream
                     .get(&key)
-                    .is_some_and(|upstream| c.refresh.contains(upstream))
+                    .is_some_and(|entry| c.refresh.contains(&entry.upstream_repo))
         };
         let url = format!("{}/api/internal/repo-token", self.cfg.control_url);
         let body = RepoTokenRequest {
@@ -766,12 +771,18 @@ impl ControlPlaneResolver {
                     c.last_upstream.remove(&path);
                 }
             }
-            let previous_upstream = c.last_upstream.insert(key.clone(), upstream_repo.clone());
+            let previous_upstream = c.last_upstream.insert(
+                key.clone(),
+                LastUpstream {
+                    workspace_id: parsed.workspace_id.clone(),
+                    upstream_repo: upstream_repo.clone(),
+                },
+            );
             if refresh {
                 c.refresh.remove(repo);
                 c.refresh.remove(&upstream_repo);
                 if let Some(previous) = previous_upstream {
-                    c.refresh.remove(&previous);
+                    c.refresh.remove(&previous.upstream_repo);
                 }
             }
             let token_key = (parsed.workspace_id.clone(), upstream_repo.clone());
@@ -959,6 +970,140 @@ impl TenantResolver for ControlPlaneResolver {
             tenant = %tenant.id,
             "upstream token denied: evicted, next call will request a fresh token"
         );
+    }
+
+    async fn purge_repo(&self, tenant_id: &str, repository: &str) -> Result<(), String> {
+        if !valid_tenant_id(tenant_id) || RepoPath::parse(repository).is_none() {
+            return Err("invalid purge repository".into());
+        }
+        let mut caches = self
+            .caches
+            .lock()
+            .map_err(|_| "tenant cache lock poisoned".to_string())?;
+        let requested = repository.to_ascii_lowercase();
+        let mut target_keys = caches
+            .last_upstream
+            .iter()
+            .filter(|(target, entry)| {
+                entry.workspace_id == tenant_id
+                    && (*target == &requested
+                        || target.ends_with(&format!("/gh/{requested}"))
+                        || entry.upstream_repo == requested)
+            })
+            .map(|(target, _)| target.clone())
+            .collect::<HashSet<_>>();
+        target_keys.insert(requested.clone());
+        let upstreams = caches
+            .last_upstream
+            .iter()
+            .filter(|(target, entry)| {
+                entry.workspace_id == tenant_id
+                    && (target_keys.contains(*target) || entry.upstream_repo == requested)
+            })
+            .map(|(_, entry)| entry.upstream_repo.clone())
+            .collect::<HashSet<_>>();
+        caches.tokens.retain(|(workspace, repo), _| {
+            workspace != tenant_id || (repo != &requested && !upstreams.contains(repo))
+        });
+        caches.memberships.retain(|(_, target), membership| {
+            let target_matches =
+                target_keys.contains(target) || target.ends_with(&format!("/gh/{requested}"));
+            let workspace_matches = membership
+                .grant
+                .as_ref()
+                .is_some_and(|(workspace, _, _)| workspace == tenant_id);
+            let grant_matches =
+                membership
+                    .grant
+                    .as_ref()
+                    .is_some_and(|(workspace, upstream, _branch)| {
+                        workspace == tenant_id
+                            && (upstream == &requested || upstreams.contains(upstream))
+                    });
+            !(grant_matches
+                || (target_matches && (workspace_matches || membership.grant.is_none())))
+        });
+        caches.last_upstream.retain(|target, entry| {
+            !(entry.workspace_id == tenant_id
+                && (target_keys.contains(target) || entry.upstream_repo == requested))
+        });
+        caches
+            .refresh
+            .retain(|key| key != &requested && !upstreams.contains(key));
+        drop(caches);
+        self.inflight
+            .lock()
+            .map_err(|_| "tenant inflight lock poisoned".to_string())?
+            .retain(|(subject, target), _| {
+                let _ = subject;
+                !target_keys.contains(target)
+                    && !target.ends_with(&format!("/gh/{requested}"))
+                    && target != &requested
+            });
+        Ok(())
+    }
+
+    async fn purge_tenant(&self, tenant_id: &str) -> Result<(), String> {
+        if !valid_tenant_id(tenant_id) {
+            return Err("invalid purge workspace".into());
+        }
+        let mut caches = self
+            .caches
+            .lock()
+            .map_err(|_| "tenant cache lock poisoned".to_string())?;
+        let mut removed_targets = HashSet::new();
+        let mut removed_upstreams = HashSet::new();
+        let tenant_prefix = format!("{tenant_id}/");
+        for (workspace, repo) in caches.tokens.keys() {
+            if workspace == tenant_id {
+                removed_upstreams.insert(repo.clone());
+            }
+        }
+        for ((_, target), membership) in &caches.memberships {
+            let mut matched = target.starts_with(&tenant_prefix);
+            if let Some((workspace, upstream, _branch)) = &membership.grant {
+                if workspace == tenant_id {
+                    matched = true;
+                    removed_upstreams.insert(upstream.clone());
+                }
+            }
+            if matched {
+                removed_targets.insert(target.clone());
+            }
+        }
+        for (target, entry) in &caches.last_upstream {
+            if entry.workspace_id == tenant_id || target.starts_with(&tenant_prefix) {
+                removed_targets.insert(target.clone());
+                removed_upstreams.insert(entry.upstream_repo.clone());
+            }
+        }
+        caches
+            .tokens
+            .retain(|(workspace, _), _| workspace != tenant_id);
+        caches.memberships.retain(|(_, target), membership| {
+            !removed_targets.contains(target)
+                && !target.starts_with(&tenant_prefix)
+                && membership
+                    .grant
+                    .as_ref()
+                    .is_none_or(|(workspace, _, _)| workspace != tenant_id)
+        });
+        caches.last_upstream.retain(|target, entry| {
+            entry.workspace_id != tenant_id
+                && !removed_targets.contains(target)
+                && !removed_upstreams.contains(&entry.upstream_repo)
+        });
+        caches
+            .refresh
+            .retain(|key| !removed_targets.contains(key) && !removed_upstreams.contains(key));
+        drop(caches);
+        self.inflight
+            .lock()
+            .map_err(|_| "tenant inflight lock poisoned".to_string())?
+            .retain(|(_, target), _| {
+                !removed_targets.contains(target) && !target.starts_with(&tenant_prefix)
+            });
+        Ok(())
     }
 
     async fn probe(&self) -> Result<Option<Resolution>, TenantError> {

@@ -196,6 +196,7 @@ async fn main() -> Result<()> {
         facets,
         http: reqwest::Client::new(),
         telemetry: Telemetry::from_env(),
+        internal_api_secret: None,
     })
     .await
 }

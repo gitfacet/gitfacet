@@ -313,6 +313,56 @@ impl<P: PolicyStore> AclStore<P> {
         self.source.upstream_url(s)
     }
 
+    /// Evict all ACL, view and loading state belonging to one repository.
+    pub fn purge_repo(&self, tenant_id: &str, repository: &str) {
+        let wanted = format!("{tenant_id}\0{repository}");
+        self.purge_matching(|key| key.as_str() == wanted);
+    }
+
+    /// Evict all ACL, view and loading state belonging to one workspace.
+    pub fn purge_tenant(&self, tenant_id: &str) {
+        let prefix = format!("{tenant_id}\0");
+        self.purge_matching(|key| key.as_str().starts_with(&prefix));
+    }
+
+    /// Evict this store and its policy source for one repository.
+    pub async fn purge_repo_async(&self, tenant_id: &str, repository: &str) -> Result<(), String> {
+        self.purge_repo(tenant_id, repository);
+        self.source.purge_repo(tenant_id, repository).await
+    }
+
+    /// Evict this store and its policy source for one workspace.
+    pub async fn purge_tenant_async(&self, tenant_id: &str) -> Result<(), String> {
+        self.purge_tenant(tenant_id);
+        self.source.purge_tenant(tenant_id).await
+    }
+
+    fn purge_matching(&self, matches: impl Fn(&RepoKey) -> bool) {
+        fn remove<K: Eq + Hash + Clone, V: Clone>(
+            table: &Mutex<Bounded<K, V>>,
+            select: impl Fn(&K) -> bool,
+        ) {
+            let mut table = table.lock().unwrap();
+            let keys = table
+                .entries()
+                .into_iter()
+                .map(|(key, _)| key)
+                .filter(|key| select(key))
+                .collect::<Vec<_>>();
+            for key in keys {
+                table.remove(&key);
+            }
+        }
+        remove(&self.by_head, |(repo, _)| matches(repo));
+        remove(&self.by_tree, |(repo, _)| matches(repo));
+        remove(&self.loading, |key| matches(key));
+        remove(&self.views, |(repo, _, _)| matches(repo));
+        remove(&self.native_views, |(repo, _, _)| matches(repo));
+        remove(&self.histories, |(repo, _)| matches(repo));
+        remove(&self.states, |(repo, _)| matches(repo));
+        remove(&self.chains, |(repo, _)| matches(repo));
+    }
+
     pub async fn branches(&self, s: &RepoSession) -> Result<BranchSnapshot, RulesError> {
         self.source.branches(s).await.map_err(source_error)
     }
