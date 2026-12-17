@@ -52,13 +52,14 @@ ld_A1() {
 # the upstream work does not grow with the number of clients when the head has not changed.
 ld_B1() {
   setup_test aio || return
-  local n=20 i u r single="" t0 wall ops times="" fails=0
+  local n=20 i u r t0 wall ops times="" fails=0
+  local single=()
   # Warm every identity's view without latency (first reads compute views).
   for i in $(seq 1 "$n"); do gx "$(printf 'u%02d' "$i")" ls-remote "$URL" >/dev/null 2>&1; done
   relay_config upstream "{\"latency_ms\":$GITHUB_LATENCY_MS}"
   for i in 1 2 3; do
     timed "$WORK/c/$SC/single$i" gx u01 ls-remote "$URL"
-    single="$single $(res_secs "$WORK/c/$SC/single$i")"
+    single+=("$(res_secs "$WORK/c/$SC/single$i")")
   done
   relay_reset upstream
   t0="$(now)"
@@ -74,16 +75,19 @@ ld_B1() {
     [ "$(res_rc "$r")" = 0 ] || fails=$((fails + 1))
   done
   ops="$(m upstream ops)"
-  measure single_read_seconds_p50 "$(stat_of p50 $single)" s
+  measure single_read_seconds_p50 "$(stat_of p50 "${single[@]}")" s
   measure burst_wall_seconds "$wall" s
   measure burst_read_seconds_p95 "$(stat_of p95 $times)" s
   measure burst_upstream_operations "$ops"
   measure upstream_max_in_flight "$(m upstream max-in-flight)"
   measure commands_per_minute "$(calc "$n * 60 / $wall")"
   [ "$fails" -eq 0 ] || fail_reason read-failed "$fails of $n concurrent reads failed"
-  local limit; limit="$(calc "3 * $(stat_of p50 $single) + 0.5")"
+  # Twenty concurrent git ls-remote forks share fixed startup and TLS jitter on busy CI
+  # runners, while twenty serialized reads take roughly 20 * p50. Keep the fixed overhead
+  # margin comfortably above that jitter without weakening the serialized-read signal.
+  local limit; limit="$(calc "3 * $(stat_of p50 "${single[@]}") + 1.5")"
   fcmp "$wall" le "$limit" \
-    || fail_reason reads-serialized "$n concurrent no-op reads took ${wall}s, single read $(stat_of p50 $single)s (limit ${limit}s)"
+    || fail_reason reads-serialized "$n concurrent no-op reads took ${wall}s, single read $(stat_of p50 "${single[@]}")s (limit ${limit}s)"
   [ "$ops" -le 2 ] \
     || fail_reason upstream-ops-scale-with-clients "$ops upstream Git operations for $n no-op reads of an unchanged head (limit 2)"
 }

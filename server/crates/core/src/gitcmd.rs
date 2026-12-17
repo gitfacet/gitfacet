@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::secret::Secret;
@@ -41,10 +41,57 @@ const HARDENED: &[(&str, &str)] = &[
     ("credential.helper", ""),
 ];
 
+/// Kills the Unix process group led by `pid` (`pid > 0 && pid <= i32::MAX as u32`).
+#[cfg(unix)]
+pub fn kill_child_process_group(pid: u32) {
+    if pid > 0 && pid <= i32::MAX as u32 {
+        // SAFETY: the range check prevents the special process-group targets 0 and -1.
+        unsafe {
+            let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+}
+
+/// No-op on non-Unix targets where process-group signalling is unavailable.
+#[cfg(not(unix))]
+pub fn kill_child_process_group(_pid: u32) {}
+
+/// Drop guard that kills an isolated child process group unless disarmed after reaping.
+pub struct ProcessGroupGuard(Option<u32>);
+
+impl ProcessGroupGuard {
+    /// Creates a guard tracking `pid` as the leader of an isolated process group.
+    pub fn new(pid: Option<u32>) -> Self {
+        Self(pid)
+    }
+
+    /// Disarms the guard once the child has exited cleanly or been reaped.
+    pub fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    /// Immediately terminates the tracked process group while keeping the guard reusable until disarmed.
+    pub fn kill(&mut self) {
+        if let Some(pid) = self.0 {
+            kill_child_process_group(pid);
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.take() {
+            kill_child_process_group(pid);
+        }
+    }
+}
+
 /// Isolated `git --git-dir <dir>`; `auth` (`Authorization` header to upstream) is passed via
 /// environment, never via command-line arguments.
 pub fn git_command(dir: &Path, auth: Option<&Secret>) -> Command {
     let mut c = Command::new("git");
+    #[cfg(unix)]
+    c.process_group(0);
     c.arg("--git-dir").arg(dir);
     c.env_clear();
     for k in KEPT_ENV {
@@ -90,6 +137,8 @@ pub async fn output(cmd: &mut Command, input: Input<'_>) -> Result<Output> {
 }
 
 async fn output_within(cmd: &mut Command, input: Input<'_>, limit: Duration) -> Result<Output> {
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let bytes = match input {
         Input::None => {
@@ -106,6 +155,17 @@ async fn output_within(cmd: &mut Command, input: Input<'_>, limit: Duration) -> 
         }
     };
     let mut child = cmd.spawn().context("spawning git")?;
+    let mut process_group = ProcessGroupGuard::new(child.id());
+    let mut stdout = child.stdout.take().context("capturing git stdout")?;
+    let stdout_task = tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).await.map(|_| bytes)
+    });
+    let mut stderr = child.stderr.take().context("capturing git stderr")?;
+    let stderr_task = tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).await.map(|_| bytes)
+    });
     let writer = match (bytes, child.stdin.take()) {
         (Some(b), Some(mut stdin)) => Some(tokio::spawn(async move {
             let r = stdin.write_all(&b).await;
@@ -114,14 +174,52 @@ async fn output_within(cmd: &mut Command, input: Input<'_>, limit: Duration) -> 
         })),
         _ => None,
     };
-    let out = match tokio::time::timeout(limit, child.wait_with_output()).await {
-        Ok(r) => r?,
-        Err(_) => bail!("git: timeout of {limit:?} exceeded"),
+    let stdout_abort = stdout_task.abort_handle();
+    let stderr_abort = stderr_task.abort_handle();
+    let writer_abort = writer.as_ref().map(|w| w.abort_handle());
+    let wait_all = async {
+        let status = child.wait().await?;
+        if let Some(w) = writer {
+            let _ = w.await;
+        }
+        let stdout = stdout_task.await.context("reading git stdout")??;
+        let stderr = stderr_task.await.context("reading git stderr")??;
+        Ok::<Output, anyhow::Error>(Output {
+            status,
+            stdout,
+            stderr,
+        })
     };
-    if let Some(w) = writer {
-        let _ = w.await;
+    match tokio::time::timeout(limit, wait_all).await {
+        Ok(Ok(out)) => {
+            process_group.disarm();
+            Ok(out)
+        }
+        Ok(Err(err)) => {
+            process_group.kill();
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            process_group.disarm();
+            if let Some(w) = writer_abort {
+                w.abort();
+            }
+            stdout_abort.abort();
+            stderr_abort.abort();
+            Err(err)
+        }
+        Err(_) => {
+            process_group.kill();
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            process_group.disarm();
+            if let Some(w) = writer_abort {
+                w.abort();
+            }
+            stdout_abort.abort();
+            stderr_abort.abort();
+            bail!("git: timeout of {limit:?} exceeded")
+        }
     }
-    Ok(out)
 }
 
 /// Like [`output`], failing if exit status is non-zero (includes args and truncated stderr,
@@ -240,5 +338,135 @@ mod tests {
             .await
             .is_err());
         assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_kills_the_process_group() {
+        fn process_gone(pid: u32) -> bool {
+            if pid == 0 {
+                return true;
+            }
+            let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+            if result == 0 {
+                return false;
+            }
+            let errno = unsafe {
+                #[cfg(target_os = "macos")]
+                {
+                    *libc::__error()
+                }
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                {
+                    *libc::__errno_location()
+                }
+            };
+            errno == libc::ESRCH
+        }
+
+        let marker = std::env::temp_dir().join(format!(
+            "gitcmd-process-group-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let script = format!(
+            "sleep 300 & descendant=$!; printf '%s %s\\n' $$ $descendant > '{}'; wait",
+            marker.display()
+        );
+        let mut c = Command::new("sh");
+        c.args(["-c", &script]);
+        assert!(output_within(&mut c, Input::None, Duration::from_secs(1))
+            .await
+            .is_err());
+
+        let mut pids = None;
+        for _ in 0..100 {
+            if let Ok(contents) = std::fs::read_to_string(&marker) {
+                pids = contents
+                    .split_whitespace()
+                    .map(str::parse::<u32>)
+                    .collect::<Result<Vec<_>, _>>()
+                    .ok()
+                    .and_then(|pids| (pids.len() == 2).then_some((pids[0], pids[1])));
+                if pids.is_some() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (child_pid, descendant_pid) = pids.expect("shell recorded both process IDs");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline
+            && (!process_gone(child_pid) || !process_gone(descendant_pid))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            process_gone(child_pid),
+            "shell process {child_pid} survived"
+        );
+        assert!(
+            process_gone(descendant_pid),
+            "background process {descendant_pid} survived"
+        );
+        let _ = std::fs::remove_file(marker);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_bounds_orphaned_descendant_holding_stdout() {
+        fn process_gone(pid: u32) -> bool {
+            if pid == 0 {
+                return true;
+            }
+            let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+            if result == 0 {
+                return false;
+            }
+            let errno = unsafe {
+                #[cfg(target_os = "macos")]
+                {
+                    *libc::__error()
+                }
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                {
+                    *libc::__errno_location()
+                }
+            };
+            errno == libc::ESRCH
+        }
+
+        let marker = std::env::temp_dir().join(format!(
+            "gitcmd-orphan-stdout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let script = format!(
+            "sleep 300 & descendant=$!; printf '%s\\n' $descendant > '{}'; exit 0",
+            marker.display()
+        );
+        let mut c = Command::new("sh");
+        c.args(["-c", &script]);
+        assert!(output_within(&mut c, Input::None, Duration::from_secs(1))
+            .await
+            .is_err());
+
+        let contents = std::fs::read_to_string(&marker).expect("shell recorded descendant pid");
+        let descendant_pid: u32 = contents.trim().parse().expect("valid descendant pid");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && !process_gone(descendant_pid) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            process_gone(descendant_pid),
+            "orphaned stdout holder {descendant_pid} survived timeout"
+        );
+        let _ = std::fs::remove_file(marker);
     }
 }
