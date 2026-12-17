@@ -40,12 +40,12 @@ const story: StoryChapter[] = [
     body: (
       <>
         <p className="gf-lead">
-          GitFacet is a hosted Git server. Clone, pull and push over HTTPS: your editor, your agents and your CI keep
+          GitFacet is a Git server. Clone, pull and push over HTTPS: your editor, your agents and your CI keep
           working as they are.
         </p>
         <p className="gf-story-aside">
-          Your repo, your code. It is a standard Git repository: export your code to GitHub, GitLab or any other
-          Git server whenever you want, with a plain git clone and push.
+          Your repo, your code. It stays a standard Git repository you can move to GitHub, GitLab or any other Git
+          server whenever you want.
         </p>
         <p className="gf-story-more">
           <Link href="/docs">Read the docs →</Link>
