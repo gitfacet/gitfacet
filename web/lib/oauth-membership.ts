@@ -8,9 +8,10 @@ export type WorkspaceMembershipLookup = (userId: string) => Promise<boolean>;
 export async function currentIdentityFromSession(
   session: { user: OidcUser } | null,
   hasActiveMembership: WorkspaceMembershipLookup,
-): Promise<{ sub: string; emails: string[] } | null> {
+  iss?: string,
+): Promise<{ sub: string; emails: string[]; iss?: string } | null> {
   if (!session || !(await hasActiveMembership(session.user.id))) return null;
-  return { sub: session.user.id, emails: session.user.emailVerified ? [session.user.email] : [] };
+  return { sub: session.user.id, emails: session.user.emailVerified ? [session.user.email] : [], ...(iss ? { iss } : {}) };
 }
 
 /** Reject consent and token issuance for users removed from every workspace. */

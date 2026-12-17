@@ -81,8 +81,9 @@ test("recognizes canonical .org/identities.yaml (with service accounts) and lega
   assert.equal(bothPresent.hasRootPermissions, null);
 });
 
-test("matches issuer strictly when present and allows omitted or trailing-slash issuer", () => {
+test("matches issuer strictly when present and normalizes trailing slashes", () => {
   const withIssuer = "version: 3\nidentities:\n  alice:\n    admin: true\n    iss: https://iss-a.example/\n    sub: user_1\n";
+  assert.equal(inspectRepoBootstrap({ identitiesText: withIssuer, hasRootPermissions: null, identity: { sub: "user_1" }, isEmptyRepo: false }).status, "needs_member");
   assert.equal(inspectRepoBootstrap({ identitiesText: withIssuer, hasRootPermissions: null, identity: { sub: "user_1" }, issuerUrl: "https://iss-a.example", isEmptyRepo: false }).status, "ready");
   assert.equal(inspectRepoBootstrap({ identitiesText: withIssuer, hasRootPermissions: null, identity: { sub: "user_1" }, issuerUrl: "https://iss-b.example", isEmptyRepo: false }).status, "needs_member");
 

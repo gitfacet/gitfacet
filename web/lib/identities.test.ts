@@ -148,8 +148,11 @@ test("invalid changes are refused", async () => {
 });
 
 test("adding a member binds their account, and refuses someone already listed", async () => {
-  const files = { ".org/identities.yaml": IDS, ".permissions": ROOT };
   const iss = "https://app.test/api/auth";
+  const files = {
+    ".org/identities.yaml": IDS.replace("  alice:\n    email: alice@acme.test", `  alice:\n    iss: ${iss}\n    email: alice@acme.test`).replace("  bob:\n    sub: user_b", `  bob:\n    iss: ${iss}\n    sub: user_b`),
+    ".permissions": ROOT,
+  };
   const edit = await apply(files, { action: "add_member", name: "marie", access: "none", iss, sub: "user_m", email: "marie@acme.test" });
   const marie = parseIdentities(edit.files[0].text!).find((i) => i.name === "marie");
   assert.deepEqual(marie, { name: "marie", type: "user", admin: false, iss, sub: "user_m", email: undefined, owner: undefined });
@@ -159,6 +162,34 @@ test("adding a member binds their account, and refuses someone already listed", 
   await assert.rejects(add({ email: "alice@acme.test" }), err("exists")); // recognized as alice by email
   await assert.rejects(add({ name: "agent-x" }), err("invalid"));
   assert.throws(() => parseRequest({ action: "add_member", name: "x", userId: "mch_ci" }), err("invalid"));
+});
+
+test("the same subject may be listed under different issuers", async () => {
+  const files = {
+    ".org/identities.yaml": "version: 3\nidentities:\n  alice:\n    iss: https://issuer-a.example\n    sub: user_same\n",
+    ".permissions": ROOT,
+  };
+  const edit = await apply(files, { action: "add_member", name: "bob", access: "none", iss: "https://issuer-b.example", sub: "user_same" });
+  assert.equal(parseIdentities(edit.files[0].text!).find((i) => i.name === "bob")?.sub, "user_same");
+});
+
+test("legacy entries without iss still block duplicate subject or email bindings", async () => {
+  const files = {
+    ".org/identities.yaml": "version: 3\nidentities:\n  ada:\n    sub: user_legacy\n  claire:\n    email: claire@acme.test\n",
+    ".permissions": ROOT,
+  };
+  await assert.rejects(
+    apply(files, { action: "add_member", name: "bob", access: "none", iss: "https://issuer-a.example", sub: "user_legacy" }),
+    err("exists"),
+  );
+  await assert.rejects(
+    apply(files, { action: "add_member", name: "claire2", access: "none", iss: "https://issuer-a.example", sub: "user_c", email: "claire@acme.test" }),
+    err("exists"),
+  );
+  assert.throws(
+    () => applyChange({ path: ".org/identities.yaml", text: files[".org/identities.yaml"] }, { action: "add_user", name: "ada2", email: "x@acme.io", access: "none", account: { sub: "user_legacy", iss: "https://issuer-a.example" } }),
+    err("exists"),
+  );
 });
 
 test("requests from the browser never carry a machine id", () => {
@@ -251,6 +282,18 @@ test("someone who isn't a repository admin changes nothing", async () => {
     assert.equal(!invited.ok && invited.status, 403);
     assert.deepEqual(log, []);
   }
+});
+
+test("identity saves reject a caller with the same subject from another issuer", async () => {
+  const issuerFiles = {
+    ".org/identities.yaml": IDS.replace("  etienne:\n    sub: user_e", "  etienne:\n    iss: https://issuer-a.example/\n    sub: user_e"),
+    ".permissions": ROOT,
+  };
+  const caller = { sub: "user_e", emails: [], iss: "https://issuer-b.example" };
+  const m = await model(issuerFiles);
+  assert.equal(mayReadDirectory(m, caller), false);
+  const out = await previewIdentityChange(fakeRepo(issuerFiles).deps, { change: { action: "add_user", name: "zoe", email: "zoe@acme.test", access: "none" }, caller });
+  assert.equal(!out.ok && out.status, 403);
 });
 
 test("a member without rights on the root doesn't see the directory", async () => {

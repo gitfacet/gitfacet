@@ -87,6 +87,36 @@ nodeTest("directoryName refuses a reassigned email once the old subject is bound
   assert.equal(directoryName(org, "user_new", ["alice@acme.test"]), null);
 });
 
+nodeTest("directoryName isolates subjects and pending emails by issuer", () => {
+  const org = {
+    admins: [],
+    groups: {},
+    directory: [
+      { name: "alice", iss: "https://issuer-a.example/", sub: "same-sub" },
+      { name: "pending", iss: "https://issuer-a.example", email: "pending@acme.test" },
+    ],
+  };
+  assert.equal(directoryName(org, "same-sub", [], "https://issuer-b.example"), null);
+  assert.equal(directoryName(org, "same-sub", [], "https://issuer-a.example/"), "alice");
+  assert.equal(directoryName(org, "other-sub", ["pending@acme.test"], "https://issuer-b.example"), null);
+  assert.equal(directoryName(org, "other-sub", ["pending@acme.test"], "https://issuer-a.example/"), "pending");
+});
+
+nodeTest("directoryName fails closed without an issuer for bound entries and keeps legacy entries compatible", () => {
+  const org = {
+    admins: [],
+    groups: {},
+    directory: [
+      { name: "bound", iss: "https://issuer-a.example", sub: "same-sub" },
+      { name: "legacy", sub: "legacy-sub" },
+    ],
+  };
+  assert.equal(directoryName(org, "same-sub", []), null);
+  assert.equal(directoryName(org, "same-sub", [], ""), null);
+  // Entries without `iss` preserve legacy behavior, matching the gateway's `issuer_matches` rule.
+  assert.equal(directoryName(org, "legacy-sub", [], "https://issuer-b.example"), "legacy");
+});
+
 nodeTest("ACL parity fixture: built-in @all and absent users", async () => {
   const fixture = path.join(import.meta.dirname, "../../server/crates/acl/tests/fixtures/acl-parity");
   const entries = walk(fixture);

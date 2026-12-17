@@ -120,6 +120,16 @@ test("not an admin of the folder: forbidden", async () => {
   assert.equal(!out.ok && out.error, "forbidden");
 });
 
+test("folder access rejects the same subject from another issuer", async () => {
+  const issuerUsers = "version: 2\nusers:\n  etienne:\n    iss: https://issuer-a.example/\n    sub: user_e\n  alice:\n    sub: user_a\n  bob:\n    email: bob@acme.test\n";
+  const issuerBase = { ".org/users.yaml": issuerUsers, ".permissions": ROOT, "dev/.permissions": DEV };
+  const out = await saveFolderAccess(
+    fakeRepo([{ sha: "h1", files: issuerBase }]).deps,
+    req({ identity: { sub: "user_e", emails: [], iss: "https://issuer-b.example" } }),
+  );
+  assert.equal(!out.ok && out.error, "forbidden");
+});
+
 test("branch protection refuses the swap while main hasn't moved: protected", async () => {
   const { deps } = fakeRepo([{ sha: "h1", files: base }], {
     refuse: new FakeGitHubError(422, "Repository rule violations found. Changes must be made through a pull request."),
