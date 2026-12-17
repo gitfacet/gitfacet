@@ -68,7 +68,7 @@ import {
 // `readerBase`: read-only reader of the repository. File contents are only ever shown there, rendered
 // on the server after checking the signed-in person's own rights (never fetched from this client).
 // `permissionsUrl`: server route that saves a folder's access as a commit (absent: read-only).
-type RepoInfo = { owner: string; name: string; url: string; readerBase?: string; permissionsUrl?: string };
+type RepoInfo = { owner: string; name: string; url?: string | null; readerBase?: string; permissionsUrl?: string };
 type VisMap = ReturnType<typeof visibilityMap> | null;
 
 const ADMIN_VIEW = "__admin__";
@@ -308,18 +308,13 @@ export default function Explorer({
           <span className="hidden text-sm text-muted-foreground sm:inline">Permissions explorer</span>
         </div>
         <Separator orientation="vertical" className="mx-1 h-5" />
-        <a
-          href={`${repo.url}/tree/${sha}`}
-          target="_blank"
-          rel="noreferrer"
-          className="flex items-center gap-1.5 text-sm text-muted-foreground transition-colors hover:text-foreground"
-        >
+        {repo.url ? <a href={`${repo.url}/tree/${sha}`} target="_blank" rel="noreferrer" className="flex items-center gap-1.5 text-sm text-muted-foreground transition-colors hover:text-foreground">
           <GitBranch className="size-4" />
           {repo.owner}/{repo.name}
           <Badge variant="secondary" className="rounded-md font-mono text-[11px]">
             {sha.slice(0, 7)}
           </Badge>
-        </a>
+        </a> : <span className="flex items-center gap-1.5 text-sm text-muted-foreground"><GitBranch className="size-4" />{repo.owner}/{repo.name}<Badge variant="secondary" className="rounded-md font-mono text-[11px]">{sha.slice(0, 7)}</Badge></span>}
         <div className="ml-auto flex items-center gap-2">
           <Eye className="size-4 text-muted-foreground" />
           <span className="hidden text-sm text-muted-foreground md:inline">View as</span>
@@ -1179,7 +1174,9 @@ function Details({
   onSelect: (p: string) => void;
   onViewAs: (u: string) => void;
 }) {
-  const blob = (file: string) => (line?: number) => `${repo.url}/blob/${sha}/${file}${line ? `#L${line}` : ""}`;
+  const blob = (file: string) => (line?: number) => repo.url
+    ? `${repo.url}/blob/${sha}/${file}${line ? `#L${line}` : ""}`
+    : `${repo.readerBase ?? "#"}/${file.split("/").map(encodeURIComponent).join("/")}${line ? `#L${line}` : ""}`;
   const chain = dirChain(path, type)
     .map((d) => model.perms[d])
     .filter((p): p is NonNullable<typeof p> => Boolean(p));
@@ -1321,7 +1318,7 @@ function Details({
                         <a href={saved.commitUrl} target="_blank" rel="noreferrer" className="shrink-0 font-mono text-xs hover:underline">
                           {saved.commitSha.slice(0, 7)}
                         </a>
-                      ) : undefined
+                      ) : <span className="shrink-0 font-mono text-xs">{saved.commitSha.slice(0, 7)}</span>
                     }
                   >
                     Committed and pushed to main. Clones pick up the new access on their next fetch.

@@ -36,5 +36,5 @@ export default async function Root({ searchParams }: { searchParams: Promise<Sea
   // The workspace gets its slug (and URL) when its first GitHub account is connected.
   if (orgRole === "org:admin") redirect("/onboarding");
   const { name } = await getOrg(orgId);
-  return <DashboardView orgName={name} view={{ workspace: null, installations: [] }} admin={false} flash={null} />;
+  return <DashboardView orgName={name} view={{ workspace: null, installations: [], managedRepos: [] }} admin={false} flash={null} />;
 }

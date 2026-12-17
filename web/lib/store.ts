@@ -4,6 +4,8 @@
 import type { ClientSecretInfo, CredentialRecord } from "./client-credentials.ts";
 
 export type InstallationStatus = "active" | "suspended" | "deleted";
+export type StorageProvider = "byo_github" | "managed_github";
+export type ProvisioningState = "provisioning" | "ready" | "failed";
 
 export type InstallationRow = {
   installationId: number;
@@ -22,9 +24,17 @@ export type InstallationRow = {
 export type RepoRecord = {
   id: string;
   workspaceId: string;
-  installationId: number;
+  storageProvider?: StorageProvider;
+  repoSlug?: string | null;
+  installationId: number | null;
   githubRepo: string;
-  githubRepoId: number;
+  githubRepoId: number | null;
+  storageOrg?: string | null;
+  storageInstallationId?: number | null;
+  storageRepoName?: string | null;
+  storageRepoId?: number | null;
+  provisioningState?: ProvisioningState;
+  provisioningError?: string | null;
   defaultBranch: string;
   private: boolean;
   enabled: boolean;
@@ -91,6 +101,12 @@ export interface Store {
   listRepos(installationId: number): Promise<RepoRecord[]>;
   listWorkspaceRepos(workspaceId: string): Promise<RepoRecord[]>;
   getRepo(id: string): Promise<RepoRecord | null>;
+  getManagedRepo(workspaceId: string, repoSlug: string): Promise<RepoRecord | null>;
+  createManagedRepoPlaceholder(input: { workspaceId: string; repoSlug: string; storageOrg: string; storageInstallationId: number; storageRepoName: string; defaultBranch?: string }): Promise<RepoRecord>;
+  markManagedRepoProvisioning(id: string): Promise<RepoRecord | null>;
+  markManagedRepoReady(id: string, input: { storageRepoId: number; defaultBranch: string }): Promise<RepoRecord | null>;
+  markManagedRepoFailed(id: string, error: string): Promise<RepoRecord | null>;
+  countManagedReposByShard(): Promise<Map<number, number>>;
   /** Creates or updates by `github_repo_id`. `conflict` if the name belongs to another installation. */
   upsertRepo(inst: InstallationRow, repo: RepoUpsert, enabledIfNew: boolean): Promise<"ok" | "conflict">;
   deleteRepos(ids: string[]): Promise<void>;

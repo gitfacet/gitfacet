@@ -29,6 +29,7 @@ This index was audited against the repository at **December 13, 2026**. The cano
 | [ADR-017](ADR-017-railway-scaling-topology.md) | Railway scaling topology with reconstructible repository caches | Proposed; Stage 1 implemented, Stage 2 designed for OpenTofu rollout | December 14, 2026 |
 | [ADR-018](ADR-018-better-auth.md) | Sign-in with Better Auth, the web app as OIDC issuer | Accepted | December 14, 2026 |
 | [ADR-019](ADR-019-repository-admins-from-root-permissions.md) | Repository admins come from the root `.permissions`; `inherit` written out below the root | Accepted; replaces ADR-012's `admin: true` | December 16, 2026 |
+| [ADR-020](ADR-020-managed-github-storage.md) | Managed GitHub storage and simplified SaaS onboarding | Accepted; isolates storage in `gitfacet-repos` and keeps customer GitHub integrations optional | December 16, 2026 |
 
 ## Questions still open
 

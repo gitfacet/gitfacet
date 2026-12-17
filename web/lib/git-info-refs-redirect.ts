@@ -1,4 +1,4 @@
-import { isReservedWorkspaceSlug } from "./workspace-paths.ts";
+import { isReservedWorkspaceSlug, RESERVED_WORKSPACE_SECTIONS } from "./workspace-paths.ts";
 
 const NO_STORE = "no-store";
 const WORKSPACE_RE = /^[a-z0-9][a-z0-9-]{1,38}$/;
@@ -15,7 +15,20 @@ export type GitInfoRefsParams = {
 export function isGitInfoRefsPath(pathname: string): boolean {
   const parts = pathname.split("/");
   const workspace = parts[1] ?? "";
-  return parts.length === 7 && parts[2] === "gh" && parts[3] !== "" && parts[4] !== "" && parts[5] === "info" && parts[6] === "refs" && WORKSPACE_RE.test(workspace) && !isReservedWorkspaceSlug(workspace);
+  if (!WORKSPACE_RE.test(workspace) || isReservedWorkspaceSlug(workspace)) return false;
+  if (parts.length === 7) return parts[2] === "gh" && parts[3] !== "" && parts[4] !== "" && parts[5] === "info" && parts[6] === "refs";
+  if (parts.length !== 5 || parts[3] !== "info" || parts[4] !== "refs") return false;
+  const repo = (parts[2] ?? "").replace(/\.git$/i, "").toLowerCase();
+  return (
+    !!repo &&
+    NAME_RE.test(repo) &&
+    repo !== "." &&
+    repo !== ".." &&
+    !repo.endsWith(".git") &&
+    !repo.startsWith("-") &&
+    repo.length <= 100 &&
+    !RESERVED_WORKSPACE_SECTIONS.has(repo)
+  );
 }
 
 function noStore(status: number, headers?: HeadersInit): Response {
@@ -63,6 +76,16 @@ function normalizedRepository(params: GitInfoRefsParams): string | null {
   return repoPath;
 }
 
+function normalizedManagedRepository(params: Pick<GitInfoRefsParams, "workspace" | "repo">): string | null {
+  const workspace = params.workspace ?? "";
+  const raw = params.repo ?? "";
+  const name = /\.git$/i.test(raw) ? raw.slice(0, -4) : raw;
+  const lower = name.toLowerCase();
+  if (!WORKSPACE_RE.test(workspace) || isReservedWorkspaceSlug(workspace) || !name || !NAME_RE.test(lower)) return null;
+  if (lower === "." || lower === ".." || lower.startsWith("-") || lower.endsWith(".git") || lower.length > 100 || RESERVED_WORKSPACE_SECTIONS.has(lower)) return null;
+  return `${workspace}/${lower}`;
+}
+
 /** Build the canonical gateway URL for a web `info/refs` request. */
 export function gitInfoRefsRedirect(request: Request, params: GitInfoRefsParams): Response {
   const repository = normalizedRepository(params);
@@ -70,6 +93,20 @@ export function gitInfoRefsRedirect(request: Request, params: GitInfoRefsParams)
   if (!repository) return noStore(404);
   if (!origin) return noStore(503);
 
+  const source = new URL(request.url);
+  const target = new URL(`${origin}/${repository}.git/info/refs`);
+  target.search = source.search;
+  return noStore(308, { Location: target.href });
+}
+
+export function managedGitInfoRefsRedirect(
+  request: Request,
+  params: { workspace?: string; repo?: string },
+): Response {
+  const repository = normalizedManagedRepository(params);
+  const origin = publicGatewayOrigin();
+  if (!repository) return noStore(404);
+  if (!origin) return noStore(503);
   const source = new URL(request.url);
   const target = new URL(`${origin}/${repository}.git/info/refs`);
   target.search = source.search;

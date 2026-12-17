@@ -78,6 +78,8 @@ bash infra/bootstrap/create-tfstate-db.sh --print-only --print   # connection st
 | `GHCR_PULL_TOKEN`, `GHCR_PULL_USERNAME` (variable) | `TF_VAR_ghcr_pull_token`, `TF_VAR_ghcr_pull_username` |
 | `DEMO_GITHUB_TOKEN` (optional secret) | `TF_VAR_demo_github_token`, set directly by `infra-ci.yml` and `cd-demo.yml` (`envs/oss-demo` only): the demo's `GITHUB_TOKEN`; absent → the value set in Railway is kept |
 | `GH_APP_ID`, `GH_APP_SLUG`, `…_PRIVATE_KEY`, `…_WEBHOOK_SECRET`, `…_CLIENT_ID`, `…_CLIENT_SECRET` (environment secrets; GitHub Actions forbids secret names starting with `GITHUB_`) | `TF_VAR_github_app` (JSON object) |
+| `GH_STORAGE_MODE`, `GH_STORAGE_ORG`, `GH_STORAGE_INSTALLATION_ID`, `GH_STORAGE_POOL`, `GH_STORAGE_MUTATION_CONCURRENCY`, `GH_STORAGE_MUTATION_MIN_INTERVAL_MS`, `GH_STORAGE_MAX_RETRIES` (environment variables) | `TF_VAR_github_storage_*` → the corresponding `GITHUB_STORAGE_*` variables of `web` |
+| `GH_STORAGE_APP_ID`, `GH_STORAGE_APP_PRIVATE_KEY` (environment secrets) | `TF_VAR_github_storage_app_id` / `TF_VAR_github_storage_app_private_key` → `GITHUB_STORAGE_APP_ID` / `GITHUB_STORAGE_APP_PRIVATE_KEY` of `web` |
 
 `infra/github-app/create-app.sh <staging|production>` creates the GitHub App and writes these six
 secrets. It does not open a browser: it prints `http://127.0.0.1:8765/` and waits up to 10 minutes
@@ -94,6 +96,24 @@ Repository variables read by workflows: `SAAS_CD_ENABLED` (`cd-saas` feature swi
 (allows the prod plan in `infra-ci` and the production jobs of `cd-saas`, see §7),
 `GATEWAY_SAAS_DOCKERFILE` (SaaS gateway Dockerfile), `DEMO_GITHUB_REPO` (repository served by the
 demo, decision D5), The repository membership is controlled by `.org/users.yaml`.
+
+### Managed GitHub Storage App
+
+Create the private storage App and write its ID, private key, and slug to a GitHub Environment with
+`infra/github-app/create-storage-app.sh <staging|production>`. The command prints a local browser
+URL for the one-time GitHub App creation. It saves the conversion response outside the repository
+with mode 600 before writing secrets. If a write fails, retry with the printed `--from-file` command.
+Install the App on the storage organization using the printed installation URL, then synchronize
+the installation ID and storage variables with:
+
+```bash
+bash infra/github-app/create-storage-app.sh staging --sync-installation
+bash infra/github-app/create-storage-app.sh production --sync-installation
+```
+
+Use `--org <storage-org>` when the organization differs from the defaults. The helper uses
+`gitfacet-repos-staging` for staging and `gitfacet-repos` for production. The storage App is private,
+has administration and contents write permissions, and has no webhook or OAuth events.
 
 The Railway token is never exported as `RAILWAY_TOKEN`: the Railway CLI would interpret that name
 as a project-scoped token.

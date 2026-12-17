@@ -90,9 +90,7 @@ export function PermissionsMenu({ access, repoName, url, explorerHref }: { acces
           {committed && (
             <p role="status" className="px-2 py-1.5 text-xs text-muted-foreground">
               Committed{" "}
-              <a href={committed.commitUrl} target="_blank" rel="noreferrer noopener" className="font-mono underline underline-offset-2 hover:text-foreground">
-                {committed.commitSha.slice(0, 7)}
-              </a>
+              {committed.commitUrl ? <a href={committed.commitUrl} target="_blank" rel="noreferrer noopener" className="font-mono underline underline-offset-2 hover:text-foreground">{committed.commitSha.slice(0, 7)}</a> : <span className="font-mono">{committed.commitSha.slice(0, 7)}</span>}
               . Clones pick up the new access on their next fetch.
             </p>
           )}

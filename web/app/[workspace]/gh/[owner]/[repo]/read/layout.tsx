@@ -6,7 +6,7 @@ import { ActivateWorkspace } from "@/components/workspace/activate-workspace";
 import { isEmptyRecord, myReadableRepos, readerContext } from "@/lib/server/reader";
 import { currentSession } from "@/lib/server/session";
 import { store } from "@/lib/server/store";
-import { readerPath, replicaPath, workspaceIntegrationsPath, workspacePath } from "@/lib/workspace-paths";
+import { readerPath, replicaPath, repoPublicId, repoReaderPath, workspaceIntegrationsPath, workspacePath } from "@/lib/workspace-paths";
 
 export const dynamic = "force-dynamic";
 
@@ -44,7 +44,7 @@ export default async function ReaderLayout({
   // The repositories to switch between: only those the person can read, and only when there are several.
   const [row, session] = await Promise.all([store.getWorkspaceBySlug(ctx.workspace.slug), currentSession()]);
   const readable = row ? await myReadableRepos(row) : [];
-  const repos = readable.map((r) => ({ name: r.githubRepo, href: readerPath(ctx.workspace.slug, r.githubRepo) }));
+  const repos = readable.map((r) => ({ name: repoPublicId(ctx.workspace.slug, r), href: repoReaderPath(ctx.workspace.slug, r) }));
   const admin = session?.orgRole === "org:admin";
 
   return (
@@ -58,7 +58,7 @@ export default async function ReaderLayout({
         workspace={ctx.workspace.name}
         workspaceHref={admin ? workspacePath(ctx.workspace.slug) : null}
         repos={repos.length > 1 ? repos : []}
-        current={ctx.record.githubRepo}
+        current={repoPublicId(ctx.workspace.slug, ctx.record)}
         integrationsHref={workspaceIntegrationsPath(ctx.workspace.slug)}
         me={ctx.me}
       />

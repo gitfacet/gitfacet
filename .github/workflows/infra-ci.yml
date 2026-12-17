@@ -146,6 +146,12 @@ jobs:
             infra/github-app/manifest.json
           bash infra/github-app/create-app.sh staging --dry-run \
             | jq -e '.name == "GitFacet Staging" and .public == false and .request_oauth_on_install == true'
+          jq -e '.public == false
+                 and .request_oauth_on_install == false
+                 and .default_permissions == {"administration": "write", "contents": "write", "metadata": "read"}
+                 and .default_events == []' infra/github-app/storage-manifest.json
+          bash infra/github-app/create-storage-app.sh staging --dry-run \
+            | jq -e '.name == "gitfacet-storage-staging" and .public == false and .request_oauth_on_install == false'
       - name: Configuration scan (Trivy)
         run: |
           set -euo pipefail
@@ -217,6 +223,15 @@ jobs:
       GH_APP_WEBHOOK_SECRET: ${{ secrets.GH_APP_WEBHOOK_SECRET }}
       GH_APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
       GH_APP_CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
+      GH_STORAGE_MODE: ${{ vars.GH_STORAGE_MODE }}
+      GH_STORAGE_APP_ID: ${{ secrets.GH_STORAGE_APP_ID }}
+      GH_STORAGE_APP_PRIVATE_KEY: ${{ secrets.GH_STORAGE_APP_PRIVATE_KEY }}
+      GH_STORAGE_ORG: ${{ vars.GH_STORAGE_ORG }}
+      GH_STORAGE_INSTALLATION_ID: ${{ vars.GH_STORAGE_INSTALLATION_ID }}
+      GH_STORAGE_POOL: ${{ vars.GH_STORAGE_POOL }}
+      GH_STORAGE_MUTATION_CONCURRENCY: ${{ vars.GH_STORAGE_MUTATION_CONCURRENCY }}
+      GH_STORAGE_MUTATION_MIN_INTERVAL_MS: ${{ vars.GH_STORAGE_MUTATION_MIN_INTERVAL_MS }}
+      GH_STORAGE_MAX_RETRIES: ${{ vars.GH_STORAGE_MAX_RETRIES }}
       TF_VAR_demo_github_repo: ${{ vars.DEMO_GITHUB_REPO }}
       TF_VAR_demo_github_token: ${{ secrets.DEMO_GITHUB_TOKEN }}
     steps:
