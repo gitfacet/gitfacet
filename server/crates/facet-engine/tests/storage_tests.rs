@@ -10,6 +10,31 @@ use std::collections::HashSet;
 use std::process::Command;
 use tempfile::tempdir;
 
+#[tokio::test]
+async fn busy_purge_clears_retryable_state_and_deletes_after_reader_release() {
+    let dir = tempdir().unwrap();
+    let engine = FacetEngine::new(EngineConfig {
+        cache_root: dir.path().join("cache"),
+        ..Default::default()
+    });
+    let tenant = TenantContext {
+        id: "tenant".into(),
+        repo: "org/repo".into(),
+        branch: "main".into(),
+    };
+    let key = tenant.cache_key();
+    let main = engine.main_repo_path(&key).await.unwrap();
+    let reader = engine.acquire_reader_guard(&key).await.unwrap();
+    assert_eq!(
+        engine.purge_repo("tenant", "org/repo").await,
+        Err(gitacl_core::EngineError::Busy)
+    );
+    assert!(main.exists());
+    drop(reader);
+    engine.purge_repo("tenant", "org/repo").await.unwrap();
+    assert!(!main.exists());
+}
+
 #[test]
 fn layout_is_private_and_rejects_traversal() {
     let dir = tempdir().unwrap();

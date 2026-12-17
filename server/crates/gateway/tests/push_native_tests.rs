@@ -358,6 +358,7 @@ async fn start_gateway(
         facets: facets.clone(),
         http: http_client(&cfg).unwrap(),
         telemetry: Telemetry::disabled(),
+        internal_api_secret: None,
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -480,6 +481,7 @@ async fn multi_tenant_probe_is_ready_over_in_process_http() {
         facets,
         http: http_client(&cfg).unwrap(),
         telemetry: Telemetry::disabled(),
+        internal_api_secret: None,
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

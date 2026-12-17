@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{
     ffi::CString,
     fs,
@@ -26,6 +26,7 @@ use gitacl_core::{
     PolicyStore, ProjectRequest, ProjectionMode, RepoKey, RepoPath, RepoSession, RequestTarget,
     RulesError, TenantError, TenantResolver, Verdict, ViewError,
 };
+use ring::{digest, hmac};
 
 use crate::limits::Limits;
 use crate::pktline::{self, UploadRequest};
@@ -36,6 +37,25 @@ use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 use tokio::process::{Child, ChildStdout};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn hex_decode(value: &str) -> Option<Vec<u8>> {
+    if !value.len().is_multiple_of(2) {
+        return None;
+    }
+    value
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            let high = (pair[0] as char).to_digit(16)?;
+            let low = (pair[1] as char).to_digit(16)?;
+            Some(((high << 4) | low) as u8)
+        })
+        .collect()
+}
 
 /// Duration during which an advertisement made to an identity remains usable for the
 /// following object request (a clone or fetch: a few requests over a few seconds).
@@ -183,6 +203,8 @@ pub struct App<T, I, P, F> {
     pub(crate) last_head: Mutex<Bounded<RepoKey, (String, Instant)>>,
     /// Last complete upstream branch snapshot, replaced atomically after synchronization.
     pub(crate) last_branches: Mutex<Bounded<RepoKey, (BranchSnapshot, Instant)>>,
+    /// Recently accepted purge nonces, bounded to the authentication window.
+    internal_replays: Mutex<Bounded<String, Instant>>,
     /// `/ready` state: last background refresh (`readiness` module).
     readiness: Readiness,
 }
@@ -543,8 +565,202 @@ where
             upload_stages: Arc::new(Semaphore::new(MAX_CONCURRENT_STAGED_UPLOADS)),
             last_head: Mutex::new(Bounded::new(HEADS_KEPT)),
             last_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
+            internal_replays: Mutex::new(Bounded::new(2048)),
             readiness: Readiness::default(),
         }
+    }
+
+    /// Authenticate and execute the web control plane's internal cache purge protocol.
+    pub(crate) async fn internal_purge(&self, request: Request<Body>) -> Response<Body> {
+        let Some(secret) = self.gw.internal_api_secret.as_ref() else {
+            return text(StatusCode::NOT_FOUND, NOT_FOUND);
+        };
+        if request.method() != Method::POST
+            || request.uri().path() != "/internal/cache-purge"
+            || request.uri().query().is_some()
+        {
+            return text(StatusCode::NOT_FOUND, NOT_FOUND);
+        }
+        if request
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.split(';').next().unwrap_or_default().trim())
+            != Some("application/json")
+        {
+            return text(
+                StatusCode::BAD_REQUEST,
+                "git-acl: content-type must be application/json",
+            );
+        }
+        let timestamp = request
+            .headers()
+            .get("x-gitfacet-timestamp")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<i64>().ok());
+        let nonce = request
+            .headers()
+            .get("x-gitfacet-nonce")
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| {
+                (16..=128).contains(&value.len())
+                    && value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            })
+            .map(str::to_string);
+        let signature = request
+            .headers()
+            .get("x-gitfacet-signature")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("sha256="))
+            .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .map(str::to_string);
+        let (Some(timestamp), Some(nonce), Some(signature)) = (timestamp, nonce, signature) else {
+            return text(StatusCode::UNAUTHORIZED, "git-acl: unauthorized");
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+            .unwrap_or(0);
+        if timestamp.abs_diff(now) > 60 {
+            return text(StatusCode::UNAUTHORIZED, "git-acl: unauthorized");
+        }
+        let body = match axum::body::to_bytes(request.into_body(), 4 * 1024).await {
+            Ok(body) => body,
+            Err(_) => return text(StatusCode::BAD_REQUEST, "git-acl: request too large"),
+        };
+        let body_hash = digest::digest(&digest::SHA256, &body);
+        let canonical = format!(
+            "POST\n/internal/cache-purge\n{timestamp}\n{nonce}\n{}",
+            hex_encode(body_hash.as_ref())
+        );
+        let key = hmac::Key::new(hmac::HMAC_SHA256, secret.expose().as_bytes());
+        let Some(signature_bytes) = hex_decode(&signature) else {
+            return text(StatusCode::UNAUTHORIZED, "git-acl: unauthorized");
+        };
+        if hmac::verify(&key, canonical.as_bytes(), &signature_bytes).is_err() {
+            return text(StatusCode::UNAUTHORIZED, "git-acl: unauthorized");
+        }
+        {
+            let mut replays = self.internal_replays.lock().unwrap();
+            let now = Instant::now();
+            let stale = replays
+                .entries()
+                .into_iter()
+                .filter(|(_, seen)| now.saturating_duration_since(*seen) > Duration::from_secs(60))
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>();
+            for key in stale {
+                replays.remove(&key);
+            }
+            if replays.get(&nonce).is_some() {
+                return text(StatusCode::CONFLICT, "git-acl: replayed request");
+            }
+            replays.insert(nonce, now);
+        }
+        let value: serde_json::Value = match serde_json::from_slice(&body) {
+            Ok(value) => value,
+            Err(_) => return text(StatusCode::BAD_REQUEST, "git-acl: invalid purge request"),
+        };
+        let tenant_id = value.get("tenant_id").and_then(|v| v.as_str());
+        let Some(tenant_id) = tenant_id.filter(|value| gitacl_core::valid_tenant_id(value)) else {
+            return text(StatusCode::BAD_REQUEST, "git-acl: invalid purge request");
+        };
+        let operation = value.get("operation").and_then(|v| v.as_str());
+        let result = match operation {
+            Some("repository") => {
+                let Some(repository) = value.get("repo").and_then(|v| v.as_str()) else {
+                    return text(StatusCode::BAD_REQUEST, "git-acl: invalid purge request");
+                };
+                if RepoPath::parse(repository).is_none() {
+                    return text(StatusCode::BAD_REQUEST, "git-acl: invalid purge request");
+                }
+                self.purge_repository(tenant_id, repository).await
+            }
+            Some("tenant_uninstall") => self.purge_tenant(tenant_id).await,
+            _ => return text(StatusCode::BAD_REQUEST, "git-acl: invalid purge request"),
+        };
+        match result {
+            Ok(()) => text(StatusCode::OK, "{}"),
+            Err(reason) => {
+                tracing::warn!(tenant_id = %log_id(tenant_id), error_kind = %reason, "internal cache purge deferred");
+                text(StatusCode::CONFLICT, "git-acl: cache purge busy")
+            }
+        }
+    }
+
+    async fn purge_repository(&self, tenant_id: &str, repository: &str) -> Result<(), String> {
+        let mut first_error = None;
+        if let Err(error) = self.gw.tenants.purge_repo(tenant_id, repository).await {
+            first_error.get_or_insert(error);
+        }
+        if let Err(error) = self.gw.facets.purge_repo(tenant_id, repository).await {
+            first_error.get_or_insert(error.to_string());
+        }
+        if let Err(error) = self.gw.policy.purge_repo_async(tenant_id, repository).await {
+            first_error.get_or_insert(error.to_string());
+        }
+        self.evict_local(tenant_id, Some(repository));
+        first_error.map_or(Ok(()), Err)
+    }
+
+    async fn purge_tenant(&self, tenant_id: &str) -> Result<(), String> {
+        let mut first_error = None;
+        if let Err(error) = self.gw.tenants.purge_tenant(tenant_id).await {
+            first_error.get_or_insert(error);
+        }
+        if let Err(error) = self.gw.facets.purge_tenant(tenant_id).await {
+            first_error.get_or_insert(error.to_string());
+        }
+        if let Err(error) = self.gw.policy.purge_tenant_async(tenant_id).await {
+            first_error.get_or_insert(error.to_string());
+        }
+        self.evict_local(tenant_id, None);
+        first_error.map_or(Ok(()), Err)
+    }
+
+    fn evict_local(&self, tenant_id: &str, repository: Option<&str>) {
+        let tenant_prefix = format!("{tenant_id}\0");
+        let wanted = |key: &RepoKey| {
+            repository.map_or_else(
+                || key.as_str().starts_with(&tenant_prefix),
+                |repo| key.as_str() == format!("{tenant_id}\0{repo}"),
+            )
+        };
+        fn remove<K: Eq + std::hash::Hash + Clone, V: Clone>(
+            table: &Mutex<Bounded<K, V>>,
+            select: impl Fn(&K) -> bool,
+        ) {
+            let mut table = table.lock().unwrap();
+            let keys = table
+                .entries()
+                .into_iter()
+                .map(|(key, _)| key)
+                .filter(|key| select(key))
+                .collect::<Vec<_>>();
+            for key in keys {
+                table.remove(&key);
+            }
+        }
+        remove(&self.announced, |(key, _, _, _)| wanted(key));
+        remove(&self.served, wanted);
+        remove(&self.health, wanted);
+        remove(&self.envelope_alerts, |(key, _)| wanted(key));
+        remove(&self.requests_in_flight, wanted);
+        remove(&self.pushes_in_flight, wanted);
+        remove(&self.head_checks, wanted);
+        remove(&self.pushes, wanted);
+        remove(&self.last_head, wanted);
+        remove(&self.last_branches, wanted);
+        let branch_prefix = repository.map(|repo| format!("{tenant_id}\0{repo}\0"));
+        remove(&self.branch_creations, |key| {
+            repository.map_or_else(
+                || key.starts_with(&tenant_prefix),
+                |_repo| key.starts_with(branch_prefix.as_deref().unwrap_or_default()),
+            )
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2471,6 +2687,22 @@ mod tests {
             route(&Method::POST, "/git-upload-pack", None),
             Route::Upload
         );
+    }
+
+    #[test]
+    fn internal_purge_path_and_timestamp_validation_fail_closed() {
+        assert!(RepoPath::parse("acme/docs").is_some());
+        for value in ["../docs", "acme/../../outside", "acme//docs", "-acme/docs"] {
+            assert!(
+                RepoPath::parse(value).is_none(),
+                "unsafe purge path accepted: {value}"
+            );
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert!(i64::MIN.abs_diff(now) > 60);
     }
 
     #[test]

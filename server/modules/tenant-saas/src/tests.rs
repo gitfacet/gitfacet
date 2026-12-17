@@ -846,6 +846,44 @@ async fn managed_refresh_clears_the_previous_upstream_after_a_remap() {
 }
 
 #[tokio::test]
+async fn purge_repo_matches_workspace_and_repository_without_using_branch() {
+    let (fake, url) = start(200, managed_grant()).await;
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
+    resolve(&r, MANAGED_PATH, "user_1").await.unwrap();
+    r.remember(
+        "user_2",
+        "acme/other",
+        Some((WS.to_string(), "acme/other".to_string(), "main".to_string())),
+    );
+    r.remember(
+        "user_3",
+        MANAGED_PATH,
+        Some((
+            "1c8d2e3f-4a50-4b6c-8d7e-9f0a1b2c3d4e".to_string(),
+            STORAGE_REPO.to_string(),
+            "main".to_string(),
+        )),
+    );
+    assert_eq!(r.cache_sizes(), (3, 1));
+    r.purge_repo(WS, MANAGED_PATH).await.unwrap();
+    assert_eq!(r.cache_sizes(), (2, 0));
+    let memberships = r.caches.lock().unwrap().memberships.clone();
+    assert!(memberships.values().any(|entry| {
+        entry
+            .grant
+            .as_ref()
+            .is_some_and(|(workspace, repo, _)| workspace == WS && repo == "acme/other")
+    }));
+    assert!(memberships.values().any(|entry| {
+        entry
+            .grant
+            .as_ref()
+            .is_some_and(|(workspace, repo, _)| workspace != WS && repo == STORAGE_REPO)
+    }));
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn concurrent_calls_share_one_request() {
     let (fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
     fake.inner.lock().unwrap().delay = Duration::from_millis(200);

@@ -137,6 +137,7 @@ pub struct MainRepository {
     pub push_lock: Arc<Mutex<()>>,
     pub fetch_lock: Arc<Mutex<()>>,
     readers: Arc<AtomicUsize>,
+    pub(crate) eviction_lock: Arc<std::sync::Mutex<()>>,
 }
 impl std::fmt::Debug for MainRepository {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -165,6 +166,7 @@ impl MainRepository {
             push_lock: Arc::new(Mutex::new(())),
             fetch_lock: Arc::new(Mutex::new(())),
             readers: Arc::new(AtomicUsize::new(0)),
+            eviction_lock: Arc::new(std::sync::Mutex::new(())),
         })
     }
     pub fn new(
@@ -195,6 +197,7 @@ impl MainRepository {
             push_lock: Arc::new(Mutex::new(())),
             fetch_lock: Arc::new(Mutex::new(())),
             readers: Arc::new(AtomicUsize::new(0)),
+            eviction_lock: Arc::new(std::sync::Mutex::new(())),
         })
     }
     pub fn path(&self) -> &Path {
@@ -207,6 +210,7 @@ impl MainRepository {
         gix::open(&self.path).map_err(|_| EngineError::Internal)
     }
     pub fn reader_guard(&self) -> ReaderGuard {
+        let _gate = self.eviction_lock.lock().expect("eviction lock poisoned");
         self.readers.fetch_add(1, Ordering::AcqRel);
         ReaderGuard {
             readers: self.readers.clone(),
@@ -227,6 +231,7 @@ pub struct FacetRepository {
     path: PathBuf,
     readers: Arc<AtomicUsize>,
     pub writer_lock: Arc<Mutex<()>>,
+    pub(crate) eviction_lock: Arc<std::sync::Mutex<()>>,
 }
 impl std::fmt::Debug for FacetRepository {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -263,6 +268,7 @@ impl FacetRepository {
             path,
             readers: main.readers.clone(),
             writer_lock: Arc::new(Mutex::new(())),
+            eviction_lock: main.eviction_lock.clone(),
         })
     }
     pub fn path(&self) -> &Path {
@@ -272,6 +278,7 @@ impl FacetRepository {
         gix::open(&self.path).map_err(|_| EngineError::Internal)
     }
     pub fn reader_guard(&self) -> ReaderGuard {
+        let _gate = self.eviction_lock.lock().expect("eviction lock poisoned");
         self.readers.fetch_add(1, Ordering::AcqRel);
         ReaderGuard {
             readers: self.readers.clone(),
@@ -280,6 +287,52 @@ impl FacetRepository {
     pub fn active_readers(&self) -> usize {
         self.readers.load(Ordering::Acquire)
     }
+}
+
+/// Compute a repository directory without creating it. Callers use this for purge operations.
+pub(crate) fn safe_repository_root(
+    cache_root: &Path,
+    tenant: &str,
+    repo: &str,
+) -> Result<PathBuf, EngineError> {
+    if !valid_tenant_id(tenant) || RepoPath::parse(repo).is_none() {
+        return Err(EngineError::Internal);
+    }
+    let mut path = cache_root.join(tenant);
+    if let Ok(metadata) = fs::symlink_metadata(cache_root) {
+        if metadata.file_type().is_symlink() {
+            return Err(EngineError::Internal);
+        }
+    }
+    for segment in repo.split('/') {
+        path.push(segment);
+        if let Ok(metadata) = fs::symlink_metadata(&path) {
+            if metadata.file_type().is_symlink() {
+                return Err(EngineError::Internal);
+            }
+        }
+    }
+    Ok(path)
+}
+
+/// Compute a workspace directory without following symlinks. Tenant purges remove this whole
+/// directory after every repository purge has completed.
+pub(crate) fn safe_tenant_root(cache_root: &Path, tenant: &str) -> Result<PathBuf, EngineError> {
+    if !valid_tenant_id(tenant) {
+        return Err(EngineError::Internal);
+    }
+    if let Ok(metadata) = fs::symlink_metadata(cache_root) {
+        if metadata.file_type().is_symlink() {
+            return Err(EngineError::Internal);
+        }
+    }
+    let path = cache_root.join(tenant);
+    if let Ok(metadata) = fs::symlink_metadata(&path) {
+        if metadata.file_type().is_symlink() {
+            return Err(EngineError::Internal);
+        }
+    }
+    Ok(path)
 }
 
 pub fn repositories(

@@ -107,7 +107,13 @@ export async function getOrgInstallationImpact(session: OrgSession | null, rawId
   };
 }
 
-export type MutationCtx = { session: OrgSession | null; origin: string | null; appUrl: string | undefined; store: Store };
+export type MutationCtx = {
+  session: OrgSession | null;
+  origin: string | null;
+  appUrl: string | undefined;
+  store: Store;
+  purgeTenant?: (tenantId: string) => Promise<boolean>;
+};
 
 function guard(ctx: MutationCtx): ApiResult | null {
   if (!checkOrigin(ctx.origin, ctx.appUrl)) return err(403, "bad_origin");
@@ -156,5 +162,12 @@ export async function detachOrgInstallation(
   if (!inst) return err(404, "not_found");
   await ctx.store.withTransaction((tx) => tx.detachInstallation(inst.installationId));
   forgetTokens(inst.installationId);
+  if (ctx.purgeTenant) {
+    try {
+      await ctx.purgeTenant(inst.workspaceId);
+    } catch {
+      // Cache invalidation is best effort. The database detachment remains authoritative.
+    }
+  }
   return { status: 200, body: { ok: true } };
 }

@@ -18,7 +18,7 @@ use axum::extract::State;
 use axum::http::{header, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
-use gitacl_core::{AclStore, FacetStore, IdentityProvider, PolicyStore, TenantResolver};
+use gitacl_core::{AclStore, FacetStore, IdentityProvider, PolicyStore, Secret, TenantResolver};
 use tokio::sync::Semaphore;
 
 pub use config::{GatewayConfig, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_PUSH_BYTES};
@@ -37,6 +37,8 @@ pub struct Gateway<T, I, P, F> {
     pub http: reqwest::Client,
     /// Optional OpenTelemetry export ([`Telemetry::from_env`]); disabled by default.
     pub telemetry: Telemetry,
+    /// Secret shared with the web control plane for internal cache purge requests.
+    pub internal_api_secret: Option<Secret>,
 }
 
 /// Shared HTTP client for upstream integrations with bounded timeouts and no redirects.
@@ -64,6 +66,14 @@ where
     let probes = app.clone();
     let connection_slots = Arc::new(Semaphore::new(max));
     let limited = axum::Router::new()
+        .route(
+            "/internal/cache-purge",
+            axum::routing::post(
+                |State(app): State<Arc<App<T, I, P, F>>>, req: Request<Body>| async move {
+                    app.internal_purge(req).await
+                },
+            ),
+        )
         .fallback(
             |axum::extract::State(app): axum::extract::State<Arc<App<T, I, P, F>>>,
              req: axum::http::Request<axum::body::Body>| async move {

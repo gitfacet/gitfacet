@@ -48,7 +48,7 @@ The SaaS gateway MUST keep two caches in memory only: memberships, per `(subject
 - **THEN** the gateway log contains neither `ghs_` nor `Bearer ` followed by a token
 
 ### Requirement: Upstream token renewed after a refusal
-When josh reports an upstream refusal (401 or 403), the gateway MUST answer 502 (never 401, which would make `git` erase the person's token), remove the workspace token from its cache and request the next one with `"refresh": true`.
+When the upstream reports an access refusal (401 or 403), the gateway MUST answer 502 (never 401, which would make `git` erase the person's token), remove the workspace token from its cache and request the next one with `"refresh": true`.
 
 #### Scenario: upstream credentials changed (M11)
 - **GIVEN** the upstream credentials of repository A have changed and the gateway still has the old token in cache
@@ -119,3 +119,26 @@ The existing 45-minute token cache, five-minute expiry safety margin, membership
 - **WHEN** a member fetches the public repository
 - **THEN** the gateway fetches the mapped upstream repository
 - **AND** Git responses contain only the public repository contract
+
+### Requirement: FacetEngine cache purge
+The SaaS gateway MUST expose an authenticated `POST /internal/cache-purge` endpoint for the web
+control plane. Authentication uses HMAC-SHA256 over the method, path, timestamp, nonce and body
+digest. Timestamps MUST be checked with overflow-safe arithmetic and nonces MUST be single-use
+within the 60-second window. Tenant and repository identifiers MUST use the validated Git path
+grammar and reject traversal or symlink components.
+
+A repository purge MUST remove `main.git` and `facets.git` atomically with respect to repository
+creation and active readers. A busy disk purge is retryable, while all in-memory state is evicted
+immediately, including FacetEngine indexes, policy and ACL snapshots, gateway heads and views, and
+SaaS memberships and upstream tokens. Tenant uninstall purges every repository in the workspace.
+Missing paths are idempotent. Webhook and detach handlers MUST use bounded concurrent purges and log
+structured warnings without secrets when purge configuration is unavailable.
+
+#### Scenario: a busy reader still loses cached authorization
+- **WHEN** a signed repository purge arrives while a reader is active
+- **THEN** the gateway returns a retryable busy status, removes all matching RAM entries, and does
+  not delete the repository until a later purge runs without active readers
+
+#### Scenario: managed and BYO paths are independent
+- **WHEN** a workspace purges one managed slug or one BYO `owner/repository`
+- **THEN** only the matching `(workspace_id, repo)` membership and token state is evicted

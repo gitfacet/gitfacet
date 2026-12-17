@@ -56,6 +56,27 @@ impl FreshnessGate {
             + self.branch_fences.read().expect("fence lock").len()
     }
 
+    pub fn purge(&self, repo_key: &str, tenant: bool) {
+        let prefix = format!("{repo_key}\0");
+        self.fences.write().expect("fence lock").retain(|key| {
+            if tenant {
+                !key.repo.as_str().starts_with(&prefix)
+            } else {
+                key.repo.as_str() != repo_key
+            }
+        });
+        self.branch_fences
+            .write()
+            .expect("fence lock")
+            .retain(|(key, _), _| {
+                if tenant {
+                    !key.repo.as_str().starts_with(&prefix)
+                } else {
+                    key.repo.as_str() != repo_key
+                }
+            });
+    }
+
     pub fn check(
         &self,
         main_repo: &Path,

@@ -56,6 +56,21 @@ impl FanoutIndex {
         }
         result
     }
+
+    pub fn unregister_repo(&self, repo_key: &str, tenant: bool) {
+        let prefix = format!("{repo_key}\0");
+        let mut paths = self.paths.write().expect("fanout index lock");
+        for values in paths.values_mut() {
+            values.retain(|(repo, _, _)| {
+                if tenant {
+                    !repo.as_str().starts_with(&prefix)
+                } else {
+                    repo.as_str() != repo_key
+                }
+            });
+        }
+        paths.retain(|_, values| !values.is_empty());
+    }
 }
 
 fn id(oid: Oid) -> gix::ObjectId {

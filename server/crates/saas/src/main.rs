@@ -1,7 +1,7 @@
 //! SaaS gateway binary using the native FacetEngine.
 
 use anyhow::{bail, Result};
-use gitacl_core::{AclStore, IdentityProvider, ProtectedResourceMetadata, Verdict};
+use gitacl_core::{AclStore, IdentityProvider, ProtectedResourceMetadata, Secret, Verdict};
 use gitacl_gateway::{serve, Gateway, GatewayConfig, Telemetry};
 use gitacl_tenant_saas::ControlPlaneResolver;
 use gitfacet_engine::{sync::SyncOptions, EngineConfig, FacetEngine};
@@ -118,6 +118,7 @@ async fn main() -> Result<()> {
             },
         )
         .with_max_branches(cfg.max_branches);
+    let internal_api_secret = Some(Secret::new(tenants.config().secret.expose()));
     serve(Gateway {
         cfg,
         tenants,
@@ -126,6 +127,7 @@ async fn main() -> Result<()> {
         facets,
         http: reqwest::Client::new(),
         telemetry: Telemetry::from_env(),
+        internal_api_secret,
     })
     .await
 }

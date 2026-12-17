@@ -91,7 +91,10 @@ pub struct FacetEngine {
     flights: singleflight::Singleflight,
     fanout: fanout::FanoutIndex,
     pub(crate) repositories: Arc<std::sync::Mutex<RepositoryMap>>,
+    pending_evictions: Arc<std::sync::Mutex<RepositoryMap>>,
     registered_periods: Arc<AsyncMutex<HashMap<(FacetKey, String), FacetPeriods>>>,
+    repository_gates: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+    tenant_gates: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
 }
 
 pub(crate) type RepositoryPair = (Arc<layout::MainRepository>, Arc<layout::FacetRepository>);
@@ -105,12 +108,34 @@ impl FacetEngine {
             flights: singleflight::Singleflight::new(),
             fanout: fanout::FanoutIndex::new(),
             repositories: Arc::new(Mutex::new(HashMap::new())),
+            pending_evictions: Arc::new(Mutex::new(HashMap::new())),
             registered_periods: Arc::new(AsyncMutex::new(HashMap::new())),
+            repository_gates: Arc::new(Mutex::new(HashMap::new())),
+            tenant_gates: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     pub fn config(&self) -> &EngineConfig {
         &self.config
+    }
+
+    fn repository_gate(&self, key: &str) -> Arc<AsyncMutex<()>> {
+        let mut gates = self
+            .repository_gates
+            .lock()
+            .expect("repository gate map poisoned");
+        gates
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    fn tenant_gate(&self, tenant: &str) -> Arc<AsyncMutex<()>> {
+        let mut gates = self.tenant_gates.lock().expect("tenant gate map poisoned");
+        gates
+            .entry(tenant.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
     }
 
     async fn register_facet_periods(&self, key: &FacetKey, branch: &str, periods: &FacetPeriods) {
@@ -131,7 +156,32 @@ impl FacetEngine {
         &self,
         key: &gitacl_core::RepoKey,
     ) -> Result<(Arc<layout::MainRepository>, Arc<layout::FacetRepository>), EngineError> {
+        let tenant = key
+            .as_str()
+            .split_once('\0')
+            .map(|(tenant, _)| tenant)
+            .ok_or(EngineError::Internal)?;
+        let tenant_gate = self.tenant_gate(tenant);
+        let _tenant_gate = tenant_gate.lock().await;
         let key_string = key.as_str().to_string();
+        let gate = self.repository_gate(&key_string);
+        let _gate = gate.lock().await;
+        self.repositories_locked(key).await
+    }
+
+    async fn repositories_locked(
+        &self,
+        key: &gitacl_core::RepoKey,
+    ) -> Result<(Arc<layout::MainRepository>, Arc<layout::FacetRepository>), EngineError> {
+        let key_string = key.as_str().to_string();
+        if self
+            .pending_evictions
+            .lock()
+            .expect("pending eviction map poisoned")
+            .contains_key(&key_string)
+        {
+            return Err(EngineError::Busy);
+        }
         let cached_main = {
             let repos = self.repositories.lock().expect("repository map poisoned");
             if let Some((main, facet)) = repos.get(&key_string) {
@@ -175,30 +225,6 @@ impl FacetEngine {
             .expect("repository map poisoned")
             .insert(key_string, found.clone());
         Ok(found)
-    }
-
-    fn main_repository_only(
-        &self,
-        key: &gitacl_core::RepoKey,
-    ) -> Result<Arc<layout::MainRepository>, EngineError> {
-        let key_string = key.as_str().to_string();
-        if let Some((main, _)) = self
-            .repositories
-            .lock()
-            .expect("repository map poisoned")
-            .get(&key_string)
-            .cloned()
-        {
-            if main_repo_intact(main.path()) {
-                return Ok(main);
-            }
-        }
-        let (tenant, repo) = key.as_str().split_once('\0').ok_or(EngineError::Internal)?;
-        Ok(Arc::new(layout::MainRepository::new(
-            &self.config.cache_root,
-            tenant,
-            repo,
-        )?))
     }
 
     fn existing_repositories(
@@ -297,6 +323,167 @@ impl FacetEngine {
             sync_options,
         )
     }
+
+    fn main_repository_only(
+        &self,
+        key: &gitacl_core::RepoKey,
+    ) -> Result<Arc<layout::MainRepository>, EngineError> {
+        let key_string = key.as_str().to_string();
+        if self
+            .pending_evictions
+            .lock()
+            .expect("pending eviction map poisoned")
+            .contains_key(&key_string)
+        {
+            return Err(EngineError::Busy);
+        }
+        if let Some((main, _)) = self
+            .repositories
+            .lock()
+            .expect("repository map poisoned")
+            .get(&key_string)
+            .cloned()
+        {
+            if main_repo_intact(main.path()) {
+                return Ok(main);
+            }
+        }
+        let (tenant, repo) = key.as_str().split_once('\0').ok_or(EngineError::Internal)?;
+        Ok(Arc::new(layout::MainRepository::new(
+            &self.config.cache_root,
+            tenant,
+            repo,
+        )?))
+    }
+
+    /// Purge one repository. RAM eviction is completed even when active readers make the disk
+    /// removal retryable, so a later request cannot reuse stale authorization or view state.
+    pub async fn purge_repo(&self, tenant_id: &str, repository: &str) -> Result<(), EngineError> {
+        let tenant_gate = self.tenant_gate(tenant_id);
+        let _tenant_gate = tenant_gate.lock().await;
+        self.purge_repo_locked(tenant_id, repository).await
+    }
+
+    async fn purge_repo_locked(
+        &self,
+        tenant_id: &str,
+        repository: &str,
+    ) -> Result<(), EngineError> {
+        let key = format!("{tenant_id}\0{repository}");
+        let gate = self.repository_gate(&key);
+        let _gate = gate.lock().await;
+        let pair = self
+            .repositories
+            .lock()
+            .expect("repository map poisoned")
+            .remove(&key)
+            .or_else(|| {
+                self.pending_evictions
+                    .lock()
+                    .expect("pending eviction map poisoned")
+                    .remove(&key)
+            });
+        let disk_result = if let Some((main, facets)) = pair.clone() {
+            let _fetch = main.fetch_lock.lock().await;
+            let _push = main.push_lock.lock().await;
+            let _writer = facets.writer_lock.lock().await;
+            let _eviction = main.eviction_lock.lock().expect("eviction lock poisoned");
+            if main.active_readers() != 0 {
+                self.pending_evictions
+                    .lock()
+                    .expect("pending eviction map poisoned")
+                    .insert(key.clone(), (main.clone(), facets.clone()));
+                Err(EngineError::Busy)
+            } else {
+                layout::safe_repository_root(&self.config.cache_root, tenant_id, repository)
+                    .and_then(|root| remove_repository_tree(&root))
+            }
+        } else {
+            layout::safe_repository_root(&self.config.cache_root, tenant_id, repository)
+                .and_then(|root| remove_repository_tree(&root))
+        };
+        self.evict_memory(&key, false).await;
+        if disk_result.is_ok() {
+            self.pending_evictions
+                .lock()
+                .expect("pending eviction map poisoned")
+                .remove(&key);
+        }
+        disk_result
+    }
+
+    /// Purge all repositories belonging to one workspace and its tenant directory.
+    pub async fn purge_tenant(&self, tenant_id: &str) -> Result<(), EngineError> {
+        if !gitacl_core::valid_tenant_id(tenant_id) {
+            return Err(EngineError::Internal);
+        }
+        let tenant_gate = self.tenant_gate(tenant_id);
+        let _tenant_gate = tenant_gate.lock().await;
+        let keys = self
+            .repositories
+            .lock()
+            .expect("repository map poisoned")
+            .keys()
+            .filter(|key| key.starts_with(&format!("{tenant_id}\0")))
+            .cloned()
+            .collect::<Vec<_>>();
+        let pending_keys = self
+            .pending_evictions
+            .lock()
+            .expect("pending eviction map poisoned")
+            .keys()
+            .filter(|key| key.starts_with(&format!("{tenant_id}\0")))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut keys = keys;
+        keys.extend(pending_keys);
+        keys.sort();
+        keys.dedup();
+        let mut first_error = None;
+        for key in &keys {
+            let (_, repository) = key.split_once('\0').ok_or(EngineError::Internal)?;
+            if let Err(error) = self.purge_repo_locked(tenant_id, repository).await {
+                first_error.get_or_insert(error);
+            }
+        }
+        let remove_result = if first_error.is_some() {
+            Err(EngineError::Busy)
+        } else {
+            layout::safe_tenant_root(&self.config.cache_root, tenant_id)
+                .and_then(|root| remove_repository_tree(&root))
+        };
+        self.evict_memory(tenant_id, true).await;
+        match first_error {
+            Some(error) => Err(error),
+            None => remove_result,
+        }
+    }
+
+    async fn evict_memory(&self, value: &str, tenant: bool) {
+        let prefix = format!("{value}\0");
+        self.registered_periods.lock().await.retain(|(key, _), _| {
+            if tenant {
+                !key.repo.as_str().starts_with(&prefix)
+            } else {
+                key.repo.as_str() != value
+            }
+        });
+        self.fanout.unregister_repo(value, tenant);
+        self.gate.purge(value, tenant);
+        self.flights.purge(value, tenant).await;
+    }
+}
+
+fn remove_repository_tree(root: &std::path::Path) -> Result<(), EngineError> {
+    let metadata = match std::fs::symlink_metadata(root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(EngineError::Internal),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(EngineError::Internal);
+    }
+    std::fs::remove_dir_all(root).map_err(|_| EngineError::Internal)
 }
 
 impl gitacl_core::FacetStore for FacetEngine {
@@ -325,7 +512,16 @@ impl gitacl_core::FacetStore for FacetEngine {
         let this = self.clone();
         let repo = repo.clone();
         async move {
-            let (_, facets) = this.repositories(&repo).await?;
+            let tenant = repo
+                .as_str()
+                .split_once('\0')
+                .map(|(tenant, _)| tenant)
+                .ok_or(EngineError::Internal)?;
+            let tenant_gate = this.tenant_gate(tenant);
+            let _tenant_gate = tenant_gate.lock().await;
+            let gate = this.repository_gate(repo.as_str());
+            let _gate = gate.lock().await;
+            let (_, facets) = this.repositories_locked(&repo).await?;
             Ok(Arc::new(facets.reader_guard()) as Arc<dyn Send + Sync>)
         }
     }
@@ -475,10 +671,12 @@ impl gitacl_core::FacetStore for FacetEngine {
             let old_head = None;
             let config = this.config.clone();
             let index = this.fanout.clone();
-            let main = {
-                let first = request.targets.first().ok_or(EngineError::Unavailable)?;
-                this.main_repository_only(&first.key.repo)?
-            };
+            let mut _readers = Vec::with_capacity(request.targets.len());
+            for target in &request.targets {
+                _readers.push(self.acquire_reader_guard(&target.key.repo).await?);
+            }
+            let first = request.targets.first().ok_or(EngineError::Unavailable)?;
+            let main = this.main_repository_only(&first.key.repo)?;
             let registered = this.registered_periods.clone();
             let gate = this.gate.clone();
             let upstream_head = request.upstream_head;
@@ -669,5 +867,25 @@ impl gitacl_core::FacetStore for FacetEngine {
                 this.gate.fenced_facets(),
             ))
         }
+    }
+
+    fn purge_repo(
+        &self,
+        tenant_id: &str,
+        repository: &str,
+    ) -> impl std::future::Future<Output = Result<(), EngineError>> + Send {
+        let this = self.clone();
+        let tenant_id = tenant_id.to_string();
+        let repository = repository.to_string();
+        async move { this.purge_repo(&tenant_id, &repository).await }
+    }
+
+    fn purge_tenant(
+        &self,
+        tenant_id: &str,
+    ) -> impl std::future::Future<Output = Result<(), EngineError>> + Send {
+        let this = self.clone();
+        let tenant_id = tenant_id.to_string();
+        async move { this.purge_tenant(&tenant_id).await }
     }
 }

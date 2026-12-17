@@ -961,6 +961,107 @@ impl TenantResolver for ControlPlaneResolver {
         );
     }
 
+    async fn purge_repo(&self, tenant_id: &str, repository: &str) -> Result<(), String> {
+        if !valid_tenant_id(tenant_id) || RepoPath::parse(repository).is_none() {
+            return Err("invalid purge repository".into());
+        }
+        let mut caches = self
+            .caches
+            .lock()
+            .map_err(|_| "tenant cache lock poisoned".to_string())?;
+        let requested = repository.to_ascii_lowercase();
+        let mut target_keys = caches
+            .last_upstream
+            .iter()
+            .filter(|(target, upstream)| {
+                *target == &requested
+                    || target.ends_with(&format!("/gh/{requested}"))
+                    || *upstream == &requested
+            })
+            .map(|(target, _)| target.clone())
+            .collect::<HashSet<_>>();
+        target_keys.insert(requested.clone());
+        let upstreams = caches
+            .last_upstream
+            .iter()
+            .filter(|(target, upstream)| target_keys.contains(*target) || *upstream == &requested)
+            .map(|(_, upstream)| upstream.clone())
+            .collect::<HashSet<_>>();
+        caches.tokens.retain(|(workspace, repo), _| {
+            workspace != tenant_id || (repo != &requested && !upstreams.contains(repo))
+        });
+        caches.memberships.retain(|(_, target), membership| {
+            let target_matches =
+                target_keys.contains(target) || target.ends_with(&format!("/gh/{requested}"));
+            let workspace_matches = membership
+                .grant
+                .as_ref()
+                .is_some_and(|(workspace, _, _)| workspace == tenant_id);
+            let grant_matches =
+                membership
+                    .grant
+                    .as_ref()
+                    .is_some_and(|(workspace, upstream, _branch)| {
+                        workspace == tenant_id
+                            && (upstream == &requested || upstreams.contains(upstream))
+                    });
+            !(grant_matches
+                || (target_matches && (workspace_matches || membership.grant.is_none())))
+        });
+        caches
+            .last_upstream
+            .retain(|target, upstream| !target_keys.contains(target) && upstream != &requested);
+        caches
+            .refresh
+            .retain(|key| key != &requested && !upstreams.contains(key));
+        drop(caches);
+        self.inflight
+            .lock()
+            .map_err(|_| "tenant inflight lock poisoned".to_string())?
+            .retain(|(subject, target), _| {
+                let _ = subject;
+                !target_keys.contains(target)
+                    && !target.ends_with(&format!("/gh/{requested}"))
+                    && target != &requested
+            });
+        Ok(())
+    }
+
+    async fn purge_tenant(&self, tenant_id: &str) -> Result<(), String> {
+        if !valid_tenant_id(tenant_id) {
+            return Err("invalid purge workspace".into());
+        }
+        let mut caches = self
+            .caches
+            .lock()
+            .map_err(|_| "tenant cache lock poisoned".to_string())?;
+        caches
+            .tokens
+            .retain(|(workspace, _), _| workspace != tenant_id);
+        caches.memberships.retain(|(_, target), membership| {
+            !target.starts_with(&format!("{tenant_id}/"))
+                && membership
+                    .grant
+                    .as_ref()
+                    .is_none_or(|(workspace, _, _)| workspace != tenant_id)
+        });
+        let removed = caches
+            .last_upstream
+            .keys()
+            .filter(|target| target.starts_with(&format!("{tenant_id}/")))
+            .cloned()
+            .collect::<HashSet<_>>();
+        caches
+            .last_upstream
+            .retain(|target, _| !removed.contains(target));
+        drop(caches);
+        self.inflight
+            .lock()
+            .map_err(|_| "tenant inflight lock poisoned".to_string())?
+            .retain(|(_, target), _| !removed.contains(target));
+        Ok(())
+    }
+
     async fn probe(&self) -> Result<Option<Resolution>, TenantError> {
         let url = format!("{}/api/health", self.cfg.control_url);
         match self.http.get(&url).send().await {
