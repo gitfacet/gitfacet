@@ -45,9 +45,9 @@ locals {
     # web over Railway's private network: plain http (the gateway accepts it for a
     # .railway.internal host) on web's own port. web listens on :: (HOSTNAME above), so it
     # answers over both IPv6 and IPv4.
-    GITFACET_CONTROL_URL  = "http://web.railway.internal:3000"
-    GITACL_CACHE_DIR    = "/cache"
-    GITACL_UPSTREAM_URL = "https://github.com"
+    GITFACET_CONTROL_URL = "http://web.railway.internal:3000"
+    GITACL_CACHE_DIR     = "/cache"
+    GITACL_UPSTREAM_URL  = "https://github.com"
     # Read by Railway, not by the image: start as root so dist/saas/entrypoint.sh can hand the
     # volume (mounted as root) to user git before dropping privileges.
     RAILWAY_RUN_UID                = "0"
