@@ -136,6 +136,17 @@ variable "gateway_cache_volume_name" {
   }
 }
 
+variable "legacy_josh_cache_volume_name" {
+  description = "Transitional legacy josh_cache volume name kept during the two-step unmount cutover to gateway_cache; empty disables the resource."
+  type        = string
+  default     = ""
+  nullable    = false
+  validation {
+    condition     = var.legacy_josh_cache_volume_name == "" || (can(regex("^[a-z0-9][a-z0-9-]{0,62}$", var.legacy_josh_cache_volume_name)) && var.legacy_josh_cache_volume_name != "postgres-volume")
+    error_message = "legacy_josh_cache_volume_name must be empty or a valid lowercase Railway volume name (not postgres-volume)."
+  }
+}
+
 variable "gateway_memory_bytes" {
   description = "Memory limit of the gateway container, in bytes; null keeps Railway's plan limit."
   type        = number

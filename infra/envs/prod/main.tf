@@ -77,6 +77,7 @@ module "railway" {
   otel_exporter_otlp_headers     = var.otel_exporter_otlp_headers
   otel_traces_sampler_arg        = var.otel_traces_sampler_arg
   otel_exporter_otlp_compression = var.otel_exporter_otlp_compression
+  legacy_josh_cache_volume_name  = "josh-cache"
   gateway_variables = {
     IDENTITY_PROVIDER  = "oidc"
     OIDC_ISSUER        = local.oidc_issuer
