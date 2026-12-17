@@ -713,7 +713,8 @@
   font-weight: var(--weight-medium);
   text-decoration: none;
 }
-.gf-brand .gf-mobile-menu-panel a[aria-current="page"] { color: var(--color-git); }
+/* Current page: light text (orange on ink fails contrast) with a Git-orange underline. */
+.gf-brand .gf-mobile-menu-panel a[aria-current="page"] { text-decoration: underline; text-decoration-color: var(--color-git); text-decoration-thickness: 2px; text-underline-offset: 6px; }
 .gf-mobile-menu-actions { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); padding-top: var(--space-5); }
 .gf-mobile-menu-panel { padding-bottom: var(--space-3); }
 @media (max-width: 47.99rem) { .gf-mobile-menu-panel { padding-bottom: var(--space-6); } }
@@ -1105,5 +1106,5 @@
   .gf-pricing { min-width: 30rem; }
   .gf-pricing .gf-pricing-label { width: 8.5rem; }
   /* A group heading spans every column: its text sticks instead, so it stays in view while scrolling. */
-  .gf-pricing .gf-pricing-group th > span { position: sticky; left: var(--space-3); }
+  .gf-pricing .gf-pricing-group th > span { display: inline-block; position: sticky; left: var(--space-3); }
 }
