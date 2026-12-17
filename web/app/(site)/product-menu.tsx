@@ -5,6 +5,38 @@ import { usePathname } from "next/navigation";
 import { useEffect, useRef } from "react";
 import type { NavPage } from "./product-pages";
 
+/**
+ * Closes a <details> menu after navigating to another page, on a click outside it, and on Escape
+ * (focus goes back to its toggle).
+ */
+function useDismissable(ref: React.RefObject<HTMLDetailsElement | null>) {
+  const pathname = usePathname();
+
+  useEffect(() => {
+    ref.current?.removeAttribute("open");
+  }, [ref, pathname]);
+
+  useEffect(() => {
+    function onPointerDown(e: PointerEvent) {
+      const el = ref.current;
+      if (el?.open && !el.contains(e.target as Node)) el.removeAttribute("open");
+    }
+    function onKeyDown(e: KeyboardEvent) {
+      const el = ref.current;
+      if (e.key === "Escape" && el?.open) {
+        el.removeAttribute("open");
+        el.querySelector("summary")?.focus();
+      }
+    }
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [ref]);
+}
+
 /** How long the pointer may leave the menu before it closes, so it can cross the gap to the panel. */
 const HOVER_CLOSE_DELAY_MS = 150;
 
@@ -42,32 +74,7 @@ export function NavMenu({ label, pages }: { label: string; pages: readonly NavPa
   }
 
   useEffect(() => () => clearTimeout(closeTimer.current), []);
-
-  // Close after navigating to another page.
-  useEffect(() => {
-    ref.current?.removeAttribute("open");
-  }, [pathname]);
-
-  // Close on a click outside the menu, or on Escape (focus goes back to the toggle).
-  useEffect(() => {
-    function onPointerDown(e: PointerEvent) {
-      const el = ref.current;
-      if (el?.open && !el.contains(e.target as Node)) el.removeAttribute("open");
-    }
-    function onKeyDown(e: KeyboardEvent) {
-      const el = ref.current;
-      if (e.key === "Escape" && el?.open) {
-        el.removeAttribute("open");
-        el.querySelector("summary")?.focus();
-      }
-    }
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, []);
+  useDismissable(ref);
 
   const active = pages.some((p) => p.href === pathname);
 
@@ -95,6 +102,77 @@ export function NavMenu({ label, pages }: { label: string; pages: readonly NavPa
           </li>
         ))}
       </ul>
+    </details>
+  );
+}
+
+type MobileMenuLink = { href: string; title: string; external?: boolean };
+
+/**
+ * Header menu for phones and tablets (below 62rem), where the full nav does not fit: one toggle that
+ * opens every section of the site and the account buttons. A <details> element, so it also opens
+ * without JavaScript.
+ */
+export function MobileMenu({
+  groups,
+  links,
+}: {
+  groups: readonly { label: string; pages: readonly NavPage[] }[];
+  links: readonly MobileMenuLink[];
+}) {
+  const ref = useRef<HTMLDetailsElement>(null);
+  const pathname = usePathname();
+  useDismissable(ref);
+
+  return (
+    <details className="gf-mobile-menu" ref={ref}>
+      <summary aria-label="Menu">
+        <svg className="gf-mobile-menu-open" viewBox="0 0 20 20" aria-hidden focusable="false">
+          <path d="M3 6h14M3 10h14M3 14h14" fill="none" stroke="currentColor" strokeWidth="1.5" />
+        </svg>
+        <svg className="gf-mobile-menu-close" viewBox="0 0 20 20" aria-hidden focusable="false">
+          <path d="M5 5l10 10M15 5L5 15" fill="none" stroke="currentColor" strokeWidth="1.5" />
+        </svg>
+      </summary>
+      <nav className="gf-mobile-menu-panel" aria-label="Main">
+        {groups.map((g) => (
+          <div key={g.label} className="gf-mobile-menu-group">
+            <p className="gf-label">{g.label}</p>
+            <ul>
+              {g.pages.map((p) => (
+                <li key={p.href}>
+                  <Link href={p.href} aria-current={pathname === p.href ? "page" : undefined}>
+                    {p.title}
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))}
+        <ul className="gf-mobile-menu-group">
+          {links.map((l) => (
+            <li key={l.href}>
+              {l.external ? (
+                <a href={l.href} rel="noopener">
+                  {l.title}
+                </a>
+              ) : (
+                <Link href={l.href} aria-current={pathname === l.href ? "page" : undefined}>
+                  {l.title}
+                </Link>
+              )}
+            </li>
+          ))}
+        </ul>
+        <div className="gf-mobile-menu-actions">
+          <Link className="gf-header-button" href="/sign-in">
+            Sign in
+          </Link>
+          <Link className="gf-header-button gf-header-button-primary" href="/request-access">
+            Create a workspace
+          </Link>
+        </div>
+      </nav>
     </details>
   );
 }
