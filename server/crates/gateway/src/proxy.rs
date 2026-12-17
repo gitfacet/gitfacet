@@ -420,45 +420,6 @@ impl Drop for StagingDir {
     }
 }
 
-#[cfg(unix)]
-fn kill_child_process_group(pid: u32) {
-    if pid > 0 && pid <= i32::MAX as u32 {
-        // SAFETY: the range check prevents the special process-group targets 0 and -1.
-        unsafe {
-            let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_child_process_group(_pid: u32) {}
-
-struct ProcessGroupGuard(Option<u32>);
-
-impl ProcessGroupGuard {
-    fn new(pid: Option<u32>) -> Self {
-        Self(pid)
-    }
-
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-
-    fn kill(&mut self) {
-        if let Some(pid) = self.0 {
-            kill_child_process_group(pid);
-        }
-    }
-}
-
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        if let Some(pid) = self.0.take() {
-            kill_child_process_group(pid);
-        }
-    }
-}
-
 /// Supervises the upload-pack process and owns all resources that must outlive the response
 /// stream. A disconnected client signals cancellation, while the lifetime bound covers a
 /// response that is never polled again.
@@ -474,7 +435,7 @@ async fn supervise_upload(
     idle_timeout: Duration,
     max_lifetime: Duration,
 ) {
-    let mut process_group = ProcessGroupGuard::new(child.id());
+    let mut process_group = gitcmd::ProcessGroupGuard::new(child.id());
     let mut idle_deadline = Box::pin(tokio::time::sleep(idle_timeout));
     let mut max_deadline = Box::pin(tokio::time::sleep(max_lifetime));
     loop {
@@ -2106,8 +2067,6 @@ where
             "uploadpack.hideRefs=!^refs/namespaces/facets/refs/namespaces/{filter_hash}/refs/heads/"
         );
         let mut command = gitcmd::git_command(&repo, None);
-        #[cfg(unix)]
-        command.process_group(0);
         command
             .args([
                 "-c",
@@ -2510,8 +2469,6 @@ where
                 return Err(StageError::TooLarge);
             }
             let mut command = gitcmd::git_command(&dir, None);
-            #[cfg(unix)]
-            command.process_group(0);
             command
                 .args([
                     "-c",

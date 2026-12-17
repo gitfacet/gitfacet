@@ -1,5 +1,6 @@
 //! Bounded request-time synchronization of main.git.
 use crate::{layout::MainRepository, EngineError};
+use gitacl_core::gitcmd::ProcessGroupGuard;
 use gitacl_core::{MainSync, Oid};
 use std::collections::BTreeMap;
 use std::process::{Output, Stdio};
@@ -9,51 +10,6 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command as TokioCommand;
 
 const MAX_LS_REFS_BYTES: usize = 2 * 1024 * 1024;
-
-#[cfg(unix)]
-unsafe extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
-}
-
-#[cfg(unix)]
-fn kill_child_process_group(pid: u32) {
-    const SIGKILL: i32 = 9;
-    if pid > 0 && pid <= i32::MAX as u32 {
-        // SAFETY: the range check prevents the special process-group targets 0 and -1.
-        unsafe {
-            let _ = kill(-(pid as i32), SIGKILL);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_child_process_group(_pid: u32) {}
-
-struct ProcessGroupGuard(Option<u32>);
-
-impl ProcessGroupGuard {
-    fn new(pid: Option<u32>) -> Self {
-        Self(pid)
-    }
-
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-
-    fn kill(&mut self) {
-        if let Some(pid) = self.0 {
-            kill_child_process_group(pid);
-        }
-    }
-}
-
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        if let Some(pid) = self.0.take() {
-            kill_child_process_group(pid);
-        }
-    }
-}
 
 #[derive(Clone)]
 pub struct SyncOptions {
@@ -124,34 +80,49 @@ async fn run_bounded(mut cmd: TokioCommand, timeout: Duration) -> Result<Output,
         let mut bytes = Vec::new();
         stderr.read_to_end(&mut bytes).await.map(|_| bytes)
     });
-    let status = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(status) => {
-            let status = status.map_err(|_| EngineError::Internal)?;
-            process_group.disarm();
-            status
-        }
+    let stdout_abort = stdout_task.abort_handle();
+    let stderr_abort = stderr_task.abort_handle();
+    let wait_all = async {
+        let status = child.wait().await.map_err(|_| EngineError::Internal)?;
+        let stdout = stdout_task
+            .await
+            .map_err(|_| EngineError::Internal)?
+            .map_err(|_| EngineError::Internal)?;
+        let stderr = stderr_task
+            .await
+            .map_err(|_| EngineError::Internal)?
+            .map_err(|_| EngineError::Internal)?;
+        Ok::<Output, EngineError>(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    };
+    let output = match tokio::time::timeout(timeout, wait_all).await {
+        Ok(res) => match res {
+            Ok(out) => {
+                process_group.disarm();
+                out
+            }
+            Err(err) => {
+                process_group.kill();
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                process_group.disarm();
+                stdout_abort.abort();
+                stderr_abort.abort();
+                return Err(err);
+            }
+        },
         Err(_) => {
             process_group.kill();
             let _ = child.start_kill();
             let _ = child.wait().await;
             process_group.disarm();
-            let _ = stdout_task.await;
-            let _ = stderr_task.await;
+            stdout_abort.abort();
+            stderr_abort.abort();
             return Err(EngineError::Unavailable);
         }
-    };
-    let stdout = stdout_task
-        .await
-        .map_err(|_| EngineError::Internal)?
-        .map_err(|_| EngineError::Internal)?;
-    let stderr = stderr_task
-        .await
-        .map_err(|_| EngineError::Internal)?
-        .map_err(|_| EngineError::Internal)?;
-    let output = Output {
-        status,
-        stdout,
-        stderr,
     };
     if output.status.success() {
         return Ok(output);
@@ -643,5 +614,61 @@ mod tests {
             ls_refs_v2_body("trunk"),
             "0014command=ls-refs\n00010020ref-prefix refs/heads/trunk\n0000"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_bounded_timeout_kills_orphaned_descendant_holding_stdout() {
+        fn process_gone(pid: u32) -> bool {
+            if pid == 0 {
+                return true;
+            }
+            let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+            if result == 0 {
+                return false;
+            }
+            let errno = unsafe {
+                #[cfg(target_os = "macos")]
+                {
+                    *libc::__error()
+                }
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                {
+                    *libc::__errno_location()
+                }
+            };
+            errno == libc::ESRCH
+        }
+
+        let marker = std::env::temp_dir().join(format!(
+            "sync-orphan-stdout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let script = format!(
+            "sleep 300 & descendant=$!; printf '%s\\n' $descendant > '{}'; exit 0",
+            marker.display()
+        );
+        let mut cmd = TokioCommand::new("sh");
+        cmd.args(["-c", &script]);
+        assert!(matches!(
+            run_bounded(cmd, Duration::from_secs(1)).await,
+            Err(EngineError::Unavailable)
+        ));
+
+        let contents = std::fs::read_to_string(&marker).expect("shell recorded descendant pid");
+        let descendant_pid: u32 = contents.trim().parse().expect("valid descendant pid");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && !process_gone(descendant_pid) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            process_gone(descendant_pid),
+            "orphaned stdout holder {descendant_pid} survived timeout"
+        );
+        let _ = std::fs::remove_file(marker);
     }
 }

@@ -915,6 +915,7 @@ dependencies = [
  "gitacl-core",
  "gix",
  "hex",
+ "libc",
  "rand 0.8.8",
  "rand_chacha 0.3.1",
  "reqwest",
