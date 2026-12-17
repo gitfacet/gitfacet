@@ -73,6 +73,7 @@ SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/facet-live.XXXXXX")"
 
 # Git is independent from host configuration and all clients use the same deterministic defaults.
 export GIT_CONFIG_NOSYSTEM=1
+export GIT_TERMINAL_PROMPT=0
 export GIT_CONFIG_GLOBAL="$SCRATCH/gitconfig"
 cat >"$GIT_CONFIG_GLOBAL" <<'GITCONFIG'
 [init]
@@ -538,14 +539,31 @@ YAML
   revoke_sha="$(git -C "$ADMIN" rev-parse HEAD)"
   facet_run bob -C "$bob_dir" fetch -q origin main || { fail "G5 bob refresh after revoke"; return 1; }
   facet_run bob -C "$bob_dir" reset --hard -q origin/main || { fail "G5 bob checkout after revoke"; return 1; }
-  assert_hidden_absent "$bob_dir" || return 1
+  [ ! -e "$bob_dir/direction" ] && [ ! -e "$bob_dir/rh" ] || { fail "G5 bob working tree still shows direction/ or rh/"; return 1; }
+  if git -C "$bob_dir" log --all --name-only --format= | grep -Eq '^(direction|rh)/'; then
+    fail "G5 bob refreshed history still references direction/ or rh/"
+    return 1
+  fi
   objects="$(git -C "$bob_dir" rev-list --objects --all)"
   for oid in $grant_oids; do
     if grep -q "^$oid" <<<"$objects"; then
       fail "G5 revoked object remains reachable: $oid"
       return 1
     fi
-    if facet_run bob -C "$bob_dir" fetch -q origin "$oid"; then
+  done
+  fresh_clone bob g5-revoke || return 1
+  assert_hidden_absent "$CLONE" || return 1
+  objects="$(git -C "$CLONE" rev-list --objects --all)"
+  for oid in $grant_oids; do
+    if grep -q "^$oid" <<<"$objects"; then
+      fail "G5 fresh clone reaches revoked object: $oid"
+      return 1
+    fi
+    if GIT_NO_LAZY_FETCH=1 git -C "$CLONE" cat-file -e "$oid" 2>/dev/null; then
+      fail "G5 fresh clone contains revoked object: $oid"
+      return 1
+    fi
+    if facet_run bob -C "$CLONE" fetch -q origin "$oid"; then
       fail "G5 direct revoked object fetch accepted: $oid"
       return 1
     fi
