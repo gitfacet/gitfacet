@@ -3,7 +3,7 @@
 import { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Bot, ChevronDown, GitCommitHorizontal, KeyRound, Plus } from "lucide-react";
+import { Bot, ChevronDown, GitCommitHorizontal, KeyRound, Plus, Unlink } from "lucide-react";
 import { ReviewCommit, type Commit } from "@/components/commit-dialog";
 import { displayName, PrincipalAvatar, ROLE_PLAIN, RoleSelect } from "@/components/access";
 import { Button } from "@/components/ui/button";
@@ -11,6 +11,7 @@ import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/compone
 import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger } from "@/components/ui/select";
 import type { Role } from "@/lib/acl";
 import type { FolderAccess } from "@/lib/folder-access";
+import { changeInherited, detach, hasNoEffect, inheritedRole, setGrant, startingRole } from "@/lib/access-draft";
 
 type Editable = Extract<FolderAccess, { kind: "edit" }>;
 type Draft = Pick<Editable, "inherit" | "grants">;
@@ -170,13 +171,27 @@ function Principal({ principal, service }: { principal: string; service: boolean
   return <PrincipalAvatar principal={principal} className="size-6 text-[11px] [&_svg]:size-3.5" />;
 }
 
+type Restriction = { title: string; next: Draft };
+
+function Section({ children, action }: { children: React.ReactNode; action?: React.ReactNode }) {
+  return (
+    <div className="flex items-center justify-between gap-2 px-2 pt-2.5 pb-1 text-xs font-medium text-muted-foreground">
+      <span className="min-w-0 truncate">{children}</span>
+      {action}
+    </div>
+  );
+}
+
 function Rules({ access, draft, repoName, onChange }: { access: Editable; draft: Draft; repoName: string; onChange: (next: Draft) => void }) {
+  const [restriction, setRestriction] = useState<Restriction | null>(null);
   const isService = (p: string) => access.services.includes(p);
-  const setRole = (principal: string, role: Role | null) =>
-    onChange({
-      ...draft,
-      grants: role === null ? draft.grants.filter((g) => g.principal !== principal) : draft.grants.map((g) => (g.principal === principal ? { ...g, role } : g)),
-    });
+  const here = access.dir ? `${access.dir}/` : repoName;
+  const parent = (() => {
+    const i = access.dir.lastIndexOf("/");
+    return i < 0 ? repoName : `${access.dir.slice(0, i)}/`;
+  })();
+  const inheriting = draft.inherit && access.dir !== "";
+  const inherited = inheriting ? access.inherited : [];
   const missing = [
     { label: "Groups", principals: access.groups },
     { label: "People", principals: access.people },
@@ -185,13 +200,44 @@ function Rules({ access, draft, repoName, onChange }: { access: Editable; draft:
     .map((s) => ({ ...s, principals: s.principals.filter((p) => !draft.grants.some((g) => g.principal === p)) }))
     .filter((s) => s.principals.length > 0);
 
+  const lost = access.hiddenParents ? " Access given by parent folders you can't read isn't copied: the people it covers lose access here." : "";
+  const detachText = `${here} will stop following ${parent}: everyone who has access through it is copied here, so nobody loses access now, but later changes above won't apply here.${lost}`;
+
+  function onInherited(principal: string, role: Role | null) {
+    const { restricts, next } = changeInherited(draft, access.inherited, principal, role);
+    if (!restricts) return onChange(next);
+    setRestriction({ title: role ? `Lower ${displayName(principal)} to ${ROLE_PLAIN[role].label} here?` : `Remove ${displayName(principal)} here?`, next });
+  }
+
+  if (restriction)
+    return (
+      <div role="alertdialog" aria-label={restriction.title} className="m-1 space-y-2 rounded-lg bg-amber-500/10 p-3 text-sm">
+        <p className="font-medium">{restriction.title}</p>
+        <p className="text-xs text-muted-foreground">Access given by parent folders can only be narrowed by detaching this folder from them. {detachText}</p>
+        <div className="flex justify-end gap-2 pt-1">
+          <Button variant="ghost" size="sm" onClick={() => setRestriction(null)}>
+            Cancel
+          </Button>
+          <Button
+            size="sm"
+            onClick={() => {
+              onChange(restriction.next);
+              setRestriction(null);
+            }}
+          >
+            Detach and continue
+          </Button>
+        </div>
+      </div>
+    );
+
   return (
     <>
       {missing.length > 0 && (
         <Select
           items={missing.flatMap((s) => s.principals.map((p) => ({ value: p, label: displayName(p) })))}
           value={null}
-          onValueChange={(v) => v && onChange({ ...draft, grants: [...draft.grants, { principal: String(v), role: "read" }] })}
+          onValueChange={(v) => v && onChange(setGrant(draft, String(v), startingRole(draft, access.inherited, String(v), isService(String(v)))))}
         >
           <SelectTrigger size="sm" className="mb-1 w-full text-muted-foreground">
             <span className="flex items-center gap-2">
@@ -213,44 +259,80 @@ function Rules({ access, draft, repoName, onChange }: { access: Editable; draft:
           </SelectContent>
         </Select>
       )}
-      <div className="max-h-[min(20rem,50dvh)] overflow-y-auto">
-        <ul>
-          {draft.grants.map((g) => (
-            <li key={g.principal} className="flex items-center gap-2 rounded-md py-1 pl-2 hover:bg-muted/40">
-              <Principal principal={g.principal} service={isService(g.principal)} />
-              <span className="min-w-0 flex-1 truncate font-medium">{displayName(g.principal)}</span>
-              <RoleSelect role={g.role} onChange={(role) => setRole(g.principal, role)} service={isService(g.principal)} label={`Access of ${displayName(g.principal)}`} />
-            </li>
-          ))}
-          {draft.grants.length === 0 && <li className="px-2 py-1.5 text-muted-foreground">No one is added on this folder itself.</li>}
-        </ul>
-        {draft.inherit && access.inherited.length > 0 && (
+      <div className="max-h-[min(22rem,55dvh)] overflow-y-auto">
+        {access.dir !== "" && !draft.inherit && (
+          <div className="mx-1 mt-1 flex items-start gap-2 rounded-lg bg-muted/70 px-2.5 py-2 text-xs text-muted-foreground">
+            <Unlink className="mt-0.5 size-3.5 shrink-0" />
+            <p className="flex-1">
+              <span className="font-medium text-foreground">Detached from parent folders.</span> Only the people below have access to {here}; changes to {parent} don&apos;t
+              apply here.
+            </p>
+            <button type="button" onClick={() => onChange({ ...draft, inherit: true })} className="shrink-0 font-medium text-foreground underline-offset-4 hover:underline">
+              Inherit again
+            </button>
+          </div>
+        )}
+
+        {inheriting && (
           <>
-            <p className="px-2 pt-2 pb-1 text-xs text-muted-foreground">From parent folders</p>
+            <Section
+              action={
+                <button
+                  type="button"
+                  onClick={() => setRestriction({ title: `Detach ${here} from parent folders?`, next: detach(draft, access.inherited) })}
+                  className="shrink-0 font-normal hover:text-foreground hover:underline"
+                >
+                  Detach
+                </button>
+              }
+            >
+              Inherited from {parent}
+            </Section>
             <ul>
-              {access.inherited.map((g) => (
-                <li key={g.principal} className="flex items-center gap-2 py-1 pr-2.5 pl-2 text-muted-foreground">
+              {inherited.map((g) => (
+                <li key={g.principal} className="flex items-center gap-2 rounded-md py-1 pl-2 hover:bg-muted/40">
                   <Principal principal={g.principal} service={isService(g.principal)} />
                   <span className="min-w-0 flex-1 truncate">
-                    {displayName(g.principal)} <span className="text-xs">· {g.from ? `${g.from}/` : repoName}</span>
+                    {displayName(g.principal)} <span className="text-xs text-muted-foreground">· {g.from ? `${g.from}/` : repoName}</span>
                   </span>
-                  <span className="shrink-0">{ROLE_PLAIN[g.role].label}</span>
+                  <RoleSelect role={g.role} onChange={(role) => onInherited(g.principal, role)} service={isService(g.principal)} label={`Inherited access of ${displayName(g.principal)}`} />
                 </li>
               ))}
+              {inherited.length === 0 && <li className="px-2 py-1 text-muted-foreground">Nobody you can see.</li>}
             </ul>
+            {access.hiddenParents && <p className="px-2 py-1 text-xs text-muted-foreground">More people have access through parent folders you can&apos;t read.</p>}
           </>
         )}
-        {draft.inherit && access.hiddenParents && (
-          <p className="px-2 py-1.5 text-xs text-muted-foreground">More people have access through parent folders you can&apos;t read.</p>
-        )}
+
+        <Section>{inheriting ? `Added on ${here}` : `Access to ${here}`}</Section>
+        <ul>
+          {draft.grants.map((g) => {
+            const from = inheritedRole(draft, access.inherited, g.principal);
+            return (
+              <li key={g.principal} className="flex items-center gap-2 rounded-md py-1 pl-2 hover:bg-muted/40">
+                <Principal principal={g.principal} service={isService(g.principal)} />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate font-medium">{displayName(g.principal)}</span>
+                  {from && (
+                    <span className="block truncate text-xs text-muted-foreground">
+                      {hasNoEffect(draft, access.inherited, g) ? `No effect: already ${ROLE_PLAIN[from].label} from ${parent}` : `Raised from ${ROLE_PLAIN[from].label}`}
+                    </span>
+                  )}
+                </span>
+                <RoleSelect role={g.role} onChange={(role) => onChange(setGrant(draft, g.principal, role))} service={isService(g.principal)} label={`Access of ${displayName(g.principal)}`} />
+              </li>
+            );
+          })}
+          {draft.grants.length === 0 && (
+            <li className="px-2 py-1 text-muted-foreground">
+              {inheriting ? `Nothing added: ${here} has the same access as ${parent}.` : access.dir === "" ? "No one has access yet." : "No one has access: add someone with Full access."}
+            </li>
+          )}
+        </ul>
       </div>
-      {access.dir !== "" && (
-        <label className="mt-1 flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-muted-foreground hover:bg-muted/40">
-          <input type="checkbox" className="size-4 accent-foreground" checked={draft.inherit} onChange={(e) => onChange({ ...draft, inherit: e.target.checked })} />
-          Inherit access from parent folders
-        </label>
-      )}
-      <p className="px-2 py-1 text-xs text-muted-foreground">Repository admins are the people with Full access to the root folder.</p>
+      <p className="px-2 pt-2 pb-1 text-xs text-muted-foreground">
+        {inheriting ? "Access adds up: a folder can give more than its parents, not less. " : ""}Repository admins are the people with Full access to the root folder.
+      </p>
     </>
   );
 }
