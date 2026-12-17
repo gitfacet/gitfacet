@@ -59,7 +59,7 @@ const groups = (currency: Currency): Group[] => [
     title: "Identity & security",
     rows: [
       { label: "Sign in with Google", cells: { free: true, plus: true, business: true } },
-      { label: "Sign in with your Git host", cells: { free: true, plus: true, business: true } },
+      { label: "Sign in with email", cells: { free: true, plus: true, business: true } },
       { label: "SAML SSO", cells: { free: false, plus: false, business: true } },
       { label: "Enforce SSO only", cells: { free: false, plus: false, business: true } },
       { label: "Max token lifetime policy", cells: { free: false, plus: false, business: true } },
@@ -179,7 +179,7 @@ export default async function PricingPage() {
 
       <ClosingCta
         title="Start with three people and an agent."
-        text="Request access, connect a repository and write your first .permissions file in minutes."
+        text="Request access, create your workspace and write your first .permissions file in minutes."
       />
     </>
   );

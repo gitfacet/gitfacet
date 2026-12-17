@@ -26,7 +26,7 @@ const gitClients = ["git", "VS Code", "JetBrains IDEs", "Claude Code", "Codex", 
 /** "Just a Git server" terminal: an ordinary remote, the usual commands. */
 const remoteSession: TerminalLine[] = [
   { kind: "cmd", text: "git remote -v" },
-  { kind: "out", text: "origin  https://git.gitfacet.com/acme/gh/acme-inc/company.git" },
+  { kind: "out", text: "origin  https://git.gitfacet.com/acme/company.git" },
   { kind: "cmd", text: "git pull && git push" },
   { kind: "comment", text: "# Same commands, same tools. Permissions apply on the server." },
 ];
@@ -60,8 +60,8 @@ const permissionsAsCode = ["Checked before a commit reaches main", "Versioned in
 const steps = [
   {
     n: "01",
-    title: "Connect your Git host",
-    text: "Connect your Git host account. Each repository you pick gets a replica in your workspace.",
+    title: "Create your workspace",
+    text: "Your workspace comes with its own private Git repository, hosted by GitFacet. Clone it and push your files.",
   },
   {
     n: "02",
@@ -155,8 +155,8 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
               editor, your agents and your CI keep working as they are. Only what each of them receives changes.
             </p>
             <p className="gf-lead">
-              Your repo, your code. It stays a standard Git repository on your Git host: export your code to GitHub,
-              GitLab or any other Git server whenever you want.
+              Your repo, your code. It is a standard Git repository: export your code to GitHub, GitLab or any other
+              Git server whenever you want, with a plain git clone and push.
             </p>
             <p className="gf-note">
               Sign in once with <code>gfct</code>, which sets up git&apos;s credentials. After that, it is plain git: no

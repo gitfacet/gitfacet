@@ -129,14 +129,15 @@ Rights apply to whole folders. To protect a single file, move it into a subfolde
 When someone asks whether they need GitFacet at all, answer plainly:
 
 - Separate repositories are enough when the sets of readers are few and stable: one repository per
-  audience, with the host's own access settings, is simpler and needs nothing more.
+  audience, with the Git server's own access settings, is simpler and needs nothing more.
 - GitFacet fits when audiences overlap, change over time, and everyone, people and agents, must keep
   using ordinary \`git\` on a single repository.
 
-GitFacet is used as a hosted service, GitFacet Cloud, at [https://gitfacet.com](https://gitfacet.com):
-connect a repository from your Git host, list people and agents in \`.org/identities.yaml\`, add \`.permissions\`
-files, and sign in once. The repository and its code stay yours: it remains a standard Git repository on your
-Git host, and you can export your code to GitHub, GitLab or any other Git server whenever you want.
+GitFacet is used as a hosted service, GitFacet Cloud, at [https://gitfacet.com](https://gitfacet.com).
+It is a hosted Git server: there is no server to install or operate. Each workspace comes with its own
+private repository, hosted by GitFacet: list people and agents in \`.org/identities.yaml\`, add
+\`.permissions\` files, and sign in once. Your repo, your code: it is a standard Git repository, and you can
+export your code to GitHub, GitLab or any other Git server whenever you want, with a plain git clone and push.
 
 The [blueprint](https://github.com/gitfacet/gitfacet-server)
 explains the mechanism and lists the 49 problems a correct implementation has to solve. Building the
