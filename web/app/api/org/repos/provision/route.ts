@@ -14,11 +14,11 @@ export const dynamic = "force-dynamic";
 
 export async function POST(req: Request): Promise<Response> {
   const origin = publicOrigin(req);
-  const config = storageConfig();
-  return handleProvisionRepoRequest(req, {
-    store,
-    config,
-    storage:
+  let config: ReturnType<typeof storageConfig>;
+  let storage: ReturnType<typeof storageClient>;
+  try {
+    config = storageConfig();
+    storage =
       config.mode === "disabled"
         ? {
             createPrivateRepo: async () => {
@@ -31,7 +31,17 @@ export async function POST(req: Request): Promise<Response> {
               throw new Error("managed storage is disabled");
             },
           }
-        : storageClient(),
+        : storageClient();
+  } catch {
+    return Response.json(
+      { error: "unavailable", message: "Managed storage is not configured." },
+      { status: 503, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+  return handleProvisionRepoRequest(req, {
+    store,
+    config,
+    storage,
     currentSession,
     currentIdentity,
     getOrg,

@@ -1156,6 +1156,7 @@ tofu_env_maps_github_app() {
     ' _ "$root/infra/scripts/tofu-env.sh"
 }
 check "tofu-env.sh: GitHub App slug included in TF_VAR_github_app" tofu_env_maps_github_app
+# shellcheck disable=SC2016 # variables are evaluated inside the child shell
 tofu_env_maps_storage_vars() {
   env -i PATH="$PATH" HOME="${HOME:-/tmp}" \
     GH_STORAGE_MODE=github GH_STORAGE_APP_ID=id GH_STORAGE_APP_PRIVATE_KEY=key GH_STORAGE_ORG=org \

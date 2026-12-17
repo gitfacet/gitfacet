@@ -618,7 +618,9 @@ export async function findRepoForOrgs(
     JOIN workspaces w ON w.id = r.workspace_id
     WHERE r.enabled AND w.org_id = ANY($2::text[]) AND ($3::text IS NULL OR w.slug = $3)
       AND ((r.storage_provider = 'managed_github' AND (w.slug || '/' || r.repo_slug) = $1 AND r.provisioning_state = 'ready' AND r.storage_repo_id IS NOT NULL AND i.installation_id IS NULL)
-        OR (r.storage_provider = 'byo_github' AND r.github_repo = $1 AND r.github_repo_id IS NOT NULL AND i.status = 'active')) LIMIT 1`,
+        OR (r.storage_provider = 'byo_github' AND r.github_repo = $1 AND r.github_repo_id IS NOT NULL AND i.status = 'active'))
+    ORDER BY CASE WHEN $3::text IS NOT NULL THEN CASE WHEN r.storage_provider = 'byo_github' THEN 0 ELSE 1 END ELSE CASE WHEN r.storage_provider = 'managed_github' THEN 0 ELSE 1 END END, r.id
+    LIMIT 1`,
       [repo, orgIds, workspace],
     )
   ).rows as Row[];
@@ -656,7 +658,9 @@ export async function findRepoForMachine(
     JOIN workspaces w ON w.id = r.workspace_id
     WHERE s.machine_id = $1 AND r.enabled AND ($3::text IS NULL OR w.slug = $3)
       AND ((r.storage_provider = 'managed_github' AND (w.slug || '/' || r.repo_slug) = $2 AND r.provisioning_state = 'ready' AND r.storage_repo_id IS NOT NULL AND i.installation_id IS NULL)
-        OR (r.storage_provider = 'byo_github' AND r.github_repo = $2 AND r.github_repo_id IS NOT NULL AND i.status = 'active')) LIMIT 1`,
+        OR (r.storage_provider = 'byo_github' AND r.github_repo = $2 AND r.github_repo_id IS NOT NULL AND i.status = 'active'))
+    ORDER BY CASE WHEN $3::text IS NOT NULL THEN CASE WHEN r.storage_provider = 'byo_github' THEN 0 ELSE 1 END ELSE CASE WHEN r.storage_provider = 'managed_github' THEN 0 ELSE 1 END END, r.id
+    LIMIT 1`,
       [machineId, repo, workspace],
     )
   ).rows as Row[];
