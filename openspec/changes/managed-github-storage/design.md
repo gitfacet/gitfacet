@@ -208,9 +208,9 @@ exactly three steps:
 
 1. `Workspace` collects the workspace name and creates the workspace and managed row.
 2. `Team` invites or adds members through Better Auth. No GitHub connection is required.
-3. `Done` displays the stable clone URL and a “Start from an existing repository” section with these instructions:
-   `git remote set-url origin https://git.gitfacet.com/<workspace_slug>/<repo_slug>.git`, then pull
-   and push as appropriate.
+3. `Done` displays the stable clone URL and only the commands to clone it:
+   `gfct auth login --url https://git.gitfacet.com/<workspace_slug>/<repo_slug>.git`, then
+   `git clone https://git.gitfacet.com/<workspace_slug>/<repo_slug>.git`.
 
 While provisioning is pending, `Done` shows a retryable state without displaying storage details.
 A failed state offers a retry that preserves the same public slug and opaque repository identity.

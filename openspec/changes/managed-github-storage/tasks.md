@@ -47,7 +47,7 @@
 
 - [x] Auto-start managed provisioning on workspace creation and represent pending/failed states.
 - [x] Replace onboarding with `Workspace` -> `Team` -> `Done`.
-- [x] Show only the stable clone URL and a “Start from an existing repository” section on `Done`.
+- [x] ~~Show only the stable clone URL and a “Start from an existing repository” section on `Done`.~~ Removed on 17 Dec 2026: `Done` shows only the clone commands.
 - [x] Move optional BYO GitHub connection and backup-origin setup to Workspace Settings.
 - [x] Keep customer OAuth and BYO App permissions least-privilege and separate from storage App use.
 
