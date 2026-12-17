@@ -212,6 +212,14 @@ fn parse_ls_refs_v2(bytes: &[u8]) -> Option<Vec<u8>> {
     (!heads.is_empty()).then_some(heads)
 }
 
+fn ls_refs_v2_body(default_branch: &str) -> String {
+    let ref_prefix = format!("ref-prefix refs/heads/{default_branch}\n");
+    format!(
+        "0014command=ls-refs\n0001{:04x}{ref_prefix}0000",
+        ref_prefix.len() + 4
+    )
+}
+
 async fn http_ls_refs(
     remote: &str,
     default_branch: &str,
@@ -224,11 +232,7 @@ async fn http_ls_refs(
     if remote.contains("127.0.0.1") || remote.contains("localhost") {
         return http_ls_refs_v0(remote, default_branch, opts, client).await;
     }
-    let ref_prefix = format!("ref-prefix refs/heads/{default_branch}\n");
-    let body = format!(
-        "0014command=ls-refs\n{:04x}{ref_prefix}0000",
-        ref_prefix.len() + 4
-    );
+    let body = ls_refs_v2_body(default_branch);
     let bytes = match send_bytes_with_retry(
         || {
             let mut request = client
@@ -543,5 +547,17 @@ mod tests {
         assert_eq!(h2.get("main"), Some(&expected));
         assert_eq!(connections.load(Ordering::SeqCst), 2);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn ls_refs_v2_body_includes_delim_pkt_and_valid_pkt_length() {
+        assert_eq!(
+            ls_refs_v2_body("main"),
+            "0014command=ls-refs\n0001001fref-prefix refs/heads/main\n0000"
+        );
+        assert_eq!(
+            ls_refs_v2_body("trunk"),
+            "0014command=ls-refs\n00010020ref-prefix refs/heads/trunk\n0000"
+        );
     }
 }
