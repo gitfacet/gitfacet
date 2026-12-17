@@ -2915,6 +2915,33 @@ PY6
   if [[ $stress_wf != ok ]]; then while IFS= read -r line; do echo "  $line"; done <<<"$stress_wf"; fi
 fi
 
+echo "== 22. railway-pg-backup-status.sh against the mock"
+pg_status=$root/infra/scripts/railway-pg-backup-status.sh
+n=$(ncalls)
+rc=0
+pg_ok=$(RAILWAY_WORKSPACE_ID=ws-backups "$pg_status" --project gitfacet-saas --environment staging 2>&1) || rc=$?
+check "railway-pg-backup-status.sh: enabled backup exits 0 (rc=$rc)" test "$rc" = 0
+check "railway-pg-backup-status.sh: prints volume name" grep -Fq 'volume: postgres-volume' <<<"$pg_ok"
+check "railway-pg-backup-status.sh: prints DAILY schedule and cron" grep -Fq 'schedule: DAILY (42 22 * * *)' <<<"$pg_ok"
+check "railway-pg-backup-status.sh: queries Projects, PostgresVolumes, VolumeBackupSchedule only" \
+  test "$(since "$n" | jq -sc 'map({kind, operation})')" = '[{"kind":"query","operation":"Projects"},{"kind":"query","operation":"PostgresVolumes"},{"kind":"query","operation":"VolumeBackupSchedule"}]'
+rc=0
+pg_dis=$(RAILWAY_WORKSPACE_ID=ws-backups "$pg_status" --project gitfacet-saas-disabled --environment staging 2>&1) || rc=$?
+check "railway-pg-backup-status.sh: disabled schedule exits 1 (rc=$rc)" test "$rc" = 1
+check "railway-pg-backup-status.sh: disabled schedule explains fix" grep -Fq 'Automated Railway volume backups are not enabled' <<<"$pg_dis"
+rc=0
+pg_den=$(RAILWAY_API_TOKEN=canary-token-pg-status RAILWAY_WORKSPACE_ID=ws-backups "$pg_status" --project gitfacet-tfstate --environment production 2>&1) || rc=$?
+check "railway-pg-backup-status.sh: unauthorized schedule read exits 1 (rc=$rc)" test "$rc" = 1
+check "railway-pg-backup-status.sh: unauthorized read mentions permission/read error" grep -Fq 'Automated Railway volume backup status could not be read' <<<"$pg_den"
+# shellcheck disable=SC2016
+check "railway-pg-backup-status.sh: API error never prints token" bash -c '! grep -Fq canary-token-pg-status <<<"$1"' _ "$pg_den"
+rc=0
+pg_mid=$(RAILWAY_WORKSPACE_ID=ws-backups "$pg_status" --project gitfacet-saas-missing-id --environment staging 2>&1) || rc=$?
+check "railway-pg-backup-status.sh: missing volume instance id exits 1 (rc=$rc)" test "$rc" = 1
+# shellcheck disable=SC2016
+check "railway-pg-backup-status.sh: missing instance id reports missing id, not unattached volume" \
+  bash -c 'grep -Fq "missing volume instance ID" <<<"$1" && ! grep -Fq "No Postgres volume is attached" <<<"$1"' _ "$pg_mid"
+
 fi
 
 if [[ $dry_run_group == C ]]; then
