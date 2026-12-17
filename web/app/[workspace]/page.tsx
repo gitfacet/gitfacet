@@ -1,7 +1,9 @@
 import { notFound, redirect } from "next/navigation";
 import { DashboardView, flashFrom } from "@/components/dashboard/dashboard-view";
 import { ActivateWorkspace } from "@/components/workspace/activate-workspace";
+import { MemberWaitingState } from "@/components/workspace/member-waiting-state";
 import { loadOrgView, type OrgView } from "@/lib/org";
+import { classifyMemberWorkspaceState } from "@/lib/member-home";
 import { workspaceAccess } from "@/lib/server/workspace";
 import { store } from "@/lib/server/store";
 import { myReadableRepos } from "@/lib/server/reader";
@@ -29,8 +31,13 @@ export default async function WorkspacePage({
 
   const { workspace, orgId, orgRole } = access;
   if (orgRole !== "org:admin") {
-    const [first] = await myReadableRepos(workspace);
-    if (first) redirect(repoReaderPath(workspace.slug, first));
+    const [repos, readable] = await Promise.all([
+      store.listWorkspaceRepos(workspace.id),
+      myReadableRepos(workspace),
+    ]);
+    const state = classifyMemberWorkspaceState(repos, readable);
+    if (state.kind === "redirect") redirect(repoReaderPath(workspace.slug, state.repo));
+    if (state.kind === "setup_pending") return <MemberWaitingState workspaceName={workspace.name} />;
     return (
       <main className="mx-auto mt-[15vh] max-w-xl space-y-2 p-8">
         <h1 className="text-xl font-semibold">Nothing to read yet</h1>
