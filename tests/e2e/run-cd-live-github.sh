@@ -385,6 +385,15 @@ case_l2b() {
   assert_refused "$rc" && assert_github_main "$SEED_SHA"
 }
 
+assert_main_only_hint() {
+  local rc="$1" label="$2"
+  assert_refused "$rc" || return 1
+  if ! grep -Fq 'only refs/heads/main is accepted' <<<"$GW_OUT"; then
+    fail "$label missing main-only hint: $(tail -n 3 <<<"$GW_OUT" | tr '\n' ' ')"
+    return 1
+  fi
+}
+
 case_l2c() {
   local rc=0 alice_clone
   fresh_clone alice l2c || return 1
@@ -393,7 +402,7 @@ case_l2c() {
   commit_all "$alice_clone" alice "L2c: non-default branch attempt" || return 1
 
   gw_git alice -C "$alice_clone" push origin HEAD:refs/tags/cd-live-tag || rc=$?
-  assert_refused "$rc" || return 1
+  assert_main_only_hint "$rc" "L2c alice tag refusal" || return 1
   if [ -n "$(gh_git ls-remote "$(gh_url)" refs/tags/cd-live-tag | awk '{print $1}')" ]; then
     fail "tag cd-live-tag created on GitHub"
     return 1
@@ -402,7 +411,7 @@ case_l2c() {
   fresh_clone bob l2c-bob || return 1
   rc=0
   gw_git bob -C "$CLONE" push origin HEAD:refs/heads/bob-branch || rc=$?
-  assert_refused "$rc" || return 1
+  assert_main_only_hint "$rc" "L2c bob branch refusal" || return 1
   if [ -n "$(gh_head bob-branch)" ]; then
     fail "branch bob-branch created on GitHub"
     return 1
@@ -410,11 +419,7 @@ case_l2c() {
 
   rc=0
   gw_git alice -C "$alice_clone" push origin HEAD:refs/heads/autre || rc=$?
-  assert_refused "$rc" || return 1
-  if ! grep -Fq 'only refs/heads/main is accepted' <<<"$GW_OUT"; then
-    fail "L2c alice non-default branch refusal missing main-only hint: $(tail -n 3 <<<"$GW_OUT" | tr '\n' ' ')"
-    return 1
-  fi
+  assert_main_only_hint "$rc" "L2c alice non-default branch refusal" || return 1
   if [ -n "$(gh_head autre)" ]; then
     fail "branch autre created on GitHub by alice"
     return 1
@@ -425,11 +430,7 @@ case_l2c() {
   commit_all "$CLONE" etienne "L2c: admin non-default branch attempt" || return 1
   rc=0
   gw_git etienne -C "$CLONE" push origin HEAD:refs/heads/autre || rc=$?
-  assert_refused "$rc" || return 1
-  if ! grep -Fq 'only refs/heads/main is accepted' <<<"$GW_OUT"; then
-    fail "L2c etienne non-default branch refusal missing main-only hint: $(tail -n 3 <<<"$GW_OUT" | tr '\n' ' ')"
-    return 1
-  fi
+  assert_main_only_hint "$rc" "L2c etienne non-default branch refusal" || return 1
   if [ -n "$(gh_head autre)" ]; then
     fail "branch autre created on GitHub by etienne"
     return 1
