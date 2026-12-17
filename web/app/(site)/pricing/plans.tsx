@@ -7,24 +7,27 @@ import { TalkToUs } from "./talk-to-us";
 
 type Plan = "free" | "plus" | "business";
 
-const PLANS: { id: Plan; name: string; blurb: string; points: string[] }[] = [
+/** A plan line; `extraIdentity` adds a muted note with the price of each identity past the quota. */
+type Point = string | { text: string; extraIdentity: true };
+
+const PLANS: { id: Plan; name: string; blurb: string; points: Point[] }[] = [
   {
     id: "free",
     name: "Free",
     blurb: "For a small team trying GitFacet on one repository.",
-    points: ["Up to 3 people", "1 agent / M2M credential", "1 repository, 1 GiB"],
+    points: ["Up to 3 people", "1 agent identity", "1 repository, 1 GiB"],
   },
   {
     id: "plus",
     name: "Plus",
     blurb: "For a growing team sharing a few repositories with people and agents.",
-    points: ["Up to 50 people", "5 agent / M2M credentials, free", "3 repositories"],
+    points: ["Up to 50 people", { text: "5 agent identities", extraIdentity: true }, "3 repositories"],
   },
   {
     id: "business",
     name: "Business",
     blurb: "For companies that need SSO, security policies and a direct line to the team.",
-    points: ["Unlimited people", "Unlimited repositories", "SAML SSO, enforced", "Shared support channel"],
+    points: ["Unlimited people and identities", "Unlimited repositories", "SAML SSO, enforced", "Shared support channel"],
   },
 ];
 
@@ -73,9 +76,19 @@ export function PlanCards({ currency }: { currency: Currency }) {
             </p>
             <p className="gf-plan-blurb">{p.blurb}</p>
             <ul className="gf-checklist">
-              {p.points.map((pt) => (
-                <li key={pt}>{pt}</li>
-              ))}
+              {p.points.map((pt) =>
+                typeof pt === "string" ? (
+                  <li key={pt}>{pt}</li>
+                ) : (
+                  // An extra identity costs one Plus seat at the yearly rate, whatever the billing toggle.
+                  <li key={pt.text}>
+                    <span>
+                      {pt.text}{" "}
+                      <span className="gf-plan-note">+{formatPrice(PLUS_PRICE[currency].yearly, currency)}/month per additional identity</span>
+                    </span>
+                  </li>
+                ),
+              )}
             </ul>
             <div className="gf-plan-cta">
               {p.id === "business" ? (

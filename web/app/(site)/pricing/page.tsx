@@ -31,7 +31,10 @@ const groups = (currency: Currency): Group[] => [
     rows: [
       { label: "People (max)", cells: { free: "3", plus: "50", business: "Unlimited" } },
       { label: "Seats billed", cells: { free: "Free", plus: "Per active seat", business: "Per active seat" } },
-      { label: "Agent / M2M credentials", cells: { free: "1", plus: "5, free", business: "Unlimited, free" } },
+      {
+        label: "Agent identities",
+        cells: { free: "1", plus: `5, then ${formatPrice(PLUS_PRICE[currency].yearly, currency)}/month each`, business: "Unlimited" },
+      },
       { label: "Repositories", cells: { free: "1", plus: "3", business: "Unlimited" } },
       { label: "Repo size", cells: { free: "1 GiB", plus: "No plan limit", business: "No plan limit" } },
     ],
@@ -132,7 +135,7 @@ export default async function PricingPage() {
               <h2 id="compare-plans-title">Everything in each plan.</h2>
             </div>
             <p className="gf-lead">
-              Agents and machines never take a seat on paid plans: give every pipeline and assistant its own credential.
+              Give every pipeline and assistant its own agent identity: each plan includes some, and Business has no limit.
             </p>
           </div>
           <div className="gf-table-scroll">
