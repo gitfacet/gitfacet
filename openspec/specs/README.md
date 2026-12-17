@@ -22,6 +22,7 @@ Format: each capability has a `spec.md` with `## Purpose`, then `### Requirement
 | [`banc-e2e`](banc-e2e/spec.md) | Hermetic end-to-end suite and its 72 scenarios | Suite in place (read); catalog to wire up |
 | [`onboarding-memory-bootstrap`](onboarding-memory-bootstrap/spec.md) | Least-privilege empty-memory creation and existing-repository access bootstrap | In place in `web/` |
 | [`managed-github-storage`](managed-github-storage/spec.md) | Isolated managed GitHub storage, scoped upstream tokens, provisioning, and simplified onboarding | Designed; implementation follows the managed-storage OpenSpec change |
+| [`workspace-onboarding`](workspace-onboarding/spec.md) | Workspace creation (user handle & repo name), beta enrollment isolation, invitations, early acceptance, and reset semantics | Canonical behavior + `#253` Slice 1 and member waiting-state alignment |
 
 ## Retired capabilities
 
