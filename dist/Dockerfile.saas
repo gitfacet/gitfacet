@@ -87,7 +87,7 @@ COPY --chmod=0755 dist/saas/entrypoint.sh /usr/local/bin/entrypoint.sh
 # stopped josh-proxy instances (otherwise they stay zombies until the pid limit); strip all
 # setuid/setgid bits (SEC-23); create private working directories.
 RUN apk upgrade --no-cache \
- && apk add --no-cache 'busybox>=1.37.0-r22' su-exec tini \
+ && apk add --no-cache su-exec tini \
  && find / -xdev -type f -perm /6000 -exec chmod a-s {} + \
  && install -d -o 0 -g 0 -m 0755 /cache \
  && install -d -o 2001 -g 2001 -m 0700 /tmp/git-acl /cache/josh /cache/reference

@@ -88,7 +88,7 @@ COPY --chmod=0755 dist/entrypoint.sh /usr/local/bin/entrypoint.sh
 # tini as PID 1 reaps orphaned git/exec child processes; strip all setuid/setgid bits (SEC-23);
 # create private working directories.
 RUN apk upgrade --no-cache \
- && apk add --no-cache 'busybox>=1.37.0-r22' tini \
+ && apk add --no-cache tini \
  && find / -xdev -type f -perm /6000 -exec chmod a-s {} + \
  && install -d -o 2001 -g 2001 -m 0700 /tmp/git-acl /tmp/josh-data
 
