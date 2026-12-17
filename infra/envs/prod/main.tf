@@ -146,6 +146,19 @@ removed {
   }
 }
 
+# Gateway cache volume replaced by gateway_cache (git-acl-cache, ADR-021): the former josh_cache
+# volume (josh-cache) is dropped from the state without any call to Railway, so the gateway
+# switches its /cache mount to the new volume in place. Destroying it instead fails: OpenTofu
+# orders the destroy before the gateway update, and the provider refuses to delete a volume the
+# gateway still mounts. The old volume stays in Railway until it is deleted on purpose. No-op when
+# the state holds none.
+removed {
+  from = module.railway.railway_volume.josh_cache
+  lifecycle {
+    destroy = false
+  }
+}
+
 module "github" {
   count               = var.manage_github ? 1 : 0
   source              = "../../modules/github"

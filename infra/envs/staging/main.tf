@@ -72,7 +72,7 @@ module "railway" {
   otel_traces_sampler_arg        = var.otel_traces_sampler_arg
   otel_exporter_otlp_compression = var.otel_exporter_otlp_compression
   # Railway soft-deletes volumes for 48 hours and keeps deleted volume names in project.volumes,
-  # so an environment-scoped name avoids colliding with the deleted "git-acl-cache" tombstone left
+  # so an environment-scoped name avoids colliding with the deleted "josh-cache" tombstone left
   # when the former production environment was removed from gitfacet-saas.
   gateway_cache_volume_name = "git-acl-cache-staging"
   gateway_variables = {
@@ -118,6 +118,19 @@ module "dns" {
 # state holds none.
 removed {
   from = module.dns.restapi_object.record
+  lifecycle {
+    destroy = false
+  }
+}
+
+# Gateway cache volume replaced by gateway_cache (git-acl-cache-staging, ADR-021): the former
+# josh_cache volume (josh-cache-staging) is dropped from the state without any call to Railway, so
+# the gateway switches its /cache mount to the new volume in place. Destroying it instead fails:
+# OpenTofu orders the destroy before the gateway update, and the provider refuses to delete a
+# volume the gateway still mounts. The old volume stays in Railway until it is deleted on purpose.
+# No-op when the state holds none.
+removed {
+  from = module.railway.railway_volume.josh_cache
   lifecycle {
     destroy = false
   }
