@@ -48,11 +48,6 @@ export function repoCloneUrl(gateway: string, workspaceSlug: string, repo: RepoC
   return `${origin}/${name}.git`;
 }
 
-export function repoCommandsFor(gateway: string, workspaceSlug: string, repo: RepoCommandInput): string[] {
-  const url = repoCloneUrl(gateway, workspaceSlug, repo);
-  return [`gfct auth login --url ${url}`, `git clone ${url}`];
-}
-
 export type RepoConnectPlan = {
   repoName: string;
   cloneUrl: string;

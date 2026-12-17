@@ -16,7 +16,7 @@ description: ${AGENT_SKILL_DESCRIPTION}
 
 # GitFacet Agent Skill
 
-GitFacet gives every person and AI agent a filtered clone of a single Git repository: clones and history include only the folders allowed by the repository's rules on \`main\`. Only the \`main\` branch is served.
+GitFacet gives every person and AI agent a filtered clone of a single Git repository: clones and history include only the folders allowed by the repository's rules on its default branch (usually \`main\`). Only the repository's default branch is served.
 
 ## 1. Installing the CLI (\`gfct\`)
 
@@ -72,7 +72,7 @@ git status
 git ls-remote origin HEAD
 \`\`\`
 
-Every push to \`main\` is validated server-side against \`.permissions\` and \`.org/\`:
+Every push to the repository's default branch is validated server-side against \`.permissions\` and \`.org/\`:
 
 - Changes to normal files require at least \`write\` on every modified folder.
 - Changes to \`<folder>/.permissions\` require \`admin\` on that folder.

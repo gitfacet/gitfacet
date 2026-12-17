@@ -4,7 +4,6 @@ import {
   CLI_BREW_INSTALL,
   cliCurlInstall,
   repoCloneUrl,
-  repoCommandsFor,
   repoConnectPlan,
   skillAddCommand,
   skillCurlCommand,
@@ -39,11 +38,6 @@ test("managed clone commands never expose the upstream GitHub path", () => {
   assert.equal(repoCloneUrl(gateway, "acme", byo), "https://git.gitfacet.com/acme/gh/owner/repo.git");
   assert.equal(repoCloneUrl(gateway, "acme", { repoSlug: "workspace" }), "https://git.gitfacet.com/acme/workspace.git");
   assert.equal(repoCloneUrl(gateway, "acme", record).includes("/gh/"), false);
-
-  assert.deepEqual(repoCommandsFor(gateway, "acme", summary), [
-    "gfct auth login --url https://git.gitfacet.com/acme/workspace.git",
-    "git clone https://git.gitfacet.com/acme/workspace.git",
-  ]);
 });
 
 test("repoConnectPlan builds install, login, clone, skill commands, and non-interactive agent prompt for managed and BYO repos", () => {
