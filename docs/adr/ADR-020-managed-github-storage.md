@@ -97,6 +97,10 @@ identity private.
    `git remote set-url origin <clone-url>`, followed by pull and push. Optional customer BYO GitHub
    moves to Workspace Settings as a Phase 2 backup origin. It is not required for the managed path.
 
+   > **Update (17 Dec 2026):** the “Start from an existing repository” recipe has been removed. A
+   > workspace no longer starts from an existing repository: existing code arrives as commits added
+   > on top of the history of the workspace's repository. `Done` shows only the commands to clone it.
+
 ## Consequences
 
 - Product CI and customer data have separate GitHub organizations, installations, permissions, and

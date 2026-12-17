@@ -11,7 +11,7 @@ import { CreateWorkspace } from "@/components/workspace/create-workspace";
 import { InviteForm } from "@/components/team/invite-form";
 import { TeamList } from "@/components/team/team-list";
 import { ProvisionWorkspace } from "@/components/onboarding/provision-workspace";
-import { existingRepoCommands, repoCommandsFor } from "@/lib/commands";
+import { repoCommandsFor } from "@/lib/commands";
 import { managedRepoName } from "@/lib/workspace-paths";
 import { DEFAULT_MANAGED_REPO_SLUG } from "@/lib/managed-provisioning";
 import { onboarding } from "@/lib/onboarding";
@@ -60,7 +60,7 @@ export default async function OnboardingPage({ searchParams }: { searchParams: P
     <main className="mx-auto w-full max-w-3xl space-y-8 px-4 py-8 sm:px-6 sm:py-12">
       <div className="space-y-1">
         <p className="text-sm text-muted-foreground">Getting started{orgName && ` · ${orgName}`}</p>
-        <h1 className="text-2xl font-semibold tracking-tight">Your repositories, filtered for everyone on your team</h1>
+        <h1 className="text-2xl font-semibold tracking-tight">Your repository, filtered for everyone on your team</h1>
       </div>
       <Stepper steps={steps} />
 
@@ -177,14 +177,6 @@ function DoneStep({ managed, fallback, workspace, gateway, invited }: { managed?
           {repoCommandsFor(gateway, workspace, managed ?? fallback!).map((c) => (
             <CopyCommand key={c} command={c} />
           ))}
-          {managed && (
-            <>
-              <p className="pt-4 font-medium">Start from an existing repository</p>
-              {existingRepoCommands(gateway, workspace, managed).map((c) => (
-                <CopyCommand key={c} command={c} />
-              ))}
-            </>
-          )}
         </CardContent>
       )}
       <CardFooter className="flex flex-wrap justify-end gap-2">

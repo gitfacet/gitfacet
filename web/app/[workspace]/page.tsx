@@ -35,7 +35,7 @@ export default async function WorkspacePage({
       <main className="mx-auto mt-[15vh] max-w-xl space-y-2 p-8">
         <h1 className="text-xl font-semibold">Nothing to read yet</h1>
         <p className="text-muted-foreground">
-          You don&apos;t have rights in any of {workspace.name}&apos;s repositories yet. Ask a workspace admin to give you access.
+          You don&apos;t have rights in {workspace.name}&apos;s repository yet. Ask a workspace admin to give you access.
         </p>
       </main>
     );
@@ -48,7 +48,7 @@ export default async function WorkspacePage({
     return (
       <main className="mx-auto mt-[15vh] max-w-xl space-y-2 p-8">
         <h1 className="text-xl font-semibold">Temporarily unavailable</h1>
-        <p className="text-muted-foreground">The workspace&apos;s repositories couldn&apos;t be loaded. Try again in a moment.</p>
+        <p className="text-muted-foreground">The workspace&apos;s repository couldn&apos;t be loaded. Try again in a moment.</p>
       </main>
     );
   }

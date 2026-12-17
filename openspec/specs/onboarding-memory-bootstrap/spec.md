@@ -173,14 +173,14 @@ GitHub App. Customer-org BYO GitHub MUST remain least privilege and MUST NOT req
 
 Managed onboarding MUST cut over to exactly `Workspace`, `Team`, and `Done`. Workspace creation
 starts provisioning, Team handles member invitations, and Done shows the stable public clone URL
-and a “Start from an existing repository” section using `git remote set-url origin` followed by pull and push. Optional BYO GitHub
+and only the commands to clone it (`gfct auth login --url` followed by `git clone`). Optional BYO GitHub
 MUST be offered in Workspace Settings as a Phase 2 backup origin, not as an onboarding prerequisite.
 
 #### Scenario: onboarding finishes without repository selection
 
 - **GIVEN** a managed workspace has reached `ready`
 - **WHEN** its owner completes the Team step
-- **THEN** Done displays the public clone URL and a “Start from an existing repository” section with checkout instructions
+- **THEN** Done displays the public clone URL and the commands to clone it, and nothing else to copy
 - **AND** the flow has not required a customer repository or GitHub OAuth connection
 
 #### Scenario: provisioning remains pending

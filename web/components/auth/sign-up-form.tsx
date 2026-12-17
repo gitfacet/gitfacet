@@ -108,7 +108,7 @@ export function SignUpForm({ providers }: { providers: SocialProviders }) {
   return (
     <AuthShell
       title="Create your GitFacet account"
-      subtitle="Share filtered views of your Git repositories with your team."
+      subtitle="Share filtered views of your Git repository with your team."
       footer={
         <>
           Already have an account?{" "}

@@ -295,7 +295,7 @@ export default async function TeamSettingsPage({
                 <CardTitle>Invite people</CardTitle>
                 <CardDescription>
                   They&apos;ll get an email to join the workspace, and are added
-                  to the repositories you pick.
+                  to the repository if you select it.
                 </CardDescription>
               </CardHeader>
               <CardContent>
@@ -395,7 +395,7 @@ export default async function TeamSettingsPage({
                   repos={panelRepos}
                 />
                 <p className="text-xs text-muted-foreground">
-                  Names come from each repository&apos;s{" "}
+                  Names come from the repository&apos;s{" "}
                   <code>{IDENTITIES_PATH}</code>. Each change is one commit
                   pushed to its served branch.
                 </p>

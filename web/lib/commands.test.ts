@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existingRepoCommands, repoCloneUrl, repoCommandsFor } from "./commands.ts";
+import { repoCloneUrl, repoCommandsFor } from "./commands.ts";
 
 const gateway = "https://git.gitfacet.com/";
 
@@ -35,11 +35,5 @@ test("managed clone commands never expose the upstream GitHub path", () => {
   assert.deepEqual(repoCommandsFor(gateway, "acme", summary), [
     "gfct auth login --url https://git.gitfacet.com/acme/workspace.git",
     "git clone https://git.gitfacet.com/acme/workspace.git",
-  ]);
-  assert.deepEqual(existingRepoCommands(gateway, "acme", summary), [
-    "gfct auth login --url https://git.gitfacet.com/acme/workspace.git",
-    "git remote set-url origin https://git.gitfacet.com/acme/workspace.git",
-    "git pull origin main --allow-unrelated-histories",
-    "git push -u origin main",
   ]);
 });
