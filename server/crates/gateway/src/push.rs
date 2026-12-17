@@ -479,36 +479,28 @@ where
                     .map(|c| c.name.clone())
                     .unwrap_or(branch_ref.clone()),
                 Code::Branch,
-                "only one branch command per push is accepted",
+                main_only_hint(s.tenant.default_branch()),
             ));
         }
         for c in &request.commands {
             if command_branch(&c.name).is_none() {
-                refusals.push(invalid_branch_ref(&c.name));
+                refusals.push(invalid_branch_ref(&c.name, s.tenant.default_branch()));
             }
         }
         if request.shallow && refusals.is_empty() {
             refusals.push(Refusal::new(branch_ref.clone(), Code::FastForward));
         }
         if !refusals.is_empty() {
-            tracing::info!(user_id = %log_id(user), refusal_count = refusals.len(), "push refused");
+            tracing::info!(
+                user_id = %log_id(user),
+                refusal_count = refusals.len(),
+                "push refused"
+            );
             return outcome.respond(&refusals);
         }
         let command = request.commands[0].clone();
-        let target_branch = command_branch(&command.name).expect("validated command branch");
-        if target_branch != s.tenant.default_branch() {
-            return outcome.respond(&[Refusal::with(
-                command.name,
-                Code::Branch,
-                "only the default branch is served",
-            )]);
-        }
-        if command.is_delete() {
-            return outcome.respond(&[Refusal::with(
-                command.name,
-                Code::Branch,
-                "the default branch cannot be deleted",
-            )]);
+        if !is_main_only_update(&command, s.tenant.default_branch()) {
+            return outcome.respond(&[main_only_refusal(&command.name, s.tenant.default_branch())]);
         }
         // Count only a push whose body and command have passed the cheap checks above. The
         // admission check was deliberately non-recording, so a saturated permit or malformed
@@ -2977,12 +2969,24 @@ fn command_branch(name: &str) -> Option<&str> {
     Some(branch)
 }
 
-fn invalid_branch_ref(name: &str) -> Refusal {
-    Refusal::with(
-        name,
-        Code::Branch,
-        "only valid refs/heads/<branch> names are accepted",
+fn invalid_branch_ref(name: &str, default_branch: &str) -> Refusal {
+    main_only_refusal(name, default_branch)
+}
+
+fn main_only_hint(default_branch: &str) -> String {
+    format!(
+        "only refs/heads/{default_branch} is accepted; rebase locally onto {default_branch} and push {default_branch} (for example, git rebase {default_branch} && git push origin HEAD:{default_branch})"
     )
+}
+
+fn main_only_refusal(name: &str, default_branch: &str) -> Refusal {
+    Refusal::with(name, Code::Branch, main_only_hint(default_branch))
+}
+
+fn is_main_only_update(command: &pktline::RefCommand, default_branch: &str) -> bool {
+    command_branch(&command.name) == Some(default_branch)
+        && command.old != ZERO_ID
+        && !command.is_delete()
 }
 
 enum Verdict {
@@ -5866,5 +5870,46 @@ Done\n";
         assert_eq!(*seen.lock().unwrap(), None);
         drop(work);
         let _ = std::fs::remove_dir_all(state);
+    }
+
+    #[test]
+    fn non_default_refs_use_the_main_only_rebase_hint() {
+        let refusal = main_only_refusal("refs/heads/feature", "main");
+        assert_eq!(refusal.code, Code::Branch);
+        assert!(refusal.explanation.contains("git rebase main"));
+        assert!(refusal.explanation.contains("git push origin HEAD:main"));
+        assert!(invalid_branch_ref("refs/tags/v1", "main")
+            .explanation
+            .contains("push main"));
+    }
+
+    #[test]
+    fn main_only_update_rejects_creation_deletion_and_other_refs() {
+        let valid = pktline::RefCommand {
+            old: "0123456789012345678901234567890123456789".into(),
+            new: "abcdefabcdefabcdefabcdefabcdefabcdefabcd".into(),
+            name: "refs/heads/main".into(),
+        };
+        assert!(is_main_only_update(&valid, "main"));
+        for command in [
+            pktline::RefCommand {
+                old: ZERO_ID.into(),
+                new: valid.new.clone(),
+                name: valid.name.clone(),
+            },
+            pktline::RefCommand {
+                old: valid.old.clone(),
+                new: ZERO_ID.into(),
+                name: valid.name.clone(),
+            },
+            pktline::RefCommand {
+                old: valid.old.clone(),
+                new: valid.new.clone(),
+                name: "refs/heads/feature".into(),
+            },
+        ] {
+            assert!(!is_main_only_update(&command, "main"));
+            assert_eq!(main_only_refusal(&command.name, "main").code, Code::Branch);
+        }
     }
 }
