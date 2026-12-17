@@ -96,7 +96,7 @@ printf 'Installed %s to %s/%s\\n' "\$version_out" "\$INSTALL_DIR" "\$CLI_NAME"
 case ":\${PATH:-}:" in
   *:"\$INSTALL_DIR":*) ;;
   *)
-    printf 'Add %s to your PATH:\\n  export PATH="%s:\\$PATH"\\n' "\$INSTALL_DIR" "\$INSTALL_DIR"
+    printf 'Add %s to your PATH:\\n  export PATH="%s:\$PATH"\\n' "\$INSTALL_DIR" "\$INSTALL_DIR"
     ;;
 esac
 

@@ -109,6 +109,8 @@ test("install.sh installs from latest redirect, supports explicit version, and r
   });
   assert.equal(run1.status, 0, run1.stderr);
   assert.equal(latestHits, 1);
+  assert.ok(run1.stdout.includes(`export PATH="${installDir1}:$PATH"`), run1.stdout);
+  assert.equal(run1.stdout.includes(`\\$PATH`), false, run1.stdout);
   const installed1 = join(installDir1, "gfct");
   assert.ok(existsSync(installed1));
   const ver1 = spawnSync(installed1, ["--version"], { encoding: "utf8" });
