@@ -5,9 +5,55 @@ use std::collections::BTreeMap;
 use std::process::{Output, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command as TokioCommand;
 
 const MAX_LS_REFS_BYTES: usize = 2 * 1024 * 1024;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+#[cfg(unix)]
+fn kill_child_process_group(pid: u32) {
+    const SIGKILL: i32 = 9;
+    if pid > 0 && pid <= i32::MAX as u32 {
+        // SAFETY: the range check prevents the special process-group targets 0 and -1.
+        unsafe {
+            let _ = kill(-(pid as i32), SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_child_process_group(_pid: u32) {}
+
+struct ProcessGroupGuard(Option<u32>);
+
+impl ProcessGroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self(pid)
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    fn kill(&mut self) {
+        if let Some(pid) = self.0 {
+            kill_child_process_group(pid);
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.take() {
+            kill_child_process_group(pid);
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct SyncOptions {
@@ -59,16 +105,54 @@ fn hardened_async(cmd: &mut TokioCommand, opts: &SyncOptions) {
     }
 }
 async fn run_bounded(mut cmd: TokioCommand, timeout: Duration) -> Result<Output, EngineError> {
-    let child = cmd
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| EngineError::Internal)?;
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
+    let mut process_group = ProcessGroupGuard::new(child.id());
+    let mut stdout = child.stdout.take().ok_or(EngineError::Internal)?;
+    let stdout_task = tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).await.map(|_| bytes)
+    });
+    let mut stderr = child.stderr.take().ok_or(EngineError::Internal)?;
+    let stderr_task = tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).await.map(|_| bytes)
+    });
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(status) => {
+            let status = status.map_err(|_| EngineError::Internal)?;
+            process_group.disarm();
+            status
+        }
+        Err(_) => {
+            process_group.kill();
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            process_group.disarm();
+            let _ = stdout_task.await;
+            let _ = stderr_task.await;
+            return Err(EngineError::Unavailable);
+        }
+    };
+    let stdout = stdout_task
         .await
-        .map_err(|_| EngineError::Unavailable)?
+        .map_err(|_| EngineError::Internal)?
         .map_err(|_| EngineError::Internal)?;
+    let stderr = stderr_task
+        .await
+        .map_err(|_| EngineError::Internal)?
+        .map_err(|_| EngineError::Internal)?;
+    let output = Output {
+        status,
+        stdout,
+        stderr,
+    };
     if output.status.success() {
         return Ok(output);
     }

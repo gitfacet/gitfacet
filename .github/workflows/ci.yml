@@ -474,6 +474,7 @@ jobs:
 
       - name: Run all CI tasks through Turborepo
         id: turbo_run
+        timeout-minutes: 75
         env:
           CI_BUILDKIT_CACHE_WRITE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '1' || '0' }}
         run: |

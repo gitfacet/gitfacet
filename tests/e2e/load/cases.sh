@@ -81,9 +81,12 @@ ld_B1() {
   measure upstream_max_in_flight "$(m upstream max-in-flight)"
   measure commands_per_minute "$(calc "$n * 60 / $wall")"
   [ "$fails" -eq 0 ] || fail_reason read-failed "$fails of $n concurrent reads failed"
-  local limit; limit="$(calc "3 * $(stat_of p50 $single) + 0.5")"
+  # Twenty concurrent git ls-remote forks share fixed startup and TLS jitter on busy CI
+  # runners, while twenty serialized reads take roughly 20 * p50. Keep the fixed overhead
+  # margin comfortably above that jitter without weakening the serialized-read signal.
+  local limit; limit="$(calc "3 * $(stat_of p50 "$single") + 1.5")"
   fcmp "$wall" le "$limit" \
-    || fail_reason reads-serialized "$n concurrent no-op reads took ${wall}s, single read $(stat_of p50 $single)s (limit ${limit}s)"
+    || fail_reason reads-serialized "$n concurrent no-op reads took ${wall}s, single read $(stat_of p50 "$single")s (limit ${limit}s)"
   [ "$ops" -le 2 ] \
     || fail_reason upstream-ops-scale-with-clients "$ops upstream Git operations for $n no-op reads of an unchanged head (limit 2)"
 }

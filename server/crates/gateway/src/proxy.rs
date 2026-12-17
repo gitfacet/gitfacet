@@ -420,6 +420,45 @@ impl Drop for StagingDir {
     }
 }
 
+#[cfg(unix)]
+fn kill_child_process_group(pid: u32) {
+    if pid > 0 && pid <= i32::MAX as u32 {
+        // SAFETY: the range check prevents the special process-group targets 0 and -1.
+        unsafe {
+            let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_child_process_group(_pid: u32) {}
+
+struct ProcessGroupGuard(Option<u32>);
+
+impl ProcessGroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self(pid)
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    fn kill(&mut self) {
+        if let Some(pid) = self.0 {
+            kill_child_process_group(pid);
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.take() {
+            kill_child_process_group(pid);
+        }
+    }
+}
+
 /// Supervises the upload-pack process and owns all resources that must outlive the response
 /// stream. A disconnected client signals cancellation, while the lifetime bound covers a
 /// response that is never polled again.
@@ -435,15 +474,21 @@ async fn supervise_upload(
     idle_timeout: Duration,
     max_lifetime: Duration,
 ) {
+    let mut process_group = ProcessGroupGuard::new(child.id());
     let mut idle_deadline = Box::pin(tokio::time::sleep(idle_timeout));
     let mut max_deadline = Box::pin(tokio::time::sleep(max_lifetime));
     loop {
         tokio::select! {
-            _ = child.wait() => break,
+            _ = child.wait() => {
+                process_group.disarm();
+                break;
+            },
             _ = &mut cancel => {
                 stdin_abort.abort();
+                process_group.kill();
                 let _ = child.start_kill();
                 let _ = child.wait().await;
+                process_group.disarm();
                 break;
             }
             _ = progress.notified() => {
@@ -451,14 +496,18 @@ async fn supervise_upload(
             }
             _ = &mut idle_deadline => {
                 stdin_abort.abort();
+                process_group.kill();
                 let _ = child.start_kill();
                 let _ = child.wait().await;
+                process_group.disarm();
                 break;
             }
             _ = &mut max_deadline => {
                 stdin_abort.abort();
+                process_group.kill();
                 let _ = child.start_kill();
                 let _ = child.wait().await;
+                process_group.disarm();
                 break;
             }
         }
@@ -2057,6 +2106,8 @@ where
             "uploadpack.hideRefs=!^refs/namespaces/facets/refs/namespaces/{filter_hash}/refs/heads/"
         );
         let mut command = gitcmd::git_command(&repo, None);
+        #[cfg(unix)]
+        command.process_group(0);
         command
             .args([
                 "-c",
@@ -2459,6 +2510,8 @@ where
                 return Err(StageError::TooLarge);
             }
             let mut command = gitcmd::git_command(&dir, None);
+            #[cfg(unix)]
+            command.process_group(0);
             command
                 .args([
                     "-c",
@@ -2726,5 +2779,91 @@ mod tests {
                 "sensitive marker {marker:?} leaked: {output}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    async fn assert_upload_process_group_terminates(idle_timeout: Duration, cancel: bool) {
+        use tokio::io::AsyncBufReadExt;
+
+        fn process_gone(pid: u32) -> bool {
+            if pid == 0 {
+                return true;
+            }
+            let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+            if result == 0 {
+                return false;
+            }
+            let errno = unsafe {
+                #[cfg(target_os = "macos")]
+                {
+                    *libc::__error()
+                }
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                {
+                    *libc::__errno_location()
+                }
+            };
+            errno == libc::ESRCH
+        }
+
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .args(["-c", "sleep 300 & echo $!; wait"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        command.process_group(0);
+        let mut child = command.spawn().unwrap();
+        let child_pid = child.id().unwrap();
+        let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        stdout.read_line(&mut line).await.unwrap();
+        let descendant_pid: u32 = line.trim().parse().unwrap();
+
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let stdin_abort = tokio::spawn(async {}).abort_handle();
+        let supervisor = tokio::spawn(supervise_upload(
+            child,
+            Arc::new(()),
+            None,
+            None,
+            stdin_abort,
+            cancel_rx,
+            Arc::new(tokio::sync::Notify::new()),
+            idle_timeout,
+            Duration::from_secs(5),
+        ));
+        if cancel {
+            let _ = cancel_tx.send(());
+        }
+        supervisor.await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline
+            && (!process_gone(child_pid) || !process_gone(descendant_pid))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            process_gone(child_pid),
+            "shell process {child_pid} survived"
+        );
+        assert!(
+            process_gone(descendant_pid),
+            "background process {descendant_pid} survived"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn supervise_upload_cancel_kills_the_process_group() {
+        assert_upload_process_group_terminates(Duration::from_secs(30), true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn supervise_upload_idle_timeout_kills_the_process_group() {
+        assert_upload_process_group_terminates(Duration::from_millis(100), false).await;
     }
 }
