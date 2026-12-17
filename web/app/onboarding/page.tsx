@@ -1,38 +1,30 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { requireSession } from "@/lib/server/session";
-import { ArrowRight, CheckCircle2, ExternalLink, FolderGit2, PartyPopper, Plus, Users } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
+import { ArrowRight, PartyPopper, Users } from "lucide-react";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { CopyCommand } from "@/components/dashboard/copy-command";
-import { SyncButton } from "@/components/dashboard/actions";
 import { flashFrom } from "@/components/dashboard/dashboard-view";
 import { Stepper } from "@/components/onboarding/stepper";
 import { CreateWorkspace } from "@/components/workspace/create-workspace";
 import { InviteForm } from "@/components/team/invite-form";
 import { TeamList } from "@/components/team/team-list";
-import { CreateMemory } from "@/components/onboarding/create-memory";
-import { RepoRow } from "@/components/onboarding/repo-row";
-import { repoCommands } from "@/lib/commands";
-import { replicaName } from "@/lib/workspace-paths";
+import { ProvisionWorkspace } from "@/components/onboarding/provision-workspace";
+import { existingRepoCommands, repoCommandsFor } from "@/lib/commands";
+import { managedRepoName } from "@/lib/workspace-paths";
+import { DEFAULT_MANAGED_REPO_SLUG } from "@/lib/managed-provisioning";
 import { onboarding } from "@/lib/onboarding";
 import { loadOrgView, type OrgView } from "@/lib/org";
 import type { Team } from "@/lib/team";
 import { getOrg, listUserOrgIds, teamClient } from "@/lib/server/session";
 import { canCreateWorkspace } from "@/lib/server/admin";
-import { gatewayUrl, githubWebUrl } from "@/lib/server/env";
+import { gatewayUrl } from "@/lib/server/env";
 import { store } from "@/lib/server/store";
 
 export const dynamic = "force-dynamic";
 
 type Search = { step?: string; setup?: string; connected?: string; github?: string; github_error?: string };
-
-/** The GitHub App is usable only once all its variables are set. */
-const githubAppConfigured = () =>
-  ["GITHUB_APP_ID", "GITHUB_APP_SLUG", "GITHUB_APP_PRIVATE_KEY", "GITHUB_APP_CLIENT_ID", "GITHUB_APP_CLIENT_SECRET", "GITHUB_STATE_SECRET"].every(
-    (k) => !!process.env[k],
-  );
 
 export default async function OnboardingPage({ searchParams }: { searchParams: Promise<Search> }) {
   const params = await searchParams;
@@ -41,7 +33,7 @@ export default async function OnboardingPage({ searchParams }: { searchParams: P
   // (with a GitFacet enrollment, they may still create a workspace of their own).
   if (orgId && orgRole !== "org:admin" && params.step !== "workspace") redirect("/");
 
-  let view: OrgView = { workspace: null, installations: [] };
+  let view: OrgView = { workspace: null, installations: [], managedRepos: [] };
   let team: Team = { members: [], invitations: [] };
   let orgName = "";
   let hasOtherOrgs = false;
@@ -57,8 +49,9 @@ export default async function OnboardingPage({ searchParams }: { searchParams: P
 
   const repos = view.installations.flatMap((i) => i.repos);
   const enabled = repos.filter((r) => r.enabled);
+  const hasReadyRepo = view.managedRepos.some((r) => r.provisioningState === "ready" && r.enabled) || enabled.length > 0;
   const { current, steps } = onboarding(
-    { hasOrg: !!orgId, installations: view.installations.length, enabledRepos: enabled.length, teamSize: team.members.length + team.invitations.length },
+    { hasOrg: !!orgId, hasReadyRepo, teamSize: team.members.length + team.invitations.length },
     params.step,
   );
   const flash = flashFrom(params);
@@ -85,10 +78,8 @@ export default async function OnboardingPage({ searchParams }: { searchParams: P
       )}
 
       {current === "workspace" && <WorkspaceStep showExisting={!orgId && hasOtherOrgs} canCreate={await canCreateWorkspace()} />}
-      {current === "github" && <GithubStep view={view} configured={githubAppConfigured()} />}
-      {current === "repos" && <ReposStep view={view} enabledCount={enabled.length} setup={params.setup} viewer={{ userId, workspaceId: view.workspace?.id ?? "" }} />}
       {current === "team" && <TeamStep team={team} me={userId} />}
-      {current === "done" && <DoneStep repos={enabled.map((r) => r.githubRepo)} workspace={view.workspace?.slug ?? null} gateway={gatewayUrl()} invited={team.invitations.length} />}
+      {current === "done" && <DoneStep managed={view.managedRepos[0]} fallback={enabled[0]} workspace={view.workspace?.slug ?? null} gateway={gatewayUrl()} invited={team.invitations.length} />}
     </main>
   );
 }
@@ -100,7 +91,7 @@ function WorkspaceStep({ showExisting, canCreate }: { showExisting: boolean; can
         <CardTitle>{canCreate ? "Create your team\u2019s workspace" : "Workspaces are invite-only during the beta"}</CardTitle>
         <CardDescription>
           {canCreate ? (
-            "A workspace groups your GitHub repositories and the people who can access them. Name it after your team or company."
+            "A workspace groups your private GitFacet repository and the people who can access it. Name it after your team or company."
           ) : (
             <>
               To join your team&apos;s workspace, ask one of its admins for an invitation. To create a workspace for your organization,{" "}
@@ -115,122 +106,6 @@ function WorkspaceStep({ showExisting, canCreate }: { showExisting: boolean; can
       <CardContent>
         <CreateWorkspace showExisting={showExisting} canCreate={canCreate} />
       </CardContent>
-    </Card>
-  );
-}
-
-function GithubStep({ view, configured }: { view: OrgView; configured: boolean }) {
-  const connected = view.installations.length > 0;
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Connect GitHub</CardTitle>
-        <CardDescription>
-          Install the GitFacet app on your GitHub account or organization. You&apos;ll pick which repositories to share next: nothing is
-          exposed without your say-so.
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        {connected && (
-          <ul className="divide-y rounded-lg border">
-            {view.installations.map((i) => (
-              <li key={i.installationId} className="flex items-center gap-3 px-3 py-2.5">
-                <CheckCircle2 className="size-4 text-emerald-600" />
-                <span className="font-mono text-sm">{i.accountLogin}</span>
-                <Badge variant="outline">{i.accountType === "Organization" ? "Organization" : "Personal account"}</Badge>
-                <span className="ml-auto text-xs text-muted-foreground">
-                  {i.repos.length} repo{i.repos.length === 1 ? "" : "s"}
-                </span>
-              </li>
-            ))}
-          </ul>
-        )}
-        <ul className="space-y-1.5 text-sm text-muted-foreground">
-          <li>• Read and write access to the contents of the repositories you choose, and nothing else.</li>
-          <li>• No personal token is stored: GitFacet acts with the app&apos;s own identity.</li>
-        </ul>
-        {!configured && (
-          <p role="alert" className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-300">
-            The GitHub app isn&apos;t configured on this server yet.
-          </p>
-        )}
-      </CardContent>
-      <CardFooter className="flex flex-wrap gap-2">
-        {configured && (
-          <a href="/api/github/install?next=onboarding" className={buttonVariants({ size: "lg", variant: connected ? "outline" : "default" })}>
-            {connected ? <Plus /> : <FolderGit2 />}
-            {connected ? "Connect another account" : "Connect GitHub"}
-          </a>
-        )}
-        {connected && (
-          <Link href="/onboarding?step=repos" className={buttonVariants({ size: "lg" })}>
-            Choose repositories
-            <ArrowRight />
-          </Link>
-        )}
-      </CardFooter>
-    </Card>
-  );
-}
-
-function ReposStep({ view, enabledCount, setup, viewer }: { view: OrgView; enabledCount: number; setup?: string; viewer: { userId: string; workspaceId: string } }) {
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Choose the repositories to share</CardTitle>
-        <CardDescription>
-          Turn on the repositories to serve, then add yourself to each one. Members can clone them, filtered by their rights (<code>.permissions</code> files).
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-5">
-        {view.installations.map((inst) => (
-          <section key={inst.installationId} className="space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="font-mono text-sm font-medium">{inst.accountLogin}</h3>
-              <div className="flex items-center gap-2">
-                <a href={inst.htmlUrl} target="_blank" rel="noreferrer" className={buttonVariants({ variant: "ghost", size: "sm" })}>
-                  Add repositories on GitHub <ExternalLink />
-                </a>
-                <SyncButton installationId={inst.installationId} label="Refresh" />
-              </div>
-            </div>
-            {inst.repos.length === 0 ? (
-              <p className="rounded-lg border border-dashed px-3 py-6 text-center text-sm text-muted-foreground">
-                No repositories are accessible for this account yet. Add some on GitHub, then refresh.
-              </p>
-            ) : (
-              <ul className="divide-y rounded-lg border">
-                {inst.repos.map((r) => (
-                  <RepoRow key={r.id} repo={r} openSetup={r.id === setup} viewer={viewer} />
-                ))}
-              </ul>
-            )}
-          </section>
-        ))}
-        <CreateMemory
-          installations={view.installations.map((i) => ({ installationId: i.installationId, accountLogin: i.accountLogin, accountType: i.accountType, htmlUrl: i.htmlUrl, repositorySelection: i.repositorySelection }))}
-          defaultName={`${view.workspace?.slug ?? "workspace"}-memory`}
-          templateRepo={process.env.GITHUB_MEMORY_TEMPLATE_REPO ?? process.env.NEXT_PUBLIC_GITHUB_MEMORY_TEMPLATE_REPO}
-          webUrl={githubWebUrl()}
-          defaultOpen={view.installations.every((i) => i.repos.length === 0)}
-        />
-      </CardContent>
-      <CardFooter className="flex flex-wrap items-center justify-between gap-2">
-        <p className="text-sm text-muted-foreground">
-          {enabledCount === 0 ? "Enable at least one repository to continue." : `${enabledCount} repositor${enabledCount === 1 ? "y" : "ies"} shared.`}
-        </p>
-        {enabledCount > 0 ? (
-          <Link href="/onboarding?step=team" className={buttonVariants({ size: "lg" })}>
-            Invite your team
-            <ArrowRight />
-          </Link>
-        ) : (
-          <span className={buttonVariants({ size: "lg", className: "pointer-events-none opacity-50" })} aria-disabled>
-            Invite your team
-            <ArrowRight />
-          </span>
-        )}
-      </CardFooter>
     </Card>
   );
 }
@@ -271,8 +146,9 @@ function TeamStep({ team, me }: { team: Team; me: string }) {
   );
 }
 
-function DoneStep({ repos, workspace, gateway, invited }: { repos: string[]; workspace: string | null; gateway: string; invited: number }) {
-  const first = repos[0];
+function DoneStep({ managed, fallback, workspace, gateway, invited }: { managed?: OrgView["managedRepos"][number]; fallback?: OrgView["installations"][number]["repos"][number]; workspace: string | null; gateway: string; invited: number }) {
+  const ready = managed ? managed.provisioningState === "ready" && managed.enabled : !!fallback?.enabled;
+  const first = managed ?? fallback;
   return (
     <Card>
       <CardHeader>
@@ -281,16 +157,34 @@ function DoneStep({ repos, workspace, gateway, invited }: { repos: string[]; wor
           Your workspace is ready
         </CardTitle>
         <CardDescription>
-          {repos.length} repositor{repos.length === 1 ? "y" : "ies"} shared
+          {first ? "Your repository is available" : "Your workspace is ready"}
           {invited > 0 && `, ${invited} invitation${invited === 1 ? "" : "s"} pending`}. Here&apos;s how to clone a filtered view:
         </CardDescription>
       </CardHeader>
-      {first && workspace && (
+      {!ready && workspace && (
+        <CardContent>
+          <ProvisionWorkspace
+            workspaceSlug={workspace}
+            repoSlug={managed?.repoSlug ?? DEFAULT_MANAGED_REPO_SLUG}
+            initialState={managed?.provisioningState ?? "missing"}
+            initialError={managed?.provisioningError ?? null}
+          />
+        </CardContent>
+      )}
+      {first && workspace && ready && (
         <CardContent className="space-y-2">
-          <p className="font-mono text-sm font-medium">{replicaName(workspace, first)}</p>
-          {repoCommands(gateway, workspace, first).map((c) => (
+          <p className="font-mono text-sm font-medium">{managed ? managedRepoName(workspace, managed.repoSlug) : fallback!.githubRepo}</p>
+          {repoCommandsFor(gateway, workspace, managed ?? fallback!).map((c) => (
             <CopyCommand key={c} command={c} />
           ))}
+          {managed && (
+            <>
+              <p className="pt-4 font-medium">Start from an existing repository</p>
+              {existingRepoCommands(gateway, workspace, managed).map((c) => (
+                <CopyCommand key={c} command={c} />
+              ))}
+            </>
+          )}
         </CardContent>
       )}
       <CardFooter className="flex flex-wrap justify-end gap-2">

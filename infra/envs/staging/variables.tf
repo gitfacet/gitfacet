@@ -168,6 +168,71 @@ variable "github_oauth_client_secret" {
 }
 
 
+variable "github_storage_mode" {
+  description = "Managed GitHub Storage mode (variable GH_STORAGE_MODE). Empty disables storage integration."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "github_storage_app_id" {
+  description = "Managed GitHub Storage App ID (secret GH_STORAGE_APP_ID)."
+  type        = string
+  sensitive   = true
+  default     = ""
+  nullable    = false
+}
+
+variable "github_storage_app_private_key" {
+  description = "Managed GitHub Storage App private key (secret GH_STORAGE_APP_PRIVATE_KEY)."
+  type        = string
+  sensitive   = true
+  default     = ""
+  nullable    = false
+}
+
+variable "github_storage_org" {
+  description = "Managed GitHub Storage organization (variable GH_STORAGE_ORG)."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "github_storage_installation_id" {
+  description = "Managed GitHub Storage App installation ID (variable GH_STORAGE_INSTALLATION_ID)."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "github_storage_pool" {
+  description = "Managed GitHub Storage repository pool (variable GH_STORAGE_POOL)."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "github_storage_mutation_concurrency" {
+  description = "Managed GitHub Storage mutation concurrency (variable GH_STORAGE_MUTATION_CONCURRENCY)."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "github_storage_mutation_min_interval_ms" {
+  description = "Managed GitHub Storage minimum mutation interval in milliseconds (variable GH_STORAGE_MUTATION_MIN_INTERVAL_MS)."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "github_storage_max_retries" {
+  description = "Managed GitHub Storage maximum retries (variable GH_STORAGE_MAX_RETRIES)."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
 variable "github_app" {
   description = "Environment GitHub App values written by infra/github-app/create-app.sh."
   type = object({

@@ -26,9 +26,7 @@ export function useLanded() {
       {committed && (
         <p className="text-emerald-700 dark:text-emerald-400">
           Committed and pushed{" "}
-          <a href={committed.commitUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-mono underline">
-            {committed.commitSha.slice(0, 7)} <ExternalLink className="size-3" />
-          </a>
+          {committed.commitUrl ? <a href={committed.commitUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-mono underline">{committed.commitSha.slice(0, 7)} <ExternalLink className="size-3" /></a> : <span className="font-mono">{committed.commitSha.slice(0, 7)}</span>}
         </p>
       )}
     </div>

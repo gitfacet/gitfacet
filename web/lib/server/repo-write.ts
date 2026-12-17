@@ -1,129 +1,83 @@
 import "server-only";
-import { promisify } from "node:util";
-import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
 import { InstallationTokenError } from "@/lib/github-app";
-import { GitHubWriteError, headSha, loadRepo, rawText, type RepoSource } from "@/lib/github";
+import {
+  GitHubWriteError,
+  headSha,
+  loadRepo,
+  rawText,
+  type RepoSource,
+} from "@/lib/github";
 import type { ClientSecretStore } from "@/lib/client-credentials";
 import type { IdentityDeps, IdentityReadDeps } from "@/lib/identities-save";
 import type { MachineOwnership } from "@/lib/service-accounts";
 import { PUSH_FAILURE_TEXT, type PushFailure } from "@/lib/permissions-edit";
 import type { RepoRecord } from "@/lib/store";
 import { gatewayUrl, githubApiUrl } from "./env";
-import { tokens } from "./github-token";
+import { readTokenForRepo } from "./github-token";
 import { findOrgRepoById } from "./repo-access";
 import { store } from "./store";
 import { mintIdentityToken } from "./session";
-import { replicaName } from "../workspace-paths";
-import { classifyGatewayOutput, ensureGatewayParent, GatewayWriteError, gitEnvironment } from "./repo-write-git";
+import { gatewayCommit } from "../gateway-commit";
+import { GatewayWriteError } from "./repo-write-git";
 
-const execFileAsync = promisify(execFile);
+export { gatewayCommit } from "../gateway-commit";
 
-function basicHeader(token: string): string {
-  return `Authorization: Basic ${Buffer.from(`gitfacet-web:${token}`, "utf8").toString("base64")}`;
-}
-
-type RunGit = (args: string[], cwd?: string, auth?: string) => Promise<{ stdout: string; stderr: string }>;
-
-async function runGit(args: string[], cwd?: string, auth?: string): Promise<{ stdout: string; stderr: string }> {
-  try {
-    return await execFileAsync("git", args, {
-      cwd,
-      env: gitEnvironment(auth),
-      maxBuffer: 8 * 1024 * 1024,
-    });
-  } catch (err) {
-    const e = err as { stdout?: string; stderr?: string; message?: string };
-    const output = `${e.stderr ?? ""}\n${e.stdout ?? ""}\n${e.message ?? ""}`;
-    const classified = classifyGatewayOutput(output);
-    throw new GatewayWriteError(classified.status, classified.message);
-  }
-}
-
-type GatewayChange = { path: string; text: string | null };
-
-/**
- * Commits through the gateway's existing Git Smart HTTP receive-pack endpoint. The temporary
- * clone is the caller's filtered view, and the Basic password is the caller's short-lived OIDC
- * token. The gateway therefore performs the authoritative directory, path and push-policy checks.
- */
-export async function gatewayCommit(
-  input: {
-  gateway: string;
-  workspaceSlug: string;
-  repo: RepoRecord;
-  branch: string;
-  parent: string;
-  token: string;
-  changes: GatewayChange[];
-  message: string;
-  author?: { name: string; email: string };
-  upstreamHead: () => Promise<string>;
-},
-  deps: { runGit?: RunGit } = {},
-): Promise<{ sha: string }> {
-  const dir = await mkdtemp(join(tmpdir(), "gitfacet-web-write-"));
-  const auth = basicHeader(input.token);
-  const url = `${input.gateway}/${replicaName(input.workspaceSlug, input.repo.githubRepo)}.git`;
-  const run = deps.runGit ?? runGit;
-  try {
-    ensureGatewayParent(input.parent, await input.upstreamHead());
-    await run(["clone", "--branch", input.branch, "--single-branch", "--no-tags", url, dir], undefined, auth);
-    for (const change of input.changes) {
-      const path = join(dir, ...change.path.split("/"));
-      if (change.text === null) {
-        await rm(path, { force: true });
-      } else {
-        await mkdir(dirname(path), { recursive: true });
-        await writeFile(path, change.text, "utf8");
-      }
-    }
-    await run(["config", "user.name", input.author?.name || "GitFacet"], dir);
-    await run(["config", "user.email", input.author?.email || "gitfacet-web@localhost"], dir);
-    await run(["add", "-A", "--", "."], dir);
-    await run(["commit", "--no-verify", "-m", input.message], dir);
-    // Check the upstream branch again immediately before the gateway push. A stale parent is a
-    // conflict, never a successful overwrite of a concurrent GitHub edit.
-    ensureGatewayParent(input.parent, await input.upstreamHead());
-    await run(["push", "origin", `HEAD:refs/heads/${input.branch}`], dir, auth);
-    const sha = await input.upstreamHead();
-    if (!/^[0-9a-f]{40}$/.test(sha)) throw new GatewayWriteError(503, "The upstream did not return the updated branch head.");
-    return { sha };
-  } finally {
-    await rm(dir, { recursive: true, force: true }).catch(() => {});
-  }
-}
-
-export const noStore = (body: unknown, status = 200) => Response.json(body, { status, headers: { "Cache-Control": "no-store, private" } });
-export const fail = (status: number, error: string, message: string) => noStore({ error, message }, status);
+export const noStore = (body: unknown, status = 200) =>
+  Response.json(body, {
+    status,
+    headers: { "Cache-Control": "no-store, private" },
+  });
+export const fail = (status: number, error: string, message: string) =>
+  noStore({ error, message }, status);
 
 /**
  * A repository of the active organization with read access for previews and an authenticated
  * gateway-backed writer for post-bootstrap mutations. A repository of another organization,
  * disabled or unknown gets the same 404.
  */
-export async function writableRepo(orgId: string, id: string, caller: { sub: string; emails: string[] }): Promise<{ repo: RepoRecord; deps: IdentityDeps } | Response> {
+export async function writableRepo(
+  orgId: string,
+  id: string,
+  caller: { sub: string; emails: string[] },
+): Promise<{ repo: RepoRecord; deps: IdentityDeps } | Response> {
   const repo = await findOrgRepoById(orgId, id).catch(() => null);
-  if (!repo || !repo.enabled) return fail(404, "not_found", "Not found");
+  if (!repo || !repo.enabled || (repo.storageProvider === "managed_github" && repo.provisioningState !== "ready")) return fail(404, "not_found", "Not found");
   const workspace = await store.getWorkspaceByOrg(orgId).catch(() => null);
   if (!workspace) return fail(404, "not_found", "Not found");
   if (caller.emails.length === 0) {
-    return fail(403, "forbidden", "Verify your email address before saving changes through the gateway.");
+    return fail(
+      403,
+      "forbidden",
+      "Verify your email address before saving changes through the gateway.",
+    );
   }
   let src: RepoSource;
   try {
-    const token = await tokens().readToken(repo);
+    const token = await readTokenForRepo(repo);
     const identityToken = await mintIdentityToken(caller);
     const [owner, name] = repo.githubRepo.split("/");
-    src = { apiUrl: githubApiUrl(), owner, name, branch: repo.defaultBranch, token };
+    src = {
+      apiUrl: githubApiUrl(),
+      owner,
+      name,
+      branch: repo.defaultBranch,
+      token,
+    };
     let lastGatewayCommitSha: string | null = null;
     const commit = async (
       parent: string,
       change:
-        | { path: string; text: string; message: string; author?: { name: string; email: string } }
-        | { files: { path: string; text: string | null }[]; message: string; author?: { name: string; email: string } },
+        | {
+            path: string;
+            text: string;
+            message: string;
+            author?: { name: string; email: string };
+          }
+        | {
+            files: { path: string; text: string | null }[];
+            message: string;
+            author?: { name: string; email: string };
+          },
     ) => {
       const result = await gatewayCommit({
         gateway: gatewayUrl(),
@@ -132,7 +86,10 @@ export async function writableRepo(orgId: string, id: string, caller: { sub: str
         branch: repo.defaultBranch,
         parent,
         token: identityToken,
-        changes: "files" in change ? change.files : [{ path: change.path, text: change.text }],
+        changes:
+          "files" in change
+            ? change.files
+            : [{ path: change.path, text: change.text }],
         message: change.message,
         author: change.author,
         upstreamHead: () => headSha(src),
@@ -148,17 +105,31 @@ export async function writableRepo(orgId: string, id: string, caller: { sub: str
         headSha: () => headSha(src),
         createCommit: commit,
         compareAndSwap: async (_before, after) => {
-          if (lastGatewayCommitSha !== after) throw new GatewayWriteError(409, "The gateway commit did not match the requested compare-and-swap.");
+          if (lastGatewayCommitSha !== after)
+            throw new GatewayWriteError(
+              409,
+              "The gateway commit did not match the requested compare-and-swap.",
+            );
           const current = await headSha(src);
-          if (current !== after) throw new GatewayWriteError(409, "The upstream branch changed after the gateway write.");
+          if (current !== after)
+            throw new GatewayWriteError(
+              409,
+              "The upstream branch changed after the gateway write.",
+            );
           lastGatewayCommitSha = null;
         },
-        statusOf: (err) => (err instanceof GatewayWriteError || err instanceof GitHubWriteError ? err.status : null),
+        statusOf: (err) =>
+          err instanceof GatewayWriteError || err instanceof GitHubWriteError
+            ? err.status
+            : null,
       },
     };
   } catch (err) {
-    const f: PushFailure = err instanceof InstallationTokenError && err.failure !== "unavailable" ? "no_write" : "unavailable";
-    console.error("repo write: token:", (err as Error).message);
+    const f: PushFailure =
+      err instanceof InstallationTokenError && err.failure !== "unavailable"
+        ? "no_write"
+        : "unavailable";
+    console.error("repo write: token unavailable");
     return fail(f === "no_write" ? 403 : 503, f, PUSH_FAILURE_TEXT[f]);
   }
 }
@@ -166,29 +137,40 @@ export async function writableRepo(orgId: string, id: string, caller: { sub: str
 export function serviceAccountOwnership(repo: RepoRecord): MachineOwnership {
   const key = { workspaceId: repo.workspaceId, repoId: repo.id };
   return {
-    register: (machineId) => store.registerServiceAccount({ ...key, machineId }),
+    register: (machineId) =>
+      store.registerServiceAccount({ ...key, machineId }),
     owns: (machineId) => store.ownsServiceAccount({ ...key, machineId }),
-    unregister: (machineId) => store.unregisterServiceAccount({ ...key, machineId }),
+    unregister: (machineId) =>
+      store.unregisterServiceAccount({ ...key, machineId }),
   };
 }
 
 /** A repository reader for identity-token minting. It has no GitHub write operations. */
-export async function readableRepo(orgId: string, id: string): Promise<{ repo: RepoRecord; deps: IdentityReadDeps } | Response> {
+export async function readableRepo(
+  orgId: string,
+  id: string,
+): Promise<{ repo: RepoRecord; deps: IdentityReadDeps } | Response> {
   const repo = await findOrgRepoById(orgId, id).catch(() => null);
-  if (!repo || !repo.enabled) return fail(404, "not_found", "Not found");
+  if (!repo || !repo.enabled || (repo.storageProvider === "managed_github" && repo.provisioningState !== "ready")) return fail(404, "not_found", "Not found");
   try {
     return { repo, deps: await readDepsFor(repo) };
   } catch (err) {
-    console.error("repo read: token:", (err as Error).message);
+    console.error("repo read: token unavailable");
     return fail(503, "unavailable", PUSH_FAILURE_TEXT.unavailable);
   }
 }
 
 /** Read-only GitHub access to a repository the caller has already been checked against. */
 export async function readDepsFor(repo: RepoRecord): Promise<IdentityReadDeps> {
-  const token = await tokens().readToken(repo);
+  const token = await readTokenForRepo(repo);
   const [owner, name] = repo.githubRepo.split("/");
-  const src: RepoSource = { apiUrl: githubApiUrl(), owner, name, branch: repo.defaultBranch, token };
+  const src: RepoSource = {
+    apiUrl: githubApiUrl(),
+    owner,
+    name,
+    branch: repo.defaultBranch,
+    token,
+  };
   return {
     loadHead: () => loadRepo(src),
     readText: (sha, path) => rawText(src, sha, path),
@@ -200,9 +182,11 @@ export async function readDepsFor(repo: RepoRecord): Promise<IdentityReadDeps> {
 export function clientSecretStore(repo: RepoRecord): ClientSecretStore {
   const key = { workspaceId: repo.workspaceId, repoId: repo.id };
   return {
-    clientId: (machineId) => store.serviceAccountClientId({ ...key, machineId }),
+    clientId: (machineId) =>
+      store.serviceAccountClientId({ ...key, machineId }),
     list: (machineId) => store.listClientSecrets({ ...key, machineId }),
     add: (input) => store.addClientSecret({ ...key, ...input }),
-    revoke: (machineId, secretId) => store.revokeClientSecret({ ...key, machineId, secretId }),
+    revoke: (machineId, secretId) =>
+      store.revokeClientSecret({ ...key, machineId, secretId }),
   };
 }

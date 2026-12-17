@@ -5,7 +5,7 @@ import { baseName, visibilityMap, type Entry, type RepoModel } from "./acl.ts";
 import { isSafePath, looksBinary, type ReaderCoreContext } from "./reader.ts";
 import { publicOrigin } from "./origin.ts";
 import type { RepoRecord, WorkspaceRow } from "./store.ts";
-import { isReservedWorkspaceSlug, readerPath } from "./workspace-paths.ts";
+import { isReservedWorkspaceSlug, repoPublicId, repoReaderPath } from "./workspace-paths.ts";
 import { MCP_INSTRUCTIONS, MCP_TOOL_TEXT, type McpToolName } from "./mcp-text.ts";
 import { SectionCache } from "./search/cache.ts";
 import { excerpt, indexSections, rank, type IndexedSection, type SearchDoc } from "./search/rank.ts";
@@ -287,8 +287,32 @@ function hasReadableAccess(ctx: LoadedRepo): boolean {
   return false;
 }
 
-function logCall(identity: McpIdentity, workspace: string, tool: string, target: string, repo: string, sha: string, outcome: string, deps: McpDeps) {
-  (deps.log ?? ((line) => console.info(JSON.stringify(line))))({ time: (deps.now ?? (() => new Date().toISOString()))(), userId: identity.userId, workspace, repo, tool, target, sha, outcome });
+function safeLogValue(value: string): string {
+  return value
+    .replace(/gitfacet-repos/gi, "[redacted]")
+    .replace(/\br-[0-9a-hjkmnp-tv-z]{20,}\b/gi, "[redacted]");
+}
+
+function logCall(
+  identity: McpIdentity,
+  workspace: string,
+  tool: string,
+  target: string,
+  repo: string,
+  sha: string,
+  outcome: string,
+  deps: McpDeps,
+) {
+  (deps.log ?? ((line) => console.info(JSON.stringify(line))))({
+    time: (deps.now ?? (() => new Date().toISOString()))(),
+    userId: identity.userId,
+    workspace: safeLogValue(workspace),
+    repo: safeLogValue(repo),
+    tool,
+    target: safeLogValue(target),
+    sha: safeLogValue(sha),
+    outcome,
+  });
 }
 
 /** Document id: `<owner>/<name>:<path>` (a colon can't appear in a GitHub owner or repository name). */
@@ -299,13 +323,14 @@ export function parseDocumentId(id: string): { repo: string; path: string } | nu
 }
 
 /** Reader page of a document, with the section's anchor. */
-export function documentUrl(origin: string, workspace: string, githubRepo: string, path: string, anchor?: string | null): string {
-  return `${origin}${readerPath(workspace, githubRepo, path)}${anchor ? `#${encodeURIComponent(anchor)}` : ""}`;
+export function documentUrl(origin: string, workspace: string, githubRepo: string, path: string, anchor?: string | null, record?: RepoRecord): string {
+  const base = record ? repoReaderPath(workspace, record) : `/${encodeURIComponent(workspace)}/gh/${githubRepo.split("/").map(encodeURIComponent).join("/")}/read`;
+  return `${origin}${record ? `${base}${path ? `/${path.split("/").map(encodeURIComponent).join("/")}` : ""}` : base.replace(/\/read$/, `/read${path ? `/${path.split("/").map(encodeURIComponent).join("/")}` : ""}`)}${anchor ? `#${encodeURIComponent(anchor)}` : ""}`;
 }
 
 /** One error for a repository that is unknown, disabled, not linked or unreadable, listing what the caller can read. */
-function repoError(readable: LoadedRepo[], message = "repository not found"): ToolResult {
-  const names = readable.map((r) => r.record.githubRepo);
+function repoError(readable: LoadedRepo[], workspace: string, message = "repository not found"): ToolResult {
+  const names = readable.map((r) => repoPublicId(workspace, r.record));
   return textResult(
     names.length ? `${message}. Repositories you can read: ${names.join(", ")}` : `${message}. You can't read any repository in this workspace yet.`,
     true,
@@ -319,7 +344,7 @@ export function createToolCaller(deps: McpDeps) {
 
   /** Every enabled repository the caller can read, by name. Any repository failing to load fails the call. */
   async function readableRepos(workspace: McpWorkspace, identity: McpIdentity): Promise<LoadedRepo[]> {
-    const records = (await deps.listRepos(workspace)).filter((r) => r.enabled).sort((a, b) => a.githubRepo.localeCompare(b.githubRepo));
+    const records = (await deps.listRepos(workspace)).filter((r) => r.enabled && !(r.storageProvider === "managed_github" && r.provisioningState !== "ready")).sort((a, b) => repoPublicId(workspace.slug, a).localeCompare(repoPublicId(workspace.slug, b)));
     const loaded = await Promise.all(records.map((r) => deps.loadRepo(r, identity, workspace)));
     return loaded.filter(hasReadableAccess);
   }
@@ -334,7 +359,7 @@ export function createToolCaller(deps: McpDeps) {
   }
 
   return async function callTool(tool: string, args: Record<string, unknown>, workspace: McpWorkspace, identity: McpIdentity, call: CallContext = { origin: "" }): Promise<ToolResult> {
-    const url = (repo: string, path: string, anchor?: string | null) => documentUrl(call.origin, workspace.slug, repo, path, anchor);
+    const url = (repo: string, path: string, anchor?: string | null, record?: RepoRecord) => documentUrl(call.origin, workspace.slug, repo, path, anchor, record);
     let target = safeString(args, "id") ?? safeString(args, "query") ?? safeString(args, "path") ?? "";
     let repoName = safeString(args, "repo") ?? "";
     let sha = "";
@@ -345,16 +370,16 @@ export function createToolCaller(deps: McpDeps) {
     try {
       if (tool === "list_repositories") {
         const readable = await readableRepos(workspace, identity);
-        repoName = readable.map((r) => r.record.githubRepo).join(",");
+        repoName = readable.map((r) => repoPublicId(workspace.slug, r.record)).join(",");
         sha = readable.map((r) => r.sha).join(",");
         return done(textResult({
           workspace: { name: workspace.name, slug: workspace.slug },
           repositories: readable.map((r) => ({
-            repo: r.record.githubRepo,
+            repo: repoPublicId(workspace.slug, r.record),
             you: r.me,
             groups: Object.entries(r.model.org.groups).filter(([, members]) => members.includes(r.me!)).map(([name]) => `@${name}`),
             commit: r.sha,
-            url: url(r.record.githubRepo, ""),
+            url: url(repoPublicId(workspace.slug, r.record), "", null, r.record),
           })),
         }));
       }
@@ -365,15 +390,15 @@ export function createToolCaller(deps: McpDeps) {
         if (!parsed) return done(notFound());
         repoName = parsed.repo;
         target = parsed.path;
-        const record = (await deps.listRepos(workspace)).find((r) => r.enabled && sameRepo(r.githubRepo, parsed.repo));
+        const record = (await deps.listRepos(workspace)).find((r) => r.enabled && !(r.storageProvider === "managed_github" && r.provisioningState !== "ready") && sameRepo(repoPublicId(workspace.slug, r), parsed.repo));
         if (!record) return done(notFound());
         const ctx = await deps.loadRepo(record, identity, workspace);
         sha = ctx.sha;
         const entry = ctx.me ? visibleTarget(ctx, parsed.path, "file") : undefined;
         if (!entry) return done(notFound());
-        const repo = record.githubRepo;
+        const repo = repoPublicId(workspace.slug, record);
         const metadata = { repo, path: entry.path, commit: ctx.sha, role: ctx.visibility.get(entry.path)?.role ?? "read" };
-        const base = { id: documentId(repo, entry.path), url: url(repo, entry.path) };
+        const base = { id: documentId(repo, entry.path), url: url(repo, entry.path, null, record) };
         const fileTitle = baseName(entry.path);
         if ((entry.size ?? 0) > MAX_FILE_BYTES) return done(textResult({ ...base, title: fileTitle, text: "", metadata: { ...metadata, size: entry.size, note: "file exceeds 512 KiB: open it with the url" } }));
         const text = await deps.readFile(ctx, entry);
@@ -395,13 +420,13 @@ export function createToolCaller(deps: McpDeps) {
         const readable = await readableRepos(workspace, identity);
         const requested = safeString(args, "repo");
         let ctx: LoadedRepo | undefined;
-        if (requested) ctx = readable.find((r) => sameRepo(r.record.githubRepo, requested));
+        if (requested) ctx = readable.find((r) => sameRepo(repoPublicId(workspace.slug, r.record), requested));
         else if (readable.length === 1) ctx = readable[0];
-        else if (readable.length > 1) return done(repoError(readable, "repo is required"));
-        if (!ctx) return done(repoError(readable));
-        repoName = ctx.record.githubRepo;
+        else if (readable.length > 1) return done(repoError(readable, workspace.slug, "repo is required"));
+        if (!ctx) return done(repoError(readable, workspace.slug));
+        repoName = repoPublicId(workspace.slug, ctx.record);
         sha = ctx.sha;
-        const repo = ctx.record.githubRepo;
+        const repo = repoPublicId(workspace.slug, ctx.record);
         const path = safeString(args, "path") ?? "";
         target = path;
         const depth = Math.max(1, Math.min(5, Math.floor(safeNumber(args, "depth") ?? 2)));
@@ -413,8 +438,8 @@ export function createToolCaller(deps: McpDeps) {
           if (!rest || rest.split("/").length > depth) continue;
           const vis = ctx.visibility.get(entry.path)?.vis;
           if (vis === "hidden" || (entry.type === "file" && vis !== "full")) continue;
-          if (entry.type === "dir") directories.push({ path: entry.path, name: baseName(entry.path), url: url(repo, entry.path) });
-          else files.push({ id: documentId(repo, entry.path), path: entry.path, name: baseName(entry.path), size: entry.size ?? null, url: url(repo, entry.path) });
+          if (entry.type === "dir") directories.push({ path: entry.path, name: baseName(entry.path), url: url(repo, entry.path, null, ctx.record) });
+          else files.push({ id: documentId(repo, entry.path), path: entry.path, name: baseName(entry.path), size: entry.size ?? null, url: url(repo, entry.path, null, ctx.record) });
         }
         const byPath = (a: unknown, b: unknown) => (a as { path: string }).path.localeCompare((b as { path: string }).path);
         return done(textResult({ repo, commit: ctx.sha, path, directories: directories.sort(byPath), files: files.sort(byPath) }));
@@ -428,17 +453,17 @@ export function createToolCaller(deps: McpDeps) {
         const prefix = safeString(args, "path") ?? "";
         let scope = readable;
         if (requested) {
-          const one = readable.find((r) => sameRepo(r.record.githubRepo, requested));
-          if (!one) return done(repoError(readable));
+          const one = readable.find((r) => sameRepo(repoPublicId(workspace.slug, r.record), requested));
+          if (!one) return done(repoError(readable, workspace.slug));
           scope = [one];
         } else if (prefix) {
-          if (readable.length !== 1) return done(repoError(readable, "path needs repo"));
+          if (readable.length !== 1) return done(repoError(readable, workspace.slug, "path needs repo"));
           scope = readable;
         }
         if (prefix && (!isSafePath(prefix) || !visibleTarget(scope[0], prefix))) return done(notFound());
-        repoName = scope.map((r) => r.record.githubRepo).join(",");
+        repoName = scope.map((r) => repoPublicId(workspace.slug, r.record)).join(",");
         sha = scope.map((r) => r.sha).join(",");
-        const commits = Object.fromEntries(scope.map((r) => [r.record.githubRepo, r.sha]));
+        const commits = Object.fromEntries(scope.map((r) => [repoPublicId(workspace.slug, r.record), r.sha]));
         const parsed = parseQuery(query);
         if (!parsed.terms.length && !parsed.phrases.length) return done(textResult({ results: [], truncated: false, commits }));
 
@@ -461,14 +486,14 @@ export function createToolCaller(deps: McpDeps) {
 
         // Index them, a few at a time, within the build budget.
         const deadline = Date.now() + (deps.searchBudgetMs ?? SEARCH_BUILD_MS);
-        const docs: (SearchDoc & { repo: string; path: string })[] = [];
+        const docs: (SearchDoc & { repo: string; path: string; record: RepoRecord })[] = [];
         let next = 0;
         const worker = async () => {
           while (next < candidates.length) {
             if (Date.now() > deadline) { truncated = true; return; }
             const { ctx, entry } = candidates[next++];
             const secs = await sectionsFor(ctx, entry);
-            if (secs.length) docs.push({ id: documentId(ctx.record.githubRepo, entry.path), repo: ctx.record.githubRepo, path: entry.path, sections: secs });
+            if (secs.length) { const publicRepo = repoPublicId(workspace.slug, ctx.record); docs.push({ id: documentId(publicRepo, entry.path), repo: publicRepo, path: entry.path, record: ctx.record, sections: secs }); }
           }
         };
         await Promise.all(Array.from({ length: SEARCH_CONCURRENCY }, worker));
@@ -479,7 +504,7 @@ export function createToolCaller(deps: McpDeps) {
           return {
             id: hit.id,
             title: hit.section.title,
-            url: url(d.repo, d.path, hit.section.anchor),
+            url: url(d.repo, d.path, hit.section.anchor, d.record),
             repo: d.repo,
             path: d.path,
             section: hit.section.headingPath.join(" > ") || null,
@@ -518,7 +543,7 @@ export function createServerMcpCaller<S extends McpSource = McpSource>(deps: {
       const res = await deps.loadReaderContext(
         { sub: identity.userId, emails: identity.emails },
         workspace.slug,
-        record.githubRepo.toLowerCase(),
+        repoPublicId(workspace.slug, record).toLowerCase(),
         { workspace: { slug: workspace.slug, name: workspace.name }, record },
       );
       if (res.kind !== "ok") throw new Error(`repo ${res.kind}`);

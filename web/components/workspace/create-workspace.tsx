@@ -40,6 +40,11 @@ export function CreateWorkspace({ showExisting, canCreate }: { showExisting: boo
       const { data, error } = await authClient.organization.create({ name: name.trim(), slug: orgSlug(name) });
       if (error || !data) throw error;
       await activate(data.id);
+      void fetch("/api/org/repos/provision", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repoSlug: "workspace" }),
+      }).catch(() => undefined);
     } catch (err) {
       setError(authMessage(err, "The workspace couldn't be created. Please try again."));
       setBusy(null);

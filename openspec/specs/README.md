@@ -21,6 +21,7 @@ Format: each capability has a `spec.md` with `## Purpose`, then `### Requirement
 | [`load-robustness`](load-robustness/spec.md) | Latency, concurrency, shutdown, keepalive, restart, and isolation budgets | In place (`tests/e2e/run-load.sh`) |
 | [`banc-e2e`](banc-e2e/spec.md) | Hermetic end-to-end suite and its 72 scenarios | Suite in place (read); catalog to wire up |
 | [`onboarding-memory-bootstrap`](onboarding-memory-bootstrap/spec.md) | Least-privilege empty-memory creation and existing-repository access bootstrap | In place in `web/` |
+| [`managed-github-storage`](managed-github-storage/spec.md) | Isolated managed GitHub storage, scoped upstream tokens, provisioning, and simplified onboarding | Designed; implementation follows the managed-storage OpenSpec change |
 
 ## Decisions reflected everywhere
 
@@ -31,6 +32,7 @@ Format: each capability has a `spec.md` with `## Purpose`, then `### Requirement
 5. Refusals: `remote: git-acl: denied: <path>: <code>: <explanation>`, priority `unauthorized` > `format` > `file-too-large` > `different-readers`, no leak ([ADR-002](../../docs/adr/ADR-002-controle-push.md)).
 6. Sign-in through the `gfct` CLI and the `/.well-known/oauth-protected-resource` discovery ([ADR-005](../../docs/adr/ADR-005-authentification-duale.md)).
 7. E2E suite in `dev` in front of a local repository, separate from the Railway deployment in `oidc` with a private image ([ADR-004](../../docs/adr/ADR-004-packaging-docker-railway.md)).
+8. Managed SaaS workspaces use the isolated `gitfacet-repos` storage organization and the `gitfacet-storage` App; customer GitHub OAuth and optional BYO GitHub remain separate and least-privilege ([ADR-020](../../docs/adr/ADR-020-managed-github-storage.md)).
 
 ## Changing a specification
 

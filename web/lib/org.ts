@@ -1,6 +1,6 @@
 // Organization routes (§4.3.2): read by any member, write by `org:admin` only,
 // always scoped to the active organization.
-import type { InstallationRow, RepoRecord, Store } from "./store.ts";
+import type { InstallationRow, ProvisioningState, RepoRecord, Store } from "./store.ts";
 
 export type OrgSession = { userId: string; orgId: string | null; orgRole: string | null };
 
@@ -20,25 +20,52 @@ export function checkOrigin(origin: string | null, appUrl: string | undefined): 
 
 export const isAdmin = (s: OrgSession | null) => !!s?.orgId && s.orgRole === "org:admin";
 
+export type ManagedRepoSummary = {
+  id: string;
+  storageProvider: "managed_github";
+  repoSlug: string;
+  defaultBranch: string;
+  private: boolean;
+  enabled: boolean;
+  provisioningState: ProvisioningState;
+  provisioningError: string | null;
+};
+
+type PublicRepo = Omit<RepoRecord, "workspaceId" | "storageOrg" | "storageRepoName" | "storageInstallationId" | "storageRepoId">;
+
 export type OrgView = {
   workspace: { id: string; slug: string; name: string } | null;
-  installations: (Omit<InstallationRow, "orgId" | "workspaceId"> & { repos: Omit<RepoRecord, "workspaceId">[] })[];
+  installations: (Omit<InstallationRow, "orgId" | "workspaceId"> & { repos: PublicRepo[] })[];
+  managedRepos: ManagedRepoSummary[];
 };
 
 export async function loadOrgView(orgId: string, store: Store): Promise<OrgView> {
   const ws = await store.getWorkspaceByOrg(orgId);
-  if (!ws) return { workspace: null, installations: [] };
+  if (!ws) return { workspace: null, installations: [], managedRepos: [] };
   const [insts, repos] = await Promise.all([store.listInstallations(ws.id), store.listWorkspaceRepos(ws.id)]);
   return {
     workspace: { id: ws.id, slug: ws.slug, name: ws.name },
+    managedRepos: repos
+      .filter((r) => r.storageProvider === "managed_github" && !!r.repoSlug)
+      .sort((a, b) => (a.repoSlug ?? "").localeCompare(b.repoSlug ?? ""))
+      .map((r) => ({
+        id: r.id,
+        storageProvider: "managed_github" as const,
+        repoSlug: r.repoSlug!,
+        defaultBranch: r.defaultBranch,
+        private: r.private,
+        enabled: r.enabled,
+        provisioningState: r.provisioningState ?? "ready",
+        provisioningError: r.provisioningError ?? null,
+      })),
     installations: insts
       .filter((i) => i.status !== "deleted")
       .map(({ orgId: _c, workspaceId: _w, ...i }) => ({
         ...i,
         repos: repos
-          .filter((r) => r.installationId === i.installationId)
+          .filter((r) => r.storageProvider !== "managed_github" && r.installationId === i.installationId)
           .sort((a, b) => a.githubRepo.localeCompare(b.githubRepo))
-          .map(({ workspaceId: _x, ...r }) => r),
+          .map(({ workspaceId: _x, storageOrg: _so, storageRepoName: _sn, storageInstallationId: _si, storageRepoId: _sr, ...r }) => r),
       })),
   };
 }
@@ -96,6 +123,7 @@ export async function patchRepo(ctx: MutationCtx, id: string, body: unknown): Pr
   if (typeof enabled !== "boolean") return err(400, "invalid_request");
   const repo = await ownedRepo(ctx.session!, id, ctx.store);
   if (!repo) return err(404, "not_found");
+  if (enabled && repo.storageProvider === "managed_github" && repo.provisioningState !== "ready") return err(409, "not_ready");
   await ctx.store.setRepoEnabled(repo.id, enabled);
   return { status: 200, body: { id: repo.id, enabled } };
 }

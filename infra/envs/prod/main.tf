@@ -30,8 +30,26 @@ locals {
     for k, v in { GITFACET_ADMIN_ORG_ID = var.gitfacet_admin_org_id } : k => v if v != ""
   }
 
+  web_storage_variables = {
+    for k, v in {
+      GITHUB_STORAGE_MODE                     = var.github_storage_mode
+      GITHUB_STORAGE_ORG                      = var.github_storage_org
+      GITHUB_STORAGE_INSTALLATION_ID          = var.github_storage_installation_id
+      GITHUB_STORAGE_POOL                     = var.github_storage_pool
+      GITHUB_STORAGE_MUTATION_CONCURRENCY     = var.github_storage_mutation_concurrency
+      GITHUB_STORAGE_MUTATION_MIN_INTERVAL_MS = var.github_storage_mutation_min_interval_ms
+      GITHUB_STORAGE_MAX_RETRIES              = var.github_storage_max_retries
+    } : k => v if v != ""
+  }
+
   web_optional_secrets = {
-    for k, v in { BETTER_AUTH_API_KEY = var.better_auth_api_key, SMTP_PASSWORD = var.resend_api_key, SLACK_BOT_TOKEN = var.slack_bot_token } : k => v if v != ""
+    for k, v in {
+      BETTER_AUTH_API_KEY            = var.better_auth_api_key
+      SMTP_PASSWORD                  = var.resend_api_key
+      SLACK_BOT_TOKEN                = var.slack_bot_token
+      GITHUB_STORAGE_APP_ID          = var.github_storage_app_id
+      GITHUB_STORAGE_APP_PRIVATE_KEY = var.github_storage_app_private_key
+    } : k => v if v != ""
   }
 }
 
@@ -76,7 +94,7 @@ module "railway" {
     GITHUB_APP_SLUG        = var.github_app.slug
     GOOGLE_CLIENT_ID       = var.google_client_id
     GITHUB_OAUTH_CLIENT_ID = var.github_oauth_client_id
-  }, local.web_email_variables, local.web_admin_variables)
+  }, local.web_email_variables, local.web_admin_variables, local.web_storage_variables)
   web_secret_variables = merge({
     BETTER_AUTH_SECRET         = var.better_auth_secret
     GOOGLE_CLIENT_SECRET       = var.google_client_secret

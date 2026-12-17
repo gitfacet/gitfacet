@@ -706,7 +706,7 @@ export async function executeRepoBootstrap(deps: ExecuteRepoBootstrapDeps, req: 
   return bootstrapFailure("moved");
 }
 
-export type BootstrapRouteRepo = { id: string; installationId: number; githubRepo: string; defaultBranch: string; enabled: boolean };
+export type BootstrapRouteRepo = { id: string; installationId: number | null; storageProvider?: "byo_github" | "managed_github"; githubRepo: string; defaultBranch: string; enabled: boolean };
 export type BootstrapRepoSource = { apiUrl: string; owner: string; name: string; branch: string; token: string };
 
 export type BootstrapRouteDeps<Repo extends BootstrapRouteRepo = BootstrapRouteRepo> = {
@@ -715,7 +715,7 @@ export type BootstrapRouteDeps<Repo extends BootstrapRouteRepo = BootstrapRouteR
   isOrgAdmin(userId: string, orgId: string): Promise<boolean>;
   currentIdentity(): Promise<{ sub: string; emails: string[] } | null>;
   /** The caller's own, recent proof of GitHub write access to this repository, if any. */
-  verifiedAccess(req: Request, target: { userId: string; orgId: string; repoId: string; installationId: number }): { login: string } | null;
+  verifiedAccess(req: Request, target: { userId: string; orgId: string; repoId: string; installationId: number | null }): { login: string } | null;
   findOrgRepoById(orgId: string, id: string): Promise<Repo | null>;
   readToken(repo: Repo): Promise<string>;
   repoToken(repo: Repo): Promise<{ token: string }>;
@@ -853,13 +853,19 @@ export async function handleBootstrapPost<Repo extends BootstrapRouteRepo>(req: 
       { digest: typeof body.digest === "string" ? body.digest : undefined, join: body.join === true, username: body.username as string | undefined, identity: { sub: c.identity.sub, emails: c.identity.emails }, issuerUrl: deps.issuer(), authorEmail: c.identity.emails[0] },
     );
     if (!result.ok) return bootstrapFail(result.status, result.error, result.message);
-    return bootstrapJson({ ok: true, commitSha: result.commitSha, commitUrl: `${deps.githubWebUrl()}/${c.repo.githubRepo}/commit/${result.commitSha}`, files: result.files, memberName: result.memberName });
+    return bootstrapJson({
+      ok: true,
+      commitSha: result.commitSha,
+      commitUrl: c.repo.storageProvider === "managed_github" ? null : `${deps.githubWebUrl()}/${c.repo.githubRepo}/commit/${result.commitSha}`,
+      files: result.files,
+      memberName: result.memberName,
+    });
   } catch (err) {
     if (deps.isTokenError(err)) {
       const f: PushFailure = deps.isNoWriteTokenError(err) ? "no_write" : "unavailable";
       return bootstrapFail(f === "no_write" ? 403 : 503, f, PUSH_FAILURE_TEXT[f]);
     }
-    console.error("bootstrap POST:", (err as Error).message);
+    console.error("bootstrap POST: unavailable");
     return bootstrapFail(503, "unavailable");
   }
 }

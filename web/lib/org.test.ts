@@ -1,7 +1,7 @@
 // Organization routes: read by members, write by admins, Origin verified.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkOrigin, detachOrgInstallation, getOrgInstallationImpact, listOrgRepos, patchRepo, syncOrgInstallation, type OrgView } from "./org.ts";
+import { checkOrigin, detachOrgInstallation, getOrgInstallationImpact, listOrgRepos, loadOrgView, patchRepo, syncOrgInstallation, type OrgView } from "./org.ts";
 import { memoryStore } from "./testing/memory-store.ts";
 import { repoCommands } from "./commands.ts";
 
@@ -43,6 +43,57 @@ test("a member reads but cannot mutate", async () => {
   assert.equal((await syncOrgInstallation(ctx, "7", async () => {})).status, 403);
   assert.equal((await detachOrgInstallation(ctx, "7", () => {})).status, 403);
   assert.equal(repoA.enabled, true);
+});
+
+test("managed repositories are public summaries and never leak storage coordinates", async () => {
+  const { store } = await setup();
+  const workspace = (await store.getWorkspaceByOrg("org_a"))!;
+  const managed = await store.createManagedRepoPlaceholder({
+    workspaceId: workspace.id,
+    repoSlug: "workspace",
+    storageOrg: "gitfacet-repos",
+    storageInstallationId: 99,
+    storageRepoName: "r-01ar3a4b5c6d7e8f9g0h1j2k3m",
+  });
+  await store.markManagedRepoReady(managed.id, { storageRepoId: 42, defaultBranch: "main" });
+  const view = await loadOrgView("org_a", store);
+  assert.deepEqual(view.managedRepos, [
+    {
+      id: managed.id,
+      storageProvider: "managed_github",
+      repoSlug: "workspace",
+      defaultBranch: "main",
+      private: true,
+      enabled: true,
+      provisioningState: "ready",
+      provisioningError: null,
+    },
+  ]);
+  assert.deepEqual(view.installations.flatMap((installation) => installation.repos.map((repo) => repo.githubRepo)), ["acme/docs"]);
+  const serialized = JSON.stringify(view);
+  for (const internal of ["gitfacet-repos", "r-01ar3a4b5c6d7e8f9g0h1j2k3m", "storageOrg", "storageRepoName", "storageInstallationId", "storageRepoId"]) {
+    assert.equal(serialized.includes(internal), false, internal);
+  }
+  assert.equal(serialized.includes(managed.githubRepo), false);
+});
+
+test("managed repositories cannot be enabled before provisioning is ready", async () => {
+  const { store } = await setup();
+  const workspace = (await store.getWorkspaceByOrg("org_a"))!;
+  const managed = await store.createManagedRepoPlaceholder({
+    workspaceId: workspace.id,
+    repoSlug: "workspace",
+    storageOrg: "gitfacet-repos",
+    storageInstallationId: 99,
+    storageRepoName: "r-01ar3a4b5c6d7e8f9g0h1j2k3m",
+  });
+  const ctx = { session: admin, origin: APP, appUrl: APP, store };
+  assert.equal((await patchRepo(ctx, managed.id, { enabled: true })).status, 409);
+  await store.markManagedRepoFailed(managed.id, "storage operation unavailable");
+  assert.equal((await patchRepo(ctx, managed.id, { enabled: true })).status, 409);
+  await store.markManagedRepoReady(managed.id, { storageRepoId: 42, defaultBranch: "main" });
+  assert.equal((await patchRepo(ctx, managed.id, { enabled: false })).status, 200);
+  assert.equal((await patchRepo(ctx, managed.id, { enabled: true })).status, 200);
 });
 
 test("an admin of another organization sees and mutates nothing", async () => {

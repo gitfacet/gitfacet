@@ -9,6 +9,8 @@
 // A workspace slug shares the first path segment with the app's own routes, so those names (and
 // the gateway's) can never be a workspace slug.
 
+import type { RepoRecord } from "./store.ts";
+
 /** First path segments the app or the gateway already uses. */
 export const RESERVED_WORKSPACE_SLUGS: ReadonlySet<string> = new Set([
   // app routes
@@ -51,6 +53,19 @@ export function workspacePath(slug: string): string {
   return `/${encodeURIComponent(slug)}`;
 }
 
+export function managedRepoName(slug: string, repoSlug: string): string {
+  return `${slug}/${repoSlug}`;
+}
+
+export function managedRepoPath(slug: string, repoSlug: string): string {
+  return `${workspacePath(slug)}/${encodeURIComponent(repoSlug)}`;
+}
+
+export function managedReaderPath(slug: string, repoSlug: string, path = ""): string {
+  const tail = path ? `/${path.split("/").map(encodeURIComponent).join("/")}` : "";
+  return `${managedRepoPath(slug, repoSlug)}/read${tail}`;
+}
+
 /**
  * Path segments the app uses directly under a workspace (`/<workspace>/<segment>`), so they can
  * never name a GitFacet repository there.
@@ -82,6 +97,32 @@ export function replicaPath(slug: string, githubRepo: string): string {
 export function readerPath(slug: string, githubRepo: string, path = ""): string {
   const tail = path ? `/${path.split("/").map(encodeURIComponent).join("/")}` : "";
   return `${replicaPath(slug, githubRepo)}/read${tail}`;
+}
+
+type RepoPathRecord = Pick<RepoRecord, "storageProvider" | "repoSlug" | "githubRepo">;
+
+export function isManagedRepo(repo: RepoPathRecord): boolean {
+  return repo.storageProvider === "managed_github";
+}
+
+export function repoPublicId(workspaceSlug: string, repo: RepoPathRecord): string {
+  return isManagedRepo(repo) ? managedRepoName(workspaceSlug, repo.repoSlug ?? "workspace") : repo.githubRepo;
+}
+
+export function repoDisplayName(workspaceSlug: string, repo: RepoPathRecord): string {
+  return isManagedRepo(repo) ? managedRepoName(workspaceSlug, repo.repoSlug ?? "workspace") : replicaName(workspaceSlug, repo.githubRepo);
+}
+
+export function repoShortName(repo: RepoPathRecord): string {
+  return isManagedRepo(repo) ? repo.repoSlug ?? "workspace" : repo.githubRepo.split("/")[1] ?? repo.githubRepo;
+}
+
+export function repoWebPath(workspaceSlug: string, repo: RepoPathRecord): string {
+  return isManagedRepo(repo) ? managedRepoPath(workspaceSlug, repo.repoSlug ?? "workspace") : replicaPath(workspaceSlug, repo.githubRepo);
+}
+
+export function repoReaderPath(workspaceSlug: string, repo: RepoPathRecord, path = ""): string {
+  return isManagedRepo(repo) ? managedReaderPath(workspaceSlug, repo.repoSlug ?? "workspace", path) : readerPath(workspaceSlug, repo.githubRepo, path);
 }
 
 /** Query string to carry over a redirect, keeping only the given keys. */
