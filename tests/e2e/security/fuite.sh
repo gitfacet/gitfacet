@@ -59,7 +59,7 @@ sc_T_FUITE_01() {
   raw_get anon /ready; expect_code "/ready" 200; headers_ok "/ready"
   raw_get anon /healthz; expect_code "/healthz" 200; headers_ok "/healthz" no-vary
   # Unreachable facet-engine: 502 on advertisement, 503 on /ready.
-  SEC_WAIT=healthz sec_gateway fuite01 GITACL_CACHE_DIR=/tmp/git-acl GITACL_STATE_DIR=/tmp/git-acl GITACL_UPSTREAM_URL=http://127.0.0.1:9 || { ko "gateway without facet-engine"; return; }
+  SEC_WAIT=healthz sec_gateway fuite01 GITACL_CACHE_DIR="$WORK/state-fuite01" GITACL_UPSTREAM_URL=http://127.0.0.1:9 || { ko "gateway without facet-engine"; return; }
   local gw; gw="http://127.0.0.1:$(cat "$WORK/port-fuite01")"
   GW_BASE="$gw" raw_get alice "/private/depot.git/info/refs?$UPLOAD_Q"; expect_code "facet-engine unreachable" 502 503; headers_ok "50x advertisement"
   GW_BASE="$gw" raw_get anon /ready; expect_code "/ready without facet-engine" 503; headers_ok "503 /ready"
@@ -172,13 +172,15 @@ print("; ".join(sorted(hits)))
 }
 sc_T_FUITE_09() {
   cont_up || { ko "container startup"; return; }
-  local env
-  # shellcheck disable=SC2016 # expanded inside container
-  env="$(cx sh -c 'for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = FacetEngine ] && { tr "\0" "\n" <$p/environ; exit 0; }; done; echo NOT_FOUND')"
-  case "$env" in NOT_FOUND*|"") ko "FacetEngine process not found" ;; *) ok ;; esac
-  if grep -q -E '^(GITACL_UPSTREAM_TOKEN|GITHUB_TOKEN|OIDC_CLI_CLIENT_SECRET|INTERNAL_API_SECRET)=' <<<"$env"; then
-    ko "secret in FacetEngine environment" "$(printf '%s\n' "$env" | cut -d= -f1 | tr '\n' ' ')"
+  local gateway_count
+  gateway_count="$(cx sh -c 'pgrep -fc git-acl-gateway || true')"
+  if [ "$gateway_count" -ge 1 ]; then ok; else ko "git-acl-gateway process not found"; fi
+  if cx sh -c 'pgrep -af "josh-proxy|FacetEngine" >/dev/null 2>&1'; then
+    ko "legacy josh-proxy or FacetEngine process found"
   else ok; fi
+  local hits
+  hits="$(cx sh -c 'for p in /proc/[0-9]*; do c=$(cat "$p/comm" 2>/dev/null || true); case "$c" in git-acl-gateway|tini|sh) continue;; esac; tr "\0" "\n" <"$p/environ" 2>/dev/null; done' | grep -E '^(GITACL_UPSTREAM_TOKEN|GITHUB_TOKEN|OIDC_CLI_CLIENT_SECRET|INTERNAL_API_SECRET)=' || true)"
+  if [ -n "$hits" ]; then ko "secret in non-gateway process" "$hits"; else ok; fi
 }
 sc_T_FUITE_10() {
   jwt_up || { ko "oidc gateway"; return; }

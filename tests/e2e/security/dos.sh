@@ -190,7 +190,7 @@ sc_T_DOS_09() {
   python3 "$SEC_DIR/relay.py" "$FACET_ENGINE" "$WORK/relay-port" "$WORK/relay.log" 2>"$WORK/relay.err" &
   echo "$!" >"$WORK/pid-relay"
   local i; for i in $(seq 1 50); do [ -s "$WORK/relay-port" ] && break; sleep 0.1; done
-  sec_gateway dos09 GITACL_CACHE_DIR=/tmp/git-acl GITACL_STATE_DIR=/tmp/git-acl GITACL_UPSTREAM_URL="http://127.0.0.1:$(cat "$WORK/relay-port")" || { ko "dos09 gateway"; return; }
+  sec_gateway dos09 GITACL_CACHE_DIR="$WORK/state-dos09" GITACL_UPSTREAM_URL="http://127.0.0.1:$(cat "$WORK/relay-port")" || { ko "dos09 gateway"; return; }
   local gw t0 dt n; gw="http://127.0.0.1:$(cat "$WORK/port-dos09")"
   sleep 6 # expire cache populated during startup probe
   : >"$WORK/relay.log"

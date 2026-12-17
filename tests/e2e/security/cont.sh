@@ -97,9 +97,14 @@ sc_T_CONT_04() {
   cont_up || { ko "container startup"; return; }
   local ports; ports="$(docker port "$CONT" | sed 's/ ->.*//' | sort -u | tr '\n' ' ')"
   if [ "$ports" = "8080/tcp " ]; then ok; else ko "published ports: $ports"; fi
+  if compose exec -T upstream sh -c "wget -q -O /dev/null http://$CONT:18000/ 2>/dev/null"; then
+    ko "facet-engine port 18000 is reachable"
+  else
+    ok
+  fi
   local resp
   resp="$(compose exec -T upstream sh -c \
-    "wget -S -q -O /dev/null 'http://$CONT:18000/private/depot.git/info/refs?service=git-upload-pack' 2>&1 || true")"
+    "wget -S -q -O /dev/null 'http://$CONT:8080/private/depot.git/info/refs?service=git-upload-pack' 2>&1 || true")"
   case "$resp" in *" 401"*) ok ;; *) ko "unauthenticated facet-engine over network: no 401" "$resp" ;; esac
 }
 sc_T_CONT_05() {
@@ -143,7 +148,7 @@ sc_T_CONT_07() {
 sc_T_CONT_08() {
   cont_up || { ko "container startup"; return; }
   local line d
-  for d in /tmp/git-acl /tmp/facet-engine-data /tmp/git-acl/pushes; do
+  for d in /tmp/git-acl /tmp/git-acl/pushes; do
     line="$(cx ls -ldn "$d" 2>&1)"
     case "$line" in "drwx------ "*" 2001 "*) ok ;; *) ko "$d: $line" ;; esac
   done

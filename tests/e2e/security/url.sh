@@ -5,7 +5,7 @@ UPLOAD_Q="service=git-upload-pack"
 
 # facet_engine_logs: facet-engine logs since the watermark.
 facet_engine_log_mark() { FACET_ENGINE_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; }
-facet_engine_logs() { compose logs --no-color --since "$FACET_ENGINE_SINCE" passerelle 2>/dev/null; }
+facet_engine_logs() { cat "$WORK/gateway-main.log"; compose logs --no-color --since "$FACET_ENGINE_SINCE" upstream 2>/dev/null; }
 
 sc_T_URL_01() {
   local p logs

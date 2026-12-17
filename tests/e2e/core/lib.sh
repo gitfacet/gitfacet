@@ -163,7 +163,7 @@ start_gateway() {
   shift 2
   port="$(free_port)"; state="$WORK/state-$name"
   rm -rf "$state"; mkdir -p "$state"
-  env IDENTITY_PROVIDER=dev UPSTREAM_BACKEND=local-git GITACL_LISTEN="127.0.0.1:$port" GITACL_CACHE_DIR=/tmp/git-acl GITACL_STATE_DIR=/tmp/git-acl GITACL_UPSTREAM_URL="$upstream_url" \
+  env IDENTITY_PROVIDER=dev UPSTREAM_BACKEND=local-git GITACL_LISTEN="127.0.0.1:$port" GITACL_CACHE_DIR="$state" GITACL_UPSTREAM_URL="$upstream_url" \
         GITACL_REPO=private/depot GITACL_STATE_DIR="$state" \
     GITACL_UPSTREAM_USER=svc GITACL_UPSTREAM_TOKEN=jeton-de-service-amont \
     RUST_LOG="${RUST_LOG:-info}" NO_COLOR=1 "$@" \
