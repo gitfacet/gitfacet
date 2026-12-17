@@ -198,9 +198,9 @@ sc_T_DOS_09() {
   t0="$(now_ms)"
   curl -s --parallel --parallel-max 25 -K "$WORK/ready.curl"
   dt=$(($(now_ms) - t0))
-  n="$(grep -c 'graphql' "$WORK/relay.log")"
+  n="$(wc -l <"$WORK/relay.log" | tr -d ' ')"
   if [ "$dt" -le 5000 ]; then ok; else ko "500 /ready in ${dt} ms (target <= 5s)"; fi
-  if [ "$n" -le 3 ]; then ok; else ko "500 /ready: $n facet-engine reads (expected <= 3)"; fi
+  if [ "$n" -ge 1 ] && [ "$n" -le 3 ]; then ok; else ko "500 /ready: $n upstream probes (expected 1..3)"; fi
   sec_stop dos09; sec_stop relay
 }
 sc_T_DOS_10() {
