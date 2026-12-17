@@ -35,7 +35,6 @@ const groups = (currency: Currency): Group[] => [
         label: "Agent identities",
         cells: { free: "1", plus: `5, then ${formatPrice(PLUS_PRICE[currency].yearly, currency)}/month each`, business: "Unlimited" },
       },
-      { label: "Repositories", cells: { free: "1", plus: "3", business: "Unlimited" } },
       { label: "Repo size", cells: { free: "1 GiB", plus: "No plan limit", business: "No plan limit" } },
     ],
   },

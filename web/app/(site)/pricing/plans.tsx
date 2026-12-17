@@ -20,14 +20,14 @@ const PLANS: { id: Plan; name: string; blurb: string; points: Point[] }[] = [
   {
     id: "plus",
     name: "Plus",
-    blurb: "For a growing team sharing a few repositories with people and agents.",
-    points: ["Up to 50 people", { text: "5 agent identities", extraIdentity: true }, "3 repositories"],
+    blurb: "For a growing team sharing its repository with people and agents.",
+    points: ["Up to 50 people", { text: "5 agent identities", extraIdentity: true }],
   },
   {
     id: "business",
     name: "Business",
     blurb: "For companies that need SSO, security policies and a direct line to the team.",
-    points: ["Unlimited people and identities", "Unlimited repositories", "SAML SSO, enforced", "Shared support channel"],
+    points: ["Unlimited people and identities", "SAML SSO, enforced", "Shared support channel"],
   },
 ];
 
