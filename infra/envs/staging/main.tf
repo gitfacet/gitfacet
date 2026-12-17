@@ -74,8 +74,7 @@ module "railway" {
   # Railway soft-deletes volumes for 48 hours and keeps deleted volume names in project.volumes,
   # so an environment-scoped name avoids colliding with the deleted "git-acl-cache" tombstone left
   # when the former production environment was removed from gitfacet-saas.
-  gateway_cache_volume_name     = "git-acl-cache-staging"
-  legacy_josh_cache_volume_name = "josh-cache-staging"
+  gateway_cache_volume_name = "git-acl-cache-staging"
   gateway_variables = {
     IDENTITY_PROVIDER  = "oidc"
     OIDC_ISSUER        = local.oidc_issuer
