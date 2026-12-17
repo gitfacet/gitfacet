@@ -359,8 +359,12 @@ function makeStore(db: Queryable, inTx: boolean): Store {
         params.push(filter.githubRepo.toLowerCase());
         conditions.push(`lower(r.github_repo) = $${params.length}`);
       }
+      const qualifiedRepoCols = repoCols
+        .split(",")
+        .map((c) => `r.${c.trim()}`)
+        .join(", ");
       const rows = await q(
-        `SELECT ${repoCols}, w.id AS workspace_id_for_candidate, w.org_id, w.slug, w.name,
+        `SELECT ${qualifiedRepoCols}, w.id AS workspace_id_for_candidate, w.org_id, w.slug, w.name,
                 i.status AS installation_status,
                 (SELECT count(*)::int FROM workspace_service_accounts sa WHERE sa.repo_id = r.id) AS service_account_count,
                 COALESCE((SELECT array_agg(m.repo_slug ORDER BY m.repo_slug)
@@ -379,7 +383,12 @@ function makeStore(db: Queryable, inTx: boolean): Store {
       );
       return rows.map((row) => ({
         repo: toRepo(row),
-        workspace: toWs(row),
+        workspace: {
+          id: String(row.workspace_id_for_candidate),
+          orgId: String(row.org_id),
+          slug: String(row.slug),
+          name: String(row.name),
+        },
         installationStatus: row.installation_status == null ? null : String(row.installation_status),
         serviceAccountCount: Number(row.service_account_count ?? 0),
         existingManagedSlugs: Array.isArray(row.existing_managed_slugs)

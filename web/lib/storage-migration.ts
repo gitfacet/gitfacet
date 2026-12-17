@@ -46,10 +46,18 @@ export type StorageMigrationDeps = {
   now?: () => number;
 };
 
-function safeMessage(error: unknown, secrets: string[] = []): string {
+export function safeMigrationMessage(error: unknown, secrets: string[] = []): string {
   let message = error instanceof Error && error.message ? error.message : "migration failed";
-  for (const secret of secrets) if (secret) message = message.split(secret).join("[redacted]");
-  return message.replace(/(?:Bearer|token|password|secret)[=: ]+[^\s,;]+/gi, "$1 [redacted]").slice(0, 200);
+  for (const secret of secrets) {
+    if (!secret) continue;
+    message = message.split(secret).join("[redacted]");
+    const basic = Buffer.from(`x-access-token:${secret}`, "utf8").toString("base64");
+    message = message.split(basic).join("[redacted]");
+  }
+  return message
+    .replace(/postgres(?:ql)?:\/\/\S+/gi, "[redacted-db-url]")
+    .replace(/(?:Bearer|Basic|token|password|secret)[=: ]+[^\s,;]+/gi, "$1 [redacted]")
+    .slice(0, 200);
 }
 
 /** Derives a public managed slug from an owner/name repository. */
@@ -68,24 +76,37 @@ export function deriveManagedSlugForByo(
   return candidate;
 }
 
+/** Builds a hardened Git subprocess environment passing GitHub Smart HTTP auth via config env. */
+export function gitMirrorEnv(token: string, pathEnv = process.env.PATH ?? "/usr/bin:/bin"): Record<string, string> {
+  const basic = Buffer.from(`x-access-token:${token}`, "utf8").toString("base64");
+  return {
+    PATH: pathEnv,
+    HOME: "/nonexistent",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_ALLOW_PROTOCOL: "http:https",
+    GIT_CONFIG_COUNT: "4",
+    GIT_CONFIG_KEY_0: "http.extraHeader",
+    GIT_CONFIG_VALUE_0: `Authorization: Basic ${basic}`,
+    GIT_CONFIG_KEY_1: "http.followRedirects",
+    GIT_CONFIG_VALUE_1: "false",
+    GIT_CONFIG_KEY_2: "core.hooksPath",
+    GIT_CONFIG_VALUE_2: "/dev/null",
+    GIT_CONFIG_KEY_3: "credential.helper",
+    GIT_CONFIG_VALUE_3: "",
+  };
+}
+
 async function runGit(args: string[], cwd: string, token: string): Promise<void> {
   await new Promise<void>((resolve, reject) => {
-    const child: any = spawn("git", args, {
+    const child = spawn("git", args, {
       cwd,
-      env: {
-        PATH: process.env.PATH ?? "/usr/bin:/bin",
-        HOME: "/nonexistent",
-        GIT_TERMINAL_PROMPT: "0",
-        GIT_CONFIG_NOSYSTEM: "1",
-        GIT_CONFIG_GLOBAL: "/dev/null",
-        GIT_CONFIG_COUNT: "1",
-        GIT_CONFIG_KEY_0: "http.extraHeader",
-        GIT_CONFIG_VALUE_0: `Authorization: Bearer ${token}`,
-      } as any,
+      env: gitMirrorEnv(token) as NodeJS.ProcessEnv,
       stdio: ["ignore", "ignore", "pipe"],
     });
     child.on("error", () => reject(new Error("git mirror unavailable")));
-    child.on("close", (code: number | null) => code === 0 ? resolve() : reject(new Error("git mirror failed")));
+    child.on("close", (code: number | null) => (code === 0 ? resolve() : reject(new Error("git mirror failed"))));
   });
 }
 
@@ -112,6 +133,50 @@ export async function mirrorGitRepository(input: {
   }
 }
 
+/** Wires runtime dependencies cleanly for the CLI migration script with static TypeScript checks. */
+export function createCliMigrationDeps(input: {
+  store: Store;
+  config: Pick<StorageConfig, "shards">;
+  storage: StorageMigrationDeps["storage"];
+  byot: { readToken(target: { installationId: number; githubRepoId: number; githubRepo: string }): Promise<string> };
+  storageTokens: { repoWriteToken(target: { installationId: number; storageRepoName: string }): Promise<{ token: string }> };
+  apiUrl?: string;
+  webUrl?: string;
+  fetchImpl?: typeof fetch;
+  mirrorFn?: (arg: { sourceRepo: string; targetRepo: string; branch: string; sourceToken: string; targetToken: string; githubUrl?: string }) => Promise<void>;
+  purgeGateway?: StorageMigrationDeps["purgeGateway"];
+}): StorageMigrationDeps {
+  const api = (input.apiUrl || "https://api.github.com").replace(/\/+$/, "");
+  const githubUrl = (input.webUrl || "https://github.com").replace(/\/+$/, "");
+  const fetcher = input.fetchImpl ?? fetch;
+  const mirrorImpl = input.mirrorFn ?? mirrorGitRepository;
+  return {
+    store: input.store,
+    config: input.config,
+    storage: input.storage,
+    readInstallationToken: async (installationId, repo) => {
+      if (!Number.isInteger(repo.githubRepoId)) throw new Error("source repository id is unavailable");
+      return input.byot.readToken({ installationId, githubRepoId: repo.githubRepoId!, githubRepo: repo.githubRepo });
+    },
+    readRef: async ({ githubRepo, branch, token }) => {
+      const response = await fetcher(`${api}/repos/${githubRepo.split("/").map(encodeURIComponent).join("/")}/git/ref/heads/${encodeURIComponent(branch)}`, {
+        headers: {
+          Accept: "application/vnd.github+json",
+          Authorization: `token ${token}`,
+          "X-GitHub-Api-Version": "2022-11-28",
+        },
+      });
+      if (response.status === 404) return null;
+      if (!response.ok) throw new Error(`GitHub ref unavailable (${response.status})`);
+      const sha = ((await response.json()) as { object?: { sha?: unknown } })?.object?.sha;
+      return typeof sha === "string" && sha ? sha : null;
+    },
+    mirror: (args) => mirrorImpl({ ...args, githubUrl }),
+    storageToken: async ({ installationId, repoName }) => (await input.storageTokens.repoWriteToken({ installationId, storageRepoName: repoName })).token,
+    ...(input.purgeGateway ? { purgeGateway: input.purgeGateway } : {}),
+  };
+}
+
 function initialPlan(candidate: ByoMigrationCandidate, slug: string | null, shard?: StorageShard, action: MigrationAction = "plan", reason?: string): MigrationPlan {
   return {
     action,
@@ -136,14 +201,20 @@ export async function migrateByoRepos(
   if (options.repoSlugOverride && candidates.length > 1) throw new Error("--repo-slug requires exactly one matching repository");
   if (candidates.length === 0) return { dryRun, candidates: [], migrated: 0, conflicts: 0, skipped: 0 };
   const counts = await deps.store.countManagedReposByShard();
+  const claimedSlugsByWorkspace = new Map<string, Set<string>>();
   const results: MigrationResult[] = [];
   for (const candidate of candidates) {
     const oldCacheTarget = replicaName(candidate.workspace.slug, candidate.repo.githubRepo);
+    let knownSlugs = claimedSlugsByWorkspace.get(candidate.workspace.id);
+    if (!knownSlugs) {
+      knownSlugs = new Set(candidate.existingManagedSlugs.map((s) => s.toLowerCase()));
+      claimedSlugsByWorkspace.set(candidate.workspace.id, knownSlugs);
+    }
     let slug: string;
     try {
-      slug = deriveManagedSlugForByo(candidate.repo.githubRepo, candidate.existingManagedSlugs, options.repoSlugOverride);
+      slug = deriveManagedSlugForByo(candidate.repo.githubRepo, knownSlugs, options.repoSlugOverride);
     } catch (error) {
-      results.push(initialPlan(candidate, null, undefined, "conflict", safeMessage(error)));
+      results.push(initialPlan(candidate, null, undefined, "conflict", safeMigrationMessage(error)));
       continue;
     }
     if (candidate.installationStatus !== "active" || candidate.repo.installationId == null) {
@@ -153,6 +224,7 @@ export async function migrateByoRepos(
     let shard: StorageShard;
     try { shard = selectStorageShard(deps.config.shards, counts); } catch { results.push(initialPlan(candidate, slug, undefined, "conflict", "no storage shard is available")); continue; }
     counts.set(shard.installationId, (counts.get(shard.installationId) ?? 0) + 1);
+    knownSlugs.add(slug);
     if (dryRun) { results.push(initialPlan(candidate, slug, shard)); continue; }
 
     let created: { org: string; installationId: number; repoName: string } | null = null;
@@ -185,13 +257,18 @@ export async function migrateByoRepos(
       if (!verified) throw new Error("source or target branch changed during mirror");
       const promoted = await deps.store.promoteByoRepoToManaged({ repoId: candidate.repo.id, repoSlug: slug, storageOrg: shard.org, storageInstallationId: shard.installationId, storageRepoName: repoName, storageRepoId: createdRepo.id, defaultBranch: candidate.repo.defaultBranch });
       if (!promoted) throw new Error("repository was already migrated");
-      const purged = await (deps.purgeGateway ?? defaultPurgeGateway)({ operation: "repository", tenant_id: candidate.workspace.id, repo: oldCacheTarget });
+      // Cutover committed in DB: never delete the promoted repository if post-promotion cache purge fails.
+      created = null;
+      const purged = await (deps.purgeGateway ?? defaultPurgeGateway)({
+        operation: "repository",
+        tenant_id: candidate.workspace.id,
+        repo: oldCacheTarget,
+      }).catch(() => false);
       results.push({ ...initialPlan(candidate, slug, shard), migrated: true, storageRepoName: repoName, gatewayPurged: purged });
     } catch (error) {
       if (created && deps.storage.deletePrivateRepo) await deps.storage.deletePrivateRepo(created).catch(() => undefined);
-      results.push({ ...initialPlan(candidate, slug, shard, "conflict", safeMessage(error, secrets)), migrated: false });
+      results.push({ ...initialPlan(candidate, slug, shard, "conflict", safeMigrationMessage(error, secrets)), migrated: false });
     }
   }
   return { dryRun, candidates: results, migrated: results.filter((r) => r.migrated).length, conflicts: results.filter((r) => r.action === "conflict").length, skipped: results.filter((r) => r.action === "skip").length };
 }
-

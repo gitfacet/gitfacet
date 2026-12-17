@@ -1,46 +1,53 @@
-# Migrer les dépôts BYO vers GitFacet Storage
+# Migrating BYO GitHub repositories to GitFacet Storage
 
-Cette migration remplace le stockage GitHub fourni par le client (`byo_github`) par un dépôt privé opaque dans un shard GitFacet Storage. La ligne de dépôt est mise à jour en place, donc les comptes de service et leurs secrets restent liés au même `repo_id`.
+This operator migration replaces a customer-provided GitHub repository (`byo_github`) with an opaque private repository hosted in a GitFacet Storage shard (`managed_github`). The `workspace_repos` row is promoted in place so existing `workspace_service_accounts` and their secrets keep referencing the same `repo_id`.
 
-## Prérequis
+## Prerequisites
 
-- Node.js de la version déclarée par `web/package.json`.
-- `DATABASE_URL` vers la base GitFacet.
-- `GITHUB_APP_ID` et `GITHUB_APP_PRIVATE_KEY` pour lire les dépôts BYO.
-- `GITHUB_STORAGE_APP_ID`, `GITHUB_STORAGE_APP_PRIVATE_KEY` et un shard via `GITHUB_STORAGE_POOL`, ou `GITHUB_STORAGE_ORG` avec `GITHUB_STORAGE_INSTALLATION_ID`.
-- Les installations BYO concernées doivent être actives et accessibles par l’App.
-- Pour purger le cache, configurer `GITACL_GATEWAY_INTERNAL_URL` et `INTERNAL_API_SECRET`.
+- Node.js matching `web/package.json` (`>=24`).
+- `DATABASE_URL` targeting the GitFacet Postgres database.
+- `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` to read existing BYO repositories.
+- `GITHUB_STORAGE_APP_ID`, `GITHUB_STORAGE_APP_PRIVATE_KEY`, and shard configuration via `GITHUB_STORAGE_POOL` (or `GITHUB_STORAGE_ORG` + `GITHUB_STORAGE_INSTALLATION_ID`).
+- Active BYO installations for the repositories being migrated (`status = 'active'`).
+- Optional `GITACL_GATEWAY_INTERNAL_URL` and `INTERNAL_API_SECRET` to purge cached BYO replica entries on the gateway after promotion.
+- Optional `GITHUB_API_URL` and `GITHUB_WEB_URL` when targeting GitHub Enterprise Server or a local test harness.
 
-## Prévisualiser
+## Preview (`--dry-run`)
 
-Depuis `web/`, la commande par défaut est sans écriture.
+Run from `web/`. Dry-run mode is the default and performs zero GitHub or database writes:
 
 ```sh
 node scripts/migrate-byo-to-managed.mjs --dry-run
 node scripts/migrate-byo-to-managed.mjs --dry-run --workspace acme --repo owner/name --json
 ```
 
-Le résultat indique le slug public proposé, le shard choisi, le nombre de comptes de service et les conflits. Un slug existant ou réservé doit être corrigé avec `--repo-slug`. Cette option exige qu’un seul dépôt corresponde au filtre.
+Each candidate reports its proposed `repo_slug`, target shard, preserved `serviceAccountCount`, and any `conflict` or `skip` reason. Resolve slug collisions or reserved names using `--repo-slug <slug>`, which requires the filter to match a single repository.
 
-## Appliquer
+## Apply (`--apply`)
 
 ```sh
 node scripts/migrate-byo-to-managed.mjs --apply
-node scripts/migrate-byo-to-managed.mjs --apply --workspace acme --repo-slug docs
+node scripts/migrate-byo-to-managed.mjs --apply --workspace acme --repo owner/name --repo-slug docs
 ```
 
-Chaque dépôt est lu avant création, miroir et double vérification du SHA. Un mouvement de la branche est retenté. Toute erreur avant la bascule supprime au mieux le dépôt opaque nouvellement créé et ne modifie pas la base.
+For each eligible repository, the tool:
 
-## Vérifier
+1. Reads the BYO source `default_branch` head SHA using an installation read token.
+2. Provisions a new private `r-<ULID>` repository in the selected shard via `gitfacet-storage`.
+3. Mirrors the `default_branch` history in a mode-`0700` temporary bare repository (passing credentials only via `http.extraHeader` env config, never in URLs or command arguments), then verifies that both target and source heads match (retrying concurrent source moves).
+4. Atomically promotes the `workspace_repos` row in place and dispatches a best-effort gateway cache purge for the legacy BYO replica path.
 
-Relancer la commande en `--dry-run`. Une migration terminée ne présente plus de candidat `byo_github`. Vérifier dans l’interface ou par API que le dépôt est privé, que l’état est `ready` et que le nombre de comptes de service est inchangé. La purge de passerelle est opportuniste et la base reste la source de vérité.
+If any step fails before the database promotion commits, the script cleans up the newly created orphan `r-<ULID>` repository on GitHub and leaves Postgres untouched. Post-promotion purge failures never roll back or delete the promoted repository.
 
-## URL de clone
+## Verify
 
-Les clients passent de l’ancienne URL de réplica GitHub à l’URL du dépôt géré.
+Re-run `--dry-run`; completed migrations leave zero `byo_github` candidates for that scope. Confirm in the database or dashboard that the repository is private, `provisioning_state` is `ready`, and existing service accounts remain attached.
+
+## Client clone URL cutover
+
+Clients switch from the legacy BYO replica URL to the managed repository URL:
 
 ```text
 /<workspace>/gh/<owner>/<repo>.git
-→ /<workspace>/<repo_slug>.git
+-> /<workspace>/<repo_slug>.git
 ```
-
