@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ArrowLeft, GitBranch, Lock, Globe } from "lucide-react";
-import { CopyCommand } from "@/components/dashboard/copy-command";
+import { ConnectRepo } from "@/components/onboarding/connect-repo";
 import {
   Card,
   CardContent,
@@ -9,9 +9,10 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { repoCommands } from "@/lib/commands";
+import { repoConnectPlan } from "@/lib/commands";
 import { isEmptyRepo, loadRepo, type RepoSource } from "@/lib/github";
 import { isValidRepo } from "@/lib/repo-token";
+import { appUrl } from "@/lib/server/auth";
 import { gatewayUrl, githubApiUrl, githubWebUrl } from "@/lib/server/env";
 import { readTokenForRepo } from "@/lib/server/github-token";
 import { findOrgRepo } from "@/lib/server/repo-access";
@@ -65,11 +66,12 @@ export default async function ReplicaPage({
   const record = await findOrgRepo(orgId, fullName);
   if (!record) notFound();
 
-  const commands = repoCommands(
-    gatewayUrl(),
-    workspace.slug,
-    record.githubRepo,
-  );
+  const connectPlan = repoConnectPlan({
+    gateway: gatewayUrl(),
+    workspaceSlug: workspace.slug,
+    repo: record,
+    appOrigin: appUrl(),
+  });
   let explorer: React.ReactNode;
   let offerSetup = false;
   if (!record.enabled) {
@@ -193,18 +195,16 @@ export default async function ReplicaPage({
           </div>
         )}
         {record.enabled && (
-          <Card>
+          <Card id="connect">
             <CardHeader>
-              <CardTitle>Clone with GitFacet</CardTitle>
+              <CardTitle>Connect with Git</CardTitle>
               <CardDescription>
-                Sign in once with gfct, then clone: you only receive what your
-                rights let you read.
+                Install the <code className="font-mono">gfct</code> CLI once, sign in to connect Git, and clone your filtered view — manually
+                or with an AI agent.
               </CardDescription>
             </CardHeader>
-            <CardContent className="space-y-2">
-              {commands.map((c) => (
-                <CopyCommand key={c} command={c} />
-              ))}
+            <CardContent>
+              <ConnectRepo plan={connectPlan} />
             </CardContent>
           </Card>
         )}

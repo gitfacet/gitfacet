@@ -2,8 +2,29 @@
 
 OIDC login to a GitFacet gateway and scoped `git` credential configuration, similar to `gh auth login`.
 
+## Installation
+
+### Homebrew (macOS & Linux)
+
+```bash
+brew install gitfacet/tap/gfct
+```
+
+### Without Homebrew (Linux / CI)
+
+```bash
+curl -fsSL https://gitfacet.com/install.sh | sh
+```
+
+### Building from source
+
 ```bash
 cargo install --path cli        # installs the `gfct` binary
+```
+
+## Quick start
+
+```bash
 gfct auth login --url https://git.acme.test
 git clone https://git.acme.test/acme/brain.git
 ```

@@ -6,7 +6,7 @@ import { ActivateWorkspace } from "@/components/workspace/activate-workspace";
 import { managedReaderContext, myReadableRepos } from "@/lib/server/reader";
 import { currentSession } from "@/lib/server/session";
 import { store } from "@/lib/server/store";
-import { managedReaderPath, managedRepoName, repoPublicId, repoReaderPath, RESERVED_WORKSPACE_SECTIONS } from "@/lib/workspace-paths";
+import { managedReaderPath, managedRepoName, managedRepoPath, repoPublicId, repoReaderPath, RESERVED_WORKSPACE_SECTIONS } from "@/lib/workspace-paths";
 
 export const dynamic = "force-dynamic";
 
@@ -63,6 +63,7 @@ export default async function ManagedReaderLayout({
         workspaceHref={admin ? `/${encodeURIComponent(ctx.workspace.slug)}` : null}
         repos={repos.length > 1 ? repos : []}
         current={repoPublicId(ctx.workspace.slug, ctx.record)}
+        connectHref={`${managedRepoPath(ctx.workspace.slug, ctx.record.repoSlug ?? repoSlug)}#connect`}
         integrationsHref={`/${encodeURIComponent(ctx.workspace.slug)}/integrations`}
         me={ctx.me}
       />

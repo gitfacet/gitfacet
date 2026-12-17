@@ -59,6 +59,7 @@ export default async function ReaderLayout({
         workspaceHref={admin ? workspacePath(ctx.workspace.slug) : null}
         repos={repos.length > 1 ? repos : []}
         current={repoPublicId(ctx.workspace.slug, ctx.record)}
+        connectHref={`${replicaPath(ctx.workspace.slug, ctx.record.githubRepo)}#connect`}
         integrationsHref={workspaceIntegrationsPath(ctx.workspace.slug)}
         me={ctx.me}
       />

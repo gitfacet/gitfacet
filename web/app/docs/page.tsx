@@ -9,6 +9,7 @@ export const metadata: Metadata = { title: "Permissions language · GitFacet doc
 
 const SECTIONS = [
   { id: "overview", label: "Overview" },
+  { id: "cli", label: "Install the CLI (gfct)" },
   { id: "quick-start", label: "Quick start" },
   { id: "permissions-file", label: ".permissions" },
   { id: "principals", label: "Who: principals" },
@@ -102,6 +103,24 @@ export default function DocsPage() {
             Rules are read from the latest commit on <Code>main</Code>. Change them with a push, or from the repository&apos;s page in
             the app; the new rules apply on the next clone or fetch.
           </Note>
+        </section>
+
+        <section className="space-y-4">
+          <H2 id="cli">Install the CLI (gfct)</H2>
+          <p>
+            Standard <Code>git</Code> clones, pulls and pushes authenticate through <Code>gfct</Code>, a lightweight CLI that signs in via
+            your browser (or <Code>--device</Code> on remote hosts) and configures Git&apos;s credential helper for your gateway origin only.
+          </p>
+          <div className="grid gap-3 md:grid-cols-2">
+            <Pre title="Homebrew (macOS & Linux)">{`brew install gitfacet/tap/gfct`}</Pre>
+            <Pre title="Without Homebrew (Linux / CI)">{`curl -fsSL https://gitfacet.com/install.sh | sh`}</Pre>
+          </div>
+          <Pre title="Connect and clone">{`gfct auth login --url https://git.gitfacet.com/<workspace>/workspace.git
+git clone https://git.gitfacet.com/<workspace>/workspace.git`}</Pre>
+          <p>
+            Use <Code>gfct auth whoami</Code> to check your signed-in accounts, or pass <Code>--device</Code> during{" "}
+            <Code>gfct auth login</Code> when running inside a container or SSH session without a local browser callback.
+          </p>
         </section>
 
         <section className="space-y-4">
@@ -405,7 +424,9 @@ grants:
       GITFACET_CLIENT_ID: gfc_…
       GITFACET_CLIENT_SECRET: \${{ secrets.GITFACET_CLIENT_SECRET }}
     steps:
-      # install gfct on the runner first
+      - run: |
+          curl -fsSL https://gitfacet.com/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: gfct auth login --url https://git.gitfacet.com
       - run: git clone https://git.gitfacet.com/acme/brain.git`}</Pre>
             <Pre title=".gitlab-ci.yml">{`sync:
@@ -413,7 +434,8 @@ grants:
     GITFACET_CLIENT_ID: gfc_…
   # GITFACET_CLIENT_SECRET: masked CI/CD variable
   script:
-    # install gfct on the runner first
+    - curl -fsSL https://gitfacet.com/install.sh | sh
+    - export PATH="$HOME/.local/bin:$PATH"
     - gfct auth login --url https://git.gitfacet.com
     - git clone https://git.gitfacet.com/acme/brain.git`}</Pre>
           </div>
@@ -461,13 +483,18 @@ grants:
             </span>
           </H2>
           <p>
-            Want an assistant (Claude, ChatGPT, Copilot…) to write or check your rules? Paste the instructions below into the conversation,
-            or point a tool at{" "}
+            Want an assistant (Claude Code, Codex, Cursor, ChatGPT…) to install <Code>gfct</Code>, clone your workspace, or write and check
+            rules? Install the GitFacet Agent Skill, paste the instructions below, or point a tool at{" "}
+            <Link href="/skill.md" className="inline-flex items-center gap-1 font-medium underline-offset-4 hover:underline">
+              /skill.md <ExternalLink className="size-3" />
+            </Link>{" "}
+            or{" "}
             <Link href="/llms.txt" className="inline-flex items-center gap-1 font-medium underline-offset-4 hover:underline">
               /llms.txt <ExternalLink className="size-3" />
             </Link>
             . They describe the format exactly, so the assistant won&apos;t invent keys GitFacet would reject.
           </p>
+          <Pre title="Install the GitFacet agent skill">{`npx skills add https://gitfacet.com`}</Pre>
           <p className="text-sm text-muted-foreground">
             Good requests name people and folders: &quot;Give the design group read access to <Code>product/</Code>, and make{" "}
             <Code>product/pricing/</Code> visible only to dana and the finance group.&quot;

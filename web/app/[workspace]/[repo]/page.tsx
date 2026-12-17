@@ -2,13 +2,14 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ArrowLeft, GitBranch, Lock } from "lucide-react";
 import Explorer from "@/app/explorer";
-import { CopyCommand } from "@/components/dashboard/copy-command";
+import { ConnectRepo } from "@/components/onboarding/connect-repo";
 import { ProvisionWorkspace } from "@/components/onboarding/provision-workspace";
 import { ActivateWorkspace } from "@/components/workspace/activate-workspace";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { directoryName } from "@/lib/acl";
-import { repoCommandsFor } from "@/lib/commands";
+import { repoConnectPlan } from "@/lib/commands";
 import { isEmptyRepo, loadRepo, type RepoSource } from "@/lib/github";
+import { appUrl } from "@/lib/server/auth";
 import { githubApiUrl, gatewayUrl } from "@/lib/server/env";
 import { readTokenForRepo } from "@/lib/server/github-token";
 import { currentIdentity, currentSession } from "@/lib/server/session";
@@ -140,15 +141,16 @@ export default async function ManagedRepoPage({
           <GitBranch className="size-3.5" />
           {record.defaultBranch}
         </p>
-        <Card>
+        <Card id="connect">
           <CardHeader>
-            <CardTitle>Clone with GitFacet</CardTitle>
-            <CardDescription>Sign in once, then clone a filtered view.</CardDescription>
+            <CardTitle>Connect with Git</CardTitle>
+            <CardDescription>
+              Install the <code className="font-mono">gfct</code> CLI once, sign in to connect Git, and clone your filtered view — manually
+              or with an AI agent.
+            </CardDescription>
           </CardHeader>
-          <CardContent className="space-y-2">
-            {repoCommandsFor(gatewayUrl(), workspace.slug, record).map((command) => (
-              <CopyCommand key={command} command={command} />
-            ))}
+          <CardContent>
+            <ConnectRepo plan={repoConnectPlan({ gateway: gatewayUrl(), workspaceSlug: workspace.slug, repo: record, appOrigin: appUrl() })} />
           </CardContent>
         </Card>
       </div>

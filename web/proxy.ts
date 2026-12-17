@@ -7,7 +7,23 @@ import { isGitInfoRefsPath } from "@/lib/git-info-refs-redirect";
 // which sends signed-out visitors to /home and signed-in users to their workspace (app/page.tsx).
 // The cookie check here is optimistic (it only sees that a session cookie exists); every page and
 // route still checks the session on the server (lib/server/session.ts), which is authoritative.
-const PUBLIC = [/^\/$/, /^\/home$/, /^\/product\/.+/, /^\/manifesto$/, /^\/pricing$/, /^\/sign-in(?:\/.*)?$/, /^\/sign-up(?:\/.*)?$/, /^\/request-access$/, /^\/docs(?:\/.*)?$/, /^\/llms\.txt$/];
+const PUBLIC = [
+  /^\/$/,
+  /^\/home$/,
+  /^\/product\/.+/,
+  /^\/manifesto$/,
+  /^\/pricing$/,
+  /^\/sign-in(?:\/.*)?$/,
+  /^\/sign-up(?:\/.*)?$/,
+  /^\/request-access$/,
+  /^\/docs(?:\/.*)?$/,
+  /^\/llms\.txt$/,
+  /^\/install\.sh$/,
+  /^\/skill\.md$/,
+  /^\/\.well-known\/skills\/index\.json$/,
+  /^\/\.well-known\/skills\/gitfacet\/SKILL\.md$/,
+  /^\/\.well-known\/agent-skills\/index\.json$/,
+];
 
 // The first Git request must be able to receive a redirect before any session check. The handler
 // validates every segment and returns 404 for invalid shapes, so this exact path exception does

@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { BookOpen, Check, ChevronRight, ChevronsUpDown, FileCode, FileText, Folder, Lock, PlugZap } from "lucide-react";
+import { BookOpen, Check, ChevronRight, ChevronsUpDown, FileCode, FileText, Folder, Lock, PlugZap, Terminal } from "lucide-react";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import type { ReaderNode } from "@/lib/reader";
 import { cn } from "@/lib/utils";
@@ -134,7 +134,7 @@ function RepoSwitcher({ workspace, workspaceHref, repos, current }: {
   );
 }
 
-export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, integrationsHref, repos, current: currentRepo, me }: {
+export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, connectHref, integrationsHref, repos, current: currentRepo, me }: {
   tree: ReaderNode;
   base: string;
   title: string;
@@ -144,6 +144,8 @@ export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, int
   /** Repositories to switch between; empty when there's only one. */
   repos: { name: string; href: string }[];
   current: string;
+  /** Repository connection section (`#connect`), for CLI setup and agent prompt. */
+  connectHref?: string;
   /** The workspace's integrations page, to use these pages from an AI assistant. */
   integrationsHref: string;
   me: string | null;
@@ -203,6 +205,15 @@ export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, int
           </ul>
         )}
       </nav>
+      {connectHref && (
+        <Link
+          href={connectHref}
+          className="flex items-center gap-2 border-t px-4 py-2.5 text-xs text-muted-foreground hover:bg-foreground/[0.055] hover:text-foreground"
+        >
+          <Terminal className="size-3.5 shrink-0" />
+          Connect with Git
+        </Link>
+      )}
       <Link
         href={integrationsHref}
         className="flex items-center gap-2 border-t px-4 py-2.5 text-xs text-muted-foreground hover:bg-foreground/[0.055] hover:text-foreground"
