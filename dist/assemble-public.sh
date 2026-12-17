@@ -236,6 +236,7 @@ text = re.sub(r'\n#\[cfg\(feature = "telemetry"\)\]\n#\[path = "telemetry_enable
 text = text.replace('#[cfg(not(feature = "telemetry"))]\nmod disabled {', 'mod disabled {', 1)
 text = text.replace('configuration handling.\n\n\nmod disabled', 'configuration handling.\n\nmod disabled', 1)
 text = text.replace('#[cfg(not(feature = "telemetry"))]\npub use disabled::*;', 'pub use disabled::*;', 1)
+text = text.replace('#[cfg(all(test, not(feature = "telemetry")))]\n', '#[cfg(test)]\n', 1)
 text = text.replace('//! OpenTelemetry is only compiled when the `telemetry` feature is enabled. The public gateway\n//! uses this module\'s no-op implementation, which contains no OTLP dependencies or `OTEL_*`\n//! configuration handling.\n', '//! The public gateway uses this compile-time no-op implementation.\n')
 telemetry.write_text(text, encoding="utf-8")
 for path in (proxy, push):
@@ -287,6 +288,16 @@ def strip_private_edges(m):
     block = re.sub(r'(?m)^ "prost",\n', '', block)
     return block
 text = re.sub(r'(?ms)^\[\[package\]\]\nname = "git-acl-gateway".*?(?=\n\n|\Z)', strip_private_edges, text, count=1)
+# `hmac 0.12.1` (only used by private `gitacl-tenant-saas`) enables `digest 0.10.7`'s optional
+# `subtle` dependency; OSS `sha2 0.10.9` uses `digest 0.10.7` without `subtle`.
+def strip_digest_subtle(m):
+    return re.sub(r'(?m)^ "subtle",\n', '', m.group(0))
+text = re.sub(
+    r'(?ms)^\[\[package\]\]\nname = "digest"\nversion = "0\.10\.7".*?(?=\n\n|\Z)',
+    strip_digest_subtle,
+    text,
+    count=1,
+)
 
 # Names of exported local packages.
 members = set()
