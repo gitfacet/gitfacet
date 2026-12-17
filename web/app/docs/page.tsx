@@ -99,7 +99,7 @@ export default function DocsPage() {
             private with <Code>inherit: false</Code>. Nobody has access unless a rule grants it.
           </p>
           <Note>
-            Rules are read from the latest commit on <Code>main</Code>. Change them with a push, or from the repository's page in
+            Rules are read from the latest commit on <Code>main</Code>. Change them with a push, or from the repository&apos;s page in
             the app; the new rules apply on the next clone or fetch.
           </Note>
         </section>
@@ -337,7 +337,7 @@ identities:
           </ul>
           <Note>
             Every push is checked against these same rules before it lands: it lands only if the pusher may write every path it changes.
-            Changes made from the repository's page in the app go through the same check. If you connected a repository from an external
+            Changes made from the repository&apos;s page in the app go through the same check. If you connected a repository from an external
             Git host, a change made directly on that host skips the check: protect the <Code>main</Code> branch there.
           </Note>
         </section>
