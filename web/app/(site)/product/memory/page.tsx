@@ -126,7 +126,7 @@ export default function MemoryPage() {
 
       <ClosingCta
         title="Give your agents a memory you can audit."
-        text="Connect a repository from your Git host, give each agent a memory folder, and review what they learn as commits."
+        text="Create a workspace, give each agent a memory folder, and review what they learn as commits."
       />
     </>
   );

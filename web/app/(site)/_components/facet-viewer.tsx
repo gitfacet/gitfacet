@@ -45,7 +45,7 @@ export function FacetViewer() {
 
       <div className="gf-fv-stage">
         <section className="gf-fv-col" aria-labelledby="gf-fv-source">
-          <p className="gf-label">Upstream repository · complete</p>
+          <p className="gf-label">Source repository · complete</p>
           <h3 id="gf-fv-source" className="gf-fv-col-title">acme/company.git</h3>
           <ul className="gf-fv-tree" aria-label="Full repository tree">
             {tree.map((row, idx) => (

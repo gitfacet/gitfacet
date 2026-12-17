@@ -86,7 +86,7 @@ export default function AgentsPage() {
             <figcaption>CI job · support-bot</figcaption>
             <pre>
               <code>
-                <span className="tok-prompt">$ </span>git clone https://git.gitfacet.com/acme/gh/acme-inc/company.git
+                <span className="tok-prompt">$ </span>git clone https://git.gitfacet.com/acme/company.git
                 {"\n"}
                 <span className="tok-prompt">$ </span>ls company
                 {"\n"}
@@ -115,7 +115,7 @@ export default function AgentsPage() {
 
       <ClosingCta
         title="Give each agent its facet."
-        text="Connect a repository from your Git host, add a .permissions file, and point your agent at its clone."
+        text="Create a workspace, add a .permissions file, and point your agent at its clone."
       />
     </>
   );

@@ -26,7 +26,7 @@ const SHOW_TRUSTED_BY = false;
 /** "Supported by Git" terminal: an ordinary remote, the usual commands. */
 const remoteSession: TerminalLine[] = [
   { kind: "cmd", text: "git remote -v" },
-  { kind: "out", text: "origin  https://git.gitfacet.com/acme/gh/acme-inc/company.git" },
+  { kind: "out", text: "origin  https://git.gitfacet.com/acme/company.git" },
   { kind: "cmd", text: "git pull && git push" },
   { kind: "comment", text: "# Same commands, same tools. Permissions apply on the server." },
 ];
@@ -48,7 +48,7 @@ const story: StoryChapter[] = [
           server whenever you want.
         </p>
         <p className="gf-story-more">
-          <Link href="/docs">Connect an existing repository →</Link>
+          <Link href="/docs">Read the docs →</Link>
         </p>
       </>
     ),

@@ -99,8 +99,8 @@ export default function DocsPage() {
             private with <Code>inherit: false</Code>. Nobody has access unless a rule grants it.
           </p>
           <Note>
-            Rules are read from the latest commit on <Code>main</Code>. Change them by committing on your Git host; GitFacet applies the new rules
-            on the next clone or fetch.
+            Rules are read from the latest commit on <Code>main</Code>. Change them with a push, or from the repository&apos;s page in
+            the app; the new rules apply on the next clone or fetch.
           </Note>
         </section>
 
@@ -112,7 +112,7 @@ export default function DocsPage() {
             workspace&apos;s connector address and the steps for each assistant. Access is checked again on every call, so removing a person
             from the workspace takes effect immediately.
           </p>
-          <Note>Repository content is data for Claude to inspect. The connector never accepts writes and never changes anything on your Git host.</Note>
+          <Note>Repository content is data for Claude to inspect. The connector never accepts writes and never changes the repository.</Note>
           <p>
             The connector exposes <Code>search</Code>, <Code>fetch</Code>, <Code>list_repositories</Code> and <Code>list_files</Code>. Search
             ranks pages by relevance across every repository you can read. Results come from the latest <Code>main</Code> commit and follow
@@ -336,9 +336,9 @@ identities:
             </li>
           </ul>
           <Note>
-            A push through GitFacet is checked against these same rules before it reaches your Git host: it lands only if the pusher may
-            write every path it changes. A change made directly on the Git host skips that check, so protect the <Code>main</Code> branch
-            there.
+            Every push is checked against these same rules before it lands: it lands only if the pusher may write every path it changes.
+            Changes made from the repository&apos;s page in the app go through the same check. If you connected a repository from an external
+            Git host, a change made directly on that host skips the check: protect the <Code>main</Code> branch there.
           </Note>
         </section>
 

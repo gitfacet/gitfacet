@@ -103,7 +103,7 @@ export default function KnowledgeBasePage() {
             <figcaption>Website build · site-publisher</figcaption>
             <pre>
               <code>
-                <span className="tok-prompt">$ </span>git clone https://git.gitfacet.com/acme/gh/acme-inc/handbook.git
+                <span className="tok-prompt">$ </span>git clone https://git.gitfacet.com/acme/handbook.git
                 {"\n"}
                 <span className="tok-prompt">$ </span>ls handbook
                 {"\n"}
@@ -127,7 +127,7 @@ export default function KnowledgeBasePage() {
 
       <ClosingCta
         title="Merge your handbooks back into one."
-        text="Connect the repository you already have, add .permissions files to the confidential folders, and keep one history."
+        text="Put your handbooks in one GitFacet repository, add .permissions files to the confidential folders, and keep a single history from there."
       />
     </>
   );

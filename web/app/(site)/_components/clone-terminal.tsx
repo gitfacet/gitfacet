@@ -27,7 +27,7 @@ function sessionOf(identity: Identity): TerminalLine[] {
   const names = (visible: boolean) =>
     folders.filter((f) => (roleOn(identity, f.scope) !== null) === visible).map((f) => f.name);
   return [
-    { kind: "cmd", text: "git clone https://git.gitfacet.com/acme/gh/acme-inc/company.git" },
+    { kind: "cmd", text: "git clone https://git.gitfacet.com/acme/company.git" },
     { kind: "cmd", text: "ls company" },
     { kind: "out", text: names(true).join("  ") },
     { kind: "blank" },
