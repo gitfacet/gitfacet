@@ -19,6 +19,8 @@ import {
   type ReaderNode,
 } from "@/lib/reader";
 import { folderAccess } from "@/lib/folder-access";
+import { GroupsSection } from "@/components/reader/groups-section";
+import { GROUP_RE, GROUPS_DIR } from "@/lib/groups";
 import { AddYourself } from "@/components/onboarding/add-yourself";
 import { flashFrom } from "@/components/dashboard/dashboard-view";
 import { githubWebUrl } from "@/lib/server/env";
@@ -54,7 +56,7 @@ type Doc =
   | { kind: "binary" }
   | { kind: "error" };
 
-export default async function ReaderPage({ params, searchParams }: { params: Promise<Params>; searchParams: Promise<{ setup?: string; github_error?: string }> }) {
+export default async function ReaderPage({ params, searchParams }: { params: Promise<Params>; searchParams: Promise<{ setup?: string; github_error?: string; group?: string }> }) {
   const sp = await searchParams;
   const { workspace: slug, owner, repo, path: segments = [] } = await params;
   const ctx = await readerContext(slug, owner, repo);
@@ -90,6 +92,10 @@ export default async function ReaderPage({ params, searchParams }: { params: Pro
   }
 
   const access = folderAccess(ctx.model, me, path, node.type);
+  // Repository admins of this head change groups; the server checks it again on every change.
+  const groupAdmin = !!ctx.me && ctx.model.org.admins.includes(ctx.me);
+  const groupsPage = node.type === "dir" && path === GROUPS_DIR;
+  const groupFile = node.type === "file" ? GROUP_RE.exec(path)?.[1] : undefined;
 
   // A folder shows its README (when readable) and its sub-pages; a file shows its contents.
   const docNode: ReaderNode | null = node.type === "file" ? node : readmeOf(node);
@@ -115,6 +121,14 @@ export default async function ReaderPage({ params, searchParams }: { params: Pro
   }
   const headings = doc?.kind === "markdown" ? outline(body).filter((h) => h.level <= 3) : [];
   const githubHref = `${githubWebUrl()}/${ctx.record.githubRepo}/${node.type === "dir" ? "tree" : "blob"}/${ctx.record.defaultBranch}/${path}`;
+
+  if (groupsPage) {
+    return (
+      <Page crumbs={crumbs(path, repoName, link)} wide readOnly={!groupAdmin}>
+        <GroupsSection repoId={ctx.record.id} model={ctx.model} me={ctx.me ?? ""} admin={groupAdmin} link={link} initial={sp.group ?? null} />
+      </Page>
+    );
+  }
 
   return (
     <Page
@@ -176,6 +190,14 @@ export default async function ReaderPage({ params, searchParams }: { params: Pro
         </Notice>
       )}
 
+      {groupFile && groupFile !== "all" && (
+        <Notice>
+          <Link href={`${link(GROUPS_DIR)}?group=${encodeURIComponent(groupFile)}`} className="font-medium text-foreground underline underline-offset-4">
+            {groupAdmin ? `Edit @${groupFile} in Groups` : `See @${groupFile} in Groups`}
+          </Link>
+        </Notice>
+      )}
+
       {doc?.kind === "markdown" && <Markdown blocks={body} file={doc.file} link={link} />}
       {doc?.kind === "text" && <CodeView text={doc.text} />}
       {doc?.kind === "binary" && <Notice>This file isn&apos;t text, so it can&apos;t be shown here. Open it on GitHub or clone the repository.</Notice>}
@@ -193,10 +215,13 @@ function crumbs(path: string, repoName: string, link: (p: string) => string) {
   return [{ label: repoName, href: link("") }, ...parts.map((p, i) => ({ label: p, href: link(parts.slice(0, i + 1).join("/")) }))];
 }
 
-function Page({ crumbs, actions, aside, children }: {
+function Page({ crumbs, actions, aside, wide = false, readOnly = true, children }: {
   crumbs: { label: string; href: string }[];
   actions?: React.ReactNode;
   aside?: React.ReactNode;
+  /** A page that needs more than a column of text, such as the group editor. */
+  wide?: boolean;
+  readOnly?: boolean;
   children: React.ReactNode;
 }) {
   return (
@@ -217,15 +242,17 @@ function Page({ crumbs, actions, aside, children }: {
           ))}
         </nav>
         <div className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
-          <span className="mr-1 inline-flex items-center gap-1 rounded-full border px-2 py-0.5">
-            <Lock className="size-3" />
-            Read only
-          </span>
+          {readOnly && (
+            <span className="mr-1 inline-flex items-center gap-1 rounded-full border px-2 py-0.5">
+              <Lock className="size-3" />
+              Read only
+            </span>
+          )}
           {actions}
         </div>
       </div>
       <div className="flex justify-center gap-10 px-6 sm:px-12">
-        <article className="w-full max-w-[720px] pt-14 pb-32">{children}</article>
+        <article className={`w-full ${wide ? "max-w-[1080px]" : "max-w-[720px]"} pt-14 pb-32`}>{children}</article>
         {aside && (
           <div className="hidden w-48 shrink-0 xl:block">
             <div className="sticky top-16 mt-14 max-h-[calc(100dvh-49px-6rem)] overflow-y-auto">{aside}</div>

@@ -5,6 +5,8 @@ import { Markdown } from "@/components/reader/markdown";
 import { PermissionsMenu } from "@/components/reader/permissions-menu";
 import { NodeIcon } from "@/components/reader/reader-sidebar";
 import { folderAccess } from "@/lib/folder-access";
+import { GroupsSection } from "@/components/reader/groups-section";
+import { GROUP_RE, GROUPS_DIR } from "@/lib/groups";
 import {
   canReadFile,
   findNode,
@@ -62,10 +64,13 @@ function crumbs(path: string, name: string, link: (path: string) => string) {
 
 export default async function ManagedReaderPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ workspace: string; repo: string; path?: string[] }>;
+  searchParams: Promise<{ group?: string }>;
 }) {
   const { workspace: slug, repo: repoSlug, path: segments = [] } = await params;
+  const sp = await searchParams;
   if (RESERVED_WORKSPACE_SECTIONS.has(repoSlug.toLowerCase())) notFound();
 
   const ctx = await managedReaderContext(slug, repoSlug);
@@ -96,6 +101,16 @@ export default async function ManagedReaderPage({
   }
 
   const access = folderAccess(ctx.model, me, path, node.type);
+  // Repository admins of this head change groups; the server checks it again on every change.
+  const groupAdmin = !!ctx.me && ctx.model.org.admins.includes(ctx.me);
+  const groupFile = node.type === "file" ? GROUP_RE.exec(path)?.[1] : undefined;
+  if (node.type === "dir" && path === GROUPS_DIR) {
+    return (
+      <Page crumbs={crumbs(path, name, link)} wide readOnly={!groupAdmin}>
+        <GroupsSection repoId={ctx.record.id} model={ctx.model} me={ctx.me ?? ""} admin={groupAdmin} link={link} initial={sp.group ?? null} />
+      </Page>
+    );
+  }
   const docNode: ReaderNode | null = node.type === "file" ? node : readmeOf(node);
   let doc: Doc | null = null;
   if (docNode && canReadFile(ctx.model, me, docNode.path)) {
@@ -170,6 +185,13 @@ export default async function ManagedReaderPage({
           You aren't in this repository's directory yet. Ask a repository admin to add you.
         </div>
       )}
+      {groupFile && groupFile !== "all" && (
+        <Notice>
+          <Link href={`${link(GROUPS_DIR)}?group=${encodeURIComponent(groupFile)}`} className="font-medium text-foreground underline underline-offset-4">
+            {groupAdmin ? `Edit @${groupFile} in Groups` : `See @${groupFile} in Groups`}
+          </Link>
+        </Notice>
+      )}
       {doc?.kind === "markdown" && <Markdown blocks={body} file={doc.file} link={link} />}
       {doc?.kind === "text" && <CodeView text={doc.text} />}
       {doc?.kind === "binary" && <Notice>This file isn't text, so it can't be shown here.</Notice>}
@@ -184,11 +206,16 @@ function Page({
   crumbs: items,
   actions,
   aside,
+  wide = false,
+  readOnly = true,
   children,
 }: {
   crumbs: { label: string; href: string }[];
   actions?: React.ReactNode;
   aside?: React.ReactNode;
+  /** A page that needs more than a column of text, such as the group editor. */
+  wide?: boolean;
+  readOnly?: boolean;
   children: React.ReactNode;
 }) {
   return (
@@ -208,15 +235,17 @@ function Page({
           ))}
         </nav>
         <div className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
-          <span className="mr-1 inline-flex items-center gap-1 rounded-full border px-2 py-0.5">
-            <Lock className="size-3" />
-            Read only
-          </span>
+          {readOnly && (
+            <span className="mr-1 inline-flex items-center gap-1 rounded-full border px-2 py-0.5">
+              <Lock className="size-3" />
+              Read only
+            </span>
+          )}
           {actions}
         </div>
       </div>
       <div className="flex justify-center gap-10 px-6 sm:px-12">
-        <article className="w-full max-w-[720px] pt-14 pb-32">{children}</article>
+        <article className={`w-full ${wide ? "max-w-[1080px]" : "max-w-[720px]"} pt-14 pb-32`}>{children}</article>
         {aside && (
           <div className="hidden w-48 shrink-0 xl:block">
             <div className="sticky top-16 mt-14">{aside}</div>

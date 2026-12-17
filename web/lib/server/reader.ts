@@ -1,4 +1,5 @@
 import "server-only";
+import { withGroupsFolder } from "@/lib/groups";
 import { cache } from "react";
 import { isEmptyRepo, loadRepo, rawText, type RepoSource } from "@/lib/github";
 import { resolveReaderCore, type ReaderCoreContext } from "@/lib/reader";
@@ -107,11 +108,13 @@ export async function readerContextCore(
   repoFullName: string,
   verified: { workspace: { slug: string; name: string }; record: RepoRecord },
 ): Promise<ReaderCoreContext<RepoSource>> {
-  return resolveReaderCore({ ...identity, iss: identity.iss ?? issuerUrl() }, slug, repoFullName, verified, {
+  const ctx = await resolveReaderCore({ ...identity, iss: identity.iss ?? issuerUrl() }, slug, repoFullName, verified, {
     buildSource,
     loadRepo,
     onError: () => console.error("reader: unavailable"),
   });
+  // The browser reader always offers .org/groups, to create the first group from there.
+  return ctx.kind === "ok" ? { ...ctx, tree: withGroupsFolder(ctx.tree) } : ctx;
 }
 
 async function buildSource(record: RepoRecord): Promise<RepoSource> {

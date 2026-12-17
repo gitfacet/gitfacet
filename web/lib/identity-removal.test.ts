@@ -35,7 +35,7 @@ test("one commit clears the directory, groups, grants and ownership, and nothing
   assert.deepEqual(p.summary, { name: "alice", service: false, groups: ["hr", "solo"], emptied: ["solo"], folders: ["dev", "users/alice"], services: ["agent-ci"] });
   const after = applied(FILES, p.edit);
   assert.equal(after[".org/identities.yaml"], FILES[".org/identities.yaml"].replace("  alice:\n    email: alice@acme.test\n", "").replace("    owner: alice\n", ""));
-  assert.equal(after[".org/groups/hr.yaml"], "version: 1\nowners: []\nmembers:\n  # lead\n  - bob\n");
+  assert.equal(after[".org/groups/hr.yaml"], "version: 1\nmembers:\n  # lead\n  - bob\n");
   assert.equal(after[".org/groups/solo.yaml"], "version: 1\nmembers: []\n");
   assert.equal(after["dev/.permissions"], FILES["dev/.permissions"].replace('  "alice": admin\n', "")); // alice.b is someone else
   assert.equal(after["users/alice/.permissions"], "version: 2\ninherit: false\ngrants:\n  bob: admin\n");
@@ -54,6 +54,16 @@ test("the last Full access of a folder that doesn't inherit can't be removed", a
   const out = await previewRemoval(deps, { name: "alice", caller: etienne });
   assert.deepEqual([!out.ok && out.status, !out.ok && out.error], [409, "last_admin"]);
   assert.equal(commits.length, 0);
+});
+
+test("a group file only naming them as owner loses the owners key, which the gateway refuses", async () => {
+  const files = { ...FILES, ".org/groups/ops.yaml": "version: 1\n# Who runs prod\nowners:\n  - alice\n  - bob\nmembers:\n  - bob\n" };
+  const p = await plan(files, "alice");
+  assert.ok(p.summary.groups.includes("ops"));
+  assert.equal(applied(files, p.edit)[".org/groups/ops.yaml"], "version: 1\n# Who runs prod\nmembers:\n  - bob\n");
+  // Files that don't name them are left alone, owners included.
+  const dev = { ...FILES, ".org/groups/dev.yaml": "version: 1\nowners: [bob]\nmembers:\n  - bob\n" };
+  assert.equal((await plan(dev, "alice")).edit.files.some((f) => f.path === ".org/groups/dev.yaml"), false);
 });
 
 test("emptying the only admin group of a folder that doesn't inherit is refused", async () => {
