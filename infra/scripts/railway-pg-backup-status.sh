@@ -49,8 +49,13 @@ if [[ -n $volume_instance ]]; then
   volume_id=$(jq -r '.volumeId // empty' <<<"$volume_instance")
 fi
 volume=$(jq -c --arg id "$volume_id" '.project.volumes.edges[]?.node | select(.id == $id)' <<<"$data")
-if [[ -z $volume || -z $volume_instance_id ]]; then
+if [[ -z $volume ]]; then
   echo "No Postgres volume is attached to $service_name in $project_name/$environment_name." >&2
+  echo "Open Railway Dashboard → $project_name → $environment_name → $service_name → Volumes → postgres-volume → Backups and enable automated backups." >&2
+  exit 1
+fi
+if [[ -z $volume_instance_id ]]; then
+  echo "Automated Railway volume backup status could not be read for $project_name/$environment_name (missing volume instance ID)." >&2
   echo "Open Railway Dashboard → $project_name → $environment_name → $service_name → Volumes → postgres-volume → Backups and enable automated backups." >&2
   exit 1
 fi

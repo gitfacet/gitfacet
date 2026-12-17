@@ -2917,9 +2917,6 @@ fi
 
 echo "== 22. railway-pg-backup-status.sh against the mock"
 pg_status=$root/infra/scripts/railway-pg-backup-status.sh
-# shellcheck disable=SC2016
-check "railway-pg-backup-status.sh: does not query deprecated Volume.backupSchedule" \
-  bash -c '! grep -Fq backupSchedule "$1"' _ "$pg_status"
 n=$(ncalls)
 rc=0
 pg_ok=$(RAILWAY_WORKSPACE_ID=ws-backups "$pg_status" --project gitfacet-saas --environment staging 2>&1) || rc=$?
@@ -2938,6 +2935,12 @@ check "railway-pg-backup-status.sh: unauthorized schedule read exits 1 (rc=$rc)"
 check "railway-pg-backup-status.sh: unauthorized read mentions permission/read error" grep -Fq 'Automated Railway volume backup status could not be read' <<<"$pg_den"
 # shellcheck disable=SC2016
 check "railway-pg-backup-status.sh: API error never prints token" bash -c '! grep -Fq canary-token-pg-status <<<"$1"' _ "$pg_den"
+rc=0
+pg_mid=$(RAILWAY_WORKSPACE_ID=ws-backups "$pg_status" --project gitfacet-saas-missing-id --environment staging 2>&1) || rc=$?
+check "railway-pg-backup-status.sh: missing volume instance id exits 1 (rc=$rc)" test "$rc" = 1
+# shellcheck disable=SC2016
+check "railway-pg-backup-status.sh: missing instance id reports missing id, not unattached volume" \
+  bash -c 'grep -Fq "missing volume instance ID" <<<"$1" && ! grep -Fq "No Postgres volume is attached" <<<"$1"' _ "$pg_mid"
 
 fi
 

@@ -205,6 +205,20 @@ PG_BACKUP_STATUS_PROJECTS = {
             }],
         },
     },
+    "p-pg-missing-id": {
+        "id": "p-pg-missing-id",
+        "name": "gitfacet-saas-missing-id",
+        "environments": [{"id": "e-pg-mid", "name": "staging"}],
+        "services": [{"id": "s-pg-mid", "name": "postgres"}],
+        "volumes": [{"id": "v-pg-mid", "name": "postgres-volume"}],
+        "volume_instances": {
+            "e-pg-mid": [{
+                "volumeId": "v-pg-mid",
+                "serviceId": "s-pg-mid",
+                "mountPath": "/var/lib/postgresql/data",
+            }],
+        },
+    },
 }
 PG_BACKUP_STATUS_SCHEDULES = {
     "vi-pg-enabled": [{"id": "sched-1", "kind": "DAILY", "cron": "42 22 * * *"}],
