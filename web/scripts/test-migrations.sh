@@ -55,18 +55,19 @@ grep -q "migration applied: 0004_client_credentials" "$TMP/run1.log" || fail "00
 grep -q "migration applied: 0005_better_auth" "$TMP/run1.log" || fail "0005 not applied"
 grep -q "migration applied: 0006_workspace_enrollments" "$TMP/run1.log" || fail "0006 not applied"
 grep -q "migration applied: 0007_managed_github_storage" "$TMP/run1.log" || fail "0007 not applied"
+grep -q "migration applied: 0008_byo_migration_provenance" "$TMP/run1.log" || fail "0008 not applied"
 
 echo "== 2nd pass (nothing to apply)"
 node db/migrate.mjs | tee "$TMP/run2.log"
 grep -q "migration applied" "$TMP/run2.log" && fail "second pass applied something"
 grep -q "database up to date" "$TMP/run2.log" || fail "second pass did not report database up to date"
-[ "$(psql_q 'SELECT count(*) FROM schema_migrations')" = "7" ] || fail "schema_migrations must contain 7 rows"
+[ "$(psql_q 'SELECT count(*) FROM schema_migrations')" = "8" ] || fail "schema_migrations must contain 8 rows"
 
 echo "== Schema"
 for t in github_installations github_webhook_deliveries workspace_service_accounts workspace_service_account_secrets schema_migrations user session organization member invitation jwks oauthClient workspace_enrollments; do
   [ "$(psql_q "SELECT to_regclass('public.\"$t\"') IS NOT NULL")" = "t" ] || fail "table $t missing"
 done
-for c in github_repo_id default_branch private enabled updated_at storage_provider repo_slug storage_org storage_installation_id storage_repo_name storage_repo_id provisioning_state provisioning_error; do
+for c in github_repo_id default_branch private enabled updated_at storage_provider repo_slug storage_org storage_installation_id storage_repo_name storage_repo_id migrated_from_github_repo_id provisioning_state provisioning_error; do
   [ "$(psql_q "SELECT count(*) FROM information_schema.columns WHERE table_name='workspace_repos' AND column_name='$c'")" = "1" ] \
     || fail "column workspace_repos.$c missing"
 done
@@ -102,6 +103,15 @@ if psql_q "INSERT INTO workspace_repos (workspace_id, github_repo, repo_slug, st
 if psql_q "INSERT INTO workspace_repos (workspace_id, github_repo, repo_slug, storage_provider, storage_org, storage_installation_id, storage_repo_name, provisioning_state, private, enabled) VALUES ('$WS', 'gitfacet-repos/r-0123456789abcdefghjkmnpqrt', 'private-false', 'managed_github', 'gitfacet-repos', 80, 'r-0123456789abcdefghjkmnpqrt', 'provisioning', false, true)" >/dev/null 2>&1; then fail "managed public row was accepted"; fi
 if psql_q "INSERT INTO workspace_repos (workspace_id, github_repo, repo_slug, storage_provider, storage_org, storage_installation_id, storage_repo_name, provisioning_state, private, enabled) VALUES ('$WS', 'gitfacet-repos/r-0123456789abcdefghjkmnpqrv', 'null-ready', 'managed_github', 'gitfacet-repos', 81, 'r-0123456789abcdefghjkmnpqrv', 'ready', true, true)" >/dev/null 2>&1; then fail "ready managed row without storage id was accepted"; fi
 if psql_q "INSERT INTO workspace_repos (workspace_id, github_repo, repo_slug, storage_provider, storage_org, storage_installation_id, storage_repo_name, provisioning_state, private, enabled) VALUES ('$WS', 'gitfacet-repos/r-0123456789abcdefghjkmnpqrw', 'workspace', 'managed_github', 'gitfacet-repos', 82, 'r-0123456789abcdefghjkmnpqrw', 'provisioning', true, false)" >/dev/null 2>&1; then fail "duplicate managed slug was accepted"; fi
+if psql_q "INSERT INTO workspace_repos (workspace_id, github_repo, github_repo_id, storage_provider, migrated_from_github_repo_id) VALUES ('$WS', 'acme/byo-migrated', 555, 'byo_github', 555)" >/dev/null 2>&1; then fail "migrated_from_github_repo_id on byo_github row was accepted"; fi
+if psql_q "INSERT INTO workspace_repos (workspace_id, github_repo, repo_slug, storage_provider, storage_org, storage_installation_id, storage_repo_name, provisioning_state, private, enabled, migrated_from_github_repo_id) VALUES ('$WS', 'gitfacet-repos/r-0123456789abcdefghjkmnpqrx', 'migrated-zero', 'managed_github', 'gitfacet-repos', 77, 'r-0123456789abcdefghjkmnpqrx', 'provisioning', true, false, 0)" >/dev/null 2>&1; then fail "non-positive migrated_from_github_repo_id was accepted"; fi
+psql_q "INSERT INTO workspace_repos (workspace_id, github_repo, github_repo_id, storage_provider) VALUES ('$WS', 'acme/byo-promote', 555, 'byo_github')" >/dev/null
+PROMO_ID="$(psql_q "SELECT id FROM workspace_repos WHERE github_repo='acme/byo-promote'")"
+psql_q "UPDATE workspace_repos SET storage_provider='managed_github', github_app_installation_id=NULL, private=true, repo_slug='byo-promote', storage_org='gitfacet-repos', storage_installation_id=77, storage_repo_name='r-0123456789abcdefghjkmnpqry', storage_repo_id=556, migrated_from_github_repo_id=COALESCE(migrated_from_github_repo_id, CASE WHEN github_repo_id > 0 THEN github_repo_id ELSE NULL END), github_repo='gitfacet-repos/r-0123456789abcdefghjkmnpqry', github_repo_id=556, provisioning_state='ready', provisioning_error=NULL WHERE id='$PROMO_ID' AND storage_provider='byo_github'" >/dev/null
+[ "$(psql_q "SELECT migrated_from_github_repo_id FROM workspace_repos WHERE id='$PROMO_ID'")" = "555" ] || fail "promotion did not preserve migrated_from_github_repo_id"
+if psql_q "INSERT INTO workspace_repos (workspace_id, github_repo, repo_slug, storage_provider, storage_org, storage_installation_id, storage_repo_name, provisioning_state, private, enabled, migrated_from_github_repo_id) VALUES ('$WS', 'gitfacet-repos/r-0123456789abcdefghjkmnpqrz', 'dup-provenance', 'managed_github', 'gitfacet-repos', 77, 'r-0123456789abcdefghjkmnpqrz', 'provisioning', true, false, 555)" >/dev/null 2>&1; then fail "duplicate migrated_from_github_repo_id was accepted"; fi
+psql_q "INSERT INTO workspace_repos (workspace_id, github_repo, github_app_installation_id, github_repo_id, default_branch, private, enabled, storage_provider, provisioning_state) SELECT '$WS'::uuid, 'acme/byo-promote', NULL, 555::bigint, 'main', true, true, 'byo_github', 'ready' WHERE NOT EXISTS (SELECT 1 FROM workspace_repos WHERE migrated_from_github_repo_id = 555::bigint)" >/dev/null
+[ "$(psql_q "SELECT count(*) FROM workspace_repos WHERE github_repo_id=555")" = "0" ] || fail "resurrected migrated BYO row on insert"
 psql_q "INSERT INTO workspaces (org_id, slug, name) VALUES ('org_other', 'other', 'Other')" >/dev/null
 WS_OTHER="$(psql_q "SELECT id FROM workspaces WHERE slug='other'")"
 if psql_q "INSERT INTO workspace_service_accounts (machine_id, workspace_id, repo_id) VALUES ('user_bad', '$WS', '$REPO_ID')" >/dev/null 2>&1; then

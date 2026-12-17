@@ -266,6 +266,50 @@ export function memoryStore(
         ) ?? null
       );
     },
+    async listByoRepos(filter = {}) {
+      const rows = s.repos
+        .filter((r) => r.storageProvider === "byo_github")
+        .filter((r) => !filter.workspaceSlug || s.workspaces.find((w) => w.id === r.workspaceId)?.slug.toLowerCase() === filter.workspaceSlug.toLowerCase())
+        .filter((r) => !filter.githubRepo || r.githubRepo.toLowerCase() === filter.githubRepo.toLowerCase())
+        .map((r) => {
+          const workspace = s.workspaces.find((w) => w.id === r.workspaceId)!;
+          const installation = s.installations.find((i) => i.installationId === r.installationId);
+          return {
+            repo: r,
+            workspace,
+            installationStatus: installation?.status ?? null,
+            serviceAccountCount: s.serviceAccounts.filter((a) => a.repoId === r.id).length,
+            existingManagedSlugs: s.repos.filter((m) => m.workspaceId === r.workspaceId && m.storageProvider === "managed_github" && m.repoSlug).map((m) => m.repoSlug!),
+          };
+        })
+        .sort((a, b) => a.workspace.slug.localeCompare(b.workspace.slug) || a.repo.githubRepo.localeCompare(b.repo.githubRepo));
+      return rows;
+    },
+    async promoteByoRepoToManaged(input) {
+      const r = s.repos.find((x) => x.id === input.repoId && x.storageProvider === "byo_github");
+      if (!r) return null;
+      const previousGithubRepoId =
+        r.githubRepoId != null && r.githubRepoId > 0 ? r.githubRepoId : null;
+      Object.assign(r, {
+        storageProvider: "managed_github",
+        installationId: null,
+        private: true,
+        repoSlug: input.repoSlug.toLowerCase(),
+        storageOrg: input.storageOrg.toLowerCase(),
+        storageInstallationId: input.storageInstallationId,
+        storageRepoName: input.storageRepoName,
+        storageRepoId: input.storageRepoId,
+        migratedFromGithubRepoId:
+          r.migratedFromGithubRepoId ?? previousGithubRepoId,
+        githubRepo: `${input.storageOrg.toLowerCase()}/${input.storageRepoName}`,
+        githubRepoId: input.storageRepoId,
+        defaultBranch: input.defaultBranch,
+        provisioningState: "ready",
+        provisioningError: null,
+      });
+      write();
+      return r;
+    },
     async createManagedRepoPlaceholder(input) {
       write();
       const existing = s.repos.find(
@@ -287,6 +331,7 @@ export function memoryStore(
         storageInstallationId: input.storageInstallationId,
         storageRepoName: input.storageRepoName,
         storageRepoId: null,
+        migratedFromGithubRepoId: null,
         provisioningState: "provisioning",
         provisioningError: null,
         defaultBranch: input.defaultBranch ?? "main",
@@ -346,6 +391,11 @@ export function memoryStore(
       return m;
     },
     async upsertRepo(inst, repo, enabledIfNew) {
+      const migrated = s.repos.find(
+        (r) => r.migratedFromGithubRepoId === repo.githubRepoId,
+      );
+      if (migrated)
+        return migrated.workspaceId === inst.workspaceId ? "ok" : "conflict";
       if (
         s.repos.some(
           (r) =>
@@ -380,6 +430,7 @@ export function memoryStore(
           storageInstallationId: null,
           storageRepoName: null,
           storageRepoId: null,
+          migratedFromGithubRepoId: null,
           provisioningState: "ready",
           provisioningError: null,
         });

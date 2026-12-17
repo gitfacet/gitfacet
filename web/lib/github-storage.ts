@@ -191,6 +191,9 @@ export type StorageTokenProvider = {
     },
     opts?: TokenRequestOptions,
   ): Promise<Token>;
+  repoAdminToken?(
+    input: { installationId: number; storageRepoName: string },
+  ): Promise<Token>;
   adminProvisionToken(installationId: number): Promise<Token>;
 };
 
@@ -395,6 +398,13 @@ export function createStorageTokenProvider(
         target.storageRepoName,
         { contents: "read", metadata: "read" },
         opts,
+      ),
+    repoAdminToken: (target) =>
+      get(
+        "admin",
+        target.installationId,
+        target.storageRepoName,
+        { administration: "write", metadata: "read" },
       ),
     adminProvisionToken: (installationId) =>
       mint(installationId, {
@@ -790,7 +800,35 @@ export function createStorageClient(input: StorageClientInput) {
     );
   }
 
-  return { createPrivateRepo, getRepo, seedManagedRepoInitialCommit };
+  async function deletePrivateRepo(target: {
+    installationId: number;
+    org: string;
+    repoName: string;
+  }): Promise<boolean> {
+    if (!isOpaqueRepoName(target.repoName)) throw new StorageValidationError();
+    const token = input.tokens.repoAdminToken
+      ? await input.tokens.repoAdminToken({
+          installationId: target.installationId,
+          storageRepoName: target.repoName,
+        })
+      : await input.tokens.adminProvisionToken(target.installationId);
+    const response = await queue
+      .run(target.installationId, () =>
+        request(
+          fetcher,
+          path(target.org, target.repoName),
+          { method: "DELETE", headers: headers(token.token) },
+          requestOptions,
+        ),
+      )
+      .catch((error) => {
+        if (errorStatus(error) === 404) return null;
+        throw error;
+      });
+    return response === null || response.status === 204 || response.status === 404;
+  }
+
+  return { createPrivateRepo, getRepo, seedManagedRepoInitialCommit, deletePrivateRepo };
 }
 
 /** Creates an in-memory backend for development and tests. */
@@ -813,6 +851,16 @@ export function createMockStorageBackend() {
       const expiry = new Date(Date.now() + 3_600_000).toISOString();
       return {
         token: `mock-read-${target.installationId}-${target.storageRepoName}`,
+        expires_at: expiry,
+        expiresAt: expiry,
+      };
+    },
+    async repoAdminToken(target) {
+      if (!isOpaqueRepoName(target.storageRepoName))
+        throw new StorageValidationError();
+      const expiry = new Date(Date.now() + 3_600_000).toISOString();
+      return {
+        token: `mock-admin-repo-${target.installationId}-${target.storageRepoName}`,
         expires_at: expiry,
         expiresAt: expiry,
       };
@@ -857,6 +905,15 @@ export function createMockStorageBackend() {
       const repo = repos.get(`${target.org}/${target.repoName}`);
       if (!repo) throw new Error("storage repository missing");
       return repo;
+    },
+    async deletePrivateRepo(target: {
+      installationId: number;
+      org: string;
+      repoName: string;
+    }) {
+      if (!isOpaqueRepoName(target.repoName))
+        throw new StorageValidationError();
+      return repos.delete(`${target.org}/${target.repoName}`);
     },
     async seedManagedRepoInitialCommit(target: {
       installationId: number;
