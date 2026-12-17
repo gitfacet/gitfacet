@@ -11,7 +11,7 @@ import { CreateWorkspace } from "@/components/workspace/create-workspace";
 import { InviteForm } from "@/components/team/invite-form";
 import { TeamList } from "@/components/team/team-list";
 import { ProvisionWorkspace } from "@/components/onboarding/provision-workspace";
-import { existingRepoCommands, repoCommandsFor } from "@/lib/commands";
+import { repoCommandsFor } from "@/lib/commands";
 import { managedRepoName } from "@/lib/workspace-paths";
 import { DEFAULT_MANAGED_REPO_SLUG } from "@/lib/managed-provisioning";
 import { onboarding } from "@/lib/onboarding";
@@ -177,14 +177,6 @@ function DoneStep({ managed, fallback, workspace, gateway, invited }: { managed?
           {repoCommandsFor(gateway, workspace, managed ?? fallback!).map((c) => (
             <CopyCommand key={c} command={c} />
           ))}
-          {managed && (
-            <>
-              <p className="pt-4 font-medium">Start from an existing repository</p>
-              {existingRepoCommands(gateway, workspace, managed).map((c) => (
-                <CopyCommand key={c} command={c} />
-              ))}
-            </>
-          )}
         </CardContent>
       )}
       <CardFooter className="flex flex-wrap justify-end gap-2">

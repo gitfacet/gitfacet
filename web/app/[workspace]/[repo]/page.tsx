@@ -7,7 +7,7 @@ import { ProvisionWorkspace } from "@/components/onboarding/provision-workspace"
 import { ActivateWorkspace } from "@/components/workspace/activate-workspace";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { directoryName } from "@/lib/acl";
-import { existingRepoCommands, repoCommandsFor } from "@/lib/commands";
+import { repoCommandsFor } from "@/lib/commands";
 import { isEmptyRepo, loadRepo, type RepoSource } from "@/lib/github";
 import { githubApiUrl, gatewayUrl } from "@/lib/server/env";
 import { readTokenForRepo } from "@/lib/server/github-token";
@@ -147,17 +147,6 @@ export default async function ManagedRepoPage({
           </CardHeader>
           <CardContent className="space-y-2">
             {repoCommandsFor(gatewayUrl(), workspace.slug, record).map((command) => (
-              <CopyCommand key={command} command={command} />
-            ))}
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader>
-            <CardTitle>Start from an existing repository</CardTitle>
-            <CardDescription>Connect an existing checkout to this workspace repository.</CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-2">
-            {existingRepoCommands(gatewayUrl(), workspace.slug, record).map((command) => (
               <CopyCommand key={command} command={command} />
             ))}
           </CardContent>

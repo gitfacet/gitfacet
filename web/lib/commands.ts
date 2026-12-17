@@ -4,7 +4,6 @@ type RepoCommandInput = {
   storageProvider?: "byo_github" | "managed_github";
   repoSlug?: string | null;
   githubRepo?: string;
-  defaultBranch?: string;
 };
 
 /**
@@ -30,15 +29,4 @@ export function repoCloneUrl(gateway: string, workspaceSlug: string, repo: RepoC
 export function repoCommandsFor(gateway: string, workspaceSlug: string, repo: RepoCommandInput): string[] {
   const url = repoCloneUrl(gateway, workspaceSlug, repo);
   return [`gfct auth login --url ${url}`, `git clone ${url}`];
-}
-
-export function existingRepoCommands(gateway: string, workspaceSlug: string, repo: RepoCommandInput): string[] {
-  const url = repoCloneUrl(gateway, workspaceSlug, repo);
-  const branch = repo.defaultBranch || "main";
-  return [
-    `gfct auth login --url ${url}`,
-    `git remote set-url origin ${url}`,
-    `git pull origin ${branch} --allow-unrelated-histories`,
-    `git push -u origin ${branch}`,
-  ];
 }
