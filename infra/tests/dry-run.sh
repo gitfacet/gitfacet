@@ -2870,7 +2870,7 @@ railway_addresses() { # <plan dir> <plan file>
   "$tofu_bin" -chdir="$1" show -json "$2" 2>>"$work/tofu.log" |
     jq -c '[.resource_changes[] | select(.address | startswith("module.railway.")) | .address] | sort'
 }
-custom_addresses='["module.railway.railway_custom_domain.gateway","module.railway.railway_custom_domain.web","module.railway.railway_database.postgres","module.railway.railway_service.gateway","module.railway.railway_service.web","module.railway.railway_volume.gateway_cache","module.railway.random_password.github_state_secret","module.railway.random_password.internal_api_secret"]'
+custom_addresses='["module.railway.railway_custom_domain.gateway","module.railway.railway_custom_domain.web","module.railway.railway_database.postgres","module.railway.railway_service.gateway","module.railway.railway_service.web","module.railway.railway_volume.gateway_cache","module.railway.railway_volume.josh_cache","module.railway.random_password.github_state_secret","module.railway.random_password.internal_api_secret"]'
 for env in staging prod; do
   dir=$work/first-deploy-$env
   check "$env: custom domain mode keeps the module's resource addresses (no index, no service domain)" \

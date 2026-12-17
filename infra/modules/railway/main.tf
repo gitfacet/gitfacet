@@ -28,6 +28,18 @@ resource "railway_volume" "gateway_cache" {
   usage_alerts = [80, 95, 100]
 }
 
+# Transitional two-step cutover: keep the legacy josh_cache volume unmounted while
+# railway_service.gateway switches /cache to gateway_cache; removed in the follow-up PR.
+resource "railway_volume" "josh_cache" {
+  environment_id = var.environment_id
+  name           = var.legacy_josh_cache_volume_name
+  size_mb        = var.gateway_cache_size_mb
+  usage_alerts   = [80, 95, 100]
+  lifecycle {
+    enabled = var.legacy_josh_cache_volume_name != ""
+  }
+}
+
 # Every variable each service receives. infra/tests/service-env.py checks these names against the
 # code of the images (server/, web/): a variable an image requires that its service lacks, or a
 # variable nothing reads, fails the dry run. Names only reach that check (output variable_names).
