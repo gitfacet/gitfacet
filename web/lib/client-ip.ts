@@ -39,3 +39,9 @@ export function authHeaders(input: Headers, railway?: boolean) {
   if (ip !== "unknown") headers.set(AUTH_IP_HEADER, ip);
   return headers;
 }
+
+/** Preserve the original request's stream, method and cancellation signal. */
+export function authRequest(req: Request, railway?: boolean) {
+  const init = { headers: authHeaders(req.headers, railway), duplex: "half" as const };
+  return new Request(req, init);
+}

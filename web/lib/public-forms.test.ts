@@ -43,3 +43,26 @@ test("each form returns HTTP 429 and the remaining delay before posting", async 
   }
   assert.deepEqual(deliveries, ["pricing", "access"]);
 });
+
+test("delivery failures log only safe diagnostics and keep the public response generic", async () => {
+  for (const [failure, reason] of [
+    [new Error("SLACK_BOT_TOKEN is not set"), "missing_token"],
+    [new Error("invalid_auth"), "invalid_auth"],
+    [new Error("channel_not_found"), "channel_not_found"],
+    [new Error("HTTP 503"), "http_503"],
+    [new DOMException("request timed out", "TimeoutError"), "timeout"],
+    [new TypeError("fetch failed: private URL"), "network_error"],
+    [new Error("secret-token a@example.test"), "unknown"],
+    ["private message", "unknown"],
+  ] as const) {
+    const lines: string[] = [];
+    const result = await submitPublicForm(request({ form: "access" }), {
+      origin, take: async () => ({ allowed: true, retryAfter: null }),
+      async send() { throw failure; },
+      log: line => lines.push(line),
+    });
+    assert.equal(result.status, 503);
+    assert.deepEqual(await result.json(), { status: "error", error: "We couldn't record your request. Please try again later." });
+    assert.deepEqual(lines.map(line => JSON.parse(line)), [{ event: "public_form.delivery_failed", form: "access", reason }]);
+  }
+});

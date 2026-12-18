@@ -10,7 +10,24 @@ type Dependencies = {
   origin: string | undefined;
   take: ReturnType<typeof createRateLimiter>["take"];
   send: (kind: FormKind, message: string) => Promise<void>;
+  log?: (line: string) => void;
 };
+
+// Only log fixed diagnostics. Network errors and arbitrary provider messages
+// can include submitted data, URLs or credentials.
+const slackCodes = new Set([
+  "not_authed", "invalid_auth", "account_inactive", "token_revoked", "token_expired", "missing_scope",
+  "channel_not_found", "not_in_channel", "is_archived", "no_permission", "restricted_action", "ratelimited",
+]);
+function deliveryReason(failure: unknown) {
+  if (!(failure instanceof Error)) return "unknown";
+  if (failure.message === "SLACK_BOT_TOKEN is not set") return "missing_token";
+  if (slackCodes.has(failure.message)) return failure.message;
+  if (/^HTTP [45][0-9]{2}$/.test(failure.message)) return "http_" + failure.message.slice(5);
+  if (failure.name === "TimeoutError") return "timeout";
+  if (failure instanceof TypeError) return "network_error";
+  return "unknown";
+}
 
 const sent = () => Response.json({ status: "sent" });
 const error = (status: number, message: string, field?: string) =>
@@ -49,8 +66,8 @@ export async function submitPublicForm(req: Request, deps: Dependencies) {
   try {
     await deps.send(kind, message);
     return sent();
-  } catch {
-    console.error(JSON.stringify({ event: "public_form.delivery_failed", form: kind }));
+  } catch (failure) {
+    (deps.log ?? console.error)(JSON.stringify({ event: "public_form.delivery_failed", form: kind, reason: deliveryReason(failure) }));
     return error(503, "We couldn't record your request. Please try again later.");
   }
 }

@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { NextRequest } from "next/server.js";
 import { getIP } from "@better-auth/core/utils/ip";
-import { AUTH_IP_HEADER, authHeaders, clientIP } from "./client-ip.ts";
+import { AUTH_IP_HEADER, authHeaders, authRequest, clientIP } from "./client-ip.ts";
 import { createRateLimiter, MemoryLimits, standardRetryAfter, tooMany } from "./rate-limit.ts";
 
 function input(peer?: string, edge?: string) {
@@ -33,13 +34,32 @@ test("only Cloudflare peers supply a client address, including IPv6 and mapped I
 test("Better Auth sees the same client and cannot use a spoofed internal header", async () => {
   const headers = input("192.0.2.6", "192.0.2.7");
   headers.set("cookie", "session=fixture");
-  const original = new Request("https://example.test/api/auth/test", { method: "POST", headers, body: "payload" });
-  const clean = new Request(original, { headers: authHeaders(original.headers, true) });
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode("pay"));
+      controller.enqueue(new TextEncoder().encode("load"));
+      controller.close();
+    },
+  });
+  const controller = new AbortController();
+  const original = new NextRequest("https://example.test/api/auth/test", {
+    method: "POST", headers, body, duplex: "half", signal: controller.signal,
+  });
+  const clean = authRequest(original, true);
+  assert.equal(clean.method, "POST");
+  assert.equal(clean.url, original.url);
+  assert.equal(clean.bodyUsed, false);
   const options = { advanced: { ipAddress: { ipAddressHeaders: [AUTH_IP_HEADER] } } };
   assert.equal(getIP(clean, options), "192.0.2.6");
   assert.equal(clean.headers.get("cookie"), "session=fixture");
   assert.equal(clean.headers.get("x-forwarded-for"), null);
   assert.equal(await clean.text(), "payload");
+  controller.abort();
+  assert.equal(clean.signal.aborted, true);
+  const get = authRequest(new NextRequest(original.url, { headers }), true);
+  assert.equal(get.method, "GET");
+  assert.equal(get.body, null);
+  assert.equal(getIP(get, options), "192.0.2.6");
   assert.equal(authHeaders(headers, false).has(AUTH_IP_HEADER), false);
 });
 
