@@ -210,12 +210,27 @@ addresses as IPv4, group IPv6 clients by /64 and use one shared bucket when no t
 address is available. The public auth router and server calls replace the internal IP header
 before Better Auth sees it. IP addresses are never an authorization decision.
 
-| Surface | Window | Scope |
+| Surface | Allowance | Scope |
 | --- | --- | --- |
-| `POST /api/oauth/token` | 120/minute, then 30/minute | Address, then parsed client ID |
-| `POST /api/forms` from request access | 5/10 minutes | Address, valid submissions |
-| `POST /api/forms` from pricing | 5/hour | Address, valid submissions |
-| `/api/auth/*` | Better Auth and plugin rules, including 3/10 seconds for email sign-in | Address and normalized route, rolling from last allowed attempt |
+| `POST /api/oauth/token` (service accounts) | 1,200/minute, then 300/minute | Address, then parsed client ID |
+| `POST /api/forms` from request access | 50/10 minutes | Address, valid submissions |
+| `POST /api/forms` from pricing | 50/hour | Address, valid submissions |
+
+Better Auth applies ten times each built-in or plugin request allowance, per address
+and normalized route under `/api/auth`. Its window runs from the last allowed attempt.
+This does not change how long codes are valid or the number of guesses allowed per code.
+
+| Auth route | Allowance |
+| --- | --- |
+| Sign-in, sign-up, password or email change (except email OTP routes) | 30/10 seconds |
+| Email OTP, verification email and password reset requests | 30/minute |
+| `/device` (user code verification) | 50/30 minutes |
+| `/oauth2/register`, `/oauth2/client/rotate-keys` | 50/minute each |
+| `/oauth2/token` | 200/minute |
+| `/oauth2/authorize`, `/oauth2/revoke` | 300/minute each |
+| `/oauth2/userinfo` | 600/minute |
+| `/oauth2/introspect` | 1,000/minute |
+| Default for other auth routes | 1,000/10 seconds |
 
 The web service serializes increments per key in Postgres. `web_rate_limits` stores a
 domain-separated HMAC-SHA256 digest using `BETTER_AUTH_SECRET`, a count and an expiry.
