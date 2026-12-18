@@ -1,0 +1,3 @@
+# The CI default stays on Cargo. Only the explicit pilot uses this configuration.
+build:pilot --@rules_rust//rust/settings:pipelined_compilation
+test:pilot --test_output=errors

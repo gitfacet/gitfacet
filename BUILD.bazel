@@ -1,0 +1,82 @@
+"""Opt-in pilot. Keep Bazel metadata outside the published server sources."""
+
+load("@crates//:crates.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+ACL = "server/crates/acl"
+
+CORE = "server/crates/core"
+
+rust_library(
+    name = "acl",
+    srcs = glob([ACL + "/src/**/*.rs"]),
+    crate_root = ACL + "/src/lib.rs",
+    deps = all_crate_deps(
+        package_name = "crates/acl",
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "acl_unit",
+    size = "small",
+    crate = ":acl",
+)
+
+# Rust tests join paths relative to CARGO_MANIFEST_DIR. Use the same relative
+# path in the runfiles tree so the binary works in any checkout.
+[
+    rust_test(
+        name = "acl_" + test,
+        size = "small",
+        srcs = [ACL + "/tests/" + test + ".rs"],
+        data = glob([ACL + "/tests/fixtures/**"]),
+        rustc_env = {"CARGO_MANIFEST_DIR": ACL},
+        deps = [":acl"] + all_crate_deps(
+            package_name = "crates/acl",
+            normal = True,
+        ),
+    )
+    for test in [
+        "compile",
+        "push_compiles",
+    ]
+]
+
+rust_library(
+    name = "gitacl_core",
+    srcs = glob([CORE + "/src/**/*.rs"]),
+    crate_root = CORE + "/src/lib.rs",
+    deps = [":acl"] + all_crate_deps(
+        package_name = "crates/core",
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "core_unit",
+    size = "small",
+    compile_data = [CORE + "/src/person_id_vectors.json"],
+    crate = ":gitacl_core",
+    # These tests run host Git, shell and process-control commands.
+    env_inherit = ["PATH"],
+    tags = [
+        "external",
+        "no-cache",
+        "no-remote-exec",
+    ],
+    deps = all_crate_deps(
+        package_name = "crates/core",
+        normal_dev = True,
+    ),
+)
+
+test_suite(
+    name = "rust_pilot",
+    tests = [
+        ":acl_compile",
+        ":acl_push_compiles",
+        ":acl_unit",
+        ":core_unit",
+    ],
+)

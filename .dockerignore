@@ -19,3 +19,6 @@ tests/e2e/.cache
 **/*.pem
 !server/crates/**/tests/fixtures/*.pem
 **/hosts.json
+
+# Bazel pilot outputs
+bazel-*

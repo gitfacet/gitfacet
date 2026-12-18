@@ -16,3 +16,6 @@ node_modules/
 __pycache__/
 *.pyc
 tests/facet-engine/synthetic/target/
+
+# Local Bazel output links
+/bazel-*

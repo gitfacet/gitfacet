@@ -91,3 +91,86 @@ npx turbo run $(bash tests/ci/tasks.sh list) --concurrency=20 --log-order=groupe
 
 To force every task, add `--force`. To inspect resource use, add `--profile` and read the generated
 `.turbo/runs/*.json` files and `.ci-out` measurements.
+
+## Optional Rust build pilot
+
+This branch compares Bazel with two experimental Cargo/Turbo task graphs. Local development,
+required checks, the production Turbo graph and the public export still use the existing commands.
+Keep Cargo as the source of dependency versions. The root [Bazel module](../MODULE.bazel) uses
+`rules_rust` 0.75.0 and `crate_universe` with the server manifest and lockfile. No Bazel files
+are needed under `server/`.
+
+### Reproduce
+
+Use Rust 1.99.0, Bazel 9.3.3 (or Bazelisk), Python 3, Git and a native C/C++ toolchain.
+The targets cover macOS arm64 and Linux x86-64. In a Linux container, run with `--init`
+so terminated grandchildren are reaped. On macOS, put the actual Git executable first in
+`PATH` because the system developer-tools shim can inject environment variables.
+
+```sh
+export RUSTUP_TOOLCHAIN=1.99.0
+python3 scripts/check-bazel-pilot.py
+bazel test --config=pilot --lockfile_mode=error //:rust_pilot
+```
+
+The [parity check](../scripts/check-bazel-pilot.py) runs Cargo and disables Bazel test-result reuse.
+It compares the names and multiplicities of passing tests and rejects ignored tests. Both native
+platforms matched 134 tests on the base revision `cb25731`. The [four targets](../BUILD.bazel)
+cover 86 ACL unit tests, 7 compilation tests, 1 push-policy test and 40 core tests. Breaking the
+demo permissions YAML in a scratch copy caused three expected failures. Restoring it restored
+the passing result. Core starts Git, a shell and child processes, so its tests always run locally.
+
+For the concurrent replay use Linux, the pinned Turbo 2.11.13, sccache 0.21.0 and bazel-remote
+2.6.4 on `PATH`. Run the parity check first to populate the dependency downloads. Use a short
+local temporary path that supports Unix sockets.
+
+```sh
+npm ci --ignore-scripts
+python3 scripts/bench-bazel-pilot.py
+```
+
+The [replay](../scripts/bench-bazel-pilot.py) makes private temporary copies of tracked server
+files and builds a seed copy before timing three agents concurrently per configuration. Each
+agent gets four build jobs and its own Cargo target directory or Bazel output base. The benchmark
+uses a private sccache, a Turbo directory and a gRPC cache on Unix sockets. Only the seed writes
+shared test results. Cargo tasks run serially per copy, sharing compilation results via sccache.
+The two-task variant caches ACL as one task. The three-task variant separates ACL unit and
+integration tests. Both always rerun core. Bazel also caches build actions, including test binaries.
+The replay checks which suites ran or were restored and stops on unexpected results.
+
+### Results on 2026-12-18
+
+Median wall time in seconds across three simultaneous copies on one Ubuntu 24.04 x86-64 host
+with 12 logical CPUs. Each row follows the previous one in the same copies. Both Turbo variants
+are temporary configurations, separate from the full `server-rust` task in CI.
+
+| Change | Turbo, 2 tasks | Turbo, 3 tasks | Bazel |
+|---|---:|---:|---:|
+| New copy, primed caches | 11.972 | 12.826 | 24.482 |
+| Unchanged rerun | 1.517 | 1.526 | 1.855 |
+| Core test vector edit | 3.231 | 3.138 | 3.503 |
+| First ACL fixture edit | 20.983 | 8.367 | 1.458 |
+| Second ACL fixture edit | 13.689 | 2.314 | 1.418 |
+| ACL library refactor | 20.427 | 21.999 | 16.085 |
+
+The core edit changes whitespace in JSON embedded with `include_str!`. The next two edits each append
+a comment to a permissions fixture. The last edit rewrites `base_name` using `rsplit_once`.
+All edits happen in disposable copies. Turbo can restore a passing result without bringing back
+the integration test executable, so the first fixture edit can require a build even on a warm agent.
+
+In a separate single-agent check, a fresh Linux copy reused 282 Bazel actions. A second host
+running emulated x86-64 Linux also restored all three ACL suites through SSH with uploads disabled.
+After a transfer stalled, the retry with compression and a longer timeout succeeded. Emulation is excluded
+from the timings. Without an init process, two core checks detected orphaned zombies. The
+identical core executable passed all 40 tests in a separate container with `--init`. A full
+Bazel restart under emulation timed out. Both native runs passed the complete pilot.
+For a shared service, enforce writer permissions on the server and isolate
+platforms and toolchains. The benchmark uses disposable local services only.
+
+Keep Cargo and Turbo for now. Relative to the three-task variant, Bazel cost 11.7 extra
+seconds on a new copy but saved 5.9 seconds on the ACL library change. An earlier replay
+also favored Turbo on new copies (11.16 vs 21.51 seconds). The fixture edit favors Bazel,
+but only one of 22 first-parent commits touching these crates between December 11 and 17
+changed fixtures without changing ACL library sources, and it also edited a test.
+Revisit Bazel for long-lived workers that repeatedly edit shared libraries. These small
+samples do not measure whole-PR latency, distributed execution or operational costs.
