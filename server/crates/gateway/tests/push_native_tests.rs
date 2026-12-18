@@ -1509,7 +1509,18 @@ async fn shallow_narrowing_move_rewrites_history_and_allows_rebased_push() {
         "expected fast-forward refusal, got: {stale_stderr}"
     );
 
-    let pull = git_cmd(&alice, &["pull", "--rebase", "--depth=1"]);
+    let pull = git_cmd(
+        &alice,
+        &[
+            "-c",
+            "user.name=Test User",
+            "-c",
+            "user.email=test@example.invalid",
+            "pull",
+            "--rebase",
+            "--depth=1",
+        ],
+    );
     let pull_stderr = String::from_utf8_lossy(&pull.stderr);
     assert!(
         pull.status.success(),
