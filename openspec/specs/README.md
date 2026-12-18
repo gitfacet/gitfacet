@@ -14,7 +14,7 @@ Format: each capability has a `spec.md` with `## Purpose`, then `### Requirement
 | [`vue-filtree`](vue-filtree/spec.md) | What an identity receives on clone and fetch | In place (`server/crates/gateway`) |
 | [`controle-push`](controle-push/spec.md) | Accepting or refusing a push, refusal format | In place (`server/crates/gateway/src/push.rs`, `server/crates/acl/src/push_policy.rs`) |
 | [`identite`](identite/spec.md) | Who makes the request: `dev` and `oidc` providers, discovery for the CLI | In place |
-| [`cli`](cli/spec.md) | `gfct auth login` and `git` credential helper | In place (`auth login`, device flow, `whoami`, `logout`, credential helper) |
+| [`cli`](cli/spec.md) | `gfct` authentication, credential helper, and permission validation | In place (`auth login`, device flow, `whoami`, `logout`, credential helper, `validate`) |
 | [`image-deployable`](image-deployable/spec.md) | Docker image, configuration, log, Railway deployment | In place (`dist/Dockerfile`, `dist/Dockerfile.saas`, Railway) |
 | [`reference-repository`](reference-repository/spec.md) | Native `main.git` and `facets.git`, shared head checks, metadata recovery, capacity and envelope thresholds | Clean-break V1 capability; implementation in progress |
 | [`locataires-saas`](locataires-saas/spec.md) | Multi-organization SaaS tenant resolution, caches, and workspace isolation | In place (`server/modules/tenant-saas`) |

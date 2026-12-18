@@ -236,3 +236,35 @@ If an invalid permission file (outside read compatibility), including one of mor
 - **WHEN** bob, then antoine, run `git fetch`
 - **THEN** both receive HTTP 503; bob receives `dépôt indisponible : droits en cours de correction, réessayez plus tard` ("repository unavailable: permissions being fixed, try again later"), without a file name
 - **AND** after the fix in the upstream, the next `git fetch` succeeds without restarting the gateway
+
+
+### Requirement: Invalid policy files at repository head
+Recognized permission and organization files SHALL be valid UTF-8 and no larger than 65,536 bytes when loaded at the head. Invalid head state is reported as an invalid rules error. Historical invalid states follow rule D12.
+
+#### Scenario: unreadable policy at head
+- **GIVEN** a recognized policy file contains invalid UTF-8
+- **WHEN** the gateway loads rules at the head
+- **THEN** it refuses the state as invalid and identifies the file and UTF-8 requirement
+
+#### Scenario: oversized policy at head
+- **GIVEN** a recognized policy file is 65,537 bytes
+- **WHEN** the gateway loads rules at the head
+- **THEN** it refuses the state as invalid and reports the 65,536-byte limit
+
+#### Scenario: invalid historical state
+- **GIVEN** a historical commit contains an oversized or unreadable policy file
+- **WHEN** history is evaluated from a valid head
+- **THEN** that state is treated as absent under rule D12 and does not cause a service-unavailable response
+
+### Requirement: Closed folders retain a human administrator
+A permission file with `inherit: false` SHALL have at least one effective declared human with the `admin` role. Empty groups and service identities do not satisfy this requirement.
+
+#### Scenario: empty admin group
+- **GIVEN** a closed folder grants `admin` only to an empty group
+- **WHEN** the policy is validated
+- **THEN** validation reports a format issue on that folder's `.permissions`
+
+#### Scenario: service-only administrator
+- **GIVEN** a closed folder grants `admin` only to a service identity
+- **WHEN** the policy is validated
+- **THEN** validation reports a format issue without treating the service as a human administrator

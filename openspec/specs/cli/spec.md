@@ -122,3 +122,22 @@ Each gateway origin stores an `active` profile name and a `profiles` map in `hos
 `auth logout` accepts `--url`, `--profile`, or `--all`. Removing an active profile promotes a remaining profile. Git configuration (both `credential.<origin>.helper` and the domain-scoped `includeIf` entry plus its managed `.gitconfig` file) is removed only when the final profile for an origin is removed, unless `--skip-git-config` is supplied. `--all` removes all profiles and cleans up git configuration for every removed origin.
 
 The credential helper honors a trimmed, non-empty `GF_PROFILE` value and uses only that profile. Unknown values fail closed. Without `GF_PROFILE`, it uses the active profile. Refresh and erase mutate only the selected profile.
+
+
+### Requirement: Validate a repository tree
+`gfct validate [PATH] [--read-compat] [--json]` SHALL inspect a Git worktree or plain directory using the shared ACL validator. Strict mode enforces push format rules. Read-compat mode accepts legacy policy syntax while still enforcing size, encoding, cross-file, and compilation checks.
+
+#### Scenario: valid tree
+- **GIVEN** a valid Git worktree or plain directory
+- **WHEN** `gfct validate` runs
+- **THEN** it exits 0 and prints a human summary or JSON with `valid: true`
+
+#### Scenario: invalid tree
+- **GIVEN** a malformed or incomplete policy tree
+- **WHEN** `gfct validate` runs
+- **THEN** it exits 1 and prints sorted issues, or JSON with `valid: false`
+
+#### Scenario: ignored files and compatibility
+- **GIVEN** a Git worktree with ignored files or a legacy policy tree
+- **WHEN** validation runs
+- **THEN** ignored files are excluded and `--read-compat` accepts the legacy syntax
