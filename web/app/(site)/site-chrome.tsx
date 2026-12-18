@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { Suspense } from "react";
 import { MobileMenu, NavMenu } from "./product-menu";
 import { PRODUCT_PAGES, SOLUTION_PAGES } from "./product-pages";
 
@@ -7,20 +8,43 @@ export const GITHUB_REPO_URL = "https://github.com/gitfacet/gitfacet-server";
 export const BLUEPRINT_URL = GITHUB_REPO_URL;
 export const CLOUD_ANSWERS_URL = BLUEPRINT_URL + "/blob/main/gitfacet-cloud.md";
 
-/** Star count for the public repository, refreshed at most once an hour. */
-async function getStarCount(): Promise<number | null> {
-  try {
-    const res = await fetch("https://api.github.com/repos/gitfacet/gitfacet-server", {
-      headers: { Accept: "application/vnd.github+json" },
-      next: { revalidate: 3600 },
-      signal: AbortSignal.timeout(3000),
-    });
-    if (!res.ok) return null;
-    const { stargazers_count } = (await res.json()) as { stargazers_count?: unknown };
-    return typeof stargazers_count === "number" ? stargazers_count : null;
-  } catch {
-    return null;
+const STAR_CACHE_TTL_MS = 60 * 60 * 1000;
+let starCache: { stars: number; fetchedAt: number } | null = null;
+let starInflight: Promise<number | null> | null = null;
+
+function refreshStarCount(): Promise<number | null> {
+  if (!starInflight) {
+    starInflight = (async () => {
+      try {
+        const res = await fetch("https://api.github.com/repos/gitfacet/gitfacet-server", {
+          headers: { Accept: "application/vnd.github+json" },
+          cache: "no-store",
+          signal: AbortSignal.timeout(1500),
+        });
+        if (!res.ok) return starCache?.stars ?? null;
+        const { stargazers_count } = (await res.json()) as { stargazers_count?: unknown };
+        if (typeof stargazers_count !== "number") return starCache?.stars ?? null;
+        starCache = { stars: stargazers_count, fetchedAt: Date.now() };
+        return stargazers_count;
+      } catch {
+        return starCache?.stars ?? null;
+      } finally {
+        starInflight = null;
+      }
+    })();
   }
+  return starInflight;
+}
+
+/** Star count for the public repository, served from an in-memory 1 h SWR cache without blocking layout renders. */
+async function getStarCount(): Promise<number | null> {
+  if (starCache) {
+    if (Date.now() - starCache.fetchedAt >= STAR_CACHE_TTL_MS) {
+      void refreshStarCount();
+    }
+    return starCache.stars;
+  }
+  return refreshStarCount();
 }
 
 function formatStars(n: number): string {
@@ -67,8 +91,11 @@ function Mark({ className }: { className?: string }) {
   );
 }
 
-export async function SiteHeader() {
-  const stars = await getStarCount();
+async function LiveGitHubStars() {
+  return <GitHubStars stars={await getStarCount()} />;
+}
+
+export function SiteHeader() {
   return (
     <header className="gf-header">
       <div className="gf-container">
@@ -85,7 +112,9 @@ export async function SiteHeader() {
           <Link className="gf-nav-section" href="/docs">Docs</Link>
         </nav>
         <div className="gf-header-actions">
-          <GitHubStars stars={stars} />
+          <Suspense fallback={<GitHubStars stars={starCache?.stars ?? null} />}>
+            <LiveGitHubStars />
+          </Suspense>
           <Link className="gf-header-button" href="/sign-in">
             Sign in
           </Link>

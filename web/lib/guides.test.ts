@@ -95,6 +95,7 @@ test("public examples exclude unsupported rules, private names and unsupported c
   assert.doesNotMatch(content, /\bfiles\s*:/i);
   assert.doesNotMatch(content, /\b(?:ovrsea|versi)\b/i);
   assert.doesNotMatch(content, /agent[ -]*ground/i);
+  assert.doesNotMatch(content, /built-in editor|web editor/i);
   assert.doesNotMatch(content, /SOC 2 compliant|prevents prompt injection/i);
 });
 

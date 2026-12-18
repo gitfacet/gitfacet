@@ -81,7 +81,6 @@ ol.guide-list { list-style: decimal; }
 }
 .guide-prompt button:hover { background: var(--color-code-line); }
 .guide-prompt pre { max-height: 26rem; font-size: var(--text-sm); }
-.guide-prompt mark { background: var(--color-code-key); color: var(--color-code-bg); }
 .guide-prompt p[role="status"] { color: var(--color-code-key); padding-inline: var(--space-4); }
 .gf-brand .guide-prompt :focus-visible { outline-color: var(--color-code-text); outline-offset: -3px; }
 .guide-other li { padding-block: var(--space-2); }

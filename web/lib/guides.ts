@@ -219,13 +219,13 @@ export const faq: Question[] = [
   },
   {
     id: "editor",
-    question: "Can teammates read and edit pages without installing Git?",
-    answer: "Yes. Open a page in GitFacet’s web reader. People with write access can edit it in the built-in editor. People with read access can browse without changing it.",
+    question: "Can teammates read or edit pages without knowing Git?",
+    answer: "Yes. Anyone with read access can browse pages directly in GitFacet’s web reader without installing Git. To edit pages without running Git commands yourself, use an AI coding agent such as Claude Code or Codex, which handles commits and pushes for you.",
   },
   {
     id: "browser",
     question: "Can I still use normal Claude or ChatGPT in the browser?",
-    answer: "Yes. In Integrations, follow the instructions for the read-only MCP connector. Sign in with your own account. Chat can search and read the pages you can access. Make changes in the web editor or your local clone.",
+    answer: "Yes. In Integrations, follow the instructions for the read-only MCP connector. Sign in with your own account. Chat can search and read the pages you can access. Make changes through your AI coding agent or local Git clone.",
     link: { href: "/integrations", label: "Open Integrations" },
   },
   {

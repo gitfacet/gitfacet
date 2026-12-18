@@ -6,10 +6,9 @@ import { Check, Copy } from "lucide-react";
 type Props = {
   title: string;
   text: string;
-  command?: boolean;
 };
 
-export function PromptBox({ title, text, command = false }: Props) {
+export function PromptBox({ title, text }: Props) {
   const [status, setStatus] = useState<"idle" | "copied" | "failed">("idle");
 
   useEffect(() => {
@@ -33,12 +32,12 @@ export function PromptBox({ title, text, command = false }: Props) {
         <span>{title}</span>
         <button type="button" onClick={copy} aria-live="polite">
           {status === "copied" ? <Check aria-hidden size={16} /> : <Copy aria-hidden size={16} />}
-          {status === "copied" ? "Copied" : command ? "Copy command" : "Copy prompt"}
+          {status === "copied" ? "Copied" : "Copy prompt"}
         </button>
       </figcaption>
       {status === "failed" && <p role="status">Clipboard unavailable. Select the text below and copy it manually.</p>}
       <pre tabIndex={0} aria-label={title}>
-        <code>{text.split(/(\[[^\]\n]+\])/g).map((part, i) => i % 2 ? <mark key={i}>{part}</mark> : part)}</code>
+        <code>{text}</code>
       </pre>
     </figure>
   );
