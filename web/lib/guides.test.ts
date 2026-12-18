@@ -94,6 +94,7 @@ test("public examples exclude unsupported rules, private names and unsupported c
   const content = JSON.stringify([guides, briefPrompt, recallPrompt, faq, troubleshooting, connection.skillCommand, connection.skillCurlCommand]);
   assert.doesNotMatch(content, /\bfiles\s*:/i);
   assert.doesNotMatch(content, /\b(?:ovrsea|versi)\b/i);
+  assert.doesNotMatch(content, /agent[ -]*ground/i);
   assert.doesNotMatch(content, /SOC 2 compliant|prevents prompt injection/i);
 });
 

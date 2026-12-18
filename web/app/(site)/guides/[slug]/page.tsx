@@ -42,7 +42,7 @@ function Setup({ guide, starter = false }: { guide: Guide; starter?: boolean }) 
           <ul className="guide-list">
             <li>The agent will explain Git and gfct, ask permission, install missing tools and read the GitFacet skill.</li>
             <li>It will ask for your local folder, workspace URL and scenario details one question at a time, then sign in through your browser and clone the workspace.</li>
-            <li>It will build the Agent Ground files, review the access table with you and push rules before any sensitive material.</li>
+            <li>It will build the portable memory files, review the access table with you and push rules before any sensitive material.</li>
             <li>It will verify filtered clones, summarize every file and leave you a recall test for a new session.</li>
           </ul>
         </>
@@ -83,7 +83,7 @@ function AgentTrack({ guide }: { guide: Guide }) {
         <ul className="guide-list">
           <li>Ask for your folder location, workspace URL and scenario details one question at a time before making changes.</li>
           <li>Explain and install Git, <code>gfct</code>, and the GitFacet skill after asking permission, then sign in through your browser and clone the workspace.</li>
-          <li>Build the portable Agent Ground layout, strict folder permissions and scenario-specific Markdown and skills.</li>
+          <li>Build the portable workspace layout, strict folder permissions and scenario-specific Markdown and skills.</li>
           <li>Review the access table, push rules first, test filtered clones, summarize every file and keep originals safe.</li>
         </ul>
       </Step>
@@ -99,7 +99,7 @@ function StarterTrack({ guide }: { guide: Guide }) {
   const fromClaudeChat = guide.slug === "from-claude-chat";
   return (
     <>
-      <p className="guide-intro">A reassuring Agent Ground starter path with no terminal or coding experience needed.</p>
+      <p className="guide-intro">Step-by-step setup with no terminal or coding experience needed.</p>
       <div className="gf-ba guide-before">
         <div>
           <h3>What you need</h3>
