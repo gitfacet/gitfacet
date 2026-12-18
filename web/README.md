@@ -38,6 +38,7 @@ The web repository URL can also be used directly with `git clone`. Its initial `
 | `INTERNAL_API_SECRET` | yes | shared secret with the gateway, at least 32 characters. Shorter: the internal route always returns 401 |
 | `INTERNAL_API_SECRET_PREVIOUS` | no | previous secret, accepted during rotation |
 | `INTERNAL_API_SIGNING_REQUIRED` | no | `1` by default. Requires HMAC-SHA256 signatures with a 60-second timestamp window and rejects duplicate `(timestamp, nonce)` pairs. Set to `0`, `false`, or `off` only while upgrading an older gateway. |
+| `GITFACET_TRUST_RAILWAY_PROXY` | Railway only | Set to `1` only behind Railway public ingress. Without this trust boundary web throttling groups requests under one unknown address. See [the threat model](../docs/security/threat-model.md#web-rate-limits). |
 | `APP_URL` | yes | public origin of `web` (`https://gitfacet.com`); every mutation must come from this origin |
 | `GITACL_PUBLIC_URL` | yes | public origin of the gateway (`https://git.gitfacet.com`), used in displayed commands |
 | `GITHUB_APP_ID`, `GITHUB_APP_SLUG` | yes | ID and slug of the GitHub App |

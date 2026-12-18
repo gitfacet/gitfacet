@@ -1,4 +1,6 @@
 import "server-only";
+import { AUTH_IP_HEADER } from "@/lib/client-ip";
+import { rateLimits } from "@/lib/server/rate-limit";
 import { randomBytes } from "node:crypto";
 import { betterAuth } from "better-auth";
 import { APIError, createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
@@ -367,7 +369,9 @@ function create() {
     session: { expiresIn: 7 * 24 * 3600, updateAge: 24 * 3600 },
     // The JWT plugin's /token turns a browser session into a JWT; nothing here needs it.
     disabledPaths: ["/token"],
+    rateLimit: { enabled: true, customStorage: rateLimits().auth },
     advanced: {
+      ipAddress: { ipAddressHeaders: [AUTH_IP_HEADER] },
       database: { generateId: ({ model }) => newId(model) },
       cookiePrefix: "gitfacet",
     },

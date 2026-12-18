@@ -1,5 +1,5 @@
 // "Talk to us" requests from the pricing page (Business plan): input checks and the email the
-// team receives in Slack. Pure module, no network: app/(site)/pricing/actions.ts posts it.
+// team receives in Slack. Pure module, no network: app/api/forms/route.ts posts it.
 
 import { escapeSlack } from "./request-access.ts";
 

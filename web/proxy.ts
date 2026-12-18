@@ -16,6 +16,7 @@ const PUBLIC = [
   /^\/sign-in(?:\/.*)?$/,
   /^\/sign-up(?:\/.*)?$/,
   /^\/request-access$/,
+  /^\/api\/forms$/,
   /^\/docs(?:\/.*)?$/,
   /^\/llms\.txt$/,
   /^\/install\.sh$/,

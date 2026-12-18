@@ -4,6 +4,7 @@ import { auth } from "@/lib/server/auth";
 import { query } from "@/lib/server/db";
 import { requireSession } from "@/lib/server/session";
 import { headers } from "next/headers";
+import { authHeaders } from "@/lib/client-ip";
 
 export const dynamic = "force-dynamic";
 
@@ -15,7 +16,7 @@ export const dynamic = "force-dynamic";
 export default async function AcceptInvitationPage({ params }: { params: Promise<{ id: string }> }) {
   await requireSession();
   const { id } = await params;
-  const session = await auth().api.getSession({ headers: await headers() });
+  const session = await auth().api.getSession({ headers: authHeaders(await headers()) });
   const { rows } = await query<{ id: string; organizationId: string; name: string }>(
     `SELECT i.id, i."organizationId", o.name
        FROM "invitation" i JOIN "organization" o ON o.id = i."organizationId"

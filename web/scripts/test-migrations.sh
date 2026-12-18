@@ -48,20 +48,17 @@ psql_q() { docker exec "$NAME" psql -U postgres -d gitfacet -tAc "$1"; }
 
 echo "== 1st pass"
 node db/migrate.mjs | tee "$TMP/run1.log"
-grep -q "migration applied: 0001_workspaces" "$TMP/run1.log" || fail "0001 not applied"
-grep -q "migration applied: 0002_github_installations" "$TMP/run1.log" || fail "0002 not applied"
-grep -q "migration applied: 0003_service_accounts" "$TMP/run1.log" || fail "0003 not applied"
-grep -q "migration applied: 0004_client_credentials" "$TMP/run1.log" || fail "0004 not applied"
-grep -q "migration applied: 0005_better_auth" "$TMP/run1.log" || fail "0005 not applied"
-grep -q "migration applied: 0006_workspace_enrollments" "$TMP/run1.log" || fail "0006 not applied"
-grep -q "migration applied: 0007_managed_github_storage" "$TMP/run1.log" || fail "0007 not applied"
-grep -q "migration applied: 0008_byo_migration_provenance" "$TMP/run1.log" || fail "0008 not applied"
+migrations=(db/migrations/*.sql)
+for migration in "${migrations[@]}"; do
+  version="$(basename "$migration" .sql)"
+  grep -Fq "migration applied: $version" "$TMP/run1.log" || fail "$version not applied"
+done
 
 echo "== 2nd pass (nothing to apply)"
 node db/migrate.mjs | tee "$TMP/run2.log"
 grep -q "migration applied" "$TMP/run2.log" && fail "second pass applied something"
 grep -q "database up to date" "$TMP/run2.log" || fail "second pass did not report database up to date"
-[ "$(psql_q 'SELECT count(*) FROM schema_migrations')" = "8" ] || fail "schema_migrations must contain 8 rows"
+[ "$(psql_q 'SELECT count(*) FROM schema_migrations')" = "${#migrations[@]}" ] || fail "schema_migrations row count differs from the migration files"
 
 echo "== Schema"
 for t in github_installations github_webhook_deliveries workspace_service_accounts workspace_service_account_secrets schema_migrations user session organization member invitation jwks oauthClient workspace_enrollments; do
@@ -121,6 +118,12 @@ if psql_q "INSERT INTO workspace_service_accounts (machine_id, workspace_id, rep
   fail "cross-tenant service account binding was accepted"
 fi
 psql_q "INSERT INTO workspace_service_accounts (machine_id, workspace_id, repo_id) VALUES ('mch_test123', '$WS', '$REPO_ID')" >/dev/null
+
+echo "== Integration checks on disposable Postgres"
+for check in scripts/test-db-*.mjs; do
+  [ -f "$check" ] || continue
+  node "$check"
+done
 
 echo "== Migration modified after apply"
 cp db/migrations/*.sql "$TMP/"
