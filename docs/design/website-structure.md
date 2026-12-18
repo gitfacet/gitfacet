@@ -37,7 +37,7 @@ missing piece: read permissions per folder, history included, enforced at clone 
 
 ## Navigation
 
-The header and mobile menu link to Manifesto, Product, Solutions, Pricing, Guides, Docs, Blueprint, Sign in and Create a workspace. Below 62rem the navigation collapses into the mobile menu. The footer includes the guides alongside the product and solution pages.
+The header and mobile menu link to Manifesto, Product, Solutions, Pricing, Guides, Docs and GitHub, alongside Sign in and Create a workspace. The desktop header shows GitHub with a live star count when GitHub is reachable. Below 62rem the navigation collapses into the mobile menu. The footer includes GitHub and the guides alongside the product and solution pages.
 
 ## Home page, section by section
 

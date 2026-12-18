@@ -21,7 +21,23 @@
 .guide-questions summary::after { content: "+"; color: var(--color-git-text); }
 .guide-questions details[open] summary::after { content: "−"; }
 .guide-questions p { max-width: var(--measure); }
-.gf-brand :is(.guide-questions, .guide-step, .guide-overview, .guide-before, .guide-crumb, .guide-other) a { text-decoration: underline; text-decoration-color: var(--color-git); }
+.gf-brand .guide-grid.gf-cards-links a,
+.gf-brand .guide-grid.gf-cards-links a:hover,
+.gf-brand .guide-grid.gf-cards-links a:focus-visible { text-decoration: none; }
+.gf-brand .guide-crumb a,
+.gf-brand .guide-other a { text-decoration: none; }
+.gf-brand .guide-crumb a:hover,
+.gf-brand .guide-crumb a:focus-visible,
+.gf-brand .guide-other a:hover,
+.gf-brand .guide-other a:focus-visible { text-decoration: underline; text-decoration-color: var(--color-git); }
+.gf-brand :is(.guide-questions p a, .guide-step p a, .guide-overview-grid p a, .guide-before p a, .guide-intro a) {
+  text-decoration: underline;
+  text-decoration-color: var(--color-line-strong);
+}
+.gf-brand :is(.guide-questions p a, .guide-step p a, .guide-overview-grid p a, .guide-before p a, .guide-intro a):hover,
+.gf-brand :is(.guide-questions p a, .guide-step p a, .guide-overview-grid p a, .guide-before p a, .guide-intro a):focus-visible {
+  text-decoration-color: var(--color-git);
+}
 .guide-crumb { padding-top: var(--space-6); font-size: var(--text-sm); color: var(--color-muted); }
 .gf-brand .guide-crumb + .gf-hero .gf-page-hero { padding-top: var(--space-5); }
 .guide-overview-grid { align-items: start; }
@@ -47,7 +63,8 @@
 .guide-step h3 .gf-label { display: block; color: var(--color-git-text); margin-bottom: var(--space-3); font-family: var(--font-sans); }
 .guide-step > div { min-width: 0; }
 .guide-step :is(p, ol), .guide-step .gf-checklist { max-width: var(--measure); }
-.guide-list { padding-left: var(--space-6); list-style: decimal; }
+.guide-list { padding-left: var(--space-6); list-style: disc; }
+ol.guide-list { list-style: decimal; }
 .guide-list li + li { margin-top: var(--space-2); }
 .guide-list li::marker { color: var(--color-git-text); font-weight: var(--weight-semibold); }
 .guide-step .gf-checklist + p { margin-top: var(--space-5); }
@@ -68,6 +85,12 @@
 .guide-prompt p[role="status"] { color: var(--color-code-key); padding-inline: var(--space-4); }
 .gf-brand .guide-prompt :focus-visible { outline-color: var(--color-code-text); outline-offset: -3px; }
 .guide-other li { padding-block: var(--space-2); }
+.guide-stuck { margin-top: var(--space-8); border-top: 1px solid var(--color-line); padding-top: var(--space-5); }
+.guide-stuck > summary { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); cursor: pointer; list-style: none; }
+.guide-stuck > summary::-webkit-details-marker { display: none; }
+.guide-stuck > summary::after { content: "+"; color: var(--color-git-text); font-size: var(--text-xl); font-weight: var(--weight-semibold); }
+.guide-stuck[open] > summary::after { content: "−"; }
+.guide-stuck > summary h3 { margin-bottom: 0; }
 
 @media (min-width: 40rem) and (max-width: 61.99rem) {
   .guide-grid, .guide-words, .guide-overview-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

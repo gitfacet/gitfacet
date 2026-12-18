@@ -3,12 +3,12 @@ import { test } from "node:test";
 import { briefPrompt, connection, faq, guides, recallPrompt, troubleshooting } from "./guides.ts";
 
 const topics = {
-  "from-scratch": ["decision", "recurring task", "private/"],
-  "from-notion": ["CSV", "exported IDs", "teamspaces", "links"],
-  "from-claude-chat": ["reviewed Agent brief", "knowledge/open-questions.md"],
-  "from-claude-code": ["original agent folder path", "duplicate skills", "private/"],
-  "from-single-repo": ["snapshot", "old remote", "handbook"],
-  "from-multi-repo": ["ONE GitFacet repository", "agent-*", "separate clones", "jobs"],
+  "from-scratch": ["personal or for a team", "first decision", "recurring task"],
+  "from-notion": ["Notion Markdown and CSV export", "teamspace", "page exceptions"],
+  "from-claude-chat": ["reviewed Agent brief", "share versus keep private", "read-only MCP"],
+  "from-claude-code": ["existing agent folder", "private versus shared", "duplicate skills"],
+  "from-single-repo": ["source repository URL", "folder-by-folder access plan", "old remote"],
+  "from-multi-repo": ["source repository URLs", "target folders", "agent-* service accounts"],
 };
 
 test("six distinct starting points have usable previews, preparation and checks", () => {
@@ -27,20 +27,24 @@ test("six distinct starting points have usable previews, preparation and checks"
   }
 });
 
-test("both setup tracks have unique English prompts tailored to their sources", () => {
+test("both setup tracks are self-driving, unique and tailored to their sources", () => {
   const prompts = new Set<string>();
   for (const guide of guides) {
     assert.match(guide.starter.prompt, /one step at a time in plain English/);
-    assert.match(guide.starter.prompt, /Check whether Git and gfct are installed/);
-    assert.match(guide.starter.prompt, /one plain sentence, then ask before installing/);
-    assert.match(guide.starter.prompt, /Explain every created file/);
-    assert.ok(guide.agent.prompt.includes(connection.installBrew));
-    assert.ok(guide.agent.prompt.includes(connection.installScript));
-    assert.match(guide.agent.prompt, /--device --no-browser/);
+    assert.match(guide.starter.prompt, /ask my permission/);
+    assert.match(guide.agent.prompt, /already use a coding agent/);
     for (const { prompt } of [guide.agent, guide.starter]) {
-      assert.match(prompt, /^(Help me set up|Set up portable agent memory)/);
+      assert.match(prompt, /^Help me set up this GitFacet workspace/);
+      assert.match(prompt, /ask me concise questions one at a time/);
+      assert.match(prompt, /where on my computer/);
+      assert.match(prompt, /GitFacet workspace or repository clone URL/);
+      assert.match(prompt, /install it with brew install gitfacet\/tap\/gfct/);
+      assert.match(prompt, /npx skills add https:\/\/gitfacet\.com/);
+      assert.match(prompt, /gfct auth whoami/);
+      assert.match(prompt, /gfct auth login --url <repo-url> --yes/);
+      assert.match(prompt, /--device --no-browser/);
+      assert.doesNotMatch(prompt, /\[[^\]]+\]/);
       for (const phrase of topics[guide.slug as keyof typeof topics]) assert.ok(prompt.includes(phrase), phrase);
-      assert.ok(prompt.includes(guide.task));
       assert.ok(!prompts.has(prompt));
       prompts.add(prompt);
     }
@@ -48,15 +52,15 @@ test("both setup tracks have unique English prompts tailored to their sources", 
   assert.equal(prompts.size, 12);
 });
 
-test("setup prompts use the published skill, browser authentication and folder-only access model", () => {
+test("setup prompts enforce the published skill, browser authentication and folder-only access model", () => {
   for (const { agent, starter } of guides) {
     for (const { prompt } of [agent, starter]) {
       for (const phrase of [
-        "https://gitfacet.com/skill.md", "gfct auth login --url https://git.gitfacet.com/[workspace]/workspace.git",
-        "browser sign-in",
-        "Never ask for a password", "default branch", ".org/identities.yaml", "version: 3",
+        "https://gitfacet.com/skill.md", "Never ask me for a password, key, token, or secret",
+        "default branch", ".org/identities.yaml", "version: 3",
         ".org/groups/<name>.yaml", "version: 1", "version: 2", ".permissions", "inherit: false",
-        "human admin", "type: service", "no email", "at most write", "filtered clones", "push the rules first",
+        "human admin", "type: service", "no email", "no more than write",
+        '\"@group\"', "filtered clones", "Push the rules first",
       ]) assert.ok(prompt.includes(phrase), phrase);
     }
   }
@@ -67,17 +71,19 @@ test("the shared memory is portable and skill links stay local", () => {
     for (const { prompt } of [agent, starter]) {
       for (const phrase of [
         "AGENTS.md", "CLAUDE.md", "@AGENTS.md", "knowledge/", "skills/<skill-name>/SKILL.md",
-        "YAML frontmatter", "name matching the folder", "description", ".gitignore", ".env",
-        ".claude/skills -> ../skills", ".agents/skills -> ../skills", "never commit them", "Windows",
+        "YAML frontmatter", "name and description", ".gitignore", ".env",
+        ".claude/skills -> ../skills", ".agents/skills -> ../skills", "never commit those links", "Windows",
       ]) assert.ok(prompt.includes(phrase), phrase);
     }
   }
 });
 
-test("the chat brief and recall test work without installing tools or signing in", () => {
+test("the chat export brief covers knowledge and reusable skills without tools", () => {
   assert.match(briefPrompt, /up to 5 short questions/);
-  assert.match(briefPrompt, /Markdown block titled "Agent brief"/);
-  assert.match(briefPrompt, /No passwords, no confidential figures/);
+  assert.match(briefPrompt, /dated decisions with sources/);
+  assert.match(briefPrompt, /custom instructions, Project rules/);
+  assert.match(briefPrompt, /reusable SKILL\.md files/);
+  assert.match(briefPrompt, /No passwords, keys, tokens, or confidential figures/);
   assert.match(recallPrompt, /AGENTS\.md/);
   assert.match(recallPrompt, /source and date/);
   assert.match(recallPrompt, /SKILL\.md/);
