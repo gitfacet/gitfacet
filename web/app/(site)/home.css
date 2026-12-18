@@ -84,6 +84,29 @@
 /* Below 62rem the nav does not fit: the header shows the mobile menu instead (see below). */
 @media (max-width: 61.99rem) { .gf-nav { display: none; } }
 .gf-nav { align-items: center; flex: 1; gap: var(--space-6); }
+/* GitHub link in the dark masthead, with an optional compact live star count. */
+.gf-brand .gf-github {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  height: 2.25rem;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--color-line);
+  border-radius: 999px;
+  color: var(--color-muted);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  text-decoration: none;
+  white-space: nowrap;
+  transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
+}
+.gf-brand .gf-github:hover { color: var(--color-text); border-color: var(--color-line-strong); background: var(--color-surface); text-decoration: none; }
+.gf-github-mark { width: 1.15rem; height: 1.15rem; flex: none; }
+.gf-github-count { display: inline-flex; align-items: center; gap: 0.2rem; padding: 0.15rem 0.4rem; border-radius: 999px; background: var(--color-line); color: var(--color-text); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.gf-github-count svg { width: 0.75rem; height: 0.75rem; color: var(--color-git); }
+@media (min-width: 62rem) and (max-width: 69.99rem) {
+  .gf-header .gf-container, .gf-nav { gap: var(--space-3); }
+}
 /* Hero */
 .gf-hero {
   position: relative;
@@ -640,7 +663,7 @@
   .gf-menu summary svg { transition: none; }
 }
 
-/* Header right side: Sign in, Create a workspace */
+/* Header right side: GitHub, Sign in, Create a workspace */
 .gf-header-actions { display: flex; align-items: center; gap: var(--space-3); margin-left: auto; }
 .gf-brand .gf-header-button {
   display: inline-flex;

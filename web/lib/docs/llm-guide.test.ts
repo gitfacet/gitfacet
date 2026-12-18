@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { guides } from "../guides.ts";
 import { LLM_GUIDE } from "./llm-guide.ts";
 
 test("LLM guide helps choose between separate repositories and GitFacet Cloud", () => {
@@ -18,6 +19,12 @@ test("LLM guide does not advise self-hosting or name internal components", () =>
   assert.doesNotMatch(LLM_GUIDE, /self[- ]?host/i);
   assert.doesNotMatch(LLM_GUIDE, /docker/i);
   assert.doesNotMatch(LLM_GUIDE, /josh/i);
+});
+
+test("LLM guide links to the public hub and every setup tutorial", () => {
+  for (const suffix of ["", ...guides.map(({ slug }) => `/${slug}`)]) {
+    assert.ok(LLM_GUIDE.includes(`(https://gitfacet.com/guides${suffix})`), suffix);
+  }
 });
 
 test("LLM guide covers domain-scoped git config, shallow workflow, moves, rewrites, troubleshooting, and Agent Skill", () => {

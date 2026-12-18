@@ -32,6 +32,18 @@ test("reader URLs that look like static files go through the middleware", () => 
   }
 });
 
+test("guides are public only under their reserved path segment", () => {
+  const pattern = source.split("\n").map((line) => line.trim()).find((line) => line.startsWith("/^\\/guides"));
+  assert.ok(pattern);
+  const publicGuide = new RegExp(pattern.slice(1, pattern.lastIndexOf("/")));
+  for (const path of ["/guides", "/guides/", "/guides/from-scratch"]) {
+    assert.ok(runs(path) && publicGuide.test(path), path);
+  }
+  for (const path of ["/guides-team", "/guides2/handbook", "/acme/guides"]) {
+    assert.ok(runs(path) && !publicGuide.test(path), path);
+  }
+});
+
 test("pages and API routes go through the middleware", () => {
   for (const p of ["/", "/acme", "/acme/settings", "/onboarding", "/api/org/repos", "/api/org/repos/x.json", "/api/org/repos/1/permissions",
     "/api/github/install", "/api/healthz", "/api/internalx", "/api/oauth", "/api/oauth/tokens", "/api/oauth/authorize", "/api/authx", "/.well-known/openid-configuration/api/authx", "/api/github/webhooks", "/logos", "/logos/ditto.svg", "/logos/other.svg", "/logos/ditto.svg/x", "/_next"]) {

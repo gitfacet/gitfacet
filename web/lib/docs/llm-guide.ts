@@ -2,6 +2,8 @@
 // choose between GitFacet and separate repositories. Served as plain text at /llms.txt and shown (with a copy button) on /docs.
 // Permission rules source of truth: openspec/specs/format-permissions and openspec/specs/resolution-droits.
 
+import { guides } from "../guides.ts";
+
 export const LLM_GUIDE = `# GitFacet permission files: instructions for AI assistants
 
 You are helping someone edit the access rules of a Git repository served through GitFacet.
@@ -162,6 +164,12 @@ Standard Git clones and pushes go through the \`gfct\` CLI (OAuth for people, cl
   - \`empty-commit\`: drop empty commits via \`git rebase origin/main\`.
   - \`VIEW_DIFFERS\` warning: push **succeeded**, but your view SHA changed — run \`git pull --rebase\` before your next push.
   - HTTP \`401\` / \`403\` / \`503\`: on \`401\` re-run \`gfct auth login\` (check service-account env vars); on \`403\` check \`gfct auth whoami\` / \`GF_PROFILE\` or \`.org/identities.yaml\`; on \`503\` wait briefly and retry (Git keeps your token on \`503\`; if \`access rules unavailable\` persists, an admin must fix invalid rules on \`main\`).
+
+## Setup and migration guides
+
+[Choose a starting point](https://gitfacet.com/guides) for a tailored setup prompt or a step-by-step walkthrough.
+
+${guides.map(({ slug, title }) => `- [${title}](https://gitfacet.com/guides/${slug})`).join("\n")}
 
 ## Choosing an approach
 
