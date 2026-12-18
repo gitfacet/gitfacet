@@ -133,6 +133,13 @@ check "server source" server/crates/gateway/src/lib.rs "$RUST_TASKS image-scan s
   "web idp e2e-phase0 workflow-lint"
 check "server crate outside the export" server/Cargo.lock "$RUST_TASKS image-scan sbom public-export" "web idp"
 check "cli source" cli/src/main.rs "server-rust cli-rust e2e-core e2e-oidc e2e-security-1 e2e-security-2 $LOAD_TASKS public-export" "web idp"
+# Only the two top-level Rust READMEs are omitted. Packaging still ships the server README.
+check "server README" server/README.md "dist-checks public-export public-sync" "server-rust cli-rust"
+check "CLI README" cli/README.md "" "server-rust cli-rust"
+# Keep the cross-suite checks and the helpers used by cli/tests/login_mock_idp.rs.
+for f in cli/Cargo.lock tests/e2e/oidc/mock-idp.py tests/e2e/live/fake-browser.sh; do
+  check "$f" "$f" "server-rust cli-rust"
+done
 check "dist/Dockerfile" dist/Dockerfile "dist-checks e2e-security-1 e2e-security-2 $LOAD_TASKS image-scan sbom public-export workflow-lint" \
   "web idp e2e-phase0"
 check "SaaS image" dist/Dockerfile.saas "e2e-multitenant dist-checks workflow-lint" "web idp"
@@ -155,6 +162,76 @@ for t in $ALL; do
   case " $runner_changed " in *" $t "*) ;; *) echo "FAIL CI_HEAVY_RUNNER change: $t must re-run (re-run: $runner_changed)" >&2; fails=$((fails + 1)) ;; esac
 done
 echo "ok  CI_HEAVY_RUNNER change: re-runs all $(printf '%s\n' $ALL | wc -l | tr -d ' ') tasks"
+
+# The local worktree graph has narrower inputs than CI. Exercise the real hashes
+# without compiling Rust or opening a shared compiler cache in this test.
+(
+  cd "$scratch"
+  rust_hashes() {
+    "$TURBO" run acl-unit acl-integration gitacl-core --root-turbo-json=tests/ci/turbo-rust.json --dry=json |
+      jq -er '
+        if ([.tasks[] | select(.resolvedTaskDefinition.cache == false) | .taskId] != ["gitacl-core"])
+        then error("only Core must always run") else
+        .tasks[] | select(.taskId != "gitacl-core") | [.taskId, .hash] | @tsv end' | sort
+  }
+  export GITFACET_TEST_RUSTC=compiler-a
+  before=$(rust_hashes)
+  expect_changes() {
+    local changed
+    changed=$(join <(echo "$before") <(echo "$1") | awk '$2 != $3 {print $1}' | paste -sd ' ' -)
+    [ "$changed" = "$2" ] || { echo "FAIL local Rust: $3 changed [$changed], expected [$2]" >&2; exit 1; }
+  }
+  check_acl() {
+    local file=$1 expected=$2 after
+    printf '\n' >>"$file"
+    after=$(rust_hashes)
+    git checkout -q -- "$file"
+    expect_changes "$after" "$expected" "$file"
+  }
+  both="acl-integration acl-unit"
+  check_acl server/crates/core/src/person_id_vectors.json ""
+  check_acl server/crates/acl/tests/fixtures/demo/.permissions acl-integration
+  check_acl server/crates/acl/tests/compile.rs acl-integration
+  check_acl server/crates/acl/src/resolve.rs "$both"
+  check_acl server/crates/acl/Cargo.toml "$both"
+  check_acl server/Cargo.lock "$both"
+  after=$(GITFACET_TEST_RUSTC=compiler-b rust_hashes)
+  expect_changes "$after" "$both" compiler
+  after=$(RUSTFLAGS='-C debug-assertions=yes' rust_hashes)
+  expect_changes "$after" "$both" RUSTFLAGS
+  echo "ok  local Rust: ACL unit, integration, Core and toolchain boundaries"
+
+  # Test the entry point with real Turbo and stubbed Rust tools. No server or
+  # compiler is required on workflow-lint runners.
+  mkdir "$WORK/bin" "$WORK/home" .git/gitfacet-rust-tests
+  printf '#!/bin/sh\necho "sccache 0.21.0"\n' >"$WORK/bin/sccache"
+  printf '#!/bin/sh\necho "test compiler"\n' >"$WORK/bin/rustc"
+  cat >"$WORK/bin/cargo" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+root=$(pwd -P)
+[[ $CARGO_TARGET_DIR == "$root/server/target" && $CARGO_BUILD_BUILD_DIR == "$CARGO_TARGET_DIR" ]]
+if [[ -n ${RUSTFLAGS:-} ]]; then
+  [[ -z ${CARGO_ENCODED_RUSTFLAGS+x}${SCCACHE_BASEDIRS+x} ]]
+else
+  [[ $SCCACHE_BASEDIRS == "$root" && $CARGO_ENCODED_RUSTFLAGS == "--remap-path-prefix=$root=." ]]
+  [[ $SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS == *CARGO_MANIFEST_DIR* ]]
+fi
+echo "$*" >>"$HOME/cargo-runs"
+STUB
+  chmod +x "$WORK/bin/"*
+  local_rust() {
+    env -i HOME="$WORK/home" PATH="$WORK/bin:$PATH" TURBO_TELEMETRY_DISABLED=1 \
+      CARGO_TARGET_DIR="$WORK/shared" CARGO_BUILD_BUILD_DIR="$WORK/shared" "$@"
+  }
+  touch -t 200001010000 .git/gitfacet-rust-tests/{stale-meta.json,keep.txt}
+  local_rust bash scripts/test-rust-worktree.sh --force >/dev/null
+  [[ ! -e .git/gitfacet-rust-tests/stale-meta.json && -e .git/gitfacet-rust-tests/keep.txt ]]
+  local_rust bash scripts/test-rust-worktree.sh >/dev/null
+  [[ $(wc -l <"$WORK/home/cargo-runs") -eq 4 ]]
+  local_rust RUSTFLAGS='-C debug-assertions=yes' bash scripts/cargo-worktree.sh test
+  echo "ok  local Rust: forced refresh, cache reuse, cleanup and isolated build directories"
+)
 
 # ci.yml's Plan step (tests/ci/tasks.sh dist-release-edit) on pull request merges built in a
 # scratch repository: base with a dist/release, then one pull request per case merged into it.
