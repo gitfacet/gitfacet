@@ -35,12 +35,16 @@ git clone https://git.acme.test/acme/brain.git
 2. **Sign-in:** authorization code + PKCE (S256), `state`, and `nonce` in the browser (`$BROWSER` if set; `--no-browser` to print the URL only). Loopback callback on `http://127.0.0.1:<port>/callback` (`--callback-port`, ephemeral by default). Scopes: `openid email profile offline_access`; for Google, `openid email` + `access_type=offline`.
 3. **Storage:** identity token and refresh token stored in `~/.config/gitfacet/hosts.json` (mode `0600`, dir `0700`; override with `$GF_CONFIG_DIR` or `$XDG_CONFIG_HOME`), keyed strictly by origin `https://host[:port]`.
 4. **`git` config** (unless `--skip-git-config`): in `~/.gitconfig`, for that origin only:
-   ```
+   ```gitconfig
    [credential "https://git.acme.test"]
        helper =
        helper = !'/path/to/gfct' auth git-credential
+   [includeIf "hasconfig:remote.*.url:https://git.acme.test/**"]
+       path = /path/to/.config/gitfacet/git/https-git.acme.test-<hash>.gitconfig
    ```
-   The first empty line clears inherited helpers (keychain, etc.), just like `gh`. Tokens are never written to git config.
+   The first empty `helper =` line clears inherited helpers (keychain, etc.), just like `gh`. Tokens are never written to git config.
+
+   The managed file in `~/.config/gitfacet/git/<sanitized-origin>-<hash>.gitconfig` (mode `0600`, dir `0700`; honoring `$GF_CONFIG_DIR` or `$XDG_CONFIG_HOME`) enables `pull.rebase = true` and `rebase.autoStash = true` strictly for repositories whose remote URL starts with `<origin>/` (via Git's `hasconfig:remote.*.url` condition, Git 2.36+). Repositories on other hosts (such as GitHub) are unaffected.
 
 `--url` also accepts a bare hostname (`git.acme.test`, implicit HTTPS) or a repository URL (path ignored). Plain `http` is accepted only on loopback (`localhost`, `127.0.0.1`).
 
@@ -86,7 +90,7 @@ gfct auth whoami
 gfct auth whoami --url https://git.acme.test --json
 ```
 
-Sign out from the active profile on one origin (`--url <gateway>`), a named profile (`--profile <name>`), every profile on one origin (`--url <gateway> --all`), or every origin (`--all`). Logout is idempotent and removes the global git credential helper once no profiles remain for an origin, unless `--skip-git-config` is supplied.
+Sign out from the active profile on one origin (`--url <gateway>`), a named profile (`--profile <name>`), every profile on one origin (`--url <gateway> --all`), or every origin (`--all`). Logout is idempotent and removes the global git credential helper, the domain-scoped `includeIf` entry, and the managed `.gitconfig` file under `<config_dir>/git/` once no profiles remain for an origin, unless `--skip-git-config` is supplied.
 
 ```bash
 gfct auth logout --url https://git.acme.test
@@ -126,7 +130,7 @@ gfct auth status --url https://git.acme.test --json
 
 The `GF_PROFILE` environment variable selects one profile for a credential-helper invocation. An unknown value fails closed and emits no credentials. When it is unset, the gateway's active profile is used.
 
-Logout can remove one profile, the active profile, every profile for one gateway, or every gateway.
+Logout can remove one profile, the active profile, every profile for one gateway, or every gateway. Removing a profile while sibling profiles remain on the same origin keeps the origin's git credential helper and domain-scoped `includeIf` config intact; removing the final profile cleans both up unless `--skip-git-config` is supplied.
 
 ```bash
 gfct auth logout --url https://git.acme.test --profile personal

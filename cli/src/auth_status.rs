@@ -331,16 +331,30 @@ pub fn switch(args: SwitchArgs) -> Result<()> {
     Ok(())
 }
 
-fn unset_git_helper(origin: &str) -> Result<()> {
-    let key = format!("credential.{origin}.helper");
+fn unset_git_config_key(key: &str) -> Result<()> {
     let s = Command::new("git")
-        .args(["config", "--global", "--unset-all", &key])
+        .args(["config", "--global", "--unset-all", key])
         .status()
         .context("git not found")?;
     if s.success() || s.code() == Some(5) {
         Ok(())
     } else {
-        bail!("git config --global --unset-all {} failed", sanitize(&key))
+        bail!("git config --global --unset-all {} failed", sanitize(key))
+    }
+}
+
+fn unset_git_helper(origin: &str) -> Result<()> {
+    let credential_key = format!("credential.{origin}.helper");
+    unset_git_config_key(&credential_key)?;
+
+    let include_key = crate::login::include_if_key(origin);
+    unset_git_config_key(&include_key)?;
+
+    let managed_path = store::origin_gitconfig_path(origin)?;
+    match std::fs::remove_file(&managed_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("removing {}", managed_path.display())),
     }
 }
 pub fn logout(args: LogoutArgs) -> Result<()> {
@@ -506,5 +520,212 @@ mod tests {
         assert!(!out.contains(&id));
         assert!(!out.contains("refresh-secret"));
         assert!(!out.contains("client-secret"));
+    }
+
+    fn init_repo_with_origin(path: &std::path::Path, remote_url: &str) {
+        std::fs::create_dir_all(path).unwrap();
+        let status = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = Command::new("git")
+            .args(["remote", "add", "origin", remote_url])
+            .current_dir(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    fn git_config_get(repo: &std::path::Path, key: &str) -> Option<String> {
+        let out = Command::new("git")
+            .args(["config", "--get", key])
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        if out.status.success() {
+            Some(String::from_utf8(out.stdout).unwrap().trim().to_string())
+        } else {
+            None
+        }
+    }
+
+    fn global_key_exists(key: &str) -> bool {
+        Command::new("git")
+            .args(["config", "--global", "--get-all", key])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    fn sample_host(email: &str) -> Host {
+        Host {
+            issuer: "https://idp.acme.test".into(),
+            client_id: "gfct".into(),
+            client_secret: None,
+            token_endpoint: "https://idp.acme.test/token".into(),
+            id_token: None,
+            refresh_token: None,
+            email: Some(email.into()),
+            client_credentials: false,
+        }
+    }
+
+    #[test]
+    fn unset_git_helper_cleans_credential_include_if_and_file_idempotently() {
+        let _lock = crate::store::tests::env_lock();
+        let root = crate::store::tests::temp_config_dir("unset-git");
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = root.join("config");
+        let _cfg = crate::store::tests::set_config_dir(&dir);
+        let global_gitconfig = root.join("global.gitconfig");
+        let _git_global =
+            crate::store::tests::EnvGuard::set("GIT_CONFIG_GLOBAL", &global_gitconfig);
+        let _git_nosys = crate::store::tests::EnvGuard::set("GIT_CONFIG_NOSYSTEM", "1");
+
+        let origin = "https://git.acme.test";
+        let cred_key = format!("credential.{origin}.helper");
+        let include_key = crate::login::include_if_key(origin);
+
+        crate::login::configure_git(origin).unwrap();
+        let managed = store::origin_gitconfig_path(origin).unwrap();
+        let repo = root.join("repo-acme");
+        init_repo_with_origin(&repo, "https://git.acme.test/acme/brain.git");
+
+        assert!(global_key_exists(&cred_key));
+        assert!(global_key_exists(&include_key));
+        assert!(managed.exists());
+        assert_eq!(
+            git_config_get(&repo, "pull.rebase").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            git_config_get(&repo, "rebase.autoStash").as_deref(),
+            Some("true")
+        );
+
+        unset_git_helper(origin).unwrap();
+        assert!(!global_key_exists(&cred_key));
+        assert!(!global_key_exists(&include_key));
+        assert!(!managed.exists());
+        assert_eq!(git_config_get(&repo, "pull.rebase"), None);
+        assert_eq!(git_config_get(&repo, "rebase.autoStash"), None);
+
+        // Calling twice is idempotent.
+        unset_git_helper(origin).unwrap();
+        assert!(!global_key_exists(&cred_key));
+        assert!(!global_key_exists(&include_key));
+        assert!(!managed.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn logout_respects_sibling_profiles_and_skip_git_config() {
+        let _lock = crate::store::tests::env_lock();
+        let root = crate::store::tests::temp_config_dir("logout-git");
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = root.join("config");
+        let _cfg = crate::store::tests::set_config_dir(&dir);
+        let global_gitconfig = root.join("global.gitconfig");
+        let _git_global =
+            crate::store::tests::EnvGuard::set("GIT_CONFIG_GLOBAL", &global_gitconfig);
+        let _git_nosys = crate::store::tests::EnvGuard::set("GIT_CONFIG_NOSYSTEM", "1");
+
+        let origin = "https://git.acme.test";
+        let cred_key = format!("credential.{origin}.helper");
+        let include_key = crate::login::include_if_key(origin);
+        let managed = store::origin_gitconfig_path(origin).unwrap();
+
+        let seed_two = || {
+            let mut st = Store::default();
+            let mut profiles = std::collections::BTreeMap::new();
+            profiles.insert("work".into(), sample_host("work@acme.test"));
+            profiles.insert("personal".into(), sample_host("personal@acme.test"));
+            st.hosts.insert(
+                origin.into(),
+                store::HostEntry {
+                    active: Some("work".into()),
+                    profiles,
+                },
+            );
+            st.save().unwrap();
+            crate::login::configure_git(origin).unwrap();
+        };
+
+        let repo = root.join("repo-acme");
+        init_repo_with_origin(&repo, "https://git.acme.test/acme/brain.git");
+
+        // 1. Removing one of two profiles keeps credential helper, includeIf, and managed file intact.
+        seed_two();
+        logout(LogoutArgs {
+            url: Some(origin.into()),
+            profile: Some("work".into()),
+            all: false,
+            skip_git_config: false,
+        })
+        .unwrap();
+        assert!(global_key_exists(&cred_key));
+        assert!(global_key_exists(&include_key));
+        assert!(managed.exists());
+        assert_eq!(
+            git_config_get(&repo, "pull.rebase").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            git_config_get(&repo, "rebase.autoStash").as_deref(),
+            Some("true")
+        );
+
+        // 2. Removing the last profile unsets both git config keys and deletes the managed file.
+        logout(LogoutArgs {
+            url: Some(origin.into()),
+            profile: None,
+            all: false,
+            skip_git_config: false,
+        })
+        .unwrap();
+        assert!(!global_key_exists(&cred_key));
+        assert!(!global_key_exists(&include_key));
+        assert!(!managed.exists());
+        assert_eq!(git_config_get(&repo, "pull.rebase"), None);
+        assert_eq!(git_config_get(&repo, "rebase.autoStash"), None);
+
+        // Repeated logout remains idempotent.
+        logout(LogoutArgs {
+            url: Some(origin.into()),
+            profile: None,
+            all: false,
+            skip_git_config: false,
+        })
+        .unwrap();
+        assert!(!global_key_exists(&include_key));
+        assert!(!managed.exists());
+
+        // 3. --skip-git-config leaves both global git config and the managed file untouched.
+        seed_two();
+        logout(LogoutArgs {
+            url: Some(origin.into()),
+            profile: None,
+            all: true,
+            skip_git_config: true,
+        })
+        .unwrap();
+        assert!(Store::load().unwrap().hosts.is_empty());
+        assert!(global_key_exists(&cred_key));
+        assert!(global_key_exists(&include_key));
+        assert!(managed.exists());
+        assert_eq!(
+            git_config_get(&repo, "pull.rebase").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            git_config_get(&repo, "rebase.autoStash").as_deref(),
+            Some("true")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

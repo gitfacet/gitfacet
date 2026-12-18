@@ -18,7 +18,9 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde::Deserialize;
 
-use crate::login::{check_https, configure_git, http, now, sanitize, LoginArgs};
+use crate::login::{
+    check_https, configure_git, http, now, print_git_configured, sanitize, LoginArgs,
+};
 use crate::store::{self, Host, HostEntry, Store};
 
 pub const CLIENT_ID_VAR: &str = "GITFACET_CLIENT_ID";
@@ -220,7 +222,7 @@ pub fn login(
         sanitize(&name)
     );
     if !args.skip_git_config {
-        eprintln!("✓ git uses gfct for {} credentials", sanitize(origin));
+        print_git_configured(origin);
     }
     Ok(())
 }

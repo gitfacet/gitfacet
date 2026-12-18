@@ -89,8 +89,8 @@ fn path() -> Result<PathBuf> {
     Ok(config_dir()?.join("hosts.json"))
 }
 
-/// Creates the config directory with mode 0700, or tightens it to 0700 if more permissive.
-fn ensure_dir(dir: &Path) -> Result<()> {
+/// Creates the directory with mode 0700, or tightens it to 0700 if more permissive.
+pub(crate) fn ensure_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -150,6 +150,99 @@ fn random_hex(bytes: usize) -> Result<String> {
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Deterministic, collision-free, path-safe filename for a gateway origin's managed gitconfig.
+///
+/// Format: `<sanitized-origin>-<16-hex-sha256>.gitconfig`.
+/// The slug keeps only lowercase ASCII letters, digits, single dots (never `..`), and single
+/// hyphens (at most 64 bytes), and the 64-bit SHA-256 prefix of the exact origin prevents any
+/// collision between distinct schemes, ports, IPv6 addresses, or punctuation.
+pub fn origin_gitconfig_filename(origin: &str) -> String {
+    let mut slug = String::with_capacity(origin.len().min(64));
+    for c in origin.chars() {
+        match c {
+            'a'..='z' | '0'..='9' => slug.push(c),
+            'A'..='Z' => slug.push(c.to_ascii_lowercase()),
+            '.' => {
+                if !slug.is_empty() && !slug.ends_with('.') && !slug.ends_with('-') {
+                    slug.push('.');
+                }
+            }
+            _ => {
+                if slug.ends_with('.') {
+                    slug.pop();
+                }
+                if !slug.is_empty() && !slug.ends_with('-') {
+                    slug.push('-');
+                }
+            }
+        }
+    }
+    if slug.len() > 64 {
+        slug.truncate(64);
+    }
+    let slug = slug.trim_end_matches(['-', '.']);
+    let slug = if slug.is_empty() { "origin" } else { slug };
+    let digest = Sha256::digest(origin.as_bytes());
+    let suffix: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("{slug}-{suffix}.gitconfig")
+}
+
+/// Absolute path to the managed gitconfig file for `origin`:
+/// `<config_dir>/git/<sanitized-origin>-<sha256>.gitconfig`.
+pub fn origin_gitconfig_path(origin: &str) -> Result<PathBuf> {
+    let dir = config_dir()?;
+    let dir = if dir.is_absolute() {
+        dir
+    } else {
+        std::env::current_dir()
+            .context("resolving current directory")?
+            .join(dir)
+    };
+    Ok(dir.join("git").join(origin_gitconfig_filename(origin)))
+}
+
+/// Atomic owner-only file write (mode 0600, parent directory 0700, never through a symlink).
+pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    let dir = path.parent().context("target directory not found")?;
+    ensure_dir(dir)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("target path has no file name")?;
+    let tmp = dir.join(format!(".{file_name}.{}.tmp", random_hex(16)?));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts
+        .open(&tmp)
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    let written = (|| -> Result<()> {
+        f.write_all(contents)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    drop(f);
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.context(format!("writing {}", tmp.display())));
+    }
+    if let Ok(m) = fs::symlink_metadata(path) {
+        if m.file_type().is_symlink() {
+            let _ = fs::remove_file(&tmp);
+            bail!("{} is a symlink: refused", path.display());
+        }
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("writing {}", path.display()));
+    }
+    Ok(())
+}
+
 /// Exclusive lock on `hosts.json.lock`, released on drop.
 pub struct StoreLock {
     _file: fs::File,
@@ -206,40 +299,8 @@ impl Store {
     /// Atomic owner-only write. Caller holds [`Store::lock`].
     pub fn save(&self) -> Result<()> {
         let p = path()?;
-        let dir = p.parent().context("config directory not found")?;
-        ensure_dir(dir)?;
-        let tmp = dir.join(format!(".hosts.json.{}.tmp", random_hex(16)?));
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut f = opts
-            .open(&tmp)
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        let written = (|| -> Result<()> {
-            f.write_all(&serde_json::to_vec_pretty(self)?)?;
-            f.sync_all()?;
-            Ok(())
-        })();
-        drop(f);
-        if let Err(e) = written {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.context(format!("writing {}", tmp.display())));
-        }
-        if let Ok(m) = fs::symlink_metadata(&p) {
-            if m.file_type().is_symlink() {
-                let _ = fs::remove_file(&tmp);
-                bail!("{} is a symlink: refused", p.display());
-            }
-        }
-        if let Err(e) = fs::rename(&tmp, &p) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e).with_context(|| format!("writing {}", p.display()));
-        }
-        Ok(())
+        let bytes = serde_json::to_vec_pretty(self)?;
+        write_atomic(&p, &bytes)
     }
 }
 
@@ -280,24 +341,33 @@ pub fn origin(raw: &str) -> Result<String> {
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) struct ConfigDirGuard(Option<std::ffi::OsString>);
+    pub(crate) struct EnvGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
 
-    impl Drop for ConfigDirGuard {
+    impl EnvGuard {
+        pub(crate) fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
         fn drop(&mut self) {
-            match self.0.take() {
-                Some(value) => std::env::set_var("GF_CONFIG_DIR", value),
-                None => std::env::remove_var("GF_CONFIG_DIR"),
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
             }
         }
     }
 
-    pub(crate) fn set_config_dir(dir: &Path) -> ConfigDirGuard {
-        let previous = std::env::var_os("GF_CONFIG_DIR");
-        std::env::set_var("GF_CONFIG_DIR", dir);
-        ConfigDirGuard(previous)
+    pub(crate) fn set_config_dir(dir: &Path) -> EnvGuard {
+        EnvGuard::set("GF_CONFIG_DIR", dir)
     }
 
-    /// Tests share the process environment (`GF_CONFIG_DIR`): serialize them.
+    /// Tests share the process environment (`GF_CONFIG_DIR`, `GIT_CONFIG_GLOBAL`): serialize them.
     pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -524,5 +594,53 @@ pub(crate) mod tests {
             }
         });
         assert!(serde_json::from_value::<Store>(legacy_flat).is_err());
+    }
+
+    #[test]
+    fn origin_gitconfig_filenames_are_deterministic_safe_and_collision_free() {
+        let origins = [
+            "https://git.gitfacet.com",
+            "https://git.acme.test",
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "http://a:80",
+            "http://a",
+            "https://a",
+            "https://a:8443",
+            "https://a-8443",
+            "http://1:8080",
+            "https://git.acme.test:8443",
+            "https://../etc/passwd",
+            "https://a..b.test",
+            "https://with space.test",
+            "..",
+            "",
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for o in origins {
+            let name = origin_gitconfig_filename(o);
+            assert_eq!(name, origin_gitconfig_filename(o), "deterministic for {o}");
+            assert!(name.ends_with(".gitconfig"), "{name}");
+            assert!(!name.contains('/'), "{name}");
+            assert!(!name.contains('\\'), "{name}");
+            assert!(!name.contains(".."), "{name}");
+            assert!(!name.chars().any(char::is_whitespace), "{name}");
+            assert!(
+                name.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-'),
+                "{name}"
+            );
+            assert!(name.len() <= 91, "{name}");
+            assert!(seen.insert(name.clone()), "collision for {o}: {name}");
+        }
+
+        // Very long hostnames stay bounded and still distinct.
+        let long_a = format!("https://{}.acme.test", "a".repeat(200));
+        let long_b = format!("https://{}.acme.test", "a".repeat(199));
+        let name_a = origin_gitconfig_filename(&long_a);
+        let name_b = origin_gitconfig_filename(&long_b);
+        assert!(name_a.len() <= 91, "{name_a}");
+        assert!(name_b.len() <= 91, "{name_b}");
+        assert_ne!(name_a, name_b);
     }
 }
