@@ -1,0 +1,4 @@
+# Build context of passerelle.Dockerfile: server/ (compose.yaml, scripts/local-env).
+# Host build output stays out: it is large, and any host `cargo` run would otherwise change the
+# context and rebuild the gateway image.
+target
