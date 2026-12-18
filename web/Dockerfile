@@ -100,17 +100,13 @@ ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \
     HOSTNAME=:: \
     PORT=3000
-# Git comes before the build output, so a web change reuses this layer instead of downloading it
-# again. The `--upgrade` after the copies still brings git and its dependencies to their latest
-# versions at each build.
-RUN apk add --no-cache git
 COPY --from=build --chown=node:node /app/.next/standalone ./
 COPY --from=build --chown=node:node /app/.next/static ./.next/static
 # Standalone output leaves public/ out: without it, a file of public/ would fall through to the app.
 COPY --from=build --chown=node:node /app/public ./public
 COPY --from=build --chown=node:node /app/db ./db
 # The migration runner only uses pg, already present in .next/standalone/node_modules (traced by server.js).
-RUN apk add --no-cache --upgrade git
+RUN apk add --no-cache git
 USER node
 EXPOSE 3000
 CMD ["sh", "-c", "node db/migrate.mjs --on-start && exec node server.js"]

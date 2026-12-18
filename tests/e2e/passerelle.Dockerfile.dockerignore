@@ -2,3 +2,13 @@
 # Host build output stays out: it is large, and any host `cargo` run would otherwise change the
 # context and rebuild the gateway image.
 target
+# Potential secrets, as in the root .dockerignore (SEC-28): local environment files, keys,
+# CLI tokens. The test fixtures are kept, as for dist/Dockerfile.
+*.local.env
+**/*.local.env
+**/.env
+**/.env.*
+!**/.env.example
+**/*.pem
+!crates/**/tests/fixtures/*.pem
+**/hosts.json
