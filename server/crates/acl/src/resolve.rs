@@ -1,6 +1,8 @@
 //! Effective role of a user on a path (algorithm from permissions-spec.md §2).
 
-use crate::model::{Acl, Role, Scope};
+use std::collections::BTreeSet;
+
+use crate::model::{Acl, IdentityKind, Role, Scope, ALL_GROUP};
 
 pub fn parent_dir(path: &str) -> &str {
     path.rfind('/').map_or("", |i| &path[..i])
@@ -28,24 +30,33 @@ impl Acl {
 
     /// People granted `admin` in the root `.permissions`: by name, through a group, or through
     /// `@all` (every person of the directory). Service accounts never are.
-    pub(crate) fn root_admins(&self) -> std::collections::BTreeSet<String> {
-        let Some(root) = self.perms.get("") else {
-            return Default::default();
-        };
-        let mut out = std::collections::BTreeSet::new();
-        for (principal, role) in &root.folder.grants {
+    pub(crate) fn root_admins(&self) -> BTreeSet<String> {
+        self.perms
+            .get("")
+            .map(|root| self.scope_admins(&root.folder))
+            .unwrap_or_default()
+    }
+
+    /// Human users granted administrator access by a scope.
+    pub fn scope_admins(&self, scope: &Scope) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for (principal, role) in &scope.grants {
             if *role != Role::Admin {
                 continue;
             }
             match principal.strip_prefix('@') {
-                Some(crate::model::ALL_GROUP) => out.extend(self.users.keys().cloned()),
-                Some(g) => out.extend(self.groups.get(g).into_iter().flatten().cloned()),
+                Some(ALL_GROUP) => out.extend(self.users.keys().cloned()),
+                Some(group) => out.extend(self.groups.get(group).into_iter().flatten().cloned()),
                 None => {
                     out.insert(principal.clone());
                 }
             }
         }
-        out.retain(|u| !self.is_service(u));
+        out.retain(|u| {
+            self.users
+                .get(u)
+                .is_some_and(|e| e.kind == IdentityKind::User)
+        });
         out
     }
 

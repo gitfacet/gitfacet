@@ -353,12 +353,31 @@ fn walk_policy_tree(
             prefix.truncate(old);
         } else {
             if is_policy_path(prefix) {
+                let path = String::from_utf8(prefix.clone())?;
+                if !acl::is_policy_file(&path) {
+                    prefix.truncate(old);
+                    continue;
+                }
+                if !entry.mode.is_blob() {
+                    return Err(anyhow::Error::new(gitacl_core::InvalidPolicyFile(format!(
+                        "{path}: symlinks and submodules are not valid policy files"
+                    ))));
+                }
+                let header = repo.find_header(entry.oid.to_owned())?;
+                if header.size() > acl::MAX_RIGHTS_FILE_BYTES {
+                    return Err(anyhow::Error::new(gitacl_core::InvalidPolicyFile(format!(
+                        "{path}: permission file is {} bytes, limit {} bytes",
+                        header.size(),
+                        acl::MAX_RIGHTS_FILE_BYTES
+                    ))));
+                }
                 let body = repo.find_blob(entry.oid.to_owned())?.data.clone();
-                out.push((
-                    String::from_utf8(prefix.clone())?,
-                    body,
-                    entry.oid.to_owned(),
-                ));
+                if std::str::from_utf8(&body).is_err() {
+                    return Err(anyhow::Error::new(gitacl_core::InvalidPolicyFile(format!(
+                        "{path}: unreadable permission file: UTF-8 encoding expected"
+                    ))));
+                }
+                out.push((path, body, entry.oid.to_owned()));
             }
             prefix.truncate(old);
         }

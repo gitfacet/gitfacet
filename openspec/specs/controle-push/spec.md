@@ -770,3 +770,28 @@ be used by production push handling.
 - **GIVEN** a revoke lands after advertisement and before `POST git-receive-pack`
 - **WHEN** the gateway acquires the write lock
 - **THEN** it sees the revoke at H and refuses or rebuilds before CAS, without writing the stale push
+
+
+### Requirement: Cross-file policy errors fail closed
+A push SHALL be refused for every policy-state error that would make the resulting repository invalid, including a deletion of a referenced legacy `.org/groups/<name>.yml`. Hidden folder names SHALL be removed from explanations.
+
+#### Scenario: referenced legacy group deletion
+- **GIVEN** a permission file references a legacy group file
+- **WHEN** the group file is deleted
+- **THEN** the push is refused with a format issue and no hidden-folder disclosure
+
+### Requirement: Unauthorized changes do not leak policy details
+Unauthorized policy and organization changes SHALL not affect simulated rights or trigger secondary format errors.
+
+#### Scenario: unauthorized policy file
+- **GIVEN** a caller cannot write a policy path
+- **WHEN** the caller pushes malformed identities, groups, or grants there
+- **THEN** the only refusal for that path is unauthorized
+
+### Requirement: Organization edits preserve closed-folder administrators
+An organization edit SHALL be refused if it removes the last effective human administrator from a previously administered closed folder. Atomic handoffs SHALL remain accepted, and hidden folders SHALL be described generically.
+
+#### Scenario: group emptied without handoff
+- **GIVEN** a closed folder is administered only through a group
+- **WHEN** that group is emptied without updating the folder policy
+- **THEN** the organization edit is refused without naming a hidden folder

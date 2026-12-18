@@ -10,6 +10,7 @@ mod client_credentials;
 mod credential;
 mod login;
 mod store;
+mod validate;
 
 use std::process::ExitCode;
 
@@ -29,6 +30,8 @@ enum Command {
         #[command(subcommand)]
         command: AuthCommand,
     },
+    /// Validate permission files in a repository tree.
+    Validate(validate::ValidateArgs),
 }
 
 #[derive(Subcommand)]
@@ -53,6 +56,15 @@ enum AuthCommand {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
+        Command::Validate(args) => {
+            return match validate::run(args) {
+                Ok(code) => code,
+                Err(e) => {
+                    eprintln!("gfct: {e:#}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Command::Auth { command } => match command {
             AuthCommand::Login(args) => login::run(args),
             AuthCommand::Whoami(args) => auth_status::whoami(args),

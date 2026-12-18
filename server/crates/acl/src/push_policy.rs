@@ -28,8 +28,7 @@ use crate::model::{Acl, Role, ALL_GROUP};
 use crate::parse::{group_name, is_directory_path, permissions_dir, IDENTITIES_PATH, USERS_PATH};
 use crate::resolve::{base_name, parent_dir};
 
-/// Maximum size of a permission file, in bytes (64 KiB).
-pub const MAX_RIGHTS_FILE_BYTES: u64 = 65_536;
+pub use crate::parse::MAX_RIGHTS_FILE_BYTES;
 /// Maximum number of refusal lines displayed; beyond this, `… and N more`.
 pub const MAX_REFUSAL_LINES: usize = 20;
 /// Git file mode for a symlink.
@@ -319,7 +318,7 @@ pub fn needs_text(path: &str) -> bool {
 }
 
 /// Recognized permission file in the MVP ("Recognized permission files").
-fn rights_kind(path: &str) -> Option<RightsKind> {
+pub(crate) fn rights_kind(path: &str) -> Option<RightsKind> {
     if let Some(rest) = path.strip_prefix(".org/") {
         return match rest {
             // `.org/agents.yaml` is gone: service accounts live in the directory.
@@ -343,25 +342,25 @@ fn rights_kind(path: &str) -> Option<RightsKind> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum RightsKind {
+pub(crate) enum RightsKind {
     Directory,
     Group(String),
     Permissions,
 }
 
 /// Comparison key: ignores case and Unicode normalization form.
-fn fold(s: &str) -> String {
+pub(crate) fn fold(s: &str) -> String {
     s.nfc().flat_map(char::to_lowercase).nfc().collect()
 }
 
 /// The path and each of its parent folders: `a`, `a/b`, `a/b/c`.
-fn prefixes(path: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn prefixes(path: &str) -> impl Iterator<Item = &str> {
     path.match_indices('/')
         .map(move |(i, _)| &path[..i])
         .chain(std::iter::once(path))
 }
 
-fn is_permissions_variant(name: &str) -> bool {
+pub(crate) fn is_permissions_variant(name: &str) -> bool {
     name != ".permissions" && fold(name) == ".permissions"
 }
 
@@ -734,6 +733,7 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
             }
             changed.push(c);
         }
+        let mut commit_refused = false;
         for c in &changed {
             if let Err(msg) = validate_change(
                 base_acl,
@@ -743,6 +743,7 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
                 c.new.is_some(),
                 &next_rights,
             ) {
+                commit_refused = true;
                 reasons.add(Some(&commit.id), Refusal::with(&c.path, Code::Format, msg));
             }
         }
@@ -754,6 +755,7 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
             .iter()
             .filter(|c| !unauthorized_paths.contains(c.path.as_str()))
             .any(|c| c.path == ".permissions" || c.path.starts_with(".org/"));
+        let touches_org = changed.iter().any(|c| c.path.starts_with(".org/"));
 
         let post_acl = if changed.is_empty() {
             if rights_acl_valid {
@@ -775,14 +777,74 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
                 .all(|t| matches!(t, RightsText::Text(_)));
             if valid {
                 match Acl::from_files(texts) {
-                    Ok(acl) => {
-                        if touches_admins && acl.admins.is_empty() {
+                    Ok(new_acl) => {
+                        if touches_admins && new_acl.admins.is_empty() {
                             reasons.add(
                                 Some(&commit.id),
                                 Refusal::with(".permissions", Code::Format, NO_ADMIN),
                             );
                         }
-                        Some(acl)
+                        for c in &changed {
+                            if c.new.is_some() {
+                                if let Some(dir) =
+                                    permissions_dir(&c.path).filter(|d| !d.is_empty())
+                                {
+                                    if new_acl.perms.get(dir).is_some_and(|p| {
+                                        !p.folder.inherit
+                                            && new_acl.scope_admins(&p.folder).is_empty()
+                                    }) {
+                                        reasons.add(
+                                            Some(&commit.id),
+                                            Refusal::with(&c.path, Code::Format, NO_LOCAL_ADMIN),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if touches_org {
+                            for (dir, perm) in &new_acl.perms {
+                                if dir.is_empty() || perm.folder.inherit {
+                                    continue;
+                                }
+                                let had_admin = current_acl.perms.get(dir).is_some_and(|p| {
+                                    !p.folder.inherit
+                                        && !current_acl.scope_admins(&p.folder).is_empty()
+                                });
+                                if !had_admin || !new_acl.scope_admins(&perm.folder).is_empty() {
+                                    continue;
+                                }
+                                let preferred = changed.iter().find(|c| {
+                                    c.path.starts_with(".org/groups/")
+                                        && group_name(&c.path).is_some_and(|name| {
+                                            perm.folder.grants.iter().any(|(principal, role)| {
+                                                *role == Role::Admin
+                                                    && principal == &format!("@{name}")
+                                            })
+                                        })
+                                });
+                                let fallback = changed
+                                    .iter()
+                                    .find(|c| c.path.starts_with(".org/"))
+                                    .map(|c| c.path.as_str());
+                                let path = preferred
+                                    .map(|c| c.path.as_str())
+                                    .or(fallback)
+                                    .unwrap_or_else(|| directory_in(&next_rights));
+                                let message = if can_reveal_dir(base_acl, &current_acl, user, dir) {
+                                    format!(
+                                        "{dir}/.permissions (inherit: false) would be left without any admin"
+                                    )
+                                } else {
+                                    "a folder with inherit: false would be left without any admin"
+                                        .into()
+                                };
+                                reasons.add(
+                                    Some(&commit.id),
+                                    Refusal::with(path, Code::Format, message),
+                                );
+                            }
+                        }
+                        Some(new_acl)
                     }
                     Err(e) => {
                         // The directory links files together (every cited name must be declared):
@@ -791,8 +853,10 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
                             if msg.contains(IDENTITIES_PATH) || msg.contains(USERS_PATH) {
                                 // Deleting the only directory: already refused by its own deletion.
                                 if !next_rights.keys().any(|p| is_directory_path(p)) {
+                                    commit_refused = true;
                                     continue;
                                 }
+                                commit_refused = true;
                                 let text =
                                     sanitize_directory_error(base_acl, &current_acl, user, msg);
                                 reasons.add(
@@ -815,9 +879,62 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
                                 } else {
                                     (directory_in(&next_rights).to_string(), why.to_string())
                                 };
+                                commit_refused = true;
                                 reasons
                                     .add(Some(&commit.id), Refusal::with(&p, Code::Format, text));
+                            } else {
+                                let first_changed = changed
+                                    .first()
+                                    .map(|c| c.path.as_str())
+                                    .unwrap_or_else(|| directory_in(&next_rights));
+                                let (candidate, why) = if let Some((dir, why)) =
+                                    split_folder_error(msg)
+                                {
+                                    let perm_path = if dir.is_empty() {
+                                        ".permissions".to_string()
+                                    } else {
+                                        format!("{dir}/.permissions")
+                                    };
+                                    (Some((dir, perm_path)), why.to_string())
+                                } else if let Some((file, why)) = msg.split_once(": ") {
+                                    (Some((parent_dir(file), file.to_string())), why.to_string())
+                                } else {
+                                    (None, msg.clone())
+                                };
+                                let (path, explanation) = match candidate {
+                                    Some((dir, perm_path))
+                                        if can_reveal_dir(base_acl, &current_acl, user, dir) =>
+                                    {
+                                        let matches_permission =
+                                            changed.iter().any(|c| c.path == perm_path);
+                                        let path = if matches_permission {
+                                            perm_path
+                                        } else {
+                                            first_changed.to_string()
+                                        };
+                                        (path, if matches_permission { msg.clone() } else { why })
+                                    }
+                                    Some(_) | None => (first_changed.to_string(), why),
+                                };
+                                commit_refused = true;
+                                reasons.add(
+                                    Some(&commit.id),
+                                    Refusal::with(path, Code::Format, explanation),
+                                );
                             }
+                        }
+                        if !changed.is_empty() && !commit_refused {
+                            reasons.add(
+                                Some(&commit.id),
+                                Refusal::with(
+                                    changed
+                                        .first()
+                                        .map(|c| c.path.as_str())
+                                        .unwrap_or_else(|| directory_in(&next_rights)),
+                                    Code::Format,
+                                    "invalid permission state",
+                                ),
+                            );
                         }
                         None
                     }
@@ -947,6 +1064,38 @@ fn validate_change(
 ) -> Result<(), String> {
     let kind = rights_kind(path);
     if !present {
+        if let Some(name) = group_name(path).filter(|name| *name != ALL_GROUP) {
+            if rights
+                .keys()
+                .any(|p| group_name(p).is_some_and(|n| n == name))
+            {
+                return Ok(());
+            }
+            let needle = format!("@{name}");
+            let mut hidden_use = false;
+            for (p, t) in rights {
+                let Some(dir) = permissions_dir(p) else {
+                    continue;
+                };
+                if p.starts_with(".org/") {
+                    continue;
+                }
+                if let RightsText::Text(t) = t {
+                    if grants_mention(t, &needle) {
+                        if can_reveal_dir(base_acl, acl_before, user, dir) {
+                            return Err(format!("group \"{name}\" is still used by {p}"));
+                        }
+                        hidden_use = true;
+                    }
+                }
+            }
+            if hidden_use {
+                return Err(format!(
+                    "group \"{name}\" is still used by a permissions file"
+                ));
+            }
+            return Ok(());
+        }
         return match kind {
             // Renaming `.org/users.yaml` to `.org/identities.yaml` deletes the legacy file: fine as
             // long as a directory remains.
@@ -956,32 +1105,6 @@ fn validate_change(
                 } else {
                     Err(format!("{IDENTITIES_PATH} is required"))
                 }
-            }
-            Some(RightsKind::Group(name)) => {
-                let needle = format!("@{name}");
-                let mut hidden_use = false;
-                for (p, t) in rights {
-                    let Some(dir) = permissions_dir(p) else {
-                        continue;
-                    };
-                    if p.starts_with(".org/") {
-                        continue;
-                    }
-                    if let RightsText::Text(t) = t {
-                        if grants_mention(t, &needle) {
-                            if can_reveal_dir(base_acl, acl_before, user, dir) {
-                                return Err(format!("group \"{name}\" is still used by {p}"));
-                            }
-                            hidden_use = true;
-                        }
-                    }
-                }
-                if hidden_use {
-                    return Err(format!(
-                        "group \"{name}\" is still used by a permissions file"
-                    ));
-                }
-                Ok(())
             }
             _ => Ok(()),
         };
@@ -1045,7 +1168,7 @@ type Map = Vec<(String, Value)>;
 
 /// Single YAML document whose root is a string-keyed mapping, without anchors, aliases,
 /// tags, or duplicate keys.
-fn yaml_map(text: &str) -> Result<Map, String> {
+pub(crate) fn yaml_map(text: &str) -> Result<Map, String> {
     if has_anchor_or_alias(text) {
         return Err("YAML anchors, aliases, and tags are not allowed".into());
     }
@@ -1149,7 +1272,11 @@ fn check_version(map: &Map, expected: u64) -> Result<(), String> {
 }
 
 /// `root`: the repository root's `.permissions`, which has nothing to inherit from.
-fn validate_permissions(map: &Map, groups: &BTreeSet<String>, root: bool) -> Result<(), String> {
+pub(crate) fn validate_permissions(
+    map: &Map,
+    groups: &BTreeSet<String>,
+    root: bool,
+) -> Result<(), String> {
     check_keys(map, &["version", "inherit", "grants"])?;
     check_version(map, 2)?;
     match get(map, "inherit") {
@@ -1244,7 +1371,7 @@ pub(crate) const NO_LOCAL_ADMIN: &str =
 pub(crate) const NO_ADMIN: &str =
     "the root .permissions must grant admin to at least one person (the repository admins)";
 
-fn validate_directory(path: &str, map: &Map) -> Result<(), String> {
+pub(crate) fn validate_directory(path: &str, map: &Map) -> Result<(), String> {
     let (key, version) = if path == IDENTITIES_PATH {
         ("identities", crate::parse::IDENTITIES_VERSION)
     } else {
@@ -1277,9 +1404,18 @@ fn validate_directory(path: &str, map: &Map) -> Result<(), String> {
     Ok(())
 }
 
-/// Splits an error prefixed with `/{dir}: <why>` from `Acl::from_files`.
-fn split_folder_error(msg: &str) -> Option<(&str, &str)> {
-    msg.strip_prefix('/')?.split_once(": ")
+/// Splits an error prefixed with `/{dir}: <why>` or `/{dir} <scope>: <why>` from `Acl::from_files`.
+pub(crate) fn split_folder_error(msg: &str) -> Option<(&str, &str)> {
+    let (raw_dir, why) = msg.strip_prefix('/')?.split_once(": ")?;
+    let dir = raw_dir
+        .strip_suffix(" folder")
+        .or_else(|| {
+            raw_dir
+                .rsplit_once(" files[")
+                .and_then(|(prefix, rest)| rest.ends_with(']').then_some(prefix))
+        })
+        .unwrap_or(raw_dir);
+    Some((dir, why))
 }
 
 /// Strips the leading `/{dir}: ` from a directory reference error when `user` cannot read `dir`
@@ -1314,7 +1450,7 @@ fn directory_in(rights: &BTreeMap<String, RightsText>) -> &'static str {
     }
 }
 
-fn validate_group(name: &str, map: &Map) -> Result<(), String> {
+pub(crate) fn validate_group(name: &str, map: &Map) -> Result<(), String> {
     if name == ALL_GROUP {
         return Err("group \"all\" is built-in, remove .org/groups/all.yaml".into());
     }
@@ -3135,5 +3271,407 @@ mod tests {
         for line in &r {
             assert!(!line.contains("vault"), "{line}");
         }
+    }
+
+    #[test]
+    fn unauthorized_policy_changes_do_not_leak_secondary_errors() {
+        let f = fx();
+        for (user, path, text) in [
+            (
+                "bob",
+                "rh/direction/.permissions",
+                "version: 2\ninherit: false\ngrants:\n  ghost: read\n",
+            ),
+            (
+                "bob",
+                "rh/direction/.permissions",
+                "version: 2\ninherit: false\ngrants:\n  agent-ci: admin\n",
+            ),
+            (
+                "bob",
+                "dev/.permissions",
+                "version: 2\ngrants:\n  ghost: read\n",
+            ),
+            ("bob", ".org/users.yaml", "version: 2\nusers: {}\n"),
+        ] {
+            let r = lines(&f, user, vec![commit(vec![modify_text(path, text)])]);
+            assert_eq!(
+                r,
+                vec![format!(
+                    "git-acl: denied: {path}: unauthorized: write not allowed on this path"
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn short_commit_ids_do_not_create_duplicate_fallback_refusals() {
+        let f = fx();
+        let r = lines(
+            &f,
+            "antoine",
+            vec![commit(vec![modify_text(
+                ".permissions",
+                "version: 2\ngrants: {}\n",
+            )])],
+        );
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert!(r[0].contains(NO_ADMIN), "{r:?}");
+        assert!(!r.iter().any(|l| l.contains("invalid permission state")));
+    }
+
+    #[test]
+    fn emptying_group_preserves_closed_folder_administration() {
+        let f = fx();
+        let empty = "version: 1\nmembers: []\n";
+        assert_eq!(
+            check(
+                &f,
+                "antoine",
+                vec![commit(vec![modify_text(
+                    ".org/groups/rh-directors.yaml",
+                    empty
+                )])]
+            ),
+            one(".org/groups/rh-directors.yaml", Format)
+        );
+        let refusal = lines(
+            &f,
+            "antoine",
+            vec![commit(vec![modify_text(
+                ".org/groups/rh-directors.yaml",
+                empty,
+            )])],
+        );
+        assert_eq!(refusal.len(), 1, "{refusal:?}");
+        assert!(refusal[0].contains(".org/groups/rh-directors.yaml: format:"));
+        assert!(
+            refusal[0].contains("a folder with inherit: false would be left without any admin"),
+            "{refusal:?}"
+        );
+        assert!(!refusal[0].contains("direction"), "{refusal:?}");
+    }
+
+    #[test]
+    fn empty_admin_group_and_service_only_admin_cannot_create_a_closed_folder() {
+        let mut f = fx();
+        f.rights.insert(
+            ".org/groups/empty.yaml".into(),
+            "version: 1\nmembers: []\n".into(),
+        );
+        f.paths.push(".org/groups/empty.yaml".into());
+        f.acl = Acl::from_files(f.rights.iter().map(|(p, t)| (p.as_str(), t.as_str()))).unwrap();
+
+        let empty_group_push = commit(vec![add_text(
+            "secret/.permissions",
+            "version: 2\ninherit: false\ngrants:\n  '@empty': admin\n",
+        )]);
+        assert_eq!(
+            check(&f, "antoine", vec![empty_group_push.clone()]),
+            one("secret/.permissions", Format)
+        );
+        let r = lines(&f, "antoine", vec![empty_group_push]);
+        assert!(r[0].contains(NO_LOCAL_ADMIN), "{r:?}");
+
+        let bot = "  agent-ci:\n    type: service\n    owner: etienne\n    sub: mch_1\n";
+        let mut svc_rights = f.rights.clone();
+        svc_rights.remove(".org/users.yaml");
+        svc_rights.insert(".org/identities.yaml".into(), identities_yaml(bot));
+        svc_rights.insert(
+            ".org/groups/bots.yaml".into(),
+            "version: 1\nmembers:\n  - agent-ci\n".into(),
+        );
+        let mut svc_paths = f.paths.clone();
+        svc_paths.retain(|p| p != ".org/users.yaml");
+        svc_paths.extend([
+            ".org/identities.yaml".into(),
+            ".org/groups/bots.yaml".into(),
+        ]);
+        let svc_fx = Fx {
+            acl: Acl::from_files(svc_rights.iter().map(|(p, t)| (p.as_str(), t.as_str()))).unwrap(),
+            rights: svc_rights,
+            paths: svc_paths,
+        };
+        for grants in ["  agent-ci: admin\n", "  '@bots': admin\n"] {
+            let c = commit(vec![add_text(
+                "secret/.permissions",
+                &format!("version: 2\ninherit: false\ngrants:\n{grants}"),
+            )]);
+            assert_eq!(
+                check(&svc_fx, "antoine", vec![c.clone()]),
+                one("secret/.permissions", Format)
+            );
+            let msg = lines(&svc_fx, "antoine", vec![c]);
+            assert!(msg[0].contains("cannot have admin"), "{msg:?}");
+        }
+    }
+
+    #[test]
+    fn deleting_referenced_legacy_yml_group_fails_closed_without_hidden_leak() {
+        let mut vis = fx();
+        vis.rights.insert(
+            ".org/groups/legacy-vis.yml".into(),
+            "version: 1\nmembers:\n  - bob\n".into(),
+        );
+        vis.rights.insert(
+            "dev/.permissions".into(),
+            "version: 2\ninherit: true\ngrants:\n  \"@legacy-vis\": write\n  alice: admin\n".into(),
+        );
+        vis.paths.push(".org/groups/legacy-vis.yml".into());
+        vis.acl =
+            Acl::from_files(vis.rights.iter().map(|(p, t)| (p.as_str(), t.as_str()))).unwrap();
+
+        let vis_refusal = lines(
+            &vis,
+            "antoine",
+            vec![commit(vec![del(".org/groups/legacy-vis.yml", "g1")])],
+        );
+        assert_eq!(
+            check(
+                &vis,
+                "antoine",
+                vec![commit(vec![del(".org/groups/legacy-vis.yml", "g1")])]
+            ),
+            one(".org/groups/legacy-vis.yml", Format)
+        );
+        assert!(
+            vis_refusal
+                .iter()
+                .any(|l| l.contains("group \"legacy-vis\" is still used by dev/.permissions")),
+            "{vis_refusal:?}"
+        );
+
+        // Migrating legacy .yml -> .yaml in one commit succeeds.
+        assert_eq!(
+            check(
+                &vis,
+                "antoine",
+                vec![commit(vec![
+                    del(".org/groups/legacy-vis.yml", "g1"),
+                    add_text(
+                        ".org/groups/legacy-vis.yaml",
+                        "version: 1\nmembers:\n  - bob\n"
+                    ),
+                ])]
+            ),
+            vec![]
+        );
+
+        let mut hid = fx();
+        hid.rights.insert(
+            ".org/groups/legacy-hid.yml".into(),
+            "version: 1\nmembers:\n  - carole\n".into(),
+        );
+        hid.rights.insert(
+            "rh/direction/.permissions".into(),
+            "version: 2\ninherit: false\ngrants:\n  \"@rh-directors\": admin\n  \"@legacy-hid\": read\n"
+                .into(),
+        );
+        hid.paths.push(".org/groups/legacy-hid.yml".into());
+        hid.acl =
+            Acl::from_files(hid.rights.iter().map(|(p, t)| (p.as_str(), t.as_str()))).unwrap();
+
+        let hid_refusal = lines(
+            &hid,
+            "antoine",
+            vec![commit(vec![del(".org/groups/legacy-hid.yml", "g2")])],
+        );
+        assert_eq!(
+            check(
+                &hid,
+                "antoine",
+                vec![commit(vec![del(".org/groups/legacy-hid.yml", "g2")])]
+            ),
+            one(".org/groups/legacy-hid.yml", Format)
+        );
+        assert!(
+            hid_refusal
+                .iter()
+                .any(|l| l.contains("group \"legacy-hid\" is still used by a permissions file")),
+            "{hid_refusal:?}"
+        );
+        assert!(
+            hid_refusal.iter().all(|l| !l.contains("direction")),
+            "{hid_refusal:?}"
+        );
+    }
+
+    #[test]
+    fn org_edits_protect_visible_closed_folder_allow_atomic_handoff_and_ignore_preexisting() {
+        let mut ops = fx();
+        ops.rights.insert(
+            ".org/groups/ops.yaml".into(),
+            "version: 1\nmembers:\n  - antoine\n".into(),
+        );
+        ops.rights.insert(
+            "ops/.permissions".into(),
+            "version: 2\ninherit: false\ngrants:\n  \"@ops\": admin\n".into(),
+        );
+        ops.paths
+            .extend([".org/groups/ops.yaml".into(), "ops/.permissions".into()]);
+        ops.acl =
+            Acl::from_files(ops.rights.iter().map(|(p, t)| (p.as_str(), t.as_str()))).unwrap();
+
+        // Emptying @ops without updating ops/.permissions is refused and names the visible folder.
+        let refused = lines(
+            &ops,
+            "antoine",
+            vec![commit(vec![modify_text(
+                ".org/groups/ops.yaml",
+                "version: 1\nmembers: []\n",
+            )])],
+        );
+        assert_eq!(
+            check(
+                &ops,
+                "antoine",
+                vec![commit(vec![modify_text(
+                    ".org/groups/ops.yaml",
+                    "version: 1\nmembers: []\n",
+                )])]
+            ),
+            one(".org/groups/ops.yaml", Format)
+        );
+        assert!(
+            refused.iter().any(|l| l.contains(".org/groups/ops.yaml")
+                && l.contains("ops/.permissions (inherit: false) would be left without any admin")),
+            "{refused:?}"
+        );
+
+        // Atomic handoff in one commit is accepted.
+        let handoff = commit(vec![
+            modify_text(".org/groups/ops.yaml", "version: 1\nmembers: []\n"),
+            modify_text(
+                "ops/.permissions",
+                "version: 2\ninherit: false\ngrants:\n  etienne: admin\n",
+            ),
+        ]);
+        assert_eq!(check(&ops, "antoine", vec![handoff]), vec![]);
+
+        // Unrelated .org/ edits are not blocked by pre-existing adminless closed folders (juridique/).
+        let base = fx();
+        assert_eq!(
+            check(
+                &base,
+                "antoine",
+                vec![commit(vec![add_text(
+                    ".org/groups/qa.yaml",
+                    "version: 1\nmembers:\n  - alice\n",
+                )])]
+            ),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn multi_commit_closed_folder_creation_and_group_emptying() {
+        let mut ops = fx();
+        ops.rights.insert(
+            ".org/groups/ops.yaml".into(),
+            "version: 1\nmembers:\n  - antoine\n".into(),
+        );
+        ops.paths.push(".org/groups/ops.yaml".into());
+        ops.acl =
+            Acl::from_files(ops.rights.iter().map(|(p, t)| (p.as_str(), t.as_str()))).unwrap();
+
+        let visible_refused = lines(
+            &ops,
+            "antoine",
+            vec![
+                commit(vec![add_text(
+                    "ops/.permissions",
+                    "version: 2\ninherit: false\ngrants:\n  \"@ops\": admin\n",
+                )]),
+                commit(vec![modify_text(
+                    ".org/groups/ops.yaml",
+                    "version: 1\nmembers: []\n",
+                )]),
+            ],
+        );
+        assert!(
+            visible_refused
+                .iter()
+                .any(|l| l.contains(".org/groups/ops.yaml: format:")
+                    && l.contains("ops/.permissions")),
+            "{visible_refused:?}"
+        );
+
+        let hidden_refused = lines(
+            &ops,
+            "antoine",
+            vec![
+                commit(vec![add_text(
+                    "dev/vault/.permissions",
+                    "version: 2\ninherit: false\ngrants:\n  carole: admin\n",
+                )]),
+                commit(vec![modify_text(
+                    ".org/groups/rh-directors.yaml",
+                    "version: 1\nmembers: []\n",
+                )]),
+            ],
+        );
+        assert!(
+            hidden_refused.iter().any(|l| {
+                l.contains(".org/groups/rh-directors.yaml: format:")
+                    && l.contains("a folder with inherit: false would be left without any admin")
+            }),
+            "{hidden_refused:?}"
+        );
+        assert!(
+            hidden_refused
+                .iter()
+                .all(|l| !l.contains("vault") && !l.contains("direction")),
+            "{hidden_refused:?}"
+        );
+    }
+
+    #[test]
+    fn undefined_user_in_permissions_or_group_is_refused() {
+        let f = fx();
+        let perm_push = commit(vec![modify_text(
+            "dev/.permissions",
+            "version: 2\ninherit: true\ngrants:\n  \"@dev\": write\n  alice: admin\n  ghost: read\n",
+        )]);
+        assert_eq!(
+            check(&f, "alice", vec![perm_push.clone()]),
+            one(".org/users.yaml", Format)
+        );
+        let perm_lines = lines(&f, "alice", vec![perm_push]);
+        assert!(
+            perm_lines[0].contains("/dev: \"ghost\" missing from .org/users.yaml"),
+            "{perm_lines:?}"
+        );
+
+        let group_push = commit(vec![modify_text(
+            ".org/groups/dev.yaml",
+            "version: 1\nmembers:\n  - alice\n  - bob\n  - ghost\n",
+        )]);
+        assert_eq!(
+            check(&f, "antoine", vec![group_push.clone()]),
+            one(".org/users.yaml", Format)
+        );
+        let group_lines = lines(&f, "antoine", vec![group_push]);
+        assert!(
+            group_lines[0].contains(".org/groups/dev.yaml: \"ghost\" missing from .org/users.yaml"),
+            "{group_lines:?}"
+        );
+    }
+
+    #[test]
+    fn root_permissions_non_existent_group_attributes_to_root_not_folder() {
+        let f = fx();
+        let root_push = commit(vec![modify_text(
+            ".permissions",
+            "version: 2\ngrants:\n  antoine: admin\n  \"@ghost\": read\n",
+        )]);
+        assert_eq!(
+            check(&f, "antoine", vec![root_push.clone()]),
+            one(".permissions", Format)
+        );
+        let r = lines(&f, "antoine", vec![root_push]);
+        assert!(
+            !r.iter().any(|l| l.contains("folder/.permissions")),
+            "{r:?}"
+        );
     }
 }
