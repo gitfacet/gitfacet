@@ -1,7 +1,7 @@
 // Runs in the disposable database created by test-migrations.sh.
 import assert from "node:assert/strict";
 import pg from "pg";
-import { configureBackup, claimBackup, finishBackup, stillAuthorized } from "../lib/backup-store.ts";
+import { lockServingInstallation, configureBackup, claimBackup, finishBackup, stillAuthorized } from "../lib/backup-store.ts";
 
 const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 if (new URL(process.env.DATABASE_URL).hostname !== "127.0.0.1") throw new Error("Local test database required");
@@ -29,7 +29,26 @@ try {
   assert.equal(await claimBackup(db), null);
   for (const bad of [{ workspace: "other" }, { target: "other/byo-promote" }, { targetId: 777 }, { repo: "workspace" }])
     await assert.rejects(() => configure({ ...input, ...bad }), /No matching/);
-  await configure(input);
+  const workspaceId = (await db.query("SELECT id FROM workspaces WHERE slug = 'acme'")).rows[0].id;
+  const sync = await db.connect();
+  const operator = await db.connect();
+  try {
+    await sync.query("BEGIN");
+    assert.equal(await lockServingInstallation(sync, 123, workspaceId), true);
+    await operator.query("BEGIN");
+    await operator.query("SET LOCAL lock_timeout = '150ms'");
+    await assert.rejects(() => configureBackup(operator, input), { code: "55P03" });
+    await operator.query("ROLLBACK");
+    await sync.query("COMMIT");
+    await configure(input);
+    // A sync that enumerated repos before conversion cannot insert them now.
+    assert.equal(await lockServingInstallation(sync, 123, workspaceId), false);
+  } finally {
+    await sync.query("ROLLBACK");
+    await operator.query("ROLLBACK");
+    sync.release();
+    operator.release();
+  }
   await configure(input);
   await assert.rejects(() => configure({ ...input, target: "acme/redirect" }), /different backup/);
   const claims = (await Promise.all(Array.from({ length: 8 }, () => claimBackup(db)))).filter(Boolean);
@@ -49,6 +68,10 @@ try {
   assert.equal(await stillAuthorized(db, retry), true);
   await finishBackup(db, retry, { sha: "c".repeat(40) });
   assert.equal(await claimBackup(db), null);
+  await configure(input);
+  await finishBackup(db, await claimBackup(db), { error: "diverged" });
+  const status = (await db.query("SELECT last_sha, last_error FROM github_backups")).rows[0];
+  assert.deepEqual(status, { last_sha: "c".repeat(40), last_error: "diverged" });
   await configure(input);
   const running = await claimBackup(db);
   await db.query("UPDATE github_installations SET status = 'suspended' WHERE installation_id = 123");

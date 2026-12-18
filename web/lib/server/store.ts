@@ -1,4 +1,5 @@
 import "server-only";
+import { lockServingInstallation } from "@/lib/backup-store";
 import type {
   InstallationDetachImpact,
   InstallationRow,
@@ -486,14 +487,7 @@ function makeStore(db: Queryable, inTx: boolean): Store {
       );
     },
     async upsertRepo(inst, repo, enabledIfNew) {
-      // A sync may have enumerated repositories before the operator converted
-      // this installation. Hold the lock through the enclosing sync transaction.
-      const [current] = await q(
-        `SELECT backup_only FROM github_installations
-          WHERE installation_id = $1 AND workspace_id = $2 AND status = 'active' FOR SHARE`,
-        [inst.installationId, inst.workspaceId],
-      );
-      if (!current || current.backup_only) return "conflict";
+      if (!(await lockServingInstallation(db, inst.installationId, inst.workspaceId))) return "conflict";
       const [migrated] = await q(
         `SELECT workspace_id FROM workspace_repos WHERE migrated_from_github_repo_id = $1`,
         [repo.githubRepoId],

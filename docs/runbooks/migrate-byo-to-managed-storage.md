@@ -87,3 +87,18 @@ For missing access, verify the installation, branch protection, workflow permiss
 destination visibility. Detaching the installation stops future copies for that installation.
 It deletes neither managed repositories nor files already exported to GitHub. Revoke GitHub
 access as well to interrupt an in-flight write.
+
+### Verify a recovery point
+
+For a recovery audit, use the operator database connection to compare the last verified
+commit with the private destination's `refs/heads/main` and the current managed head.
+A subsequent failure preserves this last known recovery point. A null SHA means no copy
+has ever been verified. A newer managed commit may still be queued.
+
+```sql
+SELECT r.repo_slug, b.last_sha, b.last_success_at, b.last_checked_at, b.last_error
+FROM github_backups b
+JOIN workspace_repos r ON r.id = b.repo_id
+JOIN workspaces w ON w.id = b.workspace_id
+WHERE w.slug = 'acme' AND r.repo_slug = 'docs';
+```

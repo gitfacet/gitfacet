@@ -11,6 +11,17 @@ export type BackupBinding = {
   targetId: number;
 };
 
+/** Call inside the sync transaction. A sync may have enumerated repositories
+ * before conversion, so lock and recheck when persisting a serving origin. */
+export async function lockServingInstallation(db: Queryable, installationId: number, workspaceId: string) {
+  const { rows } = await db.query(
+    `SELECT 1 FROM github_installations WHERE installation_id = $1 AND workspace_id = $2
+      AND status = 'active' AND NOT backup_only FOR SHARE`,
+    [installationId, workspaceId],
+  );
+  return rows.length === 1;
+}
+
 export class BackupConfigurationError extends Error {}
 
 /** Run inside a transaction. Serialize conversion with new BYO links. */
