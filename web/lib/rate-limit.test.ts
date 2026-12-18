@@ -1,9 +1,14 @@
 import test from "node:test";
+import { randomBytes } from "node:crypto";
 import assert from "node:assert/strict";
+import { betterAuth } from "better-auth";
+import { memoryAdapter } from "better-auth/adapters/memory";
+import { emailOTP, jwt } from "better-auth/plugins";
+import { oauthDeviceAuthorization, oauthProvider } from "@better-auth/oauth-provider";
 import { NextRequest } from "next/server.js";
 import { getIP } from "@better-auth/core/utils/ip";
 import { AUTH_IP_HEADER, authHeaders, authRequest, clientIP } from "./client-ip.ts";
-import { createRateLimiter, MemoryLimits, standardRetryAfter, tooMany } from "./rate-limit.ts";
+import { authRateLimit, createRateLimiter, MemoryLimits, standardRetryAfter, tooMany } from "./rate-limit.ts";
 
 function input(peer?: string, edge?: string) {
   const h = new Headers({ "x-forwarded-for": "1.1.1.1, 2.2.2.2", [AUTH_IP_HEADER]: "1.1.1.1" });
@@ -96,7 +101,7 @@ test("database failure is bounded, logs omit the key, request path and error det
     db: { async query() { calls++; throw new Error("sensitive connection string"); } },
   });
   const key = "192.0.2.1|/oauth/path";
-  for (let i = 0; i < 6; i++) assert.equal((await limiter.take("access", key)).allowed, i < 5);
+  for (let i = 0; i < 51; i++) assert.equal((await limiter.take("access", key)).allowed, i < 50);
   assert.equal((await limiter.take("pricing", key)).allowed, true);
   assert.equal(calls, 1);
   now += 5000;
@@ -104,6 +109,60 @@ test("database failure is bounded, logs omit the key, request path and error det
   assert.equal(calls, 2);
   assert.doesNotMatch(lines.join(""), /192\.0|sensitive|fixture|oauth\/path/);
   assert.ok(lines.every(line => JSON.parse(line).event.startsWith("rate_limit.")));
+});
+
+test("forms and service tokens accept the last allowed request and refuse the next one", async () => {
+  const limits = createRateLimiter({
+    secret: "fixture", now: () => 0, log: () => {},
+    db: { async query() { throw new Error("offline"); } },
+  });
+  for (const [scope, max, window] of [
+    ["oauth.address", 1200, 60], ["oauth.client", 300, 60], ["access", 50, 600], ["pricing", 50, 3600],
+  ] as const) {
+    for (let i = 0; i < max; i++) assert.equal((await limits.take(scope, "same-key")).allowed, true, scope);
+    assert.deepEqual(await limits.take(scope, "same-key"), { allowed: false, retryAfter: window }, scope);
+  }
+});
+
+test("Better Auth passes ten times each route's allowance to storage with the original window", async () => {
+  const baseURL = "https://example.test";
+  const observed: { max: number; window: number }[] = [];
+  const auth = betterAuth({
+    baseURL, secret: randomBytes(32).toString("base64"), database: memoryAdapter({}),
+    advanced: { ipAddress: { ipAddressHeaders: [AUTH_IP_HEADER] } },
+    emailAndPassword: { enabled: true },
+    plugins: [
+      emailOTP({ sendVerificationOTP: async () => assert.fail("unexpected email") }),
+      jwt(),
+      oauthProvider({ loginPage: "/sign-in", consentPage: "/consent", allowDynamicClientRegistration: true }),
+      oauthDeviceAuthorization({ verificationUri: "/device" }),
+    ],
+    rateLimit: {
+      ...authRateLimit,
+      // Stop before any endpoint runs. Inspect the rule actually resolved by the library.
+      customStorage: {
+        async consume(_key, rule) {
+          observed.push(rule);
+          return { allowed: false, retryAfter: rule.window };
+        },
+      },
+    },
+  });
+  for (const [path, max, window] of [
+    ["sign-in/email", 30, 10], ["sign-up/email", 30, 10], ["change-password", 30, 10],
+    ["request-password-reset", 30, 60], ["email-otp/send-verification-otp", 30, 60],
+    ["email-otp/verify-email", 30, 60], ["sign-in/email-otp", 30, 60],
+    ["device", 50, 1800], ["oauth2/register", 50, 60], ["oauth2/token", 200, 60],
+    ["oauth2/authorize", 300, 60], ["oauth2/revoke", 300, 60], ["oauth2/introspect", 1000, 60],
+    ["oauth2/client/rotate-keys", 50, 60], ["oauth2/userinfo", 600, 60], ["get-session", 1000, 10],
+  ] as const) {
+    const response = await auth.handler(new Request(`${baseURL}/api/auth/${path}`, {
+      method: ["device", "oauth2/authorize", "oauth2/userinfo", "get-session"].includes(path) ? "GET" : "POST",
+      headers: { [AUTH_IP_HEADER]: "192.0.2.1" },
+    }));
+    assert.equal(response.status, 429, path);
+    assert.deepEqual(observed.pop(), { max, window }, path);
+  }
 });
 
 test("standard retry responses preserve auth cookies and the provider body", async () => {

@@ -7,11 +7,20 @@ type Decision = { allowed: true; retryAfter: null } | { allowed: false; retryAft
 const allowed = { allowed: true, retryAfter: null } as const;
 
 export const rules = {
-  "oauth.address": { max: 120, window: 60 },
-  "oauth.client": { max: 30, window: 60 },
-  access: { max: 5, window: 600 },
-  pricing: { max: 5, window: 3600 },
+  "oauth.address": { max: 1_200, window: 60 },
+  "oauth.client": { max: 300, window: 60 },
+  access: { max: 50, window: 600 },
+  pricing: { max: 50, window: 3600 },
 } satisfies Record<Exclude<RateScope, "auth">, Rule>;
+
+// Better Auth resolves its route and plugin rules before calling this override.
+// Keep each window and scale only the number of HTTP requests, never OTP guesses.
+export const authRateLimit = {
+  enabled: true,
+  customRules: {
+    "**": (_request: Request, { window, max }: Rule) => ({ window, max: max * 10 }),
+  },
+};
 
 // One row lock serializes concurrent attempts from all replicas. Cap the count
 // at max + 1 so rejected attempts cannot overflow it. Better Auth extends the

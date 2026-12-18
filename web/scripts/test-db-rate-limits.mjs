@@ -13,16 +13,16 @@ try {
   const key = "192.0.2.4";
   const burst = async (limiter) => {
     const attempts = [];
-    for (let i = 0; i < 10; i++) attempts.push(await limiter.take("access", key));
+    for (let i = 0; i < 30; i++) attempts.push(await limiter.take("access", key));
     return attempts;
   };
   const results = (await Promise.all([burst(first), burst(second)])).flat();
-  assert.equal(results.filter(x => x.allowed).length, 5);
+  assert.equal(results.filter(x => x.allowed).length, 50);
   assert.ok(results.filter(x => !x.allowed).every(x => x.retryAfter > 0 && x.retryAfter <= 600));
   const { rows } = await db.query("SELECT bucket, hits FROM web_rate_limits");
   assert.equal(rows.length, 1);
   assert.equal(rows[0].bucket.length, 32);
-  assert.equal(rows[0].hits, 6);
+  assert.equal(rows[0].hits, 51);
   assert.equal((await second.take("pricing", key)).allowed, true);
   assert.equal((await second.take("access", "192.0.2.5")).allowed, true);
   await db.query("UPDATE web_rate_limits SET expires_at = now() - interval '1 second' WHERE bucket = $1", [rows[0].bucket]);
