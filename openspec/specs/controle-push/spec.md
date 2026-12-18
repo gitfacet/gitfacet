@@ -149,6 +149,30 @@ When the author's commit does not start from the tip of its default-branch view 
 - **WHEN** bob pushes a commit on `dev/`
 - **THEN** the push is accepted, since the head of bob's view has not changed, and carole's commit is the parent of bob's commit in the upstream repository
 
+### Requirement: Fast-forward pushes from shallow clones
+A `git-receive-pack` request carrying one or more validated `shallow <oid>` pkt-lines (such as a push from `git clone --depth=1`) SHALL be accepted ONLY for a strict fast-forward update on an existing visible branch:
+- the caller's view MUST exist at X (`base` is present), `cmd.old` MUST equal that view tip V, and the update MUST NOT be a rewrite, deletion, or branch creation;
+- the pushed commits in `(V, cmd.new]` MUST form a non-empty strict linear single-parent chain grounded at V (`commits[0]` has exact single parent V, each `commits[i]` has exact single parent `commits[i-1]`, and `commits.last()` equals `cmd.new`), with complete object closure over `V..cmd.new`;
+- no pushed commit OID in `(V, cmd.new]` MUST appear in the client's `shallow` list.
+
+Stale or unreachable historical OIDs left in `.git/shallow` outside `(V, cmd.new]` (for example from before an upstream history rewrite) MUST NOT cause an otherwise valid fast-forward push to be refused. Malformed `shallow` lines MUST be refused as unreadable pkt-lines. Any shallow push that fails the invariants above (empty/absent base, branch creation, non-fast-forward or rewrite, ungrounded or missing-parent chain, or a pushed commit listed as `shallow`) MUST be refused with `Code::FastForward` (`fast-forward`), without modifying upstream; merge commits continue to return `Code::Merge`.
+
+#### Scenario: shallow clone fast-forward push accepted
+- **GIVEN** bob ran `git clone --depth=1` and commits one or more linear changes on top of his view tip V
+- **WHEN** he runs `git push origin main`
+- **THEN** the push is accepted, upstream advances with the replayed commits, and a fresh clone sees the changes
+
+#### Scenario: stale shallow clone refused then rebased
+- **GIVEN** bob's `--depth=1` clone is behind his current view because another visible commit landed upstream
+- **WHEN** bob pushes without rebasing, or attempts a shallow force push
+- **THEN** the push is refused with `fast-forward` (`fetch first`) and upstream is unchanged
+- **AND** after `git pull --rebase`, his next `git push` succeeds even if `.git/shallow` still contains an unreachable historical OID
+
+#### Scenario: forged shallow boundary on pushed commit refused
+- **GIVEN** a client sends a valid fast-forward pack for commit C1 on top of V, accompanied by a `shallow <C1>` pkt-line
+- **WHEN** the gateway validates the push
+- **THEN** the push is refused with `fast-forward` and upstream is unchanged
+
 ### Requirement: Linear history
 Each new commit MUST have exactly one parent. A merge commit MUST be refused with the code `merge` and the explanation `redo your work with git pull --rebase`, because a merge can reveal content prior to a grant (`vue-filtree` capability).
 
@@ -158,7 +182,12 @@ Each new commit MUST have exactly one parent. A merge commit MUST be refused wit
 - **THEN** the push is refused with the code `merge`
 
 ### Requirement: Rights required to write
-Each modified path MUST respect the permissions state of the default branch's base commit: role at least `write` for an ordinary file, role `admin` on `D/.permissions`, and a repository admin for any file under `.org/`. A caller absent from or `NameTaken` in the default branch directory is unauthorized, with no branch-history or hidden-path leak.
+Commits `C1, C2, …, Cn` in a push MUST be authorized sequentially starting from the default branch's base commit X: each commit `Ci` MUST respect the effective ACL and file tree produced by the preceding commit `C_{i-1}` (with X and its upstream paths before `C1`): role at least `write` for an ordinary file (and on its parent folder when creating), role `admin` on `D/.permissions`, and a repository admin for any file under `.org/`. A caller absent from or `NameTaken` in the default branch directory is unauthorized, with no branch-history or hidden-path leak.
+
+The effective ACL advances from `Ci` to `C_{i+1}` ONLY when `Ci` produces zero `unauthorized` refusals and its resulting permission files parse cleanly:
+- an unauthorized commit (such as an attempted self-elevation in `C1`) MUST NOT advance the ACL or grant rights to subsequent commits (M11);
+- an authorized revocation, narrowing, folder closure (`inherit: false` excluding the caller), or repository-admin self-demotion in `C1` takes effect immediately for `C2`;
+- any path hidden at base commit X remains untouchable (`unauthorized`) for the entire push (even if an earlier commit edits `.org/groups/`), in addition to paths hidden under `Ci`'s effective ACL, and format or directory error redaction MUST NOT leak paths hidden under either X or `Ci`'s pre-commit ACL.
 
 #### Scenario: folder admin
 - **WHEN** alice, `admin` on `dev/`, pushes a `dev/.permissions` that adds `"julien": write`
@@ -167,10 +196,23 @@ Each modified path MUST respect the permissions state of the default branch's ba
 #### Scenario: creation of a protected subfolder
 - **WHEN** carole, `admin` on `rh/`, creates `rh/enquetes/.permissions` with `inherit: false` and `"carole": admin`
 - **THEN** the push is accepted, since her role on `rh/enquetes/` is `admin` by inheritance at the base commit
+- **AND** a second commit in the same push writing `rh/enquetes/notes.md` is accepted because she retained access
+
+#### Scenario: self-revocation or folder closure in C1 blocks C2
+- **WHEN** alice pushes two commits where `C1` removes her own write/admin rights on `dev/` (or creates `dev/closed/.permissions` with `inherit: false` excluding herself) and `C2` writes a file or `.permissions` inside that folder
+- **THEN** the whole push is refused with `unauthorized` on `C2`'s path and nothing is written upstream
+
+#### Scenario: unauthorized self-elevation in C1 never authorizes C2 (M11)
+- **WHEN** claire (`write` on `rh/`, not `admin`) pushes `C1` modifying `rh/.permissions` to grant herself `admin` and `C2` creating `rh/prive/.permissions`
+- **THEN** the push is refused with `unauthorized` on both `rh/.permissions` and `rh/prive/.permissions`
 
 #### Scenario: repository admin who modifies a group
 - **WHEN** etienne adds `julien` to `members` of `.org/groups/rh.yaml` and pushes
 - **THEN** the push is accepted
+
+#### Scenario: repository admin self-demotion in C1 blocks C2 `.org/` edit
+- **WHEN** antoine pushes `C1` removing himself from root `.permissions` (while keeping `etienne: admin`) and `C2` modifying `.org/identities.yaml`
+- **THEN** the push is refused with `unauthorized` on `.org/identities.yaml` and nothing is written upstream
 
 ### Requirement: Single refusal for unauthorized writes
 Any unauthorized write MUST be refused with the code `unauthorized` and the explanation `write not allowed on this path`, identical whatever the role held (`none`, `read`, `write`), whether the path exists or not, and whatever the file (ordinary, `.permissions`, `.org/`). It MUST NOT be silently ignored. This code and this message say neither the role nor whether the path exists (limit: requirement "Hidden name guessable by whoever writes in the folder").
@@ -292,7 +334,7 @@ The paths modified by the same commit MUST have the same readers in the sense of
 - **THEN** the push is refused with the code `different-readers`, since in the state produced by this commit `rh/enquetes/` has the readers (false, {antoine, carole, etienne})
 
 ### Requirement: Different-readers reason without leak
-The `different-readers` reason MUST only be returned for a push without any `unauthorized` refusal (requirement "A single reason per path"): each modified path is then a path that the person can write, and therefore read, at the base commit. The line SHALL cite the first modified path of the commit in byte order, and it alone. Otherwise, mixing a free path and a hidden path would give an answer different from that of a mix of two free paths.
+The `different-readers` reason MUST only be returned for a push without any `unauthorized` refusal (requirement "A single reason per path"): each modified path is then a path that the person can write, and therefore read, under the push's effective permissions. The line SHALL cite the first modified path of the commit in byte order, and it alone. Otherwise, mixing a free path and a hidden path would give an answer different from that of a mix of two free paths.
 
 #### Scenario: hidden path or free path mixed with a writable path
 - **GIVEN** bob reads `rh/` without writing it, writes `dev/` and does not see `rh/direction/`

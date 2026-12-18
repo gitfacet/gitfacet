@@ -61,10 +61,17 @@ The CLI SHALL store, for the exact origin of the gateway, the identity token, th
 ### Requirement: git configuration for the gateway only
 Unless `--skip-git-config`, the CLI SHALL add to the global `git` configuration, for the gateway's origin only, an empty `helper =` line (which discards inherited helpers, such as the system keychain) followed by `helper = !'<path to gfct>' auth git-credential`.
 
+Unless `--skip-git-config`, the CLI SHALL also atomically write an owner-only (`0600`, inside `<config_dir>/git` mode `0700`) per-origin managed gitconfig file (`<sanitized-origin>-<16-hex-sha256>.gitconfig`) containing `pull.rebase = true` and `rebase.autoStash = true`, and register it idempotently in global `git` configuration under `includeIf.hasconfig:remote.*.url:<origin>/**.path`. Those settings MUST apply only to repositories with a remote under `<origin>/` and MUST NOT affect repositories hosted on other origins.
+
 #### Scenario: clone after sign-in
 - **GIVEN** alice has run `gfct auth login --url https://git.acme.test`
 - **WHEN** she runs `git clone https://git.acme.test/acme/company-brain.git`
 - **THEN** `git` obtains the token through `gfct` without asking her anything, and the clone succeeds with her permissions
+
+#### Scenario: domain-scoped pull.rebase and rebase.autoStash
+- **GIVEN** alice has run `gfct auth login --url https://git.acme.test`
+- **WHEN** she checks `git config --get pull.rebase` and `git config --get rebase.autoStash` in a repository whose remote is `https://git.acme.test/acme/company-brain.git`, and in another repository whose remote is `https://github.com/acme/company-brain.git`
+- **THEN** both settings evaluate to `true` in the `git.acme.test` repository and remain unset in the `github.com` repository
 
 ### Requirement: Credential helper
 `gfct auth git-credential get` SHALL return the identity token only if the protocol, host and port requested by `git` are exactly those of a stored gateway. If the token expires in less than 2 minutes, the CLI SHALL renew it with the refresh token; without a valid refresh token, it MUST return nothing and invite the user to run `gfct auth login` again. `erase` SHALL erase the identity token only if it is the one `git` reports as refused; `git` only calls it after a 401, never after a 503 (`identite` capability).
@@ -80,7 +87,7 @@ Unless `--skip-git-config`, the CLI SHALL add to the global `git` configuration,
 - **THEN** `git` fails without calling `erase` and the token stays stored
 
 ### Requirement: Sign-out and current identity
-`gfct auth logout --url <gateway>` SHALL remove the active profile for the normalized origin (or a named profile with `--profile`), and unset that origin's global git credential helper once no profiles remain for it. `--url <gateway> --all` SHALL remove every profile and unset the helper for that origin. `--all` alone SHALL remove every stored session and helper. `--skip-git-config` SHALL leave git configuration unchanged. Logout SHALL be idempotent.
+`gfct auth logout --url <gateway>` SHALL remove the active profile for the normalized origin (or a named profile with `--profile`), and once no profiles remain for that origin SHALL unset `credential.<origin>.helper`, unset `includeIf.hasconfig:remote.*.url:<origin>/**.path`, and remove the managed `<config_dir>/git/<sanitized-origin>-<16-hex-sha256>.gitconfig` file if present. `--url <gateway> --all` SHALL remove every profile and clean up git configuration for that origin. `--all` alone SHALL remove every stored session and clean up git configuration for every removed origin. `--skip-git-config` SHALL leave both global git configuration and managed `.gitconfig` files unchanged. Logout SHALL be idempotent.
 
 `gfct auth whoami` SHALL display every stored gateway, or the selected normalized origin with `--url`, including sanitized identity, issuer, OAuth client, token status, UTC RFC-3339 expiry, relative time, and refresh-token presence. `--json` SHALL emit the same information under a `hosts` array. Empty stores SHALL succeed with a clean message or `{"hosts":[]}`. Raw ID tokens, refresh tokens, and client secrets MUST never be emitted.
 
@@ -112,6 +119,6 @@ Each gateway origin stores an `active` profile name and a `profiles` map in `hos
 
 `auth whoami` and `auth status` report every profile, its active flag, identity, issuer, client ID, token state, UTC expiry, relative expiry, and refresh-token presence. Token and client-secret values are never printed.
 
-`auth logout` accepts `--url`, `--profile`, or `--all`. Removing an active profile promotes a remaining profile. Git credential configuration is removed only when the final profile for an origin is removed, unless `--skip-git-config` is supplied. `--all` removes all profiles and all matching credential helpers.
+`auth logout` accepts `--url`, `--profile`, or `--all`. Removing an active profile promotes a remaining profile. Git configuration (both `credential.<origin>.helper` and the domain-scoped `includeIf` entry plus its managed `.gitconfig` file) is removed only when the final profile for an origin is removed, unless `--skip-git-config` is supplied. `--all` removes all profiles and cleans up git configuration for every removed origin.
 
 The credential helper honors a trimmed, non-empty `GF_PROFILE` value and uses only that profile. Unknown values fail closed. Without `GF_PROFILE`, it uses the active profile. Refresh and erase mutate only the selected profile.

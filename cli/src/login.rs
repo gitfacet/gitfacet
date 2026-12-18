@@ -8,7 +8,8 @@
 //! 2. OIDC discovery on the issuer, browser sign-in, callback on
 //!    `http://127.0.0.1:<port>/callback`, code exchange with the PKCE verifier.
 //! 3. ID token (and refresh token) stored for this gateway only;
-//!    git configured to call `gfct auth git-credential` for this address only.
+//!    git configured to call `gfct auth git-credential` and apply domain-scoped
+//!    `pull.rebase` / `rebase.autoStash` for this address only.
 //!
 //! Guardrails: no HTTP redirects followed, https required outside loopback,
 //! issuer endpoints tied to its origin, first login to a gateway confirmed,
@@ -16,6 +17,7 @@
 
 use std::io::{IsTerminal, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -633,7 +635,7 @@ fn run_device_flow(
         logged_in_message(origin, &name, claims.email.as_deref())
     );
     if !args.skip_git_config {
-        eprintln!("✓ git uses gfct for {} credentials", sanitize(origin));
+        print_git_configured(origin);
     }
     Ok(())
 }
@@ -902,7 +904,7 @@ pub fn run(args: LoginArgs) -> Result<()> {
         logged_in_message(&origin, &name, claims.email.as_deref())
     );
     if !args.skip_git_config {
-        eprintln!("✓ git uses gfct for {} credentials", sanitize(&origin));
+        print_git_configured(&origin);
     }
     Ok(())
 }
@@ -1064,8 +1066,39 @@ fn respond(stream: &mut TcpStream, status: u16, msg: &str) {
     let _ = stream.flush();
 }
 
+/// Global git config key scoping a managed gitconfig file to repositories under `origin`.
+pub(crate) fn include_if_key(origin: &str) -> String {
+    format!("includeIf.hasconfig:remote.*.url:{origin}/**.path")
+}
+
+/// Prints the confirmation lines after [`configure_git`] succeeds.
+pub fn print_git_configured(origin: &str) {
+    let origin = sanitize(origin);
+    eprintln!("✓ git uses gfct for {origin} credentials");
+    eprintln!("✓ git enables pull.rebase and rebase.autoStash for {origin} repositories");
+}
+
+fn git_config_path(path: &Path) -> Result<String> {
+    let raw = path
+        .to_str()
+        .with_context(|| format!("non-UTF-8 git config path: {}", path.display()))?;
+    if cfg!(windows) {
+        Ok(raw.replace('\\', "/"))
+    } else {
+        Ok(raw.to_string())
+    }
+}
+
+fn managed_gitconfig_contents(origin: &str) -> String {
+    let safe_origin = origin.replace(['\r', '\n'], "");
+    format!(
+        "# Managed by gfct for {safe_origin}\n[pull]\n\trebase = true\n[rebase]\n\tautoStash = true\n"
+    )
+}
+
 /// Like `gh auth setup-git`: for this address only, clears inherited helpers then registers
-/// `gfct`. The token is never written into git configuration.
+/// `gfct`, and installs a domain-scoped gitconfig enabling `pull.rebase` and `rebase.autoStash`
+/// for repositories under `origin`. Tokens are never written into git configuration.
 pub fn configure_git(origin: &str) -> Result<()> {
     let exe = std::env::current_exe().context("gfct executable path not found")?;
     let exe = exe.to_string_lossy();
@@ -1073,6 +1106,21 @@ pub fn configure_git(origin: &str) -> Result<()> {
     let key = format!("credential.{origin}.helper");
     git(&["config", "--global", "--replace-all", &key, ""])?;
     git(&["config", "--global", "--add", &key, &helper])?;
+
+    let config_dir = store::config_dir()?;
+    store::ensure_dir(&config_dir)?;
+    let managed_path = store::origin_gitconfig_path(origin)?;
+    store::write_atomic(&managed_path, managed_gitconfig_contents(origin).as_bytes())?;
+
+    let include_key = include_if_key(origin);
+    let include_path = git_config_path(&managed_path)?;
+    git(&[
+        "config",
+        "--global",
+        "--replace-all",
+        &include_key,
+        &include_path,
+    ])?;
     Ok(())
 }
 
@@ -1420,5 +1468,158 @@ mod tests {
         .unwrap_err();
         server.join().unwrap();
         assert!(format!("{err:#}").contains("verification_uri"));
+    }
+
+    fn init_repo_with_origin(path: &Path, remote_url: &str) {
+        std::fs::create_dir_all(path).unwrap();
+        let status = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = Command::new("git")
+            .args(["remote", "add", "origin", remote_url])
+            .current_dir(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    fn git_config_get(repo: &Path, key: &str) -> Option<String> {
+        let out = Command::new("git")
+            .args(["config", "--get", key])
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        if out.status.success() {
+            Some(String::from_utf8(out.stdout).unwrap().trim().to_string())
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn configure_git_scopes_pull_rebase_and_autostash_to_origin_and_is_idempotent() {
+        let _lock = crate::store::tests::env_lock();
+        let root = crate::store::tests::temp_config_dir("configure-git");
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = root.join("config");
+        let _cfg = crate::store::tests::set_config_dir(&dir);
+        let global_gitconfig = root.join("global.gitconfig");
+        let _git_global =
+            crate::store::tests::EnvGuard::set("GIT_CONFIG_GLOBAL", &global_gitconfig);
+        let _git_nosys = crate::store::tests::EnvGuard::set("GIT_CONFIG_NOSYSTEM", "1");
+
+        let origin = "https://git.acme.test";
+        configure_git(origin).unwrap();
+
+        let managed = store::origin_gitconfig_path(origin).unwrap();
+        assert!(managed.starts_with(dir.join("git")));
+        assert!(managed.is_file());
+        let contents = std::fs::read_to_string(&managed).unwrap();
+        assert_eq!(
+            contents,
+            "# Managed by gfct for https://git.acme.test\n[pull]\n\trebase = true\n[rebase]\n\tautoStash = true\n"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let cfg_dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            let git_dir_mode = std::fs::metadata(dir.join("git"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = std::fs::metadata(&managed).unwrap().permissions().mode() & 0o777;
+            assert_eq!(cfg_dir_mode, 0o700);
+            assert_eq!(git_dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        let include_key = include_if_key(origin);
+        assert_eq!(
+            include_key,
+            "includeIf.hasconfig:remote.*.url:https://git.acme.test/**.path"
+        );
+        let entries = Command::new("git")
+            .args(["config", "--global", "--get-all", &include_key])
+            .output()
+            .unwrap();
+        assert!(entries.status.success());
+        let lines: Vec<_> = String::from_utf8(entries.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines, vec![git_config_path(&managed).unwrap()]);
+
+        let cred_entries = Command::new("git")
+            .args([
+                "config",
+                "--global",
+                "--get-all",
+                "credential.https://git.acme.test.helper",
+            ])
+            .output()
+            .unwrap();
+        assert!(cred_entries.status.success());
+        let cred_lines: Vec<_> = String::from_utf8(cred_entries.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(cred_lines.len(), 2);
+        assert_eq!(cred_lines[0], "");
+        assert!(cred_lines[1].ends_with(" auth git-credential"));
+
+        // Matching origin repository inherits pull.rebase = true and rebase.autoStash = true.
+        let matching_repo = root.join("repo-acme");
+        init_repo_with_origin(&matching_repo, "https://git.acme.test/acme/brain.git");
+        assert_eq!(
+            git_config_get(&matching_repo, "pull.rebase").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            git_config_get(&matching_repo, "rebase.autoStash").as_deref(),
+            Some("true")
+        );
+
+        // Other origins (GitHub and prefix-spoofed domains) are untouched.
+        let github_repo = root.join("repo-github");
+        init_repo_with_origin(&github_repo, "https://github.com/acme/brain.git");
+        assert_eq!(git_config_get(&github_repo, "pull.rebase"), None);
+        assert_eq!(git_config_get(&github_repo, "rebase.autoStash"), None);
+
+        let evil_repo = root.join("repo-evil");
+        init_repo_with_origin(&evil_repo, "https://git.acme.test.evil.test/acme/brain.git");
+        assert_eq!(git_config_get(&evil_repo, "pull.rebase"), None);
+        assert_eq!(git_config_get(&evil_repo, "rebase.autoStash"), None);
+
+        // Re-running configure_git is idempotent (exactly one includeIf entry, no temp leftovers).
+        configure_git(origin).unwrap();
+        let entries_after = Command::new("git")
+            .args(["config", "--global", "--get-all", &include_key])
+            .output()
+            .unwrap();
+        assert!(entries_after.status.success());
+        let lines_after: Vec<_> = String::from_utf8(entries_after.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines_after.len(), 1);
+        assert_eq!(lines_after[0], git_config_path(&managed).unwrap());
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.join("git"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
