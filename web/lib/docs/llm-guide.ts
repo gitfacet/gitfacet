@@ -157,7 +157,7 @@ Standard Git clones and pushes go through the \`gfct\` CLI (OAuth for people, cl
   - \`merge\`: linearize with \`git pull --rebase\` (never \`git pull --no-rebase\`).
   - \`branch\`: push only to \`main\`.
   - \`format\`: fix invalid \`.permissions\`/\`.org/*.yaml\`, reserved/ambiguous filename, or disallowed symlink/submodule, amend the offending commit, and push again.
-  - \`file-too-large\` (> 100 MiB; Git LFS unsupported) / \`push-too-large\` (> 2 GiB): remove oversized files from every unpushed commit or push in smaller batches.
+  - \`file-too-large\` (> 100 MiB; Git LFS unsupported) / \`push-too-large\` (> 256 MiB): remove oversized files from every unpushed commit or push in smaller batches.
   - \`rate-limit\` (HTTP \`429\`): wait ~60 s and push fewer batches.
   - \`empty-commit\`: drop empty commits via \`git rebase origin/main\`.
   - \`VIEW_DIFFERS\` warning: push **succeeded**, but your view SHA changed — run \`git pull --rebase\` before your next push.

@@ -280,7 +280,7 @@ git config rebase.autoStash true`}</Pre>
                   <tr>
                     <td className="px-3 py-2"><Code>file-too-large</Code> / <Code>push-too-large</Code></td>
                     <td className="px-3 py-2">
-                      File over 100 MiB in any pushed commit (Git LFS is not supported) or pack over 2 GiB.
+                      File over 100 MiB in any pushed commit (Git LFS is not supported) or pack over 256 MiB.
                     </td>
                     <td className="px-3 py-2">Remove the oversized file from every unpushed commit, or push in smaller batches.</td>
                   </tr>
