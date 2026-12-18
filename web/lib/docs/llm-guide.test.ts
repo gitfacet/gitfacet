@@ -19,3 +19,28 @@ test("LLM guide does not advise self-hosting or name internal components", () =>
   assert.doesNotMatch(LLM_GUIDE, /docker/i);
   assert.doesNotMatch(LLM_GUIDE, /josh/i);
 });
+
+test("LLM guide covers domain-scoped git config, shallow workflow, moves, rewrites, troubleshooting, and Agent Skill", () => {
+  assert.match(LLM_GUIDE, /pull\.rebase/);
+  assert.match(LLM_GUIDE, /rebase\.autoStash/);
+  assert.match(LLM_GUIDE, /hasconfig:remote\.\*\.url/);
+  assert.match(LLM_GUIDE, /--depth=1/);
+  assert.match(LLM_GUIDE, /git pull --rebase/);
+  assert.match(LLM_GUIDE, /--fork-point/);
+  assert.match(LLM_GUIDE, /git reflog expire --expire=now --all/);
+  assert.match(LLM_GUIDE, /npx skills add https:\/\/gitfacet\.com/);
+  assert.match(LLM_GUIDE, /https:\/\/gitfacet\.com\/skill\.md/);
+  for (const code of [
+    "unauthorized",
+    "different-readers",
+    "fast-forward",
+    "merge",
+    "format",
+    "file-too-large",
+    "rate-limit",
+    "empty-commit",
+    "VIEW_DIFFERS",
+  ]) {
+    assert.ok(LLM_GUIDE.includes(code), `expected LLM_GUIDE to mention ${code}`);
+  }
+});
