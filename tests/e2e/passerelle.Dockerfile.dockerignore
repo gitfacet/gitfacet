@@ -1,0 +1,14 @@
+# Build context of passerelle.Dockerfile: server/ (compose.yaml, scripts/local-env).
+# Host build output stays out: it is large, and any host `cargo` run would otherwise change the
+# context and rebuild the gateway image.
+target
+# Potential secrets, as in the root .dockerignore (SEC-28): local environment files, keys,
+# CLI tokens. This also drops the OIDC test keys under modules/, which a release build does not
+# read (dist/Dockerfile leaves them out too).
+*.local.env
+**/*.local.env
+**/.env
+**/.env.*
+!**/.env.example
+**/*.pem
+**/hosts.json

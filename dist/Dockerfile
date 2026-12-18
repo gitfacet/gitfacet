@@ -69,12 +69,16 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharin
 
 FROM alpine:${ALPINE_TAG}@${ALPINE_DIGEST}
 
-COPY --from=build --chmod=0755 /out/git-acl-gateway /usr/local/bin/git-acl-gateway
-COPY --chmod=0755 dist/entrypoint.sh /usr/local/bin/entrypoint.sh
+# Packages and the git user come before the binary, so a gateway change reuses this layer instead
+# of downloading the packages again. The `apk upgrade` after the copies still brings every package
+# to its latest version at each new binary, as before, and the setuid/setgid sweep runs after it.
 RUN apk upgrade --no-cache \
  && apk add --no-cache git tini ca-certificates wget \
  && addgroup -g 2001 git \
- && adduser -D -u 2001 -G git -h /home/git git \
+ && adduser -D -u 2001 -G git -h /home/git git
+COPY --from=build --chmod=0755 /out/git-acl-gateway /usr/local/bin/git-acl-gateway
+COPY --chmod=0755 dist/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN apk upgrade --no-cache \
  && find / -xdev -type f -perm /6000 -exec chmod a-s {} + \
  && install -d -o 2001 -g 2001 -m 0700 /cache /tmp/git-acl
 
