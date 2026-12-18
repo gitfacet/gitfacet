@@ -1,0 +1,49 @@
+{
+  "$schema": "https://turborepo.com/schema.v2.json",
+  "ui": "stream",
+  "envMode": "strict",
+  "globalDependencies": [
+    "scripts/cargo-worktree.sh",
+    "scripts/test-rust-worktree.sh",
+    "tests/ci/turbo-rust.json",
+    "package.json",
+    "package-lock.json",
+    "rust-toolchain*",
+    ".cargo/config*",
+    "server/Cargo.toml",
+    "server/Cargo.lock",
+    "server/crates/*/Cargo.toml",
+    "server/modules/*/Cargo.toml"
+  ],
+  "globalEnv": [
+    "GITFACET_TEST_RUSTC",
+    "CARGO_BUILD_RUSTC",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_TARGET",
+    "CARGO_BUILD_RUSTFLAGS",
+    "CARGO_TARGET_*_RUSTFLAGS",
+    "CARGO_TARGET_*_RUNNER",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_PROFILE_*",
+    "RUSTFLAGS",
+    "RUSTC",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER"
+  ],
+  "globalPassThroughEnv": ["CARGO_*", "RUSTUP_*", "SCCACHE_*"],
+  "tasks": {
+    "acl-unit": {
+      "inputs": ["server/crates/acl/src/**", "server/crates/acl/build.rs"],
+      "outputs": []
+    },
+    "acl-integration": {
+      "inputs": ["server/crates/acl/src/**", "server/crates/acl/build.rs", "server/crates/acl/tests/**"],
+      "outputs": []
+    },
+    "gitacl-core": {
+      "inputs": ["server/crates/core/**", "server/crates/acl/src/**"],
+      "cache": false
+    }
+  }
+}

@@ -64,6 +64,8 @@
       "inputs": [
         "server/**",
         "cli/**",
+        "!server/README.md",
+        "!cli/README.md",
         "tests/e2e/**",
         "tests/phase0/**",
         "deny.toml",
@@ -104,6 +106,8 @@
       "inputs": [
         "server/**",
         "cli/**",
+        "!server/README.md",
+        "!cli/README.md",
         "tests/e2e/**",
         "tests/phase0/**",
         "deny.toml",
@@ -665,6 +669,8 @@
         "infra/**",
         ".trivyignore.yaml",
         "scripts/ai-review/**",
+        "scripts/cargo-worktree.sh",
+        "scripts/test-rust-worktree.sh",
         "!**/target/**",
         "!**/node_modules/**",
         "!**/.work/**",

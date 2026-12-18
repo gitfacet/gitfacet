@@ -91,3 +91,32 @@ npx turbo run $(bash tests/ci/tasks.sh list) --concurrency=20 --log-order=groupe
 
 To force every task, add `--force`. To inspect resource use, add `--profile` and read the generated
 `.turbo/runs/*.json` files and `.ci-out` measurements.
+
+### Focused Rust tests in trusted worktrees
+
+Run these commands at the repository root with Node, npm, Git and Rust installed.
+
+```sh
+npm ci --ignore-scripts    # once per worktree
+npm run test:rust
+npm run test:rust -- --force    # rerun all three tasks and refresh the local results
+```
+
+The [local graph](../tests/ci/turbo-rust.json) runs ACL unit tests, ACL integration tests and
+Core tests serially. A fixture edit invalidates only ACL integration results. ACL sources, Cargo
+manifests, the lockfile, compiler version and Rust flags affect both ACL tasks. Core exercises Git
+and operating-system processes, so it always runs. CI still checks the full server workspace with
+default features and with `telemetry`, plus the CLI. Edits to `server/README.md` or `cli/README.md`
+alone no longer invalidate those two CI tasks.
+
+Only trusted worktrees of the same clone should share results. Turbo stores successful ACL logs in
+`$(git rev-parse --git-common-dir)/gitfacet-rust-tests`. Each run removes Turbo entries there
+older than 14 days by modification time. Use `--force` after changing external Cargo configuration.
+Cargo build files and executables always stay in the current worktree's `server/target`.
+
+With optional sccache 0.21 or later, the Cargo adapter normalizes the checkout prefix in compiler
+keys and Rust diagnostics. It preserves checkout-specific paths read through `env!` for manifests
+and targets so tests open their own fixtures. Custom Rust flags, another wrapper or an explicit
+`SCCACHE_BASEDIRS` setting skip automatic normalization. The default local compiler cache size
+is 8 GiB when the adapter starts sccache. Existing servers retain their settings. This limit
+excludes Turbo logs and each worktree's build files.
