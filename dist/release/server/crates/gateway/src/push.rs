@@ -487,9 +487,6 @@ where
                 refusals.push(invalid_branch_ref(&c.name, s.tenant.default_branch()));
             }
         }
-        if request.shallow && refusals.is_empty() {
-            refusals.push(Refusal::new(branch_ref.clone(), Code::FastForward));
-        }
         if !refusals.is_empty() {
             tracing::info!(
                 user_id = %log_id(user),
@@ -499,6 +496,7 @@ where
             return outcome.respond(&refusals);
         }
         let command = request.commands[0].clone();
+        let shallow_oids = request.shallow_oids;
         if !is_main_only_update(&command, s.tenant.default_branch()) {
             return outcome.respond(&[main_only_refusal(&command.name, s.tenant.default_branch())]);
         }
@@ -521,7 +519,7 @@ where
         let Some(every) = keepalive else {
             // No keepalive (not negotiated, or disabled): the response is built at the end.
             return app
-                .process(s, user, identity, &command, work, &pack)
+                .process(s, user, identity, &command, &shallow_oids, work, &pack)
                 .await
                 .response(&outcome);
         };
@@ -539,7 +537,8 @@ where
                 // Held until the result is known, as when the handler built the whole response.
                 let _permit = permit;
                 let s = session;
-                app.process(&s, &who, &caller, &command, work, &pack).await
+                app.process(&s, &who, &caller, &command, &shallow_oids, work, &pack)
+                    .await
             }),
         );
         tokio::select! {
@@ -554,21 +553,29 @@ where
     /// Validation and write ([`App::run_push`]), timed as `push.run`, with its log line; the
     /// result as a [`Finished`], rendered by the caller as a whole response or after keepalive
     /// packets.
+    #[allow(clippy::too_many_arguments)]
     async fn process(
         &self,
         s: &RepoSession,
         user: &str,
         identity: &AuthenticatedIdentity,
         command: &pktline::RefCommand,
+        shallow_oids: &[String],
         work: Work,
         pack: &PackFile,
     ) -> Finished {
         self.record_push(&s.cache_key());
         let pushed = telemetry::timed(
             Phase::PushRun,
-            CatchPanic(Box::pin(
-                self.run_push(s, user, identity, command, work, pack),
-            )),
+            CatchPanic(Box::pin(self.run_push(
+                s,
+                user,
+                identity,
+                command,
+                shallow_oids,
+                work,
+                pack,
+            ))),
             |r| match r {
                 Ok(Ok(Verdict::Accepted { .. })) => PhaseOutcome::Ok,
                 Ok(Ok(Verdict::Refused(_))) => PhaseOutcome::Refused,
@@ -674,12 +681,14 @@ where
         Ok(false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_push(
         &self,
         s: &RepoSession,
         user: &str,
         identity: &AuthenticatedIdentity,
         cmd: &pktline::RefCommand,
+        shallow_oids: &[String],
         work: Work,
         pack: &PackFile,
     ) -> Result<Verdict> {
@@ -740,6 +749,9 @@ where
         let head = match snapshot.heads.get(target_branch) {
             Some(head) => head.clone(),
             None if cmd.old == ZERO_ID && !cmd.is_delete() => {
+                if !shallow_oids.is_empty() {
+                    return refuse(Code::FastForward);
+                }
                 return app
                     .run_branch_creation(s, user, identity, cmd, work, pack, snapshot)
                     .await;
@@ -754,6 +766,9 @@ where
             }
         };
         if cmd.is_delete() {
+            if !shallow_oids.is_empty() {
+                return refuse(Code::FastForward);
+            }
             return app
                 .run_branch_deletion(s, user, identity, cmd, head, snapshot)
                 .await;
@@ -828,6 +843,9 @@ where
             Ok(crate::proxy::BranchState::Empty | crate::proxy::BranchState::Hidden) => None,
             Err(r) => return Ok(Verdict::Http(r)),
         };
+        if !shallow_oids.is_empty() && base.is_none() {
+            return refuse(Code::FastForward);
+        }
         if let Some(v) = &base {
             let facets = app
                 .gw
@@ -887,7 +905,10 @@ where
             None => false,
         };
         if rewrite {
-            if target_branch == s.tenant.default_branch() || !acl.is_admin(&branch_user) {
+            if !shallow_oids.is_empty()
+                || target_branch == s.tenant.default_branch()
+                || !acl.is_admin(&branch_user)
+            {
                 return refuse(Code::FastForward);
             }
             // A rewrite is replayed onto upstream commits, which only a view of the whole tree
@@ -998,6 +1019,7 @@ where
         }
         let listing = work.run(&list).await?;
         let mut commits: Vec<(String, Option<String>)> = Vec::new();
+        let mut ungrounded_root = false;
         for (i, line) in listing.lines().enumerate() {
             let mut ids = line.split(' ');
             let id = ids.next().context("empty rev-list")?.to_string();
@@ -1005,12 +1027,29 @@ where
             match parents.len() {
                 1 => commits.push((id, Some(parents[0].to_string()))),
                 0 if replay_base.is_none() && i == 0 => commits.push((id, None)),
+                0 => ungrounded_root = true,
                 _ => return refuse(Code::Merge),
             }
+        }
+        if ungrounded_root {
+            return refuse(if !shallow_oids.is_empty() {
+                Code::FastForward
+            } else {
+                Code::Merge
+            });
         }
         if commits.is_empty() && !rewrite {
             // Nothing new: client already advertises the view.
             return refuse(Code::FastForward);
+        }
+        if !shallow_oids.is_empty() {
+            let Some(base_oid) = base.as_deref() else {
+                return refuse(Code::FastForward);
+            };
+            if rewrite || !validate_shallow_linear_chain(base_oid, &cmd.new, &commits, shallow_oids)
+            {
+                return refuse(Code::FastForward);
+            }
         }
 
         // 8. Changes, all-or-nothing validation.
@@ -2985,6 +3024,36 @@ fn is_main_only_update(command: &pktline::RefCommand, default_branch: &str) -> b
     command_branch(&command.name) == Some(default_branch)
         && command.old != ZERO_ID
         && !command.is_delete()
+}
+
+/// Validates strict fast-forward invariants for a push carrying `shallow <oid>` lines:
+/// - `commits` is non-empty;
+/// - `commits[0]` has exact single parent `base`, each `commits[i]` has exact single parent
+///   `commits[i - 1]`, and `commits.last()` equals `new_tip`;
+/// - no pushed commit OID in `(base, new_tip]` appears in `shallow_oids` (unrelated historical
+///   shallow OIDs such as `base` or stale pre-rewrite entries are allowed).
+fn validate_shallow_linear_chain(
+    base: &str,
+    new_tip: &str,
+    commits: &[(String, Option<String>)],
+    shallow_oids: &[String],
+) -> bool {
+    if commits.is_empty() {
+        return false;
+    }
+    let shallow_set: std::collections::HashSet<&str> =
+        shallow_oids.iter().map(String::as_str).collect();
+    let mut expected_parent = base;
+    for (id, parent) in commits {
+        if parent.as_deref() != Some(expected_parent) {
+            return false;
+        }
+        if shallow_set.contains(id.as_str()) {
+            return false;
+        }
+        expected_parent = id.as_str();
+    }
+    expected_parent == new_tip
 }
 
 enum Verdict {
@@ -5909,5 +5978,89 @@ Done\n";
             assert!(!is_main_only_update(&command, "main"));
             assert_eq!(main_only_refusal(&command.name, "main").code, Code::Branch);
         }
+    }
+
+    #[test]
+    fn shallow_linear_chain_validation_enforces_grounding_and_excludes_pushed_shallow() {
+        let base = "1111111111111111111111111111111111111111";
+        let c1 = "2222222222222222222222222222222222222222";
+        let c2 = "3333333333333333333333333333333333333333";
+        let stale = "4444444444444444444444444444444444444444";
+
+        // Valid 1-commit and 2-commit chains grounded at base, even with base + stale OIDs in shallow_oids.
+        let one = vec![(c1.to_string(), Some(base.to_string()))];
+        let two = vec![
+            (c1.to_string(), Some(base.to_string())),
+            (c2.to_string(), Some(c1.to_string())),
+        ];
+        assert!(validate_shallow_linear_chain(
+            base,
+            c1,
+            &one,
+            &[base.to_string(), stale.to_string()]
+        ));
+        assert!(validate_shallow_linear_chain(
+            base,
+            c2,
+            &two,
+            &[base.to_string(), stale.to_string()]
+        ));
+
+        // Empty commit list rejected.
+        assert!(!validate_shallow_linear_chain(
+            base,
+            base,
+            &[],
+            &[base.to_string()]
+        ));
+
+        // Pushed commit appearing in shallow_oids rejected.
+        assert!(!validate_shallow_linear_chain(
+            base,
+            c1,
+            &one,
+            &[c1.to_string()]
+        ));
+        assert!(!validate_shallow_linear_chain(
+            base,
+            c2,
+            &two,
+            &[base.to_string(), c1.to_string()]
+        ));
+        assert!(!validate_shallow_linear_chain(
+            base,
+            c2,
+            &two,
+            &[base.to_string(), c2.to_string()]
+        ));
+
+        // Ungrounded parent, missing parent, broken chain, or mismatched tip rejected.
+        assert!(!validate_shallow_linear_chain(
+            base,
+            c1,
+            &[(c1.to_string(), None)],
+            &[base.to_string()]
+        ));
+        assert!(!validate_shallow_linear_chain(
+            base,
+            c1,
+            &[(c1.to_string(), Some(stale.to_string()))],
+            &[base.to_string()]
+        ));
+        assert!(!validate_shallow_linear_chain(
+            base,
+            c2,
+            &[
+                (c1.to_string(), Some(base.to_string())),
+                (c2.to_string(), Some(base.to_string())),
+            ],
+            &[base.to_string()]
+        ));
+        assert!(!validate_shallow_linear_chain(
+            base,
+            stale,
+            &two,
+            &[base.to_string()]
+        ));
     }
 }
