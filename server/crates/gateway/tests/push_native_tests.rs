@@ -200,6 +200,38 @@ fn commit_files(dir: &Path, files: &[(&str, Option<&str>)], message: &str) -> St
     git(dir, &["rev-parse", "HEAD"])
 }
 
+fn write_incompressible(path: &Path, size: usize, seed: u64) {
+    let mut state = seed;
+    let mut bytes = vec![0_u8; size];
+    for byte in &mut bytes {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *byte = state as u8;
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn commit_staged(dir: &Path, message: &str) -> String {
+    git(dir, &["add", "--all"]);
+    git(
+        dir,
+        &[
+            "-c",
+            "user.name=Test User",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            message,
+        ],
+    );
+    git(dir, &["rev-parse", "HEAD"])
+}
+
 fn gateway_config(root: &Path, upstream_url: &str) -> GatewayConfig {
     let state = root.join("state");
     let cache = root.join("cache");
@@ -339,13 +371,31 @@ async fn start_gateway(
     FacetEngine,
 ) {
     let cfg = gateway_config(root, upstream_url);
+    start_gateway_with_config(cfg).await
+}
+
+async fn start_gateway_with_config(
+    cfg: GatewayConfig,
+) -> (
+    SocketAddr,
+    Arc<
+        App<
+            SingleTestTenant,
+            TestIdentity,
+            gitfacet_engine::policy_store::NativePolicyStore,
+            FacetEngine,
+        >,
+    >,
+    FacetEngine,
+) {
     cfg.prepare_state_dir().unwrap();
+    let upstream_url = cfg.upstream_url.clone();
     let facets = FacetEngine::new(EngineConfig {
         cache_root: cfg.cache_dir.clone(),
         ..Default::default()
     });
     let policy = facets
-        .policy_store(Some(upstream_url.to_string()), SyncOptions::default())
+        .policy_store(Some(upstream_url), SyncOptions::default())
         .with_max_branches(cfg.max_branches);
     let app = Arc::new(App::new(Gateway {
         cfg: cfg.clone(),
@@ -419,6 +469,48 @@ fn seed_fixture_upstream(root: &Path) -> (PathBuf, PathBuf, String, String) {
     let bare_head = git(&bare, &["rev-parse", "refs/heads/main"]);
     let _ = c1;
     (seed, bare, c2, bare_head)
+}
+
+fn seed_narrowing_fixture_upstream(root: &Path) -> (PathBuf, PathBuf) {
+    let seed = root.join("narrowing-seed");
+    let bare = root.join("narrowing-upstream.git");
+    std::fs::create_dir_all(&seed).unwrap();
+    git(root, &["init", "-q", "-b", "main", seed.to_str().unwrap()]);
+    commit_files(
+        &seed,
+        &[
+            (
+                ".org/users.yaml",
+                Some(
+                    "version: 2\nusers:\n  admin:\n    admin: true\n    email: admin@example.test\n  alice:\n    email: alice@example.test\n  bob:\n    email: bob@example.test\n",
+                ),
+            ),
+            (".permissions", Some("version: 2\ngrants:\n  \"admin\": admin\n")),
+            (
+                "public/.permissions",
+                Some("version: 2\ninherit: false\ngrants:\n  \"admin\": admin\n  \"alice\": write\n  \"bob\": write\n"),
+            ),
+            (
+                "secret/.permissions",
+                Some("version: 2\ninherit: false\ngrants:\n  \"admin\": admin\n  \"bob\": write\n"),
+            ),
+            ("public/shared.txt", Some("shared original\n")),
+            ("public/note.txt", Some("note original\n")),
+            ("secret/flag.txt", Some("secret original\n")),
+        ],
+        "narrowing fixture",
+    );
+    git(
+        root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            seed.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    (seed, bare)
 }
 
 fn basic_auth(user: &str, password: &str) -> String {
@@ -1258,6 +1350,241 @@ async fn shallow_clone_single_and_two_commit_fast_forward_pushes_succeed() {
     assert_eq!(
         std::fs::read_to_string(fresh_after_two.join("public/step2.txt")).unwrap(),
         "step 2\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shallow_push_size_limits_refuse_oversized_files_and_pushes() {
+    let root = TempDir::new("shallow-size-limits");
+    let (_seed, bare, _, _) = seed_fixture_upstream(root.path());
+    let upstream_addr = start_upstream_http(bare.clone()).await;
+    let upstream_url = format!("http://{upstream_addr}");
+    let mut cfg = gateway_config(root.path(), &upstream_url);
+    cfg.max_file_bytes = 64 * 1024;
+    cfg.max_push_bytes = 256 * 1024;
+    let (gw_addr, _app, _facets) = start_gateway_with_config(cfg).await;
+    let alice_url = format!("http://alice:pw@{gw_addr}/org/repo.git");
+    let alice = root.path().join("alice-shallow");
+    git(
+        root.path(),
+        &[
+            "clone",
+            "-q",
+            "--depth=1",
+            "-b",
+            "main",
+            &alice_url,
+            alice.to_str().unwrap(),
+        ],
+    );
+    assert!(alice.join(".git/shallow").exists());
+
+    let before_file = git(&bare, &["rev-parse", "refs/heads/main"]);
+    write_incompressible(&alice.join("public/big.bin"), 96 * 1024, 1);
+    commit_staged(&alice, "file too large");
+    let file_push = git_cmd(&alice, &["push", "origin", "HEAD:refs/heads/main"]);
+    let file_stderr = String::from_utf8_lossy(&file_push.stderr);
+    assert!(
+        !file_push.status.success(),
+        "file-too-large push must fail: {file_stderr}"
+    );
+    assert!(
+        file_stderr.contains("public/big.bin") && file_stderr.contains("file-too-large"),
+        "expected public/big.bin: file-too-large, got: {file_stderr}"
+    );
+    assert_eq!(git(&bare, &["rev-parse", "refs/heads/main"]), before_file);
+
+    git(&alice, &["reset", "--hard", "origin/main"]);
+    write_incompressible(&alice.join("secret/big.bin"), 96 * 1024, 2);
+    commit_staged(&alice, "hidden oversized file");
+    let hidden_push = git_cmd(&alice, &["push", "origin", "HEAD:refs/heads/main"]);
+    let hidden_stderr = String::from_utf8_lossy(&hidden_push.stderr);
+    assert!(
+        !hidden_push.status.success(),
+        "hidden push must fail: {hidden_stderr}"
+    );
+    assert!(
+        hidden_stderr.contains("secret/big.bin") && hidden_stderr.contains("unauthorized"),
+        "expected secret/big.bin: unauthorized, got: {hidden_stderr}"
+    );
+    assert!(
+        !hidden_stderr.contains("file-too-large"),
+        "hidden path must not leak its size classification: {hidden_stderr}"
+    );
+    assert_eq!(git(&bare, &["rev-parse", "refs/heads/main"]), before_file);
+
+    git(&alice, &["reset", "--hard", "origin/main"]);
+    for (index, size) in (0..6).map(|index| (index, 50 * 1024)) {
+        write_incompressible(
+            &alice.join(format!("public/chunk-{index}.bin")),
+            size,
+            100 + index as u64,
+        );
+    }
+    commit_staged(&alice, "push too large");
+    let push = git_cmd(&alice, &["push", "origin", "HEAD:refs/heads/main"]);
+    let push_stderr = String::from_utf8_lossy(&push.stderr);
+    assert!(
+        !push.status.success(),
+        "push-too-large must fail: {push_stderr}"
+    );
+    assert!(
+        push_stderr.contains("push-too-large"),
+        "expected push-too-large refusal, got: {push_stderr}"
+    );
+    assert_eq!(git(&bare, &["rev-parse", "refs/heads/main"]), before_file);
+
+    git(&alice, &["reset", "--hard", "origin/main"]);
+    commit_files(
+        &alice,
+        &[("public/ok.txt", Some("small valid file\n"))],
+        "valid shallow push",
+    );
+    git(&alice, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    assert_eq!(
+        git(&bare, &["show", "refs/heads/main:public/ok.txt"]),
+        "small valid file"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shallow_narrowing_move_rewrites_history_and_allows_rebased_push() {
+    let root = TempDir::new("shallow-narrowing-move");
+    let (_seed, bare) = seed_narrowing_fixture_upstream(root.path());
+    let upstream_addr = start_upstream_http(bare.clone()).await;
+    let upstream_url = format!("http://{upstream_addr}");
+    let (gw_addr, _app, _facets) = start_gateway(root.path(), &upstream_url).await;
+    let alice_url = format!("http://alice:pw@{gw_addr}/org/repo.git");
+    let admin_url = format!("http://admin:pw@{gw_addr}/org/repo.git");
+
+    let alice = root.path().join("alice-shallow");
+    git(
+        root.path(),
+        &[
+            "clone",
+            "-q",
+            "--depth=1",
+            "-b",
+            "main",
+            &alice_url,
+            alice.to_str().unwrap(),
+        ],
+    );
+    assert!(alice.join(".git/shallow").exists());
+    assert!(alice.join("public/shared.txt").exists());
+    assert!(alice.join("public/note.txt").exists());
+    assert!(!alice.join("secret").exists());
+
+    commit_files(
+        &alice,
+        &[("public/note.txt", Some("alice's rebased note\n"))],
+        "alice local note edit",
+    );
+
+    let admin = root.path().join("admin-full");
+    git(
+        root.path(),
+        &[
+            "clone",
+            "-q",
+            "-b",
+            "main",
+            &admin_url,
+            admin.to_str().unwrap(),
+        ],
+    );
+    assert!(admin.join("secret/flag.txt").exists());
+    git(&admin, &["mv", "public/shared.txt", "secret/shared.txt"]);
+    commit_staged(&admin, "narrow shared file");
+    git(&admin, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+
+    let stale_push = git_cmd(&alice, &["push", "origin", "HEAD:refs/heads/main"]);
+    let stale_stderr = String::from_utf8_lossy(&stale_push.stderr);
+    assert!(
+        !stale_push.status.success(),
+        "stale push must fail: {stale_stderr}"
+    );
+    assert!(
+        stale_stderr.contains("fast-forward") || stale_stderr.contains("fetch first"),
+        "expected fast-forward refusal, got: {stale_stderr}"
+    );
+
+    let pull = git_cmd(&alice, &["pull", "--rebase", "--depth=1"]);
+    let pull_stderr = String::from_utf8_lossy(&pull.stderr);
+    assert!(
+        pull.status.success(),
+        "shallow pull --rebase must succeed: {pull_stderr}"
+    );
+    assert!(!alice.join("public/shared.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(alice.join("public/note.txt")).unwrap(),
+        "alice's rebased note\n"
+    );
+    let alice_stat = git(&alice, &["log", "--all", "--stat", "--oneline"]);
+    assert!(
+        !alice_stat.contains("public/shared.txt"),
+        "rewritten history must omit public/shared.txt: {alice_stat}"
+    );
+    let alice_names = git(&alice, &["log", "--all", "--name-only", "--format="]);
+    assert!(
+        !alice_names.lines().any(|line| line == "public/shared.txt"),
+        "rewritten history must omit public/shared.txt: {alice_names}"
+    );
+
+    git(&alice, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+
+    let admin_fresh = root.path().join("admin-fresh");
+    git(
+        root.path(),
+        &[
+            "clone",
+            "-q",
+            "-b",
+            "main",
+            &admin_url,
+            admin_fresh.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        std::fs::read_to_string(admin_fresh.join("secret/shared.txt")).unwrap(),
+        "shared original\n"
+    );
+    assert!(!admin_fresh.join("public/shared.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(admin_fresh.join("public/note.txt")).unwrap(),
+        "alice's rebased note\n"
+    );
+
+    let alice_fresh = root.path().join("alice-fresh");
+    git(
+        root.path(),
+        &[
+            "clone",
+            "-q",
+            "-b",
+            "main",
+            &alice_url,
+            alice_fresh.to_str().unwrap(),
+        ],
+    );
+    assert!(!alice_fresh.join("secret").exists());
+    assert!(!alice_fresh.join("public/shared.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(alice_fresh.join("public/note.txt")).unwrap(),
+        "alice's rebased note\n"
+    );
+    let alice_fresh_names = git(&alice_fresh, &["log", "--all", "--name-only", "--format="]);
+    assert!(
+        !alice_fresh_names
+            .lines()
+            .any(|line| line.starts_with("secret/")),
+        "alice history must omit secret paths: {alice_fresh_names}"
+    );
+    assert!(
+        !alice_fresh_names
+            .lines()
+            .any(|line| line == "public/shared.txt"),
+        "alice history must omit public/shared.txt: {alice_fresh_names}"
     );
 }
 
