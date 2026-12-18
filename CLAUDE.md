@@ -32,4 +32,5 @@ for the leak that broke this rule.
 
 - On APFS/reflink filesystems, prefer copy-on-write worktrees (for example via an external helper such as `@ovrsea/agent-skills`'s `cow-worktree.py --skip-lfs` when installed, or native CoW worktree tooling) so unchanged tracked files share physical blocks.
 - Never share `CARGO_TARGET_DIR` across worktrees. Cargo stable can reuse stale binaries across worktrees. Use optional `sccache`, capped at 8 GiB, together with this repository's lean `[profile.dev]` (inherited by `test`) and `[profile.{dev,test}.package."*"]` settings.
+- For focused ACL and Core tests in trusted worktrees, run `npm ci --ignore-scripts` once at the root, then `npm run test:rust`. See [local cache behavior](docs/ci.md#focused-rust-tests-in-trusted-worktrees).
 - `tests/e2e/lib/work_marker.sh` writes `tests/e2e/.work/.storage-generated` (`version=1`) across E2E suites using `tests/e2e/.work/` as an opt-in marker for external/host-level worktree cleanup tools (e.g., `@ovrsea/agent-skills`'s Docker-guarded purge). Inside this repository, run `tests/e2e/run.sh down` to tear down containers and clean `.work/`.

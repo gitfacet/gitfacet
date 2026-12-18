@@ -7,3 +7,11 @@
 # already upgrade to 1.37.0-r23 via `apk upgrade --no-cache`. Remove once aarch64 ships r22+.
 # Review date: 2026-12-31.
 CVE-2026-38754 exp:2026-12-31
+
+# 2026-12-18: CVE-2026-124747 (busybox, busybox-binsh, ssl_client; fixed in 1.37.0-r24). The
+# CI runner builds arm64, and the Alpine 3.22 aarch64 mirror still serves 1.37.0-r21, while
+# x86_64 already serves 1.37.0-r24, which `apk upgrade --no-cache` installs. The pinned
+# alpine:3.22 digest is still the newest upstream one, so there is no digest to bump.
+# Remove once aarch64 ships 1.37.0-r24+.
+# Review date: 2027-01-01.
+CVE-2026-124747 exp:2027-01-01
