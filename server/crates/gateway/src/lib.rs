@@ -1,6 +1,7 @@
 //! `gitacl_gateway`: Git Smart HTTP gateway backed by native materialized facets.
 
 pub mod config;
+pub mod facet_sync;
 pub mod limits;
 pub mod pktline;
 pub mod proxy;
@@ -37,7 +38,7 @@ pub struct Gateway<T, I, P, F> {
     pub http: reqwest::Client,
     /// Optional OpenTelemetry export ([`Telemetry::from_env`]); disabled by default.
     pub telemetry: Telemetry,
-    /// Secret shared with the web control plane for internal cache purge requests.
+    /// Secret shared with the web control plane for signed internal requests.
     pub internal_api_secret: Option<Secret>,
 }
 
@@ -70,7 +71,15 @@ where
             "/internal/cache-purge",
             axum::routing::post(
                 |State(app): State<Arc<App<T, I, P, F>>>, req: Request<Body>| async move {
-                    app.internal_purge(req).await
+                    app.internal_request(req).await
+                },
+            ),
+        )
+        .route(
+            "/internal/facet-push",
+            axum::routing::post(
+                |State(app): State<Arc<App<T, I, P, F>>>, req: Request<Body>| async move {
+                    app.internal_request(req).await
                 },
             ),
         )

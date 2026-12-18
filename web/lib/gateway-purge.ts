@@ -21,9 +21,19 @@ export function signedGatewayPurgeRequest(
   timestamp = Math.floor(Date.now() / 1000),
   nonce = randomBytes(16).toString("hex"),
 ): GatewayPurgeRequest {
+  return signedGatewayRequest("/internal/cache-purge", operation, secret, timestamp, nonce);
+}
+
+export function signedGatewayRequest(
+  path: "/internal/cache-purge" | "/internal/facet-push",
+  operation: object,
+  secret: string,
+  timestamp = Math.floor(Date.now() / 1000),
+  nonce = randomBytes(16).toString("hex"),
+): GatewayPurgeRequest {
   const body = JSON.stringify(operation);
   const bodyHash = createHash("sha256").update(body).digest("hex");
-  const canonical = `POST\n/internal/cache-purge\n${timestamp}\n${nonce}\n${bodyHash}`;
+  const canonical = `POST\n${path}\n${timestamp}\n${nonce}\n${bodyHash}`;
   const signature = createHmac("sha256", secret).update(canonical).digest("hex");
   return {
     body,

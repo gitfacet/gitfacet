@@ -39,6 +39,7 @@ gitacl-identity-oidc = { path = "../../modules/identity-oidc", version = "0.1.0"
 gitacl-upstream-github = { path = "../../modules/upstream-github", version = "0.1.0", optional = true }
 gitacl-upstream-local-git = { path = "../../modules/upstream-local-git", version = "0.1.0", optional = true }
 anyhow = "1"
+tempfile = "3"
 axum = "0.8"
 base64 = "0.23"
 flate2 = "1"

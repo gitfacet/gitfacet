@@ -580,13 +580,16 @@ where
         }
     }
 
-    /// Authenticate and execute the web control plane's internal cache purge protocol.
-    pub(crate) async fn internal_purge(&self, request: Request<Body>) -> Response<Body> {
+    /// Authenticate both internal operations before decoding or using their payloads.
+    pub(crate) async fn internal_request(&self, request: Request<Body>) -> Response<Body> {
         let Some(secret) = self.gw.internal_api_secret.as_ref() else {
             return text(StatusCode::NOT_FOUND, NOT_FOUND);
         };
         if request.method() != Method::POST
-            || request.uri().path() != "/internal/cache-purge"
+            || !matches!(
+                request.uri().path(),
+                "/internal/cache-purge" | "/internal/facet-push"
+            )
             || request.uri().query().is_some()
         {
             return text(StatusCode::NOT_FOUND, NOT_FOUND);
@@ -637,13 +640,14 @@ where
         if timestamp.abs_diff(now) > 60 {
             return text(StatusCode::UNAUTHORIZED, "git-acl: unauthorized");
         }
+        let path = request.uri().path().to_owned();
         let body = match axum::body::to_bytes(request.into_body(), 4 * 1024).await {
             Ok(body) => body,
             Err(_) => return text(StatusCode::BAD_REQUEST, "git-acl: request too large"),
         };
         let body_hash = digest::digest(&digest::SHA256, &body);
         let canonical = format!(
-            "POST\n/internal/cache-purge\n{timestamp}\n{nonce}\n{}",
+            "POST\n{path}\n{timestamp}\n{nonce}\n{}",
             hex_encode(body_hash.as_ref())
         );
         let key = hmac::Key::new(hmac::HMAC_SHA256, secret.expose().as_bytes());
@@ -669,6 +673,9 @@ where
                 return text(StatusCode::CONFLICT, "git-acl: replayed request");
             }
             replays.insert(nonce, now);
+        }
+        if path == "/internal/facet-push" {
+            return self.internal_facet_push(&body).await;
         }
         let value: serde_json::Value = match serde_json::from_slice(&body) {
             Ok(value) => value,

@@ -408,7 +408,7 @@ async fn start_gateway_with_config(
         facets: facets.clone(),
         http: http_client(&cfg).unwrap(),
         telemetry: Telemetry::disabled(),
-        internal_api_secret: None,
+        internal_api_secret: Some(gitacl_core::Secret::new(SYNC_SECRET)),
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1953,4 +1953,241 @@ async fn shallow_push_forged_pushed_commit_shallow_and_non_ff_orphan_refused_fas
         "shallow orphan non-FF push must be refused fast-forward, got: {text:?}"
     );
     assert_eq!(git(&bare, &["rev-parse", "refs/heads/main"]), bare_before);
+}
+
+const SYNC_SECRET: &str = "test-internal-key-for-signed-facet-sync";
+
+fn signed_sync(
+    addr: SocketAddr,
+    value: &serde_json::Value,
+    nonce: &str,
+    path: &str,
+) -> reqwest::RequestBuilder {
+    use ring::{digest, hmac};
+    let body = value.to_string();
+    let timestamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let hash = hex(digest::digest(&digest::SHA256, body.as_bytes()).as_ref());
+    let canonical = format!("POST\n{path}\n{timestamp}\n{nonce}\n{hash}");
+    let key = hmac::Key::new(hmac::HMAC_SHA256, SYNC_SECRET.as_bytes());
+    let signature = hex(hmac::sign(&key, canonical.as_bytes()).as_ref());
+    reqwest::Client::new()
+        .post(format!("http://{addr}/internal/facet-push"))
+        .header("content-type", "application/json")
+        .header("x-gitfacet-timestamp", timestamp)
+        .header("x-gitfacet-nonce", nonce)
+        .header("x-gitfacet-signature", format!("sha256={signature}"))
+        .body(body)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn facet_sync_isolated_machine_projection_and_fast_forward() {
+    use gitacl_core::{Secret, Sha256};
+    use gitacl_gateway::facet_sync::{
+        export_facet_to_isolated_bare, plan_sync_action, push_isolated_facet, Limits, SyncAction,
+    };
+    let root = TempDir::new("facet-sync");
+    let (seed, bare, _, _) = seed_fixture_upstream(root.path());
+    commit_files(&seed, &[
+        (".org/users.yaml", None),
+        (".org/identities.yaml", Some("version: 3\nidentities:\n  admin: {sub: user_a}\n  alice: {sub: user_b}\n  bob: {sub: user_c}\n  agent-ci: {type: service, sub: mch_ci}\n")),
+        ("public/.permissions", Some("version: 2\ngrants:\n  agent-ci: read\n")),
+    ], "bind machine");
+    let hidden = commit_files(
+        &seed,
+        &[("secret/flag.txt", Some("hidden only"))],
+        "private change",
+    );
+    let blob = git(&seed, &["rev-parse", "HEAD:secret/flag.txt"]);
+    git(&seed, &["push", bare.to_str().unwrap(), "main"]);
+    let upstream = start_upstream_http(bare.clone()).await;
+    let (addr, _, engine) = start_gateway(root.path(), &format!("http://{upstream}")).await;
+    let inspect = serde_json::json!({"operation":"inspect","repo":"org/repo","tenant_id":"default",
+        "issuer":"https://auth.example","machine_id":"mch_ci","service_account_name":"agent-ci"});
+    let path = "/internal/facet-push";
+    let nonce = "shared-nonce-123456";
+    let denied = signed_sync(addr, &inspect, nonce, "/internal/cache-purge")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    let response = signed_sync(addr, &inspect, nonce, path)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let first = response.json::<serde_json::Value>().await.unwrap();
+    let snapshot = &first["snapshot"];
+    assert_eq!(snapshot["main_head"], hidden);
+    assert_eq!(
+        signed_sync(addr, &inspect, nonce, path)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let mut wrong = inspect.clone();
+    wrong["machine_id"] = "mch_other".into();
+    assert_eq!(
+        signed_sync(addr, &wrong, "unknown-machine-1234", path)
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap(),
+        serde_json::json!({"revoked":true})
+    );
+    let hash = Sha256::from_hex(snapshot["filter_hash"].as_str().unwrap()).unwrap();
+    let tip = Oid::from_hex(snapshot["facet_tip"].as_str().unwrap()).unwrap();
+    let key = TenantContext {
+        id: "default".into(),
+        repo: "org/repo".into(),
+        branch: "main".into(),
+    }
+    .cache_key();
+    let facets = engine.facets_repo_path(&key).await.unwrap();
+    assert!(facets.join("objects/info/alternates").exists());
+    assert!(!git(&facets, &["for-each-ref", "refs/facets-meta"]).is_empty());
+    assert!(git_cmd(&facets, &["cat-file", "-e", &hidden])
+        .status
+        .success());
+    let export = export_facet_to_isolated_bare(&facets, &hash, "main", tip, Limits::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        git(export.path(), &["show", "main:public/readme.txt"]),
+        "public v2"
+    );
+    assert_eq!(
+        git(export.path(), &["for-each-ref", "--format=%(refname)"]),
+        "refs/heads/main"
+    );
+    assert!(!export.path().join("objects/info/alternates").exists());
+    let objects = git(export.path(), &["rev-list", "--all", "--objects"]);
+    assert!(objects.contains(&tip.to_hex()));
+    assert!(!objects.contains("secret/"));
+    for id in [&hidden, &blob] {
+        assert!(!objects.contains(id));
+        assert!(!git_cmd(export.path(), &["cat-file", "-e", id])
+            .status
+            .success());
+    }
+    for (limits, reason) in [
+        (
+            Limits {
+                pack_bytes: 12,
+                ..Limits::default()
+            },
+            "pack exceeds",
+        ),
+        (
+            Limits {
+                objects: 1,
+                ..Limits::default()
+            },
+            "object count",
+        ),
+        (
+            Limits {
+                blob_bytes: 1,
+                ..Limits::default()
+            },
+            "blob exceeds",
+        ),
+    ] {
+        let err = export_facet_to_isolated_bare(&facets, &hash, "main", tip, limits)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+    let token = Secret::new("FAKE_BEARER_SECRET");
+    let failure = push_isolated_facet(
+        &export,
+        &format!("file://{}/{}", root.path().display(), token.expose()),
+        &token,
+    )
+    .await
+    .unwrap_err();
+    assert!(!format!("{failure:?}").contains(token.expose()));
+    let failure = push_isolated_facet(&export, "https://127.0.0.1:0/repo.git", &token)
+        .await
+        .unwrap_err();
+    assert!(!format!("{failure:?}").contains(token.expose()));
+    let remote = root.path().join("remote.git");
+    git(root.path(), &["init", "--bare", remote.to_str().unwrap()]);
+    let url = format!("file://{}", remote.display());
+    push_isolated_facet(&export, &url, &token).await.unwrap();
+    assert_eq!(git(&remote, &["rev-parse", "main"]), tip.to_hex());
+
+    commit_files(
+        &seed,
+        &[("public/readme.txt", Some("public v3"))],
+        "visible advance",
+    );
+    git(&seed, &["push", bare.to_str().unwrap(), "main"]);
+    let mut next = inspect.clone();
+    next["previous_filter_hash"] = hash.to_hex().into();
+    next["previous_tip"] = tip.to_hex().into();
+    let second = signed_sync(addr, &next, "next-advance-123456", path)
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(second["action"], "push");
+    assert_eq!(second["snapshot"]["filter_hash"], hash.to_hex());
+    let new_tip = Oid::from_hex(second["snapshot"]["facet_tip"].as_str().unwrap()).unwrap();
+    assert_ne!(new_tip, tip);
+    let updated = export_facet_to_isolated_bare(&facets, &hash, "main", new_tip, Limits::default())
+        .await
+        .unwrap();
+    push_isolated_facet(&updated, &url, &token).await.unwrap();
+    assert_eq!(
+        git(&remote, &["show", "main:public/readme.txt"]),
+        "public v3"
+    );
+    assert!(push_isolated_facet(&export, &url, &token).await.is_err());
+    assert!(!git_cmd(&remote, &["cat-file", "-e", &blob])
+        .status
+        .success());
+    assert_eq!(
+        plan_sync_action(Some("a"), "a", Some("t"), "t"),
+        SyncAction::NoOp
+    );
+    assert_eq!(
+        plan_sync_action(Some("a"), "b", Some("t"), "t"),
+        SyncAction::RotateRepo
+    );
+    commit_files(
+        &seed,
+        &[(
+            "secret/.permissions",
+            Some("version: 2\ngrants:\n  agent-ci: read\n"),
+        )],
+        "expand machine rights",
+    );
+    git(&seed, &["push", bare.to_str().unwrap(), "main"]);
+    let third = signed_sync(addr, &next, "changed-acl-123456", path)
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(third["action"], "rotate");
+    let mut stale = inspect;
+    stale["operation"] = "push".into();
+    stale["snapshot"] = snapshot.clone();
+    assert_eq!(
+        signed_sync(addr, &stale, "stale-request-12345", path)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
 }
