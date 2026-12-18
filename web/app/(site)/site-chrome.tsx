@@ -9,7 +9,7 @@ export const BLUEPRINT_URL = GITHUB_REPO_URL;
 export const CLOUD_ANSWERS_URL = BLUEPRINT_URL + "/blob/main/gitfacet-cloud.md";
 
 const STAR_CACHE_TTL_MS = 60 * 60 * 1000;
-let starCache: { stars: number; fetchedAt: number } | null = null;
+let starCache: { stars: number | null; fetchedAt: number } | null = null;
 let starInflight: Promise<number | null> | null = null;
 
 function refreshStarCount(): Promise<number | null> {
@@ -21,13 +21,20 @@ function refreshStarCount(): Promise<number | null> {
           cache: "no-store",
           signal: AbortSignal.timeout(1500),
         });
-        if (!res.ok) return starCache?.stars ?? null;
+        if (!res.ok) {
+          starCache = { stars: starCache?.stars ?? null, fetchedAt: Date.now() };
+          return starCache.stars;
+        }
         const { stargazers_count } = (await res.json()) as { stargazers_count?: unknown };
-        if (typeof stargazers_count !== "number") return starCache?.stars ?? null;
+        if (typeof stargazers_count !== "number") {
+          starCache = { stars: starCache?.stars ?? null, fetchedAt: Date.now() };
+          return starCache.stars;
+        }
         starCache = { stars: stargazers_count, fetchedAt: Date.now() };
         return stargazers_count;
       } catch {
-        return starCache?.stars ?? null;
+        starCache = { stars: starCache?.stars ?? null, fetchedAt: Date.now() };
+        return starCache.stars;
       } finally {
         starInflight = null;
       }
