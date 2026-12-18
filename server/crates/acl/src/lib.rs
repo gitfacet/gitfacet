@@ -9,6 +9,7 @@ mod parse;
 mod periods;
 pub mod push_policy;
 mod resolve;
+pub mod validate;
 
 pub use compile::{check as check_filter_path, CompileError, ACL_FILTER, ALL};
 pub use directory::{Claimed, DirectoryError, Person};
@@ -23,3 +24,4 @@ pub use parse::{
 };
 pub use periods::{Move, PeriodError, RightsHistory, RightsState, View, MAX_FILTER_LEN};
 pub use resolve::{base_name, parent_dir};
+pub use validate::{validate_tree, TreeFile, ValidateOptions, ValidationIssue, ValidationReport};

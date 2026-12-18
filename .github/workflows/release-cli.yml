@@ -148,6 +148,7 @@ jobs:
             test -n "$rust_tag" && test -n "$rust_digest"
             docker run --rm -i \
               -v "$PWD/cli:/src/cli:ro" \
+              -v "$PWD/server/crates/acl:/src/server/crates/acl:ro" \
               -v "$bin_dir:/out" \
               -e "OUT_UID=$(id -u)" \
               -e "OUT_GID=$(id -g)" \

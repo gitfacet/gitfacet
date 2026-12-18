@@ -20,6 +20,7 @@ name = "gfct"
 path = "src/main.rs"
 
 [dependencies]
+acl = { path = "../server/crates/acl", version = "0.1.0" }
 anyhow = "1"
 base64 = "0.23"
 clap = { version = "4", features = ["derive"] }

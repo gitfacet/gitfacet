@@ -29,6 +29,10 @@ gfct auth login --url https://git.acme.test
 git clone https://git.acme.test/acme/brain.git
 ```
 
+## `gfct validate [PATH]`
+
+Validate permission files before pushing. Use `--read-compat` for the gateway's backwards-compatible read format and `--json` for machine-readable output.
+
 ## `gfct auth login --url <gateway>`
 
 1. **Discovery (RFC 9728):** `GET <gateway>/.well-known/oauth-protected-resource` returns the OIDC issuer (`authorization_servers`) and the CLI OAuth client (`gitfacet_cli_client_id`, gateway env var `OIDC_CLI_CLIENT_ID`). If the gateway does not advertise them: pass `--issuer` and `--oidc-client-id`.
