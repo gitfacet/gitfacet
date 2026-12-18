@@ -52,3 +52,38 @@ Clients switch from the legacy BYO replica URL to the managed repository URL:
 /<workspace>/gh/<owner>/<repo>.git
 -> /<workspace>/<repo_slug>.git
 ```
+
+## Enable an outbound backup of main
+
+Migration alone never enables export. Confirm that the workspace owner authorizes **every reader
+of the original private GitHub repository** to see all files and history, including restricted
+paths, deleted files, `.org/`, and `.permissions`. Check GitHub access, organization policies,
+Actions and other integrations before enabling delivery. Keep writers off the destination.
+The backup copies Git objects reachable from `main`. Other refs, LFS object storage, submodule
+contents stored elsewhere, GitHub issues and the GitFacet database are outside its scope.
+
+Apply migration `0009_github_backups.sql` through the usual deployment. Keep the original GitHub
+App installation active with Contents write access to the private target. Finish migrating
+**all** repositories served by that installation first. Both repositories must use `main`.
+From `web/`, use the workspace slug, managed repo slug, installation ID, lowercase destination
+and original numeric repository ID. The first command checks database eligibility and rolls back.
+The second reserves the installation for backups and queues this pair. Repeat per approved pair.
+
+```sh
+node scripts/configure-github-backup.mjs acme docs 123 acme/docs 555
+node scripts/configure-github-backup.mjs acme docs 123 acme/docs 555 --apply
+```
+
+The production web worker verifies GitHub identity, owner and private visibility on each run.
+It checks again two minutes after success, with up to 30 seconds of idle polling delay plus
+queue and transfer time. Consecutive commits can travel together. The worker does not need
+a push webhook. It retries failures after ten minutes. A terminated worker releases its job by
+lease expiry after five minutes. No backup failure blocks the managed write.
+
+Check **Workspace Settings → GitHub backups** for the last verified time and any error. **Check
+again** schedules a retry, at most once per 30 seconds. On divergence, preserve both histories
+and investigate out of band. Never merge from the backup or force-reset it automatically.
+For missing access, verify the installation, branch protection, workflow permissions and
+destination visibility. Detaching the installation stops future copies for that installation.
+It deletes neither managed repositories nor files already exported to GitHub. Revoke GitHub
+access as well to interrupt an in-flight write.

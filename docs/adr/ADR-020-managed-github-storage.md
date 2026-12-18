@@ -95,11 +95,19 @@ identity private.
    private managed repository. Onboarding has exactly three steps, `Workspace`, `Team`, and `Done`.
    `Done` shows the stable clone URL and a “Start from an existing repository” section using
    `git remote set-url origin <clone-url>`, followed by pull and push. Optional customer BYO GitHub
-   moves to Workspace Settings as a Phase 2 backup origin. It is not required for the managed path.
+   moves to Workspace Settings as an optional outbound backup destination.
 
    > **Update (17 Dec 2026):** the “Start from an existing repository” recipe has been removed. A
    > workspace no longer starts from an existing repository: existing code arrives as commits added
    > on top of the history of the workspace's repository. `Done` shows only the commands to clone it.
+
+10. **One-way backups after migration.** The managed repository stays canonical. An operator can
+    bind its original private GitHub repository by numeric ID and reserve the installation for
+    backups. The worker pushes the full history of `main` asynchronously, with no user-level
+    projection. Readers of that GitHub repository can read every restricted file and its history.
+    Never serve from, import commits from, or overwrite divergent changes on that copy. See the
+    [migration runbook](../runbooks/migrate-byo-to-managed-storage.md) for opt-in and recovery.
+    Other installations serving legacy repositories are outside this conversion.
 
 ## Consequences
 

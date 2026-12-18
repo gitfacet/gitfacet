@@ -16,7 +16,7 @@ import { query, withTransaction, type Queryable } from "./db";
 type Row = Record<string, unknown>;
 
 const instCols = `installation_id, workspace_id, org_id, account_id, account_login, account_type,
-  repository_selection, html_url, status, last_synced_at, last_sync_error`;
+  repository_selection, html_url, status, backup_only, last_synced_at, last_sync_error`;
 const repoCols = `id, workspace_id, storage_provider, repo_slug, github_app_installation_id, github_repo, github_repo_id, storage_org, storage_installation_id, storage_repo_name, storage_repo_id, migrated_from_github_repo_id, provisioning_state, provisioning_error, default_branch, private, enabled`;
 
 const toInst = (r: Row): InstallationRow => ({
@@ -30,6 +30,7 @@ const toInst = (r: Row): InstallationRow => ({
     r.repository_selection as InstallationRow["repositorySelection"],
   htmlUrl: String(r.html_url),
   status: r.status as InstallationRow["status"],
+  backupOnly: Boolean(r.backup_only),
   lastSyncedAt: r.last_synced_at
     ? new Date(r.last_synced_at as string).toISOString()
     : null,
@@ -159,6 +160,7 @@ function makeStore(db: Queryable, inTx: boolean): Store {
     async getInstallationDetachImpact(id) {
       const rows = await q(
         `SELECT i.installation_id, i.account_login,
+                (SELECT count(*) FROM github_backups b WHERE b.installation_id = i.installation_id) AS backup_count,
                 r.id AS repo_id, r.github_repo, r.enabled,
                 s.machine_id, s.client_id,
                 c.id AS secret_id, c.name AS secret_name, c.created_at AS secret_created_at,
@@ -221,6 +223,7 @@ function makeStore(db: Queryable, inTx: boolean): Store {
       return {
         installationId: Number(first.installation_id),
         accountLogin: String(first.account_login),
+        backupCount: Number(first.backup_count),
         repos: [...repos.values()],
         serviceAccounts: [...serviceAccounts.values()],
       };
@@ -483,6 +486,14 @@ function makeStore(db: Queryable, inTx: boolean): Store {
       );
     },
     async upsertRepo(inst, repo, enabledIfNew) {
+      // A sync may have enumerated repositories before the operator converted
+      // this installation. Hold the lock through the enclosing sync transaction.
+      const [current] = await q(
+        `SELECT backup_only FROM github_installations
+          WHERE installation_id = $1 AND workspace_id = $2 AND status = 'active' FOR SHARE`,
+        [inst.installationId, inst.workspaceId],
+      );
+      if (!current || current.backup_only) return "conflict";
       const [migrated] = await q(
         `SELECT workspace_id FROM workspace_repos WHERE migrated_from_github_repo_id = $1`,
         [repo.githubRepoId],

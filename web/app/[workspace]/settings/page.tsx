@@ -1,7 +1,9 @@
+import { revalidatePath } from "next/cache";
+import { query } from "@/lib/server/db";
 import { headers } from "next/headers";
 import { notFound } from "next/navigation";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { buttonVariants } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { GeneralSettingsForm } from "@/components/settings/general-form";
 import { gatewayUrl } from "@/lib/server/env";
 import { store } from "@/lib/server/store";
@@ -18,7 +20,33 @@ export default async function GeneralSettingsPage({ params }: { params: Promise<
   const { workspace, orgRole } = access;
   const admin = orgRole === "org:admin";
   const host = process.env.APP_URL ? new URL(process.env.APP_URL).host : ((await headers()).get("host") ?? "");
-  const installations = (await store.listInstallations(workspace.id)).filter((installation) => installation.status !== "deleted");
+  const installations = admin ? (await store.listInstallations(workspace.id)).filter((installation) => installation.status !== "deleted") : [];
+  const backups = admin ? (await query<{
+    repo_id: string; repo_slug: string; target_repo: string; last_error: string | null;
+    last_success_at: Date | null; running: boolean; active: boolean; queued: boolean;
+  }>(`SELECT b.repo_id, r.repo_slug, b.target_repo, b.last_error, b.last_success_at,
+             coalesce(b.lease_until > now(), false) AS running,
+             b.next_run_at <= now() OR b.next_run_at <= b.last_checked_at + interval '30 seconds' AS queued,
+             i.status = 'active' AND i.backup_only AND i.account_login = split_part(b.target_repo, '/', 1)
+               AND r.enabled AND r.private AND r.provisioning_state = 'ready' AND r.default_branch = 'main'
+               AND r.migrated_from_github_repo_id = b.target_repo_id AS active
+        FROM github_backups b JOIN workspace_repos r ON r.id = b.repo_id
+        JOIN github_installations i ON i.installation_id = b.installation_id
+       WHERE b.workspace_id = $1 ORDER BY r.repo_slug`, [workspace.id])).rows : [];
+
+  async function retryBackup(form: FormData) {
+    "use server";
+    const caller = await workspaceAccess(slug);
+    if (caller.kind !== "active" || caller.orgRole !== "org:admin" || caller.workspace.id !== workspace.id) return;
+    await query(
+      `UPDATE github_backups
+          SET next_run_at = LEAST(next_run_at, GREATEST(now(), last_checked_at + interval '30 seconds'))
+        WHERE workspace_id = $1 AND repo_id::text = $2 AND (lease_until IS NULL OR lease_until <= now())
+          AND next_run_at > now()`,
+      [caller.workspace.id, String(form.get("repo") ?? "")],
+    );
+    revalidatePath(`/${slug}/settings`);
+  }
   const githubConfigured = [
     "GITHUB_APP_ID",
     "GITHUB_APP_SLUG",
@@ -44,10 +72,30 @@ export default async function GeneralSettingsPage({ params }: { params: Promise<
       {admin && (
         <Card>
           <CardHeader>
-            <CardTitle>GitHub integration (optional)</CardTitle>
-            <CardDescription>Connect an existing GitHub organization as an optional backup origin.</CardDescription>
+            <CardTitle>GitHub backups</CardTitle>
+            <CardDescription>
+              Each backup receives the complete history of main, including restricted files and permissions.
+              Everyone who can read the GitHub copy can see all of it. GitFacet never imports changes from the copy.
+            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3 text-sm">
+            {backups.length === 0 && <p>No automatic backups configured. Connecting an account alone does not start a copy.</p>}
+            {backups.map((backup) => (
+              <div key={backup.repo_id} className="space-y-2 border-b pb-3">
+                <p className="font-medium">{backup.repo_slug} → {backup.target_repo}</p>
+                <p role="status">{!backup.active ? "Paused. Check the repository and GitHub installation." :
+                  backup.running ? "Checking backup…" : backup.queued ? "Queued for backup" :
+                  backup.last_error === "diverged" ? "The backup has different commits. Review both histories before retrying." :
+                  backup.last_error === "identity" ? "Check the destination, owner, branch and private visibility." :
+                  backup.last_error ? "Backup failed. GitFacet will retry automatically." :
+                  backup.last_success_at ? "Backup verified" : "Waiting for the first check"}</p>
+                <p className="text-muted-foreground">Last successful check: {backup.last_success_at?.toUTCString() ?? "None yet"}</p>
+                <form action={retryBackup}>
+                  <Button type="submit" name="repo" value={backup.repo_id} size="sm" variant="outline"
+                    disabled={!backup.active || backup.running || backup.queued}>Check again</Button>
+                </form>
+              </div>
+            ))}
             {githubConfigured ? (
               <a href="/api/github/install" className={buttonVariants({ variant: "outline", size: "sm" })}>
                 Connect an existing GitHub organization

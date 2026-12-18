@@ -206,3 +206,12 @@ test("another workspace installation reporting a migrated BYO githubRepoId recor
   assert.equal(s.store.state.repos.length, 1);
   assert.match(s.store.state.installations.find((i) => i.installationId === 8)!.lastSyncError ?? "", /acme\/one/);
 });
+
+test("a backup-only installation never discovers origins, even when GitHub adds a repo", async () => {
+  const { store, deps, f } = await setup({ pages: [[repo(77, "acme/unrelated")]] });
+  store.state.installations[0].backupOnly = true;
+  assert.equal(await syncInstallation(7, deps), "synced");
+  assert.deepEqual(store.state.repos, []);
+  assert.equal(f.log.length, 1);
+  assert.equal(f.log[0].path, "/app/installations/7");
+});

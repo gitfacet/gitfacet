@@ -105,6 +105,9 @@ export function DetachInstallationDialog({ installationId, account, open, onClos
               <>
                 <div className="space-y-2 rounded-lg border bg-muted/30 px-3 py-3">
                   <p className="font-medium">Immediate effect</p>
+                  {!!impact.backupCount && (
+                    <p className="text-amber-700">This stops {impact.backupCount} automatic GitHub {impact.backupCount === 1 ? "backup" : "backups"}. Existing copies and GitFacet originals remain in place.</p>
+                  )}
                   <p className="text-muted-foreground">
                     GitFacet removes this installation, its repository registrations, service account bindings, and client secrets immediately. GitHub repository files and <code className="font-mono">.org/identities.yaml</code> are not modified. The GitHub App remains installed on GitHub until you uninstall it there.
                   </p>

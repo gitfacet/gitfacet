@@ -103,3 +103,13 @@ test("unknown installation -> 200 with no writes", async () => {
   assert.deepEqual(s.synced, []);
   assert.equal(s.store.state.installations.length, 1);
 });
+
+test("a backup target push never imports Git data or starts an installation sync", async () => {
+  const s = await setup();
+  s.store.state.installations[0].backupOnly = true;
+  const before = structuredClone(s.store.state.repos);
+  const event = delivery("push", { installation: { id: 7 }, ref: "refs/heads/main", after: "a".repeat(40) });
+  assert.equal(await handleWebhook(event, SECRET, s.deps), 200);
+  assert.deepEqual(s.synced, []);
+  assert.deepEqual(s.store.state.repos, before);
+});

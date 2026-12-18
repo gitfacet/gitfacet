@@ -250,7 +250,7 @@ export function createGitHubClient(cfg: GitHubConfig) {
     async createInstallationToken(
       appJwt: string,
       installationId: number,
-      body: { repositories?: string[]; permissions: Record<string, string> },
+      body: { repositories?: string[]; repository_ids?: number[]; permissions: Record<string, string> },
     ): Promise<{ token: string; expires_at: string }> {
       const res = await call(
         `${api}/app/installations/${installationId}/access_tokens`,
