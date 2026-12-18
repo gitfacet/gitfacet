@@ -1044,3 +1044,575 @@ async fn receive_advertise_enforces_push_rate_limit_with_429() {
         .unwrap();
     assert_eq!(bob_ok.status(), StatusCode::OK);
 }
+
+fn pack_revs(dir: &Path, revs_input: &str) -> Vec<u8> {
+    let mut pack_child = std::process::Command::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["pack-objects", "--revs", "--stdout", "-q"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        pack_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(revs_input.as_bytes())
+            .unwrap();
+    }
+    let pack_out = pack_child.wait_with_output().unwrap();
+    assert!(
+        pack_out.status.success(),
+        "pack-objects failed: {}",
+        String::from_utf8_lossy(&pack_out.stderr)
+    );
+    pack_out.stdout
+}
+
+async fn send_raw_receive_pack(
+    gw_addr: SocketAddr,
+    user: &str,
+    shallow_oids: &[&str],
+    old_oid: &str,
+    new_oid: &str,
+    pack: &[u8],
+) -> (StatusCode, String) {
+    let mut req_body = Vec::new();
+    for oid in shallow_oids {
+        pktline::push_data(&mut req_body, format!("shallow {oid}\n").as_bytes());
+    }
+    let cmd = format!("{old_oid} {new_oid} refs/heads/main\0report-status side-band-64k\n");
+    pktline::push_data(&mut req_body, cmd.as_bytes());
+    pktline::push_flush(&mut req_body);
+    req_body.extend_from_slice(pack);
+
+    let client = reqwest::Client::new();
+    let adv = client
+        .get(format!(
+            "http://{gw_addr}/org/repo.git/info/refs?service=git-receive-pack"
+        ))
+        .header(header::AUTHORIZATION, basic_auth(user, "pw"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(adv.status(), StatusCode::OK);
+
+    let resp = client
+        .post(format!("http://{gw_addr}/org/repo.git/git-receive-pack"))
+        .header(header::AUTHORIZATION, basic_auth(user, "pw"))
+        .header(
+            header::CONTENT_TYPE,
+            "application/x-git-receive-pack-request",
+        )
+        .body(req_body)
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.bytes().await.unwrap();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shallow_clone_single_and_two_commit_fast_forward_pushes_succeed() {
+    let root = TempDir::new("shallow-ff");
+    let (_seed, bare, _, _) = seed_fixture_upstream(root.path());
+    let upstream_addr = start_upstream_http(bare.clone()).await;
+    let upstream_url = format!("http://{upstream_addr}");
+    let (gw_addr, _app, _facets) = start_gateway(root.path(), &upstream_url).await;
+
+    let alice_url = format!("http://alice:pw@{gw_addr}/org/repo.git");
+
+    // 1. Real `git clone --depth=1` -> single-commit `git push` succeeds.
+    let shallow_one = root.path().join("alice-shallow-1");
+    git(
+        root.path(),
+        &[
+            "clone",
+            "-q",
+            "--depth=1",
+            "-b",
+            "main",
+            &alice_url,
+            shallow_one.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        shallow_one.join(".git/shallow").exists(),
+        "expected a real shallow clone"
+    );
+    commit_files(
+        &shallow_one,
+        &[("public/readme.txt", Some("shallow single v1\n"))],
+        "shallow single commit",
+    );
+    git(
+        &shallow_one,
+        &["push", "-q", "origin", "HEAD:refs/heads/main"],
+    );
+    assert_eq!(
+        git(&bare, &["show", "refs/heads/main:public/readme.txt"]),
+        "shallow single v1"
+    );
+    assert_eq!(
+        git(&bare, &["show", "refs/heads/main:secret/flag.txt"]),
+        "top secret v1"
+    );
+    assert_eq!(
+        git(
+            &bare,
+            &["show", "refs/heads/main:public/subsecret/inner.txt"]
+        ),
+        "nested secret v1"
+    );
+
+    let fresh_after_one = root.path().join("alice-fresh-1");
+    git(
+        root.path(),
+        &[
+            "clone",
+            "-q",
+            "-b",
+            "main",
+            &alice_url,
+            fresh_after_one.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        std::fs::read_to_string(fresh_after_one.join("public/readme.txt")).unwrap(),
+        "shallow single v1\n"
+    );
+
+    // 2. Real `git clone --depth=1` -> 2-commit `git push` succeeds.
+    let before_two = git(&bare, &["rev-parse", "refs/heads/main"]);
+    let shallow_two = root.path().join("alice-shallow-2");
+    git(
+        root.path(),
+        &[
+            "clone",
+            "-q",
+            "--depth=1",
+            "-b",
+            "main",
+            &alice_url,
+            shallow_two.to_str().unwrap(),
+        ],
+    );
+    assert!(shallow_two.join(".git/shallow").exists());
+    commit_files(
+        &shallow_two,
+        &[("public/step1.txt", Some("step 1\n"))],
+        "shallow commit 1",
+    );
+    commit_files(
+        &shallow_two,
+        &[("public/step2.txt", Some("step 2\n"))],
+        "shallow commit 2",
+    );
+    git(
+        &shallow_two,
+        &["push", "-q", "origin", "HEAD:refs/heads/main"],
+    );
+    assert_eq!(
+        git(
+            &bare,
+            &[
+                "rev-list",
+                "--count",
+                &format!("{before_two}..refs/heads/main")
+            ]
+        ),
+        "2"
+    );
+    assert_eq!(
+        git(&bare, &["show", "refs/heads/main:public/step1.txt"]),
+        "step 1"
+    );
+    assert_eq!(
+        git(&bare, &["show", "refs/heads/main:public/step2.txt"]),
+        "step 2"
+    );
+
+    let fresh_after_two = root.path().join("alice-fresh-2");
+    git(
+        root.path(),
+        &[
+            "clone",
+            "-q",
+            "-b",
+            "main",
+            &alice_url,
+            fresh_after_two.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        std::fs::read_to_string(fresh_after_two.join("public/step1.txt")).unwrap(),
+        "step 1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fresh_after_two.join("public/step2.txt")).unwrap(),
+        "step 2\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shallow_clone_two_commit_self_revocation_refused_unauthorized() {
+    let root = TempDir::new("shallow-self-revoke");
+    let (seed, bare, _, _) = seed_fixture_upstream(root.path());
+    // Give alice folder-admin rights on public/ so she can modify public/.permissions in C1.
+    commit_files(
+        &seed,
+        &[(
+            "public/.permissions",
+            Some("version: 2\ninherit: false\ngrants:\n  \"admin\": admin\n  \"alice\": admin\n"),
+        )],
+        "grant alice folder admin on public",
+    );
+    git(
+        &seed,
+        &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+    );
+
+    let upstream_addr = start_upstream_http(bare.clone()).await;
+    let upstream_url = format!("http://{upstream_addr}");
+    let (gw_addr, _app, _facets) = start_gateway(root.path(), &upstream_url).await;
+
+    let alice_url = format!("http://alice:pw@{gw_addr}/org/repo.git");
+    let alice_shallow = root.path().join("alice-shallow");
+    git(
+        root.path(),
+        &[
+            "clone",
+            "-q",
+            "--depth=1",
+            "-b",
+            "main",
+            &alice_url,
+            alice_shallow.to_str().unwrap(),
+        ],
+    );
+    assert!(alice_shallow.join(".git/shallow").exists());
+
+    let before = git(&bare, &["rev-parse", "refs/heads/main"]);
+    // C1: alice revokes her own admin/write permission on public/.
+    commit_files(
+        &alice_shallow,
+        &[(
+            "public/.permissions",
+            Some("version: 2\ninherit: false\ngrants:\n  \"admin\": admin\n"),
+        )],
+        "C1 self revoke",
+    );
+    // C2: alice attempts to write in public/ after revoking herself.
+    commit_files(
+        &alice_shallow,
+        &[("public/readme.txt", Some("unauthorized after revoke\n"))],
+        "C2 write after revoke",
+    );
+
+    let out = git_cmd(&alice_shallow, &["push", "origin", "HEAD:refs/heads/main"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "self-revocation followed by write must be refused; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("unauthorized") && stderr.contains("public/readme.txt"),
+        "expected unauthorized refusal for public/readme.txt, got: {stderr}"
+    );
+    assert_eq!(git(&bare, &["rev-parse", "refs/heads/main"]), before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shallow_clone_stale_and_non_ff_refused_then_rebase_with_stale_shallow_oid_succeeds() {
+    let root = TempDir::new("shallow-stale-rebase");
+    let (_seed, bare, _, _) = seed_fixture_upstream(root.path());
+    let upstream_addr = start_upstream_http(bare.clone()).await;
+    let upstream_url = format!("http://{upstream_addr}");
+    let (gw_addr, _app, _facets) = start_gateway(root.path(), &upstream_url).await;
+
+    let alice_url = format!("http://alice:pw@{gw_addr}/org/repo.git");
+    let admin_url = format!("http://admin:pw@{gw_addr}/org/repo.git");
+
+    // 1. Alice takes a shallow clone at V1.
+    let alice_shallow = root.path().join("alice-shallow");
+    git(
+        root.path(),
+        &[
+            "clone",
+            "-q",
+            "--depth=1",
+            "-b",
+            "main",
+            &alice_url,
+            alice_shallow.to_str().unwrap(),
+        ],
+    );
+    assert!(alice_shallow.join(".git/shallow").exists());
+    let v1 = git(&alice_shallow, &["rev-parse", "HEAD"]);
+
+    // 2. Admin advances upstream visibly so alice's view moves to V2.
+    let admin_work = root.path().join("admin-work");
+    git(
+        root.path(),
+        &[
+            "clone",
+            "-q",
+            "-b",
+            "main",
+            &admin_url,
+            admin_work.to_str().unwrap(),
+        ],
+    );
+    commit_files(
+        &admin_work,
+        &[("public/readme.txt", Some("upstream v3\n"))],
+        "admin advance",
+    );
+    git(
+        &admin_work,
+        &["push", "-q", "origin", "HEAD:refs/heads/main"],
+    );
+    let bare_after_admin = git(&bare, &["rev-parse", "refs/heads/main"]);
+
+    // 3. Alice commits on stale V1.
+    let stale_commit = commit_files(
+        &alice_shallow,
+        &[("public/alice-note.txt", Some("alice note\n"))],
+        "alice stale commit",
+    );
+
+    // 3a. Plain stale shallow push is rejected (fetch first).
+    let stale_push = git_cmd(&alice_shallow, &["push", "origin", "HEAD:refs/heads/main"]);
+    let stale_err = String::from_utf8_lossy(&stale_push.stderr);
+    assert!(
+        !stale_push.status.success(),
+        "stale shallow push must fail; stderr: {stale_err}"
+    );
+    assert!(
+        stale_err.contains("fetch first") || stale_err.contains("fast-forward"),
+        "expected fetch first / fast-forward refusal, got: {stale_err}"
+    );
+    assert_eq!(
+        git(&bare, &["rev-parse", "refs/heads/main"]),
+        bare_after_admin
+    );
+
+    // 3b. Stale raw pkt-line push with cmd.old == V1 and shallow V1 is refused fast-forward by gateway.
+    let stale_pack = pack_revs(&alice_shallow, &format!("{stale_commit}\n^{v1}\n"));
+    let (_status, raw_body) =
+        send_raw_receive_pack(gw_addr, "alice", &[&v1], &v1, &stale_commit, &stale_pack).await;
+    assert!(
+        raw_body.contains("fast-forward") && raw_body.contains("ng refs/heads/main fetch first"),
+        "expected fast-forward refusal on stale shallow pkt-line push, got: {raw_body:?}"
+    );
+    assert_eq!(
+        git(&bare, &["rev-parse", "refs/heads/main"]),
+        bare_after_admin
+    );
+
+    // 3c. Shallow non-FF / force push (`git push --force`) is refused fast-forward by gateway.
+    let force_push = git_cmd(
+        &alice_shallow,
+        &["push", "--force", "origin", "HEAD:refs/heads/main"],
+    );
+    let force_err = String::from_utf8_lossy(&force_push.stderr);
+    assert!(
+        !force_push.status.success(),
+        "shallow force push must be refused; stderr: {force_err}"
+    );
+    assert!(
+        force_err.contains("fast-forward") && force_err.contains("fetch first"),
+        "expected fast-forward refusal on shallow force push, got: {force_err}"
+    );
+    assert_eq!(
+        git(&bare, &["rev-parse", "refs/heads/main"]),
+        bare_after_admin
+    );
+
+    // 4. `git pull --rebase` fetches incrementally while keeping the clone shallow, then push
+    // succeeds even when `.git/shallow` also contains an unreachable historical OID (as left after
+    // an upstream history rewrite).
+    git(
+        &alice_shallow,
+        &[
+            "-c",
+            "user.name=Test User",
+            "-c",
+            "user.email=test@example.invalid",
+            "pull",
+            "--rebase",
+        ],
+    );
+
+    // Simulate a stale unreachable historical OID left in `.git/shallow` from before a history
+    // rewrite, alongside the active shallow boundary: git sends both `shallow` lines on push, and
+    // the gateway MUST still accept the valid fast-forward push.
+    let head_tree = git(&alice_shallow, &["rev-parse", "HEAD^{tree}"]);
+    let stale_hist_oid = git(
+        &alice_shallow,
+        &[
+            "-c",
+            "user.name=Test User",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit-tree",
+            &head_tree,
+            "-m",
+            "stale pre-rewrite historical shallow root",
+        ],
+    );
+    let shallow_file = alice_shallow.join(".git/shallow");
+    let existing_shallow = std::fs::read_to_string(&shallow_file).unwrap();
+    let updated_shallow = format!("{existing_shallow}{stale_hist_oid}\n");
+    std::fs::write(&shallow_file, &updated_shallow).unwrap();
+    assert!(
+        updated_shallow.lines().count() >= 2,
+        "expected at least 2 shallow OIDs including stale historical OID: {updated_shallow:?}"
+    );
+
+    git(
+        &alice_shallow,
+        &["push", "-q", "origin", "HEAD:refs/heads/main"],
+    );
+    assert_eq!(
+        git(&bare, &["show", "refs/heads/main:public/readme.txt"]),
+        "upstream v3"
+    );
+    assert_eq!(
+        git(&bare, &["show", "refs/heads/main:public/alice-note.txt"]),
+        "alice note"
+    );
+
+    // 5. Re-deepening to `--depth=1` after another upstream advance (via `git fetch --depth=1` +
+    // `git rebase --onto origin/main <prev_tip>`) leaves multiple entries in `.git/shallow`
+    // organically, and the subsequent push still succeeds.
+    let prev_tip = git(&alice_shallow, &["rev-parse", "HEAD"]);
+    git(&admin_work, &["pull", "--rebase", "-q"]);
+    commit_files(
+        &admin_work,
+        &[("public/readme.txt", Some("upstream v4\n"))],
+        "admin advance 2",
+    );
+    git(
+        &admin_work,
+        &["push", "-q", "origin", "HEAD:refs/heads/main"],
+    );
+    commit_files(
+        &alice_shallow,
+        &[("public/alice-note-2.txt", Some("alice note 2\n"))],
+        "alice second note",
+    );
+    git(
+        &alice_shallow,
+        &["fetch", "-q", "--depth=1", "origin", "main"],
+    );
+    git(
+        &alice_shallow,
+        &[
+            "-c",
+            "user.name=Test User",
+            "-c",
+            "user.email=test@example.invalid",
+            "rebase",
+            "--onto",
+            "origin/main",
+            &prev_tip,
+        ],
+    );
+    git(
+        &alice_shallow,
+        &["push", "-q", "origin", "HEAD:refs/heads/main"],
+    );
+    assert_eq!(
+        git(&bare, &["show", "refs/heads/main:public/readme.txt"]),
+        "upstream v4"
+    );
+    assert_eq!(
+        git(&bare, &["show", "refs/heads/main:public/alice-note-2.txt"]),
+        "alice note 2"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shallow_push_forged_pushed_commit_shallow_and_non_ff_orphan_refused_fast_forward() {
+    let root = TempDir::new("shallow-forged");
+    let (_seed, bare, _, _) = seed_fixture_upstream(root.path());
+    let upstream_addr = start_upstream_http(bare.clone()).await;
+    let upstream_url = format!("http://{upstream_addr}");
+    let (gw_addr, _app, _facets) = start_gateway(root.path(), &upstream_url).await;
+
+    let alice_url = format!("http://alice:pw@{gw_addr}/org/repo.git");
+    let alice_work = root.path().join("alice-work");
+    git(
+        root.path(),
+        &[
+            "clone",
+            "-q",
+            "--depth=1",
+            "-b",
+            "main",
+            &alice_url,
+            alice_work.to_str().unwrap(),
+        ],
+    );
+    let old_tip = git(&alice_work, &["rev-parse", "HEAD"]);
+    let bare_before = git(&bare, &["rev-parse", "refs/heads/main"]);
+
+    // 1. Forged pkt-line `shallow <pushed_commit_oid>` -> refused fast-forward.
+    let c1 = commit_files(
+        &alice_work,
+        &[("public/readme.txt", Some("forged shallow commit\n"))],
+        "valid commit marked shallow",
+    );
+    let pack = pack_revs(&alice_work, &format!("{c1}\n^{old_tip}\n"));
+    let (_status, text) =
+        send_raw_receive_pack(gw_addr, "alice", &[&c1], &old_tip, &c1, &pack).await;
+    assert!(
+        !text.contains("ok refs/heads/main")
+            && text.contains("ng refs/heads/main fetch first")
+            && text.contains("fast-forward"),
+        "forged shallow <pushed_commit_oid> must be refused fast-forward, got: {text:?}"
+    );
+    assert_eq!(git(&bare, &["rev-parse", "refs/heads/main"]), bare_before);
+
+    // 2. Forged shallow non-FF / rewrite push (orphan root commit not descending from base) ->
+    // refused fast-forward.
+    let tree = git(&alice_work, &["rev-parse", &format!("{c1}^{{tree}}")]);
+    let orphan = git(
+        &alice_work,
+        &[
+            "-c",
+            "user.name=Test User",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit-tree",
+            &tree,
+            "-m",
+            "forged orphan rewrite",
+        ],
+    );
+    let orphan_pack = pack_revs(&alice_work, &format!("{orphan}\n"));
+    let (_status, text) = send_raw_receive_pack(
+        gw_addr,
+        "alice",
+        &[&old_tip],
+        &old_tip,
+        &orphan,
+        &orphan_pack,
+    )
+    .await;
+    assert!(
+        !text.contains("ok refs/heads/main")
+            && text.contains("ng refs/heads/main fetch first")
+            && text.contains("fast-forward"),
+        "shallow orphan non-FF push must be refused fast-forward, got: {text:?}"
+    );
+    assert_eq!(git(&bare, &["rev-parse", "refs/heads/main"]), bare_before);
+}
