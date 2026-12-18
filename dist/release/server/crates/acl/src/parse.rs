@@ -107,12 +107,20 @@ pub const USERS_PATH: &str = ".org/users.yaml";
 /// Version of the legacy `.org/users.yaml` format (2: `admin` flag, replaces `.org/admins.yaml`).
 pub const USERS_VERSION: u8 = 2;
 
+/// Maximum size of a permission file in bytes.
+pub const MAX_RIGHTS_FILE_BYTES: u64 = 65_536;
+
 /// Prefix of every service account name.
 pub const SERVICE_PREFIX: &str = "agent-";
 
 /// True for the directory, in its current or legacy location.
 pub fn is_directory_path(path: &str) -> bool {
     path == IDENTITIES_PATH || path == USERS_PATH
+}
+
+/// Return whether a path is a recognized policy file.
+pub fn is_policy_file(path: &str) -> bool {
+    permissions_dir(path).is_some() || is_directory_path(path) || group_name(path).is_some()
 }
 
 /// Legacy `.org/users.yaml` (version 2): people only.
@@ -377,6 +385,24 @@ impl Acl {
         let mut identities_seen = false;
 
         for (path, text) in files {
+            let recognized = permissions_dir(path).is_some()
+                || path == IDENTITIES_PATH
+                || path == USERS_PATH
+                || group_name(path).is_some();
+            if recognized {
+                if path == IDENTITIES_PATH {
+                    identities_seen = true;
+                } else if path == USERS_PATH {
+                    legacy_seen = true;
+                }
+                if text.len() > MAX_RIGHTS_FILE_BYTES as usize {
+                    errors.push(format!(
+                        "{path}: permission file is {} bytes, limit {MAX_RIGHTS_FILE_BYTES} bytes",
+                        text.len()
+                    ));
+                    continue;
+                }
+            }
             if let Some(dir) = permissions_dir(path) {
                 match parse_permissions(path, text) {
                     Ok(p) => {
@@ -386,10 +412,8 @@ impl Acl {
                 }
             } else if path == IDENTITIES_PATH {
                 identities = parse_identities(text, &mut errors);
-                identities_seen = true;
             } else if path == USERS_PATH {
                 legacy = parse_users(text, &mut errors);
-                legacy_seen = true;
             } else if let Some(name) = group_name(path) {
                 if name == crate::model::ALL_GROUP {
                     // @all is built-in: a legacy all.yaml is ignored (never a restriction).
@@ -541,5 +565,61 @@ mod tests {
         ])
         .expect_err("duplicate nested keys must not be accepted");
         assert!(error.to_string().contains("duplicate"), "{error}");
+    }
+
+    #[test]
+    fn permission_files_are_limited_at_read_time() {
+        let directory = "version: 2\nusers:\n  alice:\n    sub: alice\n";
+        let root = "version: 2\ngrants:\n  alice: admin\n";
+        assert!(Acl::from_files([(".org/users.yaml", directory), (".permissions", root)]).is_ok());
+        let oversized = format!("{root}{}", "x".repeat(MAX_RIGHTS_FILE_BYTES as usize));
+        let error = Acl::from_files([
+            (".org/users.yaml", directory),
+            (".permissions", oversized.as_str()),
+        ])
+        .expect_err("oversized policy must be refused");
+        assert!(error.to_string().contains("limit 65536 bytes"));
+
+        fn pad(mut text: String) -> String {
+            let target = MAX_RIGHTS_FILE_BYTES as usize;
+            if text.len() < target {
+                text.push_str(&format!("#{}\n", "x".repeat(target - text.len() - 2)));
+            }
+            assert_eq!(text.len(), target);
+            text
+        }
+        let directory_exact = pad(directory.to_string());
+        let root_exact = pad(root.to_string());
+        let group_exact = pad("version: 1\nmembers: []\n".to_string());
+        let all_exact = pad("# legacy built-in\n".to_string());
+        assert!(Acl::from_files([
+            (".org/users.yaml", directory_exact.as_str()),
+            (".permissions", root_exact.as_str()),
+            (".org/groups/dev.yaml", group_exact.as_str()),
+            (".org/groups/all.yaml", all_exact.as_str()),
+        ])
+        .is_ok());
+        for path in [
+            ".permissions",
+            ".org/users.yaml",
+            ".org/groups/dev.yaml",
+            ".org/groups/all.yaml",
+        ] {
+            let text = match path {
+                ".permissions" => root_exact.clone(),
+                ".org/users.yaml" => directory_exact.clone(),
+                _ => group_exact.clone(),
+            } + "x";
+            let result = Acl::from_files([
+                (".org/users.yaml", directory),
+                (path, text.as_str()),
+                (".permissions", root),
+            ]);
+            assert!(result.is_err(), "{path} over the limit must fail");
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("limit 65536 bytes"));
+        }
     }
 }

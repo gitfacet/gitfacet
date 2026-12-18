@@ -3,6 +3,19 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+/// A permission or organization file at a commit cannot be loaded as valid policy
+/// (for example, it exceeds the 64 KiB size limit or is not valid UTF-8).
+#[derive(Debug, Clone)]
+pub struct InvalidPolicyFile(pub String);
+
+impl std::fmt::Display for InvalidPolicyFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidPolicyFile {}
+
 /// Validated upstream heads for one repository generation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BranchSnapshot {
