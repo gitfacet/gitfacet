@@ -1,4 +1,4 @@
-use gitacl_core::acl_store::AclStore;
+use gitacl_core::acl_store::{AclStore, RulesError};
 use gitacl_core::{PolicyStore, RepoSession, TenantContext, UpstreamAccess};
 use gitfacet_engine::policy_store::NativePolicyStore;
 use std::process::Command;
@@ -324,4 +324,187 @@ async fn permissions_changed_only_tracks_policy_paths() {
         .permissions_changed(&session(), &root_permissions, &nested_permissions)
         .await
         .unwrap());
+}
+
+fn push_policy_commits(root: &std::path::Path, commits: Vec<Vec<(&str, &[u8])>>) -> String {
+    let work = root.join("work");
+    assert!(Command::new("git")
+        .args(["init", "-b", "main"])
+        .arg(&work)
+        .status()
+        .unwrap()
+        .success());
+    run_git(&work, &["config", "user.name", "tests"]);
+    run_git(&work, &["config", "user.email", "tests@example.invalid"]);
+    for (idx, files) in commits.into_iter().enumerate() {
+        for (rel, content) in files {
+            let full = work.join(rel);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(full, content).unwrap();
+        }
+        run_git(&work, &["add", "."]);
+        run_git(&work, &["commit", "-m", &format!("commit {idx}")]);
+    }
+    let remote = root.join("tenant/org/repo/main.git");
+    std::fs::create_dir_all(remote.parent().unwrap()).unwrap();
+    assert!(Command::new("git")
+        .args(["init", "--bare"])
+        .arg(&remote)
+        .status()
+        .unwrap()
+        .success());
+    run_git(&work, &["push", remote.to_str().unwrap(), "main"]);
+    git_head(&work)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn policy_store_accepts_64kib_and_rejects_oversized_or_non_utf8_head() {
+    let identities = b"version: 3\nidentities:\n  alice:\n    sub: alice\n";
+    let base_perm = "version: 2\ngrants:\n  alice: admin\n";
+
+    // Exact 65,536-byte limit succeeds at HEAD.
+    let mut exact = base_perm.to_string();
+    let pad = acl::MAX_RIGHTS_FILE_BYTES as usize - exact.len() - 2;
+    exact.push('#');
+    exact.extend(std::iter::repeat_n('x', pad));
+    exact.push('\n');
+    assert_eq!(exact.len(), acl::MAX_RIGHTS_FILE_BYTES as usize);
+
+    let dir_ok = tempdir().unwrap();
+    let head_ok = push_policy_commits(
+        dir_ok.path(),
+        vec![vec![
+            (".org/identities.yaml", identities.as_slice()),
+            (".permissions", exact.as_bytes()),
+        ]],
+    );
+    let acl_ok = AclStore::new(NativePolicyStore::new(dir_ok.path()).local_only());
+    assert!(acl_ok.rules_at(&session(), &head_ok).await.is_ok());
+
+    // 65,537 bytes fails at HEAD with RulesError::Invalid mentioning path and limit.
+    let mut over = exact;
+    over.push('x');
+    assert_eq!(over.len(), acl::MAX_RIGHTS_FILE_BYTES as usize + 1);
+    let dir_over = tempdir().unwrap();
+    let head_over = push_policy_commits(
+        dir_over.path(),
+        vec![vec![
+            (".org/identities.yaml", identities.as_slice()),
+            (".permissions", over.as_bytes()),
+        ]],
+    );
+    let acl_over = AclStore::new(NativePolicyStore::new(dir_over.path()).local_only());
+    match acl_over.rules_at(&session(), &head_over).await {
+        Err(RulesError::Invalid { reason, .. }) => {
+            assert!(reason.contains(".permissions"), "{reason}");
+            assert!(reason.contains("65536"), "{reason}");
+        }
+        other => panic!("expected RulesError::Invalid for 65537 bytes, got {other:?}"),
+    }
+    assert!(matches!(
+        acl_over.rights_files_at(&session(), &head_over).await,
+        Err(RulesError::Invalid { .. })
+    ));
+
+    // Non-UTF-8 .permissions fails at HEAD with RulesError::Invalid mentioning path and UTF-8.
+    let dir_utf8 = tempdir().unwrap();
+    let head_utf8 = push_policy_commits(
+        dir_utf8.path(),
+        vec![vec![
+            (".org/identities.yaml", identities.as_slice()),
+            (".permissions", b"\xff\xfe\x00\x20"),
+        ]],
+    );
+    let acl_utf8 = AclStore::new(NativePolicyStore::new(dir_utf8.path()).local_only());
+    match acl_utf8.rules_at(&session(), &head_utf8).await {
+        Err(RulesError::Invalid { reason, .. }) => {
+            assert!(reason.contains(".permissions"), "{reason}");
+            assert!(reason.contains("UTF-8"), "{reason}");
+        }
+        other => panic!("expected RulesError::Invalid for non-UTF-8, got {other:?}"),
+    }
+    assert!(matches!(
+        acl_utf8.rights_files_at(&session(), &head_utf8).await,
+        Err(RulesError::Invalid { .. })
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn policy_store_rejects_symlink_policy_file_at_head() {
+    let dir = tempdir().unwrap();
+    let work = dir.path().join("work");
+    assert!(Command::new("git")
+        .args(["init", "-b", "main"])
+        .arg(&work)
+        .status()
+        .unwrap()
+        .success());
+    run_git(&work, &["config", "user.name", "tests"]);
+    run_git(&work, &["config", "user.email", "tests@example.invalid"]);
+    std::fs::create_dir_all(work.join(".org")).unwrap();
+    std::fs::write(
+        work.join(".org/identities.yaml"),
+        b"version: 3\nidentities:\n  alice:\n    sub: alice\n",
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("fake.yaml"),
+        b"version: 2\ngrants:\n  alice: admin\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("fake.yaml", work.join(".permissions")).unwrap();
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-m", "symlink policy"]);
+    let remote = dir.path().join("tenant/org/repo/main.git");
+    std::fs::create_dir_all(remote.parent().unwrap()).unwrap();
+    assert!(Command::new("git")
+        .args(["init", "--bare"])
+        .arg(&remote)
+        .status()
+        .unwrap()
+        .success());
+    run_git(&work, &["push", remote.to_str().unwrap(), "main"]);
+    let head = git_head(&work);
+
+    let store = AclStore::new(NativePolicyStore::new(dir.path()).local_only());
+    match store.rules_at(&session(), &head).await {
+        Err(RulesError::Invalid { reason, .. }) => {
+            assert!(reason.contains(".permissions"), "{reason}");
+            assert!(reason.contains("symlink"), "{reason}");
+        }
+        other => panic!("expected RulesError::Invalid for symlinked policy, got {other:?}"),
+    }
+    assert!(matches!(
+        store.rights_files_at(&session(), &head).await,
+        Err(RulesError::Invalid { .. })
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn policy_store_treats_historical_oversized_and_non_utf8_states_under_rule_d12() {
+    let identities = b"version: 3\nidentities:\n  alice:\n    sub: alice\n";
+    let oversized = "x".repeat(acl::MAX_RIGHTS_FILE_BYTES as usize + 1);
+    let valid_perm = b"version: 2\ngrants:\n  alice: admin\n";
+
+    let dir = tempdir().unwrap();
+    let head = push_policy_commits(
+        dir.path(),
+        vec![
+            vec![
+                (".org/identities.yaml", identities.as_slice()),
+                (".permissions", oversized.as_bytes()),
+            ],
+            vec![(".permissions", b"\xff\xfe\x00\x20")],
+            vec![(".permissions", valid_perm.as_slice())],
+        ],
+    );
+    let acl_store = AclStore::new(NativePolicyStore::new(dir.path()).local_only());
+    let view = acl_store
+        .view_native_at(&session(), &head, "alice")
+        .await
+        .expect("historical invalid policy commits must be treated as absent under rule D12");
+    assert!(view.is_some());
 }

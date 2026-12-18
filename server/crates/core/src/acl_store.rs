@@ -68,6 +68,12 @@ pub fn source_error(e: anyhow::Error) -> RulesError {
     }
 }
 
+fn invalid_policy_error(e: &anyhow::Error) -> Option<String> {
+    e.chain()
+        .find_map(|c| c.downcast_ref::<crate::types::InvalidPolicyFile>())
+        .map(|e| e.0.clone())
+}
+
 impl std::fmt::Display for RulesError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -469,11 +475,21 @@ impl<P: PolicyStore> AclStore<P> {
         if let Some(r) = self.by_head.lock().unwrap().get(&hkey) {
             return r;
         }
-        let (tree, files) = self
-            .source
-            .rules_files(s, head)
-            .await
-            .map_err(source_error)?;
+        let (tree, files) = match self.source.rules_files(s, head).await {
+            Ok(value) => value,
+            Err(error) => {
+                if let Some(reason) = invalid_policy_error(&error) {
+                    let rules = Err(RulesError::Invalid {
+                        head: head.to_string(),
+                        reason,
+                    });
+                    self.by_head.lock().unwrap().insert(hkey, rules.clone());
+                    tracing::error!(tenant = %s.tenant.id, "ALERT rules unavailable; service refused (503) while head carries invalid rules");
+                    return rules;
+                }
+                return Err(source_error(error));
+            }
+        };
         let tkey = (repo.clone(), tree.clone());
         let known = self.by_tree.lock().unwrap().get(&tkey);
         let rules = match known {
@@ -788,11 +804,16 @@ impl<P: PolicyStore> AclStore<P> {
         head: &str,
     ) -> Result<std::collections::BTreeMap<String, String>, RulesError> {
         let _guard = self.lock_loading(&s.cache_key()).await?;
-        let (_, files) = self
-            .source
-            .rules_files(s, head)
-            .await
-            .map_err(source_error)?;
+        let (_, files) = self.source.rules_files(s, head).await.map_err(|error| {
+            if let Some(reason) = invalid_policy_error(&error) {
+                RulesError::Invalid {
+                    head: head.to_string(),
+                    reason,
+                }
+            } else {
+                source_error(error)
+            }
+        })?;
         Ok(files.into_iter().collect())
     }
 
@@ -828,7 +849,20 @@ impl<P: PolicyStore> AclStore<P> {
         if let Some(st) = self.states.lock().unwrap().get(&skey) {
             return Ok(st);
         }
-        let (tree, files) = self.source.rules_files_of(s, filtered).await?;
+        let (tree, files) = match self.source.rules_files_of(s, filtered).await {
+            Ok(value) => value,
+            Err(error) => {
+                if invalid_policy_error(&error).is_some() {
+                    tracing::warn!(
+                        error_kind = "invalid_permission_state",
+                        "invalid permission state in history (rule D12)"
+                    );
+                    self.states.lock().unwrap().insert(skey, None);
+                    return Ok(None);
+                }
+                return Err(error);
+            }
+        };
         let known = self.by_tree.lock().unwrap().get(&(repo, tree));
         let state = match known {
             Some(Ok(acl)) => Some(acl),
