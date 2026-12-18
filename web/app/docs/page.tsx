@@ -10,6 +10,7 @@ export const metadata: Metadata = { title: "Permissions language · GitFacet doc
 const SECTIONS = [
   { id: "overview", label: "Overview" },
   { id: "cli", label: "Install the CLI (gfct)" },
+  { id: "git-workflow", label: "Git workflow & troubleshooting" },
   { id: "quick-start", label: "Quick start" },
   { id: "permissions-file", label: ".permissions" },
   { id: "principals", label: "Who: principals" },
@@ -20,6 +21,7 @@ const SECTIONS = [
   { id: "recipes", label: "Recipes" },
   { id: "ci", label: "Use GitFacet from CI" },
   { id: "rules", label: "Format rules and limits" },
+  { id: "agent-skills", label: "Agent Skills" },
   { id: "llm", label: "For AI assistants" },
   { id: "connect-claude", label: "Connect your AI assistant" },
 ];
@@ -109,34 +111,214 @@ export default function DocsPage() {
           <H2 id="cli">Install the CLI (gfct)</H2>
           <p>
             Standard <Code>git</Code> clones, pulls and pushes authenticate through <Code>gfct</Code>, a lightweight CLI that signs in via
-            your browser (or <Code>--device</Code> on remote hosts) and configures Git&apos;s credential helper for your gateway origin only.
+            OAuth in your browser (or <Code>--device --no-browser</Code> on remote hosts) — never passwords — and configures Git for your
+            gateway origin only.
           </p>
           <div className="grid gap-3 md:grid-cols-2">
             <Pre title="Homebrew (macOS & Linux)">{`brew install gitfacet/tap/gfct`}</Pre>
             <Pre title="Without Homebrew (Linux / CI)">{`curl -fsSL https://gitfacet.com/install.sh | sh`}</Pre>
           </div>
-          <Pre title="Connect and clone">{`gfct auth login --url https://git.gitfacet.com/<workspace>/workspace.git
-git clone https://git.gitfacet.com/<workspace>/workspace.git`}</Pre>
+          <Pre title="Connect and shallow-clone main">{`gfct auth login --url https://git.gitfacet.com
+git clone --depth=1 https://git.gitfacet.com/<workspace>/workspace.git`}</Pre>
           <p>
-            Use <Code>gfct auth whoami</Code> to check your signed-in accounts, or pass <Code>--device</Code> during{" "}
-            <Code>gfct auth login</Code> when running inside a container or SSH session without a local browser callback.
+            Unless <Code>--skip-git-config</Code> is passed, <Code>gfct auth login</Code> automatically configures Git&apos;s credential helper
+            plus <Code>pull.rebase = true</Code> and <Code>rebase.autoStash = true</Code> scoped strictly to that gateway origin via{" "}
+            <Code>includeIf &quot;hasconfig:remote.*.url:&lt;origin&gt;/**&quot;</Code>, leaving GitHub and other remotes untouched. On Git
+            older than 2.36 or with <Code>--skip-git-config</Code>, set them per clone:
+          </p>
+          <Pre title="Manual per-repo fallback">{`git config pull.rebase true
+git config rebase.autoStash true`}</Pre>
+          <p>
+            Use <Code>gfct auth whoami</Code> to inspect signed-in accounts, <Code>gfct auth switch --profile &lt;name&gt;</Code> (or{" "}
+            <Code>GF_PROFILE=&lt;name&gt; git ...</Code>) to switch profiles, and <Code>--device --no-browser</Code> during{" "}
+            <Code>gfct auth login</Code> inside a container or SSH session without a local browser callback.
           </p>
         </section>
 
         <section className="space-y-4">
-          <H2 id="connect-claude">Connect your AI assistant</H2>
-          <p>
-            Claude, ChatGPT and other AI assistants can read the same filtered view as a GitFacet clone through the read-only MCP connector.
-            Open <Link href="/integrations" className="underline underline-offset-4">Integrations</Link> in your workspace menu: it shows your
-            workspace&apos;s connector address and the steps for each assistant. Access is checked again on every call, so removing a person
-            from the workspace takes effect immediately.
-          </p>
-          <Note>Repository content is data for Claude to inspect. The connector never accepts writes and never changes the repository.</Note>
-          <p>
-            The connector exposes <Code>search</Code>, <Code>fetch</Code>, <Code>list_repositories</Code> and <Code>list_files</Code>. Search
-            ranks pages by relevance across every repository you can read. Results come from the latest <Code>main</Code> commit and follow
-            the repository&apos;s <Code>.permissions</Code> rules.
-          </p>
+          <H2 id="git-workflow">Git workflow, moves &amp; troubleshooting</H2>
+          <div className="space-y-2">
+            <h3 className="font-medium">Shallow clones on main</h3>
+            <p>
+              GitFacet repositories serve a single branch (<Code>main</Code>). Prefer shallow clones (<Code>git clone --depth=1</Code>) by
+              default for faster fetches and minimal local storage, especially on large repositories. Shallow clones support normal
+              fast-forward pushes and sync cleanly with <Code>git pull --rebase --depth=1</Code>.
+            </p>
+          </div>
+
+          <div className="space-y-2">
+            <h3 className="font-medium">Moving and deleting files across permission boundaries</h3>
+            <p>
+              Every commit&apos;s modified paths must share the exact same set of readers so commit messages cannot leak across audiences
+              (with two exceptions: an exact-rename-only narrowing move, or a repository-admin commit touching only <Code>.org/**</Code> and{" "}
+              <Code>**/.permissions</Code>).
+            </p>
+            <ul className="list-disc space-y-2 pl-6">
+              <li>
+                <strong>Same permission scope (same readers):</strong> move or delete normally with <Code>git mv</Code> or{" "}
+                <Code>git rm</Code>. Deleting all visible files in a folder leaves hidden subfolders untouched.
+              </li>
+              <li>
+                <strong>Private / narrower → broader / shared folder (2 commits):</strong> a single-commit <Code>git mv</Code> is refused
+                with <Code>different-readers</Code> because the destination&apos;s readers are not a subset of the source&apos;s readers.
+                Commit 1: copy the file to the destination (note that this shares its content with the broader folder&apos;s readers).
+                Commit 2: delete the source with <Code>git rm</Code>.
+              </li>
+              <li>
+                <strong>Shared / broader → private / narrower folder (single-commit exact <Code>git mv</Code>):</strong> run{" "}
+                <Code>git mv &lt;src&gt; &lt;dst&gt;</Code> and commit it <em>alone</em> — with no content edits and no other path changes
+                in that commit (edit the file in a following commit if needed). An exact narrowing move intentionally triggers{" "}
+                <strong>retroactive history rewriting</strong>: the moved file disappears from all past commits for readers who lose access,
+                while destination readers keep its full history.
+              </li>
+            </ul>
+          </div>
+
+          <div className="space-y-2">
+            <h3 className="font-medium">Recovering from history rewrites</h3>
+            <p>
+              Commit SHAs are computed from each person&apos;s filtered tree. When permissions are revoked, a folder is closed with{" "}
+              <Code>inherit: false</Code>, or a file is moved via exact <Code>git mv</Code> into a narrower folder, affected views receive a
+              forced update on <Code>origin/main</Code> with rewritten SHAs.
+            </p>
+            <ul className="list-disc space-y-2 pl-6">
+              <li>
+                <strong>Always sync with <Code>git pull --rebase</Code></strong> (or <Code>git pull --rebase --depth=1</Code> in shallow
+                clones). With no local commits, <Code>git fetch &amp;&amp; git reset --hard origin/main</Code> also realigns cleanly.
+              </li>
+              <li>
+                <strong>Never run <Code>git pull --no-rebase</Code>:</strong> it creates a merge commit (or fails with unrelated histories),
+                which is always rejected on push with <Code>merge: redo your work with git pull --rebase</Code>.
+              </li>
+              <li>
+                <strong>Never run bare <Code>git rebase origin/main</Code> without <Code>--fork-point</Code>:</strong> after a rewrite,
+                bare rebase can replay pre-rewrite or masked commits and trigger conflicts or <Code>unauthorized</Code> errors.{" "}
+                <Code>git pull --rebase</Code> uses <Code>--fork-point</Code> automatically.
+              </li>
+              <li>
+                <strong>Resolving <Code>DU</Code> (modify/delete) conflicts:</strong> if a file you edited locally was hidden or moved
+                upstream, run <Code>git rm &lt;path&gt;</Code> (copying your edits to an allowed path first if needed), then{" "}
+                <Code>git rebase --continue</Code>.
+              </li>
+              <li>
+                <strong>Optional local disk purge:</strong> to evict unreachable pre-rewrite objects from <Code>.git/objects</Code>{" "}
+                immediately, run <Code>git reflog expire --expire=now --all &amp;&amp; git gc --prune=now</Code> (or make a fresh{" "}
+                <Code>git clone --depth=1</Code>).
+              </li>
+            </ul>
+          </div>
+
+          <div className="space-y-2">
+            <h3 className="font-medium">Troubleshooting git-acl push refusals &amp; HTTP errors</h3>
+            <p>
+              Push refusals report <Code>remote: git-acl: denied: &lt;path&gt;: &lt;code&gt;: &lt;explanation&gt;</Code>. Pushes are
+              all-or-nothing: if any commit fails a check, nothing is written upstream.
+            </p>
+            <div className="overflow-x-auto rounded-lg border">
+              <table className="w-full text-sm">
+                <thead className="bg-muted/60 text-left">
+                  <tr>
+                    <th className="px-3 py-2 font-medium">Error / Code</th>
+                    <th className="px-3 py-2 font-medium">Cause</th>
+                    <th className="px-3 py-2 font-medium">Recovery</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y">
+                  <tr>
+                    <td className="px-3 py-2"><Code>unauthorized</Code></td>
+                    <td className="px-3 py-2">
+                      Missing <Code>write</Code> (<Code>admin</Code> for <Code>.permissions</Code>, root <Code>admin</Code> for{" "}
+                      <Code>.org/</Code>), hidden-path collision, or case/Unicode variant of an upstream path.
+                    </td>
+                    <td className="px-3 py-2">
+                      Check <Code>gfct auth whoami</Code> / <Code>GF_PROFILE</Code>, drop or move unauthorized changes, and avoid
+                      case/Unicode collisions.
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="px-3 py-2"><Code>different-readers</Code></td>
+                    <td className="px-3 py-2">
+                      Commit modifies paths with different reader sets, edits during a cross-boundary move, or moves private → broader in
+                      one commit.
+                    </td>
+                    <td className="px-3 py-2">
+                      Split commits by folder/reader set; for broader → private use exact <Code>git mv</Code> alone then edit; for private →
+                      broader copy then delete in 2 commits.
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="px-3 py-2"><Code>fast-forward</Code></td>
+                    <td className="px-3 py-2">
+                      Local <Code>main</Code> is behind <Code>origin/main</Code> (concurrent push or rewrite) or force-push attempted.
+                    </td>
+                    <td className="px-3 py-2">
+                      Run <Code>git pull --rebase</Code> (or <Code>git pull --rebase --depth=1</Code>) and push again; never force-push.
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="px-3 py-2"><Code>merge</Code></td>
+                    <td className="px-3 py-2">Push includes a merge commit (e.g. from <Code>git pull --no-rebase</Code>).</td>
+                    <td className="px-3 py-2">
+                      Linearize onto <Code>origin/main</Code> with <Code>git pull --rebase</Code> and push again.
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="px-3 py-2"><Code>branch</Code></td>
+                    <td className="px-3 py-2">Pushing a non-default branch, tag, deletion, or multiple refs.</td>
+                    <td className="px-3 py-2">
+                      Rebase onto <Code>origin/main</Code> and push only <Code>main</Code>.
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="px-3 py-2"><Code>format</Code></td>
+                    <td className="px-3 py-2">
+                      Invalid <Code>.permissions</Code> / <Code>.org/*.yaml</Code>, reserved/ambiguous filename, disallowed file in{" "}
+                      <Code>.org/</Code>, or symlink/submodule.
+                    </td>
+                    <td className="px-3 py-2">Fix the reported file, rewrite the offending local commit, and push again.</td>
+                  </tr>
+                  <tr>
+                    <td className="px-3 py-2"><Code>file-too-large</Code> / <Code>push-too-large</Code></td>
+                    <td className="px-3 py-2">
+                      File over 100 MiB in any pushed commit (Git LFS is not supported) or pack over 256 MiB.
+                    </td>
+                    <td className="px-3 py-2">Remove the oversized file from every unpushed commit, or push in smaller batches.</td>
+                  </tr>
+                  <tr>
+                    <td className="px-3 py-2"><Code>rate-limit</Code></td>
+                    <td className="px-3 py-2">Too many pushes from the same identity within one minute (HTTP <Code>429</Code>).</td>
+                    <td className="px-3 py-2">Wait ~60 seconds, batch commits into fewer pushes, and retry.</td>
+                  </tr>
+                  <tr>
+                    <td className="px-3 py-2"><Code>empty-commit</Code></td>
+                    <td className="px-3 py-2">An unpushed commit changes no paths.</td>
+                    <td className="px-3 py-2">Drop empty commits (<Code>git rebase origin/main</Code>) and push again.</td>
+                  </tr>
+                  <tr>
+                    <td className="px-3 py-2"><Code>VIEW_DIFFERS</Code> warning</td>
+                    <td className="px-3 py-2">
+                      Push <strong>succeeded</strong>, but your view SHA changed (for example after editing <Code>.permissions</Code>).
+                    </td>
+                    <td className="px-3 py-2">
+                      Do not re-push; run <Code>git pull --rebase</Code> before your next push.
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="px-3 py-2">HTTP <Code>401</Code> / <Code>403</Code> / <Code>503</Code></td>
+                    <td className="px-3 py-2">
+                      <Code>401</Code>: missing/expired/revoked token; <Code>403</Code>: identity absent from{" "}
+                      <Code>.org/identities.yaml</Code> or wrong profile; <Code>503</Code>: transient outage, view changed, or invalid rules
+                      on <Code>main</Code>.
+                    </td>
+                    <td className="px-3 py-2">
+                      On <Code>401</Code> re-run <Code>gfct auth login</Code>; on <Code>403</Code> check <Code>gfct auth whoami</Code> /{" "}
+                      <Code>GF_PROFILE</Code>; on <Code>503</Code> wait briefly and retry (Git keeps your token on <Code>503</Code>).
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
         </section>
 
         <section className="space-y-4">
@@ -428,7 +610,7 @@ grants:
           curl -fsSL https://gitfacet.com/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: gfct auth login --url https://git.gitfacet.com
-      - run: git clone https://git.gitfacet.com/acme/brain.git`}</Pre>
+      - run: git clone --depth=1 https://git.gitfacet.com/acme/brain.git`}</Pre>
             <Pre title=".gitlab-ci.yml">{`sync:
   variables:
     GITFACET_CLIENT_ID: gfc_…
@@ -437,7 +619,7 @@ grants:
     - curl -fsSL https://gitfacet.com/install.sh | sh
     - export PATH="$HOME/.local/bin:$PATH"
     - gfct auth login --url https://git.gitfacet.com
-    - git clone https://git.gitfacet.com/acme/brain.git`}</Pre>
+    - git clone --depth=1 https://git.gitfacet.com/acme/brain.git`}</Pre>
           </div>
           <Note>
             Rights belong to the service account, not to the secret: every secret of one account acts as that account. Jobs that need
@@ -477,6 +659,58 @@ grants:
         </section>
 
         <section className="space-y-4">
+          <H2 id="agent-skills">Agent Skills</H2>
+          <p>
+            Coding agents (Claude Code, Codex, Cursor and other Agent Skills-compatible tools) can install the public GitFacet skill
+            directly from <Code>gitfacet.com</Code> so they follow the right CLI, Git and permissions playbook automatically:
+          </p>
+          <Pre title="Install the GitFacet Agent Skill">{`npx skills add https://gitfacet.com`}</Pre>
+          <p>Agents and tooling can also discover or fetch the documentation endpoints directly:</p>
+          <ul className="list-disc space-y-1 pl-6">
+            <li>
+              <Link href="/skill.md" className="inline-flex items-center gap-1 font-medium underline-offset-4 hover:underline">
+                /skill.md <ExternalLink className="size-3" />
+              </Link>{" "}
+              — direct Markdown skill file.
+            </li>
+            <li>
+              <Link
+                href="/.well-known/skills/gitfacet/SKILL.md"
+                className="inline-flex items-center gap-1 font-medium underline-offset-4 hover:underline"
+              >
+                /.well-known/skills/gitfacet/SKILL.md <ExternalLink className="size-3" />
+              </Link>{" "}
+              — well-known skill path (indexed by <Code>/.well-known/skills/index.json</Code> and{" "}
+              <Code>/.well-known/agent-skills/index.json</Code>).
+            </li>
+            <li>
+              <Link href="/llms.txt" className="inline-flex items-center gap-1 font-medium underline-offset-4 hover:underline">
+                /llms.txt <ExternalLink className="size-3" />
+              </Link>{" "}
+              — concise plain-text reference for any LLM or chat assistant.
+            </li>
+          </ul>
+          <p>What the Agent Skill teaches coding agents:</p>
+          <ul className="list-disc space-y-1 pl-6">
+            <li>
+              <strong>Setup &amp; auth:</strong> installing <Code>gfct</Code>, OAuth / device / service-account login, profile switching, and
+              domain-scoped Git config (<Code>pull.rebase</Code>, <Code>rebase.autoStash</Code>).
+            </li>
+            <li>
+              <strong>Clone &amp; sync workflow:</strong> shallow clones (<Code>--depth=1</Code>) on <Code>main</Code> and linear rebasing.
+            </li>
+            <li>
+              <strong>Moves &amp; rewrites:</strong> moving files across permission boundaries, retroactive history rewrites, avoiding{" "}
+              <Code>--no-rebase</Code> / bare rebase pitfalls, and resolving <Code>DU</Code> conflicts.
+            </li>
+            <li>
+              <strong>Troubleshooting &amp; rules:</strong> recovering from <Code>git-acl</Code> push refusals and HTTP errors, and writing
+              strict <Code>.permissions</Code> and <Code>.org/*.yaml</Code> files.
+            </li>
+          </ul>
+        </section>
+
+        <section className="space-y-4">
           <H2 id="llm">
             <span className="inline-flex items-center gap-2">
               <Bot className="size-5" /> For AI assistants
@@ -484,7 +718,7 @@ grants:
           </H2>
           <p>
             Want an assistant (Claude Code, Codex, Cursor, ChatGPT…) to install <Code>gfct</Code>, clone your workspace, or write and check
-            rules? Install the GitFacet Agent Skill, paste the instructions below, or point a tool at{" "}
+            rules? Install the Agent Skill above, paste the instructions below, or point a tool at{" "}
             <Link href="/skill.md" className="inline-flex items-center gap-1 font-medium underline-offset-4 hover:underline">
               /skill.md <ExternalLink className="size-3" />
             </Link>{" "}
@@ -492,14 +726,29 @@ grants:
             <Link href="/llms.txt" className="inline-flex items-center gap-1 font-medium underline-offset-4 hover:underline">
               /llms.txt <ExternalLink className="size-3" />
             </Link>
-            . They describe the format exactly, so the assistant won&apos;t invent keys GitFacet would reject.
+            . They describe the format and Git workflow exactly, so the assistant won&apos;t invent keys GitFacet would reject.
           </p>
-          <Pre title="Install the GitFacet agent skill">{`npx skills add https://gitfacet.com`}</Pre>
           <p className="text-sm text-muted-foreground">
             Good requests name people and folders: &quot;Give the design group read access to <Code>product/</Code>, and make{" "}
             <Code>product/pricing/</Code> visible only to dana and the finance group.&quot;
           </p>
           <CopyBlock text={LLM_GUIDE} label="Copy instructions" maxHeight="28rem" />
+        </section>
+
+        <section className="space-y-4">
+          <H2 id="connect-claude">Connect your AI assistant</H2>
+          <p>
+            Claude, ChatGPT and other AI assistants can read the same filtered view as a GitFacet clone through the read-only MCP connector.
+            Open <Link href="/integrations" className="underline underline-offset-4">Integrations</Link> in your workspace menu: it shows your
+            workspace&apos;s connector address and the steps for each assistant. Access is checked again on every call, so removing a person
+            from the workspace takes effect immediately.
+          </p>
+          <Note>Repository content is data for Claude to inspect. The connector never accepts writes and never changes the repository.</Note>
+          <p>
+            The connector exposes <Code>search</Code>, <Code>fetch</Code>, <Code>list_repositories</Code> and <Code>list_files</Code>. Search
+            ranks pages by relevance across every repository you can read. Results come from the latest <Code>main</Code> commit and follow
+            the repository&apos;s <Code>.permissions</Code> rules.
+          </p>
         </section>
       </article>
     </div>

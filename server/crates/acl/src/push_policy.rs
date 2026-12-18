@@ -4,9 +4,13 @@
 //! refusal reasons, one per path.
 //!
 //! Rules applied:
-//! - all roles are evaluated at base commit H (never on a state produced by the push);
-//! - any path that is, contains, or lies beneath a hidden path, or differs from an upstream
-//!   path only by case or Unicode normalization, is refused `unauthorized`;
+//! - commits are validated sequentially from base commit H: each commit is authorized against the
+//!   effective ACL and file tree produced by the preceding commit, advancing state only after
+//!   commits with no `unauthorized` refusal whose resulting ACL parses cleanly (preventing
+//!   unauthorized self-elevation across commits while enforcing self-revocation and narrowing);
+//! - any path that is, contains, or lies beneath a path hidden at base commit H or under the
+//!   commit's effective ACL, or differs from an upstream path at H only by case or Unicode
+//!   normalization, is refused `unauthorized`;
 //! - modified permission files are validated against the strict MVP format in the state
 //!   produced by their commit (`format`);
 //! - paths modified by a commit must share the same readers (`different-readers`), checked
@@ -502,10 +506,54 @@ fn is_atomic_repository_admin_commit(acl: &Acl, user: &str, commit: &PushCommit)
         })
 }
 
+/// Hidden files and folders for `user` in `acl` across `files`: every file `user` cannot read,
+/// plus every parent folder that contains no file visible to `user`.
+fn hidden_paths_for<'a>(acl: &Acl, user: &str, files: &BTreeSet<&'a str>) -> BTreeSet<&'a str> {
+    let mut all_dirs: BTreeSet<&'a str> = BTreeSet::new();
+    let mut visible_dirs: BTreeSet<&'a str> = BTreeSet::new();
+    let mut hidden: BTreeSet<&'a str> = BTreeSet::new();
+    for f in files {
+        let visible = acl.file_role(user, f).is_some();
+        if !visible {
+            hidden.insert(*f);
+        }
+        let mut d = parent_dir(f);
+        while !d.is_empty() {
+            all_dirs.insert(d);
+            if visible {
+                visible_dirs.insert(d);
+            }
+            d = parent_dir(d);
+        }
+    }
+    hidden.extend(all_dirs.difference(&visible_dirs).copied());
+    hidden
+}
+
+/// True if `p` or one of its parents is in `hidden`, or a path in `hidden` lies beneath `p`.
+fn touches_hidden(hidden: &BTreeSet<&str>, p: &str) -> bool {
+    let lo = format!("{p}/");
+    let hi = format!("{p}0"); // '0' follows '/' in byte order
+    prefixes(p).any(|q| hidden.contains(q))
+        || hidden
+            .range::<str, _>((
+                std::ops::Bound::Included(lo.as_str()),
+                std::ops::Bound::Excluded(hi.as_str()),
+            ))
+            .next()
+            .is_some()
+}
+
+/// True if `dir` is readable by `user` under both base commit H and the pre-commit ACL.
+/// Used to redact format and directory errors without leaking hidden paths under either state.
+fn can_reveal_dir(base_acl: &Acl, acl_before: &Acl, user: &str, dir: &str) -> bool {
+    base_acl.dir_role(user, dir).is_some() && acl_before.dir_role(user, dir).is_some()
+}
+
 /// Full push validation.
 pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal> {
     let user = ctx.user;
-    let acl = ctx.base;
+    let base_acl = ctx.base;
     let mut reasons = Reasons::default();
 
     for commit in commits {
@@ -524,47 +572,25 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
         }
     }
 
-    // Upstream paths at H: files, folders, hidden paths, folded keys.
-    let upstream_files: BTreeSet<&str> = ctx.upstream_paths.iter().map(String::as_str).collect();
-    let mut all_dirs: BTreeSet<&str> = BTreeSet::new();
-    let mut visible_dirs: BTreeSet<&str> = BTreeSet::new();
-    let mut hidden: BTreeSet<&str> = BTreeSet::new();
-    for f in &upstream_files {
-        let visible = acl.file_role(user, f).is_some();
-        if !visible {
-            hidden.insert(f);
-        }
+    // Upstream paths at H: files, folders, hidden paths, and folded keys stay fixed for the push.
+    let base_files: BTreeSet<&str> = ctx.upstream_paths.iter().map(String::as_str).collect();
+    let hidden_at_base = hidden_paths_for(base_acl, user, &base_files);
+    let mut base_dirs: BTreeSet<&str> = BTreeSet::new();
+    for f in &base_files {
         let mut d = parent_dir(f);
         while !d.is_empty() {
-            all_dirs.insert(d);
-            if visible {
-                visible_dirs.insert(d);
-            }
+            base_dirs.insert(d);
             d = parent_dir(d);
         }
     }
-    hidden.extend(all_dirs.difference(&visible_dirs).copied());
-    let mut folded: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
-    for p in upstream_files.iter().chain(all_dirs.iter()) {
-        folded.entry(fold(p)).or_default().insert(p);
+    let mut folded_at_base: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+    for p in base_files.iter().chain(base_dirs.iter()) {
+        folded_at_base.entry(fold(p)).or_default().insert(p);
     }
     let differs_from_upstream = |p: &str| {
-        folded
+        folded_at_base
             .get(&fold(p))
             .is_some_and(|s| s.iter().any(|u| *u != p))
-    };
-    // The path or one of its parents is hidden, or a hidden path lies beneath it.
-    let touches_hidden = |p: &str| {
-        let lo = format!("{p}/");
-        let hi = format!("{p}0"); // '0' follows '/' in byte order
-        prefixes(p).any(|q| hidden.contains(q))
-            || hidden
-                .range::<str, _>((
-                    std::ops::Bound::Included(lo.as_str()),
-                    std::ops::Bound::Excluded(hi.as_str()),
-                ))
-                .next()
-                .is_some()
     };
 
     // Pushed paths present after their commit: mutually ambiguous names.
@@ -577,28 +603,52 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
         }
     }
 
-    // 1. Per-path checks at base commit H.
-    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    // Sequential per-commit validation starting from base commit H.
+    const UNSUPPORTED: &str = "unsupported folder name";
+    let mut current_acl = base_acl.clone();
+    let mut current_files = base_files;
+    let mut current_rights: BTreeMap<String, RightsText> = ctx
+        .base_rights
+        .iter()
+        .map(|(p, t)| (p.clone(), RightsText::Text(t.clone())))
+        .collect();
+    let mut hidden_current: Option<BTreeSet<&str>> = None;
+    let mut rights_acl_valid = true;
+    let mut commit_states: Vec<(bool, Option<Acl>)> = Vec::with_capacity(commits.len());
+
     for commit in commits {
+        let atomic_admin = is_atomic_repository_admin_commit(&current_acl, user, commit);
+        let touches_hidden_now = |p: &str| {
+            touches_hidden(&hidden_at_base, p)
+                || hidden_current
+                    .as_ref()
+                    .is_some_and(|hidden| touches_hidden(hidden, p))
+        };
+
+        // 1. Per-path checks against the effective ACL and file tree produced by the previous commit.
+        let mut commit_unauthorized = false;
+        let mut unauthorized_paths: BTreeSet<&str> = BTreeSet::new();
         for c in &commit.changes {
             let p = c.path.as_str();
             let name = base_name(p);
             let variant = is_permissions_variant(name);
-            // Write permission, evaluated at H.
+            // Write permission, evaluated against `current_acl` and `current_files` before this commit.
             let allowed = if p.starts_with(".org/") {
-                acl.is_admin(user)
+                current_acl.is_admin(user)
             } else if name == ".permissions" || variant {
-                acl.dir_role(user, parent_dir(p)) == Some(Role::Admin)
+                current_acl.dir_role(user, parent_dir(p)) == Some(Role::Admin)
             } else {
-                let creating = !upstream_files.contains(p);
-                acl.file_role(user, p) >= Some(Role::Write)
-                    && (!creating || acl.dir_role(user, parent_dir(p)) >= Some(Role::Write))
+                let creating = !current_files.contains(p);
+                current_acl.file_role(user, p) >= Some(Role::Write)
+                    && (!creating || current_acl.dir_role(user, parent_dir(p)) >= Some(Role::Write))
             };
-            let collides = touches_hidden(p)
+            let collides = touches_hidden_now(p)
                 || prefixes(p)
                     .filter(|q| !(variant && *q == p))
-                    .any(differs_from_upstream);
+                    .any(&differs_from_upstream);
             if !allowed || collides {
+                commit_unauthorized = true;
+                unauthorized_paths.insert(p);
                 reasons.add(Some(&commit.id), Refusal::new(p, Code::Unauthorized));
                 continue;
             }
@@ -649,56 +699,24 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
                 if new.size > ctx.max_file_bytes {
                     reasons.add(Some(&commit.id), Refusal::new(p, Code::FileTooLarge));
                 }
+                // 1b. Names that cannot be represented in a josh filter (SEC-14): a `.permissions`
+                // in a folder outside the allowlist would make some identities' filters uncompilable.
+                if name == ".permissions" && filter_path_ok(parent_dir(p)).is_err() {
+                    reasons.add(
+                        Some(&commit.id),
+                        Refusal::with(p, Code::Format, UNSUPPORTED),
+                    );
+                }
             }
-            seen.insert(p);
         }
-    }
 
-    // 1b. Names that cannot be represented in a josh filter (SEC-14): a `.permissions` in a
-    // folder outside the allowlist, or moving such a file to a folder with different readers,
-    // would make some identities' filters uncompilable.
-    const UNSUPPORTED: &str = "unsupported folder name";
-    for commit in commits {
-        for c in &commit.changes {
-            let p = c.path.as_str();
-            if c.new.is_some()
-                && base_name(p) == ".permissions"
-                && filter_path_ok(parent_dir(p)).is_err()
-            {
-                reasons.add(
-                    Some(&commit.id),
-                    Refusal::with(p, Code::Format, UNSUPPORTED),
-                );
-            }
-        }
-    }
-    for commit in commits {
-        let Some(pairs) = exact_renames(&commit.changes) else {
-            continue;
-        };
-        let u = universe(acl);
-        for (src, dst) in pairs {
-            let exotic = filter_path_ok(&src).is_err() || filter_path_ok(&dst).is_err();
-            if exotic && readers(acl, &u, &dst) != readers(acl, &u, &src) {
-                reasons.add(
-                    Some(&commit.id),
-                    Refusal::with(dst.as_str(), Code::Format, UNSUPPORTED),
-                );
-            }
-        }
-    }
-
-    // 2. Permission files, validated in the state produced by each commit.
-    let mut rights: BTreeMap<String, RightsText> = ctx
-        .base_rights
-        .iter()
-        .map(|(p, t)| (p.clone(), RightsText::Text(t.clone())))
-        .collect();
-    let mut states: Vec<Option<Acl>> = Vec::with_capacity(commits.len());
-    for commit in commits {
+        // 2. Permission files, validated in the state produced by this commit. Unauthorized
+        // permission edits are never applied to the candidate state, so they cannot leak cross-file
+        // errors or grant rights to subsequent commits (M11).
+        let mut next_rights = current_rights.clone();
         let mut changed: Vec<&Change> = Vec::new();
         for c in &commit.changes {
-            if !needs_text(&c.path) {
+            if !needs_text(&c.path) || unauthorized_paths.contains(c.path.as_str()) {
                 continue;
             }
             match &c.new {
@@ -708,93 +726,160 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
                         (Some(t), false) => RightsText::Text(t.clone()),
                         (None, false) => RightsText::NotUtf8,
                     };
-                    rights.insert(c.path.clone(), t);
+                    next_rights.insert(c.path.clone(), t);
                 }
                 None => {
-                    rights.remove(&c.path);
+                    next_rights.remove(&c.path);
                 }
             }
             changed.push(c);
         }
-        for c in changed {
-            if let Err(msg) = validate_change(acl, user, &c.path, c.new.is_some(), &rights) {
+        for c in &changed {
+            if let Err(msg) = validate_change(
+                base_acl,
+                &current_acl,
+                user,
+                &c.path,
+                c.new.is_some(),
+                &next_rights,
+            ) {
                 reasons.add(Some(&commit.id), Refusal::with(&c.path, Code::Format, msg));
             }
         }
-        // Rules of this state (backwards-compatible read) for computing readers.
-        let texts: Vec<(&str, &str)> = rights
-            .iter()
-            .filter_map(|(p, t)| match t {
-                RightsText::Text(t) => Some((p.as_str(), t.as_str())),
-                _ => None,
-            })
-            .collect();
-        let valid = rights.values().all(|t| matches!(t, RightsText::Text(_)));
+
         // Who administers the repository can change with the root rules, a group or the
         // directory: such a commit must leave at least one repository admin.
         let touches_admins = commit
             .changes
             .iter()
+            .filter(|c| !unauthorized_paths.contains(c.path.as_str()))
             .any(|c| c.path == ".permissions" || c.path.starts_with(".org/"));
-        states.push(if valid {
-            match Acl::from_files(texts) {
-                Ok(acl) => {
-                    if touches_admins && acl.admins.is_empty() {
-                        reasons.add(
-                            Some(&commit.id),
-                            Refusal::with(".permissions", Code::Format, NO_ADMIN),
-                        );
-                    }
-                    Some(acl)
-                }
-                Err(e) => {
-                    // The directory links files together (every cited name must be declared):
-                    // its errors are refusals, otherwise the pushed tip would make the repo unavailable.
-                    for msg in e.0.iter() {
-                        if msg.contains(IDENTITIES_PATH) || msg.contains(USERS_PATH) {
-                            // Deleting the only directory: already refused by its own deletion.
-                            if !rights.keys().any(|p| is_directory_path(p)) {
-                                continue;
-                            }
-                            let text = sanitize_directory_error(acl, user, msg);
-                            reasons.add(
-                                Some(&commit.id),
-                                Refusal::with(directory_in(&rights), Code::Format, text),
-                            );
-                        } else if let Some((dir, why)) = service_admin_error(msg) {
-                            // Needs the directory to tell a service account: refused here.
-                            // Never name a folder the caller cannot read at base H.
-                            let (p, text) = if acl.dir_role(user, dir).is_some() {
-                                let path = if dir.is_empty() {
-                                    ".permissions".to_string()
-                                } else {
-                                    format!("{dir}/.permissions")
-                                };
-                                (path, msg.clone())
-                            } else if let Some(group) = service_admin_group(why) {
-                                (format!(".org/groups/{group}.yaml"), why.to_string())
-                            } else {
-                                (directory_in(&rights).to_string(), why.to_string())
-                            };
-                            reasons.add(Some(&commit.id), Refusal::with(&p, Code::Format, text));
-                        }
-                    }
-                    None
-                }
+
+        let post_acl = if changed.is_empty() {
+            if rights_acl_valid {
+                Some(current_acl.clone())
+            } else {
+                None
             }
         } else {
-            None
-        });
+            // Rules of this state (backwards-compatible read) for computing readers and advancing ACL.
+            let texts: Vec<(&str, &str)> = next_rights
+                .iter()
+                .filter_map(|(p, t)| match t {
+                    RightsText::Text(t) => Some((p.as_str(), t.as_str())),
+                    _ => None,
+                })
+                .collect();
+            let valid = next_rights
+                .values()
+                .all(|t| matches!(t, RightsText::Text(_)));
+            if valid {
+                match Acl::from_files(texts) {
+                    Ok(acl) => {
+                        if touches_admins && acl.admins.is_empty() {
+                            reasons.add(
+                                Some(&commit.id),
+                                Refusal::with(".permissions", Code::Format, NO_ADMIN),
+                            );
+                        }
+                        Some(acl)
+                    }
+                    Err(e) => {
+                        // The directory links files together (every cited name must be declared):
+                        // its errors are refusals, otherwise the pushed tip would make the repo unavailable.
+                        for msg in e.0.iter() {
+                            if msg.contains(IDENTITIES_PATH) || msg.contains(USERS_PATH) {
+                                // Deleting the only directory: already refused by its own deletion.
+                                if !next_rights.keys().any(|p| is_directory_path(p)) {
+                                    continue;
+                                }
+                                let text =
+                                    sanitize_directory_error(base_acl, &current_acl, user, msg);
+                                reasons.add(
+                                    Some(&commit.id),
+                                    Refusal::with(directory_in(&next_rights), Code::Format, text),
+                                );
+                            } else if let Some((dir, why)) = service_admin_error(msg) {
+                                // Needs the directory to tell a service account: refused here.
+                                // Never name a folder the caller cannot read at base H or acl_before.
+                                let (p, text) = if can_reveal_dir(base_acl, &current_acl, user, dir)
+                                {
+                                    let path = if dir.is_empty() {
+                                        ".permissions".to_string()
+                                    } else {
+                                        format!("{dir}/.permissions")
+                                    };
+                                    (path, msg.clone())
+                                } else if let Some(group) = service_admin_group(why) {
+                                    (format!(".org/groups/{group}.yaml"), why.to_string())
+                                } else {
+                                    (directory_in(&next_rights).to_string(), why.to_string())
+                                };
+                                reasons
+                                    .add(Some(&commit.id), Refusal::with(&p, Code::Format, text));
+                            }
+                        }
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        };
+
+        // 1b (continued): moving an exotic-named file across folders with different readers.
+        if let Some(pairs) = exact_renames(&commit.changes) {
+            let acl_for_rename = post_acl.as_ref().unwrap_or(&current_acl);
+            let u = universe(acl_for_rename);
+            for (src, dst) in pairs {
+                let exotic = filter_path_ok(&src).is_err() || filter_path_ok(&dst).is_err();
+                if exotic && readers(acl_for_rename, &u, &dst) != readers(acl_for_rename, &u, &src)
+                {
+                    reasons.add(
+                        Some(&commit.id),
+                        Refusal::with(dst.as_str(), Code::Format, UNSUPPORTED),
+                    );
+                }
+            }
+        }
+
+        // Advance effective ACL and file tree ONLY if this commit had zero Unauthorized refusals.
+        if !commit_unauthorized {
+            let mut files_changed = false;
+            for c in &commit.changes {
+                if c.new.is_some() {
+                    files_changed |= current_files.insert(c.path.as_str());
+                } else {
+                    files_changed |= current_files.remove(c.path.as_str());
+                }
+            }
+            if !changed.is_empty() {
+                current_rights = next_rights;
+                rights_acl_valid = post_acl.is_some();
+            }
+            let mut acl_changed = false;
+            if let Some(next_acl) = &post_acl {
+                if !changed.is_empty() {
+                    current_acl = next_acl.clone();
+                    acl_changed = true;
+                }
+            }
+            if acl_changed || files_changed {
+                hidden_current = Some(hidden_paths_for(&current_acl, user, &current_files));
+            }
+        }
+
+        commit_states.push((atomic_admin, post_acl));
     }
 
     // 3. Same readers per commit, only when there are no unauthorized refusals.
     if !reasons.has_unauthorized() {
-        for (commit, state) in commits.iter().zip(&states) {
+        for (commit, (atomic_admin, state)) in commits.iter().zip(&commit_states) {
             let Some(state) = state else { continue };
             if commit.changes.is_empty() {
                 continue;
             }
-            if is_atomic_repository_admin_commit(acl, user, commit) {
+            if *atomic_admin {
                 continue;
             }
             let u = universe(state);
@@ -851,9 +936,10 @@ enum RightsText {
 }
 
 /// Validates a created, modified, or deleted permission file in the `rights` state produced
-/// by its commit.
+/// by its commit. Error redaction hides any folder unreadable under either `base_acl` or `acl_before`.
 fn validate_change(
-    acl: &Acl,
+    base_acl: &Acl,
+    acl_before: &Acl,
     user: &str,
     path: &str,
     present: bool,
@@ -883,7 +969,7 @@ fn validate_change(
                     }
                     if let RightsText::Text(t) = t {
                         if grants_mention(t, &needle) {
-                            if acl.dir_role(user, dir).is_some() {
+                            if can_reveal_dir(base_acl, acl_before, user, dir) {
                                 return Err(format!("group \"{name}\" is still used by {p}"));
                             }
                             hidden_use = true;
@@ -1196,10 +1282,11 @@ fn split_folder_error(msg: &str) -> Option<(&str, &str)> {
     msg.strip_prefix('/')?.split_once(": ")
 }
 
-/// Strips the leading `/{dir}: ` from a directory reference error when `user` cannot read `dir`.
-fn sanitize_directory_error(acl: &Acl, user: &str, msg: &str) -> String {
+/// Strips the leading `/{dir}: ` from a directory reference error when `user` cannot read `dir`
+/// under either base commit H or `acl_before`.
+fn sanitize_directory_error(base_acl: &Acl, acl_before: &Acl, user: &str, msg: &str) -> String {
     if let Some((dir, why)) = split_folder_error(msg) {
-        if acl.dir_role(user, dir).is_none() {
+        if !can_reveal_dir(base_acl, acl_before, user, dir) {
             return why.to_string();
         }
     }
@@ -2826,5 +2913,227 @@ mod tests {
         assert!(!UpstreamFailure::Denied
             .explanation()
             .contains("pull --rebase"));
+    }
+
+    #[test]
+    fn sequential_self_revocation_in_c1_blocks_c2_writes() {
+        let f = fx();
+        // C1: alice (admin on dev/) removes herself and @dev from dev/.permissions.
+        let revoke = "version: 2\ninherit: false\ngrants:\n  etienne: admin\n  bob: write\n";
+        assert_eq!(
+            check(
+                &f,
+                "alice",
+                vec![
+                    commit(vec![modify_text("dev/.permissions", revoke)]),
+                    commit(vec![modify("dev/notes.md")]),
+                ]
+            ),
+            one("dev/notes.md", Unauthorized)
+        );
+        // C2 trying to re-edit dev/.permissions after self-revocation is also refused.
+        let restore = "version: 2\ninherit: true\ngrants:\n  \"@dev\": write\n  alice: admin\n";
+        assert_eq!(
+            check(
+                &f,
+                "alice",
+                vec![
+                    commit(vec![modify_text("dev/.permissions", revoke)]),
+                    commit(vec![modify_text("dev/.permissions", restore)]),
+                ]
+            ),
+            one("dev/.permissions", Unauthorized)
+        );
+        // Downgrading self to read-only (with inherit: true) also blocks C2 writes.
+        let read_only = "version: 2\ninherit: true\ngrants:\n  bob: write\n";
+        assert_eq!(
+            check(
+                &f,
+                "alice",
+                vec![
+                    commit(vec![modify_text("dev/.permissions", read_only)]),
+                    commit(vec![add("dev/new.md", "x")]),
+                ]
+            ),
+            one("dev/new.md", Unauthorized)
+        );
+    }
+
+    #[test]
+    fn sequential_closed_subfolder_in_c1_blocks_c2_writes() {
+        let f = fx();
+        // C1: alice closes dev/closed/ to everyone except etienne.
+        let closed = "version: 2\ninherit: false\ngrants:\n  etienne: admin\n";
+        assert_eq!(
+            check(
+                &f,
+                "alice",
+                vec![
+                    commit(vec![add_text("dev/closed/.permissions", closed)]),
+                    commit(vec![add("dev/closed/secret.md", "x")]),
+                ]
+            ),
+            one("dev/closed/secret.md", Unauthorized)
+        );
+        // Even creating a file colliding with the newly closed folder name is refused.
+        assert_eq!(
+            check(
+                &f,
+                "alice",
+                vec![
+                    commit(vec![add_text("dev/closed/.permissions", closed)]),
+                    commit(vec![add("dev/closed", "x")]),
+                ]
+            ),
+            one("dev/closed", Unauthorized)
+        );
+    }
+
+    #[test]
+    fn sequential_repo_admin_self_demotion_in_c1_blocks_c2_org_edits() {
+        let mut rights = rights();
+        rights.remove(".org/users.yaml");
+        rights.insert(".org/identities.yaml".into(), identities_yaml(""));
+        let mut all_paths = paths();
+        all_paths.retain(|p| p != ".org/users.yaml");
+        all_paths.push(".org/identities.yaml".into());
+        let id_fx = Fx {
+            acl: Acl::from_files(rights.iter().map(|(p, t)| (p.as_str(), t.as_str()))).unwrap(),
+            rights,
+            paths: all_paths,
+        };
+        // C1: antoine removes himself from root .permissions while keeping etienne as admin.
+        let demote = "version: 2\ngrants:\n  \"@all\": read\n  etienne: admin\n";
+        let updated_dir = identities_yaml("  agent-ci:\n    type: service\n    sub: mch_1\n");
+        assert_eq!(
+            check(
+                &id_fx,
+                "antoine",
+                vec![
+                    commit(vec![modify_text(".permissions", demote)]),
+                    commit(vec![modify_text(".org/identities.yaml", &updated_dir)]),
+                ]
+            ),
+            one(".org/identities.yaml", Unauthorized)
+        );
+    }
+
+    #[test]
+    fn sequential_create_private_subfolder_keeping_access_allows_c2_write() {
+        let f = fx();
+        let private_admin = "version: 2\ninherit: false\ngrants:\n  alice: admin\n";
+        assert!(check(
+            &f,
+            "alice",
+            vec![
+                commit(vec![add_text("dev/private/.permissions", private_admin)]),
+                commit(vec![add("dev/private/notes.md", "x")]),
+            ]
+        )
+        .is_empty());
+
+        let private_write =
+            "version: 2\ninherit: false\ngrants:\n  etienne: admin\n  alice: write\n";
+        assert!(check(
+            &f,
+            "alice",
+            vec![
+                commit(vec![add_text("dev/team/.permissions", private_write)]),
+                commit(vec![add("dev/team/notes.md", "x")]),
+            ]
+        )
+        .is_empty());
+        // Keeping only write (not admin) still blocks C2 from modifying dev/team/.permissions.
+        assert_eq!(
+            check(
+                &f,
+                "alice",
+                vec![
+                    commit(vec![add_text("dev/team/.permissions", private_write)]),
+                    commit(vec![modify_text("dev/team/.permissions", private_admin)]),
+                ]
+            ),
+            one("dev/team/.permissions", Unauthorized)
+        );
+    }
+
+    #[test]
+    fn sequential_unauthorized_elevation_never_advances_acl_across_commits() {
+        let f = fx();
+        // Valid-YAML unauthorized elevation in C1, followed by an authorized C2, must STILL not
+        // advance current_acl for C3 (M11).
+        let valid_elev = "version: 2\ninherit: true\ngrants:\n  \"@all\": read\n  \"@rh\": write\n  \"@rh-directors\": admin\n  claire: admin\n";
+        let private = "version: 2\ninherit: false\ngrants:\n  claire: admin\n";
+        assert_eq!(
+            check(
+                &f,
+                "claire",
+                vec![
+                    commit(vec![modify_text("rh/.permissions", valid_elev)]),
+                    commit(vec![modify("rh/note-interne.md")]),
+                    commit(vec![add_text("rh/prive/.permissions", private)]),
+                ]
+            ),
+            vec![
+                ("rh/.permissions".to_string(), Unauthorized),
+                ("rh/prive/.permissions".to_string(), Unauthorized),
+            ]
+        );
+    }
+
+    #[test]
+    fn sequential_hidden_at_base_remains_unwritable_after_c1_group_edit() {
+        let f = fx();
+        // antoine is a repo admin but cannot see rh/direction/ at base H.
+        assert_eq!(f.acl.dir_role("antoine", "rh/direction"), None);
+        let add_self = "version: 1\nmembers:\n  - carole\n  - antoine\n";
+        assert_eq!(
+            check(
+                &f,
+                "antoine",
+                vec![
+                    commit(vec![modify_text(".org/groups/rh-directors.yaml", add_self)]),
+                    commit(vec![add("rh/direction/blind.md", "x")]),
+                ]
+            ),
+            one("rh/direction/blind.md", Unauthorized)
+        );
+    }
+
+    #[test]
+    fn sequential_group_deletion_redacts_folder_closed_in_c1() {
+        let mut rights = rights();
+        rights.insert(
+            ".org/groups/secret-ops.yaml".into(),
+            "version: 1\nmembers:\n  - carole\n".into(),
+        );
+        let mut all_paths = paths();
+        all_paths.push(".org/groups/secret-ops.yaml".into());
+        let fx = Fx {
+            acl: Acl::from_files(rights.iter().map(|(p, t)| (p.as_str(), t.as_str()))).unwrap(),
+            rights,
+            paths: all_paths,
+        };
+        // C1: antoine creates dev/vault/.permissions closed to himself and referencing @secret-ops.
+        // C2: antoine tries to delete .org/groups/secret-ops.yaml; error must not leak dev/vault/.
+        let vault = "version: 2\ninherit: false\ngrants:\n  \"@secret-ops\": admin\n";
+        let r = lines(
+            &fx,
+            "antoine",
+            vec![
+                commit(vec![add_text("dev/vault/.permissions", vault)]),
+                commit(vec![del(".org/groups/secret-ops.yaml", "a")]),
+            ],
+        );
+        assert!(
+            r.iter().any(|l| {
+                l.contains(".org/groups/secret-ops.yaml: format:")
+                    && l.contains("group \"secret-ops\" is still used by a permissions file")
+            }),
+            "{r:?}"
+        );
+        for line in &r {
+            assert!(!line.contains("vault"), "{line}");
+        }
     }
 }

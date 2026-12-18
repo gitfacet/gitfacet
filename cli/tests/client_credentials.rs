@@ -324,3 +324,117 @@ fn half_given_credentials_wrong_secret_or_no_endpoint_fail_without_storing() {
     assert!(!dir.join("hosts.json").exists());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn login_and_logout_manage_domain_scoped_git_config_end_to_end() {
+    let m = start(true);
+    let dir = temp_dir("git-config");
+    let global_git = dir.join("gitconfig");
+
+    let out = gfct(&dir, &["auth", "login", "--url", &m.origin], ENV, None);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains(&format!("✓ git uses gfct for {} credentials", m.origin)),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!(
+            "✓ git enables pull.rebase and rebase.autoStash for {} repositories",
+            m.origin
+        )),
+        "{err}"
+    );
+
+    let include_key = format!("includeIf.hasconfig:remote.*.url:{}/**.path", m.origin);
+    let get_include = Command::new("git")
+        .args(["config", "--global", "--get-all", &include_key])
+        .env("GIT_CONFIG_GLOBAL", &global_git)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(get_include.status.success());
+    let managed_path = PathBuf::from(String::from_utf8(get_include.stdout).unwrap().trim());
+    assert!(managed_path.starts_with(dir.join("git")));
+    assert!(managed_path.is_file());
+
+    let matching_repo = dir.join("repo-gateway");
+    std::fs::create_dir_all(&matching_repo).unwrap();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&matching_repo)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args([
+            "remote",
+            "add",
+            "origin",
+            &format!("{}/acme/brain.git", m.origin),
+        ])
+        .current_dir(&matching_repo)
+        .status()
+        .unwrap()
+        .success());
+
+    let other_repo = dir.join("repo-github");
+    std::fs::create_dir_all(&other_repo).unwrap();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&other_repo)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args([
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/brain.git",
+        ])
+        .current_dir(&other_repo)
+        .status()
+        .unwrap()
+        .success());
+
+    let get = |repo: &Path, key: &str| {
+        let out = Command::new("git")
+            .args(["config", "--get", key])
+            .current_dir(repo)
+            .env("GIT_CONFIG_GLOBAL", &global_git)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        out.status
+            .success()
+            .then(|| String::from_utf8(out.stdout).unwrap().trim().to_string())
+    };
+    assert_eq!(get(&matching_repo, "pull.rebase").as_deref(), Some("true"));
+    assert_eq!(
+        get(&matching_repo, "rebase.autoStash").as_deref(),
+        Some("true")
+    );
+    assert_eq!(get(&other_repo, "pull.rebase"), None);
+    assert_eq!(get(&other_repo, "rebase.autoStash"), None);
+
+    let out = gfct(&dir, &["auth", "logout", "--url", &m.origin], &[], None);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!managed_path.exists());
+    assert_eq!(get(&matching_repo, "pull.rebase"), None);
+    assert_eq!(get(&matching_repo, "rebase.autoStash"), None);
+
+    let get_include_after = Command::new("git")
+        .args(["config", "--global", "--get-all", &include_key])
+        .env("GIT_CONFIG_GLOBAL", &global_git)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(!get_include_after.status.success());
+
+    let _ = std::fs::remove_dir_all(dir);
+}

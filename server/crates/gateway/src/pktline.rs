@@ -425,6 +425,8 @@ pub struct ReceiveRequest<'a> {
     pub push_options: bool,
     /// True if the client sent `shallow` lines (shallow clone).
     pub shallow: bool,
+    /// Validated lowercased 40-char hex OIDs sent in `shallow <id>` pkt-lines.
+    pub shallow_oids: Vec<String>,
     /// Packfile following the commands (empty for a deletion).
     pub pack: &'a [u8],
 }
@@ -459,7 +461,7 @@ pub fn parse_receive_request(body: &[u8]) -> Result<ReceiveRequest<'_>, PktError
     let mut rest = body;
     let mut commands = Vec::new();
     let mut caps: Vec<String> = Vec::new();
-    let mut shallow = false;
+    let mut shallow_oids = Vec::new();
     loop {
         let (pkt, r) = next_pkt(rest)?;
         rest = r;
@@ -470,11 +472,14 @@ pub fn parse_receive_request(body: &[u8]) -> Result<ReceiveRequest<'_>, PktError
         };
         let line = std::str::from_utf8(d).map_err(|_| PktError::Malformed("non UTF-8"))?;
         let line = line.strip_suffix('\n').unwrap_or(line);
+        if line == "shallow" {
+            return Err(PktError::Malformed("shallow line"));
+        }
         if let Some(id) = line.strip_prefix("shallow ") {
             if !is_hex40(id) {
                 return Err(PktError::Malformed("shallow line"));
             }
-            shallow = true;
+            shallow_oids.push(id.to_ascii_lowercase());
             continue;
         }
         if line.starts_with("push-cert") {
@@ -519,11 +524,13 @@ pub fn parse_receive_request(body: &[u8]) -> Result<ReceiveRequest<'_>, PktError
             }
         }
     }
+    let shallow = !shallow_oids.is_empty();
     Ok(ReceiveRequest {
         commands,
         caps,
         push_options,
         shallow,
+        shallow_oids,
         pack: rest,
     })
 }
@@ -876,7 +883,7 @@ mod tests {
             }]
         );
         assert!(r.has_cap("side-band-64k") && r.has_cap("report-status"));
-        assert!(!r.push_options && !r.shallow);
+        assert!(!r.push_options && !r.shallow && r.shallow_oids.is_empty());
         assert_eq!(r.pack, b"PACK\x00\x00\x00\x02rest");
 
         // Two commands, including a deletion; no packfile.
@@ -913,9 +920,29 @@ mod tests {
         let bad = format!("{O} {N}\0report-status\n");
         assert!(parse_receive_request(&pkts(&[Some(&bad), None])).is_err());
         let shallow = format!("shallow {O}\n");
+        let upper_n = N.to_ascii_uppercase();
+        let shallow_upper = format!("shallow {upper_n}\n");
         let cmd = format!("{O} {N} refs/heads/main\0report-status\n");
-        let body = pkts(&[Some(&shallow), Some(&cmd), None]);
-        assert!(parse_receive_request(&body).unwrap().shallow);
+        let body = pkts(&[Some(&shallow), Some(&shallow_upper), Some(&cmd), None]);
+        let parsed = parse_receive_request(&body).unwrap();
+        assert!(parsed.shallow);
+        assert_eq!(parsed.shallow_oids, vec![O.to_string(), N.to_string()]);
+
+        // Malformed shallow lines are rejected.
+        for bad_shallow in [
+            "shallow\n",
+            "shallow \n",
+            "shallow 1234\n",
+            "shallow zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\n",
+            &format!("shallow {O} extra\n"),
+        ] {
+            let body = pkts(&[Some(bad_shallow), Some(&cmd), None]);
+            assert_eq!(
+                parse_receive_request(&body),
+                Err(PktError::Malformed("shallow line")),
+                "expected Malformed for {bad_shallow:?}"
+            );
+        }
     }
 
     #[test]
