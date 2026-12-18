@@ -98,15 +98,29 @@ export function gitMirrorEnv(token: string, pathEnv = process.env.PATH ?? "/usr/
   };
 }
 
-async function runGit(args: string[], cwd: string, token: string): Promise<void> {
+export async function runGit(args: string[], cwd: string, token: string, timeoutMs?: number): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const child = spawn("git", args, {
       cwd,
       env: gitMirrorEnv(token) as NodeJS.ProcessEnv,
-      stdio: ["ignore", "ignore", "pipe"],
+      stdio: "ignore",
+      detached: !!timeoutMs && process.platform !== "win32",
     });
+    const timer = timeoutMs && setTimeout(() => {
+      if (!child.pid) return;
+      try {
+        if (process.platform === "win32") child.kill("SIGKILL");
+        else process.kill(-child.pid, "SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    }, timeoutMs);
     child.on("error", () => reject(new Error("git mirror unavailable")));
-    child.on("close", (code: number | null) => (code === 0 ? resolve() : reject(new Error("git mirror failed"))));
+    child.on("close", (code: number | null) => {
+      if (timer) clearTimeout(timer);
+      if (code === 0) resolve();
+      else reject(new Error("git mirror failed"));
+    });
   });
 }
 

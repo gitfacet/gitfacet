@@ -3,6 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { handleWebhook, MAX_WEBHOOK_BYTES, verifySignature, type WebhookDeps } from "./github-webhook.ts";
+import { syncInstallation } from "./github-sync.ts";
 import { memoryStore } from "./testing/memory-store.ts";
 
 const SECRET = "webhook-secret-for-tests";
@@ -102,4 +103,31 @@ test("unknown installation -> 200 with no writes", async () => {
   assert.equal(s.store.state.writes, 0);
   assert.deepEqual(s.synced, []);
   assert.equal(s.store.state.installations.length, 1);
+});
+
+test("adding a repository to a backup installation refreshes its status without discovering origins", async () => {
+  const { store, deps } = await setup();
+  store.state.installations[0].backupOnly = true;
+  store.state.repos = [];
+  const calls: string[] = [];
+  deps.syncInstallation = (id) => syncInstallation(id, {
+    store, appJwt: () => "app", forgetTokens: deps.forgetTokens,
+    metadataToken: async () => { calls.push("token"); return "metadata"; },
+    client: {
+      async getInstallation() {
+        calls.push("status");
+        return { id, account: { id: 1, login: "acme", type: "Organization" }, repository_selection: "selected",
+          html_url: "https://github.com/acme", suspended_at: null };
+      },
+      async listInstallationRepos() {
+        calls.push("repositories");
+        return [{ id: 85, full_name: "acme/extra", name: "extra", default_branch: "main", private: true }];
+      },
+    },
+  });
+  const event = delivery("installation_repositories", { installation: { id: 7 }, action: "added" });
+  assert.equal(await handleWebhook(event, SECRET, deps), 200);
+  assert.deepEqual(calls, ["status"]);
+  assert.ok(store.state.installations[0].lastSyncedAt);
+  assert.deepEqual(store.state.repos, []);
 });

@@ -221,7 +221,7 @@ Workspace creation MUST let the user choose the public organization handle and i
 name while starting private managed-repository provisioning automatically. Onboarding MUST
 have exactly `Workspace`, `Team`, and `Done` steps. `Done` MUST show the stable clone URL and only the commands to clone it
 (`gfct auth login --url` followed by `git clone`). Optional customer BYO
-GitHub MUST be moved to Workspace Settings as a Phase 2 backup origin and MUST NOT be required for
+GitHub MUST be moved to Workspace Settings as an outbound backup destination and MUST NOT be required for
 managed onboarding.
 
 #### Scenario: managed workspace completes onboarding
@@ -237,3 +237,30 @@ managed onboarding.
 - **WHEN** the owner reaches `Done`
 - **THEN** the UI shows a retryable pending state
 - **AND** it does not disclose upstream details or treat the state as a cross-tenant 404
+
+### Requirement: explicit one-way backups of migrated repositories
+
+GitFacet Storage MUST remain the only served origin of a migrated repository. An operator MAY
+enable asynchronous export of the complete Git history reachable from `main` to its original
+private repository. Migration or linking an installation alone MUST NOT enable export.
+
+#### Scenario: a restricted commit reaches the backup
+
+- **GIVEN** a ready managed repository and an approved private destination on the same workspace's backup-only installation
+- **WHEN** a write to managed `main` changes a restricted file or an access policy
+- **THEN** the next reconciliation pushes the full commit and its ancestors without applying facet filters
+- **AND** the destination has the same commit ID, including `.org/` and `.permissions`
+- **AND** the managed write succeeds independently of backup availability
+
+#### Scenario: a backup changes independently
+
+- **WHEN** the external repository receives a push or its installation gains access to more repositories
+- **THEN** GitFacet MUST NOT fetch any external commits or create serving repositories from that installation
+- **AND** a divergent destination or a ref changed during transfer MUST NOT be overwritten
+- **AND** admins can see the last successful check, inspect failures and request another check in Settings
+
+#### Scenario: an external connection becomes unsafe or is removed
+
+- **WHEN** the destination becomes public, changes identity or owner, or its installation loses access
+- **THEN** the worker MUST stop exporting to it and expose a paused or failed status
+- **AND** detaching that installation MUST remove its backup bindings without deleting managed data or external copies

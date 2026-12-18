@@ -17,6 +17,7 @@ export type InstallationRow = {
   repositorySelection: "all" | "selected";
   htmlUrl: string;
   status: InstallationStatus;
+  backupOnly?: boolean;
   lastSyncedAt: string | null;
   lastSyncError: string | null;
 };
@@ -72,6 +73,7 @@ export type DetachServiceAccountImpact = {
 };
 
 export type InstallationDetachImpact = {
+  backupCount?: number;
   installationId: number;
   accountLogin: string;
   repos: { id: string; githubRepo: string; enabled: boolean }[];

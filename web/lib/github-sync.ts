@@ -53,6 +53,14 @@ export async function syncInstallation(installationId: number, deps: SyncDeps): 
     return "synced";
   }
 
+  // Keep the GitHub App status current, but never discover a serving origin
+  // through an installation dedicated to outbound copies.
+  if (known.backupOnly) {
+    deps.forgetTokens(installationId);
+    await deps.store.setSyncResult(installationId, null);
+    return "synced";
+  }
+
   let repos: GhRepo[];
   try {
     repos = await deps.client.listInstallationRepos(await deps.metadataToken(installationId));
