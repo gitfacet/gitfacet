@@ -13,7 +13,6 @@ import {
   type ClientSecretStore,
   type ExchangeDeps,
 } from "./client-credentials.ts";
-import { RateLimiter } from "./rate-limit.ts";
 import type { MachineOwnership } from "./service-accounts.ts";
 import { memoryStore } from "./testing/memory-store.ts";
 
@@ -215,12 +214,4 @@ test("token requests: Basic or body credentials, client_credentials only, 15 min
   assert.deepEqual(parseTokenRequest(null, "grant_type=client_credentials&client_id=a&client_secret=b&expires_in=86400"), { ok: false, status: 400, error: "invalid_request" });
   assert.deepEqual(parseTokenRequest(basic, "grant_type=client_credentials&client_secret=b"), { ok: false, status: 400, error: "invalid_request" });
   assert.deepEqual(parseTokenRequest(null, "grant_type=client_credentials&client_id=a"), { ok: false, status: 401, error: "invalid_client" });
-});
-
-test("the rate limiter refuses past the limit and resets after the window", () => {
-  let now = 0;
-  const rl = new RateLimiter(2, 1000, () => now);
-  assert.deepEqual([rl.take("a"), rl.take("a"), rl.take("a"), rl.take("b")], [true, true, false, true]);
-  now = 1000;
-  assert.equal(rl.take("a"), true);
 });

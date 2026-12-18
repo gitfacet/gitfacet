@@ -32,7 +32,11 @@ resource "railway_volume" "gateway_cache" {
 # code of the images (server/, web/): a variable an image requires that its service lacks, or a
 # variable nothing reads, fails the dry run. Names only reach that check (output variable_names).
 locals {
-  web_variables = merge(var.web_variables, { PORT = "3000", HOSTNAME = "::" })
+  web_variables = merge(var.web_variables, {
+    PORT                         = "3000"
+    HOSTNAME                     = "::"
+    GITFACET_TRUST_RAILWAY_PROXY = "1"
+  })
   web_secret_variables = merge(var.web_secret_variables, {
     INTERNAL_API_SECRET = random_password.internal_api_secret.result
     GITHUB_STATE_SECRET = random_password.github_state_secret.result

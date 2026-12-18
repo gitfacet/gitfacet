@@ -2,7 +2,7 @@
 
 import { useActionState, useEffect, useId, useRef, useState } from "react";
 import { CONTACT_MESSAGE_MAX } from "@/lib/contact";
-import { requestBusinessContact, type ContactState } from "./actions";
+import { requestBusinessContact, type FormState } from "@/lib/public-form-client";
 
 /** "Talk to us" button for the Business plan: opens a dialog asking for an email and why they are interested. */
 export function TalkToUs({ className = "gf-button gf-button-primary" }: { className?: string }) {
@@ -32,7 +32,7 @@ export function TalkToUs({ className = "gf-button gf-button-primary" }: { classN
 }
 
 function ContactForm({ titleId, onDone }: { titleId: string; onDone: () => void }) {
-  const [state, action, pending] = useActionState<ContactState, FormData>(requestBusinessContact, { status: "idle" });
+  const [state, action, pending] = useActionState<FormState, FormData>(requestBusinessContact, { status: "idle" });
   const id = useId();
   const done = useRef<HTMLButtonElement>(null);
   useEffect(() => {

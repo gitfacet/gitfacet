@@ -1,6 +1,7 @@
 import "server-only";
 import { randomBytes } from "node:crypto";
 import { headers } from "next/headers";
+import { authHeaders } from "@/lib/client-ip";
 import { redirect } from "next/navigation";
 import { auth, hasActiveWorkspaceMembership, issuerUrl } from "@/lib/server/auth";
 import { currentIdentityFromSession } from "@/lib/oauth-membership";
@@ -34,7 +35,7 @@ async function memberRole(userId: string, orgId: string): Promise<Role | null> {
 async function rawSession() {
   // Headers first: reading them marks the page as rendered on demand. The image build has no
   // DATABASE_URL, so auth() must not run while Next.js prerenders.
-  const requestHeaders = await headers();
+  const requestHeaders = authHeaders(await headers());
   return auth().api.getSession({ headers: requestHeaders });
 }
 
@@ -121,7 +122,7 @@ export async function getOrg(orgId: string): Promise<{ slug: string | null; name
 export function orgNamer(): OrgNamer {
   return {
     async rename(orgId, name) {
-      await auth().api.updateOrganization({ headers: await headers(), body: { organizationId: orgId, data: { name } } });
+      await auth().api.updateOrganization({ headers: authHeaders(await headers()), body: { organizationId: orgId, data: { name } } });
     },
   };
 }
@@ -182,7 +183,7 @@ export function teamClient(): TeamClient {
     },
     async invite(orgId, _inviterUserId, email, role) {
       try {
-        await auth().api.createInvitation({ headers: await headers(), body: { organizationId: orgId, email, role: authRole(role) } });
+        await auth().api.createInvitation({ headers: authHeaders(await headers()), body: { organizationId: orgId, email, role: authRole(role) } });
         return "ok";
       } catch (err) {
         const msg = String((err as { body?: { code?: string }; message?: string })?.body?.code ?? (err as Error)?.message ?? "");
@@ -206,7 +207,7 @@ export function teamClient(): TeamClient {
       // Scoped to the organization: an id from another workspace is treated as missing.
       const { rows } = await query<{ email: string }>(`SELECT email FROM "invitation" WHERE id = $1 AND "organizationId" = $2`, [invitationId, orgId]);
       if (!rows[0]) return;
-      await auth().api.cancelInvitation({ headers: await headers(), body: { invitationId } });
+      await auth().api.cancelInvitation({ headers: authHeaders(await headers()), body: { invitationId } });
       // The account made for this invitation goes too, if nobody ever used it and no other invitation names it.
       try {
         await query(`DELETE FROM "user" u WHERE u.email = lower($1) AND ${RESERVED_ACCOUNT}`, [rows[0].email]);
@@ -218,7 +219,7 @@ export function teamClient(): TeamClient {
       // Better Auth takes the membership's own id; looked up within the organization only.
       const { rows } = await query<{ id: string }>(`SELECT id FROM "member" WHERE "userId" = $1 AND "organizationId" = $2`, [userId, orgId]);
       if (!rows[0]) throw new Error("member not found");
-      await auth().api.updateMemberRole({ headers: await headers(), body: { organizationId: orgId, memberId: rows[0].id, role: authRole(role) } });
+      await auth().api.updateMemberRole({ headers: authHeaders(await headers()), body: { organizationId: orgId, memberId: rows[0].id, role: authRole(role) } });
     },
   };
 }

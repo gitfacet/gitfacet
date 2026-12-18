@@ -5,14 +5,14 @@ import Link from "next/link";
 import { CheckCircle2, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AuthShell, Field, FormError } from "@/components/auth/ui";
-import { requestAccess, type RequestAccessState } from "@/app/request-access/actions";
+import { requestAccess, type FormState } from "@/lib/public-form-client";
 import { REASON_MAX } from "@/lib/request-access";
 
 const SUBTITLE =
   "GitFacet is in beta and demand is high. We're enrolling new organizations on a rolling basis, as our capacity allows. Leave your email and we'll reach out.";
 
 export function RequestAccessForm() {
-  const [state, action, pending] = useActionState<RequestAccessState, FormData>(requestAccess, { status: "idle" });
+  const [state, action, pending] = useActionState<FormState, FormData>(requestAccess, { status: "idle" });
   const [email, setEmail] = useState("");
   // The optional question opens once an email has been typed.
   const showReason = email.includes("@");
@@ -65,6 +65,7 @@ export function RequestAccessForm() {
             <textarea
               id="reason"
               name="reason"
+              defaultValue={state.status === "error" ? state.values.reason : undefined}
               rows={4}
               maxLength={REASON_MAX}
               className="w-full rounded-lg border border-input bg-transparent px-3 py-2 text-sm outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30"

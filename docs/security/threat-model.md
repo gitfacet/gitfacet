@@ -197,3 +197,34 @@ If one of them falls, the model must be revisited.
 | Pre-existing symlinks, submodules and unsafe filenames | Outside gateway scope for content already present in the upstream history. Newly pushed instances remain subject to the push checks. |
 | Compromise of GitHub, Clerk, Railway or Vercel | Out of scope. |
 | Internal defects of josh-proxy | Tracked through version monitoring and image scanning (CI gates), not by auditing its code. |
+
+## Web rate limits
+
+**Trust boundary.** Only the Railway web service enables `GITFACET_TRUST_RAILWAY_PROXY=1`.
+The [public ingress](https://docs.railway.com/networking/public-networking/specs-and-limits)
+must overwrite `X-Real-IP` with the remote peer. Do not expose the web listener directly or
+forward arbitrary headers through private services. Ignore `X-Forwarded-For`. Accept a single
+`CF-Connecting-IP` only behind a peer in the [Cloudflare network list](https://api.cloudflare.com/client/v4/ips).
+Review the snapshot in `web/lib/client-ip.ts` when these ranges change. Treat mapped IPv4
+addresses as IPv4, group IPv6 clients by /64 and use one shared bucket when no trusted
+address is available. The public auth router and server calls replace the internal IP header
+before Better Auth sees it. IP addresses are never an authorization decision.
+
+| Surface | Window | Scope |
+| --- | --- | --- |
+| `POST /api/oauth/token` | 120/minute, then 30/minute | Address, then parsed client ID |
+| `POST /api/forms` from request access | 5/10 minutes | Address, valid submissions |
+| `POST /api/forms` from pricing | 5/hour | Address, valid submissions |
+| `/api/auth/*` | Better Auth and plugin rules, including 3/10 seconds for email sign-in | Address and normalized route, rolling from last allowed attempt |
+
+The web service serializes increments per key in Postgres. `web_rate_limits` stores a
+domain-separated HMAC-SHA256 digest using `BETTER_AUTH_SECRET`, a count and an expiry.
+Rotating that secret starts fresh counters. Expired entries are reusable immediately and
+pruned in batches under traffic. The limiter logs only event, scope, storage and delay.
+A refusal returns HTTP 429, `Retry-After` in seconds and `Cache-Control: no-store`.
+
+When Postgres fails, each process falls back to at most 10,000 entries and retries shared
+storage after five seconds. New keys are refused at capacity. Local allowances are independent
+of previous database counts and other replicas and disappear on restart. A shared NAT can
+combine unrelated users. These limits do not bound distributed traffic, outbound email,
+resource creation or Git gateway work. The DNS-only Git hostname bypasses Cloudflare.
