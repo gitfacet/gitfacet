@@ -32,10 +32,17 @@ keeps working exactly as before for people with direct access.
   access to the external repository can read every file and its whole history, and anyone who can
   push to its `main` can change `.org/` and `.permissions`. That makes them repository admins in
   practice, whatever the permission files say.
-- A **permissions guard** reports a check on GitHub (check run) or GitLab (commit status) for every
-  pull or merge request and every push to `main`. The check validates permission files with the
-  same rules as gateway push. Setup verifies, and keeps showing in Settings, whether branch
-  protection makes this check required.
+- An optional **permissions check** (`GitFacet / permissions`) reports on GitHub (check run) or
+  GitLab (commit status) for every pull or merge request and every new head of `main`. It
+  validates permission files with the same rules as gateway push. Pull request authors are
+  identified only by a GitHub account linked to their GitFacet user, never by email. It is off
+  until an admin turns it on, at onboarding or later in repository Settings, and Settings shows
+  whether branch protection makes it required.
+- An optional **collaborator import** (GitHub only), at onboarding or later in repository
+  Settings, pre-approves the repository's collaborators by GitHub account ID. They join the
+  workspace by continuing with GitHub, with no grants. An admin then adds them to
+  `.org/identities.yaml` in one confirmed commit. People who lose GitHub access are flagged to
+  admins, never removed automatically.
 - When the external `main` carries invalid permission files, GitFacet still refuses service with
   HTTP 503 (unchanged), and now also alerts repository admins with the offending commit.
 - If the external `main` is rewritten (force push), GitFacet follows it: views are recomputed and
@@ -54,8 +61,8 @@ keeps working exactly as before for people with direct access.
 ### New Capabilities
 - `external-repository`: connecting an existing GitHub or GitLab repository as the source of
   truth. Covers credentials and scopes, the direct-access acknowledgment, bootstrapping
-  permission files, detecting and processing new upstream commits, the permissions guard, alerts for
-  invalid rules and rewrites, and disconnecting.
+  permission files, detecting and processing new upstream commits, the optional permissions check
+  and collaborator import, alerts for invalid rules and rewrites, and disconnecting.
 
 ### Modified Capabilities
 - `workspace-onboarding`: repository creation offers the hosting choice. The rule that the
@@ -76,7 +83,9 @@ keeps working exactly as before for people with direct access.
     external identity columns, acknowledgment, guard status and last processed head (new migration).
   - Encrypted storage for GitLab tokens.
   - Push and pull/merge request webhook handlers (`web/lib/github-webhook.ts`, new GitLab handler).
-  - Guard worker that posts checks and statuses.
+  - Guard worker that posts checks and statuses when the check is on.
+  - Collaborator import, pre-approvals keyed by GitHub account ID, joining through "Continue with
+    GitHub", and the confirmed directory commit.
   - Reuses the existing bootstrap code (`web/lib/onboarding-bootstrap.ts`, `existingAclProblems`).
   - I4 (`web/lib/internal-api.ts`, `repo-token`).
 - **server/**:
@@ -86,7 +95,9 @@ keeps working exactly as before for people with direct access.
     control plane.
   - Sync endpoint, called by the web control plane on push events, that processes and propagates
     a new head.
-- **GitHub App:** the customer app needs `checks: write`, push and pull request webhooks. Customers must let the
+- **GitHub App:** the customer app needs `checks: write`, read access to collaborators and
+  organization members (exact permissions to confirm against GitHub's docs), and push, pull
+  request, member and membership webhooks. Customers must let the
   app push to a protected `main` (bypass list) and make the GitFacet check required.
 - **GitLab:** a new dependency on the GitLab REST API (commit statuses, push and merge request webhooks, token
   introspection) and Git over HTTPS with project access tokens. Starts with gitlab.com.

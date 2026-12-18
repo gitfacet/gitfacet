@@ -23,15 +23,35 @@ Creating a repository (in onboarding or later) MUST ask where it lives: `GitFace
 - **WHEN** an owner looks for a way to point it at an existing GitHub repository
 - **THEN** Settings offers no such switch and states that moving a repository between hosting options is not supported
 
+### Requirement: optional external setup steps during onboarding
+
+For an external GitHub repository, onboarding SHALL offer two optional steps after the connection: importing collaborators (in `Team`) and turning on the permissions check on pull requests. Each MUST have a skip action, MUST NOT block `Done`, and MUST say it can be done later in repository Settings. For GitLab, only the permissions check is offered.
+
+#### Scenario: owner sets up both
+
+- **WHEN** the owner imports collaborators in `Team` and turns on the permissions check
+- **THEN** `Done` lists both as set up, with the link to make the check required on GitHub
+
+#### Scenario: owner skips both
+
+- **WHEN** the owner skips both steps
+- **THEN** `Done` shows the clone URL and a line saying collaborators and the permissions check can be set up later in repository Settings
+
 ### Requirement: external repository readiness during onboarding
 
-For an external repository, `Done` MUST be reached only once the connection is acknowledged and valid permission files are at the external head. Until then onboarding MUST show what is missing (installation, repository selection, credential, acknowledgment, bootstrap) and MUST NOT expose a clone URL.
+For an external repository, `Done` MUST be reached only once the connection is acknowledged and valid permission files are at the external head; optional setup steps MUST NOT be required. Until then onboarding MUST show what is missing (installation, repository selection, credential, acknowledgment, bootstrap) and MUST NOT expose a clone URL.
 
 #### Scenario: bootstrap pending
 
 - **GIVEN** the owner selected an external repository without `.org/identities.yaml`
 - **WHEN** they reach the end of the `Workspace` step
 - **THEN** onboarding shows the proposed bootstrap files and does not move to `Team` until they are written or the owner goes back
+
+#### Scenario: optional steps do not block Done
+
+- **GIVEN** the connection is acknowledged and valid permission files are at the head
+- **WHEN** the owner skips both collaborator import and the permissions check
+- **THEN** onboarding reaches `Done`, and both remain available in repository Settings
 
 #### Scenario: member accepts an invitation before the external repository is served
 

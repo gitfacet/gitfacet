@@ -49,7 +49,13 @@ Extend `workspace_repos.storage_provider` with `external_github` and `external_g
   project ID, which survives renames.
 - `ack_by`, `ack_at` for the acknowledgment.
 - `last_processed_head`, `last_processed_at` for deduplication and rewrite detection.
-- `guard_state`, plus an encrypted `credential` (GitLab only).
+- `guard_enabled` (default off), `guard_state`, plus an encrypted `credential` (GitLab only).
+
+A new table `workspace_github_preapprovals` holds imported people:
+- `workspace_id`, `repo_id`, `github_user_id`, `login`, `github_role`;
+- `status`: `pending` (not joined), `joined` (linked user, not yet in the directory), `recorded`
+  (in `.org/identities.yaml`) or `gone` (no longer a collaborator on GitHub);
+- `user_id` once joined.
 
 Legacy `byo_github` rows keep their old `/<workspace>/gh/<owner>/<repo>.git` route. New external
 rows use `/<workspace>/<repo_slug>.git`, like managed rows.
@@ -103,10 +109,17 @@ options:
   the modified permission files only, and returns codes and paths. `web/` publishes the result as a
   GitHub check run or a GitLab commit status.
 
-Mapping authors to identities: the GitHub user ID or GitLab user ID of the pull request or merge
-request author is matched against identities through their verified email, using the identity
-provider's email in `.org/identities.yaml`. If nothing matches, the result is a neutral check
-asking an admin to review, never a success.
+The guard only runs when `guard_enabled` is on. Turning it on is an optional onboarding step and a
+switch in repository Settings.
+
+Mapping authors to identities uses the Better Auth `account` row with `providerId = "github"`:
+- the author's GitHub account ID gives the GitFacet user;
+- that user's `sub` gives the identity in `.org/identities.yaml`.
+
+Emails and logins are never used: GitHub rarely exposes emails, and a login can be renamed and
+reused. With no linked account, the result is neutral and asks an admin to review, never a
+success. GitLab authors stay unlinked until a GitLab sign-in exists, so on GitLab the check fails
+on format problems and is otherwise neutral.
 
 GitLab limitation: on gitlab.com tiers below Ultimate, an external commit status cannot be made
 required for merging. Settings shows this plainly instead of pretending the guard is enforced.
@@ -181,8 +194,39 @@ admin rights still get the generic 503 message.
 The inspection runs at connection time, when an admin opens Settings, and daily. It is displayed
 only; it never blocks serving.
 
+### D9. Collaborator import keyed by GitHub account ID
+
+GitHub returns no email for other users unless they made it public. So the import can't write
+identities directly: an identity needs GitFacet's `iss` and `sub`, which exist only after sign-in.
+
+1. **List:** the import lists collaborators with `affiliation=all`, plus organization members with
+   base access. Bots (`type: Bot`) are skipped. Results are cached for the admin's review.
+2. **Pre-approve:** confirmed people become `pending` pre-approvals. No email is sent; the admin
+   shares the workspace link.
+3. **Join:** on "Continue with GitHub", a Better Auth hook matches the GitHub account ID against
+   `pending` pre-approvals. It adds the user as a `member` of each matching workspace and sets the
+   pre-approval to `joined`. Other sign-in methods never match, even with the same email.
+4. **Record:** repository Settings shows "Add N people to the directory". The admin confirms, and
+   one commit adds every `joined` person (name derived as in `deriveDirectoryUsername`, `iss`,
+   `sub`, email, no grants), written with the conditional write. They move to `recorded`.
+5. **Departures:** `member` and `membership` webhooks, plus the list refreshed whenever Settings
+   opens, mark people who lost access as `gone`. Settings shows them with a link to remove them.
+   Nothing is removed automatically.
+
+*Alternative:* add a `github_id` key to `.org/identities.yaml` so entries exist before sign-in.
+Rejected for now: it changes the directory format, the push validation and the gateway's identity
+resolution. The batch commit gets the same result with no format change.
+
+*Alternative:* one directory commit per person as they join. Rejected: it adds noise to the
+customer's `main`, and admins should see who enters the directory.
+
 ## Risks / Trade-offs
 
+- **[An imported collaborator is someone the admin didn't mean to add]** → The import is opt-in,
+  people can be deselected, joining gives no grants, and entering the directory needs a second
+  confirmation.
+- **[A required check that GitFacet stops posting blocks every pull request]** → Turning the check
+  off warns when branch protection still requires it.
 - **[Direct GitHub or GitLab writers bypass every GitFacet check]** → Acknowledgment at connection,
   a required check where the platform allows it, protection warnings in Settings, alerts for invalid
   rules and rewrites. This is accepted by design.

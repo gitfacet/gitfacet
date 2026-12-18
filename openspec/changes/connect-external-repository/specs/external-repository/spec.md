@@ -164,9 +164,31 @@ Each new head of the external default branch SHALL be processed exactly once, wh
 - **WHEN** no Git request reaches GitFacet for two days
 - **THEN** admins are alerted at the first request, which also gets HTTP 503
 
+### Requirement: Permissions check is opt-in
+
+The `GitFacet / permissions` check MUST be off until a workspace admin turns it on, either as an optional onboarding step or later in the repository's Settings. While it is off, GitFacet MUST NOT post any check or commit status on the external repository. Turning it off MUST stop new results without deleting past ones.
+
+#### Scenario: skipped at onboarding
+
+- **GIVEN** the owner skipped the optional permissions-check step during onboarding
+- **WHEN** a pull request changing `dev/.permissions` is opened on GitHub
+- **THEN** GitFacet posts no check on it, and repository Settings shows the check as off with a button to turn it on
+
+#### Scenario: turned on later in Settings
+
+- **GIVEN** the check is off
+- **WHEN** a workspace admin turns it on in repository Settings
+- **THEN** the next pull request opened or updated, and the next processed head of `main`, receive a `GitFacet / permissions` result
+- **AND** Settings links to the GitHub or GitLab page where the check can be made required, and shows whether it is
+
+#### Scenario: turned off
+
+- **WHEN** a workspace admin turns the check off
+- **THEN** GitFacet stops posting results, and Settings warns if branch protection still requires the check, since pull requests would then wait for it forever
+
 ### Requirement: Permissions guard on the external repository
 
-For every pull request or merge request targeting the default branch, and every new default-branch head it processes, GitFacet SHALL report a check named `GitFacet / permissions`. It validates the permission files of the head commit, with the authorization rules of `controle-push` for authors who map to an identity. It MUST NOT include a hidden path or content in its public output.
+When the permissions check is on, for every pull request or merge request targeting the default branch, and every new default-branch head it processes, GitFacet SHALL report `GitFacet / permissions`. It validates the permission files of the head commit, with the authorization rules of `controle-push` for authors linked to an identity (requirement "Pull request authors identified by linked accounts"). It MUST NOT post anything else.
 
 #### Scenario: pull request with broken permission file
 
@@ -181,7 +203,7 @@ For every pull request or merge request targeting the default branch, and every 
 
 #### Scenario: author with no mapped identity
 
-- **WHEN** a pull request changing `.permissions` is opened by an account that maps to no identity in `.org/identities.yaml`
+- **WHEN** a pull request changing `.permissions` is opened by an account linked to no identity in `.org/identities.yaml`
 - **THEN** the check reports a neutral result requiring review by a repository admin, never success
 
 #### Scenario: guard check output without hidden paths
@@ -190,13 +212,97 @@ For every pull request or merge request targeting the default branch, and every 
 - **THEN** the check's output names the path, since it is published to readers of the external repository who already see every path
 - **AND** no GitFacet notification sent to identities without read access on that path names it
 
+### Requirement: Pull request authors identified by linked accounts
+
+The permissions check SHALL identify a pull request author only by a GitHub account ID linked to a GitFacet user (through "Continue with GitHub" or account linking) whose identity is in `.org/identities.yaml`. It MUST NOT match on email or login. GitLab authors SHALL be treated as unlinked until GitFacet offers GitLab sign-in.
+
+#### Scenario: linked GitHub author
+
+- **GIVEN** julien signed in to GitFacet with GitHub account ID 4242, and `.org/identities.yaml` has his identity
+- **WHEN** account 4242 opens a pull request changing `rh/.permissions`
+- **THEN** the check evaluates the change with julien's rights at the pull request's base
+
+#### Scenario: same email, different account
+
+- **GIVEN** a GitHub account shares julien's public email but is not linked to his GitFacet user
+- **WHEN** it opens a pull request changing `.permissions`
+- **THEN** the check reports the neutral "needs admin review" result
+
+#### Scenario: GitLab author
+
+- **WHEN** a merge request on GitLab changes `.permissions`
+- **THEN** format problems fail the check, and otherwise the result is neutral "needs admin review"
+
+### Requirement: Optional import of GitHub collaborators
+
+A workspace admin MAY import the people who can access a connected GitHub repository, as an optional onboarding step or later in repository Settings. GitFacet SHALL list its collaborators (direct, through teams, and organization members with access) with their GitHub account ID, login and role, skip bots, and let the admin deselect people. Nothing is imported unless the admin confirms.
+
+#### Scenario: skipped at onboarding
+
+- **GIVEN** the owner skipped the import step
+- **WHEN** a workspace admin opens repository Settings later
+- **THEN** Settings offers the same import, listing the current collaborators
+
+#### Scenario: admin imports collaborators
+
+- **GIVEN** `acme-inc/brain` has 14 human collaborators and 2 bots
+- **WHEN** the admin confirms the import with one person deselected
+- **THEN** 13 people are pre-approved for the workspace, keyed by GitHub account ID, and the 2 bots are not listed
+- **AND** no email is sent, and Settings gives the workspace link to share
+
+#### Scenario: GitLab repository
+
+- **GIVEN** an external GitLab repository
+- **WHEN** an admin looks for the import
+- **THEN** it is not offered, and members join by invitation as for a managed repository
+
+### Requirement: Pre-approved members join with GitHub sign-in
+
+A pre-approved person SHALL join the workspace when they sign in with "Continue with GitHub" and their GitHub account ID matches, without an invitation, as a `member` with no grants. Signing in with another method MUST NOT match a pre-approval, even with the same email.
+
+#### Scenario: collaborator signs in with GitHub
+
+- **GIVEN** GitHub account 4242 is pre-approved for workspace `acme`
+- **WHEN** its owner opens the workspace link and continues with GitHub
+- **THEN** they become a `member` of `acme`, their GitHub account is linked, and they see the neutral "no read permissions yet" state until an admin grants folders
+
+#### Scenario: same person signs in by email code
+
+- **WHEN** the same person signs in with an email code instead
+- **THEN** they are not added to `acme`, and the sign-in page suggests continuing with GitHub
+
+### Requirement: Joined members recorded in the directory in one commit
+
+People who joined through a pre-approval SHALL be added to `.org/identities.yaml` only by a commit a repository admin confirms, adding every pending person at once with their `iss`, `sub` and email and no grants. The commit MUST use the conditional write on the checked head. Until then they are workspace members without an identity and are served nothing.
+
+#### Scenario: admin records joined members
+
+- **GIVEN** 9 imported people have joined since the last directory update
+- **WHEN** a repository admin confirms "Add 9 people to the directory"
+- **THEN** one commit on the external `main` adds 9 identities and changes no other file
+
+#### Scenario: head moved before the commit
+
+- **WHEN** a direct push moves `main` before the directory commit is written
+- **THEN** nothing is written and the admin is shown the list again, checked against the new head
+
+### Requirement: Collaborators who lose GitHub access are flagged
+
+When a pre-approved or joined person no longer has access to the connected GitHub repository, GitFacet SHALL show it to workspace admins in Settings. It MUST NOT remove their membership, identity or grants by itself.
+
+#### Scenario: collaborator removed on GitHub
+
+- **GIVEN** julien joined through the import and holds `read` on `dev/`
+- **WHEN** he is removed from `acme-inc/brain` on GitHub
+- **THEN** Settings flags julien as "no longer on GitHub", with a link to remove him, and his GitFacet access is unchanged until an admin acts
+
 ### Requirement: Branch protection status visible to admins
 
 GitFacet SHALL inspect the external default branch's protection and show in Settings whether: direct pushes are restricted, force pushes are blocked, the `GitFacet / permissions` check is required, and GitFacet may push. Missing protection MUST be shown as a warning and MUST NOT block serving.
 
 #### Scenario: check not required
 
-- **GIVEN** GitHub branch protection on `main` does not require `GitFacet / permissions`
+- **GIVEN** the permissions check is on and GitHub branch protection on `main` does not require `GitFacet / permissions`
 - **WHEN** a workspace admin opens Settings
 - **THEN** Settings warns that permission changes can merge unchecked and links the setup guide
 
@@ -208,7 +314,7 @@ GitFacet SHALL inspect the external default branch's protection and show in Sett
 
 ### Requirement: Alert on invalid rules at the external head
 
-When the external head carries invalid permission files, service MUST stop with HTTP 503 as in `format-permissions`. GitFacet MUST also alert the repository admins of the last valid permissions state once per offending head, naming the commit, file and reason, and SHALL fail the guard check on that commit.
+When the external head carries invalid permission files, service MUST stop with HTTP 503 as in `format-permissions`. GitFacet MUST also alert the repository admins of the last valid permissions state once per offending head, naming the commit, file and reason, and, when the permissions check is on, SHALL fail it on that commit.
 
 #### Scenario: broken file merged on GitHub
 

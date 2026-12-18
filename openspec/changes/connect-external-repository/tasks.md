@@ -3,7 +3,7 @@
 ## 1. Decision record and data model
 
 - [ ] 1.1 Write `docs/adr/ADR-022-external-repository-source-of-truth.md` (hosting choice, trust trade-off, how new upstream commits are detected, rewrites followed and reported, GitLab token choice) and add an amendment note to ADR-020 §9 and §10 pointing to it; verify both are linked from `docs/adr/README.md`
-- [ ] 1.2 Add `web/db/migrations/0011_external_repositories.sql` (`external_github` / `external_gitlab` provider values, external identity, acknowledgment, `last_processed_head`, guard state, encrypted credential and GitLab webhook secret columns) and verify `web/scripts/test-migrations.sh` passes, including a downgrade-free rerun
+- [ ] 1.2 Add `web/db/migrations/0011_external_repositories.sql` (`external_github` / `external_gitlab` provider values, external identity, acknowledgment, `last_processed_head`, guard state, encrypted credential and GitLab webhook secret columns, `guard_enabled`, and the `workspace_github_preapprovals` table) and verify `web/scripts/test-migrations.sh` passes, including a downgrade-free rerun
 - [ ] 1.3 Extend `web/lib/store.ts` `StorageProvider` and the Postgres and memory stores with the new fields; verify store unit tests cover create, read, and deduplicated `last_processed_head` updates
 - [ ] 1.4 Make installation sync (`web/lib/github-sync.ts`) skip `external_*` rows; verify a test where an installation sync neither creates nor re-enables an unacknowledged external repository
 
@@ -36,11 +36,21 @@
 - [ ] 4.5 Handle `head-processed` in `web/`: dedupe on `(repo, head)`, publish the guard result, alert admins once for invalid rules or a rewrite (old and new heads); plus GitLab token expiry emails at 14 and 3 days; verify tests that a duplicated report sends nothing and that non-admin notifications never name paths
 - [ ] 4.6 Document in the customer setup guide how GitFacet follows a force push and how to recover commits dropped by it from the alert's old head; verify the steps against the local env
 
-## 5. Integration checks
+## 5. Optional setup: permissions check and collaborator import
 
-- [ ] 5.1 Add E2E scenarios to `tests/e2e/SCENARIOS.md` and the suite: direct commit visible on next fetch, concurrent direct and gateway writes, bootstrap, force push followed with forced update and alert, merged pull request propagated to impacted facets before the next fetch, lost event caught by the next request, invalid rules alert; verify `tests/e2e/run.sh` passes
-- [ ] 5.2 Run the GitHub path manually against a sandbox repository with branch protection and a required check (`scripts/local-env`); record the result in the change's notes
-- [ ] 5.3 Run the GitLab path against a gitlab.com sandbox project with a project access token; record the result and enable `EXTERNAL_REPOSITORIES_ENABLED` for GitLab only after it passes
+- [ ] 5.1 Make the permissions check opt-in: `guard_enabled` (default off), an onboarding step with skip, and a Settings switch; verify tests that nothing is posted while off, results start after turning on, and turning off warns when the check is still required
+- [ ] 5.2 Identify pull request authors through the linked Better Auth GitHub account, never email or login, with neutral results for unlinked and GitLab authors; verify the three author-mapping scenarios
+- [ ] 5.3 Collaborator import (onboarding `Team` step with skip, and Settings): list collaborators and organization members with access, skip bots, admin deselection, `pending` pre-approvals; confirm the required GitHub App permissions against GitHub's docs first; verify tests with a mocked GitHub API including bots and a deselected person
+- [ ] 5.4 Join on "Continue with GitHub" by account ID match (Better Auth hook), as `member` with no grants, never on email-code sign-in; verify tests for both sign-in methods
+- [ ] 5.5 "Add N people to the directory" action writing one conditional commit with every `joined` person; verify tests for the commit's content and for a moved head
+- [ ] 5.6 Flag people who lost GitHub access (`member`/`membership` webhooks and refresh on Settings open), with a remove link and no automatic removal; verify a test where a removed collaborator keeps access until an admin acts
+- [ ] 5.7 Document both optional steps in the customer setup guide, including how to make the check required on GitHub and GitLab; verify the links
+
+## 6. Integration checks
+
+- [ ] 6.1 Add E2E scenarios to `tests/e2e/SCENARIOS.md` and the suite: direct commit visible on next fetch, concurrent direct and gateway writes, bootstrap, force push followed with forced update and alert, merged pull request propagated to impacted facets before the next fetch, lost event caught by the next request, invalid rules alert, optional steps skipped then done in Settings, imported collaborator joining with GitHub; verify `tests/e2e/run.sh` passes
+- [ ] 6.2 Run the GitHub path manually against a sandbox repository with branch protection and a required check (`scripts/local-env`); record the result in the change's notes
+- [ ] 6.3 Run the GitLab path against a gitlab.com sandbox project with a project access token; record the result and enable `EXTERNAL_REPOSITORIES_ENABLED` for GitLab only after it passes
 
 ## Workflow follow-up
 
