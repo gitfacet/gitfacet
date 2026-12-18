@@ -689,6 +689,24 @@ grants:
               </Link>{" "}
               — concise plain-text reference for any LLM or chat assistant.
             </li>
+            <li>
+              <Link href="/docs.md" className="inline-flex items-center gap-1 font-medium underline-offset-4 hover:underline">
+                /docs.md <ExternalLink className="size-3" />
+              </Link>{" "}
+              — complete raw Markdown permissions and integration reference.
+            </li>
+            <li>
+              <Link href="/llms-full.txt" className="inline-flex items-center gap-1 font-medium underline-offset-4 hover:underline">
+                /llms-full.txt <ExternalLink className="size-3" />
+              </Link>{" "}
+              — one plain-text fetch containing the full agent reference and prompts.
+            </li>
+            <li>
+              <Link href="/integrations" className="inline-flex items-center gap-1 font-medium underline-offset-4 hover:underline">
+                /integrations <ExternalLink className="size-3" />
+              </Link>{" "}
+              — integration catalog and copyable setup prompts.
+            </li>
           </ul>
           <p>What the Agent Skill teaches coding agents:</p>
           <ul className="list-disc space-y-1 pl-6">

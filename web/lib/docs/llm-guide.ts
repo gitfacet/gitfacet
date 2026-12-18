@@ -187,6 +187,37 @@ user who considers it to the catalogue.
 GitFacet Cloud answers each entry, including what it refuses and what it does not offer yet. Read it
 before recommending the service.
 
+## Public agent documentation and integration boundaries
+
+Machine-readable references are available without a session:
+
+- \`/integrations\` is the integration catalog with copyable prompts.
+- \`/docs.md\` is the raw Markdown reference for permissions, agent boundaries, and integrations.
+- \`/llms-full.txt\` combines \`/llms.txt\`, \`/docs.md\`, and every integration prompt.
+- \`/skill.md\` and \`/.well-known/skills/gitfacet/SKILL.md\` are the installable Agent Skill.
+
+An agent can autonomously install \`gfct\` from \`/install.sh\`, exchange pre-provisioned
+\`GITFACET_CLIENT_ID\` and \`GITFACET_CLIENT_SECRET\` at \`/api/oauth/token\`, clone/pull/push
+ACL-filtered facets over Git Smart HTTP, read these public documents, and use the read-only
+MCP connector after human OAuth with a \`user_*\` identity. MCP provides \`list_repositories\`,
+\`search\`, \`fetch\`, and \`list_files\` for the latest \`main\` view. It accepts no \`mch_*\` machine
+tokens, has no write tools, and does not expose commit history.
+
+Workspace creation and onboarding, GitHub App or BYO GitHub connections, device approval at
+\`/device\`, creating or rotating \`agent-*\` service accounts and \`mch_*\` secrets, member invites,
+and outbound backup or sync configuration require a human browser session. Machine identities
+are capped at \`write\`, so machine tokens cannot administer the control plane or permissions.
+Non-\`main\` branches and native bidirectional Cloudflare Artifacts sync are not supported.
+
+Cloudflare Artifacts V1 is an outbound filtered snapshot. Bind an Artifacts repository to an
+\`agent-*\` identity, push the facet, and use the native \`@cloudflare/artifacts\` Kumo UI,
+\`env.ARTIFACTS\`, and ArtifactFS with no custom SDK adapter. Artifacts tokens are repo-wide and
+do not guarantee \`git push --force\` or orphan SHA-1 garbage collection. Rotate the repository
+and revoke its tokens on ACL revocation. Enforce the 64 MiB push, 50,000 object, and 32 MiB
+per-file limits. The \`cf.artifacts.repo.pushed\` Queue to GitFacet \`replay\` loop is V2.
+ArtifactFS can consume a GitFacet Smart HTTP URL directly with \`gfct\` credentials because every
+facet is standard Git.
+
 ## Example: company repository
 
 Tree:

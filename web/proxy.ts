@@ -3,7 +3,7 @@ import { getSessionCookie } from "better-auth/cookies";
 import { isGitInfoRefsPath } from "@/lib/git-info-refs-redirect";
 
 // Fail closed (SEC-24.1): every page and route needs a session, except sign-in, sign-up, request
-// access (invite-only beta) and the public pages: marketing (/home, /product/*, /manifesto, /pricing), documentation, and the entry point (/),
+// access (invite-only beta) and the public pages: marketing (/home, /product/*, /manifesto, /pricing), documentation, integrations, raw agent references, and the entry point (/),
 // which sends signed-out visitors to /home and signed-in users to their workspace (app/page.tsx).
 // The cookie check here is optimistic (it only sees that a session cookie exists); every page and
 // route still checks the session on the server (lib/server/session.ts), which is authoritative.
@@ -13,12 +13,15 @@ const PUBLIC = [
   /^\/product\/.+/,
   /^\/manifesto$/,
   /^\/pricing$/,
+  /^\/integrations$/,
   /^\/sign-in(?:\/.*)?$/,
   /^\/sign-up(?:\/.*)?$/,
   /^\/request-access$/,
   /^\/api\/forms$/,
   /^\/docs(?:\/.*)?$/,
   /^\/llms\.txt$/,
+  /^\/llms-full\.txt$/,
+  /^\/docs\.md$/,
   /^\/install\.sh$/,
   /^\/skill\.md$/,
   /^\/\.well-known\/skills\/index\.json$/,

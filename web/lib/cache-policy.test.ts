@@ -15,6 +15,8 @@ import { join, relative, sep } from "node:path";
 const PUBLIC: { path: string; reason: string }[] = [
   { path: "/_next/static/chunks/app.js", reason: "Next.js build assets: immutable, named after their content, the same for everyone" },
   { path: "/llms.txt", reason: "fixed guide for AI assistants (lib/docs/llm-guide), built at compile time, no repository content" },
+  { path: "/docs.md", reason: "fixed raw Markdown documentation, built at compile time, no repository content" },
+  { path: "/llms-full.txt", reason: "fixed full agent reference, built at compile time, no repository content" },
   { path: "/install.sh", reason: "fixed POSIX installer script for gfct (lib/install-script), built at compile time, no repository content" },
   { path: "/skill.md", reason: "fixed GitFacet Agent Skill markdown (lib/docs/agent-skill), built at compile time, no repository content" },
   { path: "/.well-known/skills/index.json", reason: "fixed well-known Agent Skill discovery index (lib/docs/agent-skill), built at compile time, no repository content" },
