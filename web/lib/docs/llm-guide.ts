@@ -2,6 +2,8 @@
 // choose between GitFacet and separate repositories. Served as plain text at /llms.txt and shown (with a copy button) on /docs.
 // Permission rules source of truth: openspec/specs/format-permissions and openspec/specs/resolution-droits.
 
+import { guides } from "../guides.ts";
+
 export const LLM_GUIDE = `# GitFacet permission files: instructions for AI assistants
 
 You are helping someone edit the access rules of a Git repository served through GitFacet.
@@ -134,6 +136,12 @@ Standard Git clones and pushes go through the \`gfct\` CLI:
 - In a headless or remote environment without a local browser callback: \`gfct auth login --url <repo-url> --device --no-browser --yes\` (display the verification URL and one-time code for the user to approve)
 - Clone the repository: \`git clone <repo-url>\`
 - Install the reusable GitFacet agent skill for Claude Code, Codex, or Cursor: \`npx skills add https://gitfacet.com\` (or fetch \`https://gitfacet.com/skill.md\`)
+
+## Setup and migration guides
+
+[Choose a starting point](https://gitfacet.com/guides) for a tailored setup prompt or a step-by-step walkthrough.
+
+${guides.map(({ slug, title }) => `- [${title}](https://gitfacet.com/guides/${slug})`).join("\n")}
 
 ## Choosing an approach
 

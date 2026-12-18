@@ -34,6 +34,7 @@ export function SiteHeader() {
           <NavMenu label="Product" pages={PRODUCT_PAGES} />
           <NavMenu label="Solutions" pages={SOLUTION_PAGES} />
           <Link className="gf-nav-section" href="/pricing">Pricing</Link>
+          <Link className="gf-nav-section" href="/guides">Guides</Link>
           <Link className="gf-nav-section" href="/docs">Docs</Link>
           <a className="gf-nav-section" href={BLUEPRINT_URL} rel="noopener">
             Blueprint
@@ -55,6 +56,7 @@ export function SiteHeader() {
           links={[
             { href: "/manifesto", title: "Manifesto" },
             { href: "/pricing", title: "Pricing" },
+            { href: "/guides", title: "Guides" },
             { href: "/docs", title: "Docs" },
             { href: BLUEPRINT_URL, title: "Blueprint", external: true },
           ]}
@@ -76,7 +78,7 @@ export function SiteFooter() {
             </span>
           ))}
           <Link href="/manifesto">Manifesto</Link> · <Link href="/pricing">Pricing</Link> ·{" "}
-          <Link href="/docs">Docs</Link> · <a href={`${SITE_URL}/brand`}>Brand</a> ·{" "}
+          <Link href="/guides">Guides</Link> · <Link href="/docs">Docs</Link> · <a href={`${SITE_URL}/brand`}>Brand</a> ·{" "}
           <a href={BLUEPRINT_URL} rel="noopener">
             Blueprint
           </a>

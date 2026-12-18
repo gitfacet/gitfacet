@@ -62,6 +62,10 @@ export default async function OnboardingPage({ searchParams }: { searchParams: P
       <div className="space-y-1">
         <p className="text-sm text-muted-foreground">Getting started{orgName && ` · ${orgName}`}</p>
         <h1 className="text-2xl font-semibold tracking-tight">Your repository, filtered for everyone on your team</h1>
+        <p className="text-sm text-muted-foreground">
+          Need help organizing your first folders?{" "}
+          <Link href="/guides" className="underline underline-offset-4">See setup and migration guides</Link>.
+        </p>
       </div>
       <Stepper steps={steps} />
 

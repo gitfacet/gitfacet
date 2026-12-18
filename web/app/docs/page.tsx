@@ -78,6 +78,10 @@ export default function DocsPage() {
             GitFacet gives every person a filtered clone of one repository. Who sees what is decided by small YAML files that live in the
             repository itself, versioned and checked before it reaches the main branch.
           </p>
+          <Note>
+            Starting fresh or moving from Notion, Claude, ChatGPT or Git repositories?{" "}
+            <Link href="/guides" className="font-medium underline underline-offset-4">Choose a setup guide</Link>.
+          </Note>
         </header>
 
         <section className="space-y-4">

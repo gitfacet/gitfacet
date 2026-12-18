@@ -84,6 +84,9 @@
 /* Below 62rem the nav does not fit: the header shows the mobile menu instead (see below). */
 @media (max-width: 61.99rem) { .gf-nav { display: none; } }
 .gf-nav { align-items: center; flex: 1; gap: var(--space-6); }
+@media (min-width: 62rem) and (max-width: 69.99rem) {
+  .gf-header .gf-container, .gf-nav { gap: var(--space-3); }
+}
 /* Hero */
 .gf-hero {
   position: relative;

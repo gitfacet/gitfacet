@@ -29,13 +29,15 @@ missing piece: read permissions per folder, history included, enforced at clone 
 | `/product/agents` | Product: agents | First wedge: skills, AGENTS.md and docs, one facet per agent | Built |
 | `/product/security` | Product: security, "SOC 2-ready knowledge management" | Approver page: control mapping, roadmap, limits | Built |
 | `/compare` | Compare | GitFacet vs wikis, enterprise AI search, DIY git | Removed: the table lives on the home and manifesto pages |
+| `/guides` | Onboarding and migration guides | Choose a starting point, learn how portable memory works and browse the FAQ | Built |
+| `/guides/[slug]` | Six setup tutorials | Start fresh or move from Notion, chat, a local agent, one repository or several, with or without a coding agent | Built |
 | `/docs` | Documentation | Existing | Exists |
 | `/pricing` | Pricing | Open-source free, hosted per human seat, agents not metered | Later: price not validated |
 | `/customers` | Case studies | Proof | Later: no customers to cite yet |
 
 ## Navigation
 
-Header: **Product** dropdown (Knowledge base, Permissions, Agents, Security), Manifesto, Docs, Sign in, GitHub stars. The comparison table appears on the home and manifesto pages. Below 62rem only Product, Docs, Sign in and GitHub stay visible. The footer lists the same pages.
+The header and mobile menu link to Manifesto, Product, Solutions, Pricing, Guides, Docs, Blueprint, Sign in and Create a workspace. Below 62rem the navigation collapses into the mobile menu. The footer includes the guides alongside the product and solution pages.
 
 ## Home page, section by section
 

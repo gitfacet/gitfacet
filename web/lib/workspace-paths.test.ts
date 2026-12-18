@@ -32,7 +32,7 @@ test("workspace and replica paths", () => {
 });
 
 test("app routes can never be workspace slugs", () => {
-  for (const s of ["home", "docs", "team", "onboarding", "connect", "repos", "api", "sign-in", "gh", "Home", "product", "security", "compare", "manifesto", "pricing"]) {
+  for (const s of ["home", "docs", "guides", "team", "onboarding", "connect", "repos", "api", "sign-in", "gh", "Home", "product", "security", "compare", "manifesto", "pricing"]) {
     assert.ok(isReservedWorkspaceSlug(s), s);
   }
   assert.ok(!isReservedWorkspaceSlug("acme"));

@@ -18,6 +18,7 @@ const PUBLIC = [
   /^\/request-access$/,
   /^\/api\/forms$/,
   /^\/docs(?:\/.*)?$/,
+  /^\/guides(?:\/.*)?$/,
   /^\/llms\.txt$/,
   /^\/install\.sh$/,
   /^\/skill\.md$/,
@@ -58,5 +59,5 @@ export default function proxy(req: NextRequest) {
 // Never exclude by file extension: reader URLs (/<workspace>/gh/<owner>/<repo>/read/<path>) and
 // repository names (next.js) end in ".js", ".png", ".csv"... and must go through the session check.
 export const config = {
-  matcher: ["/((?!_next/|api/internal(?:/|$)|api/github/webhook(?:/|$)|api/health(?:/|$)|api/oauth/token(?:/|$)|api/auth(?:/|$)|\\.well-known/(?:oauth-authorization-server|openid-configuration)/api/auth$|\\.well-known/oauth-protected-resource/(?!(?:home|docs|team|onboarding|connect|repos|sign-in|sign-up|sso-callback|llms-txt|request-access|enroll|accept-invitation|oauth|device|brand|settings|integrations|new|gh|favicon-ico|robots-txt|sitemap-xml|product|security|compare|manifesto|pricing|customers|about|blog|company|legal|privacy|terms|solutions|changelog|api|healthz|ready|well-known|admin|login|static|git|www|next)/)[A-Za-z0-9][A-Za-z0-9-]{0,62}/mcp/?$|(?!(?:home|docs|team|onboarding|connect|repos|sign-in|sign-up|sso-callback|llms-txt|request-access|enroll|accept-invitation|oauth|device|brand|settings|integrations|new|gh|favicon-ico|robots-txt|sitemap-xml|product|security|compare|manifesto|pricing|customers|about|blog|company|legal|privacy|terms|solutions|changelog|api|healthz|ready|well-known|admin|login|static|git|www|next)/)[A-Za-z0-9][A-Za-z0-9-]{0,62}/mcp/?$).*)"],
+  matcher: ["/((?!_next/|api/internal(?:/|$)|api/github/webhook(?:/|$)|api/health(?:/|$)|api/oauth/token(?:/|$)|api/auth(?:/|$)|\\.well-known/(?:oauth-authorization-server|openid-configuration)/api/auth$|\\.well-known/oauth-protected-resource/(?!(?:home|docs|guides|team|onboarding|connect|repos|sign-in|sign-up|sso-callback|llms-txt|request-access|enroll|accept-invitation|oauth|device|brand|settings|integrations|new|gh|favicon-ico|robots-txt|sitemap-xml|product|security|compare|manifesto|pricing|customers|about|blog|company|legal|privacy|terms|solutions|changelog|api|healthz|ready|well-known|admin|login|static|git|www|next)/)[A-Za-z0-9][A-Za-z0-9-]{0,62}/mcp/?$|(?!(?:home|docs|guides|team|onboarding|connect|repos|sign-in|sign-up|sso-callback|llms-txt|request-access|enroll|accept-invitation|oauth|device|brand|settings|integrations|new|gh|favicon-ico|robots-txt|sitemap-xml|product|security|compare|manifesto|pricing|customers|about|blog|company|legal|privacy|terms|solutions|changelog|api|healthz|ready|well-known|admin|login|static|git|www|next)/)[A-Za-z0-9][A-Za-z0-9-]{0,62}/mcp/?$).*)"],
 };
