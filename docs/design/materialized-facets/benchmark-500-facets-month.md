@@ -125,4 +125,3 @@ The new implementation was exercised against the same 200,000-commit, 500-facet 
 The K=1 GRANT first-materialization cost is the dominant unexpected bottleneck. Its 494 cold projections still skipped 92,183,760 tree filters through commit-graph Bloom filters. The reused projections each processed one commit. The K=500 GRANT state transition was applied, but the client wall time was lost when the long benchmark process was interrupted. The JSON records that limitation explicitly.
 
 The quick profile completed all eight pushes and all 635 security probes with zero leaks. The workspace passed 406 tests, including three Josh-oracle tests. Public export verification passed 359 server tests and 52 CLI tests with zero high or critical Trivy findings.
-
