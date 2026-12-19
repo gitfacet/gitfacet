@@ -3,9 +3,9 @@ import { createHash, createHmac, randomBytes } from "node:crypto";
 export type FacetCaller = { iss?: string; sub: string; emails: string[] };
 export type FacetSource = { repoPath: string; branch: string; caller: FacetCaller };
 export type FacetEntry = { path: string; type: "file" | "dir"; size?: number; sha?: string };
-export type FacetDirectorySummary = { people: string[]; services: string[]; groups: string[]; hidden_parent_dirs: boolean };
+export type FacetDirectorySummary = { people: string[]; services: string[]; groups: string[]; hidden_parent_dirs: string[] };
 export type FacetTreeResponse = {
-  status: "ok" | "hidden" | "empty" | "empty_repo";
+  status: "ok" | "hidden" | "unlisted" | "empty" | "empty_repo";
   me: string | null;
   is_repo_admin: boolean;
   facet_commit: string | null;
@@ -13,6 +13,7 @@ export type FacetTreeResponse = {
   policy_files: Record<string, string>;
   roles: Record<string, "read" | "write" | "admin">;
   directory_summary: FacetDirectorySummary | null;
+  caller_groups?: string[];
 };
 export type FacetBlobResponse = { facet_commit: string; blob_sha: string; size: number; content_base64: string };
 

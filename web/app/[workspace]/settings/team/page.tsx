@@ -21,8 +21,8 @@ import {
   type ServiceAccount,
 } from "@/components/team/service-accounts-panel";
 import { TeamTabs } from "@/components/team/team-tabs";
-import { allSeesSomething, resolve } from "@/lib/acl";
-import { IDENTITIES_PATH, USERS_PATH, parseIdentities, type Identity } from "@/lib/identities";
+import type { TeamDirectory as Directory } from "@/lib/team-directory";
+import { IDENTITIES_PATH, USERS_PATH } from "@/lib/identities";
 import { issuer } from "@/lib/issuer";
 import { mergePeople } from "@/lib/people";
 import type { RepoRecord } from "@/lib/store";
@@ -33,25 +33,11 @@ import { currentIdentity, teamClient } from "@/lib/server/session";
 import { gatewayUrl } from "@/lib/server/env";
 import { readerContextCore } from "@/lib/server/reader";
 import { fetchFacetBlob } from "@/lib/gateway-facet";
+import { resolveTeamDirectory } from "@/lib/team-directory";
 import { store } from "@/lib/server/store";
 import { workspaceAccess } from "@/lib/server/workspace";
 
 export const dynamic = "force-dynamic";
-
-type Directory =
-  | {
-      kind: "ok";
-      identities: Identity[];
-      services: ServiceAccount[];
-      me: string | null;
-      superAdmin: boolean;
-      legacy: boolean;
-      /** For a repository admin only, who may read every rule: does a newly listed person see anything? */
-      newcomerSees?: boolean;
-    }
-  | { kind: "unlisted" }
-  | { kind: "hidden" }
-  | { kind: "error" };
 
 /**
  * The directory of one repository, for the signed-in person: only if they may read the repository
@@ -62,43 +48,13 @@ async function directoryFor(repo: RepoRecord, workspaceSlug: string): Promise<Di
     const caller = await currentIdentity();
     if (!caller) return { kind: "hidden" };
     const ctx = await readerContextCore(caller, workspaceSlug, repoPublicId(workspaceSlug, repo), { workspace: { slug: workspaceSlug, name: workspaceSlug }, record: repo });
-    if (ctx.kind !== "ok") return { kind: "hidden" };
-    const { model, me } = ctx;
-    const superAdmin = !!me && model.org.admins.includes(me);
-    if (!me || (!superAdmin && resolve(model, me, "", "dir").role === "none")) return { kind: me ? "hidden" : "unlisted" };
-    const directoryPath = model.org.directoryPath === USERS_PATH ? USERS_PATH : IDENTITIES_PATH;
-    const directoryBlob = await fetchFacetBlob({ ...ctx.source, path: directoryPath });
-    const parsed = parseIdentities(Buffer.from(directoryBlob.content_base64, "base64").toString("utf8"));
-    // Admin: granted Full access to the root folder (the directory's own `admin` flag is legacy).
-    const identities = parsed.map((i) => ({ ...i, admin: model.org.admins.includes(i.name) }));
-    const services = await Promise.all(
-      identities
-        .filter((i) => i.type === "service")
-        .map(async (i) => ({
-          name: i.name,
-          owner: i.owner,
-          machineId: i.sub,
-          registered: i.sub
-            ? await store.ownsServiceAccount({
-                machineId: i.sub,
-                workspaceId: repo.workspaceId,
-                repoId: repo.id,
-              })
-            : false,
-        })),
+    return resolveTeamDirectory(
+      ctx,
+      async (source, path) => fetchFacetBlob({ ...(source as Parameters<typeof fetchFacetBlob>[0]), path }),
+      (key) => store.ownsServiceAccount(key),
     );
-    return {
-      kind: "ok",
-      identities,
-      services,
-      me,
-      superAdmin,
-      legacy: model.org.directoryPath === USERS_PATH,
-      ...(superAdmin ? { newcomerSees: allSeesSomething(model) } : {}),
-    };
-  } catch (err) {
-    // Nobody is listed in a repository without commits.
-    console.error("team: directory:", (err as Error).message);
+  } catch (error) {
+    console.error("team: directory:", (error as Error).message);
     return { kind: "error" };
   }
 }

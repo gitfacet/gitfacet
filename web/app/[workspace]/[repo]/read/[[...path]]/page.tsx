@@ -100,7 +100,7 @@ export default async function ManagedReaderPage({
     );
   }
 
-  const access = folderAccess(ctx.model, me, path, node.type, ctx.facetRoles);
+  const access = folderAccess(ctx.model, me, path, node.type, ctx.facetRoles, ctx.hiddenParentDirs);
   // Repository admins of this head change groups; the server checks it again on every change.
   const groupAdmin = !!ctx.me && (ctx.isRepoAdmin ?? ctx.model.org.admins.includes(ctx.me));
   const groupFile = node.type === "file" ? GROUP_RE.exec(path)?.[1] : undefined;

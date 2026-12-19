@@ -438,6 +438,7 @@ export type ReaderCoreContext<Source = unknown> =
       /** Roles and repository-admin state computed by the native gateway facet. */
       facetRoles?: Record<string, string>;
       isRepoAdmin?: boolean;
+      hiddenParentDirs?: string[];
       tree: ReaderNode;
     };
 
@@ -449,7 +450,7 @@ export async function resolveReaderCore<Source>(
   verified: { workspace: { slug: string; name: string }; record: RepoRecord },
   deps: {
     buildSource: (record: RepoRecord) => Promise<Source>;
-    loadRepo: (source: Source) => Promise<{ sha: string; model: RepoModel; me?: string | null; tree?: ReaderNode; facetRoles?: Record<string, string>; isRepoAdmin?: boolean; emptyRepo?: boolean }>;
+    loadRepo: (source: Source) => Promise<{ sha: string; model: RepoModel; me?: string | null; tree?: ReaderNode; facetRoles?: Record<string, string>; isRepoAdmin?: boolean; hiddenParentDirs?: string[]; emptyRepo?: boolean }>;
     onError?: (err: unknown) => void;
   },
 ): Promise<ReaderCoreContext<Source>> {
@@ -462,7 +463,7 @@ export async function resolveReaderCore<Source>(
     if (loaded.emptyRepo) return { kind: "empty", workspace, record };
     const { sha, model } = loaded;
     const me = loaded.me === undefined ? directoryName(model.org, identity.sub, identity.emails, identity.iss) : loaded.me;
-    return { kind: "ok", workspace, record, source, sha, model, me, facetRoles: loaded.facetRoles, isRepoAdmin: loaded.isRepoAdmin, tree: loaded.tree ?? visibleTree(model, me ?? "") };
+    return { kind: "ok", workspace, record, source, sha, model, me, facetRoles: loaded.facetRoles, isRepoAdmin: loaded.isRepoAdmin, hiddenParentDirs: loaded.hiddenParentDirs, tree: loaded.tree ?? visibleTree(model, me ?? "") };
   } catch (err) {
     deps.onError?.(err);
     return { kind: "error", workspace, record };

@@ -179,9 +179,36 @@ where
         };
         let Some(head) = snapshot.default_head(&branch).map(str::to_string) else {
             return json_response(
-                json!({"status":"empty_repo","me":null,"is_repo_admin":false,"facet_commit":null,"entries":[],"policy_files":{},"roles":{},"directory_summary":null}),
+                json!({"status":"empty_repo","me":null,"caller_groups":[],"is_repo_admin":false,"facet_commit":null,"entries":[],"policy_files":{},"roles":{},"directory_summary":null}),
             );
         };
+        // Resolve the caller before materializing the facet so an absent directory entry remains
+        // distinguishable from a listed caller whose view is empty.
+        let acl = match self.gw.policy.rules_at(&session, &head).await {
+            Ok(v) => v,
+            Err(_) => {
+                return text(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "git-acl: access rules unavailable",
+                )
+            }
+        };
+        let me = match Self::resolve_name(&acl, &identity) {
+            Ok(person) => person,
+            Err(_) => {
+                return json_response(
+                    json!({"status":"unlisted","me":null,"caller_groups":[],"is_repo_admin":false,"facet_commit":null,"entries":[],"policy_files":{},"roles":{},"directory_summary":null}),
+                )
+            }
+        };
+        // `resolve_person` can return a pending derived name for onboarding. It is not a listed
+        // directory identity and must receive the same empty, non-disclosing facet as an unknown
+        // caller.
+        if !acl.users.contains_key(&me) {
+            return json_response(
+                json!({"status":"unlisted","me":null,"caller_groups":[],"is_repo_admin":false,"facet_commit":null,"entries":[],"policy_files":{},"roles":{},"directory_summary":null}),
+            );
+        }
         let state = match self
             .ensure_facet_view(&session, &identity, &branch, &head)
             .await
@@ -190,8 +217,18 @@ where
             Err(response) => return response,
         };
         let BranchState::Visible(view) = state else {
+            let empty = matches!(state, BranchState::Empty);
+            let caller_groups = if empty {
+                acl.groups
+                    .iter()
+                    .filter(|(_, members)| members.contains(&me))
+                    .map(|(name, _)| name.clone())
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
             return json_response(
-                json!({"status": if matches!(state, BranchState::Hidden) { "hidden" } else { "empty" }, "me":null,"is_repo_admin":false,"facet_commit":null,"entries":[],"policy_files":{},"roles":{},"directory_summary":null}),
+                json!({"status": if empty { "empty" } else { "unlisted" }, "me": if empty { json!(me) } else { Value::Null },"caller_groups":caller_groups,"is_repo_admin":false,"facet_commit":null,"entries":[],"policy_files":{},"roles":{},"directory_summary":null}),
             );
         };
         let Ok(tip) = gitacl_core::Oid::from_hex(&view.tip) else {
@@ -253,27 +290,13 @@ where
             };
             policy_files.insert(entry.path.clone(), text_value);
         }
-        // Resolve identity and administrative metadata from the authoritative policy at the
-        // upstream head. The facet is filtered per caller, so its tree may intentionally omit
-        // `.org/identities.yaml` for a subfolder-only user.
-        let acl = match self.gw.policy.rules_at(&session, &head).await {
-            Ok(v) => v,
-            Err(_) => {
-                return text(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "git-acl: access rules unavailable",
-                )
-            }
-        };
-        let me = match Self::resolve_name(&acl, &identity) {
-            Ok(person) => person,
-            Err(_) => {
-                return json_response(
-                    json!({"status":"hidden","me":null,"is_repo_admin":false,"facet_commit":null,"entries":[],"policy_files":{},"roles":{},"directory_summary":null}),
-                )
-            }
-        };
         let is_repo_admin = acl.is_admin(&me);
+        let caller_groups = acl
+            .groups
+            .iter()
+            .filter(|(_, members)| members.contains(&me))
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>();
         let mut roles = BTreeMap::new();
         let mut folder_admin_dirs = Vec::new();
         if let Some(role) = acl.dir_role(&me, "") {
@@ -297,46 +320,50 @@ where
         }
         let folder_admin = !folder_admin_dirs.is_empty();
         let hidden_parent_dirs = if is_repo_admin {
-            false
+            Vec::new()
         } else {
-            folder_admin_dirs.iter().any(|dir| {
-                let mut current = dir.as_str();
-                loop {
-                    let Some(parent) = current.rsplit_once('/').map(|(p, _)| p).or({
-                        if current.is_empty() {
-                            None
+            folder_admin_dirs
+                .iter()
+                .filter(|dir| {
+                    let mut current = dir.as_str();
+                    loop {
+                        let Some(parent) = current.rsplit_once('/').map(|(p, _)| p).or({
+                            if current.is_empty() {
+                                None
+                            } else {
+                                Some("")
+                            }
+                        }) else {
+                            break false;
+                        };
+                        let Some(perm) = acl.perms.get(parent) else {
+                            if parent.is_empty() {
+                                break false;
+                            }
+                            current = parent;
+                            continue;
+                        };
+                        let permissions_path = if parent.is_empty() {
+                            ".permissions".to_string()
                         } else {
-                            Some("")
+                            format!("{parent}/.permissions")
+                        };
+                        if acl.file_role(&me, &permissions_path).is_none()
+                            && !perm.folder.grants.is_empty()
+                        {
+                            break true;
                         }
-                    }) else {
-                        break false;
-                    };
-                    let Some(perm) = acl.perms.get(parent) else {
+                        if !perm.folder.inherit {
+                            break false;
+                        }
                         if parent.is_empty() {
                             break false;
                         }
                         current = parent;
-                        continue;
-                    };
-                    let permissions_path = if parent.is_empty() {
-                        ".permissions".to_string()
-                    } else {
-                        format!("{parent}/.permissions")
-                    };
-                    if acl.file_role(&me, &permissions_path).is_none()
-                        && !perm.folder.grants.is_empty()
-                    {
-                        break true;
                     }
-                    if !perm.folder.inherit {
-                        break false;
-                    }
-                    if parent.is_empty() {
-                        break false;
-                    }
-                    current = parent;
-                }
-            })
+                })
+                .cloned()
+                .collect::<Vec<_>>()
         };
         let directory_summary = (is_repo_admin || folder_admin).then(|| json!({
             "people": acl.users.iter().filter(|(_, entry)| entry.kind == acl::IdentityKind::User).map(|(name, _)| name).cloned().collect::<Vec<_>>(),
@@ -345,7 +372,7 @@ where
             "hidden_parent_dirs": hidden_parent_dirs,
         }));
         json_response(
-            json!({"status":"ok","me":me,"is_repo_admin":is_repo_admin,"facet_commit":tip.to_hex(),"entries":tree_json(&tree),"policy_files":policy_files,"roles":roles,"directory_summary":directory_summary}),
+            json!({"status":"ok","me":me,"caller_groups":caller_groups,"is_repo_admin":is_repo_admin,"facet_commit":tip.to_hex(),"entries":tree_json(&tree),"policy_files":policy_files,"roles":roles,"directory_summary":directory_summary}),
         )
     }
 

@@ -33,3 +33,21 @@ test("batch facet requests map repoPath to repo_path", async () => {
 test("facet gateway failures fail closed", async () => {
   await assert.rejects(() => fetchFacetTree({ repoPath: "ws/gh/acme/repo", branch: "main", caller: { sub: "user_1", emails: [] } }, async () => new Response("error", { status: 503 })));
 });
+
+test("facet gateway configuration fails closed when environment is missing or invalid", async () => {
+  const previous = { url: process.env.GITACL_GATEWAY_INTERNAL_URL, secret: process.env.INTERNAL_API_SECRET };
+  try {
+    delete process.env.GITACL_GATEWAY_INTERNAL_URL;
+    delete process.env.INTERNAL_API_SECRET;
+    await assert.rejects(() => fetchFacetTree({ repoPath: "ws/gh/acme/repo", branch: "main", caller: { sub: "user_1", emails: [] } }));
+    process.env.GITACL_GATEWAY_INTERNAL_URL = "file:///tmp/gateway";
+    process.env.INTERNAL_API_SECRET = "a".repeat(32);
+    await assert.rejects(() => fetchFacetTree({ repoPath: "ws/gh/acme/repo", branch: "main", caller: { sub: "user_1", emails: [] } }));
+    process.env.GITACL_GATEWAY_INTERNAL_URL = "https://gateway.example";
+    process.env.INTERNAL_API_SECRET = "short";
+    await assert.rejects(() => fetchFacetTree({ repoPath: "ws/gh/acme/repo", branch: "main", caller: { sub: "user_1", emails: [] } }));
+  } finally {
+    if (previous.url === undefined) delete process.env.GITACL_GATEWAY_INTERNAL_URL; else process.env.GITACL_GATEWAY_INTERNAL_URL = previous.url;
+    if (previous.secret === undefined) delete process.env.INTERNAL_API_SECRET; else process.env.INTERNAL_API_SECRET = previous.secret;
+  }
+});

@@ -2,8 +2,8 @@ import "server-only";
 import { withGroupsFolder } from "@/lib/groups";
 import { cache } from "react";
 import { fetchFacetBlob, fetchFacetTree, type FacetSource as GatewayFacetSource } from "@/lib/gateway-facet";
-import { buildModel } from "@/lib/model";
-import { resolveReaderCore, treeFromEntries, type ReaderCoreContext } from "@/lib/reader";
+import { resolveReaderCore, type ReaderCoreContext } from "@/lib/reader";
+import { buildFacetRepoFromTree } from "@/lib/facet-model";
 import { readableRepos } from "@/lib/member-home";
 import type { RepoRecord } from "@/lib/store";
 import { isValidRepo } from "@/lib/repo-token";
@@ -145,31 +145,7 @@ export async function readFile(
     : { text, truncated: false };
 }
 
-async function loadFacetRepo(source: FacetSource): Promise<{ sha: string; model: import("@/lib/acl").RepoModel; me: string | null; tree: import("@/lib/reader").ReaderNode; facetRoles: Record<string, string>; isRepoAdmin: boolean; emptyRepo?: boolean }> {
+async function loadFacetRepo(source: FacetSource): Promise<Awaited<ReturnType<typeof buildFacetRepoFromTree>>> {
   const response = await fetchFacetTree({ ...source, includePolicyTexts: true });
-  if (response.status === "empty_repo") {
-    return { emptyRepo: true, sha: "", model: { entries: [], perms: {}, org: { admins: [], groups: {} } }, me: null, tree: treeFromEntries([]), facetRoles: {}, isRepoAdmin: false };
-  }
-  if (response.status !== "ok" || !response.facet_commit) throw new Error(`facet ${response.status}`);
-  const entries = response.entries.map((entry) => ({ path: entry.path, type: entry.type, ...(entry.size === undefined ? {} : { size: entry.size }), ...(entry.sha ? { sha: entry.sha } : {}) }));
-  const model = await buildModel(entries, async (path) => response.policy_files[path] ?? "");
-  if (response.is_repo_admin && response.me && !model.org.admins.includes(response.me)) model.org.admins.push(response.me);
-  if (response.directory_summary) {
-    const parsedDirectory = model.org.directory ?? [];
-    const parsedByName = new Map(parsedDirectory.map((entry) => [entry.name, entry]));
-    for (const name of response.directory_summary.people) {
-      if (!parsedByName.has(name)) parsedByName.set(name, { name, type: "user" });
-    }
-    for (const name of response.directory_summary.services) {
-      if (!parsedByName.has(name)) parsedByName.set(name, { name, type: "service" });
-    }
-    model.org.directory = [...parsedByName.values()];
-    for (const group of response.directory_summary.groups) {
-      if (group !== "@all") {
-        const name = group.slice(1);
-        if (!(name in model.org.groups)) model.org.groups[name] = [];
-      }
-    }
-  }
-  return { sha: response.facet_commit, model, me: response.me, tree: treeFromEntries(model.entries), facetRoles: response.roles, isRepoAdmin: response.is_repo_admin };
+  return buildFacetRepoFromTree(response);
 }

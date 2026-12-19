@@ -91,7 +91,7 @@ export default async function ReaderPage({ params, searchParams }: { params: Pro
     );
   }
 
-  const access = folderAccess(ctx.model, me, path, node.type, ctx.facetRoles);
+  const access = folderAccess(ctx.model, me, path, node.type, ctx.facetRoles, ctx.hiddenParentDirs);
   // Repository admins of this head change groups; the server checks it again on every change.
   const groupAdmin = !!ctx.me && (ctx.isRepoAdmin ?? ctx.model.org.admins.includes(ctx.me));
   const groupsPage = node.type === "dir" && path === GROUPS_DIR;
