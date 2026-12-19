@@ -45,6 +45,7 @@ import {
 } from "../lib/acl.ts";
 import { cn } from "@/lib/utils";
 import { blockedReason, droppedKeys, type DesiredGrant } from "../lib/permissions-edit.ts";
+import { formatGroupSummary } from "../lib/facet-model.ts";
 import { Avatar, displayName, PrincipalAvatar, ROLE_PLAIN, RoleSelect } from "@/components/access";
 import { ReviewCommit } from "@/components/commit-dialog";
 import type { CommitPreview } from "@/lib/commit-preview";
@@ -517,13 +518,7 @@ function RoleSelectLabel({ role, note }: { role: Role; note?: string }) {
 }
 
 function groupLine(model: RepoModel, principal: string) {
-  if (principal === "@all") return "Everyone signed in to the workspace";
-  const members = model.org.groups[principal.slice(1)];
-  if (!members) return "Unknown group: no file in .org/groups/";
-  if (members.length === 0) return "Group · no members";
-  const shown = members.slice(0, 4).join(", ");
-  const more = members.length > 4 ? ` and ${members.length - 4} more` : "";
-  return `Group · ${members.length} ${members.length === 1 ? "member" : "members"}: ${shown}${more}`;
+  return formatGroupSummary(model, principal);
 }
 
 function AccessRow({

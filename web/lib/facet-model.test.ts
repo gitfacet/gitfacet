@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildFacetRepoFromTree } from "./facet-model.ts";
+import { buildFacetRepoFromTree, formatGroupSummary } from "./facet-model.ts";
 import { folderAccess } from "./folder-access.ts";
 import { createToolCaller } from "./mcp.ts";
 import type { FacetTreeResponse } from "./gateway-facet.ts";
@@ -124,4 +124,44 @@ test("MCP list_repositories exposes caller groups from the facet response", asyn
   const result = await caller("list_repositories", {}, { id: "w", slug: "acme", name: "Acme" }, { userId: "user_alice", emails: [] });
   const payload = JSON.parse(result.content[0].text) as { repositories: { groups: string[] }[] };
   assert.deepEqual(payload.repositories[0].groups, ["@eng"]);
+});
+
+test("formatGroupSummary hides empty or partial membership when .org/groups file is absent", async () => {
+  const readable = await buildFacetRepoFromTree(base({
+    entries: [
+      entry(".permissions"),
+      entry(".org/identities.yaml"),
+      entry(".org/groups/eng.yaml"),
+      entry(".org/groups/empty.yml"),
+      entry("eng", "dir"),
+      entry("eng/doc.md"),
+    ],
+    policy_files: {
+      ".permissions": "version: 2\ngrants:\n  alice: admin\n",
+      ".org/identities.yaml": "version: 3\nidentities:\n  alice:\n    type: user\n    sub: user_alice\n",
+      ".org/groups/eng.yaml": "members:\n  - alice\n  - bob\n",
+      ".org/groups/empty.yml": "members: []\n",
+    },
+  }));
+  assert.equal(formatGroupSummary(readable.model, "@all"), "Everyone signed in to the workspace");
+  assert.equal(formatGroupSummary(readable.model, "@missing"), "Unknown group: no file in .org/groups/");
+  assert.equal(formatGroupSummary(readable.model, "@eng"), "Group · 2 members: alice, bob");
+  assert.equal(formatGroupSummary(readable.model, "@empty"), "Group · no members");
+
+  const folderAdmin = await buildFacetRepoFromTree(base({
+    me: "dave",
+    is_repo_admin: false,
+    entries: [entry("eng", "dir"), entry("eng/.permissions"), entry("eng/doc.md")],
+    policy_files: { "eng/.permissions": "version: 2\ninherit: false\ngrants:\n  dave: admin\n" },
+    roles: { eng: "admin", "eng/doc.md": "admin" },
+    caller_groups: ["eng"],
+    directory_summary: {
+      people: ["alice", "bob", "dave"],
+      services: [],
+      groups: ["@all", "@eng", "@ops"],
+      hidden_parent_dirs: ["eng"],
+    },
+  }));
+  assert.equal(formatGroupSummary(folderAdmin.model, "@eng"), "Group");
+  assert.equal(formatGroupSummary(folderAdmin.model, "@ops"), "Group");
 });
