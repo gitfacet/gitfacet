@@ -124,6 +124,28 @@ pub struct FacetKey {
     pub filter_hash: Sha256,
 }
 
+/// A path physically present in a materialized facet commit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FacetTreeEntry {
+    pub path: String,
+    pub is_dir: bool,
+    pub size: Option<u64>,
+    pub sha: Option<Oid>,
+}
+
+/// A complete tree walk rooted at one facet commit.
+#[derive(Clone, Debug, Eq, PartialEq, Default)]
+pub struct FacetTree {
+    pub entries: Vec<FacetTreeEntry>,
+}
+
+/// Blob bytes proven to be reachable at a path in a facet commit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FacetBlob {
+    pub sha: Oid,
+    pub bytes: Vec<u8>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PeriodRule {
     pub rule_id: Sha256,

@@ -10,8 +10,9 @@ use anyhow::{bail, Result};
 
 use crate::acl_store::{CommitRenames, RightsLogEntry};
 use crate::facet_types::{
-    EngineError, EngineHealth, FacetKey, FanoutOutcome, FanoutRequest, FreshnessDecision,
-    FreshnessRequest, Oid, ProjectOutcome, ProjectRequest, ReplayOutcome, ReplayRequest,
+    EngineError, EngineHealth, FacetBlob, FacetKey, FacetTree, FanoutOutcome, FanoutRequest,
+    FreshnessDecision, FreshnessRequest, Oid, ProjectOutcome, ProjectRequest, ReplayOutcome,
+    ReplayRequest,
 };
 use crate::types::{
     AuthenticatedIdentity, BranchSnapshot, ProtectedResourceMetadata, RepoSession, RequestTarget,
@@ -86,6 +87,22 @@ pub trait FacetStore: Send + Sync {
         &self,
         repo: &crate::types::RepoKey,
     ) -> impl Future<Output = Result<Arc<dyn Send + Sync>, EngineError>> + Send;
+
+    /// Walk a materialized facet commit. The returned paths are all physically reachable from
+    /// `facet_commit`, and never come from the upstream repository.
+    fn read_tree(
+        &self,
+        repo: &crate::types::RepoKey,
+        facet_commit: Oid,
+    ) -> impl Future<Output = Result<FacetTree, EngineError>> + Send;
+
+    /// Read a blob only after proving that `path` resolves to that blob in `facet_commit`.
+    fn read_blob(
+        &self,
+        repo: &crate::types::RepoKey,
+        facet_commit: Oid,
+        path: &str,
+    ) -> impl Future<Output = Result<Option<FacetBlob>, EngineError>> + Send;
 
     fn read_f2m(
         &self,

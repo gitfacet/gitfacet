@@ -35,9 +35,9 @@ export type FolderAccess = {
  * change (lib/permissions-save.ts). Each parent `.permissions` is another file: its grants are listed
  * only if the person can read it. `me` is "" for someone who isn't in the directory.
  */
-export function folderAccess(model: RepoModel, me: string, path: string, type: EntryType): FolderAccess {
+export function folderAccess(model: RepoModel, me: string, path: string, type: EntryType, facetRoles?: Record<string, string>): FolderAccess {
   const dir = type === "dir" ? path : parentDir(path);
-  const role = me ? resolve(model, me, dir, "dir").role : "none";
+  const role = me ? (facetRoles?.[dir] as RoleOrNone | undefined) ?? resolve(model, me, dir, "dir").role : "none";
   if (role !== "admin" || dir === ".org" || dir.startsWith(".org/")) return { kind: "view", dir, role };
 
   const own = model.perms[dir];

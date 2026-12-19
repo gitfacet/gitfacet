@@ -10,6 +10,7 @@ pub mod mapping;
 pub mod periods_codec;
 pub mod policy_store;
 pub mod project;
+pub mod read;
 pub mod refs;
 pub mod replay;
 pub mod singleflight;
@@ -735,6 +736,35 @@ impl gitacl_core::FacetStore for FacetEngine {
             let _gate = gate.lock().await;
             let (_, facets) = this.repositories_locked(&repo).await?;
             Ok(Arc::new(facets.reader_guard()) as Arc<dyn Send + Sync>)
+        }
+    }
+
+    fn read_tree(
+        &self,
+        repo: &gitacl_core::RepoKey,
+        facet_commit: Oid,
+    ) -> impl std::future::Future<Output = Result<gitacl_core::FacetTree, EngineError>> + Send {
+        let this = self.clone();
+        let repo = repo.clone();
+        async move {
+            let (_, facets) = this.repositories(&repo).await?;
+            read::tree(facets.path(), facet_commit)
+        }
+    }
+
+    fn read_blob(
+        &self,
+        repo: &gitacl_core::RepoKey,
+        facet_commit: Oid,
+        path: &str,
+    ) -> impl std::future::Future<Output = Result<Option<gitacl_core::FacetBlob>, EngineError>> + Send
+    {
+        let this = self.clone();
+        let repo = repo.clone();
+        let path = path.to_string();
+        async move {
+            let (_, facets) = this.repositories(&repo).await?;
+            read::blob(facets.path(), facet_commit, &path)
         }
     }
 

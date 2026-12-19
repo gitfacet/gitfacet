@@ -6,13 +6,12 @@ import { ConnectRepo } from "@/components/onboarding/connect-repo";
 import { ProvisionWorkspace } from "@/components/onboarding/provision-workspace";
 import { ActivateWorkspace } from "@/components/workspace/activate-workspace";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { directoryName } from "@/lib/acl";
 import { repoConnectPlan } from "@/lib/commands";
-import { isEmptyRepo, loadRepo, type RepoSource } from "@/lib/github";
 import { appUrl } from "@/lib/server/auth";
-import { githubApiUrl, gatewayUrl } from "@/lib/server/env";
-import { readTokenForRepo } from "@/lib/server/github-token";
+import { gatewayUrl } from "@/lib/server/env";
 import { currentIdentity, currentSession } from "@/lib/server/session";
+import { readerContextCore } from "@/lib/server/reader";
+import { repoPublicId } from "@/lib/workspace-paths";
 import { findOrgManagedRepo } from "@/lib/server/repo-access";
 import { workspaceAccess } from "@/lib/server/workspace";
 import { managedReaderPath, managedRepoName, RESERVED_WORKSPACE_SECTIONS, workspacePath } from "@/lib/workspace-paths";
@@ -85,22 +84,15 @@ export default async function ManagedRepoPage({
     );
   }
 
-  const [owner, name] = record.githubRepo.split("/", 2);
   let explorer: React.ReactNode = <p className="text-sm text-muted-foreground">Repository contents are temporarily unavailable.</p>;
   try {
-    const source: RepoSource = {
-      apiUrl: githubApiUrl(),
-      owner,
-      name,
-      branch: record.defaultBranch,
-      token: await readTokenForRepo(record),
-    };
-    const [data, identity] = await Promise.all([loadRepo(source), currentIdentity()]);
-    const me = identity ? directoryName(data.model.org, identity.sub, identity.emails, identity.iss) : null;
+    const identity = await currentIdentity();
+    const ctx = identity ? await readerContextCore(identity, workspace.slug, repoPublicId(workspace.slug, record), { workspace, record }) : { kind: "none" as const };
+    if (ctx.kind !== "ok") throw new Error("facet unavailable");
     explorer = (
       <Explorer
-        model={data.model}
-        sha={data.sha}
+        model={ctx.model}
+        sha={ctx.sha}
         repo={{
           owner: workspace.slug,
           name: record.repoSlug,
@@ -111,23 +103,11 @@ export default async function ManagedRepoPage({
         initialPath={sp.path ?? ""}
         initialAs={sp.as ?? ""}
         initialView={sp.view ?? ""}
-        currentUser={me ?? ""}
+        currentUser={ctx.me ?? ""}
       />
     );
   } catch {
     console.error("managed explorer: unavailable");
-    try {
-      const source: RepoSource = {
-        apiUrl: githubApiUrl(),
-        owner,
-        name,
-        branch: record.defaultBranch,
-        token: await readTokenForRepo(record),
-      };
-      if (await isEmptyRepo(source)) explorer = <p className="text-sm text-muted-foreground">This repository is empty.</p>;
-    } catch {
-      // Keep the unavailable state.
-    }
   }
 
   return (

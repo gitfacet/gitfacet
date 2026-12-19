@@ -35,6 +35,21 @@ export function visibleTree(model: RepoModel, user: string): ReaderNode {
   return root;
 }
 
+/** Builds a tree from entries already filtered by the native gateway facet. */
+export function treeFromEntries(entries: RepoModel["entries"]): ReaderNode {
+  const root: ReaderNode = { path: "", name: "", type: "dir", children: [] };
+  const dirs = new Map<string, ReaderNode>([["", root]]);
+  for (const e of entries.filter((entry) => entry.path !== "").sort((a, b) => a.path.split("/").length - b.path.split("/").length || a.path.localeCompare(b.path))) {
+    const parent = dirs.get(parentDir(e.path));
+    if (!parent) continue;
+    const node: ReaderNode = { path: e.path, name: baseName(e.path), type: e.type, ...(e.type === "dir" ? { children: [] } : {}) };
+    parent.children!.push(node);
+    if (e.type === "dir") dirs.set(e.path, node);
+  }
+  for (const dir of dirs.values()) dir.children!.sort(byOutline);
+  return root;
+}
+
 /** Node at `path` in a visible tree, or `null` if the user can't see it. */
 export function findNode(root: ReaderNode, path: string): ReaderNode | null {
   if (path === "") return root;
@@ -48,7 +63,8 @@ export function findNode(root: ReaderNode, path: string): ReaderNode | null {
 }
 
 /** Whether `user` may read the contents of file `path` (at least `read`). */
-export function canReadFile(model: RepoModel, user: string, path: string): boolean {
+export function canReadFile(model: RepoModel, user: string, path: string, facetRoles?: Record<string, string>): boolean {
+  if (facetRoles && path in facetRoles) return facetRoles[path] !== "none";
   return resolve(model, user, path, "file").role !== "none";
 }
 
@@ -57,9 +73,9 @@ export function canReadFile(model: RepoModel, user: string, path: string): boole
  * that does not exist and a path hidden by `user`'s rights get the same answer, whatever their
  * extension.
  */
-export function pageNode(tree: ReaderNode, model: RepoModel, user: string, path: string): ReaderNode | null {
+export function pageNode(tree: ReaderNode, model: RepoModel, user: string, path: string, facetRoles?: Record<string, string>): ReaderNode | null {
   const node = findNode(tree, path);
-  if (!node || (node.type === "file" && !canReadFile(model, user, path))) return null;
+  if (!node || (node.type === "file" && !canReadFile(model, user, path, facetRoles))) return null;
   return node;
 }
 
@@ -418,6 +434,9 @@ export type ReaderCoreContext<Source = unknown> =
       model: RepoModel;
       /** Name of the signed-in person in `.org/users.yaml`, or `null` if they aren't in it (no rights). */
       me: string | null;
+      /** Roles and repository-admin state computed by the native gateway facet. */
+      facetRoles?: Record<string, string>;
+      isRepoAdmin?: boolean;
       tree: ReaderNode;
     };
 
@@ -429,7 +448,7 @@ export async function resolveReaderCore<Source>(
   verified: { workspace: { slug: string; name: string }; record: RepoRecord },
   deps: {
     buildSource: (record: RepoRecord) => Promise<Source>;
-    loadRepo: (source: Source) => Promise<{ sha: string; model: RepoModel }>;
+    loadRepo: (source: Source) => Promise<{ sha: string; model: RepoModel; me?: string | null; tree?: ReaderNode; facetRoles?: Record<string, string>; isRepoAdmin?: boolean }>;
     onError?: (err: unknown) => void;
   },
 ): Promise<ReaderCoreContext<Source>> {
@@ -438,9 +457,10 @@ export async function resolveReaderCore<Source>(
   if (!record.enabled) return { kind: "disabled", workspace, record };
   try {
     const source = await deps.buildSource(record);
-    const { sha, model } = await deps.loadRepo(source);
-    const me = directoryName(model.org, identity.sub, identity.emails, identity.iss);
-    return { kind: "ok", workspace, record, source, sha, model, me, tree: visibleTree(model, me ?? "") };
+    const loaded = await deps.loadRepo(source);
+    const { sha, model } = loaded;
+    const me = loaded.me === undefined ? directoryName(model.org, identity.sub, identity.emails, identity.iss) : loaded.me;
+    return { kind: "ok", workspace, record, source, sha, model, me, facetRoles: loaded.facetRoles, isRepoAdmin: loaded.isRepoAdmin, tree: loaded.tree ?? visibleTree(model, me ?? "") };
   } catch (err) {
     deps.onError?.(err);
     return { kind: "error", workspace, record };

@@ -21,14 +21,8 @@ import {
   type ServiceAccount,
 } from "@/components/team/service-accounts-panel";
 import { TeamTabs } from "@/components/team/team-tabs";
-import { allSeesSomething } from "@/lib/acl";
-import { isEmptyRepo, loadRepo, rawText, type RepoSource } from "@/lib/github";
-import { IDENTITIES_PATH, USERS_PATH, type Identity } from "@/lib/identities";
-import {
-  callerIn,
-  identitiesAt,
-  mayReadDirectory,
-} from "@/lib/identities-save";
+import { allSeesSomething, resolve } from "@/lib/acl";
+import { IDENTITIES_PATH, USERS_PATH, parseIdentities, type Identity } from "@/lib/identities";
 import { issuer } from "@/lib/issuer";
 import { mergePeople } from "@/lib/people";
 import type { RepoRecord } from "@/lib/store";
@@ -36,8 +30,9 @@ import { teamTab, type TeamTab } from "@/lib/team";
 import { repoCloneUrl } from "@/lib/commands";
 import { repoPublicId, workspaceSettingsPath } from "@/lib/workspace-paths";
 import { currentIdentity, teamClient } from "@/lib/server/session";
-import { gatewayUrl, githubApiUrl } from "@/lib/server/env";
-import { readTokenForRepo } from "@/lib/server/github-token";
+import { gatewayUrl } from "@/lib/server/env";
+import { readerContextCore } from "@/lib/server/reader";
+import { fetchFacetBlob } from "@/lib/gateway-facet";
 import { store } from "@/lib/server/store";
 import { workspaceAccess } from "@/lib/server/workspace";
 
@@ -62,35 +57,20 @@ type Directory =
  * The directory of one repository, for the signed-in person: only if they may read the repository
  * root, like `.org/` through the gateway. Rights come from the repository, never the workspace role.
  */
-async function directoryFor(repo: RepoRecord): Promise<Directory> {
-  let src: RepoSource | null = null;
+async function directoryFor(repo: RepoRecord, workspaceSlug: string): Promise<Directory> {
   try {
-    const token = await readTokenForRepo(repo);
-    const [owner, name] = repo.githubRepo.split("/");
-    src = {
-      apiUrl: githubApiUrl(),
-      owner,
-      name,
-      branch: repo.defaultBranch,
-      token,
-    };
-    const source = src;
-    const [{ sha, model }, caller] = await Promise.all([
-      loadRepo(source),
-      currentIdentity(),
-    ]);
+    const caller = await currentIdentity();
     if (!caller) return { kind: "hidden" };
-    const { me, superAdmin } = callerIn(model, caller);
-    if (!mayReadDirectory(model, caller))
-      return { kind: me ? "hidden" : "unlisted" };
+    const ctx = await readerContextCore(caller, workspaceSlug, repoPublicId(workspaceSlug, repo), { workspace: { slug: workspaceSlug, name: workspaceSlug }, record: repo });
+    if (ctx.kind !== "ok") return { kind: "hidden" };
+    const { model, me } = ctx;
+    const superAdmin = !!me && model.org.admins.includes(me);
+    if (!me || (!superAdmin && resolve(model, me, "", "dir").role === "none")) return { kind: me ? "hidden" : "unlisted" };
+    const directoryPath = model.org.directoryPath === USERS_PATH ? USERS_PATH : IDENTITIES_PATH;
+    const directoryBlob = await fetchFacetBlob({ ...ctx.source, path: directoryPath });
+    const parsed = parseIdentities(Buffer.from(directoryBlob.content_base64, "base64").toString("utf8"));
     // Admin: granted Full access to the root folder (the directory's own `admin` flag is legacy).
-    const identities = (
-      await identitiesAt(
-        { readText: (s, p) => rawText(source, s, p) },
-        sha,
-        model,
-      )
-    ).map((i) => ({ ...i, admin: model.org.admins.includes(i.name) }));
+    const identities = parsed.map((i) => ({ ...i, admin: model.org.admins.includes(i.name) }));
     const services = await Promise.all(
       identities
         .filter((i) => i.type === "service")
@@ -118,7 +98,6 @@ async function directoryFor(repo: RepoRecord): Promise<Directory> {
     };
   } catch (err) {
     // Nobody is listed in a repository without commits.
-    if (src && (await isEmptyRepo(src))) return { kind: "unlisted" };
     console.error("team: directory:", (err as Error).message);
     return { kind: "error" };
   }
@@ -156,7 +135,7 @@ export default async function TeamSettingsPage({
       .then((rs) => rs.filter((r) => r.enabled && !(r.storageProvider === "managed_github" && r.provisioningState !== "ready"))),
   ]);
   const directories = await Promise.all(
-    repos.map(async (repo) => ({ repo, dir: await directoryFor(repo) })),
+    repos.map(async (repo) => ({ repo, dir: await directoryFor(repo, workspace.slug) })),
   );
   const visible = directories.flatMap(({ repo, dir }) =>
     dir.kind === "ok" ? [{ repo, dir }] : [],
