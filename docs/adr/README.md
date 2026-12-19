@@ -31,6 +31,7 @@ This index was audited against the repository at **December 13, 2026**. The cano
 | [ADR-019](ADR-019-repository-admins-from-root-permissions.md) | Repository admins come from the root `.permissions`; `inherit` written out below the root | Accepted; replaces ADR-012's `admin: true` | December 16, 2026 |
 | [ADR-020](ADR-020-managed-github-storage.md) | Managed GitHub storage and simplified SaaS onboarding | Accepted; isolates storage in `gitfacet-repos` and keeps customer GitHub integrations optional | December 16, 2026 |
 | [ADR-021](ADR-021-materialized-facets-engine.md) | Native Rust `FacetEngine` with materialized Git facets on persistent local block storage | Accepted; clean-break replacement for runtime Josh; Josh is test-oracle only | December 16, 2026 |
+| [ADR-022](ADR-022-facet-pull-requests-and-encapsulated-ci.md) | Facet-scoped pull requests and encapsulated GitHub Actions CI/CD | Proposed; staged implementation described by the companion OpenSpec change | December 19, 2026 |
 
 ### Runtime Josh notes
 
