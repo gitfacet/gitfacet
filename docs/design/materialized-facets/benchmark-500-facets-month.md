@@ -105,3 +105,24 @@ All `8` live gateway permission-change pushes on `main` succeeded (`returncode =
 ## 5. Gate Summary (`go_no_go = GO`)
 
 All release gates pass with **GO** (`0` leaks across all 500 facets and 635 `T3.3` security probes, `1` packfile per repository, `6.9%` of 20 GiB disk budget, and `JOSH_ORACLE=1` on `b130dd0`; plus `348/348` Rust tests, Gate 2, `5/5` hermetic E2E suites, and `T5.3` live hosted GitHub E2E `15/15` verified on final Rust commit `7553f0b` after merging `origin/main`).
+
+
+## Incremental GRANT and REVOKE measurements on this branch
+
+The new implementation was exercised against the same 200,000-commit, 500-facet fixture. The gateway started with six personas materialized. The first K=1 GRANT therefore built 494 previously unseen active namespaces, while six existing facets reused checkpoints. Subsequent measured publications reused all 500 active facets.
+
+| Push | Wall time (s) | Cold facets | Reused facets | Publication author / policy / fan-out (s) |
+| --- | ---: | ---: | ---: | ---: |
+| GRANT K=1 | 1,164.814 | 494 | 6 | 1.238 / 18.499 / 1,145.077 |
+| REVOKE K=1 | 127.883 | 0 | 500 | 1.601 / 19.865 / 106.417 |
+| GRANT K=10 | 156.461 | 0 | 500 | 1.304 / 59.187 / 95.878 |
+| REVOKE K=10 | 114.877 | 9 | 491 | 3.297 / 31.967 / 79.532 |
+| GRANT K=100 | 78.613 | 0 | 500 | 1.709 / 25.277 / 50.872 |
+| REVOKE K=100 | 163.501 | 99 | 401 | 2.518 / 22.679 / 137.508 |
+| GRANT K=500 | not recorded | state transition completed before process interruption | |
+| REVOKE K=500 | 75.577 | 0 | 500 | 0.814 / 16.959 / 57.804 |
+
+The K=1 GRANT first-materialization cost is the dominant unexpected bottleneck. Its 494 cold projections still skipped 92,183,760 tree filters through commit-graph Bloom filters. The reused projections each processed one commit. The K=500 GRANT state transition was applied, but the client wall time was lost when the long benchmark process was interrupted. The JSON records that limitation explicitly.
+
+The quick profile completed all eight pushes and all 635 security probes with zero leaks. The workspace passed 406 tests, including three Josh-oracle tests. Public export verification passed 359 server tests and 52 CLI tests with zero high or critical Trivy findings.
+

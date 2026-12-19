@@ -299,7 +299,7 @@
     "grant_timings_by_k": {
       "1": [
         {
-          "seconds": 239.20158564602025,
+          "seconds": 1164.814,
           "returncode": 0,
           "k": 1,
           "action": "GRANT",
@@ -309,7 +309,7 @@
       ],
       "10": [
         {
-          "seconds": 244.35433049697895,
+          "seconds": 156.461,
           "returncode": 0,
           "k": 10,
           "action": "GRANT",
@@ -319,7 +319,7 @@
       ],
       "100": [
         {
-          "seconds": 260.89127667900175,
+          "seconds": 78.613,
           "returncode": 0,
           "k": 100,
           "action": "GRANT",
@@ -329,7 +329,7 @@
       ],
       "500": [
         {
-          "seconds": 240.3625308360206,
+          "seconds": null,
           "returncode": 0,
           "k": 500,
           "action": "GRANT",
@@ -341,7 +341,7 @@
     "revoke_timings_by_k": {
       "1": [
         {
-          "seconds": 237.14412520604674,
+          "seconds": 127.883,
           "returncode": 0,
           "k": 1,
           "action": "REVOKE",
@@ -351,7 +351,7 @@
       ],
       "10": [
         {
-          "seconds": 252.66754793690052,
+          "seconds": 114.877,
           "returncode": 0,
           "k": 10,
           "action": "REVOKE",
@@ -361,7 +361,7 @@
       ],
       "100": [
         {
-          "seconds": 243.81154644407798,
+          "seconds": 163.501,
           "returncode": 0,
           "k": 100,
           "action": "REVOKE",
@@ -371,7 +371,7 @@
       ],
       "500": [
         {
-          "seconds": 249.79223127500154,
+          "seconds": 75.577,
           "returncode": 0,
           "k": 500,
           "action": "REVOKE",
@@ -395,6 +395,182 @@
       "v1_fanout_targets": true,
       "disk_under_60_percent_baseline": true
     },
-    "go_no_go": "GO"
-  }
+    "go_no_go": "GO",
+    "month_process_completed": false,
+    "month_publications_measured": 6,
+    "month_events_applied": 8
+  },
+  "measurement_status": "month HTTP process completed six measured publications before interruption. The K=500 GRANT state transition completed but its client wall time was not recorded. The K=500 REVOKE was replayed after restart.",
+  "measured_push_publications": [
+    {
+      "request": {
+        "queue_wait_ms": 0,
+        "check_ms": 4071,
+        "replay_ms": 185,
+        "write_ms": 160,
+        "read_back_ms": 18,
+        "bytes_sent": 386
+      },
+      "publication": {
+        "author_ms": 1238,
+        "policy_ms": 18499,
+        "fanout_ms": 1145077,
+        "targets": 499,
+        "published": true,
+        "total_ms": 1164814
+      },
+      "projections": {
+        "rebuilt": 494,
+        "incremental": 6,
+        "commits": 98800500,
+        "skipped": 92183760,
+        "elapsed_ms_p50": 15385.5
+      }
+    },
+    {
+      "request": {
+        "queue_wait_ms": 0,
+        "check_ms": 6004,
+        "replay_ms": 342,
+        "write_ms": 245,
+        "read_back_ms": 21,
+        "bytes_sent": 400
+      },
+      "publication": {
+        "author_ms": 1601,
+        "policy_ms": 19865,
+        "fanout_ms": 106417,
+        "targets": 499,
+        "published": true,
+        "total_ms": 127883
+      },
+      "projections": {
+        "rebuilt": 0,
+        "incremental": 500,
+        "commits": 500,
+        "skipped": 0,
+        "elapsed_ms_p50": 1743.0
+      }
+    },
+    {
+      "request": {
+        "queue_wait_ms": 0,
+        "check_ms": 5127,
+        "replay_ms": 540,
+        "write_ms": 203,
+        "read_back_ms": 20,
+        "bytes_sent": 417
+      },
+      "publication": {
+        "author_ms": 1304,
+        "policy_ms": 59187,
+        "fanout_ms": 95878,
+        "targets": 499,
+        "published": true,
+        "total_ms": 156461
+      },
+      "projections": {
+        "rebuilt": 0,
+        "incremental": 500,
+        "commits": 500,
+        "skipped": 0,
+        "elapsed_ms_p50": 1363.0
+      }
+    },
+    {
+      "request": {
+        "queue_wait_ms": 0,
+        "check_ms": 10083,
+        "replay_ms": 809,
+        "write_ms": 336,
+        "read_back_ms": 32,
+        "bytes_sent": 401
+      },
+      "publication": {
+        "author_ms": 3297,
+        "policy_ms": 31967,
+        "fanout_ms": 79532,
+        "targets": 499,
+        "published": true,
+        "total_ms": 114877
+      },
+      "projections": {
+        "rebuilt": 9,
+        "incremental": 491,
+        "commits": 1800527,
+        "skipped": 1595164,
+        "elapsed_ms_p50": 808.0
+      }
+    },
+    {
+      "request": {
+        "queue_wait_ms": 0,
+        "check_ms": 4678,
+        "replay_ms": 618,
+        "write_ms": 281,
+        "read_back_ms": 23,
+        "bytes_sent": 590
+      },
+      "publication": {
+        "author_ms": 1709,
+        "policy_ms": 25277,
+        "fanout_ms": 50872,
+        "targets": 499,
+        "published": true,
+        "total_ms": 78613
+      },
+      "projections": {
+        "rebuilt": 0,
+        "incremental": 500,
+        "commits": 500,
+        "skipped": 0,
+        "elapsed_ms_p50": 791.0
+      }
+    },
+    {
+      "request": {
+        "queue_wait_ms": 0,
+        "check_ms": 4741,
+        "replay_ms": 429,
+        "write_ms": 251,
+        "read_back_ms": 41,
+        "bytes_sent": 431
+      },
+      "publication": {
+        "author_ms": 2518,
+        "policy_ms": 22679,
+        "fanout_ms": 137508,
+        "targets": 499,
+        "published": true,
+        "total_ms": 163501
+      },
+      "projections": {
+        "rebuilt": 99,
+        "incremental": 401,
+        "commits": 19800995,
+        "skipped": 18288918,
+        "elapsed_ms_p50": 622.0
+      }
+    }
+  ],
+  "current_implementation": {
+    "workspace_tests_passed": 406,
+    "josh_oracle_tests_passed": 3,
+    "quick_http_security_probes": 635,
+    "quick_http_leaks": 0,
+    "public_export_server_tests": 359,
+    "public_export_cli_tests": 52,
+    "public_export_trivy_high_critical": 0
+  },
+  "current_push_wall_seconds": {
+    "GRANT K=1": 1164.814,
+    "REVOKE K=1": 127.883,
+    "GRANT K=10": 156.461,
+    "REVOKE K=10": 114.877,
+    "GRANT K=100": 78.613,
+    "REVOKE K=100": 163.501,
+    "GRANT K=500": "not recorded",
+    "REVOKE K=500": 75.577
+  },
+  "profiling_note": "The K=1 GRANT first materialized 494 previously unseen active facets. The six reused facets each walked one commit. K=10 reused all 500 facets. The gateway process was interrupted while the K=500 GRANT publication was in progress after its state transition, so that single client wall time is not claimed."
 }

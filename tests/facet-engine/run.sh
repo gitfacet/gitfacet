@@ -3,7 +3,7 @@ set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SYNTH_MANIFEST="$ROOT_DIR/synthetic/Cargo.toml"
-PROFILE=quick SEED=43914 MODE=engine-cli ENGINE_BIN="" GATEWAY_URL="" OUT="" REPORT_OUT="" GENERATE_ONLY=0 CLEANUP=0
+PROFILE=quick SEED=43914 MODE=engine-cli ENGINE_BIN="" GATEWAY_URL="" GATEWAY_STORAGE="" OUT="" REPORT_OUT="" GENERATE_ONLY=0 CLEANUP=0
 usage() { cat <<'EOF'
 Usage: run.sh [options]
   --profile quick|month|year       fixture size (default: quick)
@@ -11,6 +11,7 @@ Usage: run.sh [options]
   --mode engine-cli|gateway-http   benchmark path (default: engine-cli)
   --engine-bin PATH                optional FacetEngine CLI adapter
   --gateway-url URL                Git Smart HTTP remote for gateway-http
+  --gateway-storage DIR           measure the gateway main.git and facets.git
   --out DIR                        generated fixture directory
   --report-out PATH                JSON report path (Markdown is next to it)
   --generate-only                  generate and verify the Git fixture only
@@ -21,6 +22,7 @@ while (($#)); do
   case "$1" in
     --profile) PROFILE=$2; shift 2;; --seed) SEED=$2; shift 2;; --mode) MODE=$2; shift 2;;
     --engine-bin) ENGINE_BIN=$2; shift 2;; --gateway-url) GATEWAY_URL=$2; shift 2;; --out) OUT=$2; shift 2;;
+    --gateway-storage) GATEWAY_STORAGE=$2; shift 2;;
     --report-out) REPORT_OUT=$2; shift 2;; --generate-only) GENERATE_ONLY=1; shift;; --cleanup) CLEANUP=1; shift;;
     -h|--help) usage; exit 0;; *) echo "unknown option: $1" >&2; usage >&2; exit 2;;
   esac
@@ -48,4 +50,5 @@ if [[ -z "$REPORT_OUT" ]]; then REPORT_OUT="$OUT/benchmark.json"; fi
 bench_args=(--out "$OUT" --profile "$PROFILE" --mode "$MODE" --report-out "$REPORT_OUT")
 [[ -n "$ENGINE_BIN" ]] && bench_args+=(--engine-bin "$ENGINE_BIN")
 [[ -n "$GATEWAY_URL" ]] && bench_args+=(--gateway-url "$GATEWAY_URL")
+[[ -n "$GATEWAY_STORAGE" ]] && bench_args+=(--gateway-storage "$GATEWAY_STORAGE")
 PYTHONDONTWRITEBYTECODE=1 python3 "$ROOT_DIR/bench.py" "${bench_args[@]}"
