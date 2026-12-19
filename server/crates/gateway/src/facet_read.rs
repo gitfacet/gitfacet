@@ -365,21 +365,10 @@ where
                 .cloned()
                 .collect::<Vec<_>>()
         };
-        let group_members = acl
-            .groups
-            .iter()
-            .filter(|(name, _)| name.as_str() != "all")
-            .map(|(name, members)| {
-                let mut sorted = members.iter().cloned().collect::<Vec<_>>();
-                sorted.sort();
-                (name.clone(), sorted)
-            })
-            .collect::<BTreeMap<_, _>>();
         let directory_summary = (is_repo_admin || folder_admin).then(|| json!({
             "people": acl.users.iter().filter(|(_, entry)| entry.kind == acl::IdentityKind::User).map(|(name, _)| name).cloned().collect::<Vec<_>>(),
             "services": acl.users.iter().filter(|(_, entry)| entry.kind == acl::IdentityKind::Service).map(|(name, _)| name).cloned().collect::<Vec<_>>(),
             "groups": std::iter::once("@all".to_string()).chain(acl.groups.keys().filter(|name| name.as_str() != "all").map(|name| format!("@{name}"))).collect::<Vec<_>>(),
-            "group_members": group_members,
             "hidden_parent_dirs": hidden_parent_dirs,
         }));
         json_response(

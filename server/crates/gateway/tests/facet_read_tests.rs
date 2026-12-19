@@ -644,7 +644,7 @@ async fn all_personas_statuses_batches_and_revocation_fence_over_http() {
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 
-    // 4. Repo admin (alice): full tree, policy_files, directory_summary + group_members, no upstream_head
+    // 4. Repo admin (alice): full tree, policy_files, directory_summary (no group_members), no upstream_head
     let (status, alice_tree) = post_signed(
         addr,
         "/internal/facet/tree",
@@ -657,21 +657,17 @@ async fn all_personas_statuses_batches_and_revocation_fence_over_http() {
     assert_eq!(alice_tree["is_repo_admin"], true);
     assert!(has_entry(&alice_tree, "secret/flag.txt"));
     assert!(alice_tree["policy_files"][".org/groups/eng.yaml"].is_string());
-    assert_eq!(
-        alice_tree["directory_summary"]["group_members"]["eng"],
-        json!(["bob", "dave"])
-    );
-    assert_eq!(
-        alice_tree["directory_summary"]["group_members"]["ops"],
-        json!(["alice"])
-    );
+    assert!(alice_tree["policy_files"][".org/groups/ops.yaml"].is_string());
+    assert!(alice_tree["directory_summary"]
+        .get("group_members")
+        .is_none());
     assert_eq!(
         alice_tree["directory_summary"]["hidden_parent_dirs"],
         json!([])
     );
     assert!(!alice_tree.to_string().contains("upstream_head"));
 
-    // 5. Folder admin (dave): eng/** only, directory_summary.hidden_parent_dirs == ["eng"], no .org/ or secret/
+    // 5. Folder admin (dave): eng/** only, directory_summary.hidden_parent_dirs == ["eng"], no group_members, no .org/ or secret/
     let (status, dave_tree) = post_signed(
         addr,
         "/internal/facet/tree",
@@ -686,17 +682,26 @@ async fn all_personas_statuses_batches_and_revocation_fence_over_http() {
     assert!(!has_entry(&dave_tree, "secret/flag.txt"));
     assert!(!has_entry(&dave_tree, ".org/identities.yaml"));
     assert!(dave_tree["policy_files"].get(".permissions").is_none());
+    assert!(!dave_tree["policy_files"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .any(|k| k.starts_with(".org/")));
+    assert!(dave_tree["directory_summary"]
+        .get("group_members")
+        .is_none());
+    assert_eq!(dave_tree["caller_groups"], json!(["eng"]));
     assert_eq!(
         dave_tree["directory_summary"]["hidden_parent_dirs"],
         json!(["eng"])
     );
-    assert_eq!(
-        dave_tree["directory_summary"]["group_members"]["eng"],
-        json!(["bob", "dave"])
-    );
-    for (i, path) in [".org/identities.yaml", "secret/flag.txt"]
-        .into_iter()
-        .enumerate()
+    for (i, path) in [
+        ".org/identities.yaml",
+        ".org/groups/ops.yaml",
+        "secret/flag.txt",
+    ]
+    .into_iter()
+    .enumerate()
     {
         let (st, _) = post_signed(
             addr,

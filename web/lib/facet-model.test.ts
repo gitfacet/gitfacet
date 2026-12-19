@@ -33,14 +33,13 @@ test("facet model maps every non-visible state without throwing", async () => {
   assert.equal(hidden.me, null);
 });
 
-test("facet model preserves parsed metadata and populates missing group members from directory_summary", async () => {
+test("facet model preserves parsed metadata without overwriting caller_groups or .org/groups", async () => {
   const response = base({
     caller_groups: ["eng", "ops"],
     directory_summary: {
       people: ["alice", "bob", "carol"],
       services: ["agent-ci"],
-      groups: ["@all", "@eng", "@ops"],
-      group_members: { eng: ["bob"], ops: ["alice", "carol"] },
+      groups: ["@all", "@eng", "@ops", "@sec"],
       hidden_parent_dirs: ["eng"],
     },
     policy_files: {
@@ -52,13 +51,14 @@ test("facet model preserves parsed metadata and populates missing group members 
   const loaded = await buildFacetRepoFromTree(response);
   assert.deepEqual(loaded.model.org.admins, ["alice"]);
   assert.deepEqual(loaded.model.org.groups.eng, ["bob"]);
-  assert.deepEqual(loaded.model.org.groups.ops, ["alice", "carol"]);
+  assert.deepEqual(loaded.model.org.groups.ops, ["alice"]);
+  assert.deepEqual(loaded.model.org.groups.sec, []);
   assert.deepEqual(loaded.hiddenParentDirs, ["eng"]);
   assert.equal(loaded.model.org.directory?.find((i) => i.name === "agent-ci")?.type, "service");
   assert.equal(loaded.model.org.directory?.find((i) => i.name === "bob")?.email, "bob@example.test");
 });
 
-test("folder admin without root .org/ receives accurate group_members without empty placeholder", async () => {
+test("folder admin without root .org/ keeps own caller_groups and gets group names for folderAccess without leaking hidden group members", async () => {
   const loaded = await buildFacetRepoFromTree(base({
     me: "dave",
     is_repo_admin: false,
@@ -70,13 +70,18 @@ test("folder admin without root .org/ receives accurate group_members without em
       people: ["alice", "bob", "dave"],
       services: [],
       groups: ["@all", "@eng", "@ops"],
-      group_members: { eng: ["bob", "dave"], ops: ["alice"] },
       hidden_parent_dirs: ["eng"],
     },
   }));
-  assert.deepEqual(loaded.model.org.groups.eng, ["bob", "dave"]);
-  assert.deepEqual(loaded.model.org.groups.ops, ["alice"]);
+  assert.deepEqual(loaded.model.org.groups.eng, ["dave"]);
+  assert.deepEqual(loaded.model.org.groups.ops, []);
   assert.deepEqual(loaded.hiddenParentDirs, ["eng"]);
+  const access = folderAccess(loaded.model, "dave", "eng", "dir", loaded.facetRoles, loaded.hiddenParentDirs);
+  assert.equal(access.kind, "edit");
+  if (access.kind === "edit") {
+    assert.equal(access.hiddenParents, true);
+    assert.deepEqual(access.groups, ["@all", "@eng", "@ops"]);
+  }
 });
 
 test("non-admin subfolder-only reader keeps own caller_groups for MCP list_repositories", async () => {

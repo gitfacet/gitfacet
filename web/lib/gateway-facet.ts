@@ -7,7 +7,6 @@ export type FacetDirectorySummary = {
   people: string[];
   services: string[];
   groups: string[];
-  group_members?: Record<string, string[]>;
   hidden_parent_dirs: string[];
 };
 export type FacetTreeResponse = {
