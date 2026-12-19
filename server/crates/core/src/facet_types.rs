@@ -248,6 +248,8 @@ pub struct ReplayOutcome {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FanoutTarget {
+    /// Complete policy at the new head. Policy changes must bypass path selection.
+    pub periods: Option<FacetPeriods>,
     pub key: FacetKey,
     pub branch: String,
 }

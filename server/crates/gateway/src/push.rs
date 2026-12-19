@@ -60,9 +60,8 @@ use axum::http::{header, HeaderMap, Request, Response, StatusCode};
 use gitacl_core::gitcmd::{self, Input};
 use gitacl_core::{
     is_commit_id, private_dir, AclStore, AuthenticatedIdentity, FacetKey, FacetStore,
-    FanoutRequest, FanoutTarget, FreshnessDecision, FreshnessRequest, IdentityProvider, Oid,
-    PolicyStore, ProjectRequest, ProjectionMode, RepoSession, RulesError, Secret, TenantContext,
-    TenantResolver,
+    FanoutRequest, FanoutTarget, IdentityProvider, Oid, PolicyStore, ProjectRequest,
+    ProjectionMode, RepoSession, RulesError, Secret, TenantContext, TenantResolver,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -1289,10 +1288,13 @@ where
                 if let Some(after) = done.after.as_deref() {
                     if let Ok(remote_head) = Oid::from_hex(after) {
                         let _ = app.gw.policy.sync_head(s, after, "push_post_write").await;
-                        let perms_changed = matches!(
-                            app.gw.policy.permissions_changed(s, &head, after).await,
-                            Ok(true)
-                        );
+                        let perms_changed = app
+                            .gw
+                            .policy
+                            .permissions_changed(s, &head, after)
+                            .await
+                            .unwrap_or(true);
+                        let publication = Instant::now();
                         let registered_before = app
                             .gw
                             .facets
@@ -1326,31 +1328,6 @@ where
                                     repo: s.cache_key(),
                                     filter_hash: periods.filter_hash,
                                 };
-                                let checkpoint = match app
-                                    .gw
-                                    .facets
-                                    .freshness(FreshnessRequest {
-                                        key: key.clone(),
-                                        branch: target_branch.to_string(),
-                                        remote_head,
-                                        periods: periods.clone(),
-                                        allow_content_lag: false,
-                                    })
-                                    .await
-                                {
-                                    Ok(FreshnessDecision::UpdateFirst { checkpoint, .. }) => {
-                                        checkpoint
-                                    }
-                                    Ok(FreshnessDecision::ServeNow { facet_tip, .. }) => {
-                                        Some(gitacl_core::Checkpoint {
-                                            last_upstream: remote_head,
-                                            facet_tip,
-                                            periods_blob_oid: periods.canonical_blob_oid,
-                                            periods_hash: periods.filter_hash,
-                                        })
-                                    }
-                                    _ => None,
-                                };
                                 if app
                                     .gw
                                     .facets
@@ -1359,11 +1336,11 @@ where
                                         branch: target_branch.to_string(),
                                         target_head: remote_head,
                                         periods,
-                                        checkpoint,
+                                        checkpoint: None,
                                         mode: ProjectionMode::Incremental,
                                     })
                                     .await
-                                    .is_ok()
+                                    .is_ok_and(|outcome| outcome.upstream_tip == remote_head)
                                 {
                                     projected_key = Some(key.clone());
                                     let _ = app
@@ -1393,57 +1370,98 @@ where
                             }
                         }
                         drop(_write_guard);
+                        let author_ms = publication.elapsed().as_millis();
+                        let mut obsolete = Vec::new();
                         if perms_changed {
                             if let Ok(acl_after) = app.gw.policy.rules_at(s, after).await {
-                                let mut active_hashes = std::collections::HashSet::new();
+                                let mut active = HashMap::new();
+                                let mut complete = true;
                                 for person in acl_after.users.keys() {
-                                    if let Ok(Some(native)) =
-                                        app.gw.policy.view_native_at(s, after, person).await
-                                    {
-                                        let periods =
-                                            gitfacet_engine::periods_codec::from_native_view(
-                                                &native,
-                                                |commit| Oid::from_hex(commit).ok(),
-                                            );
-                                        if !periods.rules.is_empty() {
-                                            active_hashes.insert(periods.filter_hash);
+                                    match app.gw.policy.view_native_at(s, after, person).await {
+                                        Ok(Some(native)) => {
+                                            let periods =
+                                                gitfacet_engine::periods_codec::from_native_view(
+                                                    &native,
+                                                    |commit| Oid::from_hex(commit).ok(),
+                                                );
+                                            if !periods.rules.is_empty() {
+                                                let key = FacetKey {
+                                                    repo: s.cache_key(),
+                                                    filter_hash: periods.filter_hash,
+                                                };
+                                                active.insert(key, periods);
+                                            }
                                         }
+                                        Ok(None) => {}
+                                        Err(_) => complete = false,
                                     }
                                 }
-                                for (key, branch) in registered {
-                                    if branch != target_branch
-                                        || projected_key.as_ref() == Some(&key)
-                                    {
-                                        continue;
-                                    }
-                                    if active_hashes.contains(&key.filter_hash) {
-                                        fanout_targets.push(FanoutTarget { key, branch });
-                                    } else {
-                                        let _ = app
-                                            .gw
-                                            .facets
-                                            .prune_facet_branch(&key, target_branch)
-                                            .await;
+                                if complete {
+                                    obsolete.extend(registered.into_iter().filter(
+                                        |(key, branch)| {
+                                            branch == target_branch
+                                                && projected_key.as_ref() != Some(key)
+                                                && !active.contains_key(key)
+                                        },
+                                    ));
+                                }
+                                for (key, periods) in active {
+                                    if projected_key.as_ref() != Some(&key) {
+                                        fanout_targets.push(FanoutTarget {
+                                            key,
+                                            branch: target_branch.to_owned(),
+                                            periods: Some(periods),
+                                        });
                                     }
                                 }
                             }
                         } else {
                             for (key, branch) in registered {
                                 if branch == target_branch && projected_key.as_ref() != Some(&key) {
-                                    fanout_targets.push(FanoutTarget { key, branch });
+                                    fanout_targets.push(FanoutTarget {
+                                        key,
+                                        branch,
+                                        periods: None,
+                                    });
                                 }
                             }
                         }
-                        if !fanout_targets.is_empty() {
-                            let _ = app
+                        let policy_ms = publication.elapsed().as_millis() - author_ms;
+                        let count = fanout_targets.len();
+                        let published = count == 0
+                            || app
                                 .gw
                                 .facets
                                 .publish_push_and_fanout(FanoutRequest {
                                     upstream_head: remote_head,
                                     targets: fanout_targets,
                                 })
-                                .await;
+                                .await
+                                .is_ok_and(|outcome| {
+                                    outcome.failed.is_empty() && outcome.updated == count
+                                });
+                        let fanout_ms = publication.elapsed().as_millis() - author_ms - policy_ms;
+                        // All prefix borrowers have finished. A newer push may have
+                        // reactivated an obsolete namespace while the lock was released.
+                        if published && !obsolete.is_empty() {
+                            let _guard = app.gw.policy.push_lock(s).lock_owned().await;
+                            if app.gw.facets.main_head(&s.cache_key(), target_branch).await
+                                == Ok(remote_head)
+                            {
+                                for (key, branch) in obsolete {
+                                    let _ = app.gw.facets.prune_facet_branch(&key, &branch).await;
+                                }
+                            }
                         }
+                        tracing::info!(
+                            author_ms,
+                            policy_ms,
+                            fanout_ms,
+                            targets = count,
+                            published,
+                            total_ms = publication.elapsed().as_millis(),
+                            "push publication"
+                        );
                     } else {
                         drop(_write_guard);
                     }

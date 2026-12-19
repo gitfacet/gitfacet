@@ -220,7 +220,7 @@ where
             target.key.filter_hash,
             target.branch.clone(),
         );
-        if !changed.is_empty() && !impacted.contains(&tuple) {
+        if target.periods.is_none() && !changed.is_empty() && !impacted.contains(&tuple) {
             continue;
         }
         let permit = semaphore

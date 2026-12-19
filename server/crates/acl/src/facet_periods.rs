@@ -511,6 +511,9 @@ fn native_view_unbounded(
     let mut periods = Vec::with_capacity(bound_commits.len() + 1);
     for (index, (&key, _)) in bounds.iter().enumerate() {
         let mut rule = period(Some(key)).map_err(PeriodError::Compile)?;
+        // The root has no preceding period to splice. Keep its encoding
+        // stable when a first GRANT appends a boundary to a single-rule view.
+        rule.history_no_splice = index != 0;
         rule.start_main = index
             .checked_sub(1)
             .map(|previous| bound_commits[previous].clone());

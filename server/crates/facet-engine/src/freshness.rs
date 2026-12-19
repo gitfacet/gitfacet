@@ -42,6 +42,13 @@ impl FreshnessGate {
             .expect("fence lock")
             .insert((key.clone(), branch.to_string()), revoked_at);
     }
+    pub(crate) fn clear_branch_fence_at(&self, key: &FacetKey, branch: &str, head: Oid) {
+        let mut fences = self.branch_fences.write().expect("fence lock");
+        let target = (key.clone(), branch.to_owned());
+        if fences.get(&target) == Some(&head) {
+            fences.remove(&target);
+        }
+    }
     pub fn clear_branch_fence(&self, key: &FacetKey, branch: &str) {
         self.branch_fences
             .write()
@@ -106,7 +113,7 @@ impl FreshnessGate {
             }
             // The upstream branch moved to the requested new head. The old fence no longer
             // applies and can be removed before normal freshness checks continue.
-            self.clear_branch_fence(&request.key, &request.branch);
+            self.clear_branch_fence_at(&request.key, &request.branch, revoked_at);
         }
         if request.periods.filter_hash != request.key.filter_hash {
             return Ok(FreshnessDecision::NeverServe {
@@ -240,6 +247,32 @@ pub fn rules_semantically_equal(
     new: &[PeriodRule],
     boundary: Oid,
 ) -> bool {
+    // Equal prefixes need no ancestry checks. In particular a grant at
+    // boundary + 1 cannot already apply at boundary (a Git DAG has no cycles).
+    let common = old
+        .iter()
+        .zip(new)
+        .take_while(|(a, b)| {
+            a.start_main == b.start_main
+                && a.include_dirs == b.include_dirs
+                && a.include_files == b.include_files
+                && a.exclude_paths == b.exclude_paths
+                && a.history_no_splice == b.history_no_splice
+        })
+        .count();
+    let (old, new) = (&old[common..], &new[common..]);
+    if old.is_empty() && new.is_empty() {
+        return true;
+    }
+    if old.is_empty()
+        && new.iter().all(|rule| {
+            rule.start_main.is_some_and(|start| {
+                start != boundary && crate::project::is_ancestor(main_repo, boundary, start)
+            })
+        })
+    {
+        return true;
+    }
     fn effective<'a>(
         repo: &gix::Repository,
         rules: &'a [PeriodRule],

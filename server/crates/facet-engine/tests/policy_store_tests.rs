@@ -508,3 +508,74 @@ async fn policy_store_treats_historical_oversized_and_non_utf8_states_under_rule
         .expect("historical invalid policy commits must be treated as absent under rule D12");
     assert!(view.is_some());
 }
+
+#[tokio::test]
+async fn cached_linear_policy_and_moves_match_fresh_reads_across_grant_and_revoke() {
+    let dir = tempdir().unwrap();
+    let root = push_policy_commits(
+        dir.path(),
+        vec![vec![
+            (
+                ".org/identities.yaml",
+                b"version: 3\nidentities:\n  alice:\n    sub: alice\n",
+            ),
+            (".permissions", b"version: 2\ngrants:\n  alice: read\n"),
+            ("closed/.permissions", b"version: 2\ninherit: false\n"),
+            ("visible", b"moved"),
+        ]],
+    );
+    let work = dir.path().join("work");
+    let remote = dir.path().join("tenant/org/repo/main.git");
+    let store = NativePolicyStore::new(dir.path()).local_only();
+    let views = AclStore::new(store.clone());
+    let s = session();
+    let mut old = views
+        .view_native_at(&s, &root, "alice")
+        .await
+        .unwrap()
+        .unwrap();
+    for step in ["content", "grant", "revoke", "move", "after move"] {
+        match step {
+            "grant" => std::fs::write(
+                work.join("closed/.permissions"),
+                "version: 2\ninherit: false\ngrants:\n  alice: read\n",
+            )
+            .unwrap(),
+            "revoke" => std::fs::write(
+                work.join("closed/.permissions"),
+                "version: 2\ninherit: false\n",
+            )
+            .unwrap(),
+            "move" => run_git(&work, &["mv", "visible", "closed/hidden"]),
+            _ => std::fs::write(work.join("other"), step).unwrap(),
+        }
+        run_git(&work, &["add", "."]);
+        run_git(&work, &["commit", "-m", step]);
+        run_git(&work, &["push", remote.to_str().unwrap(), "main"]);
+        let head = git_head(&work);
+        let fresh = NativePolicyStore::new(dir.path()).local_only();
+        let log = store.rights_log(&s, &head, 5001).await.unwrap();
+        assert_eq!(log, fresh.rights_log(&s, &head, 5001).await.unwrap());
+        let next = views
+            .view_native_at(&s, &head, "alice")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            next,
+            AclStore::new(fresh)
+                .view_native_at(&s, &head, "alice")
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        if step == "grant" {
+            assert_eq!(next.periods.len(), 2);
+            assert_eq!(old.periods, next.periods[..1]);
+        }
+        if step == "after move" {
+            assert!(!next.periods[0].matches_path("visible"));
+        }
+        old = next;
+    }
+}
