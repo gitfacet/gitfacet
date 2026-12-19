@@ -1,0 +1,35 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHash, createHmac } from "node:crypto";
+import { fetchFacetBlobs, fetchFacetTree } from "./gateway-facet.ts";
+
+process.env.GITACL_GATEWAY_INTERNAL_URL = "https://gateway.example";
+process.env.INTERNAL_API_SECRET = "a".repeat(32);
+
+test("facet requests use snake_case payloads and HMAC headers", async () => {
+  let captured: { url: string; init: RequestInit } | undefined;
+  const response = new Response(JSON.stringify({ status: "empty_repo" }), { status: 200 });
+  await fetchFacetTree({ repoPath: "ws/gh/acme/repo", branch: "main", caller: { sub: "user_1", emails: [] } }, async (url, init) => {
+    captured = { url: String(url), init };
+    return response;
+  });
+  assert.equal(captured?.url, "https://gateway.example/internal/facet/tree");
+  const body = String(captured?.init.body);
+  assert.deepEqual(JSON.parse(body), { repo_path: "ws/gh/acme/repo", branch: "main", caller: { sub: "user_1", emails: [] } });
+  const headers = captured?.init.headers as Record<string, string>;
+  const canonical = `POST\n/internal/facet/tree\n${headers["x-gitfacet-timestamp"]}\n${headers["x-gitfacet-nonce"]}\n${createHash("sha256").update(body).digest("hex")}`;
+  assert.equal(headers["x-gitfacet-signature"], `sha256=${createHmac("sha256", process.env.INTERNAL_API_SECRET!).update(canonical).digest("hex")}`);
+});
+
+test("batch facet requests map repoPath to repo_path", async () => {
+  let body = "";
+  await fetchFacetBlobs({ repoPath: "ws/gh/acme/repo", branch: "main", caller: { sub: "user_1", emails: [] }, paths: ["README.md"] }, async (_url, init) => {
+    body = String(init.body);
+    return new Response(JSON.stringify({ facet_commit: "abc", blobs: { "README.md": null } }), { status: 200 });
+  });
+  assert.deepEqual(JSON.parse(body), { repo_path: "ws/gh/acme/repo", branch: "main", caller: { sub: "user_1", emails: [] }, paths: ["README.md"] });
+});
+
+test("facet gateway failures fail closed", async () => {
+  await assert.rejects(() => fetchFacetTree({ repoPath: "ws/gh/acme/repo", branch: "main", caller: { sub: "user_1", emails: [] } }, async () => new Response("error", { status: 503 })));
+});

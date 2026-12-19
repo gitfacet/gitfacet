@@ -100,14 +100,16 @@ fn policy_path(path: &str) -> bool {
     path == ".permissions" || path.ends_with("/.permissions") || path.starts_with(".org/")
 }
 
-fn visible_path(path: &str) -> bool {
-    !path.starts_with(".org/")
+fn valid_blob_path(path: &str) -> bool {
+    path.len() <= 4096
+        && path
+            .split('/')
+            .all(|part| part != ".." && part != "." && !part.is_empty())
 }
 
-fn tree_json(tree: &gitacl_core::FacetTree, expose_policy: bool) -> Vec<Value> {
+fn tree_json(tree: &gitacl_core::FacetTree) -> Vec<Value> {
     tree.entries
         .iter()
-        .filter(|entry| expose_policy || visible_path(&entry.path))
         .map(|entry| {
             let mut item =
                 json!({"path": entry.path, "type": if entry.is_dir { "dir" } else { "file" }});
@@ -177,7 +179,7 @@ where
         };
         let Some(head) = snapshot.default_head(&branch).map(str::to_string) else {
             return json_response(
-                json!({"status":"empty","me":null,"is_repo_admin":false,"facet_commit":null,"entries":[],"policy_files":{},"roles":{},"directory_summary":null}),
+                json!({"status":"empty_repo","me":null,"is_repo_admin":false,"facet_commit":null,"entries":[],"policy_files":{},"roles":{},"directory_summary":null}),
             );
         };
         let state = match self
@@ -222,7 +224,6 @@ where
             }
         };
         let mut policy_files = BTreeMap::new();
-        let mut acl_files = Vec::new();
         for entry in tree
             .entries
             .iter()
@@ -250,19 +251,17 @@ where
                     "git-acl: invalid rights file",
                 );
             };
-            acl_files.push((entry.path.clone(), text_value.clone()));
             policy_files.insert(entry.path.clone(), text_value);
         }
-        let acl = match acl::Acl::from_files(
-            acl_files
-                .iter()
-                .map(|(path, text)| (path.as_str(), text.as_str())),
-        ) {
+        // Resolve identity and administrative metadata from the authoritative policy at the
+        // upstream head. The facet is filtered per caller, so its tree may intentionally omit
+        // `.org/identities.yaml` for a subfolder-only user.
+        let acl = match self.gw.policy.rules_at(&session, &head).await {
             Ok(v) => v,
             Err(_) => {
                 return text(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "git-acl: invalid rights files",
+                    "git-acl: access rules unavailable",
                 )
             }
         };
@@ -276,7 +275,10 @@ where
         };
         let is_repo_admin = acl.is_admin(&me);
         let mut roles = BTreeMap::new();
-        let mut folder_admin = false;
+        let mut folder_admin_dirs = Vec::new();
+        if let Some(role) = acl.dir_role(&me, "") {
+            roles.insert("".to_string(), format!("{role:?}").to_lowercase());
+        }
         for entry in &tree.entries {
             let role = if entry.is_dir {
                 acl.dir_role(&me, &entry.path)
@@ -284,30 +286,66 @@ where
                 acl.file_role(&me, &entry.path)
             };
             if role == Some(acl::Role::Admin) && entry.is_dir {
-                folder_admin = true;
+                folder_admin_dirs.push(entry.path.clone());
             }
             if let Some(role) = role {
                 roles.insert(entry.path.clone(), format!("{role:?}").to_lowercase());
             }
         }
-        let privileged = is_repo_admin || folder_admin;
-        if !include_policy_texts || !privileged {
-            policy_files.retain(|path, _| !path.starts_with(".org/"));
-        }
         if !include_policy_texts {
             policy_files.clear();
         }
-        let directory_summary = privileged.then(|| json!({
+        let folder_admin = !folder_admin_dirs.is_empty();
+        let hidden_parent_dirs = if is_repo_admin {
+            false
+        } else {
+            folder_admin_dirs.iter().any(|dir| {
+                let mut current = dir.as_str();
+                loop {
+                    let Some(parent) = current.rsplit_once('/').map(|(p, _)| p).or({
+                        if current.is_empty() {
+                            None
+                        } else {
+                            Some("")
+                        }
+                    }) else {
+                        break false;
+                    };
+                    let Some(perm) = acl.perms.get(parent) else {
+                        if parent.is_empty() {
+                            break false;
+                        }
+                        current = parent;
+                        continue;
+                    };
+                    let permissions_path = if parent.is_empty() {
+                        ".permissions".to_string()
+                    } else {
+                        format!("{parent}/.permissions")
+                    };
+                    if acl.file_role(&me, &permissions_path).is_none()
+                        && !perm.folder.grants.is_empty()
+                    {
+                        break true;
+                    }
+                    if !perm.folder.inherit {
+                        break false;
+                    }
+                    if parent.is_empty() {
+                        break false;
+                    }
+                    current = parent;
+                }
+            })
+        };
+        let directory_summary = (is_repo_admin || folder_admin).then(|| json!({
             "people": acl.users.iter().filter(|(_, entry)| entry.kind == acl::IdentityKind::User).map(|(name, _)| name).cloned().collect::<Vec<_>>(),
             "services": acl.users.iter().filter(|(_, entry)| entry.kind == acl::IdentityKind::Service).map(|(name, _)| name).cloned().collect::<Vec<_>>(),
             "groups": std::iter::once("@all".to_string()).chain(acl.groups.keys().filter(|name| name.as_str() != "all").map(|name| format!("@{name}"))).collect::<Vec<_>>(),
-            "hidden_parent_dirs": !is_repo_admin && folder_admin,
+            "hidden_parent_dirs": hidden_parent_dirs,
         }));
-        if !privileged {
-            roles.retain(|path, _| visible_path(path));
-        }
         json_response(
-            json!({"status":"ok","me":me,"is_repo_admin":is_repo_admin,"facet_commit":tip.to_hex(),"entries":tree_json(&tree, privileged),"policy_files":policy_files,"roles":roles,"directory_summary":directory_summary}),
+            json!({"status":"ok","me":me,"is_repo_admin":is_repo_admin,"facet_commit":tip.to_hex(),"entries":tree_json(&tree),"policy_files":policy_files,"roles":roles,"directory_summary":directory_summary}),
         )
     }
 
@@ -357,12 +395,7 @@ where
         };
         if paths.is_empty()
             || paths.len() > MAX_BLOB_PATHS
-            || paths.iter().any(|path| {
-                path.len() > 4096
-                    || path
-                        .split('/')
-                        .any(|part| part == ".." || part == "." || part.is_empty())
-            })
+            || paths.iter().any(|path| !valid_blob_path(path))
         {
             return if many {
                 bad_request("invalid_paths")
@@ -384,33 +417,8 @@ where
                 )
             }
         };
-        // The materialized tree is already filtered, but policy metadata is retained for
-        // projection bookkeeping. Keep `.org` unavailable to ordinary readers even when it is
-        // present in that metadata. Repository and folder administrators may inspect it.
-        let admin_view = match self.gw.policy.rules_at(&session, &head).await {
-            Ok(acl) => {
-                let Ok(person) = Self::resolve_name(&acl, &identity) else {
-                    return not_found();
-                };
-                acl.is_admin(&person)
-                    || acl
-                        .perms
-                        .keys()
-                        .any(|dir| acl.dir_role(&person, dir) == Some(acl::Role::Admin))
-            }
-            Err(_) => {
-                return text(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "git-acl: access rules unavailable",
-                )
-            }
-        };
         let mut blobs = serde_json::Map::new();
         for path in paths {
-            if path.starts_with(".org/") && !admin_view {
-                blobs.insert(path, Value::Null);
-                continue;
-            }
             let value = match self
                 .gw
                 .facets
@@ -494,5 +502,48 @@ where
             Err(_) => return bad_request("invalid_json"),
         };
         self.facet_blob_response(value, true).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_paths_include_org_metadata() {
+        assert!(policy_path(".permissions"));
+        assert!(policy_path("eng/.permissions"));
+        assert!(policy_path(".org/identities.yaml"));
+        assert!(policy_path(".org/groups/eng.yaml"));
+        assert!(!policy_path("eng/readme.md"));
+    }
+
+    #[test]
+    fn blob_paths_reject_traversal_and_empty_segments() {
+        for path in [
+            "../secret.md",
+            "./README.md",
+            "eng//doc.md",
+            "eng/./doc.md",
+            "eng/../secret.md",
+            "",
+        ] {
+            assert!(!valid_blob_path(path), "{path}");
+        }
+        assert!(valid_blob_path("eng/doc.md"));
+        assert!(valid_blob_path(".org/identities.yaml"));
+    }
+
+    #[test]
+    fn tree_json_keeps_materialized_org_entries() {
+        let tree = gitacl_core::FacetTree {
+            entries: vec![gitacl_core::FacetTreeEntry {
+                path: ".org/identities.yaml".to_string(),
+                is_dir: false,
+                size: Some(12),
+                sha: None,
+            }],
+        };
+        assert_eq!(tree_json(&tree)[0]["path"], ".org/identities.yaml");
     }
 }

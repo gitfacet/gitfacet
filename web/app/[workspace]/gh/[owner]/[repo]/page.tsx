@@ -84,9 +84,13 @@ export default async function ReplicaPage({
     try {
       const identity = await currentIdentity();
       const ctx = identity ? await readerContextCore(identity, workspace.slug, fullName, { workspace, record }) : { kind: "none" as const };
-      if (ctx.kind !== "ok") throw new Error("facet unavailable");
-      offerSetup = !ctx.me && admin;
-      explorer = (
+      if (ctx.kind === "empty") {
+        explorer = <p className="text-sm text-muted-foreground">This repository is empty.</p>;
+      } else if (ctx.kind !== "ok") {
+        throw new Error("facet unavailable");
+      } else {
+        offerSetup = !ctx.me && admin;
+        explorer = (
         <Explorer
           model={ctx.model}
           sha={ctx.sha}
@@ -102,7 +106,8 @@ export default async function ReplicaPage({
           initialView={sp.view ?? ""}
           currentUser={ctx.me ?? ""}
         />
-      );
+        );
+      }
     } catch (err) {
       console.error("explorer:", (err as Error).message);
       explorer = <p className="text-sm text-muted-foreground">This repository&apos;s contents are temporarily unavailable. Try again in a moment.</p>;

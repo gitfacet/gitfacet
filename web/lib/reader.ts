@@ -424,6 +424,7 @@ export function outline(blocks: Block[]): { level: number; text: string; id: str
 export type ReaderCoreContext<Source = unknown> =
   | { kind: "none" }
   | { kind: "disabled"; workspace: { slug: string; name: string }; record: RepoRecord }
+  | { kind: "empty"; workspace: { slug: string; name: string }; record: RepoRecord }
   | { kind: "error"; workspace: { slug: string; name: string }; record: RepoRecord }
   | {
       kind: "ok";
@@ -448,7 +449,7 @@ export async function resolveReaderCore<Source>(
   verified: { workspace: { slug: string; name: string }; record: RepoRecord },
   deps: {
     buildSource: (record: RepoRecord) => Promise<Source>;
-    loadRepo: (source: Source) => Promise<{ sha: string; model: RepoModel; me?: string | null; tree?: ReaderNode; facetRoles?: Record<string, string>; isRepoAdmin?: boolean }>;
+    loadRepo: (source: Source) => Promise<{ sha: string; model: RepoModel; me?: string | null; tree?: ReaderNode; facetRoles?: Record<string, string>; isRepoAdmin?: boolean; emptyRepo?: boolean }>;
     onError?: (err: unknown) => void;
   },
 ): Promise<ReaderCoreContext<Source>> {
@@ -458,6 +459,7 @@ export async function resolveReaderCore<Source>(
   try {
     const source = await deps.buildSource(record);
     const loaded = await deps.loadRepo(source);
+    if (loaded.emptyRepo) return { kind: "empty", workspace, record };
     const { sha, model } = loaded;
     const me = loaded.me === undefined ? directoryName(model.org, identity.sub, identity.emails, identity.iss) : loaded.me;
     return { kind: "ok", workspace, record, source, sha, model, me, facetRoles: loaded.facetRoles, isRepoAdmin: loaded.isRepoAdmin, tree: loaded.tree ?? visibleTree(model, me ?? "") };

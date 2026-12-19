@@ -5,7 +5,7 @@ export type FacetSource = { repoPath: string; branch: string; caller: FacetCalle
 export type FacetEntry = { path: string; type: "file" | "dir"; size?: number; sha?: string };
 export type FacetDirectorySummary = { people: string[]; services: string[]; groups: string[]; hidden_parent_dirs: boolean };
 export type FacetTreeResponse = {
-  status: "ok" | "hidden" | "empty";
+  status: "ok" | "hidden" | "empty" | "empty_repo";
   me: string | null;
   is_repo_admin: boolean;
   facet_commit: string | null;
@@ -67,5 +67,10 @@ export function fetchFacetBlobs(
   request: { repoPath: string; branch: string; caller: FacetCaller; paths: string[] },
   fetchImpl: typeof fetch = fetch,
 ): Promise<{ facet_commit: string; blobs: Record<string, FacetBlobResponse | null> }> {
-  return post("/internal/facet/blobs", request, fetchImpl);
+  return post("/internal/facet/blobs", {
+    repo_path: request.repoPath,
+    branch: request.branch,
+    caller: request.caller,
+    paths: request.paths,
+  }, fetchImpl);
 }

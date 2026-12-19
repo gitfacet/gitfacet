@@ -88,8 +88,11 @@ export default async function ManagedRepoPage({
   try {
     const identity = await currentIdentity();
     const ctx = identity ? await readerContextCore(identity, workspace.slug, repoPublicId(workspace.slug, record), { workspace, record }) : { kind: "none" as const };
-    if (ctx.kind !== "ok") throw new Error("facet unavailable");
-    explorer = (
+    if (ctx.kind === "empty") {
+      explorer = <p className="text-sm text-muted-foreground">This repository is empty.</p>;
+    } else if (ctx.kind !== "ok") {
+      throw new Error("facet unavailable");
+    } else explorer = (
       <Explorer
         model={ctx.model}
         sha={ctx.sha}
