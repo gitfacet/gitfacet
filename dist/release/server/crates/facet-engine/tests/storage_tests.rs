@@ -500,6 +500,12 @@ async fn syncs_a_local_bare_remote_and_reports_current_head() {
         .await
         .unwrap();
     assert_eq!(report.head, expected);
+    let graphs = main.path().join("objects/info/commit-graphs");
+    assert!(graphs.join("commit-graph-chain").is_file());
+    assert!(std::fs::read_dir(graphs).unwrap().flatten().any(|entry| {
+        let bytes = std::fs::read(entry.path()).unwrap();
+        bytes.windows(4).any(|chunk| chunk == b"BDAT")
+    }));
     let lock = main.fetch_lock.clone();
     let _held = lock.lock().await;
     assert!(

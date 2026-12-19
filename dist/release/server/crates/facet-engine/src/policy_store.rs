@@ -42,9 +42,14 @@ impl Drop for SnapshotLeaderGuard {
 use crate::layout::MainRepository;
 use crate::sync::SyncOptions;
 
+// Only the latest immutable head per repository. Concurrent policy lookups
+// share the same bounded rev-list result; never cache errors or symbolic refs.
+type RightsLogCache = Arc<Mutex<HashMap<String, (String, usize, Vec<RightsLogEntry>)>>>;
+
 #[derive(Clone, Debug)]
 pub struct NativePolicyStore {
     pub root: PathBuf,
+    rights_logs: RightsLogCache,
     pub(crate) locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     repos: Arc<Mutex<HashMap<String, Arc<MainRepository>>>>,
     shared_repositories: Option<Arc<Mutex<crate::RepositoryMap>>>,
@@ -58,6 +63,7 @@ impl NativePolicyStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
+            rights_logs: Default::default(),
             locks: Arc::new(Mutex::new(HashMap::new())),
             repos: Arc::new(Mutex::new(HashMap::new())),
             shared_repositories: None,
@@ -77,6 +83,7 @@ impl NativePolicyStore {
     ) -> Self {
         Self {
             root,
+            rights_logs: Default::default(),
             locks: Arc::new(Mutex::new(HashMap::new())),
             repos: Arc::new(Mutex::new(HashMap::new())),
             shared_repositories: Some(shared_repositories),
@@ -406,6 +413,10 @@ impl PolicyStore for NativePolicyStore {
                 .lock()
                 .map_err(|_| "policy lock cache lock poisoned".to_string())?
                 .remove(&key);
+            this.rights_logs
+                .lock()
+                .expect("rights log lock")
+                .remove(&key);
             this.snapshot_flights.lock().await.remove(&key);
             Ok(())
         }
@@ -418,6 +429,10 @@ impl PolicyStore for NativePolicyStore {
         let this = self.clone();
         let prefix = format!("{tenant_id}\0");
         async move {
+            this.rights_logs
+                .lock()
+                .expect("rights log lock")
+                .retain(|key, _| !key.starts_with(&prefix));
             let keys = this
                 .repos
                 .lock()
@@ -615,6 +630,71 @@ impl PolicyStore for NativePolicyStore {
         let me = self.clone();
         let h = head.to_string();
         async move {
+            let key = s.cache_key().as_str().to_owned();
+            let immutable = gitacl_core::is_commit_id(&h);
+            if immutable {
+                let previous = me
+                    .rights_logs
+                    .lock()
+                    .expect("rights log lock")
+                    .get(&key)
+                    .cloned();
+                if let Some((cached, count, mut entries)) =
+                    previous.filter(|(_, count, _)| *count == limit)
+                {
+                    if cached == h {
+                        return Ok(entries);
+                    }
+                    // rev-list --parents with a pathspec rewrites each parent to
+                    // the preceding policy commit. Extend only a proven linear
+                    // child, with the exact pathspec and limit of the cold query.
+                    let repo = me.open(s)?;
+                    let child = repo.find_commit(gix::ObjectId::from_hex(h.as_bytes())?)?;
+                    if child
+                        .parent_ids()
+                        .map(|id| id.to_string())
+                        .eq([cached.clone()])
+                    {
+                        let changed = me.run(
+                            s,
+                            &[
+                                "diff-tree",
+                                "--no-commit-id",
+                                "--name-only",
+                                "-r",
+                                "-z",
+                                &cached,
+                                &h,
+                                "--",
+                                ".org",
+                                ".permissions",
+                                ":(glob)**/.permissions",
+                            ],
+                        )?;
+                        if !changed.is_empty() {
+                            let parents = entries
+                                .first()
+                                .map(|entry| entry.original.clone())
+                                .into_iter()
+                                .collect();
+                            entries.insert(
+                                0,
+                                RightsLogEntry {
+                                    filtered: h.clone(),
+                                    original: h.clone(),
+                                    parents,
+                                },
+                            );
+                            entries.truncate(count);
+                        }
+                        me.rights_logs
+                            .lock()
+                            .expect("rights log lock")
+                            .insert(key, (h, count, entries.clone()));
+                        return Ok(entries);
+                    }
+                }
+            }
             let n = limit.to_string();
             let out = me.run(
                 s,
@@ -640,6 +720,12 @@ impl PolicyStore for NativePolicyStore {
                     original: c.to_string(),
                     parents,
                 });
+            }
+            if immutable {
+                me.rights_logs
+                    .lock()
+                    .expect("rights log lock")
+                    .insert(key, (h, limit, r.clone()));
             }
             Ok(r)
         }

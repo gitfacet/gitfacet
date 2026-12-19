@@ -1,12 +1,13 @@
 //! DAG projection from `main.git` into a materialized facet namespace.
 
 use crate::{
-    commit,
+    bloom, commit,
     layout::{FacetRepository, MainRepository},
     mapping, periods_codec, refs, tree, EngineConfig, EngineError,
 };
-use gitacl_core::{Oid, ProjectOutcome, ProjectRequest, ProjectionMode};
+use gitacl_core::{Checkpoint, Oid, ProjectOutcome, ProjectRequest, ProjectionMode, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
 const EMPTY_TREE: Oid = Oid([
@@ -46,17 +47,50 @@ impl CommitMeta {
 struct History {
     ordered: Vec<Oid>,
     commits: HashMap<Oid, CommitMeta>,
+    filters: OnceLock<bloom::Filters>,
 }
 
-/// A bounded, pure-ODB ancestor check. Git subprocesses are deliberately absent from the
-/// projection hot path.
+/// Coalesce simultaneous cold walks of the same upstream head. Weak ownership
+/// releases the DAG and filters as soon as the last projection drops them.
+#[derive(Default)]
+pub(crate) struct ColdWalk(Mutex<Option<(Oid, Weak<History>)>>);
+
+impl ColdWalk {
+    fn get(
+        &self,
+        repo: &gix::Repository,
+        head: Oid,
+        facets: &FacetRepository,
+        max: usize,
+    ) -> Result<Arc<History>, EngineError> {
+        let mut slot = self.0.lock().map_err(|_| EngineError::Internal)?;
+        if let Some(history) = slot
+            .as_ref()
+            .filter(|(tip, _)| *tip == head)
+            .and_then(|(_, weak)| weak.upgrade())
+        {
+            if history.ordered.len() > max {
+                return Err(EngineError::BudgetExceeded);
+            }
+            return Ok(history);
+        }
+        let history = Arc::new(
+            history(repo, head, max, None, facets, false)?.ok_or(EngineError::CorruptMetadata)?,
+        );
+        *slot = Some((head, Arc::downgrade(&history)));
+        Ok(history)
+    }
+}
+
+/// Search breadth first so a side branch cannot exhaust the old history
+/// before we discover a nearby checkpoint on the other parent.
 pub fn is_ancestor(repo: &gix::Repository, ancestor: Oid, descendant: Oid) -> bool {
     if ancestor == descendant {
         return true;
     }
-    let mut stack = vec![descendant];
+    let mut queue = std::collections::VecDeque::from([descendant]);
     let mut seen = HashSet::new();
-    while let Some(current) = stack.pop() {
+    while let Some(current) = queue.pop_front() {
         if !seen.insert(current) {
             continue;
         }
@@ -66,26 +100,37 @@ pub fn is_ancestor(repo: &gix::Repository, ancestor: Oid, descendant: Oid) -> bo
         if ps.contains(&ancestor) {
             return true;
         }
-        stack.extend(ps);
+        queue.extend(ps);
     }
     false
 }
 
-/// Return every commit reachable from `head`, in a deterministic parent-before-child order.
+/// A stored mapping may include other branches. Only a single-period
+/// projection can inherit those tips without resolving older rule boundaries.
 fn history(
     repo: &gix::Repository,
-    head: gix::Commit<'_>,
+    head: Oid,
     max: usize,
-) -> Result<History, EngineError> {
-    if max == 0 {
-        return Err(EngineError::BudgetExceeded);
-    }
-    let head_meta = CommitMeta::read(&head)?;
-    let mut pending = head_meta.parents.clone();
-    let mut commits = HashMap::from([(oid(head.id)?, head_meta)]);
+    checkpoint: Option<&Validated>,
+    facets: &FacetRepository,
+    multiple_periods: bool,
+) -> Result<Option<History>, EngineError> {
+    let mut pending = vec![head];
+    let mut commits = HashMap::new();
     while let Some(current) = pending.pop() {
         if commits.contains_key(&current) {
             continue;
+        }
+        if let Some(cp) = checkpoint {
+            if current == cp.value.last_upstream {
+                continue;
+            }
+            if current != head && mapping::lookup_m2f(facets.path(), cp.m2f, current)?.is_some() {
+                if multiple_periods {
+                    return Ok(None);
+                }
+                continue;
+            }
         }
         if commits.len() >= max {
             return Err(EngineError::BudgetExceeded);
@@ -94,15 +139,22 @@ fn history(
             .find_commit(id(current))
             .map_err(|_| EngineError::CorruptMetadata)?;
         let meta = CommitMeta::read(&source)?;
+        // A fork before the first mapped commit has no resumable boundary.
+        if checkpoint.is_some() && meta.parents.is_empty() {
+            return Ok(None);
+        }
         pending.extend(meta.parents.iter().copied());
         commits.insert(current, meta);
     }
     let mut children: HashMap<Oid, Vec<Oid>> = HashMap::new();
     let mut indegree = HashMap::with_capacity(commits.len());
     for (&child, meta) in &commits {
-        indegree.insert(child, meta.parents.len());
+        let degree = indegree.entry(child).or_insert(0usize);
         for &parent in &meta.parents {
-            children.entry(parent).or_default().push(child);
+            if commits.contains_key(&parent) {
+                *degree += 1;
+                children.entry(parent).or_default().push(child);
+            }
         }
     }
     let mut ready = BTreeSet::new();
@@ -127,10 +179,18 @@ fn history(
     if ordered.len() != commits.len() {
         return Err(EngineError::CorruptMetadata);
     }
-    Ok(History { ordered, commits })
+    Ok(Some(History {
+        ordered,
+        commits,
+        filters: OnceLock::new(),
+    }))
 }
 
-fn active_rule_index(history: &History, rules: &[gitacl_core::PeriodRule]) -> HashMap<Oid, usize> {
+fn active_rule_index(
+    history: &History,
+    rules: &[gitacl_core::PeriodRule],
+    boundary: usize,
+) -> HashMap<Oid, usize> {
     let mut starts = HashMap::<Oid, usize>::new();
     for (index, rule) in rules.iter().enumerate() {
         if let Some(start) = rule.start_main {
@@ -144,7 +204,7 @@ fn active_rule_index(history: &History, rules: &[gitacl_core::PeriodRule]) -> Ha
         let selected = history.commits[current]
             .parents
             .iter()
-            .map(|parent| active[parent])
+            .map(|parent| active.get(parent).copied().unwrap_or(boundary))
             .chain(starts.get(current).copied())
             .max()
             .unwrap_or(0);
@@ -240,12 +300,120 @@ fn mapping_parent(
         .unwrap_or(Ok(None))
 }
 
+struct Validated {
+    value: Checkpoint,
+    f2m: Oid,
+    m2f: Oid,
+    active: usize,
+}
+
+fn read_ref(repo: &gix::Repository, name: &str) -> Result<Option<Oid>, EngineError> {
+    repo.try_find_reference(name)
+        .map_err(|_| EngineError::CorruptMetadata)?
+        .map(|r| oid(r.try_id().ok_or(EngineError::CorruptMetadata)?.detach()))
+        .transpose()
+}
+
+/// Projector-only access. A reader must still pass FreshnessGate, including
+/// while the old namespace is fenced and lending its immutable mapping trees.
+fn find_reusable_checkpoint(
+    config: &EngineConfig,
+    main: &gix::Repository,
+    facets: &FacetRepository,
+    repo: &gix::Repository,
+    request: &ProjectRequest,
+) -> Option<Validated> {
+    let rules = &request.periods.rules;
+    let candidate = |hash: Sha256| -> Option<Validated> {
+        let periods_blob_oid = read_ref(repo, &refs::periods_ref(&hash)).ok()??;
+        let last_upstream = read_ref(repo, &refs::upstream_ref(&hash, &request.branch)).ok()??;
+        let facet_tip = read_ref(repo, &refs::branch_ref(&hash, &request.branch)).ok()?;
+        let value = Checkpoint {
+            periods_hash: hash,
+            periods_blob_oid,
+            last_upstream,
+            facet_tip,
+        };
+        if request
+            .checkpoint
+            .as_ref()
+            .is_some_and(|given| given != &value)
+        {
+            return None;
+        }
+        let stored = periods_codec::decode_and_verify(
+            &periods_blob(repo, periods_blob_oid).ok()?,
+            hash,
+            config.max_periods,
+            config.max_rule_bytes,
+        )
+        .ok()?;
+        main.find_commit(id(last_upstream)).ok()?;
+        if !is_ancestor(main, last_upstream, request.target_head)
+            || !crate::freshness::rules_semantically_equal(
+                main,
+                &stored.rules,
+                rules,
+                last_upstream,
+            )
+        {
+            return None;
+        }
+        let f2m = read_ref(repo, &refs::f2m_ref(&hash)).ok()??;
+        let m2f = read_ref(repo, &refs::m2f_ref(&hash)).ok()??;
+        let mut valid = HashSet::new();
+        mapping::validate_with_repo(repo, f2m, &mut valid).ok()?;
+        mapping::validate_with_repo(repo, m2f, &mut valid).ok()?;
+        if mapping::lookup_m2f(facets.path(), m2f, last_upstream).ok()? != facet_tip {
+            return None;
+        }
+        if let Some(tip) = facet_tip {
+            repo.find_commit(id(tip)).ok()?;
+            mapping::lookup_f2m(facets.path(), f2m, tip).ok()??;
+        }
+        // An exact prefix has the same index numbering. On restart derive
+        // the index from ancestry, never from the position of a rule alone.
+        let cached = facets
+            .active_rules
+            .lock()
+            .ok()?
+            .get(&(hash, last_upstream))
+            .copied();
+        let prefix = rules.starts_with(&stored.rules);
+        let active = cached.filter(|_| prefix).unwrap_or_else(|| {
+            // An appended rule has already been proven inactive at this head.
+            let effective = if prefix { &stored.rules } else { rules };
+            effective
+                .iter()
+                .rposition(|r| {
+                    r.start_main
+                        .is_none_or(|start| is_ancestor(main, start, last_upstream))
+                })
+                .unwrap_or(0)
+        });
+        Some(Validated {
+            value,
+            f2m,
+            m2f,
+            active,
+        })
+    };
+    if let Some(cp) = &request.checkpoint {
+        return candidate(cp.periods_hash);
+    }
+    candidate(request.key.filter_hash).or_else(|| {
+        (1..rules.len())
+            .rev()
+            .find_map(|k| candidate(periods_codec::encode(&rules[..k]).1))
+    })
+}
+
 /// Project a complete upstream DAG. Objects are staged before one protected ref transaction.
 pub fn project_facet(
     config: &EngineConfig,
     main: &MainRepository,
     facets: &FacetRepository,
-    request: ProjectRequest,
+    mut request: ProjectRequest,
 ) -> Result<ProjectOutcome, EngineError> {
     let started = Instant::now();
     if request.periods.rules.is_empty()
@@ -255,118 +423,73 @@ pub fn project_facet(
         return Err(EngineError::BudgetExceeded);
     }
     let (canonical, hash) = periods_codec::encode(&request.periods.rules);
-    if hash != request.key.filter_hash || canonical != request.periods.canonical_blob {
+    if hash != request.key.filter_hash
+        || hash != request.periods.filter_hash
+        || canonical != request.periods.canonical_blob
+    {
         return Err(EngineError::InvalidRules);
     }
+    // Use canonical rule IDs for tree memoization even when a caller
+    // provided placeholder IDs or non-normalized lists.
+    request.periods = periods_codec::decode_and_verify(
+        &canonical,
+        hash,
+        config.max_periods,
+        config.max_rule_bytes,
+    )
+    .map_err(|_| EngineError::InvalidRules)?;
     let main_repo = main.open()?;
     let facet_repo = facets.open()?;
-    let head = main_repo
+    main_repo
         .find_commit(id(request.target_head))
         .map_err(|_| EngineError::Unavailable)?;
-
-    let old_facet = refs::ref_oid(
-        facets.path(),
-        &refs::branch_ref(&request.key.filter_hash, &request.branch),
-    )?;
-    let old_upstream = refs::ref_oid(
-        facets.path(),
-        &refs::upstream_ref(&request.key.filter_hash, &request.branch),
-    )?;
-    // These references belong to the namespace that will be updated by the final CAS.  A
-    // checkpoint can belong to another namespace, whose metadata is loaded separately below.
-    let old_periods = refs::ref_oid(facets.path(), &refs::periods_ref(&request.key.filter_hash))?;
-    let old_f2m = refs::ref_oid(facets.path(), &refs::f2m_ref(&request.key.filter_hash))?;
-    let old_m2f = refs::ref_oid(facets.path(), &refs::m2f_ref(&request.key.filter_hash))?;
-    let (checkpoint_periods, checkpoint_f2m, checkpoint_m2f) =
-        if let Some(cp) = request.checkpoint.as_ref() {
-            (
-                refs::ref_oid(facets.path(), &refs::periods_ref(&cp.periods_hash))?,
-                refs::ref_oid(facets.path(), &refs::f2m_ref(&cp.periods_hash))?,
-                refs::ref_oid(facets.path(), &refs::m2f_ref(&cp.periods_hash))?,
-            )
-        } else {
-            (None, None, None)
-        };
-
-    let history = history(&main_repo, head, config.max_history_commits)?;
-    let mut reused = false;
-    let checkpoint = if request.mode == ProjectionMode::Incremental {
-        request.checkpoint.as_ref().filter(|cp| {
-            history.commits.contains_key(&cp.last_upstream)
-                && checkpoint_periods == Some(cp.periods_blob_oid)
-                && checkpoint_m2f.is_some()
-                && checkpoint_f2m.is_some()
-                && mapping::validate(facets.path(), checkpoint_m2f.unwrap()).is_ok()
-                && mapping::validate(facets.path(), checkpoint_f2m.unwrap()).is_ok()
-        })
+    let hash = &request.key.filter_hash;
+    let old_facet = read_ref(&facet_repo, &refs::branch_ref(hash, &request.branch))?;
+    let old_upstream = read_ref(&facet_repo, &refs::upstream_ref(hash, &request.branch))?;
+    let old_periods = read_ref(&facet_repo, &refs::periods_ref(hash))?;
+    let old_f2m = read_ref(&facet_repo, &refs::f2m_ref(hash))?;
+    let old_m2f = read_ref(&facet_repo, &refs::m2f_ref(hash))?;
+    let mut checkpoint = if request.mode == ProjectionMode::Incremental {
+        find_reusable_checkpoint(config, &main_repo, facets, &facet_repo, &request)
     } else {
         None
     };
-    let checkpoint = if let Some(cp) = checkpoint {
-        let stored = periods_blob(&facet_repo, cp.periods_blob_oid)
-            .ok()
-            .and_then(|bytes| {
-                periods_codec::decode_and_verify(
-                    &bytes,
-                    cp.periods_hash,
-                    config.max_periods,
-                    config.max_rule_bytes,
-                )
-                .ok()
-            });
-        if stored.is_some_and(|periods| {
-            crate::freshness::rules_semantically_equal(
+    let checkpoint_ms = started.elapsed().as_millis();
+    let delta = if let Some(cp) = checkpoint.as_ref() {
+        history(
+            &main_repo,
+            request.target_head,
+            config.max_history_commits,
+            Some(cp),
+            facets,
+            request.periods.rules.len() > 1,
+        )?
+    } else {
+        None
+    };
+    let history = match delta {
+        Some(history) => Arc::new(history),
+        None => {
+            checkpoint = None;
+            facets.cold_walk.get(
                 &main_repo,
-                &periods.rules,
-                &request.periods.rules,
-                cp.last_upstream,
-            )
-        }) {
-            reused = true;
-            Some(cp)
-        } else {
-            None
+                request.target_head,
+                facets,
+                config.max_history_commits,
+            )?
         }
-    } else {
-        None
     };
-
-    let active = active_rule_index(&history, &request.periods.rules);
+    let reused = checkpoint.is_some();
+    let checkpoint = checkpoint.as_ref();
+    let boundary = checkpoint.map_or(0, |cp| cp.active);
+    let active = active_rule_index(&history, &request.periods.rules, boundary);
     let History {
-        mut ordered,
+        ordered,
         commits,
-    } = history;
-    if let Some(cp) = checkpoint {
-        // A merge may introduce a side branch forked before the checkpoint. Build the complete
-        // ancestor set once, then project every reachable commit outside it.
-        let mut ancestors = HashSet::new();
-        let mut pending = vec![cp.last_upstream];
-        while let Some(current) = pending.pop() {
-            if !ancestors.insert(current) {
-                continue;
-            }
-            pending.extend(commits[&current].parents.iter().copied());
-        }
-        ordered.retain(|commit| !ancestors.contains(commit));
-        for current in &ordered {
-            for &parent in &commits[current].parents {
-                if parent != cp.last_upstream
-                    && ancestors.contains(&parent)
-                    && mapping::lookup_m2f(
-                        facets.path(),
-                        checkpoint_m2f.or(old_m2f).expect("validated mapping"),
-                        parent,
-                    )?
-                    .is_none()
-                {
-                    let mut rebuild = request.clone();
-                    rebuild.checkpoint = None;
-                    rebuild.mode = ProjectionMode::Rebuild;
-                    return project_facet(config, main, facets, rebuild);
-                }
-            }
-        }
-    }
+        filters,
+    } = history.as_ref();
+    let walk_ms = started.elapsed().as_millis() - checkpoint_ms;
+    let checkpoint_m2f = checkpoint.map(|cp| cp.m2f);
     let mut m2f_map: HashMap<Oid, Option<Oid>> = HashMap::new();
     let mut f2m_updates = Vec::new();
     let mut m2f_updates = Vec::new();
@@ -382,6 +505,18 @@ pub fn project_facet(
     // commit is emitted. Facets may borrow main.git, but this id must never dangle.
     ensure_empty_tree(&facet_repo)?;
 
+    let paths: Vec<_> = request
+        .periods
+        .rules
+        .iter()
+        .map(bloom::Paths::new)
+        .collect();
+    let filters = if !reused && paths.iter().any(Option::is_some) {
+        Some(filters.get_or_init(|| bloom::Filters::load(main.path())))
+    } else {
+        None
+    };
+    let mut skipped = 0usize;
     for main_oid in ordered.iter().copied() {
         if started.elapsed() > config.max_rebuild_wall_time {
             return Err(EngineError::BudgetExceeded);
@@ -389,6 +524,23 @@ pub fn project_facet(
         let rule_idx = *active.get(&main_oid).unwrap_or(&0);
         let rule = &request.periods.rules[rule_idx];
         let meta = &commits[&main_oid];
+        if let [parent] = meta.parents.as_slice() {
+            if active.get(parent) == Some(&rule_idx)
+                && filters
+                    .zip(paths[rule_idx].as_ref())
+                    .is_some_and(|(graph, p)| graph.excludes(main_oid, p))
+            {
+                // A definite miss has the same effective tree and sole parent.
+                // Keep m2f for future forks, but emit neither a commit nor f2m.
+                skipped += 1;
+                let inherited = m2f_map[parent];
+                m2f_map.insert(main_oid, inherited);
+                if let Some(tip) = inherited {
+                    m2f_updates.push((main_oid, tip));
+                }
+                continue;
+            }
+        }
         let filtered = cache.filter(
             &main_repo,
             &facet_repo,
@@ -399,9 +551,7 @@ pub fn project_facet(
         let mut facet_parents = Vec::new();
         let mut seen = HashSet::new();
         for &parent in &meta.parents {
-            if let Some(facet_parent) =
-                mapping_parent(facets, checkpoint_m2f.or(old_m2f), &m2f_map, parent)?
-            {
+            if let Some(facet_parent) = mapping_parent(facets, checkpoint_m2f, &m2f_map, parent)? {
                 if seen.insert(facet_parent) {
                     facet_parents.push(facet_parent);
                 }
@@ -452,23 +602,17 @@ pub fn project_facet(
             m2f_updates.push((main_oid, facet_oid));
         }
     }
+    let filter_ms = started.elapsed().as_millis() - checkpoint_ms - walk_ms;
     let facet_tip = if ordered.is_empty() {
-        checkpoint.and_then(|cp| cp.facet_tip)
+        checkpoint.and_then(|cp| cp.value.facet_tip)
     } else {
         m2f_map.get(&request.target_head).copied().flatten()
     };
     let mut periods = request.periods.clone();
     let periods_oid = periods_codec::write_periods_blob(facets.path(), &mut periods)?;
-    let f2m_root = mapping::stage_mapping_updates(
-        facets.path(),
-        reused.then_some(checkpoint_f2m.or(old_f2m)).flatten(),
-        &f2m_updates,
-    )?;
-    let m2f_root = mapping::stage_mapping_updates(
-        facets.path(),
-        reused.then_some(checkpoint_m2f.or(old_m2f)).flatten(),
-        &m2f_updates,
-    )?;
+    let f2m_root =
+        mapping::stage_mapping_updates(facets.path(), checkpoint.map(|cp| cp.f2m), &f2m_updates)?;
+    let m2f_root = mapping::stage_mapping_updates(facets.path(), checkpoint_m2f, &m2f_updates)?;
     refs::commit_facet_transaction(
         main.path(),
         facets.path(),
@@ -485,6 +629,28 @@ pub fn project_facet(
         old_f2m,
         old_m2f,
     )?;
+    if let Ok(mut indices) = facets.active_rules.lock() {
+        if indices.len() >= 4096 {
+            indices.clear();
+        }
+        indices.insert(
+            (*hash, request.target_head),
+            active
+                .get(&request.target_head)
+                .copied()
+                .unwrap_or(boundary),
+        );
+    }
+    tracing::info!(
+        rebuilt = !reused,
+        commits = ordered.len(),
+        skipped,
+        checkpoint_ms,
+        walk_ms,
+        filter_ms,
+        elapsed_ms = started.elapsed().as_millis(),
+        "facet projection"
+    );
     Ok(ProjectOutcome {
         facet_tip,
         upstream_tip: request.target_head,

@@ -318,3 +318,77 @@ fn seeded_merge_dags_match_incremental_and_rebuild_projection() {
         assert!(!String::from_utf8_lossy(&advertised.stdout).contains("refs/facets-meta"));
     }
 }
+
+#[test]
+fn git_bloom_and_odb_rebuilds_agree_on_seeded_policy_dags() {
+    for seed in 0..6 {
+        let fixture = PropertyFixture::new(seed);
+        let mut rng = ChaCha20Rng::seed_from_u64(seed);
+        let work = &fixture.work;
+        for dir in ["public/sub", "closed", "extra"] {
+            std::fs::create_dir_all(work.join(dir)).unwrap();
+        }
+        for file in ["public/sub/file", "closed/hidden", "extra/override"] {
+            std::fs::write(work.join(file), file).unwrap();
+        }
+        let root = fixture.commit("root");
+        let mut bounds = Vec::new();
+        for n in 0..12 {
+            let file = match n {
+                3 | 9 => ".permissions",
+                6 => {
+                    git(work, &["mv", "public/sub/file", "closed/moved"]);
+                    "closed/moved"
+                }
+                _ => ["public/sub/edit", "extra/override", "closed/hidden"][rng.gen_range(0..3)],
+            };
+            std::fs::write(work.join(file), format!("{seed}/{n}")).unwrap();
+            let id = fixture.commit("change");
+            if n == 3 || n == 9 {
+                bounds.push(id);
+            }
+        }
+        git(work, &["checkout", "-b", "side", &root.to_hex()]);
+        std::fs::write(work.join("public/sub/side"), "side").unwrap();
+        let side = fixture.commit("side");
+        git(work, &["checkout", "main"]);
+        git(work, &["merge", "--no-ff", "-m", "merge", &side.to_hex()]);
+        git(work, &["commit", "--allow-empty", "-m", "empty"]);
+        for n in 0..515 {
+            std::fs::write(work.join(format!("closed/{n}")), "overflow").unwrap();
+        }
+        std::fs::write(work.join("extra/override"), "last").unwrap();
+        let tip = fixture.commit("overflow");
+        let mut root_rule = fixture_periods(seed).rules.remove(0);
+        root_rule.include_files = vec!["extra/override".into()];
+        let mut grant = root_rule.clone();
+        grant.start_main = Some(bounds[0]);
+        grant.include_dirs.push("closed/".into());
+        let mut revoke = root_rule.clone();
+        revoke.start_main = Some(bounds[1]);
+        revoke.include_dirs.clear();
+        let (bytes, hash) = periods_codec::encode(&[root_rule, grant, revoke]);
+        let periods = periods_codec::decode_and_verify(&bytes, hash, 10, 65536).unwrap();
+        let plain = project(
+            &fixture,
+            tip,
+            periods.clone(),
+            ProjectionMode::Rebuild,
+            None,
+        );
+        git(
+            fixture.main.path(),
+            &[
+                "commit-graph",
+                "write",
+                "--reachable",
+                "--changed-paths",
+                "--split",
+            ],
+        );
+        let accelerated = project(&fixture, tip, periods, ProjectionMode::Rebuild, None);
+        assert_eq!(plain.facet_tip, accelerated.facet_tip, "seed {seed}");
+        assert_eq!(plain.f2m, accelerated.f2m, "seed {seed}");
+        assert_eq!(plain.m2f, accelerated.m2f, "seed {seed}");
+    }
+}
