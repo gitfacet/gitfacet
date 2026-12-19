@@ -24,6 +24,7 @@ pub(crate) struct CompiledRule {
     rule_id: Sha256,
     full_passthrough: bool,
     top_level_allowed: Option<HashSet<Vec<u8>>>,
+    hidden_root_dirs: HashSet<Vec<u8>>,
 }
 
 impl CompiledRule {
@@ -61,7 +62,19 @@ impl CompiledRule {
                 })
                 .collect()
         });
+        // An admin may include root but have hundreds of closed cells.
+        // Resolve these once, preserving any nested explicit re-grants.
+        let hidden_root_dirs = native
+            .exclude_paths
+            .iter()
+            .map(|path| path.trim_end_matches('/'))
+            .filter(|dir| {
+                include_all_root && !dir.contains('/') && !native.may_have_visible_descendants(dir)
+            })
+            .map(|dir| dir.as_bytes().to_vec())
+            .collect();
         Self {
+            hidden_root_dirs,
             native,
             rule_id,
             full_passthrough,
@@ -116,6 +129,56 @@ impl TreeFilterCache {
         self.filter_inner(main, facets, rule, id(tree_oid), Cow::Borrowed(prefix))
     }
 
+    // An unrestricted tree needs no path construction, entry copies or
+    // sorting. Verify each borrowed object once per projection. The general
+    // filter handles the exceptional case of an empty subtree that needs pruning.
+    fn passthrough(
+        &mut self,
+        main: &gix::Repository,
+        facets: &gix::Repository,
+        tree: gix::ObjectId,
+    ) -> Result<bool, EngineError> {
+        if self.verified_trees.contains(&tree) {
+            return Ok(true);
+        }
+        let source = facets
+            .find_tree(tree)
+            .map_err(|_| EngineError::CorruptMetadata)?;
+        if source.data.is_empty() {
+            return Ok(false);
+        }
+        for entry in source.iter() {
+            let entry = entry.map_err(|_| EngineError::CorruptMetadata)?;
+            std::str::from_utf8(entry.filename()).map_err(|_| EngineError::CorruptMetadata)?;
+            let child = entry.object_id();
+            if entry.mode().is_tree() {
+                if !self.passthrough(main, facets, child)? {
+                    return Ok(false);
+                }
+            } else if !entry.mode().is_commit() {
+                self.verify_blob(main, child)?;
+            }
+        }
+        self.verified_trees.insert(tree);
+        Ok(true)
+    }
+
+    fn verify_blob(
+        &mut self,
+        main: &gix::Repository,
+        blob: gix::ObjectId,
+    ) -> Result<(), EngineError> {
+        if self.verified_blobs.insert(blob)
+            && !main
+                .find_header(blob)
+                .is_ok_and(|header| header.kind() == gix::objs::Kind::Blob)
+        {
+            self.verified_blobs.remove(&blob);
+            return Err(EngineError::CorruptMetadata);
+        }
+        Ok(())
+    }
+
     fn filter_inner(
         &mut self,
         main: &gix::Repository,
@@ -124,7 +187,7 @@ impl TreeFilterCache {
         tree: gix::ObjectId,
         prefix: Cow<'_, str>,
     ) -> Result<Option<Oid>, EngineError> {
-        if rule.full_passthrough && self.verified_trees.contains(&tree) {
+        if rule.full_passthrough && self.passthrough(main, facets, tree)? {
             return oid(tree).map(Some);
         }
         let key = (rule.rule_id, tree, prefix.into_owned());
@@ -146,7 +209,11 @@ impl TreeFilterCache {
             let name = entry.filename.as_bytes();
             // Even invisible entries must retain the existing UTF-8 validation.
             let name_str = std::str::from_utf8(name).map_err(|_| EngineError::CorruptMetadata)?;
-            if allowed.is_some_and(|names| !names.contains(name)) {
+            if allowed.is_some_and(|names| !names.contains(name))
+                || (prefix.is_empty()
+                    && entry.mode.is_tree()
+                    && rule.hidden_root_dirs.contains(name))
+            {
                 unchanged = false;
                 continue;
             }
@@ -179,12 +246,8 @@ impl TreeFilterCache {
                 }
                 // Validate borrowed blobs against the authoritative store, even on passthrough.
                 let entry_id = entry.oid.to_owned();
-                if !entry.mode.is_commit()
-                    && self.verified_blobs.insert(entry_id)
-                    && main.find_header(entry_id).is_err()
-                {
-                    self.verified_blobs.remove(&entry_id);
-                    return Err(EngineError::CorruptMetadata);
+                if !entry.mode.is_commit() {
+                    self.verify_blob(main, entry_id)?;
                 }
                 entry_id
             };

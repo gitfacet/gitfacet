@@ -11,6 +11,8 @@ use tokio::sync::{Mutex, Notify};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct SingleflightKey {
+    pub head: gitacl_core::Oid,
+    pub rebuild: bool,
     pub repo: gitacl_core::RepoKey,
     pub filter_hash: Sha256,
     pub branch: String,

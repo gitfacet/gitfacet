@@ -241,6 +241,12 @@ pub const LOADING_LOCKS_KEPT: usize = 1024;
 /// Cached permission state (`None`: invalid files).
 type StateEntry = Option<Arc<Acl>>;
 
+#[derive(Clone)]
+struct CachedHistory {
+    history: Arc<RightsHistory>,
+    move_commits: usize,
+}
+
 pub struct AclStore<P> {
     source: P,
     /// Rules by `(repo, commit H)` (valid or invalid; never transient read errors).
@@ -255,7 +261,7 @@ pub struct AclStore<P> {
     /// Native path-oriented views by `(repo, head, identity)`.
     native_views: Mutex<Bounded<(RepoKey, String, String), NativeViewResult>>,
     /// History of permission states by `(repo, head)`.
-    histories: Mutex<Bounded<(RepoKey, String), Arc<RightsHistory>>>,
+    histories: Mutex<Bounded<(RepoKey, String), CachedHistory>>,
     /// Permission state by `(repo, rights-view commit)` (`None`: invalid).
     states: Mutex<Bounded<(RepoKey, String), StateEntry>>,
     /// Linear first-parent suffix by `(repo, branch tip)`.
@@ -670,7 +676,11 @@ impl<P: PolicyStore> AclStore<P> {
         let repo = s.cache_key();
         let hkey = (repo.clone(), head.to_string());
         if let Some(h) = self.histories.lock().unwrap().get(&hkey) {
-            return Ok(h);
+            return Ok(h.history);
+        }
+        let _guard = self.lock_loading(&repo).await?;
+        if let Some(h) = self.histories.lock().unwrap().get(&hkey) {
+            return Ok(h.history);
         }
         let unavailable = source_error;
         let mut log = self
@@ -686,11 +696,10 @@ impl<P: PolicyStore> AclStore<P> {
                 "rights history truncated: nothing is visible before the oldest read state"
             );
         }
-        let history = if log.is_empty() {
+        let (history, move_commits) = if log.is_empty() {
             // No permission files in history: single state, that of the tip.
-            RightsHistory::single(head, acl)
+            (RightsHistory::single(head, acl), 0)
         } else {
-            let _guard = self.lock_loading(&repo).await?;
             let mut states = Vec::with_capacity(log.len());
             for (i, e) in log.iter().enumerate() {
                 let state = if i == 0 {
@@ -706,15 +715,24 @@ impl<P: PolicyStore> AclStore<P> {
             }
             states.reverse();
             let from_root = !truncated && log.last().is_some_and(|e| e.parents.is_empty());
-            let moves = self.moves_at(s, head, &states).await?;
-            RightsHistory {
-                states,
-                from_root,
-                moves,
-            }
+            let (moves, count) = self.moves_at(s, head, &states).await?;
+            (
+                RightsHistory {
+                    states,
+                    from_root,
+                    moves,
+                },
+                count,
+            )
         };
         let history = Arc::new(history);
-        self.histories.lock().unwrap().insert(hkey, history.clone());
+        self.histories.lock().unwrap().insert(
+            hkey,
+            CachedHistory {
+                history: history.clone(),
+                move_commits,
+            },
+        );
         Ok(history)
     }
 
@@ -727,10 +745,10 @@ impl<P: PolicyStore> AclStore<P> {
         s: &RepoSession,
         head: &str,
         states: &[RightsState],
-    ) -> Result<Vec<Move>, RulesError> {
+    ) -> Result<(Vec<Move>, usize), RulesError> {
         let unavailable = source_error;
         let Some(mut idx) = states.len().checked_sub(1) else {
-            return Ok(vec![]);
+            return Ok((vec![], 0));
         };
         let mut moves = Vec::new();
         let mut cur = head.to_string();
@@ -786,6 +804,32 @@ impl<P: PolicyStore> AclStore<P> {
                         "move scan aborted after {walked} commits"
                     )));
                 }
+                // Reuse a direct parent's verified scan only if its state
+                // numbering is identical. A shifted cutoff must rescan, and
+                // the combined walk must still respect the original limit.
+                if walked == 1 {
+                    let parent = self
+                        .histories
+                        .lock()
+                        .unwrap()
+                        .get(&(s.cache_key(), c.parents[0].clone()));
+                    if let Some(cached) = parent {
+                        let old = &cached.history;
+                        if cached.move_commits > 0
+                            && old.states.len() == idx + 1
+                            && old
+                                .states
+                                .iter()
+                                .zip(states)
+                                .all(|(a, b)| a.commit == b.commit)
+                            && cached.move_commits + walked <= self.limits.chain_walk
+                        {
+                            moves.extend(old.moves.iter().rev().cloned());
+                            walked += cached.move_commits;
+                            break 'walk;
+                        }
+                    }
+                }
                 next = Some(c.parents[0].clone());
             }
             match next {
@@ -794,7 +838,7 @@ impl<P: PolicyStore> AclStore<P> {
             }
         }
         moves.reverse();
-        Ok(moves)
+        Ok((moves, walked))
     }
 
     /// Permission files at commit `head`: path → text.

@@ -1,0 +1,1211 @@
+{
+  "seed": 43914,
+  "profile": "quick",
+  "mode": "gateway-http",
+  "manifest": "manifest.json",
+  "metrics": {
+    "p50_latency_seconds": 0.14164482499472797,
+    "p95_latency_seconds": 0.49428013106808066,
+    "p99_latency_seconds": 1.4419480309588835,
+    "throughput_commands_per_second": 5.085658338352493,
+    "peak_rss_bytes": 38535168,
+    "cpu_seconds": 1.987684,
+    "main_git_bytes": 1608100,
+    "facets_git_bytes": 83999775,
+    "alternate_bytes": 23,
+    "graph_bytes": 135199,
+    "packfile_count": 1,
+    "facets_packfile_count": 0,
+    "singleflight_queue_depth": 0,
+    "projected_commits": 2000,
+    "hidden_probe_budget": 100000,
+    "authorization_leaks": 0,
+    "security_probes": {
+      "total_attempts": 635,
+      "leaks": 0,
+      "available_targets": {
+        "full_blob": 2,
+        "abbreviated_oid": 153,
+        "hidden_ancestor_commit": 100,
+        "hidden_tree": 51,
+        "gitlink_commit": 100
+      },
+      "categories": {
+        "full_blob": {
+          "attempts": 10,
+          "leaks": 0
+        },
+        "abbreviated_oid": {
+          "attempts": 125,
+          "leaks": 0
+        },
+        "hidden_ancestor_commit": {
+          "attempts": 125,
+          "leaks": 0
+        },
+        "hidden_tree": {
+          "attempts": 125,
+          "leaks": 0
+        },
+        "gitlink_commit": {
+          "attempts": 125,
+          "leaks": 0
+        },
+        "multi_want": {
+          "attempts": 125,
+          "leaks": 0
+        }
+      }
+    },
+    "namespace_leaks": 0,
+    "namespace_objects": 0,
+    "engine_hook_timings_seconds": [],
+    "graph_write_seconds": null,
+    "clone_reports": [
+      {
+        "persona": "admin",
+        "error": "",
+        "timings": [
+          1.4419480309588835,
+          0.05745169101282954,
+          0.04577399103436619,
+          0.17726042494177818,
+          0.25560179096646607,
+          0.28216629393864423,
+          0.04540764493867755,
+          0.06581202207598835
+        ]
+      },
+      {
+        "persona": "person0001",
+        "error": "",
+        "timings": [
+          0.1479540930595249,
+          0.04222132405266166,
+          0.043939201976172626,
+          0.14599887502845377,
+          0.2073034120257944,
+          0.2042480019154027,
+          0.04750268196221441,
+          0.05056707398034632
+        ],
+        "leaks": 0,
+        "probe_attempts": 127,
+        "objects": 50,
+        "markers": 0,
+        "categories": {
+          "full_blob": {
+            "attempts": 2,
+            "leaks": 0
+          },
+          "abbreviated_oid": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "hidden_ancestor_commit": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "hidden_tree": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "gitlink_commit": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "multi_want": {
+            "attempts": 25,
+            "leaks": 0
+          }
+        }
+      },
+      {
+        "persona": "person0101",
+        "error": "",
+        "timings": [
+          0.10675627901218832,
+          0.04452412703540176,
+          0.04531475296244025,
+          0.14164482499472797,
+          0.21509720606263727,
+          0.23347195202950388,
+          0.04981990694068372,
+          0.05799645802471787
+        ],
+        "leaks": 0,
+        "probe_attempts": 127,
+        "objects": 38,
+        "markers": 0,
+        "categories": {
+          "full_blob": {
+            "attempts": 2,
+            "leaks": 0
+          },
+          "abbreviated_oid": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "hidden_ancestor_commit": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "hidden_tree": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "gitlink_commit": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "multi_want": {
+            "attempts": 25,
+            "leaks": 0
+          }
+        }
+      },
+      {
+        "persona": "person0201",
+        "error": "",
+        "timings": [
+          0.20698231703136116,
+          0.06820849294308573,
+          0.07455278898123652,
+          0.2439184800023213,
+          0.4176022399915382,
+          0.29443956702016294,
+          0.10491390409879386,
+          0.10011323494836688
+        ],
+        "leaks": 0,
+        "probe_attempts": 127,
+        "objects": 35,
+        "markers": 0,
+        "categories": {
+          "full_blob": {
+            "attempts": 2,
+            "leaks": 0
+          },
+          "abbreviated_oid": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "hidden_ancestor_commit": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "hidden_tree": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "gitlink_commit": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "multi_want": {
+            "attempts": 25,
+            "leaks": 0
+          }
+        }
+      },
+      {
+        "persona": "person0498",
+        "error": "",
+        "timings": [
+          0.22106454300228506,
+          0.12193483195733279,
+          0.1074535979423672,
+          0.27292936900630593,
+          0.3306254510534927,
+          0.4073632750660181,
+          0.0833411969942972,
+          0.1100395469693467
+        ],
+        "leaks": 0,
+        "probe_attempts": 127,
+        "objects": 24,
+        "markers": 0,
+        "categories": {
+          "full_blob": {
+            "attempts": 2,
+            "leaks": 0
+          },
+          "abbreviated_oid": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "hidden_ancestor_commit": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "hidden_tree": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "gitlink_commit": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "multi_want": {
+            "attempts": 25,
+            "leaks": 0
+          }
+        }
+      },
+      {
+        "persona": "person0499",
+        "error": "",
+        "timings": [
+          0.22113111289218068,
+          0.1224285700591281,
+          0.14241834403946996,
+          0.3667838219553232,
+          0.5850070889573544,
+          0.49428013106808066,
+          0.08502341096755117,
+          0.09996869903989136
+        ],
+        "leaks": 0,
+        "probe_attempts": 127,
+        "objects": 24,
+        "markers": 0,
+        "categories": {
+          "full_blob": {
+            "attempts": 2,
+            "leaks": 0
+          },
+          "abbreviated_oid": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "hidden_ancestor_commit": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "hidden_tree": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "gitlink_commit": {
+            "attempts": 25,
+            "leaks": 0
+          },
+          "multi_want": {
+            "attempts": 25,
+            "leaks": 0
+          }
+        }
+      }
+    ],
+    "grant_timings_by_k": {
+      "1": [
+        {
+          "seconds": 42.4025872759521,
+          "returncode": 0,
+          "k": 1,
+          "action": "GRANT",
+          "commit_oid": "69b5aab22b5f80fea17b379e0a89854ef527f5af",
+          "stderr": "remote: git-acl: repository outside the declared envelope: durations not guaranteed"
+        }
+      ],
+      "10": [
+        {
+          "seconds": 22.82040607498493,
+          "returncode": 0,
+          "k": 10,
+          "action": "GRANT",
+          "commit_oid": "1cbb38dfeff5f1b04ec4e68cb211c3d9e05471f2",
+          "stderr": "remote: git-acl: repository outside the declared envelope: durations not guaranteed"
+        }
+      ],
+      "100": [
+        {
+          "seconds": 13.373275303049013,
+          "returncode": 0,
+          "k": 100,
+          "action": "GRANT",
+          "commit_oid": "f9664f10c6beb93666d64850ec02357b53720425",
+          "stderr": "remote: git-acl: repository outside the declared envelope: durations not guaranteed"
+        }
+      ],
+      "500": [
+        {
+          "seconds": 15.95649189199321,
+          "returncode": 0,
+          "k": 500,
+          "action": "GRANT",
+          "commit_oid": "f9fdf8394508290d5dd6af867ba87c3fb01a23ef",
+          "stderr": "remote: git-acl: repository outside the declared envelope: durations not guaranteed"
+        }
+      ]
+    },
+    "revoke_timings_by_k": {
+      "1": [
+        {
+          "seconds": 23.960074743023142,
+          "returncode": 0,
+          "k": 1,
+          "action": "REVOKE",
+          "commit_oid": "7bc6b8637579c6de538209b4ab66b369a10cc847",
+          "stderr": "remote: git-acl: repository outside the declared envelope: durations not guaranteed"
+        }
+      ],
+      "10": [
+        {
+          "seconds": 15.347983333980665,
+          "returncode": 0,
+          "k": 10,
+          "action": "REVOKE",
+          "commit_oid": "9ff9449ab382f9b036a998f10c00fbfd013055ce",
+          "stderr": "remote: git-acl: repository outside the declared envelope: durations not guaranteed"
+        }
+      ],
+      "100": [
+        {
+          "seconds": 13.394241300993599,
+          "returncode": 0,
+          "k": 100,
+          "action": "REVOKE",
+          "commit_oid": "bedad4bceab0ebb31e9336cc5c50625158db1e9f",
+          "stderr": "remote: git-acl: repository outside the declared envelope: durations not guaranteed"
+        }
+      ],
+      "500": [
+        {
+          "seconds": 15.100960725918412,
+          "returncode": 0,
+          "k": 500,
+          "action": "REVOKE",
+          "commit_oid": "3ddeae8f5220c65ff6ae74848ef33b67af402dda",
+          "stderr": "remote: git-acl: repository outside the declared envelope: durations not guaranteed"
+        }
+      ]
+    },
+    "invisible_advance_cmd_old_preserved": true,
+    "stale_parent_refused": true,
+    "mode_status": "LIVE_GATEWAY",
+    "gates": {
+      "zero_authorization_leaks": true,
+      "all_security_probes_blocked": true,
+      "live_gateway_clones_ok": true,
+      "live_gateway_pushes_ok": true,
+      "500_facets": true,
+      "facets_repository_present": true,
+      "facets_non_empty": true,
+      "commit_count": true,
+      "v1_fanout_targets": true,
+      "disk_under_60_percent_baseline": true
+    },
+    "go_no_go": "GO",
+    "push_profiles": [
+      {
+        "request": {
+          "queue_wait_ms": 0,
+          "check_ms": 287,
+          "replay_ms": 42,
+          "write_ms": 73,
+          "read_back_ms": 8,
+          "bytes_sent": 386
+        },
+        "publication": {
+          "author_ms": 193,
+          "policy_ms": 9717,
+          "fanout_ms": 31090,
+          "targets": 499,
+          "published": true,
+          "total_ms": 41000
+        },
+        "prune_ms": 0,
+        "author": {
+          "rebuilt": false,
+          "commits": 1,
+          "skipped": 0,
+          "checkpoint_ms": 24,
+          "walk_ms": 0,
+          "filter_ms": 5,
+          "elapsed_ms": 57
+        },
+        "cold": {
+          "count": 494,
+          "commits": {
+            "sum": 988494,
+            "min": 2001,
+            "p50": 2001.0,
+            "p95": 2001,
+            "max": 2001
+          },
+          "skipped": {
+            "sum": 921628,
+            "min": 1029,
+            "p50": 1908.0,
+            "p95": 1949,
+            "max": 1953
+          },
+          "checkpoint_ms": {
+            "sum": 531,
+            "min": 1,
+            "p50": 1.0,
+            "p95": 1,
+            "max": 8
+          },
+          "walk_ms": {
+            "sum": 260,
+            "min": 0,
+            "p50": 0.0,
+            "p95": 1,
+            "max": 30
+          },
+          "filter_ms": {
+            "sum": 51607,
+            "min": 11,
+            "p50": 94.5,
+            "p95": 220,
+            "max": 481
+          },
+          "elapsed_ms": {
+            "sum": 243096,
+            "min": 143,
+            "p50": 479.0,
+            "p95": 677,
+            "max": 989
+          }
+        },
+        "incremental": {
+          "count": 6,
+          "commits": {
+            "sum": 6,
+            "min": 1,
+            "p50": 1.0,
+            "p95": 1,
+            "max": 1
+          },
+          "skipped": {
+            "sum": 0,
+            "min": 0,
+            "p50": 0.0,
+            "p95": 0,
+            "max": 0
+          },
+          "checkpoint_ms": {
+            "sum": 171,
+            "min": 19,
+            "p50": 25.5,
+            "p95": 39,
+            "max": 39
+          },
+          "walk_ms": {
+            "sum": 0,
+            "min": 0,
+            "p50": 0.0,
+            "p95": 0,
+            "max": 0
+          },
+          "filter_ms": {
+            "sum": 26,
+            "min": 1,
+            "p50": 3.5,
+            "p95": 9,
+            "max": 9
+          },
+          "elapsed_ms": {
+            "sum": 383,
+            "min": 50,
+            "p50": 58.5,
+            "p95": 86,
+            "max": 86
+          }
+        },
+        "k": 1,
+        "action": "GRANT",
+        "git_push_seconds": 42.4025872759521,
+        "outside_measured_phases_seconds": 0.992587
+      },
+      {
+        "request": {
+          "queue_wait_ms": 0,
+          "check_ms": 337,
+          "replay_ms": 90,
+          "write_ms": 133,
+          "read_back_ms": 17,
+          "bytes_sent": 399
+        },
+        "publication": {
+          "author_ms": 156,
+          "policy_ms": 11896,
+          "fanout_ms": 9554,
+          "targets": 499,
+          "published": true,
+          "total_ms": 21606
+        },
+        "prune_ms": 0,
+        "author": {
+          "rebuilt": false,
+          "commits": 1,
+          "skipped": 0,
+          "checkpoint_ms": 21,
+          "walk_ms": 0,
+          "filter_ms": 5,
+          "elapsed_ms": 51
+        },
+        "cold": {
+          "count": 0
+        },
+        "incremental": {
+          "count": 500,
+          "commits": {
+            "sum": 500,
+            "min": 1,
+            "p50": 1.0,
+            "p95": 1,
+            "max": 1
+          },
+          "skipped": {
+            "sum": 0,
+            "min": 0,
+            "p50": 0.0,
+            "p95": 0,
+            "max": 0
+          },
+          "checkpoint_ms": {
+            "sum": 40772,
+            "min": 13,
+            "p50": 78.5,
+            "p95": 139,
+            "max": 229
+          },
+          "walk_ms": {
+            "sum": 412,
+            "min": 0,
+            "p50": 0.0,
+            "p95": 4,
+            "max": 33
+          },
+          "filter_ms": {
+            "sum": 3612,
+            "min": 0,
+            "p50": 2.0,
+            "p95": 25,
+            "max": 46
+          },
+          "elapsed_ms": {
+            "sum": 71669,
+            "min": 42,
+            "p50": 139.0,
+            "p95": 226,
+            "max": 317
+          }
+        },
+        "k": 1,
+        "action": "REVOKE",
+        "git_push_seconds": 23.960074743023142,
+        "outside_measured_phases_seconds": 1.777075
+      },
+      {
+        "request": {
+          "queue_wait_ms": 0,
+          "check_ms": 489,
+          "replay_ms": 124,
+          "write_ms": 153,
+          "read_back_ms": 21,
+          "bytes_sent": 418
+        },
+        "publication": {
+          "author_ms": 205,
+          "policy_ms": 14435,
+          "fanout_ms": 5655,
+          "targets": 499,
+          "published": true,
+          "total_ms": 20334
+        },
+        "prune_ms": 39,
+        "author": {
+          "rebuilt": false,
+          "commits": 1,
+          "skipped": 0,
+          "checkpoint_ms": 24,
+          "walk_ms": 0,
+          "filter_ms": 5,
+          "elapsed_ms": 50
+        },
+        "cold": {
+          "count": 0
+        },
+        "incremental": {
+          "count": 500,
+          "commits": {
+            "sum": 500,
+            "min": 1,
+            "p50": 1.0,
+            "p95": 1,
+            "max": 1
+          },
+          "skipped": {
+            "sum": 0,
+            "min": 0,
+            "p50": 0.0,
+            "p95": 0,
+            "max": 0
+          },
+          "checkpoint_ms": {
+            "sum": 22485,
+            "min": 13,
+            "p50": 36.0,
+            "p95": 100,
+            "max": 142
+          },
+          "walk_ms": {
+            "sum": 189,
+            "min": 0,
+            "p50": 0.0,
+            "p95": 1,
+            "max": 35
+          },
+          "filter_ms": {
+            "sum": 2233,
+            "min": 0,
+            "p50": 2.0,
+            "p95": 18,
+            "max": 72
+          },
+          "elapsed_ms": {
+            "sum": 42565,
+            "min": 32,
+            "p50": 68.0,
+            "p95": 172,
+            "max": 282
+          }
+        },
+        "k": 10,
+        "action": "GRANT",
+        "git_push_seconds": 22.82040607498493,
+        "outside_measured_phases_seconds": 1.699406
+      },
+      {
+        "request": {
+          "queue_wait_ms": 0,
+          "check_ms": 274,
+          "replay_ms": 60,
+          "write_ms": 62,
+          "read_back_ms": 7,
+          "bytes_sent": 401
+        },
+        "publication": {
+          "author_ms": 118,
+          "policy_ms": 9828,
+          "fanout_ms": 3896,
+          "targets": 499,
+          "published": true,
+          "total_ms": 13875
+        },
+        "prune_ms": 33,
+        "author": {
+          "rebuilt": false,
+          "commits": 1,
+          "skipped": 0,
+          "checkpoint_ms": 19,
+          "walk_ms": 0,
+          "filter_ms": 5,
+          "elapsed_ms": 46
+        },
+        "cold": {
+          "count": 9,
+          "commits": {
+            "sum": 18036,
+            "min": 2004,
+            "p50": 2004,
+            "p95": 2004,
+            "max": 2004
+          },
+          "skipped": {
+            "sum": 15906,
+            "min": 1135,
+            "p50": 1895,
+            "p95": 1909,
+            "max": 1909
+          },
+          "checkpoint_ms": {
+            "sum": 19,
+            "min": 1,
+            "p50": 1,
+            "p95": 7,
+            "max": 7
+          },
+          "walk_ms": {
+            "sum": 323,
+            "min": 24,
+            "p50": 31,
+            "p95": 65,
+            "max": 65
+          },
+          "filter_ms": {
+            "sum": 519,
+            "min": 23,
+            "p50": 37,
+            "p95": 152,
+            "max": 152
+          },
+          "elapsed_ms": {
+            "sum": 1131,
+            "min": 71,
+            "p50": 107,
+            "p95": 231,
+            "max": 231
+          }
+        },
+        "incremental": {
+          "count": 491,
+          "commits": {
+            "sum": 491,
+            "min": 1,
+            "p50": 1,
+            "p95": 1,
+            "max": 1
+          },
+          "skipped": {
+            "sum": 0,
+            "min": 0,
+            "p50": 0,
+            "p95": 0,
+            "max": 0
+          },
+          "checkpoint_ms": {
+            "sum": 15167,
+            "min": 11,
+            "p50": 28,
+            "p95": 54,
+            "max": 81
+          },
+          "walk_ms": {
+            "sum": 84,
+            "min": 0,
+            "p50": 0,
+            "p95": 1,
+            "max": 7
+          },
+          "filter_ms": {
+            "sum": 1278,
+            "min": 0,
+            "p50": 2,
+            "p95": 7,
+            "max": 32
+          },
+          "elapsed_ms": {
+            "sum": 28247,
+            "min": 28,
+            "p50": 54,
+            "p95": 90,
+            "max": 117
+          }
+        },
+        "k": 10,
+        "action": "REVOKE",
+        "git_push_seconds": 15.347983333980665,
+        "outside_measured_phases_seconds": 1.069983
+      },
+      {
+        "request": {
+          "queue_wait_ms": 0,
+          "check_ms": 251,
+          "replay_ms": 68,
+          "write_ms": 45,
+          "read_back_ms": 5,
+          "bytes_sent": 591
+        },
+        "publication": {
+          "author_ms": 142,
+          "policy_ms": 9087,
+          "fanout_ms": 2534,
+          "targets": 499,
+          "published": true,
+          "total_ms": 11985
+        },
+        "prune_ms": 222,
+        "author": {
+          "rebuilt": false,
+          "commits": 1,
+          "skipped": 0,
+          "checkpoint_ms": 19,
+          "walk_ms": 0,
+          "filter_ms": 6,
+          "elapsed_ms": 37
+        },
+        "cold": {
+          "count": 0
+        },
+        "incremental": {
+          "count": 500,
+          "commits": {
+            "sum": 500,
+            "min": 1,
+            "p50": 1.0,
+            "p95": 1,
+            "max": 1
+          },
+          "skipped": {
+            "sum": 0,
+            "min": 0,
+            "p50": 0.0,
+            "p95": 0,
+            "max": 0
+          },
+          "checkpoint_ms": {
+            "sum": 10079,
+            "min": 11,
+            "p50": 20.0,
+            "p95": 27,
+            "max": 32
+          },
+          "walk_ms": {
+            "sum": 56,
+            "min": 0,
+            "p50": 0.0,
+            "p95": 1,
+            "max": 3
+          },
+          "filter_ms": {
+            "sum": 911,
+            "min": 1,
+            "p50": 2.0,
+            "p95": 4,
+            "max": 11
+          },
+          "elapsed_ms": {
+            "sum": 19190,
+            "min": 24,
+            "p50": 37.0,
+            "p95": 49,
+            "max": 80
+          }
+        },
+        "k": 100,
+        "action": "GRANT",
+        "git_push_seconds": 13.373275303049013,
+        "outside_measured_phases_seconds": 1.019275
+      },
+      {
+        "request": {
+          "queue_wait_ms": 0,
+          "check_ms": 274,
+          "replay_ms": 61,
+          "write_ms": 41,
+          "read_back_ms": 5,
+          "bytes_sent": 431
+        },
+        "publication": {
+          "author_ms": 106,
+          "policy_ms": 8771,
+          "fanout_ms": 3018,
+          "targets": 499,
+          "published": true,
+          "total_ms": 12127
+        },
+        "prune_ms": 232,
+        "author": {
+          "rebuilt": false,
+          "commits": 1,
+          "skipped": 0,
+          "checkpoint_ms": 24,
+          "walk_ms": 0,
+          "filter_ms": 5,
+          "elapsed_ms": 40
+        },
+        "cold": {
+          "count": 99,
+          "commits": {
+            "sum": 198594,
+            "min": 2006,
+            "p50": 2006,
+            "p95": 2006,
+            "max": 2006
+          },
+          "skipped": {
+            "sum": 182438,
+            "min": 1029,
+            "p50": 1893,
+            "p95": 1905,
+            "max": 1909
+          },
+          "checkpoint_ms": {
+            "sum": 116,
+            "min": 0,
+            "p50": 1,
+            "p95": 2,
+            "max": 9
+          },
+          "walk_ms": {
+            "sum": 398,
+            "min": 0,
+            "p50": 1,
+            "p95": 19,
+            "max": 27
+          },
+          "filter_ms": {
+            "sum": 3433,
+            "min": 17,
+            "p50": 25,
+            "p95": 64,
+            "max": 212
+          },
+          "elapsed_ms": {
+            "sum": 6494,
+            "min": 37,
+            "p50": 55,
+            "p95": 135,
+            "max": 275
+          }
+        },
+        "incremental": {
+          "count": 401,
+          "commits": {
+            "sum": 401,
+            "min": 1,
+            "p50": 1,
+            "p95": 1,
+            "max": 1
+          },
+          "skipped": {
+            "sum": 0,
+            "min": 0,
+            "p50": 0,
+            "p95": 0,
+            "max": 0
+          },
+          "checkpoint_ms": {
+            "sum": 7798,
+            "min": 8,
+            "p50": 17,
+            "p95": 33,
+            "max": 89
+          },
+          "walk_ms": {
+            "sum": 55,
+            "min": 0,
+            "p50": 0,
+            "p95": 1,
+            "max": 7
+          },
+          "filter_ms": {
+            "sum": 692,
+            "min": 0,
+            "p50": 1,
+            "p95": 4,
+            "max": 15
+          },
+          "elapsed_ms": {
+            "sum": 16505,
+            "min": 20,
+            "p50": 35,
+            "p95": 82,
+            "max": 175
+          }
+        },
+        "k": 100,
+        "action": "REVOKE",
+        "git_push_seconds": 13.394241300993599,
+        "outside_measured_phases_seconds": 0.886241
+      },
+      {
+        "request": {
+          "queue_wait_ms": 0,
+          "check_ms": 230,
+          "replay_ms": 57,
+          "write_ms": 44,
+          "read_back_ms": 6,
+          "bytes_sent": 1402
+        },
+        "publication": {
+          "author_ms": 104,
+          "policy_ms": 9033,
+          "fanout_ms": 3946,
+          "targets": 499,
+          "published": true,
+          "total_ms": 14675
+        },
+        "prune_ms": 1592,
+        "author": {
+          "rebuilt": false,
+          "commits": 1,
+          "skipped": 0,
+          "checkpoint_ms": 12,
+          "walk_ms": 0,
+          "filter_ms": 3,
+          "elapsed_ms": 27
+        },
+        "cold": {
+          "count": 0
+        },
+        "incremental": {
+          "count": 500,
+          "commits": {
+            "sum": 500,
+            "min": 1,
+            "p50": 1.0,
+            "p95": 1,
+            "max": 1
+          },
+          "skipped": {
+            "sum": 0,
+            "min": 0,
+            "p50": 0.0,
+            "p95": 0,
+            "max": 0
+          },
+          "checkpoint_ms": {
+            "sum": 13119,
+            "min": 10,
+            "p50": 24.0,
+            "p95": 48,
+            "max": 94
+          },
+          "walk_ms": {
+            "sum": 82,
+            "min": 0,
+            "p50": 0.0,
+            "p95": 1,
+            "max": 10
+          },
+          "filter_ms": {
+            "sum": 1588,
+            "min": 1,
+            "p50": 2.0,
+            "p95": 8,
+            "max": 28
+          },
+          "elapsed_ms": {
+            "sum": 29609,
+            "min": 27,
+            "p50": 51.0,
+            "p95": 105,
+            "max": 272
+          }
+        },
+        "k": 500,
+        "action": "GRANT",
+        "git_push_seconds": 15.95649189199321,
+        "outside_measured_phases_seconds": 0.944492
+      },
+      {
+        "request": {
+          "queue_wait_ms": 0,
+          "check_ms": 309,
+          "replay_ms": 69,
+          "write_ms": 48,
+          "read_back_ms": 6,
+          "bytes_sent": 433
+        },
+        "publication": {
+          "author_ms": 97,
+          "policy_ms": 8429,
+          "fanout_ms": 3854,
+          "targets": 499,
+          "published": true,
+          "total_ms": 13586
+        },
+        "prune_ms": 1206,
+        "author": {
+          "rebuilt": false,
+          "commits": 1,
+          "skipped": 0,
+          "checkpoint_ms": 21,
+          "walk_ms": 0,
+          "filter_ms": 6,
+          "elapsed_ms": 40
+        },
+        "cold": {
+          "count": 499,
+          "commits": {
+            "sum": 1001992,
+            "min": 2008,
+            "p50": 2008,
+            "p95": 2008,
+            "max": 2008
+          },
+          "skipped": {
+            "sum": 931234,
+            "min": 1029,
+            "p50": 1909,
+            "p95": 1949,
+            "max": 1953
+          },
+          "checkpoint_ms": {
+            "sum": 516,
+            "min": 0,
+            "p50": 1,
+            "p95": 2,
+            "max": 5
+          },
+          "walk_ms": {
+            "sum": 242,
+            "min": 0,
+            "p50": 0,
+            "p95": 1,
+            "max": 19
+          },
+          "filter_ms": {
+            "sum": 15356,
+            "min": 8,
+            "p50": 22,
+            "p95": 74,
+            "max": 202
+          },
+          "elapsed_ms": {
+            "sum": 29146,
+            "min": 24,
+            "p50": 49,
+            "p95": 109,
+            "max": 238
+          }
+        },
+        "incremental": {
+          "count": 1,
+          "commits": {
+            "sum": 1,
+            "min": 1,
+            "p50": 1,
+            "p95": 1,
+            "max": 1
+          },
+          "skipped": {
+            "sum": 0,
+            "min": 0,
+            "p50": 0,
+            "p95": 0,
+            "max": 0
+          },
+          "checkpoint_ms": {
+            "sum": 21,
+            "min": 21,
+            "p50": 21,
+            "p95": 21,
+            "max": 21
+          },
+          "walk_ms": {
+            "sum": 0,
+            "min": 0,
+            "p50": 0,
+            "p95": 0,
+            "max": 0
+          },
+          "filter_ms": {
+            "sum": 6,
+            "min": 6,
+            "p50": 6,
+            "p95": 6,
+            "max": 6
+          },
+          "elapsed_ms": {
+            "sum": 40,
+            "min": 40,
+            "p50": 40,
+            "p95": 40,
+            "max": 40
+          }
+        },
+        "k": 500,
+        "action": "REVOKE",
+        "git_push_seconds": 15.100960725918412,
+        "outside_measured_phases_seconds": 1.082961
+      }
+    ]
+  }
+}

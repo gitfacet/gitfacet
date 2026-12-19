@@ -67,7 +67,11 @@ pub fn maintain_report(path: &Path, active_readers: usize) -> MaintenanceReport 
 pub async fn maintain_facet_repository(
     repo: &FacetRepository,
 ) -> Result<MaintenanceReport, EngineError> {
-    let _writer = repo.writer_lock.lock().await;
+    let _writer = repo.writer_lock.write().await;
+    let main = repo.path().with_file_name("main.git");
+    if main.is_dir() {
+        crate::sync::write_commit_graph(&main, std::time::Duration::from_secs(30)).await;
+    }
     Ok(maintain_report(repo.path(), repo.active_readers()))
 }
 pub fn purge_orphaned_facets(

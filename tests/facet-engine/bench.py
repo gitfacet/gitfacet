@@ -25,7 +25,9 @@ def engine(engine_bin, command, repo, **kwargs):
     for key, value in kwargs.items():
         args += [f"--{key.replace('_', '-')}", value]
     started = time.perf_counter()
-    proc = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
+    # Sync also verifies and repacks all 500 mapping trees on the month profile.
+    proc = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          timeout=1800 if command == "sync" else 600)
     return proc.returncode, proc.stdout, proc.stderr, time.perf_counter() - started
 
 
@@ -331,7 +333,7 @@ def push_event(remote, event, work, k, action):
         return {"seconds": 0.0, "returncode": commit_rc, "k": k, "action": action, "commit_oid": "", "stderr": commit_err.strip()[-400:]}
     _, oid_out, _, _ = git(["rev-parse", "HEAD"], cwd=work)
     started = time.perf_counter()
-    code, _, stderr, _ = git(["push", "--quiet", remote, "HEAD:refs/heads/main"], cwd=work, timeout=300)
+    code, _, stderr, _ = git(["push", "--quiet", remote, "HEAD:refs/heads/main"], cwd=work, timeout=1800)
     return {"seconds": time.perf_counter() - started, "returncode": code,
             "k": k, "action": action, "commit_oid": oid_out.strip(),
             "stderr": stderr.strip()[-400:]}
@@ -392,6 +394,13 @@ def run(args):
     try:
         if args.mode == "engine-cli" and args.engine_bin:
             mode_status = "LIVE_ENGINE"
+            # The CLI consumes a pre-existing bare fixture, bypassing initial sync.
+            code, _, error, graph_seconds = git([
+                "--git-dir", str(out / "repo.git"), "commit-graph", "write",
+                "--reachable", "--split", "--changed-paths",
+            ])
+            if code:
+                raise RuntimeError(f"fixture commit graph failed: {error.strip()}")
             projected_hashes = {}
             workers = max(1, args.jobs)
 
@@ -463,10 +472,15 @@ def run(args):
                 "attempts": sum(r.get("categories", {}).get(cat, {}).get("attempts", 0) for r in clone_reports),
                 "leaks": sum(r.get("categories", {}).get(cat, {}).get("leaks", 0) for r in clone_reports),
             }
-        main_bytes = disk_bytes(out / "repo.git")
-        facets = out / "facets.git"
+        # An HTTP fixture and the gateway's actual object stores are separate.
+        cache = Path(args.gateway_storage) if args.gateway_storage else None
+        main = cache / "main.git" if cache else out / "repo.git"
+        facets = cache / "facets.git" if cache else out / "facets.git"
+        if cache and not (main.is_dir() and facets.is_dir()):
+            raise RuntimeError("gateway storage must contain main.git and facets.git")
+        main_bytes = disk_bytes(main)
         facets_bytes = disk_bytes(facets) if facets.exists() else 0
-        info = out / "repo.git" / "objects" / "info"
+        info = main / "objects" / "info"
         metrics = {
             "p50_latency_seconds": percentile(timings, .50),
             "p95_latency_seconds": percentile(timings, .95),
@@ -477,8 +491,8 @@ def run(args):
             "main_git_bytes": main_bytes,
             "facets_git_bytes": facets_bytes,
             "alternate_bytes": disk_bytes(facets / "objects" / "info") if facets.exists() else 0,
-            "graph_bytes": sum(p.stat().st_size for p in info.glob("*")) if info.exists() else 0,
-            "packfile_count": pack_count(out / "repo.git"),
+            "graph_bytes": disk_bytes(info / "commit-graphs") + ((info / "commit-graph").stat().st_size if (info / "commit-graph").is_file() else 0),
+            "packfile_count": pack_count(main),
             "facets_packfile_count": pack_count(facets) if facets.exists() else 0,
             "singleflight_queue_depth": 0,
             "projected_commits": manifest["total_commits"],
@@ -488,6 +502,7 @@ def run(args):
             "namespace_leaks": namespace_leak_count,
             "namespace_objects": namespace_objects,
             "engine_hook_timings_seconds": engine_timings,
+            "graph_write_seconds": graph_seconds if engine_timings else None,
             "clone_reports": clone_reports,
             "grant_timings_by_k": grant_timings,
             "revoke_timings_by_k": revoke_timings,
@@ -526,6 +541,7 @@ def main():
     p.add_argument("--profile", choices=("quick", "month", "year"), default="quick")
     p.add_argument("--mode", choices=("engine-cli", "gateway-http"), default="engine-cli")
     p.add_argument("--engine-bin")
+    p.add_argument("--gateway-storage", help="gateway directory containing main.git and facets.git")
     p.add_argument("--gateway-url", "--gateway-base", dest="gateway_url")
     p.add_argument("--report-out", required=True)
     p.add_argument("--repeats", type=int, default=3)

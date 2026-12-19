@@ -399,6 +399,24 @@ pub async fn sync_main_with_options(
     let _lock = repo.fetch_lock.lock().await;
     sync_main_locked(repo, remote, branch, opts).await
 }
+pub(crate) async fn write_commit_graph(path: &std::path::Path, timeout: Duration) {
+    let mut write = TokioCommand::new("git");
+    write.arg("--git-dir").arg(path).args([
+        "commit-graph",
+        "write",
+        "--reachable",
+        "--split",
+        "--changed-paths",
+    ]);
+    hardened_async(&mut write, &SyncOptions::default());
+    if run_bounded(write, timeout.min(Duration::from_secs(30)))
+        .await
+        .is_err()
+    {
+        tracing::warn!("main commit graph unavailable, falling back to object reads");
+    }
+}
+
 async fn sync_main_locked(
     repo: &MainRepository,
     remote: &str,
@@ -429,6 +447,9 @@ async fn sync_main_locked(
     prune_non_default_branches(repo, branch)?;
     let after_branches = local_branches(repo, branch, opts.max_branches)?;
     let actual_head = main_head(repo, branch)?;
+    if !before_branches.contains_key(branch) {
+        write_commit_graph(repo.path(), opts.timeout).await;
+    }
     let removed = before_branches
         .keys()
         .filter(|k| !after_branches.contains_key(*k))

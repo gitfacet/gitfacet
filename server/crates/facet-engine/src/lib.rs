@@ -1,5 +1,6 @@
 //! Native Git materialized facet engine.
 
+mod bloom;
 pub mod commit;
 mod error;
 pub mod fanout;
@@ -422,7 +423,7 @@ impl FacetEngine {
             let Ok(_push) = main.push_lock.try_lock() else {
                 return Err(EngineError::Busy);
             };
-            let Ok(_writer) = facets.writer_lock.try_lock() else {
+            let Ok(_writer) = facets.writer_lock.try_write() else {
                 return Err(EngineError::Busy);
             };
             let _eviction = main.eviction_lock.lock().expect("eviction lock poisoned");
@@ -570,7 +571,7 @@ impl FacetEngine {
             let outcome = {
                 let fetch = main.fetch_lock.try_lock();
                 let push = main.push_lock.try_lock();
-                let writer = facets.writer_lock.try_lock();
+                let writer = facets.writer_lock.try_write();
                 match (fetch, push, writer) {
                     (Ok(_fetch), Ok(_push), Ok(_writer)) => {
                         let _eviction = main.eviction_lock.lock().expect("eviction lock poisoned");
@@ -807,6 +808,8 @@ impl gitacl_core::FacetStore for FacetEngine {
             this.register_facet_periods(&request.key, &request.branch, &request.periods)
                 .await;
             let key = singleflight::SingleflightKey {
+                head: request.target_head,
+                rebuild: request.mode == ProjectionMode::Rebuild,
                 repo: request.key.repo.clone(),
                 filter_hash: request.key.filter_hash,
                 branch: request.branch.clone(),
@@ -815,35 +818,17 @@ impl gitacl_core::FacetStore for FacetEngine {
             let writer_lock = facets.writer_lock.clone();
             this.flights
                 .run(key, move || async move {
-                    let _writer = writer_lock.lock().await;
-                    if request.mode == ProjectionMode::Incremental {
-                        let current_upstream = refs::ref_oid(
-                            facets.path(),
-                            &refs::upstream_ref(&request.key.filter_hash, &request.branch),
-                        )?;
-                        let current_periods = refs::ref_oid(
-                            facets.path(),
-                            &refs::periods_ref(&request.key.filter_hash),
-                        )?;
-                        if current_upstream == Some(request.target_head)
-                            && current_periods.is_some()
-                        {
-                            let facet_tip = refs::ref_oid(
-                                facets.path(),
-                                &refs::branch_ref(&request.key.filter_hash, &request.branch),
-                            )?;
-                            return Ok(ProjectOutcome {
-                                facet_tip,
-                                upstream_tip: request.target_head,
-                                changed: false,
-                                rebuilt: false,
-                                is_empty: facet_tip.is_none(),
-                                f2m: Vec::new(),
-                                m2f: Vec::new(),
-                            });
-                        }
-                    }
-                    project::project_facet(&config, &main, &facets, request)
+                    // Independent namespaces can project concurrently. Branches
+                    // sharing mapping refs serialize, and maintenance remains exclusive.
+                    let writer = writer_lock.read_owned().await;
+                    let stripe = request.key.filter_hash.0[0] as usize;
+                    let namespace = facets.namespace_locks[stripe].clone().lock_owned().await;
+                    tokio::task::spawn_blocking(move || {
+                        let _guards = (writer, namespace);
+                        project::project_facet(&config, &main, &facets, request)
+                    })
+                    .await
+                    .map_err(|_| EngineError::Internal)?
                 })
                 .await
         }
@@ -912,71 +897,59 @@ impl gitacl_core::FacetStore for FacetEngine {
                                 return Err(error);
                             }
                         };
-                        let periods = registered
-                            .lock()
-                            .await
-                            .get(&(target.key.clone(), target.branch.clone()))
-                            .cloned()
-                            .or_else(|| {
-                                let repo = gix::open(facets.path()).ok()?;
-                                let periods_oid = refs::ref_oid(
-                                    facets.path(),
-                                    &refs::periods_ref(&target.key.filter_hash),
-                                )
-                                .ok()??;
-                                let blob = repo
-                                    .find_blob(gix::ObjectId::from_bytes_or_panic(
-                                        periods_oid.as_bytes(),
-                                    ))
-                                    .ok()?;
-                                periods_codec::decode_and_verify(
-                                    &blob.data,
-                                    target.key.filter_hash,
-                                    this.config.max_periods,
-                                    this.config.max_rule_bytes,
-                                )
-                                .ok()
-                                .map(|mut periods| {
-                                    periods.canonical_blob_oid = periods_oid;
-                                    periods
-                                })
+                        let periods = match target.periods {
+                            Some(periods) => Some(periods),
+                            None => registered
+                                .lock()
+                                .await
+                                .get(&(target.key.clone(), target.branch.clone()))
+                                .cloned(),
+                        }
+                        .or_else(|| {
+                            let repo = gix::open(facets.path()).ok()?;
+                            let periods_oid = refs::ref_oid(
+                                facets.path(),
+                                &refs::periods_ref(&target.key.filter_hash),
+                            )
+                            .ok()??;
+                            let blob = repo
+                                .find_blob(gix::ObjectId::from_bytes_or_panic(
+                                    periods_oid.as_bytes(),
+                                ))
+                                .ok()?;
+                            periods_codec::decode_and_verify(
+                                &blob.data,
+                                target.key.filter_hash,
+                                this.config.max_periods,
+                                this.config.max_rule_bytes,
+                            )
+                            .ok()
+                            .map(|mut periods| {
+                                periods.canonical_blob_oid = periods_oid;
+                                periods
                             })
-                            .ok_or(EngineError::CorruptMetadata)?;
-                        let stored_periods = refs::ref_oid(
-                            facets.path(),
-                            &refs::periods_ref(&target.key.filter_hash),
-                        )?;
-                        let stored_upstream = refs::ref_oid(
-                            facets.path(),
-                            &refs::upstream_ref(&target.key.filter_hash, &target.branch),
-                        )?;
-                        let stored_facet = refs::ref_oid(
-                            facets.path(),
-                            &refs::branch_ref(&target.key.filter_hash, &target.branch),
-                        )?;
-                        let checkpoint = stored_periods.zip(stored_upstream).map(
-                            |(periods_blob_oid, last_upstream)| Checkpoint {
-                                last_upstream,
-                                facet_tip: stored_facet,
-                                periods_blob_oid,
-                                periods_hash: target.key.filter_hash,
-                            },
-                        );
+                        })
+                        .ok_or(EngineError::CorruptMetadata)?;
                         let result = this
                             .project_facet(ProjectRequest {
                                 key: target.key.clone(),
                                 branch: target.branch.clone(),
                                 target_head: upstream_head,
                                 periods,
-                                checkpoint,
+                                checkpoint: None,
                                 mode: ProjectionMode::Incremental,
                             })
                             .await;
                         match result {
-                            Ok(_) => {
-                                gate.clear_branch_fence(&target.key, &target.branch);
+                            Ok(outcome) if outcome.upstream_tip == upstream_head => {
+                                gate.clear_branch_fence_at(
+                                    &target.key,
+                                    &target.branch,
+                                    upstream_head,
+                                );
                                 Ok(())
                             }
+                            Ok(_) => Err(EngineError::ConcurrentConflict),
                             Err(error) => {
                                 gate.arm_branch_fence(&target.key, &target.branch, upstream_head);
                                 Err(error)
@@ -1050,8 +1023,16 @@ impl gitacl_core::FacetStore for FacetEngine {
         let branch = branch.to_string();
         async move {
             let (_, facets) = this.repositories(&key.repo).await?;
-            let _writer = facets.writer_lock.lock().await;
-            refs::prune_facet_branch(facets.path(), &key.filter_hash, &branch)
+            let _writer = facets.writer_lock.write().await;
+            refs::prune_facet_branch(facets.path(), &key.filter_hash, &branch)?;
+            this.registered_periods
+                .lock()
+                .await
+                .remove(&(key.clone(), branch.clone()));
+            this.fanout.unregister(&key, &branch);
+            // A stale request for the removed key must still fail closed at
+            // the revoked head. Freshness expires the fence on a later head.
+            Ok(())
         }
     }
     fn health(

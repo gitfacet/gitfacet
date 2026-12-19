@@ -295,6 +295,34 @@ fn project_handles_linear_merge_and_redundant_ancestors() {
     )
     .unwrap();
     assert!(parents.len() <= 2);
+    // The side fork joins the mapped root in a single period. With a
+    // grant on main it predates the grant, so inheriting main's rule on
+    // the fork would expose side history. A hidden root also lacks m2f.
+    let mut widened = rule(&[""], &[]);
+    widened.start_main = Some(hidden);
+    for (policy, needs_full_walk) in [
+        (periods(&[""], &[]), false),
+        (with_rules(vec![rule(&[], &["visible"]), widened]), true),
+        (periods(&[], &["hidden", "side"]), true),
+    ] {
+        project_request(
+            &fixture,
+            hidden,
+            policy.clone(),
+            ProjectionMode::Rebuild,
+            None,
+        );
+        let resumed = project_request(
+            &fixture,
+            merge,
+            policy.clone(),
+            ProjectionMode::Incremental,
+            None,
+        );
+        let full = project_request(&fixture, merge, policy, ProjectionMode::Rebuild, None);
+        assert_eq!(resumed.rebuilt, needs_full_walk);
+        assert_eq!(resumed.facet_tip, full.facet_tip);
+    }
     assert_ne!(hidden, root);
 }
 
@@ -392,6 +420,24 @@ fn incremental_projection_reuses_checkpoint_and_rebuilds_on_revocation() {
         Some(checkpoint.clone()),
     );
     assert!(!advanced.rebuilt);
+    // A caller cannot lend an older boundary with the newer mapping roots.
+    let stale = project_request(
+        &fixture,
+        second,
+        base_periods.clone(),
+        ProjectionMode::Incremental,
+        Some(checkpoint.clone()),
+    );
+    assert!(stale.rebuilt);
+    assert_eq!(stale.facet_tip, advanced.facet_tip);
+    // Restore the branch and both mapping roots to the boundary being lent.
+    project_request(
+        &fixture,
+        first,
+        base_periods.clone(),
+        ProjectionMode::Rebuild,
+        None,
+    );
     let grant = PeriodRule {
         rule_id: Sha256([0; 32]),
         start_main: Some(second),
@@ -669,6 +715,7 @@ async fn facet_engine_fanout_is_selective_and_fences_failures() {
         .publish_push_and_fanout(FanoutRequest {
             upstream_head: newer,
             targets: vec![FanoutTarget {
+                periods: None,
                 key: key.clone(),
                 branch: "main".into(),
             }],
@@ -683,6 +730,7 @@ async fn facet_engine_fanout_is_selective_and_fences_failures() {
         .publish_push_and_fanout(FanoutRequest {
             upstream_head: newer,
             targets: vec![FanoutTarget {
+                periods: None,
                 key,
                 branch: "main".into(),
             }],
@@ -772,6 +820,7 @@ async fn concurrent_project_facet_and_fanout_serialize_without_conflict() {
         engine.publish_push_and_fanout(FanoutRequest {
             upstream_head: newer,
             targets: vec![FanoutTarget {
+                periods: None,
                 key,
                 branch: "main".into(),
             }],
@@ -782,4 +831,301 @@ async fn concurrent_project_facet_and_fanout_serialize_without_conflict() {
     assert_eq!(proj.upstream_tip, newer);
     assert!(fan.failed.is_empty());
     assert_eq!(fan.updated, 1);
+}
+
+fn with_rules(rules: Vec<PeriodRule>) -> gitacl_core::FacetPeriods {
+    let (canonical, hash) = periods_codec::encode(&rules);
+    periods_codec::decode_and_verify(&canonical, hash, 32, 65536).unwrap()
+}
+
+fn probe(periods: &gitacl_core::FacetPeriods, head: Oid) -> FreshnessRequest {
+    FreshnessRequest {
+        key: key(periods),
+        branch: "main".into(),
+        remote_head: head,
+        periods: periods.clone(),
+        allow_content_lag: false,
+    }
+}
+
+#[tokio::test]
+async fn fenced_admin_and_new_grant_fit_a_one_commit_budget() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.work.join("public"), "visible").unwrap();
+    std::fs::write(fixture.work.join("secret"), "hidden").unwrap();
+    fixture.commit("root");
+    std::fs::write(fixture.work.join("public"), "visible again").unwrap();
+    let before = fixture.commit("before");
+    let admin = periods(&[""], &[]);
+    let old = periods(&[], &["public"]);
+    for policy in [&admin, &old] {
+        project_request(
+            &fixture,
+            before,
+            policy.clone(),
+            ProjectionMode::Rebuild,
+            None,
+        );
+    }
+    let engine = FacetEngine::new(EngineConfig {
+        cache_root: fixture.dir.path().to_owned(),
+        max_history_commits: 1,
+        ..Default::default()
+    });
+    std::fs::write(fixture.work.join(".permissions"), "grant").unwrap();
+    let grant = fixture.commit("GRANT");
+    for policy in [&admin, &old] {
+        engine
+            .arm_branch_revocation_fence(&key(policy), "main", grant)
+            .await
+            .unwrap();
+        assert!(matches!(
+            engine.freshness(probe(policy, grant)).await.unwrap(),
+            FreshnessDecision::NeverServe {
+                reason: NeverServeReason::FenceArmed,
+                ..
+            }
+        ));
+    }
+    let mut next = rule(&[], &["public", "secret"]);
+    next.start_main = Some(grant);
+    next.history_no_splice = true;
+    let granted = with_rules(vec![old.rules[0].clone(), next]);
+    for policy in [&admin, &granted] {
+        let projected = engine
+            .project_facet(ProjectRequest {
+                key: key(policy),
+                branch: "main".into(),
+                target_head: grant,
+                periods: policy.clone(),
+                mode: ProjectionMode::Incremental,
+                checkpoint: None,
+            })
+            .await
+            .unwrap();
+        assert!(!projected.rebuilt);
+        assert_eq!(projected.m2f.len(), 1);
+        let full = project_request(
+            &fixture,
+            grant,
+            policy.clone(),
+            ProjectionMode::Rebuild,
+            None,
+        );
+        assert_eq!(projected.facet_tip, full.facet_tip);
+    }
+    // Projector access alone never authorizes readers. Only publishing the
+    // matching head clears the fence, even for an unrelated changed path.
+    assert!(matches!(
+        engine.freshness(probe(&admin, grant)).await.unwrap(),
+        FreshnessDecision::NeverServe {
+            reason: NeverServeReason::FenceArmed,
+            ..
+        }
+    ));
+    let outcome = engine
+        .publish_push_and_fanout(FanoutRequest {
+            upstream_head: grant,
+            targets: vec![FanoutTarget {
+                key: key(&admin),
+                branch: "main".into(),
+                periods: Some(admin.clone()),
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.updated, 1);
+    assert!(matches!(
+        engine.freshness(probe(&admin, grant)).await.unwrap(),
+        FreshnessDecision::ServeNow { .. }
+    ));
+    assert!(matches!(
+        engine.freshness(probe(&old, grant)).await.unwrap(),
+        FreshnessDecision::NeverServe {
+            reason: NeverServeReason::FenceArmed,
+            ..
+        }
+    ));
+    engine.prune_facet_branch(&key(&old), "main").await.unwrap();
+    assert_eq!(engine.health().await.unwrap().fenced_facets, 1);
+    assert_eq!(engine.facet_ref(&key(&old), "main").await.unwrap(), None);
+}
+
+#[test]
+fn grant_probes_shorter_prefixes_and_rejects_corrupt_mappings() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.work.join("public"), "a").unwrap();
+    let base = fixture.commit("root");
+    let old = periods(&[], &["public"]);
+    project_request(&fixture, base, old.clone(), ProjectionMode::Rebuild, None);
+    std::fs::write(fixture.work.join("one"), "b").unwrap();
+    let mut one = rule(&[], &["one", "public"]);
+    one.start_main = Some(fixture.commit("first grant"));
+    std::fs::write(fixture.work.join("two"), "c").unwrap();
+    let tip = fixture.commit("second grant");
+    let mut two = rule(&[], &["one", "public", "two"]);
+    two.start_main = Some(tip);
+    let new = with_rules(vec![old.rules[0].clone(), one, two]);
+    let delta = project_request(
+        &fixture,
+        tip,
+        new.clone(),
+        ProjectionMode::Incremental,
+        None,
+    );
+    assert!(!delta.rebuilt);
+    assert_eq!(delta.m2f.len(), 2);
+    assert_eq!(
+        delta.facet_tip,
+        project_request(&fixture, tip, new.clone(), ProjectionMode::Rebuild, None).facet_tip
+    );
+    // Neither the target nor a shorter prefix may supply a corrupt root.
+    for hash in [new.filter_hash, old.filter_hash] {
+        run(
+            fixture.facets.path(),
+            &[
+                "update-ref",
+                &gitfacet_engine::refs::m2f_ref(&hash),
+                &tip.to_hex(),
+            ],
+        );
+    }
+    assert!(project_request(&fixture, tip, new, ProjectionMode::Incremental, None).rebuilt);
+}
+
+#[tokio::test]
+async fn retroactive_revoke_and_retained_move_cannot_reuse_fenced_history() {
+    for retained in [false, true] {
+        let fixture = Fixture::new();
+        std::fs::write(fixture.work.join("public"), "visible").unwrap();
+        std::fs::write(fixture.work.join("secret"), "must disappear").unwrap();
+        let base = fixture.commit("before");
+        let old = periods(&[""], &[]);
+        let original = project_request(&fixture, base, old.clone(), ProjectionMode::Rebuild, None);
+        let cp = gitacl_core::Checkpoint {
+            last_upstream: base,
+            facet_tip: original.facet_tip,
+            periods_hash: old.filter_hash,
+            periods_blob_oid: gitfacet_engine::refs::ref_oid(
+                fixture.facets.path(),
+                &gitfacet_engine::refs::periods_ref(&old.filter_hash),
+            )
+            .unwrap()
+            .unwrap(),
+        };
+        let narrow = if retained {
+            run(&fixture.work, &["mv", "secret", "private"]);
+            let mut r = rule(&[""], &[]);
+            r.exclude_paths = vec!["secret".into(), "private".into()];
+            r.history_no_splice = true;
+            with_rules(vec![r])
+        } else {
+            std::fs::write(fixture.work.join(".permissions"), "revoke").unwrap();
+            periods(&[], &["public"])
+        };
+        let head = fixture.commit("narrow");
+        let engine = FacetEngine::new(EngineConfig {
+            cache_root: fixture.dir.path().to_owned(),
+            ..Default::default()
+        });
+        engine
+            .arm_branch_revocation_fence(&key(&old), "main", head)
+            .await
+            .unwrap();
+        let out = engine
+            .project_facet(ProjectRequest {
+                key: key(&narrow),
+                branch: "main".into(),
+                target_head: head,
+                periods: narrow.clone(),
+                mode: ProjectionMode::Incremental,
+                checkpoint: Some(cp),
+            })
+            .await
+            .unwrap();
+        assert!(out.rebuilt);
+        assert!(matches!(
+            engine.freshness(probe(&old, head)).await.unwrap(),
+            FreshnessDecision::NeverServe {
+                reason: NeverServeReason::FenceArmed,
+                ..
+            }
+        ));
+        let objects = Command::new("git")
+            .arg("-C")
+            .arg(fixture.facets.path())
+            .args(["rev-list", "--objects", &out.facet_tip.unwrap().to_hex()])
+            .output()
+            .unwrap();
+        assert!(objects.status.success());
+        let names = String::from_utf8(objects.stdout).unwrap();
+        assert!(names.contains("public"));
+        assert!(!names.contains("secret") && !names.contains("private"));
+        engine.prune_facet_branch(&key(&old), "main").await.unwrap();
+        assert_eq!(engine.health().await.unwrap().fenced_facets, 1);
+        assert!(matches!(
+            engine.freshness(probe(&narrow, head)).await.unwrap(),
+            FreshnessDecision::ServeNow { .. }
+        ));
+    }
+}
+
+#[test]
+fn passthrough_matches_general_filter_and_strips_signature_headers() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let fixture = Fixture::new();
+    std::fs::create_dir(fixture.work.join("nested")).unwrap();
+    std::fs::write(fixture.work.join("nested/file"), "unchanged").unwrap();
+    fixture.commit("root");
+    std::fs::write(fixture.work.join("another"), "new").unwrap();
+    let unsigned = fixture.commit("second");
+    let raw = Command::new("git")
+        .arg("-C")
+        .arg(&fixture.work)
+        .args(["cat-file", "commit", "HEAD"])
+        .output()
+        .unwrap();
+    let signed = String::from_utf8(raw.stdout).unwrap().replacen(
+        "\n\n",
+        "\ngpgsig synthetic\n second line\ngpgsig-sha256 synthetic\n\n",
+        1,
+    );
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(fixture.main.path())
+        .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(signed.as_bytes())
+        .unwrap();
+    let raw = child.wait_with_output().unwrap();
+    assert!(raw.status.success());
+    let tip = Oid::from_hex(String::from_utf8_lossy(&raw.stdout).trim()).unwrap();
+    let mut general = rule(&[""], &[]);
+    general.exclude_paths.push("absent".into());
+    let baseline = project_request(
+        &fixture,
+        tip,
+        with_rules(vec![general]),
+        ProjectionMode::Rebuild,
+        None,
+    );
+    let fast = project_request(
+        &fixture,
+        tip,
+        periods(&[""], &[]),
+        ProjectionMode::Rebuild,
+        None,
+    );
+    assert_eq!(fast.facet_tip, Some(unsigned));
+    assert_ne!(fast.facet_tip, Some(tip));
+    assert_eq!(fast.facet_tip, baseline.facet_tip);
+    assert_eq!(fast.m2f, baseline.m2f);
 }

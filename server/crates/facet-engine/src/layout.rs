@@ -230,7 +230,11 @@ impl MainRepository {
 pub struct FacetRepository {
     path: PathBuf,
     readers: Arc<AtomicUsize>,
-    pub writer_lock: Arc<Mutex<()>>,
+    pub writer_lock: Arc<tokio::sync::RwLock<()>>,
+    pub(crate) namespace_locks: [Arc<Mutex<()>>; 256],
+    pub(crate) cold_walk: crate::project::ColdWalk,
+    pub(crate) active_rules:
+        std::sync::Mutex<std::collections::HashMap<(gitacl_core::Sha256, gitacl_core::Oid), usize>>,
     pub(crate) eviction_lock: Arc<std::sync::Mutex<()>>,
 }
 impl std::fmt::Debug for FacetRepository {
@@ -267,7 +271,10 @@ impl FacetRepository {
         Ok(Self {
             path,
             readers: main.readers.clone(),
-            writer_lock: Arc::new(Mutex::new(())),
+            writer_lock: Default::default(),
+            namespace_locks: std::array::from_fn(|_| Default::default()),
+            active_rules: Default::default(),
+            cold_walk: Default::default(),
             eviction_lock: main.eviction_lock.clone(),
         })
     }
