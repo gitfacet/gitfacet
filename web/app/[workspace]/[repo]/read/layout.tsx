@@ -25,6 +25,17 @@ export default async function ManagedReaderLayout({
   if (ctx.kind === "switch") {
     return <ActivateWorkspace orgId={ctx.orgId} name={ctx.name} />;
   }
+  if (ctx.kind === "empty") {
+    return (
+      <main className="mx-auto mt-[15vh] max-w-xl space-y-3 p-8">
+        <Link href={managedRepoPath(ctx.workspace.slug, ctx.record.repoSlug ?? repoSlug)} className="inline-flex items-center gap-1 text-sm text-muted-foreground">
+          <ArrowLeft className="size-4" />
+          {managedRepoName(ctx.workspace.slug, ctx.record.repoSlug ?? repoSlug)}
+        </Link>
+        <h1 className="text-xl font-semibold">This repository is empty.</h1>
+      </main>
+    );
+  }
   if (ctx.kind !== "ok") {
     return (
       <main className="mx-auto mt-[15vh] max-w-xl space-y-3 p-8">

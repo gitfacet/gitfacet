@@ -79,6 +79,23 @@ test("reader core rejects the same subject from another issuer", async () => {
   assert.equal(result.kind === "ok" ? result.me : null, null);
 });
 
+test("reader core maps an empty facet repository to an empty state", async () => {
+  const result = await resolveReaderCore(
+    { sub: "user_r", emails: [] },
+    "acme",
+    "owner/repo",
+    {
+      workspace: { slug: "acme", name: "Acme" },
+      record: { id: "repo", workspaceId: "ws", installationId: 1, githubRepo: "owner/repo", githubRepoId: 1, defaultBranch: "main", private: true, enabled: true },
+    },
+    {
+      buildSource: async () => ({}),
+      loadRepo: async () => ({ emptyRepo: true, sha: "", model: { entries: [], perms: {}, org: { admins: [], groups: {} } } }),
+    },
+  );
+  assert.equal(result.kind, "empty");
+});
+
 test("reader page: a hidden path and a missing one get the same answer, whatever the extension", () => {
   const tree = visibleTree(model, "alice");
   for (const ext of ["md", "csv", "js", "png"]) {

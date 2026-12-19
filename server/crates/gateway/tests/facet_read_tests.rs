@@ -1,0 +1,876 @@
+//! End-to-end HTTP integration tests for the internal facet read API.
+//!
+//! Spins up a real in-process axum gateway, `FacetEngine`, and bare Git Smart HTTP upstream
+//! so every status, isolation invariant, and metadata contract is verified over real HTTP.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{header, Request, StatusCode};
+use axum::response::Response;
+use axum::routing::{get, post};
+use axum::Router;
+use base64::Engine as _;
+use gitacl_core::{
+    AclStore, AuthenticatedIdentity, FacetStore, IdentityProvider, Oid, ProtectedResourceMetadata,
+    RequestTarget, Resolution, TenantContext, TenantError, TenantResolver, UpstreamAccess, Verdict,
+};
+use gitacl_gateway::pktline;
+use gitacl_gateway::{http_client, router, App, Gateway, GatewayConfig, Telemetry};
+use gitfacet_engine::{periods_codec, sync::SyncOptions, EngineConfig, FacetEngine};
+use ring::{digest, hmac};
+use serde_json::{json, Value};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
+
+const SECRET: &str = "facet-test-secret-0123456789abcdef";
+
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "gitfacet-facet-read-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        Self(root)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SingleTenant;
+
+impl TenantResolver for SingleTenant {
+    fn name(&self) -> &'static str {
+        "facet-read-tests"
+    }
+
+    async fn resolve(
+        &self,
+        target: &RequestTarget<'_>,
+        _identity: &AuthenticatedIdentity,
+    ) -> Result<Resolution, TenantError> {
+        if target.repo_path.as_str() != "org/repo" {
+            return Err(TenantError::Unknown);
+        }
+        Ok(Resolution {
+            tenant: TenantContext {
+                id: "default".into(),
+                repo: "org/repo".into(),
+                branch: "main".into(),
+            },
+            upstream: UpstreamAccess::default(),
+        })
+    }
+
+    async fn upstream_denied(&self, _tenant: &TenantContext) {}
+
+    async fn probe(&self) -> Result<Option<Resolution>, TenantError> {
+        Ok(None)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TestIdentity;
+
+impl IdentityProvider for TestIdentity {
+    fn name(&self) -> &'static str {
+        "facet-read-tests"
+    }
+
+    async fn identify(&self, person: &str, _secret: &str) -> Verdict {
+        Verdict::Person(AuthenticatedIdentity {
+            person: person.to_owned(),
+            external_subject: person.to_owned(),
+            issuer: None,
+            email: None,
+            machine: false,
+            secret_id: None,
+        })
+    }
+
+    async fn is_ready(&self) -> bool {
+        true
+    }
+
+    fn discovery(&self, _origin: &str) -> Option<ProtectedResourceMetadata> {
+        None
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("HOME", dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn commit_files(dir: &Path, files: &[(&str, &str)], message: &str) -> String {
+    for (rel, content) in files {
+        let full = dir.join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&full, content).unwrap();
+        git(dir, &["add", "--", rel]);
+    }
+    git(
+        dir,
+        &[
+            "-c",
+            "user.name=Test User",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            message,
+        ],
+    );
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+async fn start_upstream_http(bare_repo: PathBuf) -> SocketAddr {
+    async fn info_refs(State(repo): State<PathBuf>, req: Request<Body>) -> Response<Body> {
+        let service = req
+            .uri()
+            .query()
+            .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("service=")))
+            .unwrap_or("");
+        let subcmd = match service {
+            "git-upload-pack" => "upload-pack",
+            "git-receive-pack" => "receive-pack",
+            _ => return Response::builder().status(404).body(Body::empty()).unwrap(),
+        };
+        let out = tokio::process::Command::new("git")
+            .args([
+                "-c",
+                "http.receivepack=true",
+                "-c",
+                "uploadpack.allowFilter=true",
+                subcmd,
+                "--stateless-rpc",
+                "--advertise-refs",
+            ])
+            .arg(&repo)
+            .output()
+            .await
+            .unwrap();
+        assert!(out.status.success());
+        let mut body = Vec::new();
+        pktline::push_data(&mut body, format!("# service={service}\n").as_bytes());
+        pktline::push_flush(&mut body);
+        body.extend_from_slice(&out.stdout);
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(
+                header::CONTENT_TYPE,
+                format!("application/x-{service}-advertisement"),
+            )
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    async fn rpc_post(
+        State(repo): State<PathBuf>,
+        service: &'static str,
+        subcmd: &'static str,
+        req: Request<Body>,
+    ) -> Response<Body> {
+        let (parts, body) = req.into_parts();
+        let encoding = parts
+            .headers
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let raw = axum::body::to_bytes(body, 64 << 20).await.unwrap();
+        let plain = pktline::decode_body(&raw, encoding.as_deref(), 64 << 20).unwrap();
+        let mut child = tokio::process::Command::new("git")
+            .args([
+                "-c",
+                "http.receivepack=true",
+                "-c",
+                "uploadpack.allowFilter=true",
+                subcmd,
+                "--stateless-rpc",
+            ])
+            .arg(&repo)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&plain).await;
+        });
+        let out = child.wait_with_output().await.unwrap();
+        assert!(out.status.success());
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(
+                header::CONTENT_TYPE,
+                format!("application/x-{service}-result"),
+            )
+            .body(Body::from(out.stdout))
+            .unwrap()
+    }
+
+    let app = Router::new()
+        .route("/org/repo.git/info/refs", get(info_refs))
+        .route(
+            "/org/repo.git/git-upload-pack",
+            post(|s, req| rpc_post(s, "git-upload-pack", "upload-pack", req)),
+        )
+        .route(
+            "/org/repo.git/git-receive-pack",
+            post(|s, req| rpc_post(s, "git-receive-pack", "receive-pack", req)),
+        )
+        .with_state(bare_repo);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
+struct Fixture {
+    address: SocketAddr,
+    app: Arc<
+        App<
+            SingleTenant,
+            TestIdentity,
+            gitfacet_engine::policy_store::NativePolicyStore,
+            FacetEngine,
+        >,
+    >,
+    facets: FacetEngine,
+    head: String,
+    _root: TempDir,
+}
+
+async fn start_fixture(empty: bool) -> Fixture {
+    let root = TempDir::new(if empty { "empty" } else { "full" });
+    let bare = root.path().join("upstream.git");
+    let head = if empty {
+        git(
+            root.path(),
+            &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()],
+        );
+        String::new()
+    } else {
+        let seed = root.path().join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        git(
+            root.path(),
+            &["init", "-q", "-b", "main", seed.to_str().unwrap()],
+        );
+        let head = commit_files(
+            &seed,
+            &[
+                (
+                    ".org/identities.yaml",
+                    "version: 3\nidentities:\n  alice:\n    type: user\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    sub: user_bob\n    email: bob@example.test\n  carol:\n    type: user\n    sub: user_carol\n    email: carol@example.test\n  dave:\n    type: user\n    sub: user_dave\n    email: dave@example.test\n  eve:\n    type: user\n    sub: user_eve\n    email: eve@example.test\n",
+                ),
+                (
+                    ".org/groups/eng.yaml",
+                    "version: 2\nmembers:\n  - bob\n  - dave\n",
+                ),
+                (
+                    ".org/groups/ops.yaml",
+                    "version: 2\nmembers:\n  - alice\n",
+                ),
+                (
+                    ".permissions",
+                    "version: 2\ngrants:\n  alice: admin\n  carol: read\n",
+                ),
+                (
+                    "eng/.permissions",
+                    "version: 2\ninherit: false\ngrants:\n  alice: admin\n  dave: admin\n  \"@eng\": read\n",
+                ),
+                (
+                    "secret/.permissions",
+                    "version: 2\ninherit: false\ngrants:\n  alice: admin\n",
+                ),
+                ("README.md", "# Root README\n"),
+                ("eng/doc.md", "# Engineering Doc\n"),
+                ("secret/flag.txt", "top secret payload\n"),
+            ],
+            "seed facet read matrix",
+        );
+        git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                seed.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+        head
+    };
+
+    let upstream_addr = start_upstream_http(bare).await;
+    let mut vars = BTreeMap::new();
+    vars.insert(
+        "GITACL_STATE_DIR",
+        root.path().join("state").to_string_lossy().into_owned(),
+    );
+    vars.insert(
+        "GITACL_CACHE_DIR",
+        root.path().join("cache").to_string_lossy().into_owned(),
+    );
+    vars.insert("GITACL_UPSTREAM_URL", format!("http://{upstream_addr}"));
+    vars.insert("GITACL_LISTEN", "127.0.0.1:0".to_string());
+    vars.insert("GITACL_PUSHES_PER_MINUTE", "1000".to_string());
+    let cfg = GatewayConfig::from_lookup(|name| vars.get(name).cloned()).unwrap();
+    cfg.prepare_state_dir().unwrap();
+
+    let facets = FacetEngine::new(EngineConfig {
+        cache_root: cfg.cache_dir.clone(),
+        ..Default::default()
+    });
+    let policy_store = facets
+        .policy_store(Some(cfg.upstream_url.clone()), SyncOptions::default())
+        .with_max_branches(cfg.max_branches);
+    let policy = AclStore::with_source(policy_store);
+    let app = Arc::new(App::new(Gateway {
+        cfg: cfg.clone(),
+        tenants: SingleTenant,
+        identity: TestIdentity,
+        policy,
+        facets: facets.clone(),
+        http: http_client(&cfg).unwrap(),
+        telemetry: Telemetry::disabled(),
+        internal_api_secret: Some(gitacl_core::Secret::new(SECRET)),
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app_serving = app.clone();
+    tokio::spawn(async move { axum::serve(listener, router(app_serving)).await.unwrap() });
+    Fixture {
+        address,
+        app,
+        facets,
+        head,
+        _root: root,
+    }
+}
+
+fn sign(path: &str, body: &str, timestamp: i64, nonce: &str, secret: &str) -> String {
+    let hash = digest::digest(&digest::SHA256, body.as_bytes());
+    let hex_hash = hash
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let canonical = format!("POST\n{path}\n{timestamp}\n{nonce}\n{hex_hash}");
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    let tag = hmac::sign(&key, canonical.as_bytes());
+    format!(
+        "sha256={}",
+        tag.as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    )
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+async fn post_signed(
+    address: SocketAddr,
+    path: &str,
+    payload: Value,
+    nonce: &str,
+) -> (StatusCode, Value) {
+    let body = payload.to_string();
+    let timestamp = now_secs();
+    let signature = sign(path, &body, timestamp, nonce, SECRET);
+    let resp = reqwest::Client::new()
+        .post(format!("http://{address}{path}"))
+        .header("content-type", "application/json")
+        .header("x-gitfacet-timestamp", timestamp.to_string())
+        .header("x-gitfacet-nonce", nonce)
+        .header("x-gitfacet-signature", signature)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    let value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+    (status, value)
+}
+
+fn caller(name: &str) -> Value {
+    json!({ "sub": format!("user_{name}"), "emails": [format!("{name}@example.test")] })
+}
+
+fn has_entry(tree: &Value, path: &str) -> bool {
+    tree["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["path"] == path)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hmac_barrier_rejects_missing_invalid_stale_and_replayed_requests() {
+    let fixture = start_fixture(true).await;
+    let body =
+        json!({ "repo_path": "org/repo", "branch": "main", "caller": caller("alice") }).to_string();
+    let now = now_secs();
+    let client = reqwest::Client::new();
+    let url = format!("http://{}/internal/facet/tree", fixture.address);
+
+    // 1. Missing signature -> 401
+    let res = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .header("x-gitfacet-timestamp", now.to_string())
+        .header("x-gitfacet-nonce", "missing-sig-0001")
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Invalid signature -> 401
+    let res = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .header("x-gitfacet-timestamp", now.to_string())
+        .header("x-gitfacet-nonce", "invalid-sig-0001")
+        .header(
+            "x-gitfacet-signature",
+            format!("sha256={}", "00".repeat(32)),
+        )
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Stale timestamp (>60 s) -> 401
+    let stale_sig = sign(
+        "/internal/facet/tree",
+        &body,
+        now - 61,
+        "stale-ts-000001",
+        SECRET,
+    );
+    let res = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .header("x-gitfacet-timestamp", (now - 61).to_string())
+        .header("x-gitfacet-nonce", "stale-ts-000001")
+        .header("x-gitfacet-signature", stale_sig)
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // 4. Replayed nonce -> 409
+    let nonce = "replay-nonce-001";
+    let sig = sign("/internal/facet/tree", &body, now, nonce, SECRET);
+    let first = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .header("x-gitfacet-timestamp", now.to_string())
+        .header("x-gitfacet-nonce", nonce)
+        .header("x-gitfacet-signature", sig.clone())
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        first.status(),
+        StatusCode::OK,
+        "{}",
+        first.text().await.unwrap()
+    );
+    let second = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .header("x-gitfacet-timestamp", now.to_string())
+        .header("x-gitfacet-nonce", nonce)
+        .header("x-gitfacet-signature", sig)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn all_personas_statuses_batches_and_revocation_fence_over_http() {
+    let fixture = start_fixture(false).await;
+    let addr = fixture.address;
+
+    // 2. Subfolder-only user (bob): ONLY eng/**, caller_groups == ["eng"], zero .org/ or secret/
+    let (status, bob_tree) = post_signed(
+        addr,
+        "/internal/facet/tree",
+        json!({ "repo_path": "org/repo", "branch": "main", "caller": caller("bob") }),
+        "bob-tree-0000001",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "bob_tree={bob_tree}");
+    assert_eq!(bob_tree["status"], "ok");
+    assert_eq!(bob_tree["me"], "bob");
+    assert_eq!(bob_tree["is_repo_admin"], false);
+    assert_eq!(bob_tree["caller_groups"], json!(["eng"]));
+    assert!(bob_tree["directory_summary"].is_null());
+    assert!(has_entry(&bob_tree, "eng/doc.md"));
+    assert!(!has_entry(&bob_tree, "README.md"));
+    assert!(!has_entry(&bob_tree, "secret/flag.txt"));
+    assert!(!has_entry(&bob_tree, ".org/identities.yaml"));
+    assert!(!has_entry(&bob_tree, ".org/groups/eng.yaml"));
+    assert!(bob_tree.get("upstream_head").is_none());
+
+    let (status, bob_ok) = post_signed(
+        addr,
+        "/internal/facet/blob",
+        json!({ "repo_path": "org/repo", "branch": "main", "caller": caller("bob"), "path": "eng/doc.md" }),
+        "bob-blob-ok-0001",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(bob_ok["content_base64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(String::from_utf8(decoded).unwrap(), "# Engineering Doc\n");
+
+    let mut hidden_bodies = Vec::new();
+    for (i, path) in [
+        "secret/flag.txt",
+        ".org/identities.yaml",
+        ".org/groups/eng.yaml",
+        "missing.md",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (st, body) = post_signed(
+            addr,
+            "/internal/facet/blob",
+            json!({ "repo_path": "org/repo", "branch": "main", "caller": caller("bob"), "path": path }),
+            &format!("bob-hide-{i:0>7}"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "path {path}");
+        hidden_bodies.push(body);
+    }
+    for body in &hidden_bodies[1..] {
+        assert_eq!(body, &hidden_bodies[0]);
+    }
+
+    // 3. Root non-admin reader (carol): ADR-001 .org/ readable, secret/ closed and 404
+    let (status, carol_tree) = post_signed(
+        addr,
+        "/internal/facet/tree",
+        json!({ "repo_path": "org/repo", "branch": "main", "caller": caller("carol") }),
+        "carol-tree-00001",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(carol_tree["status"], "ok");
+    assert_eq!(carol_tree["me"], "carol");
+    assert_eq!(carol_tree["is_repo_admin"], false);
+    assert!(has_entry(&carol_tree, "README.md"));
+    assert!(has_entry(&carol_tree, ".org/identities.yaml"));
+    assert!(has_entry(&carol_tree, ".org/groups/eng.yaml"));
+    assert!(!has_entry(&carol_tree, "secret/flag.txt"));
+
+    for (i, path) in [".org/identities.yaml", ".org/groups/eng.yaml"]
+        .into_iter()
+        .enumerate()
+    {
+        let (st, _) = post_signed(
+            addr,
+            "/internal/facet/blob",
+            json!({ "repo_path": "org/repo", "branch": "main", "caller": caller("carol"), "path": path }),
+            &format!("carol-org-{i:0>6}"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "ADR-001 root reader must read {path}");
+    }
+    let (st, _) = post_signed(
+        addr,
+        "/internal/facet/blob",
+        json!({ "repo_path": "org/repo", "branch": "main", "caller": caller("carol"), "path": "secret/flag.txt" }),
+        "carol-sec-000001",
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 4. Repo admin (alice): full tree, policy_files, directory_summary (no group_members), no upstream_head
+    let (status, alice_tree) = post_signed(
+        addr,
+        "/internal/facet/tree",
+        json!({ "repo_path": "org/repo", "branch": "main", "caller": caller("alice") }),
+        "alice-tree-00001",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(alice_tree["status"], "ok");
+    assert_eq!(alice_tree["is_repo_admin"], true);
+    assert!(has_entry(&alice_tree, "secret/flag.txt"));
+    assert!(alice_tree["policy_files"][".org/groups/eng.yaml"].is_string());
+    assert!(alice_tree["policy_files"][".org/groups/ops.yaml"].is_string());
+    assert!(alice_tree["directory_summary"]
+        .get("group_members")
+        .is_none());
+    assert_eq!(
+        alice_tree["directory_summary"]["hidden_parent_dirs"],
+        json!([])
+    );
+    assert!(!alice_tree.to_string().contains("upstream_head"));
+
+    // 5. Folder admin (dave): eng/** only, directory_summary.hidden_parent_dirs == ["eng"], no group_members, no .org/ or secret/
+    let (status, dave_tree) = post_signed(
+        addr,
+        "/internal/facet/tree",
+        json!({ "repo_path": "org/repo", "branch": "main", "caller": caller("dave") }),
+        "dave-tree-000001",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(dave_tree["status"], "ok");
+    assert_eq!(dave_tree["is_repo_admin"], false);
+    assert!(has_entry(&dave_tree, "eng/doc.md"));
+    assert!(!has_entry(&dave_tree, "secret/flag.txt"));
+    assert!(!has_entry(&dave_tree, ".org/identities.yaml"));
+    assert!(dave_tree["policy_files"].get(".permissions").is_none());
+    assert!(!dave_tree["policy_files"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .any(|k| k.starts_with(".org/")));
+    assert!(dave_tree["directory_summary"]
+        .get("group_members")
+        .is_none());
+    assert_eq!(dave_tree["caller_groups"], json!(["eng"]));
+    assert_eq!(
+        dave_tree["directory_summary"]["hidden_parent_dirs"],
+        json!(["eng"])
+    );
+    for (i, path) in [
+        ".org/identities.yaml",
+        ".org/groups/ops.yaml",
+        "secret/flag.txt",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (st, _) = post_signed(
+            addr,
+            "/internal/facet/blob",
+            json!({ "repo_path": "org/repo", "branch": "main", "caller": caller("dave"), "path": path }),
+            &format!("dave-hide-{i:0>6}"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{path}");
+    }
+
+    // 6. Batch /internal/facet/blobs with snake_case repo_path
+    let (status, batch) = post_signed(
+        addr,
+        "/internal/facet/blobs",
+        json!({
+            "repo_path": "org/repo",
+            "branch": "main",
+            "caller": caller("bob"),
+            "paths": ["eng/doc.md", "secret/flag.txt", "missing.md"]
+        }),
+        "bob-batch-000001",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(batch["blobs"]["eng/doc.md"].is_object());
+    assert!(batch["blobs"]["secret/flag.txt"].is_null());
+    assert!(batch["blobs"]["missing.md"].is_null());
+
+    let (bad_batch_status, _) = post_signed(
+        addr,
+        "/internal/facet/blobs",
+        json!({
+            "repo_path": "org/repo",
+            "branch": "main",
+            "caller": caller("bob"),
+            "paths": ["eng//doc.md"]
+        }),
+        "bob-batch-bad-01",
+    )
+    .await;
+    assert_eq!(bad_batch_status, StatusCode::BAD_REQUEST);
+
+    // 7. Path traversal rejected on single blob
+    for (i, path) in ["../secret.md", "./README.md", "eng//doc.md", ""]
+        .into_iter()
+        .enumerate()
+    {
+        let (st, _) = post_signed(
+            addr,
+            "/internal/facet/blob",
+            json!({ "repo_path": "org/repo", "branch": "main", "caller": caller("alice"), "path": path }),
+            &format!("traversal-{i:0>6}"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{path}");
+    }
+
+    // 8. Unlisted caller (mallory) -> status "unlisted"
+    let (status, mallory_tree) = post_signed(
+        addr,
+        "/internal/facet/tree",
+        json!({ "repo_path": "org/repo", "branch": "main", "caller": caller("mallory") }),
+        "mallory-tree-001",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(mallory_tree["status"], "unlisted");
+    assert!(mallory_tree["me"].is_null());
+    assert!(mallory_tree["entries"].as_array().unwrap().is_empty());
+    let (st, _) = post_signed(
+        addr,
+        "/internal/facet/blob",
+        json!({ "repo_path": "org/repo", "branch": "main", "caller": caller("mallory"), "path": "eng/doc.md" }),
+        "mallory-blob-001",
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 9. Listed caller with zero grants (eve) -> status "empty"
+    let (status, eve_tree) = post_signed(
+        addr,
+        "/internal/facet/tree",
+        json!({ "repo_path": "org/repo", "branch": "main", "caller": caller("eve") }),
+        "eve-tree-0000001",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(eve_tree["status"], "empty");
+    assert_eq!(eve_tree["me"], "eve");
+    assert!(eve_tree["entries"].as_array().unwrap().is_empty());
+    let (st, _) = post_signed(
+        addr,
+        "/internal/facet/blob",
+        json!({ "repo_path": "org/repo", "branch": "main", "caller": caller("eve"), "path": "eng/doc.md" }),
+        "eve-blob-0000001",
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 11. Armed revocation fence on bob's facet fails closed on both tree and blob
+    let session = gitacl_core::RepoSession::native(
+        TenantContext {
+            id: "default".into(),
+            repo: "org/repo".into(),
+            branch: "main".into(),
+        },
+        UpstreamAccess::default(),
+        String::new(),
+    );
+    let view = fixture
+        .app
+        .gw
+        .policy
+        .view_native_at(&session, &fixture.head, "bob")
+        .await
+        .unwrap()
+        .expect("bob view");
+    let periods = periods_codec::from_native_view(&view, |c| Oid::from_hex(c).ok());
+    let facet_key = gitacl_core::FacetKey {
+        repo: session.cache_key(),
+        filter_hash: periods.filter_hash,
+    };
+    fixture
+        .facets
+        .arm_revocation_fence(&facet_key)
+        .await
+        .unwrap();
+
+    let (fenced_tree_status, _) = post_signed(
+        addr,
+        "/internal/facet/tree",
+        json!({ "repo_path": "org/repo", "branch": "main", "caller": caller("bob") }),
+        "bob-fenced-tree1",
+    )
+    .await;
+    assert_ne!(fenced_tree_status, StatusCode::OK);
+
+    let (fenced_blob_status, _) = post_signed(
+        addr,
+        "/internal/facet/blob",
+        json!({ "repo_path": "org/repo", "branch": "main", "caller": caller("bob"), "path": "eng/doc.md" }),
+        "bob-fenced-blob1",
+    )
+    .await;
+    assert_ne!(fenced_blob_status, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_upstream_repo_returns_empty_repo_status_and_404_blob() {
+    let fixture = start_fixture(true).await;
+    let (status, tree) = post_signed(
+        fixture.address,
+        "/internal/facet/tree",
+        json!({ "repo_path": "org/repo", "branch": "main", "caller": caller("alice") }),
+        "empty-repo-tree1",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "empty_tree={tree}");
+    assert_eq!(tree["status"], "empty_repo");
+    assert!(tree["me"].is_null());
+    assert!(tree["entries"].as_array().unwrap().is_empty());
+
+    let (blob_status, _) = post_signed(
+        fixture.address,
+        "/internal/facet/blob",
+        json!({ "repo_path": "org/repo", "branch": "main", "caller": caller("alice"), "path": "README.md" }),
+        "empty-repo-blob1",
+    )
+    .await;
+    assert_eq!(blob_status, StatusCode::NOT_FOUND);
+}

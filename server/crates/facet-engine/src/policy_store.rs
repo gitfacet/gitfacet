@@ -220,6 +220,12 @@ impl NativePolicyStore {
         let branch = s.tenant.default_branch();
         let heads = self.remote_heads(s).await?;
         let local = self.local_heads(s)?;
+        if heads.is_empty() {
+            if local.contains_key(branch) {
+                let _ = self.run(s, &["update-ref", "-d", &format!("refs/heads/{branch}")]);
+            }
+            return Ok(main);
+        }
         let needs_fetch = local.len() != heads.len()
             || heads
                 .iter()

@@ -3,7 +3,7 @@ import { notFound, redirect } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
 import { ReaderSidebar } from "@/components/reader/reader-sidebar";
 import { ActivateWorkspace } from "@/components/workspace/activate-workspace";
-import { isEmptyRecord, myReadableRepos, readerContext } from "@/lib/server/reader";
+import { myReadableRepos, readerContext } from "@/lib/server/reader";
 import { currentSession } from "@/lib/server/session";
 import { store } from "@/lib/server/store";
 import { readerPath, replicaPath, repoPublicId, repoReaderPath, workspaceIntegrationsPath, workspacePath } from "@/lib/workspace-paths";
@@ -23,7 +23,7 @@ export default async function ReaderLayout({
   if (ctx.kind === "none") notFound();
   if (ctx.kind === "switch") return <ActivateWorkspace orgId={ctx.orgId} name={ctx.name} />;
   // Nothing to read in an empty repository: the permissions page says so, and lets an admin set it up.
-  if (ctx.kind === "error" && (await isEmptyRecord(ctx.record))) redirect(replicaPath(ctx.workspace.slug, ctx.record.githubRepo));
+  if (ctx.kind === "empty") redirect(replicaPath(ctx.workspace.slug, ctx.record.githubRepo));
   if (ctx.kind !== "ok") {
     return (
       <main className="mx-auto mt-[15vh] max-w-xl space-y-3 p-8">

@@ -84,7 +84,7 @@ export default async function ManagedReaderPage({
   const me = ctx.me ?? "";
   const name = ctx.record.repoSlug ?? repoSlug;
   const link = (target: string, hash = "") => `${managedReaderPath(ctx.workspace.slug, name, target)}${hash}`;
-  const node = pageNode(ctx.tree, ctx.model, me, path);
+  const node = pageNode(ctx.tree, ctx.model, me, path, ctx.facetRoles);
   if (!node) {
     return (
       <Page crumbs={crumbs(path, name, link)}>
@@ -100,9 +100,9 @@ export default async function ManagedReaderPage({
     );
   }
 
-  const access = folderAccess(ctx.model, me, path, node.type);
+  const access = folderAccess(ctx.model, me, path, node.type, ctx.facetRoles, ctx.hiddenParentDirs);
   // Repository admins of this head change groups; the server checks it again on every change.
-  const groupAdmin = !!ctx.me && ctx.model.org.admins.includes(ctx.me);
+  const groupAdmin = !!ctx.me && (ctx.isRepoAdmin ?? ctx.model.org.admins.includes(ctx.me));
   const groupFile = node.type === "file" ? GROUP_RE.exec(path)?.[1] : undefined;
   if (node.type === "dir" && path === GROUPS_DIR) {
     return (
@@ -113,7 +113,7 @@ export default async function ManagedReaderPage({
   }
   const docNode: ReaderNode | null = node.type === "file" ? node : readmeOf(node);
   let doc: Doc | null = null;
-  if (docNode && canReadFile(ctx.model, me, docNode.path)) {
+  if (docNode && canReadFile(ctx.model, me, docNode.path, ctx.facetRoles)) {
     try {
       const result = await readFile(ctx.source, ctx.sha, docNode.path);
       if (looksBinary(result.text)) {

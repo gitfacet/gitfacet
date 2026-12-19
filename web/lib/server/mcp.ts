@@ -1,10 +1,10 @@
 import "server-only";
 import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
 import { authenticateMcpRequest, createServerMcpCaller, type McpTokenBackend } from "@/lib/mcp";
-import { rawBlobText, rawText } from "@/lib/github";
+import { fetchFacetBlob } from "@/lib/gateway-facet";
 import { auth, issuerUrl } from "./auth";
 import { query } from "./db";
-import { readerContextCore } from "./reader";
+import { readerContextCore, type FacetSource } from "./reader";
 import { store } from "./store";
 import { workspaceMembership } from "./workspace";
 
@@ -36,9 +36,11 @@ export async function authenticateMcp(request: Request, workspaceSlug: string) {
   });
 }
 
-export const callTool = createServerMcpCaller({
+export const callTool = createServerMcpCaller<FacetSource>({
   listWorkspaceRepos: (workspaceId) => store.listWorkspaceRepos(workspaceId),
   loadReaderContext: readerContextCore,
-  rawBlobText,
-  rawText,
+  readBlob: async (source, path) => {
+    const blob = await fetchFacetBlob({ ...source, path });
+    return Buffer.from(blob.content_base64, "base64").toString("utf8");
+  },
 });

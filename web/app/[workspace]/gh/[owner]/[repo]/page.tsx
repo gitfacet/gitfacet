@@ -10,11 +10,9 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { repoConnectPlan } from "@/lib/commands";
-import { isEmptyRepo, loadRepo, type RepoSource } from "@/lib/github";
 import { isValidRepo } from "@/lib/repo-token";
 import { appUrl } from "@/lib/server/auth";
-import { gatewayUrl, githubApiUrl, githubWebUrl } from "@/lib/server/env";
-import { readTokenForRepo } from "@/lib/server/github-token";
+import { gatewayUrl, githubWebUrl } from "@/lib/server/env";
 import { findOrgRepo } from "@/lib/server/repo-access";
 import { workspaceAccess } from "@/lib/server/workspace";
 import {
@@ -25,8 +23,8 @@ import {
 } from "@/lib/workspace-paths";
 import { ActivateWorkspace } from "@/components/workspace/activate-workspace";
 import Explorer from "@/app/explorer";
-import { directoryName } from "@/lib/acl";
 import { currentIdentity, currentSession } from "@/lib/server/session";
+import { readerContextCore } from "@/lib/server/reader";
 import { AddYourself } from "@/components/onboarding/add-yourself";
 import { flashFrom } from "@/components/dashboard/dashboard-view";
 
@@ -82,32 +80,24 @@ export default async function ReplicaPage({
       </p>
     );
   } else {
-    const [o, n] = record.githubRepo.split("/");
     const admin = (await currentSession())?.orgRole === "org:admin";
-    let src: RepoSource | null = null;
     try {
-      src = {
-        apiUrl: githubApiUrl(),
-        owner: o,
-        name: n,
-        branch: record.defaultBranch,
-        token: await readTokenForRepo(record),
-      };
-      const [data, identity] = await Promise.all([
-        loadRepo(src),
-        currentIdentity(),
-      ]);
-      const me = identity
-        ? directoryName(data.model.org, identity.sub, identity.emails, identity.iss)
-        : null;
-      offerSetup = !me && admin;
-      explorer = (
+      const identity = await currentIdentity();
+      const ctx = identity ? await readerContextCore(identity, workspace.slug, fullName, { workspace, record }) : { kind: "none" as const };
+      if (ctx.kind === "empty") {
+        offerSetup = admin;
+        explorer = <p className="text-sm text-muted-foreground">This repository is empty.</p>;
+      } else if (ctx.kind !== "ok") {
+        throw new Error("facet unavailable");
+      } else {
+        offerSetup = !ctx.me && admin;
+        explorer = (
         <Explorer
-          model={data.model}
-          sha={data.sha}
+          model={ctx.model}
+          sha={ctx.sha}
           repo={{
-            owner: o,
-            name: n,
+            owner,
+            name: repo,
             url: `${githubWebUrl()}/${record.githubRepo}`,
             readerBase: readerPath(workspace.slug, record.githubRepo),
             permissionsUrl: `/api/org/repos/${record.id}/permissions`,
@@ -115,26 +105,13 @@ export default async function ReplicaPage({
           initialPath={sp.path ?? ""}
           initialAs={sp.as ?? ""}
           initialView={sp.view ?? ""}
-          currentUser={me ?? ""}
+          currentUser={ctx.me ?? ""}
         />
-      );
-    } catch (err) {
-      if (src && (await isEmptyRepo(src))) {
-        offerSetup = admin;
-        explorer = (
-          <p className="mx-auto max-w-4xl px-4 text-sm text-muted-foreground sm:px-6">
-            This repository is empty: nobody is set up in it yet.
-          </p>
-        );
-      } else {
-        console.error("explorer:", (err as Error).message);
-        explorer = (
-          <p className="text-sm text-muted-foreground">
-            This repository&apos;s permissions couldn&apos;t be read from
-            GitHub. Try again in a moment.
-          </p>
         );
       }
+    } catch (err) {
+      console.error("explorer:", (err as Error).message);
+      explorer = <p className="text-sm text-muted-foreground">This repository&apos;s contents are temporarily unavailable. Try again in a moment.</p>;
     }
   }
 

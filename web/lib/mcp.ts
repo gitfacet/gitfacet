@@ -26,7 +26,7 @@ export type McpWorkspace = Pick<WorkspaceRow, "id" | "slug" | "name"> & { orgId?
 export type McpSource = { owner: string; name: string; branch: string; token?: string };
 export type LoadedRepo = {
   record: RepoRecord;
-  source: McpSource;
+  source: unknown;
   sha: string;
   model: RepoModel;
   me: string | null;
@@ -522,16 +522,17 @@ export function createToolCaller(deps: McpDeps) {
   };
 }
 
-export function createServerMcpCaller<S extends McpSource = McpSource>(deps: {
+export function createServerMcpCaller<S = McpSource>(deps: {
   listWorkspaceRepos: (workspaceId: string) => Promise<RepoRecord[]>;
   loadReaderContext: (
-    identity: { sub: string; emails: string[] },
+    identity: { sub: string; emails: string[]; iss?: string },
     slug: string,
     repoFullName: string,
     verified: { workspace: { slug: string; name: string }; record: RepoRecord },
   ) => Promise<ReaderCoreContext<S>>;
-  rawBlobText: (source: S, sha: string) => Promise<string>;
-  rawText: (source: S, sha: string, path: string) => Promise<string>;
+  readBlob?: (source: S, path: string) => Promise<string>;
+  rawBlobText?: (source: S, sha: string) => Promise<string>;
+  rawText?: (source: S, sha: string, path: string) => Promise<string>;
   cacheSize?: number;
   now?: () => string;
   log?: (line: LogLine) => void;
@@ -541,23 +542,30 @@ export function createServerMcpCaller<S extends McpSource = McpSource>(deps: {
     listRepos: (workspace) => deps.listWorkspaceRepos(workspace.id),
     async loadRepo(record, identity, workspace) {
       const res = await deps.loadReaderContext(
-        { sub: identity.userId, emails: identity.emails },
+        { sub: identity.userId, emails: identity.emails, iss: issuer() },
         workspace.slug,
         repoPublicId(workspace.slug, record).toLowerCase(),
         { workspace: { slug: workspace.slug, name: workspace.name }, record },
       );
       if (res.kind !== "ok") throw new Error(`repo ${res.kind}`);
+      const visibility = res.facetRoles
+        ? new Map(Object.entries(res.facetRoles).map(([path, role]) => [path, { role: role as "read" | "write" | "admin", vis: "full" as const }]))
+        : visibilityMap(res.model, res.me ?? "");
       return {
         record: res.record,
         source: res.source,
         sha: res.sha,
         model: res.model,
         me: res.me,
-        visibility: visibilityMap(res.model, res.me ?? ""),
+        visibility,
       } satisfies LoadedRepo;
     },
-    readFile: async (ctx, entry) =>
-      entry.sha ? blobCache.get(entry.sha, () => deps.rawBlobText(ctx.source as S, entry.sha!)) : deps.rawText(ctx.source as S, ctx.sha, entry.path),
+    readFile: async (ctx, entry) => {
+      if (deps.readBlob) return blobCache.get(entry.sha ?? `${ctx.sha}:${entry.path}`, () => deps.readBlob!(ctx.source as S, entry.path));
+      if (entry.sha && deps.rawBlobText) return blobCache.get(entry.sha, () => deps.rawBlobText!(ctx.source as S, entry.sha!));
+      if (deps.rawText) return deps.rawText(ctx.source as S, ctx.sha, entry.path);
+      throw new Error("facet blob reader is not configured");
+    },
     now: deps.now,
     log: deps.log,
   });

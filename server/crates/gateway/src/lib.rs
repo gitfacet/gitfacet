@@ -1,6 +1,7 @@
 //! `gitacl_gateway`: Git Smart HTTP gateway backed by native materialized facets.
 
 pub mod config;
+pub mod facet_read;
 pub mod limits;
 pub mod pktline;
 pub mod proxy;
@@ -26,6 +27,10 @@ pub use gitacl_core::log_id;
 pub use limits::LimitsConfig;
 pub use proxy::App;
 pub use telemetry::Telemetry;
+
+pub(crate) const INTERNAL_FACET_TREE_MAX: usize = 2 * 1024 * 1024;
+pub(crate) const INTERNAL_FACET_BLOB_MAX: usize = 2 * 1024 * 1024;
+pub(crate) const INTERNAL_FACET_BLOBS_MAX: usize = 8 * 1024 * 1024;
 
 /// Assembled modules and shared configuration.
 pub struct Gateway<T, I, P, F> {
@@ -71,6 +76,30 @@ where
             axum::routing::post(
                 |State(app): State<Arc<App<T, I, P, F>>>, req: Request<Body>| async move {
                     app.internal_purge(req).await
+                },
+            ),
+        )
+        .route(
+            "/internal/facet/tree",
+            axum::routing::post(
+                |State(app): State<Arc<App<T, I, P, F>>>, req: Request<Body>| async move {
+                    app.internal_facet_tree(req).await
+                },
+            ),
+        )
+        .route(
+            "/internal/facet/blob",
+            axum::routing::post(
+                |State(app): State<Arc<App<T, I, P, F>>>, req: Request<Body>| async move {
+                    app.internal_facet_blob(req).await
+                },
+            ),
+        )
+        .route(
+            "/internal/facet/blobs",
+            axum::routing::post(
+                |State(app): State<Arc<App<T, I, P, F>>>, req: Request<Body>| async move {
+                    app.internal_facet_blobs(req).await
                 },
             ),
         )

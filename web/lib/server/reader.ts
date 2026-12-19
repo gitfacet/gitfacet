@@ -1,22 +1,22 @@
 import "server-only";
 import { withGroupsFolder } from "@/lib/groups";
 import { cache } from "react";
-import { isEmptyRepo, loadRepo, rawText, type RepoSource } from "@/lib/github";
+import { fetchFacetBlob, fetchFacetTree, type FacetSource as GatewayFacetSource } from "@/lib/gateway-facet";
 import { resolveReaderCore, type ReaderCoreContext } from "@/lib/reader";
+import { buildFacetRepoFromTree } from "@/lib/facet-model";
 import { readableRepos } from "@/lib/member-home";
 import type { RepoRecord } from "@/lib/store";
 import { isValidRepo } from "@/lib/repo-token";
 import { currentIdentity } from "./session";
 import { issuerUrl } from "./auth";
-import { githubApiUrl } from "./env";
-import { readTokenForRepo } from "./github-token";
 import { findOrgManagedRepo, findOrgRepo } from "./repo-access";
 import { repoPublicId } from "../workspace-paths";
 import { store } from "./store";
 import { workspaceAccess } from "./workspace";
 
+export type FacetSource = GatewayFacetSource;
 export type ReaderContext =
-  | ReaderCoreContext<RepoSource>
+  | ReaderCoreContext<FacetSource>
   | { kind: "switch"; orgId: string; name: string };
 
 export const managedReaderContext = cache(async (slug: string, repoSlug: string): Promise<ReaderContext> => {
@@ -107,47 +107,40 @@ export async function readerContextCore(
   slug: string,
   repoFullName: string,
   verified: { workspace: { slug: string; name: string }; record: RepoRecord },
-): Promise<ReaderCoreContext<RepoSource>> {
+): Promise<ReaderCoreContext<FacetSource>> {
   const ctx = await resolveReaderCore({ ...identity, iss: identity.iss ?? issuerUrl() }, slug, repoFullName, verified, {
-    buildSource,
-    loadRepo,
+    buildSource: (record) => buildSource(record, { ...identity, iss: identity.iss ?? issuerUrl() }, slug),
+    loadRepo: loadFacetRepo,
     onError: () => console.error("reader: unavailable"),
   });
   // The browser reader always offers .org/groups, to create the first group from there.
   return ctx.kind === "ok" ? { ...ctx, tree: withGroupsFolder(ctx.tree) } : ctx;
 }
 
-async function buildSource(record: RepoRecord): Promise<RepoSource> {
-  const token = await readTokenForRepo(record);
-  const [o, n] = record.githubRepo.split("/", 2);
-  return {
-    apiUrl: githubApiUrl(),
-    owner: o,
-    name: n,
-    branch: record.defaultBranch,
-    token,
-  };
-}
-
-/** Whether a repository that couldn't be read simply has no commits yet. */
-export async function isEmptyRecord(record: RepoRecord): Promise<boolean> {
-  try {
-    return await isEmptyRepo(await buildSource(record));
-  } catch {
-    return false;
-  }
+async function buildSource(record: RepoRecord, identity: { sub: string; emails: string[]; iss?: string }, slug: string): Promise<FacetSource> {
+  const repoPath = record.storageProvider === "managed_github"
+    ? `${slug}/${record.repoSlug ?? "workspace"}`
+    : `${slug}/gh/${record.githubRepo}`;
+  return { repoPath, branch: record.defaultBranch, caller: identity };
 }
 
 const MAX_TEXT = 512 * 1024;
 
 /** Contents of a file the caller already checked the person may read (truncated past 512 KiB). */
 export async function readFile(
-  source: RepoSource,
+  source: FacetSource,
   sha: string,
   path: string,
 ): Promise<{ text: string; truncated: boolean }> {
-  const text = await rawText(source, sha, path);
+  void sha;
+  const blob = await fetchFacetBlob({ ...source, path });
+  const text = Buffer.from(blob.content_base64, "base64").toString("utf8");
   return text.length > MAX_TEXT
     ? { text: text.slice(0, MAX_TEXT), truncated: true }
     : { text, truncated: false };
+}
+
+async function loadFacetRepo(source: FacetSource): Promise<Awaited<ReturnType<typeof buildFacetRepoFromTree>>> {
+  const response = await fetchFacetTree({ ...source, includePolicyTexts: true });
+  return buildFacetRepoFromTree(response);
 }

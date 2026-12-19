@@ -69,7 +69,7 @@ export default async function ReaderPage({ params, searchParams }: { params: Pro
   if (!isSafePath(path)) notFound();
   const me = ctx.me ?? "";
   const canAddSelf = !ctx.me && (await currentSession())?.orgRole === "org:admin";
-  const node = pageNode(ctx.tree, ctx.model, me, path);
+  const node = pageNode(ctx.tree, ctx.model, me, path, ctx.facetRoles);
   const repoName = ctx.record.githubRepo.split("/")[1];
   const link = (p: string, hash = "") => readerPath(ctx.workspace.slug, ctx.record.githubRepo, p) + hash;
 
@@ -91,16 +91,16 @@ export default async function ReaderPage({ params, searchParams }: { params: Pro
     );
   }
 
-  const access = folderAccess(ctx.model, me, path, node.type);
+  const access = folderAccess(ctx.model, me, path, node.type, ctx.facetRoles, ctx.hiddenParentDirs);
   // Repository admins of this head change groups; the server checks it again on every change.
-  const groupAdmin = !!ctx.me && ctx.model.org.admins.includes(ctx.me);
+  const groupAdmin = !!ctx.me && (ctx.isRepoAdmin ?? ctx.model.org.admins.includes(ctx.me));
   const groupsPage = node.type === "dir" && path === GROUPS_DIR;
   const groupFile = node.type === "file" ? GROUP_RE.exec(path)?.[1] : undefined;
 
   // A folder shows its README (when readable) and its sub-pages; a file shows its contents.
   const docNode: ReaderNode | null = node.type === "file" ? node : readmeOf(node);
   let doc: Doc | null = null;
-  if (docNode && canReadFile(ctx.model, me, docNode.path)) {
+  if (docNode && canReadFile(ctx.model, me, docNode.path, ctx.facetRoles)) {
     try {
       const { text, truncated } = await readFile(ctx.source, ctx.sha, docNode.path);
       if (looksBinary(text)) doc = { kind: "binary" };
