@@ -408,13 +408,32 @@ async fn start_gateway_with_config(
         facets: facets.clone(),
         http: http_client(&cfg).unwrap(),
         telemetry: Telemetry::disabled(),
-        internal_api_secret: None,
+        internal_api_secret: Some(gitacl_core::Secret::new("facet-test-secret")),
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app_serving = app.clone();
     tokio::spawn(async move { axum::serve(listener, router(app_serving)).await.unwrap() });
     (addr, app, facets)
+}
+
+/// Shared real-upstream fixture for the facet read integration tests.
+pub struct FacetFixture {
+    pub address: SocketAddr,
+    _root: TempDir,
+}
+
+/// Starts the same local bare-Git upstream and native gateway used by the push integration tests.
+pub async fn facet_fixture() -> FacetFixture {
+    let root = TempDir::new("facet-read");
+    let (_seed, bare, _tip, _head) = seed_fixture_upstream(root.path());
+    let upstream_addr = start_upstream_http(bare).await;
+    let (address, _app, _facets) =
+        start_gateway(root.path(), &format!("http://{upstream_addr}")).await;
+    FacetFixture {
+        address,
+        _root: root,
+    }
 }
 
 fn seed_fixture_upstream(root: &Path) -> (PathBuf, PathBuf, String, String) {

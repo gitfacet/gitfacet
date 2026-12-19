@@ -20,10 +20,10 @@ pub use acl_store::{
     RulesError, ViewError,
 };
 pub use facet_types::{
-    Checkpoint, EngineError, EngineHealth, FacetKey, FacetPeriods, FanoutOutcome, FanoutRequest,
-    FanoutTarget, FreshnessDecision, FreshnessRequest, MainSync, NeverServeReason, ObjectFormat,
-    Oid, PeriodRule, ProjectOutcome, ProjectRequest, ProjectionMode, ReplayCommitInput,
-    ReplayOutcome, ReplayRequest, Sha256,
+    Checkpoint, EngineError, EngineHealth, FacetBlob, FacetKey, FacetPeriods, FacetTree,
+    FacetTreeEntry, FanoutOutcome, FanoutRequest, FanoutTarget, FreshnessDecision,
+    FreshnessRequest, MainSync, NeverServeReason, ObjectFormat, Oid, PeriodRule, ProjectOutcome,
+    ProjectRequest, ProjectionMode, ReplayCommitInput, ReplayOutcome, ReplayRequest, Sha256,
 };
 pub use fsutil::{current_uid, private_dir, valid_branch};
 pub use secret::{log_id, loggable, mask_credentials, Secret};

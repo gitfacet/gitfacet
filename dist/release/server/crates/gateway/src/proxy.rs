@@ -580,16 +580,21 @@ where
         }
     }
 
-    /// Authenticate and execute the web control plane's internal cache purge protocol.
-    pub(crate) async fn internal_purge(&self, request: Request<Body>) -> Response<Body> {
+    /// Verify the shared internal API barrier used by every `/internal/*` route.
+    pub(crate) async fn verify_internal_request(
+        &self,
+        request: Request<Body>,
+        expected_path: &str,
+        max_body: usize,
+    ) -> Result<Vec<u8>, Response<Body>> {
         let Some(secret) = self.gw.internal_api_secret.as_ref() else {
-            return text(StatusCode::NOT_FOUND, NOT_FOUND);
+            return Err(text(StatusCode::NOT_FOUND, NOT_FOUND));
         };
         if request.method() != Method::POST
-            || request.uri().path() != "/internal/cache-purge"
+            || request.uri().path() != expected_path
             || request.uri().query().is_some()
         {
-            return text(StatusCode::NOT_FOUND, NOT_FOUND);
+            return Err(text(StatusCode::NOT_FOUND, NOT_FOUND));
         }
         if request
             .headers()
@@ -598,10 +603,10 @@ where
             .map(|value| value.split(';').next().unwrap_or_default().trim())
             != Some("application/json")
         {
-            return text(
+            return Err(text(
                 StatusCode::BAD_REQUEST,
                 "git-acl: content-type must be application/json",
-            );
+            ));
         }
         let timestamp = request
             .headers()
@@ -627,7 +632,7 @@ where
             .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
             .map(str::to_string);
         let (Some(timestamp), Some(nonce), Some(signature)) = (timestamp, nonce, signature) else {
-            return text(StatusCode::UNAUTHORIZED, "git-acl: unauthorized");
+            return Err(text(StatusCode::UNAUTHORIZED, "git-acl: unauthorized"));
         };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -635,41 +640,50 @@ where
             .and_then(|duration| i64::try_from(duration.as_secs()).ok())
             .unwrap_or(0);
         if timestamp.abs_diff(now) > 60 {
-            return text(StatusCode::UNAUTHORIZED, "git-acl: unauthorized");
+            return Err(text(StatusCode::UNAUTHORIZED, "git-acl: unauthorized"));
         }
-        let body = match axum::body::to_bytes(request.into_body(), 4 * 1024).await {
-            Ok(body) => body,
-            Err(_) => return text(StatusCode::BAD_REQUEST, "git-acl: request too large"),
-        };
+        let body = axum::body::to_bytes(request.into_body(), max_body)
+            .await
+            .map_err(|_| text(StatusCode::BAD_REQUEST, "git-acl: request too large"))?;
         let body_hash = digest::digest(&digest::SHA256, &body);
         let canonical = format!(
-            "POST\n/internal/cache-purge\n{timestamp}\n{nonce}\n{}",
+            "POST\n{expected_path}\n{timestamp}\n{nonce}\n{}",
             hex_encode(body_hash.as_ref())
         );
         let key = hmac::Key::new(hmac::HMAC_SHA256, secret.expose().as_bytes());
         let Some(signature_bytes) = hex_decode(&signature) else {
-            return text(StatusCode::UNAUTHORIZED, "git-acl: unauthorized");
+            return Err(text(StatusCode::UNAUTHORIZED, "git-acl: unauthorized"));
         };
         if hmac::verify(&key, canonical.as_bytes(), &signature_bytes).is_err() {
-            return text(StatusCode::UNAUTHORIZED, "git-acl: unauthorized");
+            return Err(text(StatusCode::UNAUTHORIZED, "git-acl: unauthorized"));
         }
+        let mut replays = self.internal_replays.lock().unwrap();
+        let now = Instant::now();
+        let stale = replays
+            .entries()
+            .into_iter()
+            .filter(|(_, seen)| now.saturating_duration_since(*seen) > Duration::from_secs(120))
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>();
+        for key in stale {
+            replays.remove(&key);
+        }
+        if replays.get(&nonce).is_some() {
+            return Err(text(StatusCode::CONFLICT, "git-acl: replayed request"));
+        }
+        replays.insert(nonce, now);
+        Ok(body.to_vec())
+    }
+
+    /// Authenticate and execute the web control plane's internal cache purge protocol.
+    pub(crate) async fn internal_purge(&self, request: Request<Body>) -> Response<Body> {
+        let body = match self
+            .verify_internal_request(request, "/internal/cache-purge", 4 * 1024)
+            .await
         {
-            let mut replays = self.internal_replays.lock().unwrap();
-            let now = Instant::now();
-            let stale = replays
-                .entries()
-                .into_iter()
-                .filter(|(_, seen)| now.saturating_duration_since(*seen) > Duration::from_secs(120))
-                .map(|(key, _)| key)
-                .collect::<Vec<_>>();
-            for key in stale {
-                replays.remove(&key);
-            }
-            if replays.get(&nonce).is_some() {
-                return text(StatusCode::CONFLICT, "git-acl: replayed request");
-            }
-            replays.insert(nonce, now);
-        }
+            Ok(body) => body,
+            Err(response) => return response,
+        };
         let value: serde_json::Value = match serde_json::from_slice(&body) {
             Ok(value) => value,
             Err(_) => return text(StatusCode::BAD_REQUEST, "git-acl: invalid purge request"),
@@ -1401,7 +1415,7 @@ where
         }
     }
 
-    fn resolve_name(
+    pub(crate) fn resolve_name(
         acl: &acl::Acl,
         identity: &AuthenticatedIdentity,
     ) -> Result<String, acl::DirectoryError> {
