@@ -23,7 +23,8 @@ export async function resolveTeamDirectory(
   const { model, me } = reader;
   if (!me) return { kind: "unlisted" };
   const superAdmin = model.org.admins.includes(me);
-  if (!superAdmin && resolve(model, me, "", "dir").role === "none") return { kind: "hidden" };
+  const rootRole = reader.facetRoles ? (reader.facetRoles[""] ?? "none") : resolve(model, me, "", "dir").role;
+  if (!superAdmin && rootRole === "none") return { kind: "hidden" };
   try {
     const directoryPath = model.org.directoryPath === USERS_PATH ? USERS_PATH : IDENTITIES_PATH;
     const directoryBlob = await readBlob(reader.source, directoryPath);

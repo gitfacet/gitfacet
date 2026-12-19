@@ -173,11 +173,11 @@ where
             .get("include_policy_texts")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let snapshot = match self.current_branches(&session).await {
+        let head = match self.facet_head(&session, &branch).await {
             Ok(v) => v,
             Err(response) => return response,
         };
-        let Some(head) = snapshot.default_head(&branch).map(str::to_string) else {
+        let Some(head) = head else {
             return json_response(
                 json!({"status":"empty_repo","me":null,"caller_groups":[],"is_repo_admin":false,"facet_commit":null,"entries":[],"policy_files":{},"roles":{},"directory_summary":null}),
             );
@@ -365,10 +365,21 @@ where
                 .cloned()
                 .collect::<Vec<_>>()
         };
+        let group_members = acl
+            .groups
+            .iter()
+            .filter(|(name, _)| name.as_str() != "all")
+            .map(|(name, members)| {
+                let mut sorted = members.iter().cloned().collect::<Vec<_>>();
+                sorted.sort();
+                (name.clone(), sorted)
+            })
+            .collect::<BTreeMap<_, _>>();
         let directory_summary = (is_repo_admin || folder_admin).then(|| json!({
             "people": acl.users.iter().filter(|(_, entry)| entry.kind == acl::IdentityKind::User).map(|(name, _)| name).cloned().collect::<Vec<_>>(),
             "services": acl.users.iter().filter(|(_, entry)| entry.kind == acl::IdentityKind::Service).map(|(name, _)| name).cloned().collect::<Vec<_>>(),
             "groups": std::iter::once("@all".to_string()).chain(acl.groups.keys().filter(|name| name.as_str() != "all").map(|name| format!("@{name}"))).collect::<Vec<_>>(),
+            "group_members": group_members,
             "hidden_parent_dirs": hidden_parent_dirs,
         }));
         json_response(
@@ -376,16 +387,43 @@ where
         )
     }
 
+    async fn facet_head(
+        &self,
+        session: &RepoSession,
+        branch: &str,
+    ) -> Result<Option<String>, Response<Body>> {
+        match self.gw.policy.branches(session).await {
+            Ok(snapshot) => {
+                self.remember_branches(session, snapshot.clone());
+                Ok(snapshot.default_head(branch).map(str::to_string))
+            }
+            Err(gitacl_core::RulesError::Unavailable(ref msg))
+                if msg.contains("default branch missing") =>
+            {
+                Ok(None)
+            }
+            Err(error) => {
+                if matches!(error, gitacl_core::RulesError::UpstreamDenied(_)) {
+                    self.gw.tenants.upstream_denied(&session.tenant).await;
+                    return Err(crate::proxy::bad_gateway());
+                }
+                Err(text(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "git-acl: access rules unavailable",
+                ))
+            }
+        }
+    }
+
     async fn facet_blob_response(&self, value: Value, many: bool) -> Response<Body> {
         let (session, identity, branch) = match self.facet_session(&value).await {
             Ok(v) => v,
             Err(response) => return response,
         };
-        let snapshot = match self.current_branches(&session).await {
+        let Some(head) = (match self.facet_head(&session, &branch).await {
             Ok(v) => v,
             Err(response) => return response,
-        };
-        let Some(head) = snapshot.default_head(&branch).map(str::to_string) else {
+        }) else {
             return not_found();
         };
         let state = match self

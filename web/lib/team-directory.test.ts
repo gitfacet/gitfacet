@@ -19,8 +19,12 @@ async function modelFor(permissions: string): Promise<RepoModel> {
   ], async (path) => path === ".permissions" ? permissions : path === "eng/.permissions" ? "version: 2\ngrants:\n  alice: read\n" : path === ".org/identities.yaml" ? Buffer.from(identities, "base64").toString() : "");
 }
 
-function context(model: RepoModel, me: string | null): ReaderCoreContext<{ source: string }> {
-  return { kind: "ok", workspace, record, source: "source", sha: "a".repeat(40), model, me, tree: treeFromEntries(model.entries), facetRoles: { "": "read" }, isRepoAdmin: !!me && model.org.admins.includes(me) };
+function context(
+  model: RepoModel,
+  me: string | null,
+  facetRoles: Record<string, string> = { "": "read" },
+): ReaderCoreContext<{ source: string }> {
+  return { kind: "ok", workspace, record, source: "source", sha: "a".repeat(40), model, me, tree: treeFromEntries(model.entries), facetRoles, isRepoAdmin: !!me && model.org.admins.includes(me) };
 }
 
 const readBlob = async () => ({ content_base64: identities });
@@ -52,7 +56,7 @@ test("unlisted and empty repositories remain joinable", async () => {
 
 test("subfolder-only, disabled, and gateway-error contexts are hidden or failed", async () => {
   const model = await modelFor("version: 2\ngrants:\n");
-  assert.deepEqual(await resolveTeamDirectory(context(model, "alice"), readBlob, owns), { kind: "hidden" });
+  assert.deepEqual(await resolveTeamDirectory(context(model, "alice", {}), readBlob, owns), { kind: "hidden" });
   assert.deepEqual(await resolveTeamDirectory({ kind: "disabled", workspace, record }, readBlob, owns), { kind: "hidden" });
   assert.deepEqual(await resolveTeamDirectory({ kind: "error", workspace, record }, readBlob, owns), { kind: "error" });
 });

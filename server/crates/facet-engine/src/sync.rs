@@ -173,9 +173,6 @@ pub async fn ls_remote_heads(
             Oid::from_hex(oid).map_err(|_| EngineError::CorruptMetadata)?,
         );
     }
-    if result.is_empty() {
-        return Err(EngineError::Unavailable);
-    }
     Ok(result)
 }
 
@@ -342,6 +339,9 @@ async fn http_ls_refs_v0(
     };
     let mut out = Vec::new();
     let mut pos = 0;
+    if bytes.len() < 4 {
+        return Err(EngineError::CorruptMetadata);
+    }
     while pos + 4 <= bytes.len() {
         let len = usize::from_str_radix(
             std::str::from_utf8(&bytes[pos..pos + 4]).map_err(|_| EngineError::CorruptMetadata)?,
@@ -365,6 +365,9 @@ async fn http_ls_refs_v0(
                 out.push(b'\n');
             }
         }
+    }
+    if pos != bytes.len() {
+        return Err(EngineError::CorruptMetadata);
     }
     Ok(out)
 }
@@ -406,7 +409,10 @@ async fn sync_main_locked(
     opts: &SyncOptions,
 ) -> Result<MainSync, EngineError> {
     let before_branches = local_branches(repo, branch, opts.max_branches)?;
-    let _remote_heads = ls_remote_heads(remote, branch, opts).await?;
+    let remote_heads = ls_remote_heads(remote, branch, opts).await?;
+    if remote_heads.is_empty() {
+        return Err(EngineError::Unavailable);
+    }
     let mut fetch = TokioCommand::new("git");
     fetch.arg("--git-dir").arg(repo.path()).args([
         "fetch",
@@ -670,5 +676,41 @@ mod tests {
             "orphaned stdout holder {descendant_pid} survived timeout"
         );
         let _ = std::fs::remove_file(marker);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ls_remote_heads_accepts_empty_v0_and_rejects_empty_body() {
+        let mut empty_adv = Vec::new();
+        empty_adv.extend_from_slice(&pkt_line(b"# service=git-upload-pack\n"));
+        empty_adv.extend_from_slice(b"00000000");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for body in [empty_adv, Vec::new()] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                read_http_headers(&mut stream);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(hdr.as_bytes()).unwrap();
+                stream.write_all(&body).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let remote = format!("http://{addr}/repo.git");
+        let opts = SyncOptions::default();
+        let heads = ls_remote_heads(&remote, "main", &opts).await.unwrap();
+        assert!(heads.is_empty());
+        assert!(matches!(
+            ls_remote_heads(&remote, "main", &opts).await,
+            Err(EngineError::CorruptMetadata)
+        ));
+        server.join().unwrap();
     }
 }

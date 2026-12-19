@@ -3,7 +3,13 @@ import { createHash, createHmac, randomBytes } from "node:crypto";
 export type FacetCaller = { iss?: string; sub: string; emails: string[] };
 export type FacetSource = { repoPath: string; branch: string; caller: FacetCaller };
 export type FacetEntry = { path: string; type: "file" | "dir"; size?: number; sha?: string };
-export type FacetDirectorySummary = { people: string[]; services: string[]; groups: string[]; hidden_parent_dirs: string[] };
+export type FacetDirectorySummary = {
+  people: string[];
+  services: string[];
+  groups: string[];
+  group_members?: Record<string, string[]>;
+  hidden_parent_dirs: string[];
+};
 export type FacetTreeResponse = {
   status: "ok" | "hidden" | "unlisted" | "empty" | "empty_repo";
   me: string | null;

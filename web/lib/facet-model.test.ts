@@ -33,20 +33,72 @@ test("facet model maps every non-visible state without throwing", async () => {
   assert.equal(hidden.me, null);
 });
 
-test("facet model preserves parsed metadata and only adds caller groups when absent", async () => {
-  const response = base({ caller_groups: ["eng", "ops"], directory_summary: { people: ["alice", "bob"], services: ["agent-ci"], groups: ["@all", "@eng", "@ops"], hidden_parent_dirs: ["eng"] }, policy_files: {
-    ".permissions": "version: 2\ngrants:\n  alice: admin\n",
-    ".org/identities.yaml": "version: 3\nidentities:\n  alice:\n    type: user\n    sub: user_alice\n  bob:\n    type: user\n    email: bob@example.test\n",
-    ".org/groups/eng.yaml": "members:\n  - bob\n",
-  }});
+test("facet model preserves parsed metadata and populates missing group members from directory_summary", async () => {
+  const response = base({
+    caller_groups: ["eng", "ops"],
+    directory_summary: {
+      people: ["alice", "bob", "carol"],
+      services: ["agent-ci"],
+      groups: ["@all", "@eng", "@ops"],
+      group_members: { eng: ["bob"], ops: ["alice", "carol"] },
+      hidden_parent_dirs: ["eng"],
+    },
+    policy_files: {
+      ".permissions": "version: 2\ngrants:\n  alice: admin\n",
+      ".org/identities.yaml": "version: 3\nidentities:\n  alice:\n    type: user\n    sub: user_alice\n  bob:\n    type: user\n    email: bob@example.test\n",
+      ".org/groups/eng.yaml": "members:\n  - bob\n",
+    },
+  });
   const loaded = await buildFacetRepoFromTree(response);
   assert.deepEqual(loaded.model.org.admins, ["alice"]);
   assert.deepEqual(loaded.model.org.groups.eng, ["bob"]);
-  // The directory summary creates an empty key first. Caller memberships never overwrite it.
-  assert.deepEqual(loaded.model.org.groups.ops, []);
+  assert.deepEqual(loaded.model.org.groups.ops, ["alice", "carol"]);
   assert.deepEqual(loaded.hiddenParentDirs, ["eng"]);
   assert.equal(loaded.model.org.directory?.find((i) => i.name === "agent-ci")?.type, "service");
   assert.equal(loaded.model.org.directory?.find((i) => i.name === "bob")?.email, "bob@example.test");
+});
+
+test("folder admin without root .org/ receives accurate group_members without empty placeholder", async () => {
+  const loaded = await buildFacetRepoFromTree(base({
+    me: "dave",
+    is_repo_admin: false,
+    entries: [entry("eng", "dir"), entry("eng/.permissions"), entry("eng/doc.md")],
+    policy_files: { "eng/.permissions": "version: 2\ninherit: false\ngrants:\n  dave: admin\n" },
+    roles: { eng: "admin", "eng/doc.md": "admin" },
+    caller_groups: ["eng"],
+    directory_summary: {
+      people: ["alice", "bob", "dave"],
+      services: [],
+      groups: ["@all", "@eng", "@ops"],
+      group_members: { eng: ["bob", "dave"], ops: ["alice"] },
+      hidden_parent_dirs: ["eng"],
+    },
+  }));
+  assert.deepEqual(loaded.model.org.groups.eng, ["bob", "dave"]);
+  assert.deepEqual(loaded.model.org.groups.ops, ["alice"]);
+  assert.deepEqual(loaded.hiddenParentDirs, ["eng"]);
+});
+
+test("non-admin subfolder-only reader keeps own caller_groups for MCP list_repositories", async () => {
+  const loaded = await buildFacetRepoFromTree(base({
+    me: "bob",
+    is_repo_admin: false,
+    entries: [entry("eng", "dir"), entry("eng/doc.md")],
+    policy_files: {},
+    roles: { eng: "read", "eng/doc.md": "read" },
+    caller_groups: ["eng"],
+    directory_summary: null,
+  }));
+  assert.deepEqual(loaded.model.org.groups.eng, ["bob"]);
+  const record = { id: "r", workspaceId: "w", githubRepo: "acme/repo", githubRepoId: 1, installationId: null, defaultBranch: "main", private: true, enabled: true };
+  const caller = createToolCaller({
+    listRepos: async () => [record],
+    loadRepo: async () => ({ record, source: {}, sha: loaded.sha, model: loaded.model, me: loaded.me, visibility: new Map([["eng/doc.md", { role: "read" as const, vis: "full" as const }]]) }),
+    readFile: async () => "",
+  });
+  const result = await caller("list_repositories", {}, { id: "w", slug: "acme", name: "Acme" }, { userId: "user_bob", emails: [] });
+  const payload = JSON.parse(result.content[0].text) as { repositories: { groups: string[] }[] };
+  assert.deepEqual(payload.repositories[0].groups, ["@eng"]);
 });
 
 test("folder access combines gateway hidden parent directories with local rules", async () => {

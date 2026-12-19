@@ -42,6 +42,11 @@ export async function buildFacetRepoFromTree(response: FacetTreeResponse): Promi
   if (response.is_repo_admin && response.me && !model.org.admins.includes(response.me)) {
     model.org.admins.push(response.me);
   }
+  if (response.me) {
+    for (const group of response.caller_groups ?? []) {
+      if (!(group in model.org.groups)) model.org.groups[group] = [response.me];
+    }
+  }
   if (response.directory_summary) {
     const parsedDirectory = model.org.directory ?? [];
     const parsedByName = new Map(parsedDirectory.map((entry) => [entry.name, entry]));
@@ -52,16 +57,18 @@ export async function buildFacetRepoFromTree(response: FacetTreeResponse): Promi
       if (!parsedByName.has(name)) parsedByName.set(name, { name, type: "service" });
     }
     model.org.directory = [...parsedByName.values()];
+    const groupMembers = response.directory_summary.group_members ?? {};
     for (const group of response.directory_summary.groups) {
       if (group !== "@all") {
         const name = group.startsWith("@") ? group.slice(1) : group;
-        if (!(name in model.org.groups)) model.org.groups[name] = [];
+        if (name in groupMembers && (!(name in model.org.groups) || model.org.groups[name].length <= 1)) {
+          const existing = model.org.groups[name];
+          const fromCallerOnly = existing?.length === 1 && response.me !== null && existing[0] === response.me;
+          if (!existing || fromCallerOnly) model.org.groups[name] = [...groupMembers[name]];
+        } else if (!(name in model.org.groups)) {
+          model.org.groups[name] = [];
+        }
       }
-    }
-  }
-  if (response.me) {
-    for (const group of response.caller_groups ?? []) {
-      if (!(group in model.org.groups)) model.org.groups[group] = [response.me];
     }
   }
   return {

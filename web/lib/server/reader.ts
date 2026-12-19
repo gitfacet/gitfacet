@@ -124,11 +124,6 @@ async function buildSource(record: RepoRecord, identity: { sub: string; emails: 
   return { repoPath, branch: record.defaultBranch, caller: identity };
 }
 
-/** Whether a repository that couldn't be read simply has no commits yet. */
-export async function isEmptyRecord(record: RepoRecord): Promise<boolean> {
-  return false;
-}
-
 const MAX_TEXT = 512 * 1024;
 
 /** Contents of a file the caller already checked the person may read (truncated past 512 KiB). */

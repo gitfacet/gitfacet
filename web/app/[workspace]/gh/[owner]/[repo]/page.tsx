@@ -85,6 +85,7 @@ export default async function ReplicaPage({
       const identity = await currentIdentity();
       const ctx = identity ? await readerContextCore(identity, workspace.slug, fullName, { workspace, record }) : { kind: "none" as const };
       if (ctx.kind === "empty") {
+        offerSetup = admin;
         explorer = <p className="text-sm text-muted-foreground">This repository is empty.</p>;
       } else if (ctx.kind !== "ok") {
         throw new Error("facet unavailable");
