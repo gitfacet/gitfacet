@@ -214,6 +214,20 @@ pub fn stage_mapping_updates(
     updates: &[(Oid, Oid)],
 ) -> Result<Oid, EngineError> {
     let r = repo(repo_path)?;
+    // A fan-in can emit the same facet bytes for several source commits. Mapping publication is
+    // commutative, so reduce collisions before touching any tree object and retain the smallest
+    // raw source representative. This also makes restarted and incremental projections agree.
+    let mut reduced = BTreeMap::<Oid, Oid>::new();
+    for &(key, value) in updates {
+        reduced
+            .entry(key)
+            .and_modify(|current| {
+                if value < *current {
+                    *current = value;
+                }
+            })
+            .or_insert(value);
+    }
     let mut buckets: BTreeMap<String, HashMap<Vec<u8>, gix::ObjectId>> = BTreeMap::new();
     let mut bucket_ids: BTreeMap<String, gix::ObjectId> = BTreeMap::new();
     if let Some(root) = existing {
@@ -235,7 +249,7 @@ pub fn stage_mapping_updates(
     }
     let mut touched = std::collections::BTreeSet::new();
     let mut val_blobs: HashMap<Oid, gix::ObjectId> = HashMap::new();
-    for &(key, val) in updates {
+    for (&key, &val) in &reduced {
         let h = key.to_hex();
         let fan = h[..2].to_string();
         let leaf = h[2..].to_string();
@@ -257,7 +271,21 @@ pub fn stage_mapping_updates(
             buckets.insert(fan.clone(), existing_entries);
         }
         let entries = buckets.get_mut(&fan).expect("bucket inserted above");
-        entries.insert(leaf.into_bytes(), blob);
+        let leaf_bytes = leaf.into_bytes();
+        if let Some(&saved_blob) = entries.get(&leaf_bytes) {
+            let saved = r
+                .find_blob(saved_blob)
+                .map_err(|_| EngineError::CorruptMetadata)?;
+            if saved.data.len() != 20 {
+                return Err(EngineError::CorruptMetadata);
+            }
+            let mut saved_bytes = [0u8; 20];
+            saved_bytes.copy_from_slice(&saved.data);
+            if Oid(saved_bytes) <= val {
+                continue;
+            }
+        }
+        entries.insert(leaf_bytes, blob);
         touched.insert(fan);
     }
     for fan in touched {
@@ -281,4 +309,61 @@ pub fn stage_mapping_updates(
         .map(|(fan, id)| entry(&fan, 0o40000, id))
         .collect();
     write_tree(&r, roots).map(|id| core_oid(id).unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn oid(last: u8) -> Oid {
+        let mut bytes = [0; 20];
+        bytes[19] = last;
+        Oid(bytes)
+    }
+
+    #[test]
+    fn saved_and_new_collisions_reduce_and_both_roots_remain_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        gix::init_bare(dir.path()).unwrap();
+        let key = oid(1);
+        let other_key = oid(2);
+        let high = oid(9);
+        let low = oid(3);
+        let value = oid(4);
+        let saved_high = stage_mapping_updates(dir.path(), None, &[(key, high)]).unwrap();
+        let updated_from_high = stage_mapping_updates(
+            dir.path(),
+            Some(saved_high),
+            &[(key, low), (key, high), (other_key, value)],
+        )
+        .unwrap();
+        assert_eq!(
+            enumerate(dir.path(), updated_from_high).unwrap(),
+            vec![(key, low), (other_key, value)]
+        );
+
+        let saved_low = stage_mapping_updates(dir.path(), None, &[(key, low)]).unwrap();
+        let updated_from_low = stage_mapping_updates(
+            dir.path(),
+            Some(saved_low),
+            &[(key, high), (other_key, value)],
+        )
+        .unwrap();
+        assert_eq!(
+            enumerate(dir.path(), updated_from_low).unwrap(),
+            vec![(key, low), (other_key, value)]
+        );
+        assert_eq!(updated_from_high, updated_from_low);
+
+        let reverse = stage_mapping_updates(
+            dir.path(),
+            None,
+            &[(high, key), (low, key), (value, other_key)],
+        )
+        .unwrap();
+        assert_eq!(
+            enumerate(dir.path(), reverse).unwrap(),
+            vec![(low, key), (value, other_key), (high, key)]
+        );
+    }
 }

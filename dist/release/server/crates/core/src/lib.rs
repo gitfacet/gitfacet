@@ -10,6 +10,7 @@ pub mod facet_types;
 pub mod fsutil;
 pub mod gitcmd;
 pub mod observe;
+pub mod replay_check;
 pub mod secret;
 pub mod traits;
 pub mod types;
@@ -26,6 +27,10 @@ pub use facet_types::{
     ProjectRequest, ProjectionMode, ReplayCommitInput, ReplayOutcome, ReplayRequest, Sha256,
 };
 pub use fsutil::{current_uid, private_dir, valid_branch};
+pub use replay_check::{
+    eligible as replay_check_eligible, validate_paths, ReplayCheckError, ReplayCheckInput,
+    MAX_REPLAY_CHECK_BODY, MAX_REPLAY_CHECK_PATHS,
+};
 pub use secret::{log_id, loggable, mask_credentials, Secret};
 pub use traits::{FacetStore, IdentityProvider, PolicyStore, TenantResolver, UpstreamBackend};
 pub use types::{

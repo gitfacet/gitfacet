@@ -320,6 +320,100 @@ fn seeded_merge_dags_match_incremental_and_rebuild_projection() {
 }
 
 #[test]
+fn seeded_merge_oracle_preserves_parent_order_across_cold_incremental_and_restart() {
+    let fixture = PropertyFixture::new(0x5eed);
+    std::fs::create_dir_all(fixture.work.join("public")).unwrap();
+    std::fs::write(fixture.work.join("public/root"), "root").unwrap();
+    let root = fixture.commit("root");
+    git(&fixture.work, &["checkout", "-b", "side"]);
+    std::fs::write(fixture.work.join("public/side"), "side").unwrap();
+    let side = fixture.commit("side");
+    git(&fixture.work, &["checkout", "main"]);
+    std::fs::write(fixture.work.join("public/main"), "main").unwrap();
+    fixture.commit("main");
+    git(
+        &fixture.work,
+        &["merge", "--no-ff", "-m", "merge", &side.to_hex()],
+    );
+    let head = Oid::from_hex(
+        String::from_utf8_lossy(
+            &Command::new("git")
+                .arg("-C")
+                .arg(&fixture.work)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim(),
+    )
+    .unwrap();
+    git(
+        &fixture.work,
+        &["push", fixture.main.path().to_str().unwrap(), "main"],
+    );
+    let periods = fixture_periods(0x5eed);
+    let cold = project(
+        &fixture,
+        root,
+        periods.clone(),
+        ProjectionMode::Rebuild,
+        None,
+    );
+    let periods_oid = gitfacet_engine::refs::ref_oid(
+        fixture.facets.path(),
+        &gitfacet_engine::refs::periods_ref(&periods.filter_hash),
+    )
+    .unwrap()
+    .unwrap();
+    let checkpoint = Checkpoint {
+        last_upstream: root,
+        facet_tip: cold.facet_tip,
+        periods_blob_oid: periods_oid,
+        periods_hash: periods.filter_hash,
+    };
+    let incremental = project(
+        &fixture,
+        head,
+        periods.clone(),
+        ProjectionMode::Incremental,
+        Some(checkpoint.clone()),
+    );
+    let restarted = project(&fixture, head, periods, ProjectionMode::Rebuild, None);
+    assert_eq!(incremental.facet_tip, restarted.facet_tip);
+    assert_ne!(incremental.facet_tip, None);
+
+    let main_repo = gix::open(fixture.main.path()).unwrap();
+    let commit = main_repo
+        .find_commit(gix::ObjectId::from_bytes_or_panic(head.as_bytes()))
+        .unwrap();
+    let raw_parents: Vec<Oid> = commit
+        .parent_ids()
+        .map(|parent| Oid::from_hex(&parent.to_hex().to_string()).unwrap())
+        .collect();
+    assert_eq!(raw_parents.len(), 2);
+    assert_eq!(raw_parents[1], side);
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pending = vec![head];
+    while let Some(current) = pending.pop() {
+        if !seen.insert(current) {
+            continue;
+        }
+        let current_commit = main_repo
+            .find_commit(gix::ObjectId::from_bytes_or_panic(current.as_bytes()))
+            .unwrap();
+        pending.extend(
+            current_commit
+                .parent_ids()
+                .map(|parent| Oid::from_hex(&parent.to_hex().to_string()).unwrap()),
+        );
+    }
+    assert!(seen.contains(&root));
+    assert!(seen.contains(&side));
+}
+
+#[test]
 fn git_bloom_and_odb_rebuilds_agree_on_seeded_policy_dags() {
     for seed in 0..6 {
         let fixture = PropertyFixture::new(seed);
@@ -391,4 +485,102 @@ fn git_bloom_and_odb_rebuilds_agree_on_seeded_policy_dags() {
         assert_eq!(plain.f2m, accelerated.f2m, "seed {seed}");
         assert_eq!(plain.m2f, accelerated.m2f, "seed {seed}");
     }
+}
+
+#[test]
+fn deep_merge_beyond_ancestry_max_commits_simplifies_cleanly() {
+    let fixture = PropertyFixture::new(909);
+    std::fs::create_dir_all(fixture.work.join("public")).unwrap();
+    // Build >110 commits on main (beyond default ancestry_max_commits = 100), then merge a side branch.
+    for i in 0..115 {
+        std::fs::write(fixture.work.join("public/main.txt"), format!("main-{i}\n")).unwrap();
+        git(&fixture.work, &["add", "-A"]);
+        git(&fixture.work, &["commit", "-q", "-m", &format!("main-{i}")]);
+    }
+    git(&fixture.work, &["checkout", "-q", "-b", "side"]);
+    std::fs::write(fixture.work.join("public/side.txt"), "side-1\n").unwrap();
+    git(&fixture.work, &["add", "-A"]);
+    git(&fixture.work, &["commit", "-q", "-m", "side-1"]);
+    git(&fixture.work, &["checkout", "-q", "main"]);
+    // Advance main 3 commits past the fork so main's parent depth (118) strictly exceeds
+    // side's parent depth (116), exercising the BFS depth-pruning path rather than the shortcut.
+    for j in 0..3 {
+        std::fs::write(fixture.work.join("public/main.txt"), format!("after-{j}\n")).unwrap();
+        git(&fixture.work, &["add", "-A"]);
+        git(
+            &fixture.work,
+            &["commit", "-q", "-m", &format!("main-after-fork-{j}")],
+        );
+    }
+    git(
+        &fixture.work,
+        &["merge", "-q", "--no-ff", "side", "-m", "merge deep side"],
+    );
+    git(
+        &fixture.work,
+        &["push", "-q", fixture.main.path().to_str().unwrap(), "main"],
+    );
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&fixture.work)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let tip = Oid::from_hex(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+
+    let rule = PeriodRule {
+        rule_id: Sha256([0; 32]),
+        start_main: None,
+        include_dirs: vec!["public/".into()],
+        include_files: Vec::new(),
+        exclude_paths: Vec::new(),
+        history_no_splice: false,
+    };
+    let (bytes, hash) = periods_codec::encode(&[rule]);
+    let periods = periods_codec::decode_and_verify(&bytes, hash, 10, 65536).unwrap();
+    // Even with a tiny 20-visit simplify budget on a 120-commit deep history, topological depth
+    // pruning stops BFS at depth(ancestor) instead of walking the entire pre-fork history.
+    let tight_config = EngineConfig {
+        cache_root: fixture._dir.path().join("cache"),
+        max_simplify_edge_visits: 20,
+        ..EngineConfig::default()
+    };
+    let key = FacetKey {
+        repo: gitacl_core::TenantContext {
+            id: "tenant".into(),
+            repo: fixture.main.repo().into(),
+            branch: "main".into(),
+        }
+        .cache_key(),
+        filter_hash: periods.filter_hash,
+    };
+    let outcome = gitfacet_engine::project::project_facet(
+        &tight_config,
+        &fixture.main,
+        &fixture.facets,
+        ProjectRequest {
+            key,
+            branch: "main".into(),
+            target_head: tip,
+            periods,
+            checkpoint: None,
+            mode: ProjectionMode::Rebuild,
+        },
+    )
+    .unwrap();
+    let facet_tip = outcome.facet_tip.expect("deep merge must emit facet tip");
+    let parents_out = Command::new("git")
+        .arg("-C")
+        .arg(fixture.facets.path())
+        .args(["rev-list", "--parents", "-1", &facet_tip.to_hex()])
+        .output()
+        .unwrap();
+    assert!(parents_out.status.success());
+    let parents_text = String::from_utf8_lossy(&parents_out.stdout);
+    let fields: Vec<&str> = parents_text.split_whitespace().collect();
+    assert_eq!(
+        fields.len(),
+        3,
+        "deep merge facet commit must keep both parents: {fields:?}"
+    );
 }

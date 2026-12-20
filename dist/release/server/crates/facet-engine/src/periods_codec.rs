@@ -210,6 +210,41 @@ pub fn from_native_view(
     }
 }
 
+/// Fallible native conversion used at serving boundaries. A non-initial period with an
+/// unresolvable main start is corrupt metadata and must fail closed instead of silently turning
+/// into a wider rule.
+pub fn from_native_view_checked(
+    view: &NativeView,
+    resolve_start: impl Fn(&str) -> Option<Oid>,
+) -> Result<FacetPeriods, EngineError> {
+    let mut rules = Vec::with_capacity(view.periods.len());
+    for (index, rule) in view.periods.iter().enumerate() {
+        let start_main = match rule.start_main.as_deref() {
+            None if index == 0 => None,
+            None => return Err(EngineError::CorruptMetadata),
+            Some(start) => Some(resolve_start(start).ok_or(EngineError::CorruptMetadata)?),
+        };
+        let mut converted = PeriodRule {
+            rule_id: Sha256([0; 32]),
+            start_main,
+            include_dirs: rule.include_dirs.clone(),
+            include_files: rule.include_files.clone(),
+            exclude_paths: rule.exclude_paths.clone(),
+            history_no_splice: rule.history_no_splice,
+        };
+        converted = normalized(converted);
+        converted.rule_id = compute_rule_id(&converted);
+        rules.push(converted);
+    }
+    let (blob, hash) = encode(&rules);
+    Ok(FacetPeriods {
+        rules,
+        canonical_blob: blob,
+        canonical_blob_oid: Oid::ZERO,
+        filter_hash: hash,
+    })
+}
+
 /// Write the canonical periods blob into facets.git and record its object id.
 pub fn write_periods_blob(
     facets_repo: &std::path::Path,
