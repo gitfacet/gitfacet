@@ -108,3 +108,28 @@ fn no_profile_fails_closed_without_replacing_branch() {
     fs::remove_dir_all(root).unwrap();
     fs::remove_dir_all(bare).unwrap();
 }
+
+#[test]
+fn missing_origin_head_returns_unsupported() {
+    let root = temp_repo("no-origin-head");
+    let bare = root.with_extension("bare");
+    fs::create_dir_all(&bare).unwrap();
+    run(&bare, &["init", "--bare"]);
+    run(&root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    run(&root, &["push", "-u", "origin", "main"]);
+    let config = root.join("config");
+    fs::create_dir_all(&config).unwrap();
+    let out = invoke(&root, &config);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["status"], "unsupported");
+    assert_eq!(json["exit"], 2);
+    assert_eq!(json["action"], "check_setup");
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(bare).unwrap();
+}

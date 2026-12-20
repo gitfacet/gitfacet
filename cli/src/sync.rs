@@ -517,7 +517,9 @@ fn sync(out: &mut SyncOutput, purge: bool) -> SyncResult<()> {
     let track = format!("refs/remotes/origin/{remote_branch}");
     if git(root, &["config", &format!("branch.{name}.remote")]).map_err(|_| Stop::Unsupported)?
         != "origin"
-        || git(root, &["symbolic-ref", "refs/remotes/origin/HEAD"]).is_ok_and(|s| s != track)
+        || git(root, &["symbolic-ref", "refs/remotes/origin/HEAD"])
+            .map_err(|_| Stop::Unsupported)?
+            != track
     {
         return Err(Stop::Unsupported);
     }
