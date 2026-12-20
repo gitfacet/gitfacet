@@ -109,21 +109,6 @@ The CLI client SHALL be a public client (without a confidential secret), with PK
 - **WHEN** alice signs in then runs `git fetch`
 - **THEN** the gateway refuses the token with HTTP 401
 
-## Multi-profile authentication
-
-Each gateway origin stores an `active` profile name and a `profiles` map in `hosts.json` with owner-only permissions.
-
-`auth login --profile NAME` validates a profile name and updates only that profile. Without the option, the profile name comes from the sanitized email claim truncated to 64 characters or `default`. A successful login activates the selected profile while preserving sibling profiles.
-
-`auth switch` selects a gateway with `--url`, or automatically when exactly one gateway is stored. `--profile` and its `--user` alias select a profile by exact name or unique email. With two profiles and no profile option, the command toggles to the other profile. Three or more profiles require an interactive selection or an explicit profile in non-interactive use.
-
-`auth whoami` and `auth status` report every profile, its active flag, identity, issuer, client ID, token state, UTC expiry, relative expiry, and refresh-token presence. Token and client-secret values are never printed.
-
-`auth logout` accepts `--url`, `--profile`, or `--all`. Removing an active profile promotes a remaining profile. Git configuration (both `credential.<origin>.helper` and the domain-scoped `includeIf` entry plus its managed `.gitconfig` file) is removed only when the final profile for an origin is removed, unless `--skip-git-config` is supplied. `--all` removes all profiles and cleans up git configuration for every removed origin.
-
-The credential helper honors a trimmed, non-empty `GF_PROFILE` value and uses only that profile. Unknown values fail closed. Without `GF_PROFILE`, it uses the active profile. Refresh and erase mutate only the selected profile.
-
-
 ### Requirement: Validate a repository tree
 `gfct validate [PATH] [--read-compat] [--json]` SHALL inspect a Git worktree or plain directory using the shared ACL validator. Strict mode enforces push format rules. Read-compat mode accepts legacy policy syntax while still enforcing size, encoding, cross-file, and compilation checks.
 
@@ -141,3 +126,17 @@ The credential helper honors a trimmed, non-empty `GF_PROFILE` value and uses on
 - **GIVEN** a Git worktree with ignored files or a legacy policy tree
 - **WHEN** validation runs
 - **THEN** ignored files are excluded and `--read-compat` accepts the legacy syntax
+
+## Multi-profile authentication
+
+Each gateway origin stores an `active` profile name and a `profiles` map in `hosts.json` with owner-only permissions.
+
+`auth login --profile NAME` validates a profile name and updates only that profile. Without the option, the profile name comes from the sanitized email claim truncated to 64 characters or `default`. A successful login activates the selected profile while preserving sibling profiles.
+
+`auth switch` selects a gateway with `--url`, or automatically when exactly one gateway is stored. `--profile` and its `--user` alias select a profile by exact name or unique email. With two profiles and no profile option, the command toggles to the other profile. Three or more profiles require an interactive selection or an explicit profile in non-interactive use.
+
+`auth whoami` and `auth status` report every profile, its active flag, identity, issuer, client ID, token state, UTC expiry, relative expiry, and refresh-token presence. Token and client-secret values are never printed.
+
+`auth logout` accepts `--url`, `--profile`, or `--all`. Removing an active profile promotes a remaining profile. Git configuration (both `credential.<origin>.helper` and the domain-scoped `includeIf` entry plus its managed `.gitconfig` file) is removed only when the final profile for an origin is removed, unless `--skip-git-config` is supplied. `--all` removes all profiles and cleans up git configuration for every removed origin.
+
+The credential helper honors a trimmed, non-empty `GF_PROFILE` value and uses only that profile. Unknown values fail closed. Without `GF_PROFILE`, it uses the active profile. Refresh and erase mutate only the selected profile.
