@@ -1,7 +1,9 @@
+# Spec Delta
+
 ## MODIFIED Requirements
 
 ### Requirement: Check before write
-The gateway MUST lock, snapshot all heads and current main policy, then check every commit before one upstream write. Any failure rejects the whole push.
+The gateway SHALL receive a push in a temporary repository created for that push, snapshot all branch heads and the current `main` policy under the repository write lock, apply every check in this capability to each new commit, and write no upstream ref before all checks pass. The result displayed by `git push` SHALL be decided from the targeted upstream branch write and uncached read-back.
 
 #### Scenario: push accepted (04)
 - **GIVEN** bob has cloned and modifies `dev/choix-tech.md` then `dev/notes.md` in two commits
@@ -15,55 +17,93 @@ The gateway MUST lock, snapshot all heads and current main policy, then check ev
 - **THEN** `origin/main` is equal to his local commit, and a fresh clone by bob has the same head
 
 #### Scenario: one faulty commit on a feature branch
-- **GIVEN** bob pushes three commits to `feature/x` and the second changes a path not writable under current `main` policy
+- **GIVEN** bob pushes three commits to `feature/x` and the second changes a path not writable under the current `main` policy
 - **WHEN** the gateway validates the range
 - **THEN** all three are refused and no upstream branch ref changes
 
+## REMOVED Requirements
+
 ### Requirement: Default branch refs only
-The gateway MUST accept one valid `refs/heads/<branch>` command. Tags, namespaces and multi-ref pushes remain refused. Main cannot be created, deleted or forced.
 
-#### Scenario: non-default reference, creation and deletion refused
-- **WHEN** an identity updates, creates, or deletes any `refs/heads/<other>` reference
-- **THEN** the gateway returns `Code::Branch`, leaves upstream unchanged, and reveals no branch state
+**Reason**: Visible non-default branches are now supported under the single main policy authority.
+**Migration**: Apply the branch command, visibility and write predicates in the added requirement.
 
-#### Scenario: tag refused
-- **WHEN** bob runs `git push origin v2`
-- **THEN** the push is refused with the code `branch`
+## ADDED Requirements
 
-#### Scenario: tag or multi-ref push refused
-- **WHEN** a client sends a tag or more than one ref command
+### Requirement: Branch refs accepted under the main policy
+The gateway SHALL accept one `refs/heads/<branch>` command under the current `main` policy. Tags, non-head refs and multi-ref pushes MUST be refused.
+
+#### Scenario: preserved canonical contract
+- **GIVEN** the operation is evaluated under this requirement
+- **WHEN** the implementation applies the contract
+- **THEN** the following canonical clauses remain normative
+
+> The gateway SHALL accept exactly one update command for `refs/heads/<branch>` in the head namespace. The configured default branch (normally `refs/heads/main`) is fast-forward-only and cannot be deleted or force-pushed. A non-default branch may be created, fast-forwarded, safely rewritten with the explicit predicate, or deleted only under its branch-specific safety predicate. Tags, every non-head namespace and multi-ref pushes MUST be refused with `Code::Branch` and a fixed English hint. Hidden-only, suspended, absent and unauthorized branches share an opaque refusal and reveal no branch state.
+
+#### Scenario: non-default reference update is checked under main
+- **GIVEN** bob has a visible `feature/x` facet and the fresh `main` policy grants him write access to its changed paths
+- **WHEN** bob updates exactly `refs/heads/feature/x`
+- **THEN** the gateway checks the range under the current `main` policy, performs one conditional branch write, and leaves `main` unchanged
+
+#### Scenario: non-default branch creation and deletion use safety predicates
+- **GIVEN** a caller creates a branch from an existing visible facet tip or deletes an existing branch
+- **WHEN** the command satisfies the source, exact-lease, visibility, authorization and complete-linear-range predicates
+- **THEN** the gateway accepts the operation without changing any other branch; otherwise it returns an opaque refusal and leaves upstream unchanged
+
+#### Scenario: tag, non-head namespace and multi-ref push refused
+- **WHEN** a client sends a tag, a non-`refs/heads/*` ref, or more than one ref command
 - **THEN** the gateway returns `Code::Branch` and performs no upstream write
 
+
+## MODIFIED Requirements
+
 ### Requirement: Fast-forward only
-Ordinary updates MUST start at the caller facet tip and be linear. Only the explicit safe non-default rewrite predicate permits a non-fast-forward.
+Ordinary updates MUST start from the caller facet tip. The default branch never accepts non-fast-forwards. A non-default rewrite MUST satisfy the safe predicate and exact lease.
+
+#### Scenario: preserved canonical contract
+- **GIVEN** the operation is evaluated under this requirement
+- **WHEN** the implementation applies the contract
+- **THEN** the following canonical clauses remain normative
+
+> When an ordinary update does not start from the caller's current facet tip for its branch, a forced update is attempted without satisfying the safe non-default rewrite predicate, or the upstream refuses the conditional branch write because its expected value is no longer current, the gateway MUST refuse at once with Git's "fetch first" status and the fixed line `remote: git-acl: denied: refs/heads/<branch>: fast-forward: run git pull --rebase and push again`, without changing upstream. The configured default branch never accepts a non-fast-forward update. A non-default branch may use `--force-with-lease` only for the complete safe rewrite predicate under the current main policy.
 
 #### Scenario: author's view behind before the upload
-- **GIVEN** u02's clone is behind its view because u01 wrote in `f-000/`, which u02 reads
+- **GIVEN** u02's `feature/x` clone is behind its view because u01 wrote in `f-000/`, which u02 reads
 - **WHEN** u02 pushes
-- **THEN** git prints `! [rejected] main -> main (fetch first)` with its usual advice, before sending the pack
+- **THEN** git prints `! [rejected] feature/x -> feature/x (fetch first)` with its usual advice, before sending the pack
 
 #### Scenario: author's view moved while the push was queued
-- **GIVEN** u02's push waits behind u01's push on `f-000/`, which u02 reads
+- **GIVEN** u02's push waits behind u01's push on `feature/x`, which u02 reads
 - **WHEN** u01's push is accepted
-- **THEN** u02's `git push` fails with `! [remote rejected] main -> main (fetch first)` and the fixed line, and nothing of it is written
+- **THEN** u02's `git push` fails with `! [remote rejected] feature/x -> feature/x (fetch first)` and the fixed line, and nothing of it is written
 
 #### Scenario: refusal answered after the update of the copy
-- **GIVEN** GitHub refused bob's write because `main` moved to X'
+- **GIVEN** GitHub refused bob's write because `feature/x` moved to X'
 - **WHEN** bob's `git push` returns the refusal
-- **THEN** the served head is already X', and bob's immediate new push is checked at X'
+- **THEN** the served branch head is already X', and bob's immediate new push is checked at X'
 
 #### Scenario: invisible commit arrived in the meantime (04)
 - **GIVEN** carole pushed a change of `rh/direction/grille-salaires.md` after bob's last `git pull`
-- **WHEN** bob pushes a commit on `dev/`
-- **THEN** the push is accepted, since the head of bob's view has not changed, and carole's commit is the parent of bob's commit in the upstream repository
+- **WHEN** bob pushes a commit on `dev/` from his current visible tip
+- **THEN** the push is accepted, since the head of bob's view has not changed, and carole's commit is retained in the upstream replay base
 
 #### Scenario: stale branch lease
 - **GIVEN** another writer advances `feature/x` after the caller's advertisement
 - **WHEN** the caller pushes with the old facet tip
 - **THEN** the gateway refuses with the fixed `fetch first` response and writes nothing
 
+
 ### Requirement: Rights required to write
-Every creation, update and permitted rewrite MUST run `check_push` under main policy. Side policy edits are refused and hidden files survive replay.
+Every commit MUST pass sequential ACL checks against the branch base while rights come from the fresh `main` snapshot. Side policy edits MUST never authorize a push.
+
+#### Scenario: preserved canonical contract
+- **GIVEN** the operation is evaluated under this requirement
+- **WHEN** the implementation applies the contract
+- **THEN** the following canonical clauses remain normative
+
+> Commits `C1, C2, …, Cn` in a push MUST be authorized sequentially starting from the targeted branch's base commit Y while all identity, group and permission decisions come from the fresh default-branch policy head X. Each commit `Ci` MUST respect the effective ACL and file tree produced by the preceding commit `C_{i-1}` (with Y and its upstream paths before `C1`): role at least `write` for an ordinary file (and on its parent folder when creating), role `admin` on `D/.permissions`, and a repository admin for any file under `.org/`. A caller absent from or `NameTaken` in the `main` directory is unauthorized, with no branch-history or hidden-path leak.
+>
+> The effective ACL advances from `Ci` to `C_{i+1}` ONLY when `Ci` produces zero `unauthorized` refusals and its resulting permission files parse cleanly. An unauthorized commit MUST NOT advance the ACL or grant rights to subsequent commits. Authorized revocation, narrowing, folder closure (`inherit: false` excluding the caller), or repository-admin self-demotion in `C1` takes effect immediately for `C2`. Any path hidden at branch base Y or by the main snapshot X remains untouchable for the entire push, and format or directory error redaction MUST NOT leak paths hidden under either policy state. Edits to `.permissions` or `.org/**` on a non-default branch are refused as policy edits and never become authority.
 
 #### Scenario: folder admin
 - **WHEN** alice, `admin` on `dev/`, pushes a `dev/.permissions` that adds `"julien": write`
@@ -82,56 +122,31 @@ Every creation, update and permitted rewrite MUST run `check_push` under main po
 - **WHEN** claire (`write` on `rh/`, not `admin`) pushes `C1` modifying `rh/.permissions` to grant herself `admin` and `C2` creating `rh/prive/.permissions`
 - **THEN** the push is refused with `unauthorized` on both `rh/.permissions` and `rh/prive/.permissions`
 
+#### Scenario: side policy edit cannot authorize a later commit
+- **GIVEN** a feature push first adds a side `.permissions` grant and then edits the newly visible path
+- **WHEN** `check_push` runs under `main`
+- **THEN** both commits are refused under the main policy and no grant is applied
+
 #### Scenario: repository admin who modifies a group
-- **WHEN** etienne adds `julien` to `members` of `.org/groups/rh.yaml` and pushes
+- **WHEN** etienne adds `julien` to `members` of `.org/groups/rh.yaml` on `main` and pushes
 - **THEN** the push is accepted
 
 #### Scenario: repository admin self-demotion in C1 blocks C2 `.org/` edit
-- **WHEN** antoine pushes `C1` removing himself from root `.permissions` (while keeping `etienne: admin`) and `C2` modifying `.org/identities.yaml`
+- **WHEN** antoine pushes `C1` removing himself from root `.permissions` (while keeping `etienne: admin`) and `C2` modifying `.org/identities.yaml` on the targeted branch
 - **THEN** the push is refused with `unauthorized` on `.org/identities.yaml` and nothing is written upstream
 
-#### Scenario: side policy edit cannot authorize a later commit
-- **GIVEN** a feature push first adds a side `.permissions` grant and then edits the newly visible path
-- **WHEN** `check_push` runs
-- **THEN** both commits are refused under main policy and no grant is applied
-
-### Requirement: Branch namespace and command cardinality
-The parser MUST accept one valid head command. Absent, hidden and unauthorized branches use opaque responses. A create CAS reveals no OID or contents.
-
-#### Scenario: tag and multi-ref push refused
-- **WHEN** a client pushes a tag or sends two head commands in one request
-- **THEN** the gateway returns `Code::Branch` and does not change any upstream ref
-
-#### Scenario: hidden branch collision
-- **GIVEN** a hidden branch already uses `feature/x`
-- **WHEN** a caller tries to create `feature/x`
-- **THEN** the fixed create refusal contains no hidden branch OID, path, identity or policy detail
-
-### Requirement: Conditional write with an explicit expected value
-Each branch write MUST use one exact `--force-with-lease` and one bounded uncached read-back. Creation expects zero. Uncertain outcomes are never accepted.
-
-#### Scenario: upstream rewound to an ancestor during the push
-- **GIVEN** the checks of claire's push on the default branch ran at X1, then the default branch is moved upstream back to X0, an ancestor of X1
-- **WHEN** the gateway writes with the expected value X1
-- **THEN** git aborts locally with `[rejected] … (stale info)` before uploading (or the upstream refuses the conditioned update if the rewind happened after advertisement), nothing is written, the push fails with `fetch first`, and the gateway follows X0 before answering
-
-#### Scenario: write between the head check and the sending
-- **GIVEN** the upstream advertised `<default_branch>` = X at the start of the write exchange
-- **WHEN** another writer moves `<default_branch>` to X' before the gateway's update is applied
-- **THEN** the upstream refuses the update expected at X, and nothing of the push is written on X'
-
-#### Scenario: small push on a big repository
-- **GIVEN** a repository of 1.2 GiB and u01 who adds a 1 KiB file on `<default_branch>`
-- **WHEN** the push is written
-- **THEN** the gateway downloads nothing of the repository from the upstream, and sends only the new commit, its new trees and the new file
-
-#### Scenario: concurrent branch update
-- **GIVEN** two callers pass validation against the same `feature/x` head
-- **WHEN** the first CAS succeeds
-- **THEN** the second CAS fails with the fixed stale response and cannot erase the first update
-
 ### Requirement: Push result read back from the upstream repository
-The result MUST follow the upstream write and uncached branch read-back. Upstream text is never relayed. Positive proof wins, otherwise refusal or unknown is fixed.
+The gateway MUST decide every push from one bounded uncached read-back of the targeted branch, with positive proof taking precedence and uncertainty returning the fixed unknown outcome.
+
+#### Scenario: preserved canonical contract
+- **GIVEN** the operation is evaluated under this requirement
+- **WHEN** the implementation applies the contract
+- **THEN** the following canonical clauses remain normative
+
+> After each write attempt, the gateway MUST read back the targeted branch head upstream, uncached, retrying for 10 s in all, and decide from it, never from a return code alone:
+> - Positive read-back precedence: succeeded if the targeted branch head is the written commit C or descends from it (walking at most 100 commits above the checked expected head X).
+> - Pre-upload stale-lease rollback/conflict rule (#91 `server/crates/gateway/src/push.rs` `conclude`): when `git push --force-with-lease=refs/heads/<branch>:<X>` fails locally before sending any packfile with `[rejected] … (stale info)` and the read-back is non-positive, the push MUST fail with `fetch first` per `"Fast-forward only"`, never `push outcome unknown`.
+> - Otherwise, the push is refused (`fetch first` per `"Fast-forward only"` when GitHub's `[remote rejected]` status line for the targeted ref reports `non-fast-forward`, or code `upstream` for any other GitHub `[remote rejected]` status line refusing that ref such as a branch rule or hook) ONLY if the write failed with that status line AND the read-back provably cannot contain C (X read twice at least 1 s apart, or a descendant of X without C); any other outcome MUST fail with `push outcome unknown` carrying `git-acl: push outcome unknown: run git fetch to check whether your commit is on <branch>`, never a refusal.
 
 #### Scenario: push written despite a failure reported by the upstream write (19)
 - **GIVEN** the upstream applied bob's write and the write call then reported a failure or lost its answer (name kept from #89: the write no longer goes through FacetEngine)
@@ -200,7 +215,44 @@ The result MUST follow the upstream write and uncached branch read-back. Upstrea
 - **THEN** carole's `git push` succeeds, and the served head follows "Rules of a new head that cannot be loaded" (`reference-repository` capability)
 
 #### Scenario: accepted write with changed facet tip
-- **GIVEN** the upstream branch contains the written commit but current main policy changes the caller's projection
+- **GIVEN** the upstream branch contains the written commit but current `main` policy changes the caller's projection
 - **WHEN** read-back completes
 - **THEN** the push succeeds with the fixed `VIEW_DIFFERS` warning and no hidden text
+
+
+### Requirement: Conditional write with an explicit expected value
+Each branch write MUST use one exact `--force-with-lease=refs/heads/<branch>:<expected>` and one bounded uncached read-back. Creation expects zero. The expected value is the exact branch head checked under the lock, not a write-time advertisement. A non-default rewrite is permitted only under the safe predicate in this capability. Uncertain outcomes are never accepted.
+
+#### Scenario: upstream rewound to an ancestor during the push
+- **GIVEN** the checks of claire's push on `feature/x` ran at X1, then `feature/x` is moved upstream back to X0, an ancestor of X1
+- **WHEN** the gateway writes with the expected value X1
+- **THEN** git aborts locally with `[rejected] … (stale info)` before uploading (or the upstream refuses the conditioned update if the rewind happened after advertisement), nothing is written, the push fails with `fetch first`, and the gateway follows X0 before answering
+
+#### Scenario: write between the head check and the sending
+- **GIVEN** the upstream advertised `feature/x` = X at the start of the write exchange
+- **WHEN** another writer moves `feature/x` to X' before the gateway's update is applied
+- **THEN** the upstream refuses the update expected at X, and nothing of the push is written on X'
+
+#### Scenario: small push on a big repository
+- **GIVEN** a repository of 1.2 GiB and u01 who adds a 1 KiB file on `feature/x`
+- **WHEN** the push is written
+- **THEN** the gateway downloads nothing of the repository from the upstream, and sends only the new commit, its new trees and the new file
+
+#### Scenario: concurrent branch update
+- **GIVEN** two callers pass validation against the same `feature/x` head
+- **WHEN** the first CAS succeeds
+- **THEN** the second CAS fails with the fixed stale response and cannot erase the first update
+
+
+### Requirement: Branch namespace and command cardinality
+The parser MUST accept exactly one valid `refs/heads/<branch>` command. Absent, hidden, suspended and unauthorized branches use opaque responses. Creation uses an existing visible facet tip as its exact source and a zero expected-old lease. A create CAS reveals no OID or contents. Tags, non-head namespaces and multiple commands are refused before any upstream write.
+
+#### Scenario: tag and multi-ref push refused
+- **WHEN** a client pushes a tag or sends two head commands in one request
+- **THEN** the gateway returns `Code::Branch` and does not change any upstream ref
+
+#### Scenario: hidden branch collision
+- **GIVEN** a hidden branch already uses `feature/x`
+- **WHEN** a caller tries to create `feature/x`
+- **THEN** the fixed create refusal contains no hidden branch OID, path, identity or policy detail
 

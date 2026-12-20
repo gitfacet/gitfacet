@@ -1,0 +1,192 @@
+# Foundation 2 design
+
+## Scope and invariants
+
+Foundation 2 adds caller-scoped branches while keeping the configured default branch, called
+`main` below, as the only policy authority. The implementation target is `origin/main` commit
+`7ce0851` and the code paths listed in the implementation map. A branch head selects content in
+the upstream DAG. It never selects an ACL, identity directory, policy history or history floor.
+
+The design keeps four invariants.
+
+1. Every request resolves the caller once against the fresh verified `main` head. The resulting
+   policy snapshot is used for every branch in that request.
+2. A hidden-only branch is indistinguishable from an absent branch. A mixed branch is visible only
+   to callers who can see at least one path in its projected view.
+3. A source vertex projected under the same repository, caller and `main` snapshot has one
+   canonical facet object, even when it is reached from `main` and a feature branch.
+4. Every write has one exact expected-old lease, one upstream write, and one bounded uncached
+   read-back. An uncertain result is never accepted.
+
+ADR-024 records the decision. This document maps it to the code, data model and protocol work.
+
+## Implementation map at `origin/main` `7ce0851`
+
+| Area | Existing code and line range | Foundation 2 work |
+| --- | --- | --- |
+| Branch limit | `server/crates/gateway/src/config.rs:99-106` | Keep `GITACL_MAX_BRANCHES`, default 100, and apply it to the complete head snapshot. |
+| Head filtering | `server/crates/gateway/src/proxy.rs:1821-1850` | Replace default-only retention with bounded caller-filtered branch evaluation. |
+| Native head storage | `server/crates/facet-engine/src/policy_store.rs:182-239` | Retain validated non-default heads under one policy snapshot and never import side policy. |
+| Remote synchronization | `server/crates/facet-engine/src/sync.rs:423-464,482-542` | Fetch `refs/heads/*` with `--no-tags`, verify every returned OID, publish atomically, and prune deleted heads after validation. |
+| Push admission | `server/crates/gateway/src/push.rs:700-747,836-873` | Snapshot all heads under the write lock and compare each command with the caller's branch facet tip. |
+| Replay and CAS | `server/crates/gateway/src/push.rs:898-1005,1054-1144` | Add create, branch fast-forward, safe rewrite and delete predicates while preserving full upstream hidden content. |
+| Facet reads | `server/crates/gateway/src/facet_read.rs:127-265` | Accept a visible branch ref only after the main-policy freshness gate and exact-want check. |
+| Projection | `server/crates/facet-engine/src/project.rs:85-119,464-790` | Reuse the Foundation 1 DAG projection and map each branch source vertex through the same canonical writer. |
+| Policy store | `server/crates/facet-engine/src/policy_store.rs:716-785` | Key periods, branch watermarks and policy metadata by the verified main snapshot. |
+| Ref transaction | `server/crates/facet-engine/src/refs.rs:18-35,82-220` | Publish branch refs and metadata in one old-OID-checked transaction. |
+| Freshness | `server/crates/facet-engine/src/freshness.rs:11-225` | Fence every branch when main permissions, identity binding or mapping validity changes. |
+| Mappings | `server/crates/facet-engine/src/mapping.rs:33-220` | Maintain shared `f2m` and `m2f` roots for a fixed policy snapshot and branch watermark. |
+| ACL resolution | `server/crates/core/src/acl_store.rs:35-46,570-636,991-1136` | Resolve `.org` and `.permissions` at main, then apply the result to branch trees and history bounds. |
+| Replay eligibility | `server/crates/core/src/replay_check.rs:13-109` | Check branch-local edits against main-defined rights before replay and refuse side policy authority. |
+| CLI recovery | `cli/src/sync.rs:471-575,578-779` | Use the checked-out branch merge ref and origin tracking ref. Extend the Foundation 1 JSON result with `remote_deleted`. |
+
+## Policy authority and visibility
+
+`NativePolicyStore` loads `.org/identities.yaml` v3 or the `.org/users.yaml` v2 fallback,
+`.org/groups/*.yaml` and every `**/.permissions` file from the verified `main` head. It calls
+`acl.resolve_person(claimed)` before compiling any branch view. `Unlisted` and `NameTaken` map to
+`403 ACCESS_DENIED`. A listed caller whose requested view is empty maps to the existing
+`git-acl: no access to this repository` response.
+
+The branch tree is projected with that policy snapshot. A side branch may contain policy-shaped
+files as ordinary content, but those files cannot grant rights, change a history boundary or
+change identity resolution. A push that changes `.org/**` or `**/.permissions` on a non-default
+branch is refused before replay with the fixed policy-path refusal.
+
+The advertisement path evaluates every candidate branch against the caller's projected content.
+Branches with no visible path are omitted from Git `info/refs`, protocol-v2 `ls-refs`, web branch
+selectors and MCP responses. Direct requests return the same opaque result as an unknown branch.
+A branch with mixed visible and hidden paths is advertised to the caller who can see its visible
+paths. The response contains no hidden branch OID or private path. A create-only name collision
+can still reveal that a shared ref name is occupied to a caller who has write access in the
+namespace. This is the documented P-14 residual oracle and its response is fixed and redacted.
+
+The freshness gate rechecks main before a pack, web read, MCP read or push. A revoke, identity
+removal, directory closure or identity reassignment on main fences every old branch namespace.
+The advertisement cache key is `(RepoKey, main_head, visible_branches_digest, filter_sha256)`.
+The digest covers every visible branch name and tip, so an update, deletion or suspension of one
+feature branch invalidates the caller's advertisement immediately.
+
+## Shared DAG and suspended branches
+
+Foundation 1 supplies the ordered main boundary timeline, all-parent reachability proof,
+retained-move closure and canonical commit writer. Foundation 2 supplies each branch's source
+head to that same projection function. For a fixed `(repository, principal, main_policy_snapshot,
+source_vertex)`, `f2m` and `m2f` resolve to the same facet object regardless of whether the source
+vertex is reached through main or a feature branch. Parent order, simplified ancestors, commit
+bytes and mapping representative follow Foundation 1 rules.
+
+A branch with no visible common ancestor with the current projected main timeline becomes
+`SuspendedNoAnchor`. The engine removes it from advertisement and read routes, keeps its private
+upstream and facet objects for reconciliation, and never invents a merge base. Re-anchoring is an
+explicit operation. It must start from a visible main or visible branch commit and pass the same
+linear `check_push` rules under the current main snapshot.
+
+Checkpoint metadata stores the branch upstream watermark, facet tip, policy snapshot, period root,
+`f2m` root and `m2f` root. Reuse requires verified ancestry, identical policy semantics and move
+masks, complete parent frontiers, valid metadata and the same mapping version. A revoke, retained
+move, shifted floor, rewrite, missing object or untrusted restore fences affected checkpoints and
+forces a root or earliest-safe rebuild. A failed branch transaction leaves no visible partial ref.
+
+Branch fan-out is bounded by `GITACL_MAX_BRANCHES` and the existing engine history, period,
+canonical-blob, ancestry, memory and wall-time limits. Branch-specific queue and object-visit
+counters are charged to the same deadline. Exceeding a branch budget hides that branch and emits a
+redacted alert. It does not fail `/ready`, hide main or replace a healthy branch cache. A main
+policy or main storage failure keeps the existing repository-wide 503 readiness behavior.
+
+## Branch write predicates
+
+Each receive-pack request contains exactly one `refs/heads/<branch>` command. Tags, namespaces,
+push options and multiple commands are refused before an upstream call.
+
+### Creation
+
+Creation uses `old = 0000…` and a source that is an existing, currently visible facet tip for the
+caller. The source may be main or another visible branch. Orphan roots, hidden bases, stale
+ancestors, ambiguous sources and occupied names receive the fixed opaque refusal. The first new
+commit has the visible source tip as its exact parent. The range is non-empty, linear and checked
+sequentially against the current main policy. The upstream write uses an empty expected-value
+lease.
+
+### Fast-forward update
+
+An ordinary update requires `cmd.old` to equal the caller's current facet tip for that branch. The
+new range is a non-empty single-parent chain. Each commit passes `check_push` sequentially under
+main. Replay begins from the full upstream branch head, so hidden files remain in the replay tree
+and only authorized changes are applied. The branch write uses one exact
+`--force-with-lease=refs/heads/<branch>:<old>` and one bounded read-back.
+
+### Non-fast-forward update
+
+The default branch never accepts a non-fast-forward update. A non-default rewrite is accepted only
+when all predicates hold.
+
+- The expected-old lease equals the current upstream branch tip.
+- The old branch range since its merge-base with main contains no hidden path or commit outside
+  the caller's readable and writable facet.
+- The new base is a visible commit on main or a visible ancestor of main.
+- The new range is complete, linear and checked under the current main policy.
+- No policy file is changed on the non-default branch.
+- Replay preserves hidden files and valid policy state from the full upstream branch base.
+
+Unknown, hidden or mixed-authority evidence fails closed with the opaque `fast-forward` refusal.
+`--force-with-lease` is the only force mechanism. A failed lease never retries the write.
+
+### Deletion
+
+Deleting main always fails. Deleting another branch requires a fresh exact lease and either
+repository-admin authority or write/admin authority over every path changed by that branch relative
+to its main anchor. A narrow-facet caller cannot delete a branch containing changes outside that
+scope. Absent, hidden and unauthorized branches share the same opaque refusal. Successful deletion
+removes the branch ref and its served facet only after the replacement branch snapshot is durable.
+
+## Reference synchronization and readiness
+
+`MainRepository` requests a bounded head list, rejects an over-limit response without publishing a
+partial snapshot, fetches missing objects into one store, verifies every expected OID, sets `HEAD`
+to main and prunes refs absent from the validated snapshot. Tags and non-head namespaces remain
+absent. A deleted feature branch is removed from future advertisements after the new snapshot is
+committed.
+
+Main rule loading keeps the Foundation 1 fail-closed behavior with `GITACL_RULES_FAIL_SECS=30`.
+A broken main policy, invalid period, unprovable main boundary or timeout returns generic 503,
+keeps `/ready` at 503, logs `ALERT rules unavailable` without paths and never serves old main
+rules. A failure limited to a feature branch hides only that branch. Healthy main and other
+branches remain ready and available.
+
+## `gfct sync` on tracked non-default branches
+
+`gfct sync` continues to use the guarded Foundation 1 flow. Before fetch it saves local HEAD,
+the tracked tip and reflog evidence. It fetches exactly the checked-out branch's configured merge
+ref, proves the old remote line, and replays only proven eligible local commits. Rewrites, dirty
+work, conflicts, unknown ancestry and missing rights retain the existing quarantine and stable
+exit behavior.
+
+A remote deletion is not silently recreated. `--json` returns version 1 with
+`status: "remote_deleted"`, `exit: 0`, `transition: null`, `replayed: 0`,
+`quarantine_ref: null`, `action: "remote_deleted"` and the existing `purge` field. Local evidence
+and recoverable refs remain intact. The command never pushes.
+
+## Foundation 3 handoff
+
+Foundation 2 exposes authoritative, caller-scoped branch tips and a checked server write boundary.
+Foundation 3 may store pull-request records outside Git, compute filtered diffs between two already
+authorized branch tips and request a reviewed merge through this same checked write path.
+Foundation 3 must use the branch visibility and main-policy checks again at execution time. It may
+not create a second ACL authority, read hidden branch names, bypass the exact lease, or ask
+FacetEngine to publish a synthetic merge. Review permissions, comments, merge buttons, CI status
+and automatic merge commits remain outside Foundation 2.
+
+## Verification plan
+
+The implementation is complete only when the following properties are covered by unit and
+integration tests.
+
+- A revoke on main fences every branch before any object is sent.
+- A hidden-only branch has the same response as a missing branch across Git, web and MCP.
+- A visible branch created from a visible tip has a linear checked range and one conditional write.
+- A safe rewrite preserves hidden files and refuses mixed-authority evidence.
+- A deleted branch is pruned only after a validated all-head snapshot.
+- A malformed feature branch leaves `/ready`, main and healthy feature branches available.
+- Shared source vertices have identical facet OIDs across branches under one main snapshot.
+- `gfct sync --json` returns the documented `remote_deleted` outcome without recreating a ref.
