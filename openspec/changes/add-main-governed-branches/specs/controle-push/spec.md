@@ -223,7 +223,7 @@ A receive-pack request SHALL contain exactly one valid `refs/heads/<branch>` com
 - **WHEN** the implementation applies the contract
 - **THEN** the following canonical clauses remain normative
 
-> A receive-pack request SHALL contain exactly one ref command named `refs/heads/<branch>` and passing Git refname rules under the current `main` policy. The configured default branch (normally `refs/heads/main`) is fast-forward-only and cannot be deleted or force-pushed. A non-default branch may be created from an existing visible facet tip with a zero expected-old lease and a non-empty linear checked range, fast-forwarded from the caller's current facet tip, safely rewritten via `--force-with-lease` under the complete safe rewrite predicate, or deleted under a fresh exact lease by a repository `admin` or by a caller with `write`/`admin` under fresh `main` over a non-empty union of paths touched across `anchor..branch_tip`. Tags, every non-head namespace and multi-ref pushes such as `git push --all` MUST be refused with `Code::Branch` and a fixed English hint before any upstream write. Hidden-only, suspended (for the caller), absent and unauthorized branches share an opaque refusal and reveal no branch state, and a create CAS collision reveals no hidden branch OID, path, identity or policy detail.
+> A receive-pack request SHALL contain exactly one ref command named `refs/heads/<branch>` and passing Git refname rules under the current `main` policy. The configured default branch (normally `refs/heads/main`) is fast-forward-only and cannot be deleted or force-pushed. A non-default branch may be created from an existing visible facet tip with a zero expected-old lease and a non-empty linear checked range (refused with `Code::Branch` under the write lock when the upstream head snapshot already has `>= GITACL_MAX_BRANCHES` total heads, while updates and deletions remain operational at the ceiling), fast-forwarded from the caller's current facet tip, safely rewritten via `--force-with-lease` under the complete safe rewrite predicate, or deleted under a fresh exact lease by a repository `admin` or by a caller with `write`/`admin` under fresh `main` over a non-empty union of paths touched across `anchor..branch_tip`. Tags, every non-head namespace and multi-ref pushes such as `git push --all` MUST be refused with `Code::Branch` and a fixed English hint before any upstream write. Hidden-only, suspended (for the caller), absent and unauthorized branches share an opaque refusal and reveal no branch state, and a create CAS collision reveals no hidden branch OID, path, identity or policy detail.
 
 #### Scenario: tag and multi-ref push refused
 - **WHEN** a client pushes a tag, a non-`refs/heads/*` ref, or sends two head commands in one request
@@ -238,6 +238,11 @@ A receive-pack request SHALL contain exactly one valid `refs/heads/<branch>` com
 - **GIVEN** a caller creates a branch from an existing visible facet tip or deletes an existing branch
 - **WHEN** the command satisfies the source, exact-lease, visibility, authorization and complete-linear-range predicates
 - **THEN** the gateway accepts the operation without changing any other branch; otherwise it returns an opaque refusal and leaves upstream unchanged
+
+#### Scenario: branch creation at ceiling refused while updates and deletions stay operational
+- **GIVEN** the upstream head snapshot already has `GITACL_MAX_BRANCHES` total heads (default `1000`)
+- **WHEN** a caller attempts to create a new branch through the gateway
+- **THEN** the gateway refuses creation with `Code::Branch` before any upstream write, while updates and deletions on existing visible branches remain operational
 
 #### Scenario: hidden branch collision
 - **GIVEN** a hidden branch already uses `feature/x`

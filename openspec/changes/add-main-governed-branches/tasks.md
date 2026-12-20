@@ -14,8 +14,7 @@
 
 ## 2. FacetEngine branches and recovery
 
-- [ ] 2.1 Fetch all heads with `--no-tags`, enforce the configured ceiling and prune only deleted
-  heads. Keep the default branch required.
+- [ ] 2.1 Fetch all heads with `--no-tags`, raise the default `GITACL_MAX_BRANCHES` anti-DoS ceiling to `1000` (across `config.rs`, `policy_store.rs`, `sync.rs`), enforce it on the complete head snapshot, and prune only deleted heads. Keep the default branch required.
 - [ ] 2.2 Key branch checkpoints and mappings by repository, facet key and main policy snapshot.
   Reuse immutable projected objects and validate every incoming edge before reuse.
 - [ ] 2.3 Apply the same main boundary timeline and canonical DAG writer to main and branch
@@ -31,8 +30,7 @@
 
 - [ ] 3.1 Advertise only visible branch facet tips and check every upload want against a fresh
   caller-scoped branch snapshot.
-- [ ] 3.2 Implement exact branch creation source, linear update, safe rewrite predicate, and
-  deletion authorization under one repository write lock and one CAS write.
+- [ ] 3.2 Implement exact branch creation source (including the pre-creation `GITACL_MAX_BRANCHES` ceiling guard under the write lock), linear update, safe rewrite predicate, and deletion authorization under one repository write lock and one CAS write.
 - [ ] 3.3 Test lease races, hidden commits, mixed readers, hidden policy paths, orphan roots,
   merges, remote deletion and branch ceiling behavior.
 - [ ] 3.4 Preserve hidden upstream files during branch replay and refuse all side-branch policy

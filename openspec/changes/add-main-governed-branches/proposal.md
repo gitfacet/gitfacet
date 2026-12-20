@@ -10,7 +10,7 @@ independent while their effective policy remains current `main`.
 
 ## What changes
 
-- Fetch and materialize a bounded set of heads with `GITACL_MAX_BRANCHES=100` by default.
+- Fetch and materialize a bounded set of heads with `GITACL_MAX_BRANCHES=1000` by default (configurable anti-DoS ceiling, with a pre-creation guard so gateway pushes cannot exceed it).
 - Resolve every branch's caller rights, directory and history boundaries from the fresh `main`
   policy snapshot. Reject policy-file edits on non-default branches.
 - Advertise and serve only branches with visible content. Hidden-only branches are indistinguishable

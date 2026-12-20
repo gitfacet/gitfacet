@@ -24,7 +24,7 @@ ADR-024 records the decision. This document maps it to the code, data model and 
 
 | Area | Existing code and line range | Foundation 2 work |
 | --- | --- | --- |
-| Branch limit | `server/crates/gateway/src/config.rs:99-106` | Keep `GITACL_MAX_BRANCHES`, default 100, and apply it to the complete head snapshot. |
+| Branch limit | `server/crates/gateway/src/config.rs:99-106`, `server/crates/facet-engine/src/policy_store.rs:73,93`, `server/crates/facet-engine/src/sync.rs:38` | Raise `GITACL_MAX_BRANCHES` default from 100 to 1000 (configurable anti-DoS ceiling), apply it to the complete head snapshot, and enforce a pre-creation ceiling guard under the write lock. |
 | Head filtering | `server/crates/gateway/src/proxy.rs:1821-1850` | Replace default-only retention with bounded caller-filtered branch evaluation. |
 | Native head storage | `server/crates/facet-engine/src/policy_store.rs:182-239` | Retain validated non-default heads under one policy snapshot and never import side policy. |
 | Remote synchronization | `server/crates/facet-engine/src/sync.rs:423-464,482-542` | Fetch `refs/heads/*` with `--no-tags`, verify every returned OID, publish atomically, and prune deleted heads after validation. |
@@ -114,7 +114,10 @@ push options and multiple commands are refused before an upstream call.
 ### Creation
 
 Creation uses `old = 0000…` and a source that is an existing, currently visible facet tip for the
-caller. The source may be main or another visible branch. Orphan roots, hidden bases, stale
+caller. Under the write lock, if the current upstream head snapshot already contains at least
+`GITACL_MAX_BRANCHES` total heads, creation MUST be refused with `Code::Branch` before any upstream
+write (while fast-forward updates, safe rewrites and deletions remain operational at the ceiling).
+The source may be main or another visible branch. Orphan roots, hidden bases, stale
 ancestors, ambiguous sources and occupied names receive the fixed opaque refusal. The first new
 commit has the visible source tip as its exact parent. The range is non-empty, linear and checked
 sequentially against the current main policy. The upstream write uses an empty expected-value
