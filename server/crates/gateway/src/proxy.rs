@@ -23,10 +23,12 @@ use gitacl_core::BranchSnapshot;
 use gitacl_core::{
     gitcmd, log_id, parse_git_path, private_dir, AuthenticatedIdentity, Bounded, FacetKey,
     FacetStore, FreshnessDecision, FreshnessRequest, IdentityProvider, NeverServeReason, Oid,
-    PolicyStore, ProjectRequest, ProjectionMode, RepoKey, RepoPath, RepoSession, RequestTarget,
-    RulesError, TenantError, TenantResolver, Verdict, ViewError,
+    PolicyStore, ProjectRequest, ProjectionMode, ReplayCheckError, ReplayCheckInput, RepoKey,
+    RepoPath, RepoSession, RequestTarget, RulesError, TenantError, TenantResolver, Verdict,
+    ViewError, MAX_REPLAY_CHECK_BODY,
 };
 use ring::{digest, hmac};
+use serde::Deserialize;
 
 use crate::limits::Limits;
 use crate::pktline::{self, UploadRequest};
@@ -219,10 +221,15 @@ pub enum Route {
     ReceiveAdvertise,
     /// `POST …/git-receive-pack`.
     ReceivePack,
+    /// `POST …/gitfacet/replay-check`.
+    ReplayCheck,
     NotFound,
 }
 
 pub fn route(method: &Method, suffix: &str, query: Option<&str>) -> Route {
+    if suffix == "/gitfacet/replay-check" && query.is_some() {
+        return Route::NotFound;
+    }
     // Exactly one `service` parameter: duplicates make the request ambiguous (T-URL-05).
     let mut services = query
         .into_iter()
@@ -237,8 +244,31 @@ pub fn route(method: &Method, suffix: &str, query: Option<&str>) -> Route {
         (&Method::POST, "/git-upload-pack", _) => Route::Upload,
         (&Method::GET, "/info/refs", Some("git-receive-pack")) => Route::ReceiveAdvertise,
         (&Method::POST, "/git-receive-pack", _) => Route::ReceivePack,
+        (&Method::POST, "/gitfacet/replay-check", None) => Route::ReplayCheck,
         _ => Route::NotFound,
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplayCheckWire {
+    version: u8,
+    tip: String,
+    paths: Vec<String>,
+}
+
+fn parse_replay_check_input(body: &[u8]) -> Result<ReplayCheckInput, ReplayCheckError> {
+    let wire: ReplayCheckWire =
+        serde_json::from_slice(body).map_err(|_| ReplayCheckError::Malformed)?;
+    if wire.version != 1 {
+        return Err(ReplayCheckError::Malformed);
+    }
+    let tip = Oid::from_hex(&wire.tip).map_err(|_| ReplayCheckError::Malformed)?;
+    gitacl_core::validate_paths(&wire.paths)?;
+    Ok(ReplayCheckInput {
+        tip,
+        paths: wire.paths,
+    })
 }
 
 /// `(username, password)` from `Authorization: Basic`. The token is the password.
@@ -994,6 +1024,7 @@ where
         match route {
             Route::Advertise => self.advertise(&session, &identity).await,
             Route::Upload => self.upload(session, &identity, req).await,
+            Route::ReplayCheck => self.replay_check(session, &identity, req).await,
             Route::ReceiveAdvertise => {
                 if let Err(response) =
                     self.admit_push(&session.tenant, &identity, req.headers(), false)
@@ -2125,6 +2156,143 @@ where
         Ok(caps)
     }
 
+    /// Read-only caller-scoped eligibility check used by `gfct sync` before replaying local
+    /// commits. The current H and V are established first, and only the materialized facet tree
+    /// is inspected. No upstream or facet reference is written by this route.
+    async fn replay_check(
+        &self,
+        s: RepoSession,
+        identity: &AuthenticatedIdentity,
+        req: Request<Body>,
+    ) -> Response<Body> {
+        if req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.split(';').next().unwrap_or_default().trim())
+            != Some("application/json")
+        {
+            return text(StatusCode::BAD_REQUEST, "git-acl: malformed replay check");
+        }
+        let body = match tokio::time::timeout(
+            UPLOAD_BODY_WAIT,
+            axum::body::to_bytes(req.into_body(), MAX_REPLAY_CHECK_BODY + 1),
+        )
+        .await
+        {
+            Ok(Ok(value)) if value.len() <= MAX_REPLAY_CHECK_BODY => value,
+            Ok(Ok(_)) | Ok(Err(_)) => {
+                return text(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "git-acl: request body too large",
+                )
+            }
+            Err(_) => return text(StatusCode::REQUEST_TIMEOUT, "git-acl: request timed out"),
+        };
+        let input = match parse_replay_check_input(&body) {
+            Ok(value) => value,
+            Err(_) => return text(StatusCode::BAD_REQUEST, "git-acl: malformed replay check"),
+        };
+
+        // Resolve H and the caller's current V through the same fresh policy/facet path as reads.
+        // In particular, never inspect the submitted tip in the repository before this compare.
+        let snapshot = match self.current_branches(&s).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        let Some(head) = snapshot.heads.get(s.tenant.default_branch()) else {
+            return text(
+                StatusCode::FORBIDDEN,
+                "git-acl: no access to this repository",
+            );
+        };
+        // This route must remain strictly read-only.  Do not call `ensure_facet_view`, whose
+        // normal read path is allowed to materialize an out-of-date facet.  A replay check only
+        // succeeds when the already-published facet is fresh, otherwise it fails closed.
+        let acl = match self.gw.policy.rules_at(&s, head).await {
+            Ok(value) => value,
+            Err(error) => return self.rules_failure(&s, &identity.person, &error).await,
+        };
+        let person = match Self::resolve_name(&acl, identity) {
+            Ok(person) => person,
+            Err(acl::DirectoryError::Unlisted | acl::DirectoryError::NameTaken(_)) => {
+                return text(
+                    StatusCode::FORBIDDEN,
+                    "git-acl: no access to this repository",
+                )
+            }
+        };
+        let native = match self.gw.policy.view_native_at(&s, head, &person).await {
+            Ok(Some(view)) => view,
+            Ok(None) => {
+                return text(
+                    StatusCode::FORBIDDEN,
+                    "git-acl: no access to this repository",
+                )
+            }
+            Err(_) => return unavailable(),
+        };
+        let periods = gitfacet_engine::periods_codec::from_native_view(&native, |commit| {
+            Oid::from_hex(commit).ok()
+        });
+        if periods.rules.is_empty() {
+            return text(
+                StatusCode::FORBIDDEN,
+                "git-acl: no access to this repository",
+            );
+        }
+        let key = FacetKey {
+            repo: s.cache_key(),
+            filter_hash: periods.filter_hash,
+        };
+        let remote_head = match Oid::from_hex(head) {
+            Ok(value) => value,
+            Err(_) => return unavailable(),
+        };
+        let current_tip = match self
+            .gw
+            .facets
+            .freshness(FreshnessRequest {
+                key,
+                branch: s.tenant.default_branch().to_string(),
+                remote_head,
+                periods,
+                allow_content_lag: false,
+            })
+            .await
+        {
+            Ok(FreshnessDecision::ServeNow {
+                facet_tip: Some(tip),
+                ..
+            }) => tip,
+            Ok(FreshnessDecision::ServeNow {
+                facet_tip: None, ..
+            })
+            | Ok(FreshnessDecision::UpdateFirst { .. })
+            | Ok(FreshnessDecision::NeverServe { .. })
+            | Err(_) => return unavailable(),
+        };
+        if input.tip != current_tip {
+            // Deliberately fixed and independent of the submitted object or paths.
+            return text(StatusCode::CONFLICT, "git-acl: stale facet tip");
+        }
+
+        let tree = match self.gw.facets.read_tree(&s.cache_key(), current_tip).await {
+            Ok(value) => value,
+            Err(_) => return unavailable(),
+        };
+        let eligible = gitacl_core::replay_check_eligible(&acl, &person, &tree, &input.paths);
+        no_store(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({"eligible": eligible}).to_string(),
+                ))
+                .unwrap(),
+        )
+    }
+
     /// Execute native upload-pack after validating every requested tip.
     async fn upload(
         &self,
@@ -2711,6 +2879,35 @@ mod tests {
             route(&Method::POST, "/git-upload-pack", None),
             Route::Upload
         );
+        assert_eq!(
+            route(&Method::POST, "/gitfacet/replay-check", None),
+            Route::ReplayCheck
+        );
+        assert_eq!(
+            route(
+                &Method::POST,
+                "/gitfacet/replay-check",
+                Some("unexpected=query")
+            ),
+            Route::NotFound
+        );
+    }
+
+    #[test]
+    fn replay_check_input_is_bounded_and_opaque() {
+        let tip = "0123456789012345678901234567890123456789";
+        let body = format!(r#"{{"version":1,"tip":"{tip}","paths":["src/a"]}}"#);
+        let input = parse_replay_check_input(body.as_bytes()).unwrap();
+        assert_eq!(input.tip.to_string(), tip);
+        assert_eq!(input.paths, ["src/a"]);
+        assert!(parse_replay_check_input(
+            format!(r#"{{"version":1,"tip":"{tip}","paths":["../secret"]}}"#).as_bytes()
+        )
+        .is_err());
+        assert!(parse_replay_check_input(
+            format!(r#"{{"version":1,"tip":"{tip}","paths":[],"extra":true}}"#).as_bytes()
+        )
+        .is_err());
     }
 
     #[test]

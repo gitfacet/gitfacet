@@ -154,13 +154,15 @@ async fn try_acquire_connection(
 ) -> Response {
     let Ok(permit) = slots.try_acquire_owned() else {
         let body = Body::from("git-acl: instance busy, retry in 5 s\n");
-        return Response::builder()
-            .status(StatusCode::SERVICE_UNAVAILABLE)
-            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .header(header::CONTENT_LENGTH, 37)
-            .header(header::RETRY_AFTER, "5")
-            .body(body)
-            .expect("valid busy response");
+        return crate::proxy::no_store(
+            Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .header(header::CONTENT_LENGTH, 37)
+                .header(header::RETRY_AFTER, "5")
+                .body(body)
+                .expect("valid busy response"),
+        );
     };
     let response = next.run(request).await;
     drop(permit);

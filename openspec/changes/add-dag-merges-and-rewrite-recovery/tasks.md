@@ -21,19 +21,19 @@
 ## 3. Gateway contract
 
 - [ ] 3.1 Cover the linear client range above a projected merge in `gateway/tests/push_native_tests.rs`. Test ordinary round trip, hidden advances, `VIEW_DIFFERS`, merge and force refusals, shallow grounding, exact lease races and unknown outcomes.
-- [ ] 3.2 Register and bound the read-only replay-check route in core and gateway. Reuse caller authentication, tenant isolation, exact file authorization and freshness without exposing private state.
-- [ ] 3.3 Test matching, stale and invented tips, hidden versus missing names, distinct readers, changed write rights, access loss, body limits, no-store headers, log redaction and no writes.
+- [x] 3.2 Register and bound the read-only replay-check route in core and gateway. Reuse caller authentication, tenant isolation, exact file authorization and freshness without exposing private state.
+- [x] 3.3 Test matching, stale and invented tips, hidden versus missing names, distinct readers, changed write rights, access loss, body limits, no-store headers, log redaction and no writes.
 
 ## 4. CLI and recovery
 
-- [ ] 4.1 Add clap dispatch and typed output for `gfct sync`. Pin origin, repository, branch and selected profile. Test helper refresh, agent credentials, profile switches and unsupported servers.
-- [ ] 4.2 Implement clean-state guards, exclusive lock, operation refs and journal. Disable implicit Git behavior including managed autostash, hooks, prompts and unrelated ref changes.
-- [ ] 4.3 Capture pre-fetch tracking history and classify actual ancestry. Cover manual fetch chains, ordinary divergence, stale local bases, complete replacements, rewinds, missing evidence and uncertain pushes.
-- [ ] 4.4 Check all candidate paths, run isolated native replay and verify order, metadata, scope and nonempty results. Test hidden, read-only, added, renamed, mixed, duplicate and conflicting edits.
-- [ ] 4.5 Persist and verify deterministic quarantine refs and private manifests. Test idempotent reruns, manual recovery, storage failures and preservation of every original commit.
-- [ ] 4.6 Journal guarded checkout and expected-old publication. Inject crashes and races at every phase, verify no edits lost, and assert no automatic push or repeated replay.
-- [ ] 4.7 Test all JSON fields, exit codes and actions without a terminal, including transport errors, timeouts, redaction and no retry loops.
-- [ ] 4.8 Implement explicit cleanup guards and test refusal, interrupted GC and successful pruning only in disposable exclusive clones. Verify user refs and quarantine survive.
+- [x] 4.1 Add clap dispatch and typed output for `gfct sync`. Pin origin, repository, branch and selected profile. Test helper refresh, agent credentials, profile switches and unsupported servers.
+- [x] 4.2 Implement clean-state guards, exclusive lock, operation refs and journal. Disable implicit Git behavior including managed autostash, hooks, prompts and unrelated ref changes.
+- [x] 4.3 Capture pre-fetch tracking history and classify actual ancestry. Cover manual fetch chains, ordinary divergence, stale local bases, complete replacements, rewinds, missing evidence and uncertain pushes.
+- [x] 4.4 Check all candidate paths, run isolated native replay and verify order, metadata, scope and nonempty results. Test hidden, read-only, added, renamed, mixed, duplicate and conflicting edits.
+- [x] 4.5 Persist and verify deterministic quarantine refs and private manifests. Test idempotent reruns, manual recovery, storage failures and preservation of every original commit.
+- [x] 4.6 Journal guarded checkout and expected-old publication. Inject crashes and races at every phase, verify no edits lost, and assert no automatic push or repeated replay.
+- [x] 4.7 Test all JSON fields, exit codes and actions without a terminal, including transport errors, timeouts, redaction and no retry loops.
+- [x] 4.8 Implement explicit cleanup guards and test refusal, interrupted GC and successful pruning only in disposable exclusive clones. Verify user refs and quarantine survive.
 
 ## 5. Release evidence
 

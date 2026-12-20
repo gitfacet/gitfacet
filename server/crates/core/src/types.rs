@@ -36,7 +36,12 @@ pub const MAX_REPO_SEGMENTS: usize = 4;
 pub const MAX_SEGMENT: usize = 100;
 
 /// Git request suffixes served after `<repo>.git`.
-pub const GIT_SUFFIXES: &[&str] = &["/info/refs", "/git-upload-pack", "/git-receive-pack"];
+pub const GIT_SUFFIXES: &[&str] = &[
+    "/info/refs",
+    "/git-upload-pack",
+    "/git-receive-pack",
+    "/gitfacet/replay-check",
+];
 
 /// Already-validated repository path (§2.3). Only constructor: [`RepoPath::parse`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

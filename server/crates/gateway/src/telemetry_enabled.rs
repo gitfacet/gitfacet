@@ -100,6 +100,8 @@ pub enum Operation {
     ReceiveAdvertise,
     /// `POST …/git-receive-pack` (the push itself).
     ReceivePack,
+    /// `POST …/gitfacet/replay-check` (read-only local replay eligibility).
+    ReplayCheck,
     /// `/` and `/ready` (`/healthz` is a separate route that never reaches telemetry).
     Probe,
     /// OAuth protected-resource discovery document.
@@ -126,6 +128,7 @@ impl Operation {
             Some(Route::Upload) => Operation::Upload,
             Some(Route::ReceiveAdvertise) => Operation::ReceiveAdvertise,
             Some(Route::ReceivePack) => Operation::ReceivePack,
+            Some(Route::ReplayCheck) => Operation::ReplayCheck,
             Some(Route::NotFound) | None => Operation::NotFound,
         }
     }
@@ -136,6 +139,7 @@ impl Operation {
             Operation::Upload => "upload",
             Operation::ReceiveAdvertise => "receive_advertise",
             Operation::ReceivePack => "receive_pack",
+            Operation::ReplayCheck => "replay_check",
             Operation::Probe => "probe",
             Operation::Discovery => "discovery",
             Operation::NotFound => "not_found",
@@ -1599,6 +1603,10 @@ mod tests {
         assert_eq!(
             c(&post, &format!("{repo}/git-receive-pack"), None),
             Operation::ReceivePack
+        );
+        assert_eq!(
+            c(&post, &format!("{repo}/gitfacet/replay-check"), None),
+            Operation::ReplayCheck
         );
         assert_eq!(c(&get, "/ready", None), Operation::Probe);
         assert_eq!(c(&get, "/healthz", None), Operation::Probe);

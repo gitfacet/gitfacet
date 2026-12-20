@@ -10,6 +10,7 @@ mod client_credentials;
 mod credential;
 mod login;
 mod store;
+mod sync;
 mod validate;
 
 use std::process::ExitCode;
@@ -32,6 +33,8 @@ enum Command {
     },
     /// Validate permission files in a repository tree.
     Validate(validate::ValidateArgs),
+    /// Safely synchronize a tracked GitFacet branch and recover local work.
+    Sync(sync::SyncArgs),
 }
 
 #[derive(Subcommand)]
@@ -56,6 +59,15 @@ enum AuthCommand {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
+        Command::Sync(args) => {
+            return match sync::run(args) {
+                Ok(code) => code,
+                Err(e) => {
+                    eprintln!("gfct: {e:#}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         Command::Validate(args) => {
             return match validate::run(args) {
                 Ok(code) => code,
