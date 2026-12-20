@@ -740,9 +740,9 @@ impl<P: PolicyStore> AclStore<P> {
     }
 
     /// Exact renames on a branch tip from the first read state up to `head`, oldest to newest,
-    /// each tagged with the index of the effective permission state. Walking stops at the
-    /// first state's commit, the branch root commit, or a merge (past a merge, no boundary
-    /// is allowed: `chain_at`). Too long: 503, never a wider view.
+    /// each tagged with the index of the effective permission state. The walk includes every
+    /// ordered parent edge through merges so side observations can be assigned their outer main
+    /// integration cut. Too long: 503, never a wider view.
     async fn moves_at(
         &self,
         s: &RepoSession,
@@ -798,6 +798,12 @@ impl<P: PolicyStore> AclStore<P> {
                 "main history walk exceeded limit".into(),
             ));
         }
+        let mut rank_to_commit = vec![String::new(); rank.len()];
+        for (commit, value) in &rank {
+            if let Some(slot) = rank_to_commit.get_mut(*value) {
+                *slot = commit.clone();
+            }
+        }
 
         let by_commit: HashMap<String, &CommitRenames> = observations
             .iter()
@@ -827,7 +833,19 @@ impl<P: PolicyStore> AclStore<P> {
         }
 
         let mut moves = Vec::new();
+        let state_positions = states
+            .iter()
+            .enumerate()
+            .filter_map(|(index, state)| rank.get(&state.commit).map(|rank| (index, *rank)))
+            .collect::<Vec<_>>();
         for entry in &observations {
+            let has_renames = entry
+                .edge_renames
+                .first()
+                .map_or(!entry.renames.is_empty(), |edge| !edge.is_empty());
+            if !has_renames {
+                continue;
+            }
             let Some(cut_rank) = cut_cache.get(&entry.commit).copied().flatten() else {
                 // A move from an unresolved object cannot safely be retained.
                 if !entry.edge_renames.is_empty() || !entry.renames.is_empty() {
@@ -838,22 +856,27 @@ impl<P: PolicyStore> AclStore<P> {
                 }
                 continue;
             };
-            let cut_commit = rank
-                .iter()
-                .find_map(|(commit, value)| (*value == cut_rank).then_some(commit.clone()))
-                .unwrap_or_else(|| entry.commit.clone());
-            let state = states
-                .iter()
-                .enumerate()
-                .rposition(|(_, state)| {
-                    rank.get(&state.commit)
-                        .is_some_and(|value| *value <= cut_rank)
-                })
-                .unwrap_or(0);
+            let Some(cut_commit) = rank_to_commit.get(cut_rank).filter(|c| !c.is_empty()) else {
+                return Err(RulesError::Unavailable(format!(
+                    "unresolved move cut for {}",
+                    entry.commit
+                )));
+            };
+            // A retained rights history defines the earliest visible period. A move observed
+            // before that period cannot widen visibility by falling back to state zero.
+            let state_end = state_positions.partition_point(|(_, rank)| *rank <= cut_rank);
+            let Some(state_end) = state_end.checked_sub(1) else {
+                continue;
+            };
+            let Some(&(state, _)) = state_positions.get(state_end) else {
+                continue;
+            };
+            // For a merge, the first-parent edge is the main resolution. Side-parent diffs can
+            // repeat a rename already performed on main between the fork and the merge.
             let edges = if entry.edge_renames.is_empty() {
-                vec![entry.renames.clone()]
+                std::slice::from_ref(&entry.renames)
             } else {
-                entry.edge_renames.clone()
+                std::slice::from_ref(&entry.edge_renames[0])
             };
             for edge in edges {
                 for (from, to) in edge {
@@ -863,8 +886,8 @@ impl<P: PolicyStore> AclStore<P> {
                         // policy boundary of its own.
                         commit: cut_commit.clone(),
                         state,
-                        from,
-                        to,
+                        from: from.clone(),
+                        to: to.clone(),
                     });
                 }
             }
@@ -876,7 +899,7 @@ impl<P: PolicyStore> AclStore<P> {
                 .then_with(|| a.from.cmp(&b.from))
                 .then_with(|| a.to.cmp(&b.to))
         });
-        moves.dedup();
+        moves.dedup_by(|a, b| a.commit == b.commit && a.from == b.from && a.to == b.to);
         Ok((moves, observations.len()))
     }
 
@@ -1348,6 +1371,7 @@ mod tests {
     struct Hist {
         parents: HashMap<String, Vec<String>>,
         rights: HashMap<String, Files>,
+        renames: Mutex<HashMap<String, Vec<CommitRenames>>>,
         head: Mutex<String>,
         fail_log: Mutex<bool>,
         fail_walk: Mutex<bool>,
@@ -1392,6 +1416,7 @@ mod tests {
             Hist {
                 parents,
                 rights,
+                renames: Mutex::new(HashMap::new()),
                 head: Mutex::new(cid(n)),
                 fail_log: Mutex::new(false),
                 fail_walk: Mutex::new(false),
@@ -1465,6 +1490,20 @@ mod tests {
             h.truncate(limit);
             self.walked.fetch_add(h.len(), Ordering::SeqCst);
             Ok(h)
+        }
+        async fn dag_renames_at(
+            &self,
+            _s: &RepoSession,
+            from: &str,
+            _limit: usize,
+        ) -> Result<Vec<CommitRenames>> {
+            Ok(self
+                .renames
+                .lock()
+                .unwrap()
+                .get(from)
+                .cloned()
+                .unwrap_or_default())
         }
     }
 
@@ -1667,6 +1706,92 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(c.bounds, vec![cid(3), cid(4)]);
+    }
+
+    #[tokio::test]
+    async fn moves_before_the_oldest_retained_state_are_discarded() {
+        let src = Hist::linear(4, |i| match i {
+            1 | 3 => DIR_CLOSED,
+            2 | 4 => DIR_CLAIRE,
+            _ => DIR_CLOSED,
+        });
+        src.renames.lock().unwrap().insert(
+            cid(4),
+            vec![
+                CommitRenames {
+                    commit: cid(4),
+                    parents: vec![cid(3)],
+                    renames: Vec::new(),
+                    edge_renames: vec![Vec::new()],
+                },
+                CommitRenames {
+                    commit: cid(3),
+                    parents: vec![cid(2)],
+                    renames: Vec::new(),
+                    edge_renames: vec![Vec::new()],
+                },
+                CommitRenames {
+                    commit: cid(2),
+                    parents: vec![cid(1)],
+                    renames: vec![("visible".into(), "closed/hidden".into())],
+                    edge_renames: vec![vec![("visible".into(), "closed/hidden".into())]],
+                },
+                CommitRenames {
+                    commit: cid(1),
+                    parents: Vec::new(),
+                    renames: Vec::new(),
+                    edge_renames: vec![Vec::new()],
+                },
+            ],
+        );
+        let mut store = AclStore::with_source(src);
+        store.limits.rights_log = 2;
+        let view = store
+            .view_at(&sess(), &cid(4), "claire")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!view.bounds.contains(&cid(2)));
+    }
+
+    #[tokio::test]
+    async fn merge_side_parent_rename_does_not_create_a_second_move_boundary() {
+        let mut src = Hist::linear(4, |_| DIR_CLAIRE);
+        src.parents.insert(cid(4), vec![cid(3), cid(2)]);
+        for files in src.rights.values_mut() {
+            files.push((
+                "closed/.permissions".into(),
+                "version: 2\ninherit: false\n".into(),
+            ));
+        }
+        src.renames.lock().unwrap().insert(
+            cid(4),
+            vec![
+                CommitRenames {
+                    commit: cid(3),
+                    parents: vec![cid(2)],
+                    renames: vec![("visible".into(), "closed/hidden".into())],
+                    edge_renames: vec![vec![("visible".into(), "closed/hidden".into())]],
+                },
+                CommitRenames {
+                    commit: cid(4),
+                    parents: vec![cid(3), cid(2)],
+                    renames: Vec::new(),
+                    edge_renames: vec![
+                        Vec::new(),
+                        vec![("visible".into(), "closed/hidden".into())],
+                    ],
+                },
+            ],
+        );
+        let store = AclStore::with_source(src);
+        let view = store
+            .view_at(&sess(), &cid(4), "claire")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(view.bounds.contains(&cid(3)));
+        assert!(!view.bounds.contains(&cid(4)));
     }
 
     #[tokio::test]

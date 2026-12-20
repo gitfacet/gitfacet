@@ -274,6 +274,51 @@ async fn exact_renames_at_reports_exact_content_renames() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn dag_renames_keeps_merge_edges_separate_for_main_side_filtering() {
+    let dir = tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    run_git(&work, &["init", "-b", "main"]);
+    run_git(&work, &["config", "user.name", "tests"]);
+    run_git(&work, &["config", "user.email", "tests@example.invalid"]);
+    std::fs::write(work.join("old.txt"), b"same content").unwrap();
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-m", "root"]);
+    run_git(&work, &["checkout", "-b", "feat"]);
+    std::fs::write(work.join("side.txt"), b"side").unwrap();
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-m", "side"]);
+    run_git(&work, &["checkout", "main"]);
+    run_git(&work, &["mv", "old.txt", "new.txt"]);
+    run_git(&work, &["commit", "-am", "main rename"]);
+    run_git(&work, &["merge", "--no-ff", "-m", "merge", "feat"]);
+    let head = git_head(&work);
+    let remote = dir.path().join("tenant/org/repo/main.git");
+    std::fs::create_dir_all(remote.parent().unwrap()).unwrap();
+    Command::new("git")
+        .args(["init", "--bare"])
+        .arg(&remote)
+        .status()
+        .unwrap();
+    run_git(&work, &["push", remote.to_str().unwrap(), "main"]);
+
+    let store = NativePolicyStore::new(dir.path()).local_only();
+    let merge = store
+        .dag_renames_at(&session(), &head, 20)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.parents.len() == 2)
+        .expect("merge observation");
+    assert!(!merge.edge_renames[0]
+        .iter()
+        .any(|(from, to)| from == "old.txt" && to == "new.txt"));
+    assert!(merge.edge_renames[1]
+        .iter()
+        .any(|(from, to)| from == "old.txt" && to == "new.txt"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn permissions_changed_only_tracks_policy_paths() {
     let dir = tempdir().unwrap();
     let work = dir.path().join("work");

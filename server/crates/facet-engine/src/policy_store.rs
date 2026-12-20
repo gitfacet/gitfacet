@@ -322,12 +322,6 @@ fn is_policy_path(path: &[u8]) -> bool {
     path == b".permissions" || path.ends_with(b"/.permissions") || path.starts_with(b".org/")
 }
 type TreeEntries = Vec<(String, Vec<u8>, gix::ObjectId)>;
-type RenameEntry = (
-    String,
-    Vec<String>,
-    Vec<(String, String)>,
-    Vec<(String, String)>,
-);
 
 fn walk_tree_paths(
     repo: &gix::Repository,
@@ -401,6 +395,88 @@ fn commit_id(repo: &gix::Repository, head: &str) -> Result<gix::ObjectId> {
     let id = gix::ObjectId::from_hex(head.as_bytes())?;
     let commit = repo.find_commit(id)?;
     Ok(commit.tree_id()?.detach())
+}
+
+fn rename_pairs_for_edge(
+    repo: &gix::Repository,
+    parent_tree: Option<gix::ObjectId>,
+    commit_tree: gix::ObjectId,
+    trees: &mut HashMap<gix::ObjectId, Vec<(String, String)>>,
+) -> Result<Vec<(String, String)>> {
+    let paths = |tree: gix::ObjectId,
+                 trees: &mut HashMap<gix::ObjectId, Vec<(String, String)>>|
+     -> Result<Vec<(String, String)>> {
+        if let Some(paths) = trees.get(&tree) {
+            return Ok(paths.clone());
+        }
+        let mut entries = Vec::new();
+        walk_tree_paths(repo, tree, &mut Vec::new(), &mut entries)?;
+        let paths = entries
+            .into_iter()
+            .map(|(path, oid)| (path, oid.to_hex().to_string()))
+            .collect::<Vec<_>>();
+        trees.insert(tree, paths.clone());
+        Ok(paths)
+    };
+    let before = parent_tree
+        .map(|tree| paths(tree, trees))
+        .transpose()?
+        .unwrap_or_default();
+    let after = paths(commit_tree, trees)?;
+    let after_by_path = after
+        .iter()
+        .map(|(path, oid)| (path.as_str(), oid.as_str()))
+        .collect::<HashMap<_, _>>();
+    let before_by_path = before
+        .iter()
+        .map(|(path, oid)| (path.as_str(), oid.as_str()))
+        .collect::<HashMap<_, _>>();
+    let deleted = before
+        .iter()
+        .filter(|(path, oid)| after_by_path.get(path.as_str()) != Some(&oid.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    let added = after
+        .iter()
+        .filter(|(path, oid)| before_by_path.get(path.as_str()) != Some(&oid.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    Ok(gitacl_core::pair_renames(&deleted, &added))
+}
+
+fn in_process_renames(
+    repo: &gix::Repository,
+    commits: Vec<(String, Vec<String>)>,
+) -> Result<Vec<CommitRenames>> {
+    let mut trees = HashMap::new();
+    let mut result = Vec::with_capacity(commits.len());
+    for (commit, parents) in commits {
+        let commit_id = gix::ObjectId::from_hex(commit.as_bytes())?;
+        let commit_tree = repo.find_commit(commit_id)?.tree_id()?.detach();
+        let mut edge_renames = Vec::with_capacity(parents.len().max(1));
+        if parents.is_empty() {
+            edge_renames.push(rename_pairs_for_edge(repo, None, commit_tree, &mut trees)?);
+        } else {
+            for parent in &parents {
+                let parent_id = gix::ObjectId::from_hex(parent.as_bytes())?;
+                let parent_tree = repo.find_commit(parent_id)?.tree_id()?.detach();
+                edge_renames.push(rename_pairs_for_edge(
+                    repo,
+                    Some(parent_tree),
+                    commit_tree,
+                    &mut trees,
+                )?);
+            }
+        }
+        let renames = edge_renames.first().cloned().unwrap_or_default();
+        result.push(CommitRenames {
+            commit,
+            parents,
+            renames,
+            edge_renames,
+        });
+    }
+    Ok(result)
 }
 impl PolicyStore for NativePolicyStore {
     fn purge_repo(
@@ -745,70 +821,25 @@ impl PolicyStore for NativePolicyStore {
             let out = me.run(
                 s,
                 &[
-                    "log",
+                    "rev-list",
                     "--first-parent",
-                    "--max-count",
-                    &n,
-                    "--raw",
-                    "--no-renames",
-                    "-z",
-                    "--format=commit %H %P",
+                    "--parents",
+                    &format!("--max-count={n}"),
                     &h,
                 ],
             )?;
-            let records: Vec<&[u8]> = out.split(|b| *b == 0).collect();
-            let mut result = Vec::new();
-            let mut current: Option<RenameEntry> = None;
-            let finish = |x: Option<RenameEntry>, r: &mut Vec<CommitRenames>| {
-                if let Some((commit, parents, d, a)) = x {
-                    r.push(CommitRenames {
-                        commit,
-                        parents,
-                        renames: gitacl_core::pair_renames(&d, &a),
-                        edge_renames: vec![gitacl_core::pair_renames(&d, &a)],
-                    });
-                }
-            };
-            let mut i = 0;
-            while i < records.len() {
-                let rec = String::from_utf8_lossy(records[i])
-                    .trim_start_matches(['\n', '\r'])
-                    .to_string();
-                if let Some(rest) = rec.strip_prefix("commit ") {
-                    finish(current.take(), &mut result);
-                    let mut f = rest.split_whitespace();
-                    current = Some((
-                        f.next().unwrap_or_default().to_string(),
-                        f.map(str::to_string).collect(),
-                        Vec::new(),
-                        Vec::new(),
-                    ));
-                    i += 1;
-                    continue;
-                }
-                let Some((_, _, d, a)) = current.as_mut() else {
-                    i += 1;
-                    continue;
-                };
-                let fields: Vec<_> = rec
-                    .strip_prefix(':')
-                    .unwrap_or_default()
-                    .split_whitespace()
-                    .collect();
-                if fields.len() >= 5 && i + 1 < records.len() {
-                    let path = String::from_utf8_lossy(records[i + 1]).to_string();
-                    match fields[4].as_bytes().first().copied() {
-                        Some(b'D') => d.push((path, fields[2].to_string())),
-                        Some(b'A') => a.push((path, fields[3].to_string())),
-                        _ => {}
-                    }
-                    i += 2
-                } else {
-                    i += 1
-                }
-            }
-            finish(current, &mut result);
-            Ok(result)
+            let commits = String::from_utf8(out)?
+                .lines()
+                .map(|line| {
+                    let mut fields = line.split_whitespace();
+                    (
+                        fields.next().unwrap_or_default().to_string(),
+                        fields.map(str::to_string).collect(),
+                    )
+                })
+                .collect();
+            let repo = me.open(s)?;
+            in_process_renames(&repo, commits)
         }
     }
     fn dag_renames_at(
@@ -836,75 +867,8 @@ impl PolicyStore for NativePolicyStore {
                     fields.map(str::to_string).collect::<Vec<_>>(),
                 ));
             }
-            let parse_diff = |bytes: Vec<u8>| -> Result<Vec<(String, String)>> {
-                let records: Vec<&[u8]> = bytes.split(|byte| *byte == 0).collect();
-                let mut deleted = Vec::new();
-                let mut added = Vec::new();
-                let mut index = 0;
-                while index + 1 < records.len() {
-                    let header = String::from_utf8_lossy(records[index]);
-                    let fields: Vec<_> = header
-                        .strip_prefix(':')
-                        .unwrap_or_default()
-                        .split_whitespace()
-                        .collect();
-                    if fields.len() >= 5 {
-                        let path = String::from_utf8_lossy(records[index + 1]).to_string();
-                        match fields[4].as_bytes().first().copied() {
-                            Some(b'D') => deleted.push((path, fields[2].to_string())),
-                            Some(b'A') => added.push((path, fields[3].to_string())),
-                            _ => {}
-                        }
-                    }
-                    index += 2;
-                }
-                Ok(gitacl_core::pair_renames(&deleted, &added))
-            };
-            let mut result = Vec::with_capacity(commits.len());
-            for (commit, parents) in commits {
-                let mut edge_renames = Vec::with_capacity(parents.len().max(1));
-                if parents.is_empty() {
-                    let bytes = me.run(
-                        s,
-                        &[
-                            "diff-tree",
-                            "--root",
-                            "--no-commit-id",
-                            "--raw",
-                            "--no-renames",
-                            "-r",
-                            "-z",
-                            &commit,
-                        ],
-                    )?;
-                    edge_renames.push(parse_diff(bytes)?);
-                } else {
-                    for parent in &parents {
-                        let bytes = me.run(
-                            s,
-                            &[
-                                "diff-tree",
-                                "--no-commit-id",
-                                "--raw",
-                                "--no-renames",
-                                "-r",
-                                "-z",
-                                parent,
-                                &commit,
-                            ],
-                        )?;
-                        edge_renames.push(parse_diff(bytes)?);
-                    }
-                }
-                let renames = edge_renames.first().cloned().unwrap_or_default();
-                result.push(CommitRenames {
-                    commit,
-                    parents,
-                    renames,
-                    edge_renames,
-                });
-            }
-            Ok(result)
+            let repo = me.open(s)?;
+            in_process_renames(&repo, commits)
         }
     }
     fn all_paths_at(

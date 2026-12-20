@@ -1971,13 +1971,17 @@ where
         let Some(view) = view else {
             return Ok(BranchState::Empty);
         };
-        let periods = gitfacet_engine::periods_codec::from_native_view_checked(&view, |commit| {
-            Oid::from_hex(commit).ok()
-        })
-        .map_err(|_| {
-            self.readiness.fail("rules unavailable");
-            unavailable()
-        })?;
+        let periods =
+            match gitfacet_engine::periods_codec::from_native_view_checked(&view, |commit| {
+                Oid::from_hex(commit).ok()
+            }) {
+                Ok(periods) => periods,
+                Err(_) if default => {
+                    self.readiness.fail("rules unavailable");
+                    return Err(unavailable());
+                }
+                Err(_) => return Ok(BranchState::Hidden),
+            };
         if periods.rules.is_empty() {
             return Ok(BranchState::Empty);
         }
