@@ -35,7 +35,7 @@ impl Default for SyncOptions {
     fn default() -> Self {
         Self {
             timeout: Duration::from_secs(30),
-            max_branches: 200,
+            max_branches: 1000,
             allow_local_file_protocol: false,
             authorization: None,
         }
@@ -147,8 +147,9 @@ pub async fn ls_remote_heads(
         let mut cmd = TokioCommand::new("git");
         cmd.arg("ls-remote")
             .arg("--heads")
+            .arg("--no-tags")
             .arg(remote)
-            .arg(format!("refs/heads/{default_branch}"));
+            .arg("refs/heads/*");
         hardened_async(&mut cmd, opts);
         run_bounded(cmd, opts.timeout).await?.stdout
     } else {
@@ -162,8 +163,8 @@ pub async fn ls_remote_heads(
         let Some(branch) = reference.strip_prefix("refs/heads/") else {
             continue;
         };
-        if branch != default_branch {
-            continue;
+        if !gitacl_core::valid_branch(branch) {
+            return Err(EngineError::CorruptMetadata);
         }
         if result.len() >= opts.max_branches {
             return Err(EngineError::BudgetExceeded);
@@ -264,8 +265,8 @@ fn parse_ls_refs_v2(bytes: &[u8]) -> Option<Vec<u8>> {
     (!heads.is_empty()).then_some(heads)
 }
 
-fn ls_refs_v2_body(default_branch: &str) -> String {
-    let ref_prefix = format!("ref-prefix refs/heads/{default_branch}\n");
+fn ls_refs_v2_body(_default_branch: &str) -> String {
+    let ref_prefix = "ref-prefix refs/heads/\n";
     format!(
         "0014command=ls-refs\n0001{:04x}{ref_prefix}0000",
         ref_prefix.len() + 4
@@ -315,7 +316,7 @@ async fn http_ls_refs(
 
 async fn http_ls_refs_v0(
     remote: &str,
-    default_branch: &str,
+    _default_branch: &str,
     opts: &SyncOptions,
     client: &reqwest::Client,
 ) -> Result<Vec<u8>, EngineError> {
@@ -359,8 +360,15 @@ async fn http_ls_refs_v0(
         pos += len - 4;
         let line = raw_line.split(|byte| *byte == 0).next().unwrap_or(raw_line);
         let mut fields = line.split(|byte| byte.is_ascii_whitespace());
-        if let (Some(_oid), Some(reference)) = (fields.next(), fields.next()) {
-            if reference == format!("refs/heads/{default_branch}").as_bytes() {
+        if let (Some(oid), Some(reference)) = (fields.next(), fields.next()) {
+            if let Some(branch) = reference.strip_prefix(b"refs/heads/") {
+                let branch =
+                    std::str::from_utf8(branch).map_err(|_| EngineError::CorruptMetadata)?;
+                if !gitacl_core::valid_branch(branch) {
+                    return Err(EngineError::CorruptMetadata);
+                }
+                Oid::from_hex(std::str::from_utf8(oid).map_err(|_| EngineError::CorruptMetadata)?)
+                    .map_err(|_| EngineError::CorruptMetadata)?;
                 out.extend_from_slice(line);
                 out.push(b'\n');
             }
@@ -428,16 +436,17 @@ async fn sync_main_locked(
 ) -> Result<MainSync, EngineError> {
     let before_branches = local_branches(repo, branch, opts.max_branches)?;
     let remote_heads = ls_remote_heads(remote, branch, opts).await?;
-    if remote_heads.is_empty() {
+    if remote_heads.is_empty() || !remote_heads.contains_key(branch) {
         return Err(EngineError::Unavailable);
     }
     let mut fetch = TokioCommand::new("git");
     fetch.arg("--git-dir").arg(repo.path()).args([
         "fetch",
         "--prune",
+        "--atomic",
         "--no-tags",
         remote,
-        &format!("+refs/heads/{branch}:refs/heads/{branch}"),
+        "+refs/heads/*:refs/heads/*",
     ]);
     hardened_async(&mut fetch, opts);
     run_bounded(fetch, opts.timeout).await?;
@@ -450,8 +459,18 @@ async fn sync_main_locked(
     if !symbolic.status.success() {
         return Err(EngineError::Unavailable);
     }
-    prune_non_default_branches(repo, branch)?;
     let after_branches = local_branches(repo, branch, opts.max_branches)?;
+    if remote_heads
+        .iter()
+        .any(|(name, oid)| after_branches.get(name) != Some(oid))
+    {
+        return Err(EngineError::CorruptMetadata);
+    }
+    prune_deleted_branches(repo, &remote_heads)?;
+    let after_branches = local_branches(repo, branch, opts.max_branches)?;
+    if after_branches != remote_heads {
+        return Err(EngineError::CorruptMetadata);
+    }
     let actual_head = main_head(repo, branch)?;
     if !before_branches.contains_key(branch) {
         write_commit_graph(repo.path(), opts.timeout).await;
@@ -481,7 +500,7 @@ pub async fn try_sync_main_with_options(
 }
 fn local_branches(
     repo: &MainRepository,
-    default_branch: &str,
+    _default_branch: &str,
     max: usize,
 ) -> Result<BTreeMap<String, Oid>, EngineError> {
     let out = crate::git_command()
@@ -498,9 +517,6 @@ fn local_branches(
     for l in String::from_utf8_lossy(&out.stdout).lines() {
         let mut p = l.split_whitespace();
         if let (Some(b), Some(o)) = (p.next(), p.next()) {
-            if b != default_branch {
-                continue;
-            }
             if r.len() >= max {
                 return Err(EngineError::BudgetExceeded);
             }
@@ -513,9 +529,9 @@ fn local_branches(
     Ok(r)
 }
 
-fn prune_non_default_branches(
+fn prune_deleted_branches(
     repo: &MainRepository,
-    default_branch: &str,
+    heads: &BTreeMap<String, Oid>,
 ) -> Result<(), EngineError> {
     let out = crate::git_command()
         .arg("--git-dir")
@@ -526,18 +542,37 @@ fn prune_non_default_branches(
     if !out.status.success() {
         return Err(EngineError::Unavailable);
     }
+    let mut updates = String::new();
     for reference in String::from_utf8_lossy(&out.stdout).lines() {
-        if reference != format!("refs/heads/{default_branch}") {
-            let deleted = crate::git_command()
-                .arg("--git-dir")
-                .arg(repo.path())
-                .args(["update-ref", "-d", reference])
-                .status()
-                .map_err(|_| EngineError::Internal)?;
-            if !deleted.success() {
-                return Err(EngineError::Unavailable);
-            }
+        let Some(branch) = reference.strip_prefix("refs/heads/") else {
+            continue;
+        };
+        if !heads.contains_key(branch) {
+            updates.push_str("delete ");
+            updates.push_str(reference);
+            updates.push('\n');
         }
+    }
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let mut command = crate::git_command();
+    command
+        .arg("--git-dir")
+        .arg(repo.path())
+        .args(["update-ref", "--stdin"])
+        .stdin(std::process::Stdio::piped());
+    let mut child = command.spawn().map_err(|_| EngineError::Internal)?;
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .ok_or(EngineError::Internal)?
+        .write_all(updates.as_bytes())
+        .map_err(|_| EngineError::Internal)?;
+    let status = child.wait().map_err(|_| EngineError::Internal)?;
+    if !status.success() {
+        return Err(EngineError::Unavailable);
     }
     Ok(())
 }
@@ -562,6 +597,11 @@ mod tests {
             }
             buf.extend_from_slice(&chunk[..n]);
         }
+    }
+
+    #[test]
+    fn default_branch_budget_is_one_thousand_heads() {
+        assert_eq!(SyncOptions::default().max_branches, 1000);
     }
 
     fn pkt_line(payload: &[u8]) -> Vec<u8> {
@@ -635,11 +675,11 @@ mod tests {
     fn ls_refs_v2_body_includes_delim_pkt_and_valid_pkt_length() {
         assert_eq!(
             ls_refs_v2_body("main"),
-            "0014command=ls-refs\n0001001fref-prefix refs/heads/main\n0000"
+            "0014command=ls-refs\n0001001bref-prefix refs/heads/\n0000"
         );
         assert_eq!(
             ls_refs_v2_body("trunk"),
-            "0014command=ls-refs\n00010020ref-prefix refs/heads/trunk\n0000"
+            "0014command=ls-refs\n0001001bref-prefix refs/heads/\n0000"
         );
     }
 

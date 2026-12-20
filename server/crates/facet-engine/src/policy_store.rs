@@ -70,7 +70,7 @@ impl NativePolicyStore {
             upstream_base: None,
             sync_options: SyncOptions::default(),
             local_only: false,
-            max_branches: 100,
+            max_branches: 1000,
             snapshot_flights: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
@@ -90,7 +90,7 @@ impl NativePolicyStore {
             upstream_base,
             sync_options,
             local_only: false,
-            max_branches: 100,
+            max_branches: 1000,
             snapshot_flights: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
@@ -181,13 +181,13 @@ impl NativePolicyStore {
 
     fn cap_heads(
         &self,
-        mut heads: BTreeMap<String, String>,
-        default_branch: &str,
-    ) -> BTreeMap<String, String> {
-        heads
-            .remove(default_branch)
-            .map(|head| BTreeMap::from([(default_branch.to_string(), head)]))
-            .unwrap_or_default()
+        heads: BTreeMap<String, String>,
+        _default_branch: &str,
+    ) -> Result<BTreeMap<String, String>> {
+        if heads.len() > self.max_branches {
+            bail!("branches ceiling")
+        }
+        Ok(heads)
     }
     fn remote(&self, s: &RepoSession) -> String {
         self.upstream_base
@@ -197,7 +197,7 @@ impl NativePolicyStore {
     }
     fn options(&self, s: &RepoSession) -> SyncOptions {
         let mut options = self.sync_options.clone();
-        options.max_branches = options.max_branches.min(self.max_branches);
+        options.max_branches = self.max_branches;
         options.authorization = s.upstream.authorization.clone();
         options
     }
@@ -743,7 +743,7 @@ impl PolicyStore for NativePolicyStore {
             if !heads.contains_key(tenant.default_branch()) {
                 bail!("default branch missing")
             }
-            heads = me.cap_heads(heads, tenant.default_branch());
+            heads = me.cap_heads(heads, tenant.default_branch())?;
             Ok(BranchSnapshot { heads })
         }
     }
@@ -761,7 +761,7 @@ impl PolicyStore for NativePolicyStore {
             if !heads.contains_key(&default_branch) {
                 bail!("default branch missing")
             }
-            let heads = me.cap_heads(heads, &default_branch);
+            let heads = me.cap_heads(heads, &default_branch)?;
             Ok(BranchSnapshot { heads })
         }
     }
@@ -780,7 +780,7 @@ impl PolicyStore for NativePolicyStore {
                 }
                 let heads = heads.into_iter().map(|(b, o)| (b, o.to_hex())).collect();
                 Ok(BranchSnapshot {
-                    heads: me.cap_heads(heads, s.tenant.default_branch()),
+                    heads: me.cap_heads(heads, s.tenant.default_branch())?,
                 })
             }
         }

@@ -1829,9 +1829,7 @@ where
         let resolved = telemetry::timed(
             Phase::Head,
             async {
-                let mut snapshot = fetch.await?;
-                let default_branch = s.tenant.default_branch().to_string();
-                snapshot.heads.retain(|branch, _| branch == &default_branch);
+                let snapshot = fetch.await?;
                 if snapshot.default_head(s.tenant.default_branch()).is_none() {
                     return Err(RulesError::Unavailable(
                         "upstream default branch is missing".into(),
@@ -1891,18 +1889,21 @@ where
         let mut views = Vec::new();
         let mut listed = 0usize;
         let default_branch = s.tenant.default_branch();
-        if let Some(head) = snapshot.heads.get(default_branch) {
-            match self
-                .ensure_facet_view(s, identity, default_branch, head)
-                .await
-            {
+        for (branch, head) in &snapshot.heads {
+            match self.ensure_facet_view(s, identity, branch, head).await {
                 Ok(BranchState::Visible(view)) => {
                     listed += 1;
                     views.push(view);
                 }
                 Ok(BranchState::Empty) => listed += 1,
                 Ok(BranchState::Hidden) => {}
-                Err(response) => return response,
+                Err(response) if branch == default_branch => return response,
+                Err(_) => {
+                    tracing::error!(
+                        error_kind = "branch_projection_failed",
+                        "ALERT branch projection unavailable"
+                    );
+                }
             }
         }
         if views.is_empty() {
@@ -1963,7 +1964,12 @@ where
         head: &str,
     ) -> Result<BranchState, Response<Body>> {
         let default = branch == s.tenant.default_branch();
-        let acl = match self.gw.policy.rules_at(s, head).await {
+        let policy_head = if default {
+            head.to_string()
+        } else {
+            self.gw.policy.head(s).await.map_err(|_| unavailable())?
+        };
+        let acl = match self.gw.policy.rules_at(s, &policy_head).await {
             Ok(acl) => acl,
             Err(_e @ RulesError::Invalid { .. }) if !default => {
                 tracing::error!(
@@ -1980,7 +1986,12 @@ where
                 return Ok(BranchState::Hidden)
             }
         };
-        let view = match self.gw.policy.view_native_at(s, head, &person).await {
+        let view = match self
+            .gw
+            .policy
+            .view_native_at(s, &policy_head, &person)
+            .await
+        {
             Ok(view) => view,
             Err(ViewError::Rules(RulesError::Invalid { .. })) if !default => {
                 return Ok(BranchState::Hidden)
@@ -2092,6 +2103,16 @@ where
         let Some(tip) = tip.map(|tip| tip.to_string()) else {
             return Ok(BranchState::Empty);
         };
+        let facet_oid = Oid::from_hex(&tip).map_err(|_| unavailable())?;
+        let tree = self
+            .gw
+            .facets
+            .read_tree(&s.cache_key(), facet_oid)
+            .await
+            .map_err(|_| unavailable())?;
+        if !tree.entries.iter().any(|entry| !entry.is_dir) {
+            return Ok(BranchState::Empty);
+        }
         Ok(BranchState::Visible(BranchView {
             branch: branch.to_string(),
             head: head.to_string(),
@@ -2249,41 +2270,47 @@ where
             repo: s.cache_key(),
             filter_hash: periods.filter_hash,
         };
-        let remote_head = match Oid::from_hex(head) {
-            Ok(value) => value,
-            Err(_) => return unavailable(),
-        };
-        let current_tip = match self
-            .gw
-            .facets
-            .freshness(FreshnessRequest {
-                key,
-                branch: s.tenant.default_branch().to_string(),
-                remote_head,
-                periods,
-                allow_content_lag: false,
-            })
-            .await
-        {
-            Ok(FreshnessDecision::ServeNow {
+        let mut matched_tip = None;
+        let mut matched_tree = None;
+        for (branch, branch_head) in &snapshot.heads {
+            let Ok(branch_oid) = Oid::from_hex(branch_head) else {
+                continue;
+            };
+            let Ok(FreshnessDecision::ServeNow {
                 facet_tip: Some(tip),
                 ..
-            }) => tip,
-            Ok(FreshnessDecision::ServeNow {
-                facet_tip: None, ..
-            })
-            | Ok(FreshnessDecision::UpdateFirst { .. })
-            | Ok(FreshnessDecision::NeverServe { .. })
-            | Err(_) => return unavailable(),
-        };
-        if input.tip != current_tip {
+            }) = self
+                .gw
+                .facets
+                .freshness(FreshnessRequest {
+                    key: key.clone(),
+                    branch: branch.clone(),
+                    remote_head: branch_oid,
+                    periods: periods.clone(),
+                    allow_content_lag: false,
+                })
+                .await
+            else {
+                continue;
+            };
+            if input.tip == tip {
+                let Ok(tree) = self.gw.facets.read_tree(&s.cache_key(), tip).await else {
+                    continue;
+                };
+                if tree.entries.iter().any(|entry| !entry.is_dir) {
+                    matched_tip = Some(tip);
+                    matched_tree = Some(tree);
+                    break;
+                }
+            }
+        }
+        let Some(_current_tip) = matched_tip else {
             // Deliberately fixed and independent of the submitted object or paths.
             return text(StatusCode::CONFLICT, "git-acl: stale facet tip");
-        }
+        };
 
-        let tree = match self.gw.facets.read_tree(&s.cache_key(), current_tip).await {
-            Ok(value) => value,
-            Err(_) => return unavailable(),
+        let Some(tree) = matched_tree else {
+            return unavailable();
         };
         let eligible = gitacl_core::replay_check_eligible(&acl, &person, &tree, &input.paths);
         no_store(
@@ -2346,15 +2373,18 @@ where
             Ok(value) => value,
             Err(response) => return response,
         };
-        let mut branch_views = Vec::with_capacity(1);
-        if let Some(head) = snapshot.heads.get(s.tenant.default_branch()) {
-            match self
-                .ensure_facet_view(&s, identity, s.tenant.default_branch(), head)
-                .await
-            {
+        let mut branch_views = Vec::with_capacity(snapshot.heads.len());
+        for (branch, head) in &snapshot.heads {
+            match self.ensure_facet_view(&s, identity, branch, head).await {
                 Ok(BranchState::Visible(view)) => branch_views.push(view),
                 Ok(BranchState::Empty | BranchState::Hidden) => {}
-                Err(response) => return response,
+                Err(response) if branch == s.tenant.default_branch() => return response,
+                Err(_) => {
+                    tracing::error!(
+                        error_kind = "branch_projection_failed",
+                        "ALERT branch projection unavailable"
+                    );
+                }
             }
         }
         let mut pairs = Vec::<(String, String, String, String, bool)>::new();
@@ -2378,9 +2408,6 @@ where
             if !announced.is_empty() {
                 let mut restored = None;
                 for entry in announced {
-                    if entry.branch != s.tenant.default_branch() {
-                        continue;
-                    }
                     let Some(arrival) = snapshot.heads.get(&entry.branch) else {
                         continue;
                     };

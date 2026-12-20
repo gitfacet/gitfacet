@@ -97,7 +97,7 @@ impl GatewayConfig {
                 .trim_end_matches('/')
                 .to_string(),
             max_branches: match var("GITACL_MAX_BRANCHES") {
-                None => 100,
+                None => 1000,
                 Some(value) => value
                     .trim()
                     .parse::<usize>()
@@ -253,7 +253,7 @@ mod tests {
     fn native_engine_settings_have_safe_defaults_and_trim_urls() {
         let c = cfg(&[]).unwrap();
         assert_eq!(c.upstream_url, "https://github.com");
-        assert_eq!(c.max_branches, 100);
+        assert_eq!(c.max_branches, 1000);
         assert_eq!(c.ready_check, std::time::Duration::from_secs(5));
         assert_eq!(c.rules_fail, std::time::Duration::from_secs(30));
         assert_eq!(c.head_check, std::time::Duration::from_secs(30));

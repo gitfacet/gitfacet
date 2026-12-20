@@ -92,6 +92,9 @@ fn request_fields(value: &Value) -> Result<(&str, &str, AuthenticatedIdentity), 
         .get("branch")
         .and_then(Value::as_str)
         .ok_or("invalid_branch")?;
+    if !gitacl_core::valid_branch(branch) {
+        return Err("invalid_branch");
+    }
     let identity = caller(value)?;
     Ok((repo_path, branch, identity))
 }
@@ -153,9 +156,6 @@ where
                     "git-acl: service unavailable",
                 ),
             })?;
-        if branch != resolution.tenant.default_branch() {
-            return Err(bad_request("branch must be the tenant default branch"));
-        }
         let session = RepoSession::native(
             resolution.tenant,
             resolution.upstream,
@@ -184,7 +184,16 @@ where
         };
         // Resolve the caller before materializing the facet so an absent directory entry remains
         // distinguishable from a listed caller whose view is empty.
-        let acl = match self.gw.policy.rules_at(&session, &head).await {
+        let policy_head = match self.gw.policy.head(&session).await {
+            Ok(value) => value,
+            Err(_) => {
+                return text(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "git-acl: access rules unavailable",
+                )
+            }
+        };
+        let acl = match self.gw.policy.rules_at(&session, &policy_head).await {
             Ok(v) => v,
             Err(_) => {
                 return text(

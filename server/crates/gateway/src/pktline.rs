@@ -107,8 +107,8 @@ pub struct Advertisement {
     pub tip: Option<String>,
 }
 
-/// Build a protocol-v0 upload advertisement from caller-visible branch tips. V1 exposes only the
-/// configured default branch. Tags and every other branch are deliberately omitted.
+/// Build a protocol-v0 upload advertisement from caller-visible branch tips. Tags and every other
+/// non-head reference are deliberately omitted.
 pub fn build_upload_advertisement(
     default_branch: &str,
     caps: &str,
@@ -122,9 +122,7 @@ pub fn build_upload_advertisement(
     let refs: Vec<(&str, &str)> = visible
         .iter()
         .filter(|(branch, tip)| {
-            *branch == default_branch
-                && valid_branch(branch)
-                && tip.as_ref().is_some_and(|tip| is_hex40(tip))
+            valid_branch(branch) && tip.as_ref().is_some_and(|tip| is_hex40(tip))
         })
         .map(|(branch, tip)| (*branch, tip.expect("tip checked above")))
         .collect();
@@ -147,8 +145,8 @@ pub fn build_upload_advertisement(
             .as_bytes(),
         );
     }
-    if let Some((branch, tip)) = refs.first().copied() {
-        let suffix = if default_tip.is_none() && !filtered_caps.is_empty() {
+    for (index, (branch, tip)) in refs.iter().copied().enumerate() {
+        let suffix = if index == 0 && default_tip.is_none() && !filtered_caps.is_empty() {
             format!("\0{filtered_caps}")
         } else {
             String::new()
@@ -711,7 +709,7 @@ mod tests {
     }
 
     #[test]
-    fn advertisements_expose_only_the_default_branch() {
+    fn advertisements_expose_all_visible_branches() {
         let a = "0123456789012345678901234567890123456789";
         let b = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
         let upload = build_upload_advertisement(
@@ -721,11 +719,21 @@ mod tests {
         );
         let refs = refs_of(&upload);
         assert!(refs[1].starts_with(&format!("{a} HEAD\0symref=HEAD:refs/heads/main caps")));
-        assert_eq!(refs.len(), 3);
-        assert!(refs[2].starts_with(&format!("{a} refs/heads/main\n")));
+        assert_eq!(refs.len(), 5);
+        assert!(refs
+            .iter()
+            .any(|line| line == &format!("{a} refs/heads/main\n")));
+        assert!(refs
+            .iter()
+            .any(|line| line == &format!("{b} refs/heads/alpha\n")));
+        assert!(refs
+            .iter()
+            .any(|line| line == &format!("{b} refs/heads/zeta\n")));
         let hidden = build_upload_advertisement("main", "caps", &[("alpha", Some(a))]);
         let hidden_refs = refs_of(&hidden);
-        assert!(hidden_refs[1].contains("capabilities^{}"));
+        assert!(hidden_refs
+            .iter()
+            .any(|line| line.contains("refs/heads/alpha")));
         let receive =
             build_receive_advertisement_for_branches(&[("zeta", Some(b)), ("main", Some(a))]);
         let receive_refs = refs_of(&receive);
