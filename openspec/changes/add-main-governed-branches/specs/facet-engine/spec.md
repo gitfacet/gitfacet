@@ -26,7 +26,7 @@ client upload-pack and is readable only by the engine's validation path.
 
 
 ### Requirement: MainRepository synchronization
-`MainRepository` MUST fetch a bounded all-head snapshot with `--no-tags`, verify OIDs, prune deletions and retain one object store. It MUST keep the configured default head and non-default heads up to `GITACL_MAX_BRANCHES`, publish no partial snapshot, and isolate a failed non-default branch from healthy heads and readiness.
+`MainRepository` MUST fetch a bounded all-head snapshot with `--no-tags`, verify OIDs, prune deletions and retain one object store. It MUST retain up to `GITACL_MAX_BRANCHES` total heads (including the configured default head), publish no partial snapshot, and isolate a failed non-default branch from healthy heads and readiness.
 
 #### Scenario: webhook is stale
 - **GIVEN** a webhook reports head H1 while GitHub is at H2
