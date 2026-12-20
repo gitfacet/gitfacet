@@ -2,6 +2,7 @@
 //! tenant, native facet freshness, permissions, then an advertisement at the materialized tip
 //! and object requests restricted to that tip.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -124,7 +125,7 @@ struct AnnouncedBranch {
     at: Instant,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct BranchView {
     pub(crate) branch: String,
     pub(crate) head: String,
@@ -225,6 +226,8 @@ pub struct App<T, I, P, F> {
     pub(crate) last_head: Mutex<Bounded<RepoKey, (String, Instant)>>,
     /// Last complete upstream branch snapshot, replaced atomically after synchronization.
     pub(crate) last_branches: Mutex<Bounded<RepoKey, (BranchSnapshot, Instant)>>,
+    /// Caller-scoped visible branch views keyed by the complete immutable snapshot identity.
+    visible_branches: Mutex<Bounded<String, BTreeMap<String, BranchView>>>,
     /// Recently accepted purge nonces, bounded to the authentication window.
     internal_replays: Mutex<Bounded<String, Instant>>,
     /// `/ready` state: last background refresh (`readiness` module).
@@ -625,6 +628,7 @@ where
             upload_stages: Arc::new(Semaphore::new(MAX_CONCURRENT_STAGED_UPLOADS)),
             last_head: Mutex::new(Bounded::new(HEADS_KEPT)),
             last_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
+            visible_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
             internal_replays: Mutex::new(Bounded::new(2048)),
             readiness: Readiness::default(),
         }
@@ -828,6 +832,12 @@ where
         remove(&self.pushes, wanted);
         remove(&self.last_head, wanted);
         remove(&self.last_branches, wanted);
+        remove(&self.visible_branches, |key| {
+            repository.map_or_else(
+                || key.starts_with(&format!("{}\0", tenant_id)),
+                |repo| key.starts_with(&format!("{tenant_id}\0{repo}\0")),
+            )
+        });
         let branch_prefix = repository.map(|repo| format!("{tenant_id}\0{repo}\0"));
         remove(&self.branch_creations, |key| {
             repository.map_or_else(
@@ -2015,19 +2025,66 @@ where
         }))
     }
 
-    pub(crate) async fn ensure_facet_view(
+    /// Resolve the caller's visible branch set once for an immutable upstream snapshot.
+    /// Unknown branch names are deliberately absent from this map, so read routes can reject
+    /// them without running branch-specific ancestry or tree probes.
+    pub(crate) async fn visible_branch_views(
         &self,
         s: &RepoSession,
         identity: &AuthenticatedIdentity,
-        branch: &str,
-        head: &str,
-    ) -> Result<BranchState, Response<Body>> {
-        let snapshot = self.current_branches(s).await?;
-        let Some(policy) = self.resolve_main_policy(s, identity, &snapshot).await? else {
-            return Ok(BranchState::Hidden);
-        };
-        self.ensure_facet_view_with_policy(s, identity, branch, head, &policy)
-            .await
+        snapshot: &BranchSnapshot,
+        policy: &MainPolicySnapshot,
+    ) -> Result<BTreeMap<String, BranchView>, Response<Body>> {
+        let heads_digest = snapshot
+            .heads
+            .iter()
+            .map(|(branch, head)| format!("{branch}\0{head}\0"))
+            .collect::<String>();
+        let filter = policy
+            .periods
+            .as_ref()
+            .map(|periods| periods.filter_hash.to_string())
+            .unwrap_or_default();
+        let cache_key = format!(
+            "{}\0{}\0{}\0{}\0{}\0{}",
+            s.cache_key().as_str(),
+            policy.main_head,
+            log_id(&heads_digest),
+            filter,
+            identity.issuer.as_deref().unwrap_or_default(),
+            identity.external_subject
+        );
+        if let Some(views) = self.visible_branches.lock().unwrap().get(&cache_key) {
+            return Ok(views);
+        }
+        let mut views = BTreeMap::new();
+        let mut branch_failure = false;
+        for (branch, head) in &snapshot.heads {
+            match self
+                .ensure_facet_view_with_policy(s, identity, branch, head, policy)
+                .await
+            {
+                Ok(BranchState::Visible(view)) => {
+                    views.insert(branch.clone(), view);
+                }
+                Ok(BranchState::Empty | BranchState::Hidden) => {}
+                Err(response) if branch == s.tenant.default_branch() => return Err(response),
+                Err(_) => {
+                    branch_failure = true;
+                    tracing::error!(
+                        error_kind = "branch_projection_failed",
+                        "ALERT branch projection unavailable"
+                    );
+                }
+            }
+        }
+        if !branch_failure {
+            self.visible_branches
+                .lock()
+                .unwrap()
+                .insert(cache_key, views.clone());
+        }
+        Ok(views)
     }
 
     pub(crate) async fn ensure_facet_view_with_policy(

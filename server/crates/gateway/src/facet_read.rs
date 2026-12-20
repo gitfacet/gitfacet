@@ -164,27 +164,6 @@ where
         Ok((session, identity, branch.to_string()))
     }
 
-    async fn equalize_missing_branch(
-        &self,
-        session: &RepoSession,
-        policy: &crate::proxy::MainPolicySnapshot,
-    ) {
-        // Missing, hidden-only, and suspended non-default branches share the same bounded
-        // source probes. Their results are discarded so the route remains opaque.
-        let _ = self
-            .gw
-            .policy
-            .has_common_ancestor(session, &policy.main_head, &policy.main_head)
-            .await;
-        if let Some(periods) = &policy.periods {
-            let _ = self
-                .gw
-                .policy
-                .has_visible_source_path(session, &policy.main_head, periods)
-                .await;
-        }
-    }
-
     async fn facet_tree_response(&self, value: Value) -> Response<Body> {
         let (session, identity, branch) = match self.facet_session(&value).await {
             Ok(v) => v,
@@ -234,22 +213,37 @@ where
                 json!({"status":"unlisted","me":null,"caller_groups":[],"is_repo_admin":false,"facet_commit":null,"entries":[],"policy_files":{},"roles":{},"directory_summary":null}),
             );
         }
-        let Some(head) = snapshot.heads.get(&branch) else {
-            return if branch == session.tenant.default_branch() {
-                json_response(
+        let state = if branch == session.tenant.default_branch() {
+            let Some(head) = snapshot.heads.get(&branch) else {
+                return json_response(
                     json!({"status":"empty_repo","me":null,"caller_groups":[],"is_repo_admin":false,"facet_commit":null,"entries":[],"policy_files":{},"roles":{},"directory_summary":null}),
-                )
-            } else {
-                self.equalize_missing_branch(&session, &policy).await;
-                not_found()
+                );
             };
-        };
-        let state = match self
-            .ensure_facet_view_with_policy(&session, &identity, &branch, head, &policy)
-            .await
-        {
-            Ok(v) => v,
-            Err(response) => return response,
+            match self
+                .ensure_facet_view_with_policy(&session, &identity, &branch, head, &policy)
+                .await
+            {
+                Ok(v) => v,
+                Err(response) => return response,
+            }
+        } else {
+            let views = match self
+                .visible_branch_views(&session, &identity, &snapshot, &policy)
+                .await
+            {
+                Ok(views) => views,
+                Err(response) => return response,
+            };
+            let Some(head) = views.get(&branch).and_then(|_| snapshot.heads.get(&branch)) else {
+                return not_found();
+            };
+            match self
+                .ensure_facet_view_with_policy(&session, &identity, &branch, head, &policy)
+                .await
+            {
+                Ok(state) => state,
+                Err(response) => return response,
+            }
         };
         let BranchState::Visible(view) = state else {
             if branch != session.tenant.default_branch() {
@@ -449,15 +443,21 @@ where
         }) else {
             return not_found();
         };
-        let Some(head) = snapshot.heads.get(&branch) else {
-            self.equalize_missing_branch(&session, &policy).await;
+        let views = match self
+            .visible_branch_views(&session, &identity, &snapshot, &policy)
+            .await
+        {
+            Ok(views) => views,
+            Err(response) => return response,
+        };
+        let Some(head) = views.get(&branch).and_then(|_| snapshot.heads.get(&branch)) else {
             return not_found();
         };
         let state = match self
             .ensure_facet_view_with_policy(&session, &identity, &branch, head, &policy)
             .await
         {
-            Ok(v) => v,
+            Ok(state) => state,
             Err(response) => return response,
         };
         let BranchState::Visible(view) = state else {

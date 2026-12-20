@@ -6,7 +6,7 @@ use gitacl_core::{
 };
 use gix::bstr::ByteSlice;
 use sha2::Digest;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
@@ -62,6 +62,7 @@ pub struct NativePolicyStore {
     local_only: bool,
     max_branches: usize,
     snapshot_flights: Arc<tokio::sync::Mutex<HashMap<String, Arc<SnapshotFlight>>>>,
+    pending_prunes: Arc<Mutex<HashMap<String, BTreeSet<String>>>>,
 }
 impl NativePolicyStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
@@ -77,6 +78,7 @@ impl NativePolicyStore {
             local_only: false,
             max_branches: 1000,
             snapshot_flights: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            pending_prunes: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -99,6 +101,7 @@ impl NativePolicyStore {
             local_only: false,
             max_branches: 1000,
             snapshot_flights: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            pending_prunes: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -231,6 +234,7 @@ impl NativePolicyStore {
             if local.contains_key(branch) {
                 let _ = self.run(s, &["update-ref", "-d", &format!("refs/heads/{branch}")]);
             }
+            self.prune_deleted_facets(s, &[], &heads).await;
             return Ok(main);
         }
         let needs_fetch = local.len() != heads.len()
@@ -246,13 +250,34 @@ impl NativePolicyStore {
             )
             .await
             .map_err(Self::engine_error)?;
-            self.prune_deleted_facets(s, &report.removed_branches).await;
+            self.prune_deleted_facets(s, &report.removed_branches, &heads)
+                .await;
+        } else {
+            self.prune_deleted_facets(s, &[], &heads).await;
         }
         Ok(main)
     }
 
-    async fn prune_deleted_facets(&self, s: &RepoSession, branches: &[String]) {
-        if branches.is_empty() {
+    async fn prune_deleted_facets(
+        &self,
+        s: &RepoSession,
+        branches: &[String],
+        heads: &BTreeMap<String, gitacl_core::Oid>,
+    ) {
+        let key = s.cache_key().as_str().to_string();
+        let candidates = {
+            let mut pending = self.pending_prunes.lock().expect("prune lock poisoned");
+            let entry = pending.entry(key.clone()).or_default();
+            entry.extend(
+                branches
+                    .iter()
+                    .filter(|branch| !heads.contains_key(*branch))
+                    .cloned(),
+            );
+            entry.retain(|branch| !heads.contains_key(branch));
+            entry.iter().cloned().collect::<Vec<_>>()
+        };
+        if candidates.is_empty() {
             return;
         }
         let Some(shared) = &self.shared_repositories else {
@@ -261,7 +286,6 @@ impl NativePolicyStore {
         let Some(engine) = &self.facet_engine else {
             return;
         };
-        let key = s.cache_key().as_str().to_string();
         let facets = shared
             .lock()
             .expect("repository map poisoned")
@@ -311,20 +335,28 @@ impl NativePolicyStore {
                 return;
             }
         };
+        let mut failed = BTreeSet::new();
         for hash in hashes {
             let facet_key = gitacl_core::FacetKey {
                 repo: s.cache_key(),
                 filter_hash: hash,
             };
-            for branch in branches {
+            for branch in &candidates {
                 if let Err(error) = engine.prune_facet_branch(&facet_key, branch).await {
                     tracing::warn!(
                         error_kind = "facet_branch_prune_failed",
                         "facet branch prune skipped"
                     );
                     let _ = error;
+                    failed.insert(branch.clone());
                 }
             }
+        }
+        let mut pending = self.pending_prunes.lock().expect("prune lock poisoned");
+        if failed.is_empty() {
+            pending.remove(&key);
+        } else {
+            pending.insert(key, failed);
         }
     }
 
@@ -779,6 +811,10 @@ impl PolicyStore for NativePolicyStore {
                 .lock()
                 .expect("rights log lock")
                 .remove(&key);
+            this.pending_prunes
+                .lock()
+                .expect("prune lock poisoned")
+                .remove(&key);
             this.snapshot_flights.lock().await.remove(&key);
             Ok(())
         }
@@ -794,6 +830,10 @@ impl PolicyStore for NativePolicyStore {
             this.rights_logs
                 .lock()
                 .expect("rights log lock")
+                .retain(|key, _| !key.starts_with(&prefix));
+            this.pending_prunes
+                .lock()
+                .expect("prune lock poisoned")
                 .retain(|key, _| !key.starts_with(&prefix));
             let keys = this
                 .repos
@@ -1092,20 +1132,25 @@ impl PolicyStore for NativePolicyStore {
         left: &str,
         right: &str,
     ) -> impl std::future::Future<Output = Result<bool>> + Send {
-        let me = self.clone();
+        let path = self.path(s);
         let left = left.to_string();
         let right = right.to_string();
         async move {
-            let out = crate::git_command()
-                .arg("--git-dir")
-                .arg(me.path(s)?)
-                .args(["merge-base", &left, &right])
-                .output()?;
-            match out.status.code() {
-                Some(0) => Ok(!String::from_utf8_lossy(&out.stdout).trim().is_empty()),
-                Some(1) => Ok(false),
-                _ => bail!("git merge-base failed"),
-            }
+            let path = path?;
+            tokio::task::spawn_blocking(move || {
+                let out = crate::git_command()
+                    .arg("--git-dir")
+                    .arg(path)
+                    .args(["merge-base", &left, &right])
+                    .output()?;
+                match out.status.code() {
+                    Some(0) => Ok(!String::from_utf8_lossy(&out.stdout).trim().is_empty()),
+                    Some(1) => Ok(false),
+                    _ => bail!("git merge-base failed"),
+                }
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?
         }
     }
     fn has_visible_source_path(
@@ -1114,22 +1159,36 @@ impl PolicyStore for NativePolicyStore {
         head: &str,
         periods: &FacetPeriods,
     ) -> impl std::future::Future<Output = Result<bool>> + Send {
-        let me = self.clone();
+        let path = self.path(s);
         let head = head.to_string();
         let periods = periods.clone();
         async move {
-            let Some(rule) = periods.rules.last() else {
-                return Ok(false);
-            };
-            let repo = me.open(s)?;
-            let id = gix::ObjectId::from_hex(head.as_bytes())?;
-            let commit = repo.find_commit(id)?;
-            let tree = commit.tree_id()?.detach();
-            let mut paths = Vec::new();
-            walk_tree_paths(&repo, tree, &mut Vec::new(), &mut paths)?;
-            Ok(paths
-                .iter()
-                .any(|(path, _)| period_rule_visible(rule, path)))
+            let path = path?;
+            tokio::task::spawn_blocking(move || {
+                let Some(first_rule) = periods.rules.first() else {
+                    return Ok(false);
+                };
+                let repo = gix::open(path)?;
+                let target = gitacl_core::Oid::from_hex(&head).map_err(anyhow::Error::msg)?;
+                let target_id = gix::ObjectId::from_hex(head.as_bytes())?;
+                let rule = periods
+                    .rules
+                    .iter()
+                    .rfind(|rule| {
+                        rule.start_main
+                            .is_none_or(|start| crate::project::is_ancestor(&repo, start, target))
+                    })
+                    .unwrap_or(first_rule);
+                let commit = repo.find_commit(target_id)?;
+                let tree = commit.tree_id()?.detach();
+                let mut paths = Vec::new();
+                walk_tree_paths(&repo, tree, &mut Vec::new(), &mut paths)?;
+                Ok(paths
+                    .iter()
+                    .any(|(path, _)| period_rule_visible(rule, path)))
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?
         }
     }
     fn exact_renames_at(
