@@ -123,6 +123,49 @@ fn policy_store_keeps_repository_root() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn merge_base_without_common_ancestor_is_a_hidden_branch() {
+    let dir = tempdir().unwrap();
+    let main = commit_fixture(dir.path());
+    let remote = dir.path().join("tenant/org/repo/main.git");
+    let tree = String::from_utf8(
+        Command::new("git")
+            .args([
+                "--git-dir",
+                remote.to_str().unwrap(),
+                "rev-parse",
+                &format!("{main}^{{tree}}"),
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let orphan = Command::new("git")
+        .env("GIT_AUTHOR_NAME", "tests")
+        .env("GIT_AUTHOR_EMAIL", "tests@example.invalid")
+        .env("GIT_COMMITTER_NAME", "tests")
+        .env("GIT_COMMITTER_EMAIL", "tests@example.invalid")
+        .args([
+            "--git-dir",
+            remote.to_str().unwrap(),
+            "commit-tree",
+            tree.trim(),
+            "-m",
+            "orphan",
+        ])
+        .output()
+        .unwrap();
+    assert!(orphan.status.success());
+    let orphan = String::from_utf8(orphan.stdout).unwrap().trim().to_owned();
+    run_git(&remote, &["update-ref", "refs/heads/orphan", &orphan]);
+    let store = NativePolicyStore::new(dir.path()).local_only();
+    assert!(!store
+        .has_common_ancestor(&session(), &main, &orphan)
+        .await
+        .unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn local_policy_store_reads_rules_and_history_deterministically() {
     let dir = tempdir().unwrap();
     let head = commit_fixture(dir.path());

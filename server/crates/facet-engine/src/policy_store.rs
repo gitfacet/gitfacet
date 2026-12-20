@@ -1,7 +1,7 @@
 //! PolicyStore backed by a local bare main.git repository.
 use anyhow::{bail, Result};
 use gitacl_core::{
-    BranchSnapshot, CommitRenames, FacetPeriods, PeriodRule, PolicyStore, RepoSession,
+    BranchSnapshot, CommitRenames, FacetPeriods, FacetStore, PeriodRule, PolicyStore, RepoSession,
     RightsLogEntry,
 };
 use gix::bstr::ByteSlice;
@@ -56,6 +56,7 @@ pub struct NativePolicyStore {
     pub(crate) locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     repos: Arc<Mutex<HashMap<String, Arc<MainRepository>>>>,
     shared_repositories: Option<Arc<Mutex<crate::RepositoryMap>>>,
+    facet_engine: Option<crate::FacetEngine>,
     upstream_base: Option<String>,
     sync_options: SyncOptions,
     local_only: bool,
@@ -70,6 +71,7 @@ impl NativePolicyStore {
             locks: Arc::new(Mutex::new(HashMap::new())),
             repos: Arc::new(Mutex::new(HashMap::new())),
             shared_repositories: None,
+            facet_engine: None,
             upstream_base: None,
             sync_options: SyncOptions::default(),
             local_only: false,
@@ -81,6 +83,7 @@ impl NativePolicyStore {
     pub(crate) fn from_shared(
         root: PathBuf,
         shared_repositories: Arc<Mutex<crate::RepositoryMap>>,
+        facet_engine: crate::FacetEngine,
         upstream_base: Option<String>,
         sync_options: SyncOptions,
     ) -> Self {
@@ -90,6 +93,7 @@ impl NativePolicyStore {
             locks: Arc::new(Mutex::new(HashMap::new())),
             repos: Arc::new(Mutex::new(HashMap::new())),
             shared_repositories: Some(shared_repositories),
+            facet_engine: Some(facet_engine),
             upstream_base,
             sync_options,
             local_only: false,
@@ -242,17 +246,20 @@ impl NativePolicyStore {
             )
             .await
             .map_err(Self::engine_error)?;
-            self.prune_deleted_facets(s, &report.removed_branches)?;
+            self.prune_deleted_facets(s, &report.removed_branches).await;
         }
         Ok(main)
     }
 
-    fn prune_deleted_facets(&self, s: &RepoSession, branches: &[String]) -> Result<()> {
+    async fn prune_deleted_facets(&self, s: &RepoSession, branches: &[String]) {
         if branches.is_empty() {
-            return Ok(());
+            return;
         }
         let Some(shared) = &self.shared_repositories else {
-            return Ok(());
+            return;
+        };
+        let Some(engine) = &self.facet_engine else {
+            return;
         };
         let key = s.cache_key().as_str().to_string();
         let facets = shared
@@ -261,27 +268,64 @@ impl NativePolicyStore {
             .get(&key)
             .map(|(_, facets)| facets.clone());
         let Some(facets) = facets else {
-            return Ok(());
+            return;
         };
-        let output = crate::git_command()
-            .arg("--git-dir")
-            .arg(facets.path())
-            .args(["for-each-ref", "--format=%(refname)", "refs/facets-meta"])
-            .output()?;
-        for reference in String::from_utf8_lossy(&output.stdout).lines() {
-            let Some(hash) = reference
-                .strip_prefix("refs/facets-meta/")
-                .and_then(|value| value.split('/').next())
-                .and_then(|value| gitacl_core::Sha256::from_hex(value).ok())
-            else {
-                continue;
+        let path = facets.path().to_path_buf();
+        let hashes = match tokio::task::spawn_blocking(move || {
+            let output = crate::git_command()
+                .arg("--git-dir")
+                .arg(path)
+                .args(["for-each-ref", "--format=%(refname)", "refs/facets-meta"])
+                .output()
+                .map_err(|error| error.to_string())?;
+            if !output.status.success() {
+                return Err("facet metadata enumeration failed".to_string());
+            }
+            Ok::<_, String>(
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .filter_map(|reference| {
+                        reference
+                            .strip_prefix("refs/facets-meta/")
+                            .and_then(|value| value.split('/').next())
+                            .and_then(|value| gitacl_core::Sha256::from_hex(value).ok())
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .await
+        {
+            Ok(Ok(hashes)) => hashes,
+            Ok(Err(_error)) => {
+                tracing::warn!(
+                    error_kind = "facet_branch_prune_failed",
+                    "facet branch prune skipped"
+                );
+                return;
+            }
+            Err(_error) => {
+                tracing::warn!(
+                    error_kind = "facet_branch_prune_failed",
+                    "facet branch prune skipped"
+                );
+                return;
+            }
+        };
+        for hash in hashes {
+            let facet_key = gitacl_core::FacetKey {
+                repo: s.cache_key(),
+                filter_hash: hash,
             };
             for branch in branches {
-                crate::refs::prune_facet_branch(facets.path(), &hash, branch)
-                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                if let Err(error) = engine.prune_facet_branch(&facet_key, branch).await {
+                    tracing::warn!(
+                        error_kind = "facet_branch_prune_failed",
+                        "facet branch prune skipped"
+                    );
+                    let _ = error;
+                }
             }
         }
-        Ok(())
     }
 
     async fn shared_ensure_synced(&self, s: &RepoSession) -> Result<Arc<MainRepository>> {
@@ -1052,8 +1096,16 @@ impl PolicyStore for NativePolicyStore {
         let left = left.to_string();
         let right = right.to_string();
         async move {
-            let out = me.run(s, &["merge-base", &left, &right])?;
-            Ok(!out.is_empty())
+            let out = crate::git_command()
+                .arg("--git-dir")
+                .arg(me.path(s)?)
+                .args(["merge-base", &left, &right])
+                .output()?;
+            match out.status.code() {
+                Some(0) => Ok(!String::from_utf8_lossy(&out.stdout).trim().is_empty()),
+                Some(1) => Ok(false),
+                _ => bail!("git merge-base failed"),
+            }
         }
     }
     fn has_visible_source_path(

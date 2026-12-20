@@ -164,6 +164,27 @@ where
         Ok((session, identity, branch.to_string()))
     }
 
+    async fn equalize_missing_branch(
+        &self,
+        session: &RepoSession,
+        policy: &crate::proxy::MainPolicySnapshot,
+    ) {
+        // Missing, hidden-only, and suspended non-default branches share the same bounded
+        // source probes. Their results are discarded so the route remains opaque.
+        let _ = self
+            .gw
+            .policy
+            .has_common_ancestor(session, &policy.main_head, &policy.main_head)
+            .await;
+        if let Some(periods) = &policy.periods {
+            let _ = self
+                .gw
+                .policy
+                .has_visible_source_path(session, &policy.main_head, periods)
+                .await;
+        }
+    }
+
     async fn facet_tree_response(&self, value: Value) -> Response<Body> {
         let (session, identity, branch) = match self.facet_session(&value).await {
             Ok(v) => v,
@@ -219,6 +240,7 @@ where
                     json!({"status":"empty_repo","me":null,"caller_groups":[],"is_repo_admin":false,"facet_commit":null,"entries":[],"policy_files":{},"roles":{},"directory_summary":null}),
                 )
             } else {
+                self.equalize_missing_branch(&session, &policy).await;
                 not_found()
             };
         };
@@ -428,6 +450,7 @@ where
             return not_found();
         };
         let Some(head) = snapshot.heads.get(&branch) else {
+            self.equalize_missing_branch(&session, &policy).await;
             return not_found();
         };
         let state = match self

@@ -357,6 +357,7 @@ impl FacetEngine {
         policy_store::NativePolicyStore::from_shared(
             self.config.cache_root.clone(),
             self.repositories.clone(),
+            self.clone(),
             upstream_base,
             sync_options,
         )
