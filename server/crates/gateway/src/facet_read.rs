@@ -244,7 +244,13 @@ where
                 .await
             {
                 Ok(state) => state,
-                Err(_) => return not_found(),
+                Err(_) => {
+                    tracing::error!(
+                        error_kind = "branch_projection_failed",
+                        "ALERT branch projection unavailable"
+                    );
+                    return not_found();
+                }
             }
         };
         let BranchState::Visible(view) = state else {
@@ -474,7 +480,13 @@ where
                 .await
             {
                 Ok(state) => state,
-                Err(_) => return not_found(),
+                Err(_) => {
+                    tracing::error!(
+                        error_kind = "branch_projection_failed",
+                        "ALERT branch projection unavailable"
+                    );
+                    return not_found();
+                }
             }
         };
         let BranchState::Visible(view) = state else {

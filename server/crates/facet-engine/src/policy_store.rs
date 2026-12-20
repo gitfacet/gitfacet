@@ -445,6 +445,58 @@ impl NativePolicyStore {
         v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit())
     }
 }
+fn commits_share_ancestor(
+    repo: &gix::Repository,
+    left: gix::ObjectId,
+    right: gix::ObjectId,
+) -> Result<bool> {
+    if left == right {
+        return Ok(true);
+    }
+    const MAX_VISITS: usize = 200_000;
+    let mut seen_left = std::collections::HashSet::from([left]);
+    let mut seen_right = std::collections::HashSet::from([right]);
+    let mut queue_left = std::collections::VecDeque::from([left]);
+    let mut queue_right = std::collections::VecDeque::from([right]);
+    let mut visits = 0usize;
+
+    while !queue_left.is_empty() || !queue_right.is_empty() {
+        if let Some(current) = queue_left.pop_front() {
+            visits += 1;
+            if visits > MAX_VISITS {
+                bail!("common ancestor search exceeded visit limit");
+            }
+            let commit = repo.find_commit(current)?;
+            for parent in commit.parent_ids() {
+                let parent_id = parent.detach();
+                if seen_right.contains(&parent_id) {
+                    return Ok(true);
+                }
+                if seen_left.insert(parent_id) {
+                    queue_left.push_back(parent_id);
+                }
+            }
+        }
+        if let Some(current) = queue_right.pop_front() {
+            visits += 1;
+            if visits > MAX_VISITS {
+                bail!("common ancestor search exceeded visit limit");
+            }
+            let commit = repo.find_commit(current)?;
+            for parent in commit.parent_ids() {
+                let parent_id = parent.detach();
+                if seen_left.contains(&parent_id) {
+                    return Ok(true);
+                }
+                if seen_right.insert(parent_id) {
+                    queue_right.push_back(parent_id);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn native_period_rule(rule: &PeriodRule) -> acl::NativePeriodRule {
     acl::NativePeriodRule {
         start_main: rule.start_main.map(|v| v.to_hex()),
@@ -1175,16 +1227,10 @@ impl PolicyStore for NativePolicyStore {
         async move {
             let path = path?;
             tokio::task::spawn_blocking(move || {
-                let out = crate::git_command()
-                    .arg("--git-dir")
-                    .arg(path)
-                    .args(["merge-base", &left, &right])
-                    .output()?;
-                match out.status.code() {
-                    Some(0) => Ok(!String::from_utf8_lossy(&out.stdout).trim().is_empty()),
-                    Some(1) => Ok(false),
-                    _ => bail!("git merge-base failed"),
-                }
+                let repo = gix::open(path)?;
+                let left_id = gix::ObjectId::from_hex(left.as_bytes())?;
+                let right_id = gix::ObjectId::from_hex(right.as_bytes())?;
+                commits_share_ancestor(&repo, left_id, right_id)
             })
             .await
             .map_err(|error| anyhow::anyhow!(error.to_string()))?
