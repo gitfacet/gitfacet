@@ -21,6 +21,14 @@ fn object_id(oid: Oid) -> gix::ObjectId {
     gix::ObjectId::from_bytes_or_panic(oid.as_bytes())
 }
 
+/// A shared upstream root can disappear from both projections. Only a common
+/// projected vertex proves that the caller can still anchor this branch to main.
+pub fn share_visible_ancestor(path: &Path, left: Oid, right: Oid) -> Result<bool, EngineError> {
+    let repo = gix::open(path).map_err(|_| EngineError::Unavailable)?;
+    crate::policy_store::commits_share_ancestor(&repo, object_id(left), object_id(right))
+        .map_err(|_| EngineError::Unavailable)
+}
+
 fn walk_tree(
     repo: &gix::Repository,
     tree_id: gix::ObjectId,

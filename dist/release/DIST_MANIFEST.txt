@@ -1,5 +1,5 @@
 package=git-acl-dist
-source_commit=44ca7073c7c170c3d83519377ad80a2cef569359
+source_commit=14e36586273c7e356d2f348ae3b871247b698405
 landing_route=true
 # Pinned versions for the distributable image (dist/Dockerfile). Values must match the default
 # ARGs in dist/Dockerfile and dist/Dockerfile.saas.

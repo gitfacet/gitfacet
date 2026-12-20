@@ -561,6 +561,39 @@ fn can_reveal_dir(base_acl: &Acl, acl_before: &Acl, user: &str, dir: &str) -> bo
     base_acl.dir_role(user, dir).is_some() && acl_before.dir_role(user, dir).is_some()
 }
 
+/// Side branches never participate in policy evaluation. Reject the entire range before
+/// parsing any proposed grant, even when the caller administers the repository.
+pub fn check_branch_push(
+    ctx: &PushContext<'_>,
+    commits: &[PushCommit],
+    branch_ref: &str,
+    main_paths: &[String],
+    visible_base: &BTreeSet<&str>,
+) -> Vec<Refusal> {
+    let changes = || commits.iter().flat_map(|commit| &commit.changes);
+    if changes().any(|change| needs_text(&change.path)) {
+        return vec![Refusal::with(
+            branch_ref,
+            Code::Branch,
+            "policy files can only be changed on the default branch",
+        )];
+    }
+    // A history floor or retained move can hide content even when the current ACL grants
+    // write. Keep both that mask and the hidden paths on main fixed for the entire range.
+    let main_files = main_paths.iter().map(String::as_str).collect();
+    let mut hidden = hidden_paths_for(ctx.base, ctx.user, &main_files);
+    hidden.extend(
+        ctx.upstream_paths
+            .iter()
+            .map(String::as_str)
+            .filter(|path| !visible_base.contains(path)),
+    );
+    if changes().any(|change| touches_hidden(&hidden, &change.path)) {
+        return vec![Refusal::new(branch_ref, Code::Unauthorized)];
+    }
+    check_push(ctx, commits)
+}
+
 /// Full push validation.
 pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal> {
     let user = ctx.user;
@@ -3061,6 +3094,61 @@ mod tests {
         assert!(!UpstreamFailure::Denied
             .explanation()
             .contains("pull --rebase"));
+    }
+
+    #[test]
+    fn side_policy_changes_are_opaque_even_for_admins_and_never_advance_rights() {
+        let f = fx();
+        let visible = f.paths.iter().map(String::as_str).collect();
+        for user in ["antoine", "bob"] {
+            let ctx = PushContext {
+                user,
+                base: &f.acl,
+                base_rights: &f.rights,
+                upstream_paths: &f.paths,
+                max_file_bytes: u64::MAX,
+            };
+            for change in [
+                add_text("private/.permissions", "version: 2\ngrants:\n  bob: admin"),
+                modify_text(".permissions", "invalid"),
+                del("dev/.permissions", "old"),
+                add_text(".org/other", "private"),
+                del(".org/groups/dev.yaml", "old"),
+            ] {
+                let commits = [
+                    commit(vec![change]),
+                    commit(vec![add("private/new", "new")]),
+                ];
+                let denied =
+                    check_branch_push(&ctx, &commits, "refs/heads/topic", &f.paths, &visible);
+                assert_eq!(render_refusals(&denied), ["git-acl: denied: refs/heads/topic: branch: policy files can only be changed on the default branch"]);
+            }
+        }
+    }
+
+    #[test]
+    fn branch_history_masks_and_hidden_main_paths_stay_protected() {
+        let f = fx();
+        let ctx = PushContext {
+            user: "bob",
+            base: &f.acl,
+            base_rights: &f.rights,
+            upstream_paths: &f.paths,
+            max_file_bytes: u64::MAX,
+        };
+        for path in ["dev/notes.md", "users/alice/notes.md"] {
+            let denied = check_branch_push(
+                &ctx,
+                &[commit(vec![modify(path)])],
+                "refs/heads/topic",
+                &f.paths,
+                &BTreeSet::new(),
+            );
+            assert_eq!(
+                denied,
+                [Refusal::new("refs/heads/topic", Code::Unauthorized)]
+            );
+        }
     }
 
     #[test]
