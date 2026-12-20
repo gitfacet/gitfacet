@@ -353,10 +353,15 @@ impl NativePolicyStore {
             }
         }
         let mut pending = self.pending_prunes.lock().expect("prune lock poisoned");
-        if failed.is_empty() {
+        let entry = pending.entry(key.clone()).or_default();
+        for branch in &candidates {
+            if !failed.contains(branch) {
+                entry.remove(branch);
+            }
+        }
+        entry.extend(failed);
+        if entry.is_empty() {
             pending.remove(&key);
-        } else {
-            pending.insert(key, failed);
         }
     }
 

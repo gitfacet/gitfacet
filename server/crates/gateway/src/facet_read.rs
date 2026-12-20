@@ -10,7 +10,7 @@ use gitacl_core::{
 };
 use serde_json::{json, Value};
 
-use crate::proxy::{text, App, BranchState};
+use crate::proxy::{bad_gateway, text, App, BranchState};
 use crate::{INTERNAL_FACET_BLOBS_MAX, INTERNAL_FACET_BLOB_MAX, INTERNAL_FACET_TREE_MAX};
 
 const MAX_RIGHTS_FILE_BYTES: usize = 64 * 1024;
@@ -184,6 +184,10 @@ where
                 return json_response(
                     json!({"status":"empty_repo","me":null,"caller_groups":[],"is_repo_admin":false,"facet_commit":null,"entries":[],"policy_files":{},"roles":{},"directory_summary":null}),
                 );
+            }
+            Err(gitacl_core::RulesError::UpstreamDenied(_)) => {
+                self.gw.tenants.upstream_denied(&session.tenant).await;
+                return bad_gateway();
             }
             Err(_) => {
                 return text(
@@ -427,6 +431,10 @@ where
             {
                 return not_found()
             }
+            Err(gitacl_core::RulesError::UpstreamDenied(_)) => {
+                self.gw.tenants.upstream_denied(&session.tenant).await;
+                return bad_gateway();
+            }
             Err(_) => {
                 return text(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -443,22 +451,35 @@ where
         }) else {
             return not_found();
         };
-        let views = match self
-            .visible_branch_views(&session, &identity, &snapshot, &policy)
-            .await
-        {
-            Ok(views) => views,
-            Err(response) => return response,
-        };
-        let Some(head) = views.get(&branch).and_then(|_| snapshot.heads.get(&branch)) else {
-            return not_found();
-        };
-        let state = match self
-            .ensure_facet_view_with_policy(&session, &identity, &branch, head, &policy)
-            .await
-        {
-            Ok(state) => state,
-            Err(response) => return response,
+        let state = if branch == session.tenant.default_branch() {
+            let Some(head) = snapshot.heads.get(&branch) else {
+                return not_found();
+            };
+            match self
+                .ensure_facet_view_with_policy(&session, &identity, &branch, head, &policy)
+                .await
+            {
+                Ok(state) => state,
+                Err(response) => return response,
+            }
+        } else {
+            let views = match self
+                .visible_branch_views(&session, &identity, &snapshot, &policy)
+                .await
+            {
+                Ok(views) => views,
+                Err(response) => return response,
+            };
+            let Some(head) = views.get(&branch).and_then(|_| snapshot.heads.get(&branch)) else {
+                return not_found();
+            };
+            match self
+                .ensure_facet_view_with_policy(&session, &identity, &branch, head, &policy)
+                .await
+            {
+                Ok(state) => state,
+                Err(response) => return response,
+            }
         };
         let BranchState::Visible(view) = state else {
             return not_found();
