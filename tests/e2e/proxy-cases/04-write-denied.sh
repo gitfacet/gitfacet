@@ -32,7 +32,7 @@ attempt() {
 attempt read-only rh/politique-rh.md denied-read HEAD:main
 attempt outside-view users/alice/notes.md denied-alice HEAD:main
 attempt collision rh/confidentiel denied-collision HEAD:main
-attempt branch users/bob/notes.md denied-branch HEAD:refs/heads/hack
+attempt branch rh/politique-rh.md denied-branch HEAD:refs/heads/hack
 check assert_upstream_head_equals "$BASE_SHA"
 check assert_upstream_only_main
 report_verdict "four pushes denied without leak" "HEAD unchanged, only main branch"

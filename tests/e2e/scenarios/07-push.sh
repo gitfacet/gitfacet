@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # git push through the gateway: accepted in folders where the identity has write permission
 # (a repository admin everywhere except closed folders that don't grant him), refused elsewhere
-# and off main, without leaking hidden paths;
+# on every branch, without leaking hidden paths.
 # upstream always stays linear.
 . "$(dirname "$0")/../lib/e2e.sh"
-scenario 07 "MUST HOLD" "git push: accepted where identity writes, refused elsewhere and off main, without leaks; linear upstream"
+scenario 07 "MUST HOLD" "git push: accepted where identity writes, refused outside scope on every branch, without leaks; linear upstream"
 env_ensure
 reset_depot
 code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
@@ -55,8 +55,8 @@ must "upstream unchanged after etienne's refusal" "$head_admin" "$(up_git rev-pa
 
 head2="$(up_git rev-parse main | tr -d '\r')"
 pousse alice dev/branch.md refs/heads/hack
-must "alice: push off main refused" "refused" "$([ "$RC" != 0 ] && echo refused || echo accepted)"
-must "upstream: only main branch" "main" "$(up_git for-each-ref --format='%(refname:short)' refs/heads | tr -d '\r')"
-must "upstream unchanged after off-main push" "$head2" "$(up_git rev-parse main | tr -d '\r')"
+must "alice: branch creation accepted" 0 "$RC"
+must "upstream: exact feature parent" "$head2" "$(up_git rev-parse hack^ | tr -d '\r')"
+must "upstream: main unchanged after branch creation" "$head2" "$(up_git rev-parse main | tr -d '\r')"
 must "upstream: linear history (no merges)" "0" "$(up_git rev-list --merges main | tr -d '\r' | grep -c . || true)"
 finish

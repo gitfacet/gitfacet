@@ -133,7 +133,7 @@ impl IdentityProvider for TestIdentity {
         Verdict::Person(AuthenticatedIdentity {
             person: person.to_owned(),
             external_subject: person.to_owned(),
-            issuer: None,
+            issuer: (secret == "bound").then(|| "https://issuer.test".to_owned()),
             email: None,
             machine: false,
             secret_id: None,
@@ -259,6 +259,24 @@ async fn start_upstream_http(bare_repo: PathBuf) -> SocketAddr {
             "git-receive-pack" => "receive-pack",
             _ => return Response::builder().status(404).body(Body::empty()).unwrap(),
         };
+        // A test may schedule a competing update just before the gateway's conditional
+        // write. Record every write advertisement so a retry cannot pass unnoticed.
+        if subcmd == "receive-pack" {
+            let race = repo.join("next-race");
+            if let Ok(value) = std::fs::read_to_string(&race) {
+                let (name, oid) = value.split_once(' ').unwrap();
+                git(&repo, &["update-ref", name, oid]);
+                std::fs::remove_file(race).unwrap();
+            }
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(repo.join("write-attempts"))
+                .unwrap()
+                .write_all(b"1")
+                .unwrap();
+        }
         let out = tokio::process::Command::new("git")
             .args([
                 "-c",
@@ -1251,11 +1269,23 @@ async fn send_raw_receive_pack(
     new_oid: &str,
     pack: &[u8],
 ) -> (StatusCode, String) {
+    send_raw_branch(gw_addr, user, "main", shallow_oids, old_oid, new_oid, pack).await
+}
+
+async fn send_raw_branch(
+    gw_addr: SocketAddr,
+    user: &str,
+    branch: &str,
+    shallow_oids: &[&str],
+    old_oid: &str,
+    new_oid: &str,
+    pack: &[u8],
+) -> (StatusCode, String) {
     let mut req_body = Vec::new();
     for oid in shallow_oids {
         pktline::push_data(&mut req_body, format!("shallow {oid}\n").as_bytes());
     }
-    let cmd = format!("{old_oid} {new_oid} refs/heads/main\0report-status side-band-64k\n");
+    let cmd = format!("{old_oid} {new_oid} refs/heads/{branch}\0report-status side-band-64k\n");
     pktline::push_data(&mut req_body, cmd.as_bytes());
     pktline::push_flush(&mut req_body);
     req_body.extend_from_slice(pack);
@@ -2348,5 +2378,648 @@ mod replay_check {
             fixture.check("alice", &tip, &paths, 403).await,
             "git-acl: no access to this repository\n"
         );
+    }
+}
+
+mod branch_writes {
+    use super::*;
+
+    const ZERO: &str = "0000000000000000000000000000000000000000";
+    const CREATE: &str = "branch: cannot create branch from the supplied source";
+    const FF: &str = "fast-forward: run git pull --rebase and push again";
+
+    struct Fixture {
+        root: TempDir,
+        seed: PathBuf,
+        bare: PathBuf,
+        addr: SocketAddr,
+        main: String,
+    }
+
+    impl Fixture {
+        async fn new(max: usize) -> Self {
+            let root = TempDir::new("branches");
+            let (seed, bare, _, main) = seed_fixture_upstream(root.path());
+            let upstream = start_upstream_http(bare.clone()).await;
+            let mut cfg = gateway_config(root.path(), &format!("http://{upstream}"));
+            cfg.max_branches = max;
+            let (addr, _, _) = start_gateway_with_config(cfg).await;
+            Self {
+                root,
+                seed,
+                bare,
+                addr,
+                main,
+            }
+        }
+
+        fn clone_as(&self, user: &str) -> PathBuf {
+            let dir = self.root.path().join(user);
+            let url = format!("http://{user}:pw@{}/org/repo.git", self.addr);
+            git(
+                self.root.path(),
+                &["clone", "-q", &url, dir.to_str().unwrap()],
+            );
+            dir
+        }
+
+        fn upstream(&self, branch: &str) -> String {
+            git(&self.bare, &["rev-parse", branch])
+        }
+
+        fn publish(&self, branch: &str) {
+            git(
+                &self.seed,
+                &[
+                    "push",
+                    "-q",
+                    self.bare.to_str().unwrap(),
+                    &format!("HEAD:refs/heads/{branch}"),
+                ],
+            );
+        }
+
+        fn absent(&self, branch: &str) {
+            assert!(!git_cmd(
+                &self.bare,
+                &["show-ref", "--verify", &format!("refs/heads/{branch}")]
+            )
+            .status
+            .success());
+        }
+    }
+
+    fn denied(dir: &Path, args: &[&str], expected: &str) -> String {
+        let out = git_cmd(dir, args);
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && text.contains(expected),
+            "{args:?}: {text}"
+        );
+        text.into_owned()
+    }
+
+    fn change(dir: &Path, value: &str) -> String {
+        commit_files(dir, &[("public/readme.txt", Some(value))], value)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn readable_but_unwritable_old_paths_prevent_rewrite_and_delete() {
+        let f = Fixture::new(10).await;
+        commit_files(
+            &f.seed,
+            &[
+                (
+                    "review/.permissions",
+                    Some("version: 2\ninherit: false\ngrants:\n  admin: admin\n  alice: read\n"),
+                ),
+                ("review/file", Some("v1")),
+            ],
+            "readable",
+        );
+        f.publish("main");
+        commit_files(
+            &f.seed,
+            &[("review/file", Some("v2"))],
+            "outside writer scope",
+        );
+        let before = change(&f.seed, "in scope");
+        f.publish("topic");
+        let a = f.clone_as("alice");
+        assert_eq!(git(&a, &["show", "origin/topic:review/file"]), "v2");
+        change(&a, "rewrite");
+        denied(
+            &a,
+            &["push", "--force-with-lease", "origin", "HEAD:topic"],
+            FF,
+        );
+        denied(&a, &["push", "origin", ":topic"], "unauthorized");
+        assert_eq!(f.upstream("topic"), before);
+        assert!(!f.bare.join("write-attempts").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_one_head_command_and_no_empty_commit_can_reach_upstream() {
+        let f = Fixture::new(10).await;
+        git(&f.bare, &["branch", "topic", "main"]);
+        let a = f.clone_as("alice");
+        git(
+            &a,
+            &[
+                "-c",
+                "user.name=Alice",
+                "-c",
+                "user.email=alice@example.test",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "empty",
+            ],
+        );
+        denied(&a, &["push", "origin", "HEAD:topic"], "empty-commit");
+        let hint = "branch: only a single valid refs/heads/<branch> command is accepted";
+        for target in ["refs/notes/a", "refs/tags/a"] {
+            denied(&a, &["push", "origin", &format!("HEAD:{target}")], hint);
+        }
+        denied(
+            &a,
+            &["push", "origin", "HEAD:topic", "HEAD:refs/heads/another"],
+            hint,
+        );
+        assert!(!f.bare.join("write-attempts").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reassigned_main_identity_cannot_use_an_old_branch_binding() {
+        let f = Fixture::new(10).await;
+        let directory = |subject: &str| {
+            format!(
+            "version: 2\nusers:\n  admin:\n    sub: admin\n  alice:\n    sub: {subject}\n  bob:\n    sub: bob\n"
+        )
+        };
+        commit_files(
+            &f.seed,
+            &[(".org/users.yaml", Some(&directory("alice")))],
+            "bind",
+        );
+        f.publish("main");
+        change(&f.seed, "topic");
+        f.publish("topic");
+        let before = f.upstream("topic");
+        let url = format!("http://alice:bound@{}/org/repo.git", f.addr);
+        git(
+            f.root.path(),
+            &["clone", "-q", "-b", "topic", &url, "bound"],
+        );
+        let work = f.root.path().join("bound");
+        change(&work, "local");
+        git(&f.seed, &["reset", "--hard", "HEAD^"]);
+        commit_files(
+            &f.seed,
+            &[(".org/users.yaml", Some(&directory("replacement")))],
+            "reassign",
+        );
+        f.publish("main");
+        denied(&work, &["push", "origin", "HEAD:topic"], "403");
+        assert_eq!(f.upstream("topic"), before);
+        assert!(!f.bare.join("write-attempts").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn common_upstream_root_without_a_visible_anchor_suspends_only_that_caller() {
+        let f = Fixture::new(10).await;
+        git(&f.seed, &["checkout", "-q", "--orphan", "new-root"]);
+        git(&f.seed, &["rm", "-qrf", "public"]);
+        let root = commit_files(&f.seed, &[("secret/base", Some("private"))], "private root");
+        let public = "version: 2\ninherit: false\ngrants:\n  admin: admin\n  alice: write\n";
+        commit_files(
+            &f.seed,
+            &[
+                ("public/.permissions", Some(public)),
+                ("public/main", Some("main")),
+            ],
+            "main",
+        );
+        git(
+            &f.seed,
+            &[
+                "push",
+                "-q",
+                f.bare.to_str().unwrap(),
+                "+HEAD:refs/heads/main",
+            ],
+        );
+        git(&f.seed, &["reset", "--hard", &root]);
+        commit_files(
+            &f.seed,
+            &[
+                ("public/.permissions", Some(public)),
+                ("public/topic", Some("topic")),
+            ],
+            "feature",
+        );
+        f.publish("topic");
+        let a = f.clone_as("alice");
+        assert!(git(&a, &["ls-remote", "origin", "refs/heads/topic"]).is_empty());
+        let old = git(&a, &["rev-parse", "HEAD"]);
+        let (_, text) = send_raw_branch(f.addr, "alice", "topic", &[], &old, ZERO, &[]).await;
+        assert!(text.contains("unauthorized"), "{text}");
+        let admin = f.clone_as("admin");
+        git(&admin, &["push", "origin", ":topic"]);
+        f.absent("topic");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_feature_advance_and_creation_collision_never_retry_or_disclose_the_winner()
+    {
+        let f = Fixture::new(10).await;
+        git(&f.bare, &["branch", "topic", "main"]);
+        let a = f.clone_as("alice");
+        let winner = change(&f.seed, "racing advance");
+        f.publish("staging");
+        git(&f.bare, &["branch", "-D", "staging"]);
+        change(&a, "client change");
+        for (index, name, reason) in [(1, "topic", FF), (2, "collision", CREATE)] {
+            std::fs::write(
+                f.bare.join("next-race"),
+                format!("refs/heads/{name} {winner}"),
+            )
+            .unwrap();
+            let text = denied(
+                &a,
+                &["push", "origin", &format!("HEAD:refs/heads/{name}")],
+                reason,
+            );
+            assert!(!text.contains(&winner) && !text.contains("racing advance"));
+            assert_eq!(f.upstream(name), winner);
+            assert_eq!(
+                std::fs::read(f.bare.join("write-attempts")).unwrap().len(),
+                index
+            );
+        }
+        assert_eq!(f.upstream("main"), f.main);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn branch_merges_mixed_readers_and_late_unauthorized_edits_are_atomic() {
+        let f = Fixture::new(10).await;
+        git(&f.bare, &["branch", "topic", "main"]);
+        let admin = f.clone_as("admin");
+        commit_files(
+            &admin,
+            &[("public/a", Some("visible")), ("secret/b", Some("hidden"))],
+            "mixed",
+        );
+        denied(
+            &admin,
+            &["push", "origin", "HEAD:topic"],
+            "different-readers",
+        );
+        let a = f.clone_as("alice");
+        change(&a, "first");
+        commit_files(&a, &[("secret/new", Some("no"))], "second");
+        change(&a, "third");
+        denied(&a, &["push", "origin", "HEAD:topic"], "unauthorized");
+        git(&a, &["reset", "--hard", "origin/main"]);
+        git(&a, &["checkout", "-qb", "side"]);
+        change(&a, "side");
+        git(&a, &["checkout", "-q", "main"]);
+        commit_files(&a, &[("public/other", Some("new"))], "parallel");
+        git(
+            &a,
+            &[
+                "-c",
+                "user.name=Alice",
+                "-c",
+                "user.email=alice@example.test",
+                "merge",
+                "--no-ff",
+                "-m",
+                "merge",
+                "side",
+            ],
+        );
+        denied(
+            &a,
+            &["push", "origin", "HEAD:topic"],
+            "merge: redo your work",
+        );
+        denied(&a, &["push", "origin", "HEAD:refs/heads/merged"], CREATE);
+        f.absent("merged");
+        assert_eq!(f.upstream("topic"), f.main);
+        assert!(!f.bare.join("write-attempts").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fresh_main_revocation_overrides_an_existing_branch_and_its_directory() {
+        let f = Fixture::new(10).await;
+        change(&f.seed, "feature");
+        f.publish("topic");
+        let a = f.clone_as("alice");
+        git(&a, &["checkout", "-q", "topic"]);
+        change(&a, "local");
+        let before = f.upstream("topic");
+        git(&f.seed, &["reset", "--hard", &f.main]);
+        commit_files(
+            &f.seed,
+            &[(
+                "public/.permissions",
+                Some("version: 2\ninherit: false\ngrants:\n  admin: admin\n  alice: read\n"),
+            )],
+            "read only",
+        );
+        f.publish("main");
+        denied(
+            &a,
+            &["push", "--force", "origin", "HEAD:topic"],
+            "unauthorized",
+        );
+        denied(&a, &["push", "origin", ":topic"], "unauthorized");
+        commit_files(&f.seed, &[
+            ("public/.permissions", Some("version: 2\ninherit: false\ngrants:\n  admin: admin\n")),
+            (".org/users.yaml", Some("version: 2\nusers:\n  admin:\n    admin: true\n    email: admin@example.test\n  bob:\n    email: bob@example.test\n")),
+        ], "directory removal");
+        f.publish("main");
+        denied(&a, &["push", "origin", "HEAD:topic"], "403");
+        assert_eq!(f.upstream("topic"), before);
+        assert!(!f.bare.join("write-attempts").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shallow_feature_update_and_remote_deletion_do_not_recreate_a_ref() {
+        let f = Fixture::new(10).await;
+        let name = "feat/élan+2";
+        git(&f.bare, &["branch", name, "main"]);
+        let url = format!("http://alice:pw@{}/org/repo.git", f.addr);
+        git(
+            f.root.path(),
+            &["clone", "-q", "--depth=1", "-b", name, &url, "shallow"],
+        );
+        let a = f.root.path().join("shallow");
+        let old = change(&a, "shallow update");
+        git(&a, &["push", "origin", &format!("HEAD:refs/heads/{name}")]);
+        assert_eq!(f.upstream(&format!("{name}^")), f.main);
+        git(&f.bare, &["branch", "-D", name]);
+        let new = change(&a, "stale");
+        let pack = pack_revs(&a, &format!("{new}\n^{old}\n"));
+        let (_, text) = send_raw_branch(f.addr, "alice", name, &[], &old, &new, &pack).await;
+        assert!(text.contains("unauthorized"), "{text}");
+        f.absent(name);
+        let facets = f.root.path().join("cache/default/org/repo/facets.git");
+        let registered = git(&facets, &["for-each-ref", "--format=%(refname)"]);
+        assert!(!registered.contains(name), "{registered}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn create_from_main_and_feature_then_update_rewrite_and_delete_at_ceiling() {
+        let f = Fixture::new(3).await;
+        let a = f.clone_as("alice");
+        let base = git(&a, &["rev-parse", "HEAD"]);
+        change(&a, "branch");
+        git(&a, &["push", "origin", "HEAD:refs/heads/feat/x"]);
+        assert_eq!(f.upstream("feat/x^"), f.main);
+        let first = f.upstream("feat/x");
+        change(&a, "nested");
+        git(&a, &["push", "origin", "HEAD:refs/heads/nested"]);
+        assert_eq!(f.upstream("nested^"), first);
+        change(&a, "update");
+        denied(
+            &a,
+            &["push", "origin", "HEAD:refs/heads/overflow"],
+            "branch: branch limit reached",
+        );
+        f.absent("overflow");
+        git(&a, &["push", "origin", "HEAD:refs/heads/nested"]);
+        assert_eq!(
+            git(&f.bare, &["show", "nested:public/readme.txt"]),
+            "update"
+        );
+        assert_eq!(
+            git(&f.bare, &["show", "nested:secret/flag.txt"]),
+            "top secret v1"
+        );
+        // Even at the ceiling a bad source or forbidden edit reveals no head count.
+        let error = denied(&a, &["push", "origin", "HEAD:refs/heads/empty"], CREATE);
+        assert!(!error.contains("limit reached"));
+        commit_files(&a, &[("secret/new", Some("no"))], "denied");
+        let error = denied(
+            &a,
+            &["push", "origin", "HEAD:refs/heads/forbidden"],
+            "unauthorized",
+        );
+        assert!(!error.contains("limit reached"));
+        git(&a, &["reset", "--hard", &base]);
+        change(&a, "replacement");
+        git(
+            &a,
+            &[
+                "push",
+                "--force-with-lease",
+                "origin",
+                "HEAD:refs/heads/nested",
+            ],
+        );
+        assert_eq!(f.upstream("nested^"), f.main);
+        assert_eq!(f.upstream("nested:secret"), f.upstream("main:secret"));
+        git(&a, &["push", "origin", ":refs/heads/nested"]);
+        f.absent("nested");
+        assert!(git(&a, &["ls-remote", "origin", "refs/heads/nested"]).is_empty());
+        assert_eq!(f.upstream("feat/x"), first);
+        assert_eq!(f.upstream("main"), f.main);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deletion_requires_nonempty_net_diff_and_every_touched_path_even_after_revert() {
+        let f = Fixture::new(10).await;
+        git(&f.bare, &["branch", "empty", "main"]);
+        change(&f.seed, "transient");
+        change(&f.seed, "public v2\n");
+        f.publish("reverted");
+        assert_eq!(f.upstream("reverted^{tree}"), f.upstream("main^{tree}"));
+        commit_files(
+            &f.seed,
+            &[("secret/flag.txt", Some("other"))],
+            "other scope",
+        );
+        commit_files(
+            &f.seed,
+            &[("secret/flag.txt", Some("top secret v1\n"))],
+            "restore",
+        );
+        change(&f.seed, "only visible net change");
+        f.publish("mixed");
+        let a = f.clone_as("alice");
+        for name in ["empty", "reverted", "mixed"] {
+            let before = f.upstream(name);
+            let message = denied(
+                &a,
+                &["push", "origin", &format!(":refs/heads/{name}")],
+                "unauthorized",
+            );
+            assert!(!message.contains("secret/") && !message.contains(&before));
+            assert_eq!(f.upstream(name), before);
+        }
+        let admin = f.clone_as("admin");
+        for name in ["empty", "reverted", "mixed"] {
+            git(&admin, &["push", "origin", &format!(":refs/heads/{name}")]);
+            f.absent(name);
+        }
+        denied(
+            &admin,
+            &["push", "origin", ":refs/heads/main"],
+            "default branch only accepts fast-forward",
+        );
+        assert_eq!(f.upstream("main"), f.main);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn side_policy_cannot_grant_rights_and_admin_policy_changes_never_replay() {
+        let f = Fixture::new(10).await;
+        commit_files(
+            &f.seed,
+            &[(
+                "secret/.permissions",
+                Some("version: 2\ninherit: false\ngrants:\n  alice: admin\n"),
+            )],
+            "untrusted grant",
+        );
+        change(&f.seed, "topic");
+        f.publish("topic");
+        let initial = f.upstream("topic");
+        let a = f.clone_as("alice");
+        git(&a, &["checkout", "-q", "topic"]);
+        assert!(!a.join("secret/flag.txt").exists());
+        commit_files(&a, &[("secret/flag.txt", Some("forbidden"))], "side grant");
+        denied(&a, &["push", "origin", "HEAD:topic"], "unauthorized");
+        git(&a, &["reset", "--hard", "origin/topic"]);
+        change(&a, "authorized by main");
+        git(&a, &["push", "origin", "HEAD:topic"]);
+        assert_eq!(f.upstream("topic^"), initial);
+        assert_eq!(f.upstream("topic:secret"), f.upstream("topic^:secret"));
+        let admin = f.clone_as("admin");
+        let before = f.upstream("topic");
+        for path in ["public/.permissions", ".org/users.yaml"] {
+            git(&admin, &["reset", "--hard", "origin/topic"]);
+            commit_files(&admin, &[(path, None)], "side revoke");
+            change(&admin, "second commit");
+            let message = denied(
+                &admin,
+                &["push", "origin", "HEAD:topic"],
+                "branch: policy files can only be changed on the default branch",
+            );
+            assert!(!message.contains(path));
+            assert_eq!(f.upstream("topic"), before);
+        }
+        assert_eq!(f.upstream("main"), f.main);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn creation_rejects_stale_orphan_ambiguous_and_hidden_sources_and_hidden_collision() {
+        let f = Fixture::new(12).await;
+        let a = f.clone_as("alice");
+        git(&a, &["checkout", "-q", "--detach", "HEAD^"]);
+        change(&a, "stale");
+        denied(&a, &["push", "origin", "HEAD:refs/heads/stale"], CREATE);
+        git(&a, &["checkout", "-q", "--orphan", "orphan"]);
+        change(&a, "orphan");
+        denied(&a, &["push", "origin", "HEAD:refs/heads/root"], CREATE);
+        git(&a, &["reset", "--hard", "origin/main"]);
+        git(&f.seed, &["rm", "-qr", "public"]);
+        let hidden = commit_files(
+            &f.seed,
+            &[("secret/flag.txt", Some("private"))],
+            "private identity",
+        );
+        f.publish("hidden");
+        let child = change(&f.seed, "untrusted base");
+        let pack = pack_revs(&f.seed, &format!("{child}\n"));
+        let (_, text) =
+            send_raw_branch(f.addr, "alice", "hidden-base", &[], ZERO, &child, &pack).await;
+        assert!(text.contains(CREATE), "{text}");
+        change(&a, "valid");
+        let error = denied(&a, &["push", "origin", "HEAD:refs/heads/hidden"], CREATE);
+        assert!(
+            !error.contains(&hidden)
+                && !error.contains("secret/")
+                && !error.contains("private identity")
+        );
+        assert_eq!(f.upstream("hidden"), hidden);
+        git(&f.seed, &["reset", "--hard", &f.main]);
+        commit_files(
+            &f.seed,
+            &[("secret/flag.txt", Some("distinct"))],
+            "same projected tip",
+        );
+        f.publish("alias");
+        denied(&a, &["push", "origin", "HEAD:refs/heads/ambiguous"], CREATE);
+        for name in ["root", "stale", "hidden-base", "ambiguous"] {
+            f.absent(name);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn opaque_direct_requests_for_absent_hidden_and_suspended_refs() {
+        let f = Fixture::new(10).await;
+        git(&f.seed, &["rm", "-qr", "public"]);
+        commit_files(&f.seed, &[("secret/flag.txt", Some("private"))], "private");
+        f.publish("hidden");
+        git(&f.seed, &["checkout", "-q", "--orphan", "unrelated"]);
+        change(&f.seed, "visible but no anchor");
+        f.publish("suspended");
+        let a = f.clone_as("alice");
+        let old = git(&a, &["rev-parse", "HEAD"]);
+        for name in ["absent", "hidden", "suspended"] {
+            for new in [ZERO, old.as_str()] {
+                let (_, text) = send_raw_branch(f.addr, "alice", name, &[], &old, new, &[]).await;
+                assert!(
+                    text.contains(&format!(
+                        "refs/heads/{name}: unauthorized: write not allowed on this path"
+                    )),
+                    "{text}"
+                );
+                assert!(!text.contains("private"));
+            }
+        }
+        let admin = f.clone_as("admin");
+        let (_, text) = send_raw_branch(
+            f.addr,
+            "admin",
+            "suspended",
+            &[],
+            &git(&admin, &["rev-parse", "HEAD"]),
+            ZERO,
+            &[],
+        )
+        .await;
+        assert!(text.contains("unauthorized"));
+        f.absent("absent");
+        assert_eq!(
+            f.upstream("suspended"),
+            git(&f.seed, &["rev-parse", "HEAD"])
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rewrite_requires_visible_main_base_clean_old_range_and_exact_old_tip() {
+        let f = Fixture::new(10).await;
+        let a = f.clone_as("alice");
+        let base = git(&a, &["rev-parse", "HEAD"]);
+        let old = change(&a, "topic");
+        git(&a, &["push", "origin", "HEAD:refs/heads/topic"]);
+        git(&a, &["reset", "--hard", &base]);
+        change(&a, "other");
+        git(&a, &["push", "origin", "HEAD:refs/heads/other"]);
+        change(&a, "not based on main");
+        denied(
+            &a,
+            &["push", "--force-with-lease", "origin", "HEAD:topic"],
+            FF,
+        );
+        git(&a, &["reset", "--hard", "origin/main^"]);
+        change(&a, "visible ancestor");
+        denied(&a, &["push", "--force", "origin", "HEAD:main"], FF);
+        git(&a, &["push", "--force-with-lease", "origin", "HEAD:topic"]);
+        assert_eq!(f.upstream("topic^"), f.upstream("main^"));
+        let (_, msg) = send_raw_branch(f.addr, "alice", "topic", &[], &old, ZERO, &[]).await;
+        assert!(msg.contains("fetch first") && msg.contains(FF), "{msg}");
+        git(&f.seed, &["fetch", "-q", f.bare.to_str().unwrap(), "topic"]);
+        git(&f.seed, &["reset", "--hard", "FETCH_HEAD"]);
+        let mixed = commit_files(
+            &f.seed,
+            &[("secret/flag.txt", Some("hidden advance"))],
+            "invisible",
+        );
+        f.publish("topic");
+        git(&a, &["reset", "--hard", "origin/main"]);
+        change(&a, "unsafe");
+        let text = denied(
+            &a,
+            &["push", "--force-with-lease", "origin", "HEAD:topic"],
+            FF,
+        );
+        assert!(!text.contains(&mixed) && !text.contains("secret/"));
+        assert_eq!(f.upstream("topic"), mixed);
+        assert_eq!(f.upstream("main"), f.main);
     }
 }

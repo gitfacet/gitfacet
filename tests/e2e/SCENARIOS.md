@@ -37,10 +37,10 @@ Every scenario checks **both sides**:
    - Exit code (`0` when accepted, non-zero when denied).
    - On refusal: HTTP status (`401` / `403` / `404` / `503`) or `remote: git-acl: denied: <path>: <code>: <explanation>` line; **no leak** of hidden path, file, directory, or group names.
    - After `clone`/`fetch`: exact list of present/absent files + check that `git rev-list --all --objects` and `git log --all` contain no forbidden object, name, or content.
-   - After an accepted `push`: `git fetch` shows **no divergence** (`HEAD == origin/main`).
+   - After an accepted update, fetch the targeted branch and check for divergence from the pushed tip.
 2. **Local upstream repository side (`upstream`)**:
    - On refusal: `HEAD` strictly unchanged, 0 commits added, 0 branches created.
-   - On acceptance: `HEAD` advanced by exactly the expected commits, **only `main` branch**, **linear history** (0 merge commits), exact contents of created/modified/deleted files.
+   - On acceptance, only the targeted ref changes. Verify its exact parent, linear replay, file contents and untouched hidden trees.
    - In **all** cases: the `tree` hashes (`git rev-parse main:<dir>`) of all hidden or unaffected directories remain **strictly unchanged**.
 
 ---
@@ -197,7 +197,7 @@ Each user clones, deletes a file (`git rm`) or directory, commits, and runs `git
 
 ---
 
-### Block 3 — Intermediate Actions: MODIFY a File (`M01`–`M17`)
+### Block 3 — Intermediate Actions: MODIFY a File (`M01`–`M30`)
 
 Modifying existing files, multi-file commits, all-or-nothing, modifying `.permissions` and `.org/` files.
 
@@ -221,6 +221,24 @@ Modifying existing files, multi-file commits, all-or-nothing, modifying `.permis
 | **M15** | `[ ]` | `bob` | Upstream has visible `alpha`, `zeta`, and `secret` branches plus an empty hidden-only branch and a tag | `git ls-remote` advertises the three visible branches and omits the hidden-only branch and tag; fetches of visible branches succeed, the hidden-only branch and raw upstream OIDs are refused | Upstream branch and tag refs remain unchanged |
 | **M16** | `[ ]` | `antoine` | Two feature branches point to the same source commit as `main` | `feat/alpha` and `feat/zeta` are advertised and fetchable. Their filtered facet tips are identical to the `main` tip because the source vertex and main policy snapshot are shared | Upstream feature refs remain unchanged |
 | **M17** | `[ ]` | `bob` | Explicit `ls-remote` request for two branch refs and a tag | `refs/heads/alpha` and `refs/heads/zeta` are returned. `refs/tags/v1` is omitted | Upstream refs remain unchanged |
+
+### Main-governed Git operations
+
+| ID | Actor | Client action | Expected result |
+|---|---|---|---|
+| **M18** | Bob | Fetch the raw upstream commit | Refused as unadvertised |
+| **M19** | Bob | Fetch a visible main update | The new file is present |
+| **M20** | Bob | Update a feature branch, then edit a read-only file | The first push preserves hidden content. The second fails without advancing the branch |
+| **M21** | Bob | Create from the visible main tip, then from an orphan | Only the linear child is accepted |
+| **M22** | Bob, Antoine | Delete main or an unchanged feature branch | Main is protected. Only the repository admin can delete the unchanged branch |
+| **M23** | Bob | Force an amended commit onto main | Fixed fast-forward refusal |
+| **M24** | Bob, Alice | Push a stale main tip after Alice advances it | Fetch first. Alice's commit remains intact |
+| **M25** | Bob | Push two branch commands | Fixed branch refusal. Neither branch is created |
+| **M26** | Antoine | Edit a nested `.permissions` or `.org/` file on a feature branch | Fixed policy refusal, including for a repository admin |
+| **M27** | Bob, Claire | Delete branches with changes inside and outside Bob's writable scope | Only the branch entirely within scope is deleted |
+| **M28** | Bob | Push a tag | Fixed branch refusal. No tag is created |
+| **M29** | Bob | Create over a hidden-only branch | Opaque creation refusal, with no private OID, path or identity |
+| **M30** | Bob, Carole | Rewrite with an exact lease, then retry after a hidden advance | The clean rewrite succeeds. The mixed range gets the fixed fast-forward refusal |
 
 ---
 
@@ -255,7 +273,7 @@ Cases where the user tries to add a file over something that already exists (vis
 | **X04** | `[ ]` | `carole` | **Exact move into a restricted directory** (`readers(dest) ⊂ readers(src)`) | `git mv rh/note-interne.md rh/direction/note-interne.md` (without changing content) + push | **Accepted**; in a fresh clone by `claire` and `julien`, `rh/note-interne.md` and its older versions disappear completely | `HEAD` +1; exact rename upstream |
 | **X05** | `[ ]` | `carole` | **Move + edit** into a restricted directory in 1 single commit | `git mv rh/note-interne.md rh/direction/note-interne.md` + edit file in the same commit + push | **Denied**: `different-readers` (instructs to do `git mv` alone then edit in a following commit) | `HEAD` unchanged |
 | **X06** | `[ ]` | `carole` | **Move into a more open directory** | `git mv rh/direction/grille-salaires.md rh/grille-salaires.md` + push | **Denied**: `different-readers` | `HEAD` unchanged |
-| **X07** | `[~]` | `alice`, `bob` | **Branches & tags** | (a) `git push origin HEAD:refs/heads/essai`; (b) push to existing hidden branch `refs/heads/brouillon`; (c) `git push origin v1`; (d) `git push origin :refs/heads/main` | **Denied**: `branch: only the main branch is accepted` | `HEAD` and branches unchanged (`main` only) |
+| **X07** | `[~]` | Alice, Bob | Protected references | Push a tag or delete main | Fixed branch refusal | All refs unchanged |
 | **X08** | `[ ]` | `bob` | **Force push** | `git commit --amend` then `git push --force origin main` | **Denied**: `fast-forward` | `HEAD` unchanged |
 | **X09** | `[ ]` | `bob` | **Push options** | `git push -o force origin main` and `git push -o base=main origin main` (including forged client sending push-options unadvertised) | **Denied**; no option forwarded to `FacetEngine` | `HEAD` unchanged; hidden commits intact |
 | **X10** | `[ ]` | `bob` | **Merge commit** | Creates a merge commit (2 parents) on `dev/` + push | **Denied**: `merge: replay your work with git pull --rebase` | `HEAD` unchanged |

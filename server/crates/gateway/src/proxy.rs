@@ -1048,9 +1048,7 @@ where
             self.gw.cfg.upstream_url.clone(),
         );
 
-        // 5. Reads resolve the directory independently at every branch head.  Pushes retain
-        // the historical default-branch lookup because branch creation/update authorization is
-        // handled by receive-pack and must not be widened by a read-only branch.
+        // Reads and writes resolve the caller against the verified default branch.
         match route {
             Route::Advertise => self.advertise(&session, &identity).await,
             Route::Upload => self.upload(session, &identity, req).await,
@@ -1897,7 +1895,7 @@ where
         self.resolve_head_check(s, self.gw.policy.branches(s)).await
     }
 
-    /// `GET info/refs`: evaluate directory, rules, and view independently at every served head.
+    /// Both Git services advertise the same caller-scoped branch set.
     async fn advertise(&self, s: &RepoSession, identity: &AuthenticatedIdentity) -> Response<Body> {
         let snapshot = match self.current_branches(s).await {
             Ok(snapshot) => snapshot,
@@ -1908,52 +1906,13 @@ where
             Ok(None) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
             Err(response) => return response,
         };
-        let mut views = Vec::new();
-        let mut listed = 0usize;
-        let mut branch_failure = false;
-        let default_branch = s.tenant.default_branch();
-        for (branch, head) in &snapshot.heads {
-            match self
-                .ensure_facet_view_with_policy(s, identity, branch, head, &policy)
-                .await
-            {
-                Ok(BranchState::Visible(view)) => {
-                    listed += 1;
-                    views.push(view);
-                }
-                Ok(BranchState::Empty) => listed += 1,
-                Ok(BranchState::Hidden) => {}
-                Err(response) if branch == default_branch => return response,
-                Err(_) => {
-                    branch_failure = true;
-                    tracing::error!(
-                        error_kind = "branch_projection_failed",
-                        "ALERT branch projection unavailable"
-                    );
-                }
-            }
-        }
-        if views.is_empty() {
-            return if listed == 0 {
-                text(StatusCode::FORBIDDEN, ACCESS_DENIED)
-            } else {
-                text(
-                    StatusCode::FORBIDDEN,
-                    "git-acl: no access to this repository",
-                )
-            };
-        }
-        if !branch_failure {
-            let cache_key = Self::visible_branches_cache_key(s, identity, &snapshot, &policy);
-            let visible_map = views
-                .iter()
-                .map(|view| (view.branch.clone(), view.clone()))
-                .collect::<BTreeMap<_, _>>();
-            self.visible_branches
-                .lock()
-                .unwrap()
-                .insert(cache_key, Arc::new(visible_map));
-        }
+        let views = match self
+            .visible_branch_views(s, identity, &snapshot, &policy)
+            .await
+        {
+            Ok(views) => views,
+            Err(response) => return response,
+        };
         let caps = match self.native_capabilities(s, &views[0].filter).await {
             Ok(caps) => caps,
             Err(response) => return response,
@@ -1984,6 +1943,98 @@ where
                 .body(Body::from(body))
                 .unwrap(),
         )
+    }
+
+    /// Resolve the complete set before inspecting a client-supplied branch name. A failed
+    /// feature projection is omitted, without hiding healthy branches or poisoning readiness.
+    pub(crate) async fn visible_branch_views(
+        &self,
+        s: &RepoSession,
+        identity: &AuthenticatedIdentity,
+        snapshot: &BranchSnapshot,
+        policy: &MainPolicySnapshot,
+    ) -> Result<Vec<BranchView>, Response<Body>> {
+        let mut views = Vec::new();
+        let mut listed = 0usize;
+        let mut branch_failure = false;
+        let default_branch = s.tenant.default_branch();
+        for (branch, head) in &snapshot.heads {
+            match self
+                .ensure_facet_view_with_policy(s, identity, branch, head, policy)
+                .await
+            {
+                Ok(BranchState::Visible(view)) => {
+                    listed += 1;
+                    views.push(view);
+                }
+                Ok(BranchState::Empty) => listed += 1,
+                Ok(BranchState::Hidden) => {}
+                Err(response) if branch == default_branch => return Err(response),
+                Err(_) => {
+                    branch_failure = true;
+                    tracing::error!(
+                        error_kind = "branch_projection_failed",
+                        "ALERT branch projection unavailable"
+                    );
+                }
+            }
+        }
+        if views.iter().any(|v| v.branch != default_branch) {
+            let main_tip = views
+                .iter()
+                .find(|v| v.branch == default_branch)
+                .and_then(|v| Oid::from_hex(&v.tip).ok());
+            let facets = self
+                .gw
+                .facets
+                .facets_repo_path(&s.cache_key())
+                .await
+                .map_err(|_| unavailable())?;
+            let (anchored, failed) = tokio::task::spawn_blocking(move || {
+                let mut failed = false;
+                views.retain(|view| {
+                    let Some(main) = main_tip else { return false };
+                    let Ok(tip) = Oid::from_hex(&view.tip) else {
+                        return false;
+                    };
+                    if main == tip {
+                        return true;
+                    }
+                    gitfacet_engine::read::share_visible_ancestor(&facets, main, tip)
+                        .unwrap_or_else(|_| {
+                            failed = true;
+                            false
+                        })
+                });
+                (views, failed)
+            })
+            .await
+            .map_err(|_| unavailable())?;
+            views = anchored;
+            branch_failure |= failed;
+        }
+        if views.is_empty() {
+            return Err(if listed == 0 {
+                text(StatusCode::FORBIDDEN, ACCESS_DENIED)
+            } else {
+                text(
+                    StatusCode::FORBIDDEN,
+                    "git-acl: no access to this repository",
+                )
+            });
+        }
+        if !branch_failure {
+            let cache_key = Self::visible_branches_cache_key(s, identity, snapshot, policy);
+            let visible_map = views
+                .iter()
+                .map(|view| (view.branch.clone(), view.clone()))
+                .collect::<BTreeMap<_, _>>();
+            self.visible_branches
+                .lock()
+                .unwrap()
+                .insert(cache_key, Arc::new(visible_map));
+        }
+        Ok(views)
     }
 
     pub(crate) async fn current_branches(
@@ -2442,23 +2493,13 @@ where
             Ok(None) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
             Err(response) => return response,
         };
-        let mut branch_views = Vec::with_capacity(snapshot.heads.len());
-        for (branch, head) in &snapshot.heads {
-            match self
-                .ensure_facet_view_with_policy(&s, identity, branch, head, &policy)
-                .await
-            {
-                Ok(BranchState::Visible(view)) => branch_views.push(view),
-                Ok(BranchState::Empty | BranchState::Hidden) => {}
-                Err(response) if branch == s.tenant.default_branch() => return response,
-                Err(_) => {
-                    tracing::error!(
-                        error_kind = "branch_projection_failed",
-                        "ALERT branch projection unavailable"
-                    );
-                }
-            }
-        }
+        let branch_views = match self
+            .visible_branch_views(&s, identity, &snapshot, &policy)
+            .await
+        {
+            Ok(views) => views,
+            Err(response) => return response,
+        };
         let mut pairs = Vec::<(String, String, String, String, bool)>::new();
         for want in &wants {
             if let Some(view) = branch_views.iter().find(|view| view.tip == *want) {
@@ -2480,7 +2521,11 @@ where
             if !announced.is_empty() {
                 let mut restored = None;
                 for entry in announced {
-                    let Some(arrival) = snapshot.heads.get(&entry.branch) else {
+                    let Some(arrival) = branch_views
+                        .iter()
+                        .find(|view| view.branch == entry.branch)
+                        .map(|view| &view.head)
+                    else {
                         continue;
                     };
                     // Branch policy-shaped files are ordinary content.  The current main
