@@ -2,6 +2,7 @@
 //! tenant, native facet freshness, permissions, then an advertisement at the materialized tip
 //! and object requests restricted to that tip.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,7 +16,6 @@ use std::{
     process::Stdio,
 };
 
-use acl::PeriodError;
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Method, Request, Response, StatusCode};
 use base64::Engine;
@@ -125,13 +125,21 @@ struct AnnouncedBranch {
     at: Instant,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct BranchView {
     pub(crate) branch: String,
     pub(crate) head: String,
     pub(crate) person: String,
     pub(crate) filter: String,
     pub(crate) tip: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct MainPolicySnapshot {
+    pub(crate) main_head: String,
+    pub(crate) acl: Arc<acl::Acl>,
+    pub(crate) person: String,
+    pub(crate) periods: Option<gitacl_core::FacetPeriods>,
 }
 
 #[derive(Debug)]
@@ -218,6 +226,8 @@ pub struct App<T, I, P, F> {
     pub(crate) last_head: Mutex<Bounded<RepoKey, (String, Instant)>>,
     /// Last complete upstream branch snapshot, replaced atomically after synchronization.
     pub(crate) last_branches: Mutex<Bounded<RepoKey, (BranchSnapshot, Instant)>>,
+    /// Caller-scoped visible branch views keyed by the complete immutable snapshot identity.
+    visible_branches: Mutex<Bounded<String, Arc<BTreeMap<String, BranchView>>>>,
     /// Recently accepted purge nonces, bounded to the authentication window.
     internal_replays: Mutex<Bounded<String, Instant>>,
     /// `/ready` state: last background refresh (`readiness` module).
@@ -618,6 +628,7 @@ where
             upload_stages: Arc::new(Semaphore::new(MAX_CONCURRENT_STAGED_UPLOADS)),
             last_head: Mutex::new(Bounded::new(HEADS_KEPT)),
             last_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
+            visible_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
             internal_replays: Mutex::new(Bounded::new(2048)),
             readiness: Readiness::default(),
         }
@@ -821,6 +832,12 @@ where
         remove(&self.pushes, wanted);
         remove(&self.last_head, wanted);
         remove(&self.last_branches, wanted);
+        remove(&self.visible_branches, |key| {
+            repository.map_or_else(
+                || key.starts_with(&format!("{}\0", tenant_id)),
+                |repo| key.starts_with(&format!("{tenant_id}\0{repo}\0")),
+            )
+        });
         let branch_prefix = repository.map(|repo| format!("{tenant_id}\0{repo}\0"));
         remove(&self.branch_creations, |key| {
             repository.map_or_else(
@@ -1829,9 +1846,7 @@ where
         let resolved = telemetry::timed(
             Phase::Head,
             async {
-                let mut snapshot = fetch.await?;
-                let default_branch = s.tenant.default_branch().to_string();
-                snapshot.heads.retain(|branch, _| branch == &default_branch);
+                let snapshot = fetch.await?;
                 if snapshot.default_head(s.tenant.default_branch()).is_none() {
                     return Err(RulesError::Unavailable(
                         "upstream default branch is missing".into(),
@@ -1888,12 +1903,18 @@ where
             Ok(snapshot) => snapshot,
             Err(response) => return response,
         };
+        let policy = match self.resolve_main_policy(s, identity, &snapshot).await {
+            Ok(Some(policy)) => policy,
+            Ok(None) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
+            Err(response) => return response,
+        };
         let mut views = Vec::new();
         let mut listed = 0usize;
+        let mut branch_failure = false;
         let default_branch = s.tenant.default_branch();
-        if let Some(head) = snapshot.heads.get(default_branch) {
+        for (branch, head) in &snapshot.heads {
             match self
-                .ensure_facet_view(s, identity, default_branch, head)
+                .ensure_facet_view_with_policy(s, identity, branch, head, &policy)
                 .await
             {
                 Ok(BranchState::Visible(view)) => {
@@ -1902,7 +1923,14 @@ where
                 }
                 Ok(BranchState::Empty) => listed += 1,
                 Ok(BranchState::Hidden) => {}
-                Err(response) => return response,
+                Err(response) if branch == default_branch => return response,
+                Err(_) => {
+                    branch_failure = true;
+                    tracing::error!(
+                        error_kind = "branch_projection_failed",
+                        "ALERT branch projection unavailable"
+                    );
+                }
             }
         }
         if views.is_empty() {
@@ -1914,6 +1942,17 @@ where
                     "git-acl: no access to this repository",
                 )
             };
+        }
+        if !branch_failure {
+            let cache_key = Self::visible_branches_cache_key(s, identity, &snapshot, &policy);
+            let visible_map = views
+                .iter()
+                .map(|view| (view.branch.clone(), view.clone()))
+                .collect::<BTreeMap<_, _>>();
+            self.visible_branches
+                .lock()
+                .unwrap()
+                .insert(cache_key, Arc::new(visible_map));
         }
         let caps = match self.native_capabilities(s, &views[0].filter).await {
             Ok(caps) => caps,
@@ -1955,76 +1994,129 @@ where
             .await
     }
 
-    pub(crate) async fn ensure_facet_view(
+    pub(crate) async fn resolve_main_policy(
         &self,
         s: &RepoSession,
         identity: &AuthenticatedIdentity,
-        branch: &str,
-        head: &str,
-    ) -> Result<BranchState, Response<Body>> {
-        let default = branch == s.tenant.default_branch();
-        let acl = match self.gw.policy.rules_at(s, head).await {
+        snapshot: &BranchSnapshot,
+    ) -> Result<Option<MainPolicySnapshot>, Response<Body>> {
+        let Some(main_head) = snapshot.default_head(s.tenant.default_branch()) else {
+            return Err(upstream_unavailable());
+        };
+        let acl = match self.gw.policy.rules_at(s, main_head).await {
             Ok(acl) => acl,
-            Err(_e @ RulesError::Invalid { .. }) if !default => {
-                tracing::error!(
-                    error_kind = "rules_unavailable",
-                    "ALERT branch rules unavailable"
-                );
-                return Ok(BranchState::Hidden);
-            }
-            Err(e) => return Err(self.rules_failure_scoped(s, "-", &e, default).await),
+            Err(error) => return Err(self.rules_failure_scoped(s, "-", &error, true).await),
         };
         let person = match Self::resolve_name(&acl, identity) {
             Ok(person) => person,
             Err(acl::DirectoryError::Unlisted | acl::DirectoryError::NameTaken(_)) => {
-                return Ok(BranchState::Hidden)
+                return Ok(None)
             }
         };
-        let view = match self.gw.policy.view_native_at(s, head, &person).await {
-            Ok(view) => view,
-            Err(ViewError::Rules(RulesError::Invalid { .. })) if !default => {
-                return Ok(BranchState::Hidden)
-            }
-            Err(ViewError::Period(_)) if !default => return Ok(BranchState::Hidden),
+        let native = match self.gw.policy.view_native_at(s, main_head, &person).await {
+            Ok(native) => native,
             Err(ViewError::Rules(error)) => {
-                if matches!(error, RulesError::UpstreamDenied(_)) {
-                    self.gw.tenants.upstream_denied(&s.tenant).await;
-                    return Err(bad_gateway());
-                }
-                if default {
-                    self.readiness.fail("rules unavailable");
-                }
-                return Err(self.rules_failure_scoped(s, &person, &error, default).await);
+                return Err(self.rules_failure_scoped(s, &person, &error, true).await)
             }
-            Err(ViewError::Period(PeriodError::Compile(_))) => {
-                if default {
-                    self.readiness.fail("rules unavailable");
-                }
-                return Err(text(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "git-acl: rules not compilable",
-                ));
-            }
-            Err(ViewError::Period(_)) => {
-                if default {
-                    self.readiness.fail("rules unavailable");
-                }
-                return Err(unavailable());
-            }
+            Err(_) => return Err(unavailable()),
         };
-        let Some(view) = view else {
+        let periods = match native {
+            Some(view) => match checked_periods_for_branch(&view, true) {
+                Ok(periods) => periods,
+                Err(()) => {
+                    self.readiness.fail("rules unavailable");
+                    return Err(unavailable());
+                }
+            },
+            None => None,
+        };
+        Ok(Some(MainPolicySnapshot {
+            main_head: main_head.to_string(),
+            acl,
+            person,
+            periods,
+        }))
+    }
+
+    fn visible_branches_cache_key(
+        s: &RepoSession,
+        identity: &AuthenticatedIdentity,
+        snapshot: &BranchSnapshot,
+        policy: &MainPolicySnapshot,
+    ) -> String {
+        let heads_digest = snapshot
+            .heads
+            .iter()
+            .map(|(branch, head)| format!("{branch}\0{head}\0"))
+            .collect::<String>();
+        let filter = policy
+            .periods
+            .as_ref()
+            .map(|periods| periods.filter_hash.to_string())
+            .unwrap_or_default();
+        format!(
+            "{}\0{}\0{}\0{}\0{}\0{}",
+            s.cache_key().as_str(),
+            policy.main_head,
+            log_id(&heads_digest),
+            filter,
+            identity.issuer.as_deref().unwrap_or_default(),
+            identity.external_subject
+        )
+    }
+
+    /// Look up a branch in the caller's cached visible branch map for the current immutable
+    /// snapshot. Returns `Some(true)` if cached as visible, `Some(false)` if cached as absent or
+    /// hidden, and `None` when no full snapshot advertisement has populated the cache yet.
+    pub(crate) fn cached_branch_visibility(
+        &self,
+        s: &RepoSession,
+        identity: &AuthenticatedIdentity,
+        snapshot: &BranchSnapshot,
+        policy: &MainPolicySnapshot,
+        branch: &str,
+    ) -> Option<bool> {
+        let cache_key = Self::visible_branches_cache_key(s, identity, snapshot, policy);
+        self.visible_branches
+            .lock()
+            .unwrap()
+            .get(&cache_key)
+            .map(|views| views.contains_key(branch))
+    }
+
+    pub(crate) async fn ensure_facet_view_with_policy(
+        &self,
+        s: &RepoSession,
+        _identity: &AuthenticatedIdentity,
+        branch: &str,
+        head: &str,
+        policy: &MainPolicySnapshot,
+    ) -> Result<BranchState, Response<Body>> {
+        if branch != s.tenant.default_branch()
+            && !self
+                .gw
+                .policy
+                .has_common_ancestor(s, head, &policy.main_head)
+                .await
+                .map_err(|_| unavailable())?
+        {
+            return Ok(BranchState::Hidden);
+        }
+        let Some(periods) = policy.periods.clone() else {
             return Ok(BranchState::Empty);
-        };
-        let periods = match checked_periods_for_branch(&view, default) {
-            Ok(Some(periods)) => periods,
-            Ok(None) => return Ok(BranchState::Hidden),
-            Err(()) => {
-                self.readiness.fail("rules unavailable");
-                return Err(unavailable());
-            }
         };
         if periods.rules.is_empty() {
             return Ok(BranchState::Empty);
+        }
+        if branch != s.tenant.default_branch()
+            && !self
+                .gw
+                .policy
+                .has_visible_source_path(s, head, &periods)
+                .await
+                .map_err(|_| unavailable())?
+        {
+            return Ok(BranchState::Hidden);
         }
         let key = FacetKey {
             repo: s.cache_key(),
@@ -2092,10 +2184,20 @@ where
         let Some(tip) = tip.map(|tip| tip.to_string()) else {
             return Ok(BranchState::Empty);
         };
+        let facet_oid = Oid::from_hex(&tip).map_err(|_| unavailable())?;
+        let has_entries = self
+            .gw
+            .facets
+            .has_root_entries(&s.cache_key(), facet_oid)
+            .await
+            .map_err(|_| unavailable())?;
+        if !has_entries {
+            return Ok(BranchState::Empty);
+        }
         Ok(BranchState::Visible(BranchView {
             branch: branch.to_string(),
             head: head.to_string(),
-            person,
+            person: policy.person.clone(),
             filter: key.filter_hash.to_string(),
             tip,
         }))
@@ -2204,86 +2306,75 @@ where
             Ok(value) => value,
             Err(response) => return response,
         };
-        let Some(head) = snapshot.heads.get(s.tenant.default_branch()) else {
-            return text(
-                StatusCode::FORBIDDEN,
-                "git-acl: no access to this repository",
-            );
-        };
         // This route must remain strictly read-only.  Do not call `ensure_facet_view`, whose
         // normal read path is allowed to materialize an out-of-date facet.  A replay check only
         // succeeds when the already-published facet is fresh, otherwise it fails closed.
-        let acl = match self.gw.policy.rules_at(&s, head).await {
-            Ok(value) => value,
-            Err(error) => return self.rules_failure(&s, &identity.person, &error).await,
-        };
-        let person = match Self::resolve_name(&acl, identity) {
-            Ok(person) => person,
-            Err(acl::DirectoryError::Unlisted | acl::DirectoryError::NameTaken(_)) => {
-                return text(
-                    StatusCode::FORBIDDEN,
-                    "git-acl: no access to this repository",
-                )
-            }
-        };
-        let native = match self.gw.policy.view_native_at(&s, head, &person).await {
-            Ok(Some(view)) => view,
-            Ok(None) => {
-                return text(
-                    StatusCode::FORBIDDEN,
-                    "git-acl: no access to this repository",
-                )
-            }
-            Err(_) => return unavailable(),
-        };
-        let periods = gitfacet_engine::periods_codec::from_native_view(&native, |commit| {
-            Oid::from_hex(commit).ok()
-        });
-        if periods.rules.is_empty() {
+        let Some(policy) = (match self.resolve_main_policy(&s, identity, &snapshot).await {
+            Ok(policy) => policy,
+            Err(response) => return response,
+        }) else {
             return text(
                 StatusCode::FORBIDDEN,
                 "git-acl: no access to this repository",
             );
-        }
+        };
+        let Some(periods) = policy
+            .periods
+            .clone()
+            .filter(|periods| !periods.rules.is_empty())
+        else {
+            return text(
+                StatusCode::FORBIDDEN,
+                "git-acl: no access to this repository",
+            );
+        };
+        let acl = policy.acl.clone();
+        let person = policy.person.clone();
         let key = FacetKey {
             repo: s.cache_key(),
             filter_hash: periods.filter_hash,
         };
-        let remote_head = match Oid::from_hex(head) {
-            Ok(value) => value,
-            Err(_) => return unavailable(),
-        };
-        let current_tip = match self
-            .gw
-            .facets
-            .freshness(FreshnessRequest {
-                key,
-                branch: s.tenant.default_branch().to_string(),
-                remote_head,
-                periods,
-                allow_content_lag: false,
-            })
-            .await
-        {
-            Ok(FreshnessDecision::ServeNow {
+        let mut matched_tip = None;
+        let mut matched_tree = None;
+        for (branch, branch_head) in &snapshot.heads {
+            let Ok(branch_oid) = Oid::from_hex(branch_head) else {
+                continue;
+            };
+            let Ok(FreshnessDecision::ServeNow {
                 facet_tip: Some(tip),
                 ..
-            }) => tip,
-            Ok(FreshnessDecision::ServeNow {
-                facet_tip: None, ..
-            })
-            | Ok(FreshnessDecision::UpdateFirst { .. })
-            | Ok(FreshnessDecision::NeverServe { .. })
-            | Err(_) => return unavailable(),
-        };
-        if input.tip != current_tip {
+            }) = self
+                .gw
+                .facets
+                .freshness(FreshnessRequest {
+                    key: key.clone(),
+                    branch: branch.clone(),
+                    remote_head: branch_oid,
+                    periods: periods.clone(),
+                    allow_content_lag: false,
+                })
+                .await
+            else {
+                continue;
+            };
+            if input.tip == tip {
+                let Ok(true) = self.gw.facets.has_root_entries(&s.cache_key(), tip).await else {
+                    continue;
+                };
+                if let Ok(tree) = self.gw.facets.read_tree(&s.cache_key(), tip).await {
+                    matched_tip = Some(tip);
+                    matched_tree = Some(tree);
+                    break;
+                }
+            }
+        }
+        let Some(_current_tip) = matched_tip else {
             // Deliberately fixed and independent of the submitted object or paths.
             return text(StatusCode::CONFLICT, "git-acl: stale facet tip");
-        }
+        };
 
-        let tree = match self.gw.facets.read_tree(&s.cache_key(), current_tip).await {
-            Ok(value) => value,
-            Err(_) => return unavailable(),
+        let Some(tree) = matched_tree else {
+            return unavailable();
         };
         let eligible = gitacl_core::replay_check_eligible(&acl, &person, &tree, &input.paths);
         no_store(
@@ -2346,15 +2437,26 @@ where
             Ok(value) => value,
             Err(response) => return response,
         };
-        let mut branch_views = Vec::with_capacity(1);
-        if let Some(head) = snapshot.heads.get(s.tenant.default_branch()) {
+        let policy = match self.resolve_main_policy(&s, identity, &snapshot).await {
+            Ok(Some(policy)) => policy,
+            Ok(None) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
+            Err(response) => return response,
+        };
+        let mut branch_views = Vec::with_capacity(snapshot.heads.len());
+        for (branch, head) in &snapshot.heads {
             match self
-                .ensure_facet_view(&s, identity, s.tenant.default_branch(), head)
+                .ensure_facet_view_with_policy(&s, identity, branch, head, &policy)
                 .await
             {
                 Ok(BranchState::Visible(view)) => branch_views.push(view),
                 Ok(BranchState::Empty | BranchState::Hidden) => {}
-                Err(response) => return response,
+                Err(response) if branch == s.tenant.default_branch() => return response,
+                Err(_) => {
+                    tracing::error!(
+                        error_kind = "branch_projection_failed",
+                        "ALERT branch projection unavailable"
+                    );
+                }
             }
         }
         let mut pairs = Vec::<(String, String, String, String, bool)>::new();
@@ -2378,19 +2480,12 @@ where
             if !announced.is_empty() {
                 let mut restored = None;
                 for entry in announced {
-                    if entry.branch != s.tenant.default_branch() {
-                        continue;
-                    }
                     let Some(arrival) = snapshot.heads.get(&entry.branch) else {
                         continue;
                     };
-                    let Ok(arrival_acl) = self.gw.policy.rules_at(&s, arrival).await else {
-                        continue;
-                    };
-                    let Ok(resolved_person) = Self::resolve_name(&arrival_acl, identity) else {
-                        continue;
-                    };
-                    if entry.person != resolved_person {
+                    // Branch policy-shaped files are ordinary content.  The current main
+                    // snapshot is the sole authority for caller resolution and periods.
+                    if entry.person != policy.person {
                         continue;
                     }
                     if !matches!(
@@ -2402,18 +2497,7 @@ where
                     ) {
                         continue;
                     }
-                    let Ok(Some(native)) = self
-                        .gw
-                        .policy
-                        .view_native_at(&s, &entry.head, &entry.person)
-                        .await
-                    else {
-                        continue;
-                    };
-                    let Ok(periods) = gitfacet_engine::periods_codec::from_native_view_checked(
-                        &native,
-                        |commit| Oid::from_hex(commit).ok(),
-                    ) else {
+                    let Some(periods) = policy.periods.clone() else {
                         continue;
                     };
                     if periods.rules.is_empty() {

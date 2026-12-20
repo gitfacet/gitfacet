@@ -86,6 +86,23 @@ pub fn tree(path: &Path, facet_commit: Oid) -> Result<FacetTree, EngineError> {
     Ok(FacetTree { entries })
 }
 
+/// Check only the root tree of a facet commit. This is used by visibility checks and must not
+/// recursively enumerate files.
+pub fn has_root_entries(path: &Path, facet_commit: Oid) -> Result<bool, EngineError> {
+    let repo = gix::open(path).map_err(|_| EngineError::Unavailable)?;
+    let commit = repo
+        .find_commit(object_id(facet_commit))
+        .map_err(|_| EngineError::CorruptMetadata)?;
+    let tree = repo
+        .find_tree(commit.tree_id().map_err(|_| EngineError::CorruptMetadata)?)
+        .map_err(|_| EngineError::CorruptMetadata)?;
+    Ok(!tree
+        .decode()
+        .map_err(|_| EngineError::CorruptMetadata)?
+        .entries
+        .is_empty())
+}
+
 fn resolve_blob(
     repo: &gix::Repository,
     commit: Oid,

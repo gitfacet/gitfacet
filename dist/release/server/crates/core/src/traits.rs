@@ -10,9 +10,9 @@ use anyhow::{bail, Result};
 
 use crate::acl_store::{CommitRenames, RightsLogEntry};
 use crate::facet_types::{
-    EngineError, EngineHealth, FacetBlob, FacetKey, FacetTree, FanoutOutcome, FanoutRequest,
-    FreshnessDecision, FreshnessRequest, Oid, ProjectOutcome, ProjectRequest, ReplayOutcome,
-    ReplayRequest,
+    EngineError, EngineHealth, FacetBlob, FacetKey, FacetPeriods, FacetTree, FanoutOutcome,
+    FanoutRequest, FreshnessDecision, FreshnessRequest, Oid, ProjectOutcome, ProjectRequest,
+    ReplayOutcome, ReplayRequest,
 };
 use crate::types::{
     AuthenticatedIdentity, BranchSnapshot, ProtectedResourceMetadata, RepoSession, RequestTarget,
@@ -95,6 +95,20 @@ pub trait FacetStore: Send + Sync {
         repo: &crate::types::RepoKey,
         facet_commit: Oid,
     ) -> impl Future<Output = Result<FacetTree, EngineError>> + Send;
+
+    /// Return whether the facet commit root tree contains at least one entry.
+    /// Implementations should inspect only the root tree and avoid a recursive walk.
+    fn has_root_entries(
+        &self,
+        repo: &crate::types::RepoKey,
+        facet_commit: Oid,
+    ) -> impl Future<Output = Result<bool, EngineError>> + Send {
+        async move {
+            self.read_tree(repo, facet_commit)
+                .await
+                .map(|tree| !tree.entries.is_empty())
+        }
+    }
 
     /// Read a blob only after proving that `path` resolves to that blob in `facet_commit`.
     fn read_blob(
@@ -348,6 +362,27 @@ pub trait PolicyStore: Send + Sync {
         let _ = (s, limit);
         let from = from.to_string();
         async move { bail!("history of {from} unreadable: history-less source") }
+    }
+
+    /// Whether two verified source heads share an upstream ancestor.
+    fn has_common_ancestor(
+        &self,
+        _s: &RepoSession,
+        _left: &str,
+        _right: &str,
+    ) -> impl Future<Output = Result<bool>> + Send {
+        async { Ok(true) }
+    }
+
+    /// Return whether a source branch contains a path visible under the supplied main policy.
+    /// Implementations may use this cheap probe to avoid projecting hidden-only branches.
+    fn has_visible_source_path(
+        &self,
+        _s: &RepoSession,
+        _head: &str,
+        _periods: &FacetPeriods,
+    ) -> impl Future<Output = Result<bool>> + Send {
+        async { Ok(true) }
     }
 
     /// Commits from a branch tip starting at `from`, with their exact renames. Default: none.
