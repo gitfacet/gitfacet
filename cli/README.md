@@ -31,7 +31,8 @@ git clone https://git.acme.test/acme/brain.git
 
 ## `gfct sync [--non-interactive] [--json] [--purge-local]`
 
-Use a clean, full clone on a branch tracking the default branch at `origin`.
+Use a clean, full clone on a branch tracking a branch at `origin`. The local
+and remote branch names can differ.
 Stop other Git writers while sync runs. It fetches the tracked ref, checks the
 current profile’s eligibility, and replays eligible local commits in a detached
 worktree. It never pushes. A successful replay can change commit IDs and drop
@@ -42,6 +43,8 @@ permits a bounded retry after backoff. On exit 4, the original branch stays
 intact. Inspect `git log <old_remote>..<quarantine_ref>` and `git show <oid>`,
 then create a private review branch from the quarantine ref. Rebuild reviewed
 changes on the new tip. Never push recovery refs or mirror the repository.
+On exit 6, check your sign-in and access. A deleted, hidden or suspended
+upstream leaves the checkout and tracking ref intact. Sync never recreates it.
 On exit 8, preserve the checkout and inspect `gfct-sync/journal.json` in the
 common Git directory along with `refs/gitfacet/sync/` before manual recovery.
 
