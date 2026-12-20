@@ -271,7 +271,21 @@ pub fn stage_mapping_updates(
             buckets.insert(fan.clone(), existing_entries);
         }
         let entries = buckets.get_mut(&fan).expect("bucket inserted above");
-        entries.insert(leaf.into_bytes(), blob);
+        let leaf_bytes = leaf.into_bytes();
+        if let Some(&saved_blob) = entries.get(&leaf_bytes) {
+            let saved = r
+                .find_blob(saved_blob)
+                .map_err(|_| EngineError::CorruptMetadata)?;
+            if saved.data.len() != 20 {
+                return Err(EngineError::CorruptMetadata);
+            }
+            let mut saved_bytes = [0u8; 20];
+            saved_bytes.copy_from_slice(&saved.data);
+            if Oid(saved_bytes) <= val {
+                continue;
+            }
+        }
+        entries.insert(leaf_bytes, blob);
         touched.insert(fan);
     }
     for fan in touched {
@@ -316,17 +330,30 @@ mod tests {
         let high = oid(9);
         let low = oid(3);
         let value = oid(4);
-        let saved = stage_mapping_updates(dir.path(), None, &[(key, high)]).unwrap();
-        let updated = stage_mapping_updates(
+        let saved_high = stage_mapping_updates(dir.path(), None, &[(key, high)]).unwrap();
+        let updated_from_high = stage_mapping_updates(
             dir.path(),
-            Some(saved),
+            Some(saved_high),
             &[(key, low), (key, high), (other_key, value)],
         )
         .unwrap();
         assert_eq!(
-            enumerate(dir.path(), updated).unwrap(),
+            enumerate(dir.path(), updated_from_high).unwrap(),
             vec![(key, low), (other_key, value)]
         );
+
+        let saved_low = stage_mapping_updates(dir.path(), None, &[(key, low)]).unwrap();
+        let updated_from_low = stage_mapping_updates(
+            dir.path(),
+            Some(saved_low),
+            &[(key, high), (other_key, value)],
+        )
+        .unwrap();
+        assert_eq!(
+            enumerate(dir.path(), updated_from_low).unwrap(),
+            vec![(key, low), (other_key, value)]
+        );
+        assert_eq!(updated_from_high, updated_from_low);
 
         let reverse = stage_mapping_updates(
             dir.path(),

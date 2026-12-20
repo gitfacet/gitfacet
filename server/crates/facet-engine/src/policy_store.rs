@@ -424,10 +424,41 @@ fn collect_tree_blobs(
     Ok(())
 }
 
+/// Compare two Git tree entries using Git's on-disk tree order (`base_name_compare`):
+/// directories sort as if their name ended with `/`, so `foo.txt` precedes directory `foo/`.
+fn cmp_git_tree_entry(
+    a_name: &[u8],
+    a_is_tree: bool,
+    b_name: &[u8],
+    b_is_tree: bool,
+) -> std::cmp::Ordering {
+    let min = a_name.len().min(b_name.len());
+    match a_name[..min].cmp(&b_name[..min]) {
+        std::cmp::Ordering::Equal => {
+            let a_next = if a_name.len() > min {
+                a_name[min]
+            } else if a_is_tree {
+                b'/'
+            } else {
+                0
+            };
+            let b_next = if b_name.len() > min {
+                b_name[min]
+            } else if b_is_tree {
+                b'/'
+            } else {
+                0
+            };
+            a_next.cmp(&b_next)
+        }
+        other => other,
+    }
+}
+
 /// Collect exact deletions and additions for one tree edge without walking unchanged trees.
-/// Entries are sorted by Git's raw filename bytes, so a two-pointer merge visits only changed
-/// subtrees. In-place blob modifications are deliberately ignored because they are neither a
-/// deletion nor an addition for exact rename detection.
+/// Entries are sorted in Git's tree order (directories sorted with a virtual trailing `/`), so a
+/// two-pointer merge visits only changed subtrees. In-place blob modifications are deliberately
+/// ignored because they are neither a deletion nor an addition for exact rename detection.
 fn diff_trees(
     repo: &gix::Repository,
     parent_tree: gix::ObjectId,
@@ -447,7 +478,12 @@ fn diff_trees(
     let mut after = 0;
     while before < parent.len() || after < child.len() {
         match (parent.get(before), child.get(after)) {
-            (Some(old), Some(new)) => match old.filename.as_bytes().cmp(new.filename.as_bytes()) {
+            (Some(old), Some(new)) => match cmp_git_tree_entry(
+                old.filename.as_bytes(),
+                old.mode.is_tree(),
+                new.filename.as_bytes(),
+                new.mode.is_tree(),
+            ) {
                 std::cmp::Ordering::Less => {
                     collect_entry(
                         repo,

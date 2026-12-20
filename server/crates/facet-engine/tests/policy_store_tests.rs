@@ -705,3 +705,42 @@ async fn cached_linear_policy_and_moves_match_fresh_reads_across_grant_and_revok
         old = next;
     }
 }
+
+#[tokio::test]
+async fn diff_trees_respects_git_directory_sort_order_for_sibling_prefix() {
+    let dir = tempdir().unwrap();
+    let _root = push_policy_commits(
+        dir.path(),
+        vec![vec![
+            (
+                ".org/identities.yaml",
+                b"version: 3\nidentities:\n  alice:\n    sub: alice\n",
+            ),
+            (".permissions", b"version: 2\ngrants:\n  alice: admin\n"),
+            // In Git tree order, blob "foo.txt" sorts before directory "foo/".
+            ("foo/stay.txt", b"unchanged subtree content\n"),
+            ("foo.txt", b"moved into foo directory\n"),
+        ]],
+    );
+    let work = dir.path().join("work");
+    let remote = dir.path().join("tenant/org/repo/main.git");
+
+    // Move foo.txt into foo/moved.txt while leaving foo/stay.txt untouched.
+    run_git(&work, &["mv", "foo.txt", "foo/moved.txt"]);
+    run_git(&work, &["commit", "-m", "move sibling into dir"]);
+    run_git(&work, &["push", remote.to_str().unwrap(), "main"]);
+    let head = git_head(&work);
+
+    let store = NativePolicyStore::new(dir.path()).local_only();
+    let s = session();
+    let moves = store.dag_renames_at(&s, &head, 100).await.unwrap();
+    let head_renames: Vec<&(String, String)> = moves
+        .iter()
+        .find(|obs| obs.commit == head)
+        .map(|obs| obs.renames.iter().collect())
+        .unwrap_or_default();
+    assert_eq!(
+        head_renames,
+        vec![&("foo.txt".to_string(), "foo/moved.txt".to_string())]
+    );
+}
