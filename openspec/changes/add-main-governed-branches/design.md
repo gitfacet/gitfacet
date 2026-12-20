@@ -24,7 +24,7 @@ ADR-024 records the decision. This document maps it to the code, data model and 
 
 | Area | Existing code and line range | Foundation 2 work |
 | --- | --- | --- |
-| Branch limit | `server/crates/gateway/src/config.rs:99-106`, `server/crates/facet-engine/src/policy_store.rs:73,93`, `server/crates/facet-engine/src/sync.rs:38` | Raise `GITACL_MAX_BRANCHES` default from 100 to 1000 (configurable anti-DoS ceiling), apply it to the complete head snapshot, and enforce a pre-creation ceiling guard under the write lock. |
+| Branch limit | `server/crates/gateway/src/config.rs:99-106`, `server/crates/facet-engine/src/policy_store.rs:73,93,200`, `server/crates/facet-engine/src/sync.rs:38,168` | Raise `GITACL_MAX_BRANCHES` defaults to 1000 (`config.rs:100` and `policy_store.rs:73,93` from 100; `sync.rs:38` from 200), propagate `self.max_branches` directly at `policy_store.rs:200` (not capped by `SyncOptions::default()`), fix `sync.rs:168` to reject only strictly above `max_branches`, and enforce a pre-creation ceiling guard under the write lock. |
 | Head filtering | `server/crates/gateway/src/proxy.rs:1821-1850` | Replace default-only retention with bounded caller-filtered branch evaluation. |
 | Native head storage | `server/crates/facet-engine/src/policy_store.rs:182-239` | Retain validated non-default heads under one policy snapshot and never import side policy. |
 | Remote synchronization | `server/crates/facet-engine/src/sync.rs:423-464,482-542` | Fetch `refs/heads/*` with `--no-tags`, verify every returned OID, publish atomically, and prune deleted heads after validation. |
@@ -60,9 +60,11 @@ pre-resolved visible branch set rather than triggering on-demand projection for 
 hidden branch, so hidden-only and suspended branches return both the same opaque response and the
 same timing class as an unknown branch name (P-14). A branch with mixed visible and hidden paths is
 advertised to the caller who can see its visible paths. The response contains no hidden branch OID
-or private path. A create-only name collision can still reveal that a shared ref name is occupied
-to a caller who has write access in the namespace. This is the documented P-14 residual oracle and
-its response is fixed and redacted.
+or private path. A create-only name collision can still reveal that a shared ref name is occupied to an authorized
+writer, and hitting the repository-wide `GITACL_MAX_BRANCHES` operational ceiling during a valid
+branch creation reveals only that the total repository head limit has been reached (never hidden
+branch names, OIDs, paths or identities). Both are documented P-14 create-only residual oracles
+with fixed redacted responses, evaluated only after caller authorization and source validation.
 
 The freshness gate rechecks main before a pack, web read, MCP read or push. A revoke, identity
 removal, directory closure or identity reassignment on main fences every old branch namespace.
@@ -114,11 +116,12 @@ push options and multiple commands are refused before an upstream call.
 ### Creation
 
 Creation uses `old = 0000…` and a source that is an existing, currently visible facet tip for the
-caller. Under the write lock, if the current upstream head snapshot already contains at least
-`GITACL_MAX_BRANCHES` total heads, creation MUST be refused with `Code::Branch` before any upstream
-write (while fast-forward updates, safe rewrites and deletions remain operational at the ceiling).
-The source may be main or another visible branch. Orphan roots, hidden bases, stale
-ancestors, ambiguous sources and occupied names receive the fixed opaque refusal. The first new
+caller. The source may be main or another visible branch. Orphan roots, hidden bases, stale
+ancestors, ambiguous sources and occupied names receive the fixed opaque refusal. After caller
+authorization and source validation under the write lock, if the current upstream head snapshot
+already contains at least `GITACL_MAX_BRANCHES` total heads, creation MUST be refused with
+`Code::Branch` and a fixed redacted message before any upstream write (while fast-forward updates,
+safe rewrites and deletions remain operational at the ceiling). The first new
 commit has the visible source tip as its exact parent. The range is non-empty, linear and checked
 sequentially against the current main policy. The upstream write uses an empty expected-value
 lease.

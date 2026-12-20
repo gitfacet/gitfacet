@@ -28,8 +28,10 @@ contract and Foundation 3 handoff are specified in
 Revocations on main apply to every branch before the next operation. Branches survive a main
 rewrite when a visible common anchor remains and become suspended when it does not. The service
 fetches more refs and maintains bounded branch checkpoints. Mixed visible and hidden branches
-reveal their names only to callers who can see visible content. The shared ref namespace retains
-the documented create-only collision oracle.
+reveal their names only to callers who can see visible content. The shared ref namespace retains two documented create-only operational signals for authorized
+writers: name collision on an occupied ref and reaching the repository-wide `GITACL_MAX_BRANCHES`
+head ceiling (default `1000`), both returning fixed redacted refusals without revealing hidden
+names, OIDs, paths or identities.
 
 ## References
 
