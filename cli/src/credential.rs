@@ -84,52 +84,14 @@ fn get(origin: &str, out: &mut impl Write) -> Result<()> {
         }
         return Ok(());
     }
-    let host = entry.profiles.get_mut(&profile).expect("checked above");
-    let fresh = |t: &str| {
-        decode_claims(t)
-            .ok()
-            .and_then(|c| c.exp)
-            .is_some_and(|exp| exp > now() + REFRESH_MARGIN)
-    };
-    let token = match host.id_token.clone().filter(|t| fresh(t)) {
-        Some(t) => t,
-        None if host.client_credentials => match crate::client_credentials::renew(host) {
-            Ok(t) => {
-                host.id_token = Some(t.clone());
-                st.save()?;
-                t
-            }
-            Err(e) => {
-                eprintln!(
-                    "gfct: could not renew the token of client {} for {origin}: {}",
-                    crate::login::sanitize(&host.client_id),
-                    crate::login::sanitize(&format!("{e:#}"))
-                );
-                return Ok(());
-            }
-        },
-        None => {
-            if host.refresh_token.is_none() {
-                eprintln!(
-                    "gfct: session expired for {origin}; run `gfct auth login --url {origin}`"
-                );
-                return Ok(());
-            }
-            match refresh(host) {
-                Ok(t) => {
-                    let id = t.id_token.unwrap_or_default();
-                    host.id_token = Some(id.clone());
-                    if t.refresh_token.is_some() {
-                        host.refresh_token = t.refresh_token;
-                    }
-                    st.save()?;
-                    id
-                }
-                Err(e) => {
-                    eprintln!("gfct: token refresh failed for {origin} ({e:#}); run `gfct auth login --url {origin}`");
-                    return Ok(());
-                }
-            }
+    let token = match fresh_token(&mut st, origin, &profile) {
+        Ok(token) => token,
+        Err(e) => {
+            eprintln!(
+                "gfct: {}; run `gfct auth login --url {origin}`",
+                crate::login::sanitize(&format!("{e:#}"))
+            );
+            return Ok(());
         }
     };
     let host = &st.hosts[origin].profiles[&profile];
@@ -139,6 +101,41 @@ fn get(origin: &str, out: &mut impl Write) -> Result<()> {
     // Single write: nothing is emitted if either field is rejected.
     out.write_all(format!("username={username}\npassword={token}\n").as_bytes())?;
     Ok(())
+}
+
+/// The caller holds the store lock. Sync uses the same expiry margin and
+/// rotating refresh token handling without emitting helper diagnostics.
+pub(crate) fn fresh_token(st: &mut Store, origin: &str, profile: &str) -> Result<String> {
+    let host = st
+        .hosts
+        .get_mut(origin)
+        .and_then(|entry| entry.profiles.get_mut(profile))
+        .ok_or_else(|| anyhow::anyhow!("profile unavailable"))?;
+    if let Some(token) = host.id_token.as_ref().filter(|token| {
+        decode_claims(token)
+            .ok()
+            .and_then(|claims| claims.exp)
+            .is_some_and(|exp| exp > now() + REFRESH_MARGIN)
+    }) {
+        return Ok(token.clone());
+    }
+    let token = if host.client_credentials {
+        crate::client_credentials::renew(host)?
+    } else {
+        if host.refresh_token.is_none() {
+            bail!("session expired for {origin}");
+        }
+        let tokens = refresh(host)?;
+        if tokens.refresh_token.is_some() {
+            host.refresh_token = tokens.refresh_token;
+        }
+        tokens
+            .id_token
+            .ok_or_else(|| anyhow::anyhow!("missing identity token"))?
+    };
+    host.id_token = Some(token.clone());
+    st.save()?;
+    Ok(token)
 }
 
 fn erase(origin: &str, password: Option<&str>) -> Result<()> {

@@ -415,6 +415,18 @@ pub fn readers(acl: &Acl, universe: &BTreeSet<String>, path: &str) -> Readers {
     )
 }
 
+/// Check a single commit's reader boundary using the same universe as push validation.
+pub fn same_readers(acl: &Acl, paths: &[String]) -> bool {
+    if paths.len() < 2 {
+        return true;
+    }
+    let users = universe(acl);
+    let expected = readers(acl, &users, &paths[0]);
+    paths[1..]
+        .iter()
+        .all(|path| readers(acl, &users, path) == expected)
+}
+
 /// `readers(dest) ⊆ readers(src)` in `acl`.
 pub fn readers_subset(acl: &Acl, dest: &str, src: &str) -> bool {
     let u = universe(acl);

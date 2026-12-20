@@ -126,7 +126,10 @@ impl IdentityProvider for TestIdentity {
         "test"
     }
 
-    async fn identify(&self, person: &str, _secret: &str) -> Verdict {
+    async fn identify(&self, person: &str, secret: &str) -> Verdict {
+        if secret == "revoked-token" {
+            return Verdict::Refused("revoked-token".into());
+        }
         Verdict::Person(AuthenticatedIdentity {
             person: person.to_owned(),
             external_subject: person.to_owned(),
@@ -2026,4 +2029,324 @@ async fn shallow_push_forged_pushed_commit_shallow_and_non_ff_orphan_refused_fas
         "shallow orphan non-FF push must be refused fast-forward, got: {text:?}"
     );
     assert_eq!(git(&bare, &["rev-parse", "refs/heads/main"]), bare_before);
+}
+
+mod replay_check {
+    use super::*;
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    struct Fixture {
+        root: TempDir,
+        seed: PathBuf,
+        bare: PathBuf,
+        url: String,
+        client: reqwest::Client,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let root = TempDir::new("replay-check");
+            let (seed, bare, _, _) = seed_fixture_upstream(root.path());
+            commit_files(&seed, &[
+                (".org/users.yaml", Some("version: 2\nusers:\n  admin:\n    admin: true\n    email: admin@example.test\n  alice:\n    email: alice@example.test\n  bob:\n    email: bob@example.test\n  member:\n    email: member@example.test\n")),
+                ("shared/.permissions", Some("version: 2\ninherit: false\ngrants:\n  admin: admin\n  alice: write\n  bob: read\n")),
+                ("shared/note.txt", Some("shared\n")),
+            ], "add shared file and member without rights");
+            git(&seed, &["push", bare.to_str().unwrap(), "main"]);
+            let upstream = start_upstream_http(bare.clone()).await;
+            let (addr, _, _) = start_gateway(root.path(), &format!("http://{upstream}")).await;
+            Self {
+                root,
+                seed,
+                bare,
+                url: format!("http://{addr}/org/repo.git"),
+                client: reqwest::Client::new(),
+            }
+        }
+
+        // Only ordinary Git reads may materialize a view.
+        async fn tip(&self, user: &str) -> String {
+            let body = self
+                .client
+                .get(format!("{}/info/refs?service=git-upload-pack", self.url))
+                .basic_auth(user, Some("pw"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            let offset = body.find(" refs/heads/main").unwrap();
+            body[offset - 40..offset].to_owned()
+        }
+
+        fn refs(&self) -> (String, String) {
+            let pairs = gitfacet_engine::maintenance::scan_repository_pairs(
+                &self.root.path().join("cache"),
+            );
+            assert_eq!(pairs.len(), 1);
+            let facet_refs = git(&pairs[0].1, &["show-ref"]);
+            assert!(!facet_refs.is_empty());
+            (git(&self.bare, &["show-ref"]), facet_refs)
+        }
+
+        // Snapshots catch native ref changes. A transaction hook also
+        // records transient Git writes, even if a later command undoes them.
+        #[cfg(unix)]
+        fn watch_ref_writes(&self) -> Vec<PathBuf> {
+            use std::os::unix::fs::PermissionsExt;
+            let pairs = gitfacet_engine::maintenance::scan_repository_pairs(
+                &self.root.path().join("cache"),
+            );
+            let mut hooks = vec![];
+            for repo in [&self.bare, &pairs[0].1] {
+                let hook = repo.join("hooks/reference-transaction");
+                std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+                std::fs::write(
+                    &hook,
+                    "#!/bin/sh\necho transaction >> hooks/observed-transaction\n",
+                )
+                .unwrap();
+                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+                hooks.push(hook);
+            }
+            hooks
+        }
+
+        async fn post(&self, user: &str, password: &str, body: String, status: u16) -> String {
+            let before = self.refs();
+            #[cfg(unix)]
+            let hooks = self.watch_ref_writes();
+            let response = self
+                .client
+                .post(format!("{}/gitfacet/replay-check", self.url))
+                .basic_auth(user, Some(password))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "no-store, private"
+            );
+            assert_eq!(response.headers()[header::VARY], "Authorization");
+            let actual = response.status();
+            if status == 200 {
+                assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            }
+            let text = response.text().await.unwrap();
+            #[cfg(unix)]
+            for hook in hooks {
+                std::fs::remove_file(&hook).unwrap();
+                assert!(!hook.with_file_name("observed-transaction").exists());
+            }
+            assert_eq!(actual.as_u16(), status, "{user}: {text}");
+            assert_eq!(
+                before,
+                self.refs(),
+                "replay check modified upstream or facet refs"
+            );
+            text
+        }
+
+        async fn check(&self, user: &str, tip: &str, paths: &[&str], status: u16) -> String {
+            self.post(
+                user,
+                "private-password",
+                json!({"version":1,"tip":tip,"paths":paths}).to_string(),
+                status,
+            )
+            .await
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn opaque_read_only_and_redacted() {
+        let logs = Capture::default();
+        let writer = logs.clone();
+        // Register once for this test binary so other concurrent tests cannot
+        // disable shared callsites. Only capture this current-thread runtime.
+        let thread = std::thread::current().id();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter("gitacl_gateway=trace")
+            .with_writer(move || {
+                if std::thread::current().id() == thread {
+                    writer.clone()
+                } else {
+                    Capture::default()
+                }
+            })
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+        let fixture = Fixture::new().await;
+        let tip = fixture.tip("alice").await;
+        let bob = fixture.tip("bob").await;
+        let hidden = git(&fixture.bare, &["rev-parse", "HEAD"]);
+        let pairs =
+            gitfacet_engine::maintenance::scan_repository_pairs(&fixture.root.path().join("cache"));
+        let previous = git(&pairs[0].1, &["rev-parse", &format!("{tip}^")]);
+        let invented = "abcdef0123456789abcdef0123456789abcdef01";
+        logs.0.lock().unwrap().clear();
+        for other in [&previous, &hidden, &bob, invented] {
+            assert_ne!(other, tip);
+            assert_eq!(
+                fixture
+                    .check("alice", other, &["secret/flag.txt"], 409)
+                    .await,
+                "git-acl: stale facet tip\n"
+            );
+        }
+        for paths in [&[][..], &["public/readme.txt"], &["shared/note.txt"]] {
+            assert_eq!(
+                fixture.check("alice", &tip, paths, 200).await,
+                r#"{"eligible":true}"#
+            );
+        }
+        for paths in [
+            &["secret/flag.txt"][..],
+            &["secret/missing-marker"],
+            &["public/.permissions"],
+            &["public/readme.txt", "shared/note.txt"],
+        ] {
+            assert_eq!(
+                fixture.check("alice", &tip, paths, 200).await,
+                r#"{"eligible":false}"#
+            );
+        }
+        assert_eq!(
+            fixture.check("bob", &bob, &["shared/note.txt"], 200).await,
+            r#"{"eligible":false}"#
+        );
+        for user in ["member", "unlisted"] {
+            assert_eq!(
+                fixture.check(user, &tip, &[], 403).await,
+                "git-acl: no access to this repository\n"
+            );
+        }
+        let denied = fixture
+            .post("alice", "revoked-token", "{}".into(), 401)
+            .await;
+        assert!(!denied.contains("eligible"));
+        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("authenticated request"));
+        for marker in [
+            &tip[..],
+            &bob,
+            &hidden,
+            &previous,
+            invented,
+            "secret/flag.txt",
+            "secret/missing-marker",
+            "public/readme.txt",
+            "shared/note.txt",
+            "revoked-token",
+            "private-password",
+        ] {
+            assert!(!text.contains(marker), "logged private input {marker}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_and_oversized_bodies() {
+        let fixture = Fixture::new().await;
+        let tip = fixture.tip("alice").await;
+        let mut body = json!({"version":1,"tip":tip,"paths":[]}).to_string();
+        body.push_str(&" ".repeat(65536 - body.len()));
+        assert_eq!(
+            fixture.post("alice", "pw", body.clone(), 200).await,
+            r#"{"eligible":true}"#
+        );
+        body.push(' ');
+        fixture.post("alice", "pw", body, 413).await;
+        let mut paths = (0..256).map(|i| format!("name{i}")).collect::<Vec<_>>();
+        assert_eq!(
+            fixture
+                .post(
+                    "alice",
+                    "pw",
+                    json!({"version":1,"tip":tip,"paths":paths}).to_string(),
+                    200
+                )
+                .await,
+            r#"{"eligible":false}"#
+        );
+        paths.push("excess".into());
+        fixture
+            .post(
+                "alice",
+                "pw",
+                json!({"version":1,"tip":tip,"paths":paths}).to_string(),
+                400,
+            )
+            .await;
+        fixture.check("alice", &tip, &["a", "a"], 400).await;
+        fixture.check("alice", &tip, &["../private"], 400).await;
+        fixture.check("alice", "not-an-oid", &[], 400).await;
+    }
+
+    #[tokio::test]
+    async fn write_revocation_and_access_loss() {
+        let fixture = Fixture::new().await;
+        let tip = fixture.tip("alice").await;
+        let paths = ["public/readme.txt"];
+        assert_eq!(
+            fixture.check("alice", &tip, &paths, 200).await,
+            r#"{"eligible":true}"#
+        );
+        commit_files(
+            &fixture.seed,
+            &[(
+                "public/.permissions",
+                Some("version: 2\ninherit: false\ngrants:\n  admin: admin\n  alice: read\n"),
+            )],
+            "remove write access",
+        );
+        git(
+            &fixture.seed,
+            &["push", fixture.bare.to_str().unwrap(), "main"],
+        );
+        let tip = fixture.tip("alice").await;
+        assert_eq!(
+            fixture.check("alice", &tip, &paths, 200).await,
+            r#"{"eligible":false}"#
+        );
+        commit_files(
+            &fixture.seed,
+            &[
+                (
+                    "public/.permissions",
+                    Some("version: 2\ninherit: false\ngrants:\n  admin: admin\n"),
+                ),
+                (
+                    "shared/.permissions",
+                    Some("version: 2\ninherit: false\ngrants:\n  admin: admin\n  bob: read\n"),
+                ),
+            ],
+            "remove remaining access",
+        );
+        git(
+            &fixture.seed,
+            &["push", fixture.bare.to_str().unwrap(), "main"],
+        );
+        assert_eq!(
+            fixture.check("alice", &tip, &paths, 403).await,
+            "git-acl: no access to this repository\n"
+        );
+    }
 }
