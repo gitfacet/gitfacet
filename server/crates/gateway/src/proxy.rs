@@ -139,6 +139,19 @@ pub(crate) enum BranchState {
     Visible(BranchView),
 }
 
+fn checked_periods_for_branch(
+    view: &acl::NativeView,
+    default_branch: bool,
+) -> Result<Option<gitacl_core::FacetPeriods>, ()> {
+    match gitfacet_engine::periods_codec::from_native_view_checked(view, |commit| {
+        Oid::from_hex(commit).ok()
+    }) {
+        Ok(periods) => Ok(Some(periods)),
+        Err(_) if default_branch => Err(()),
+        Err(_) => Ok(None),
+    }
+}
+
 struct CounterGuard(Arc<AtomicUsize>);
 
 impl CounterGuard {
@@ -1941,9 +1954,7 @@ where
             Err(ViewError::Rules(RulesError::Invalid { .. })) if !default => {
                 return Ok(BranchState::Hidden)
             }
-            Err(ViewError::Period(_) | ViewError::NonLinear { .. }) if !default => {
-                return Ok(BranchState::Hidden)
-            }
+            Err(ViewError::Period(_)) if !default => return Ok(BranchState::Hidden),
             Err(ViewError::Rules(error)) => {
                 if matches!(error, RulesError::UpstreamDenied(_)) {
                     self.gw.tenants.upstream_denied(&s.tenant).await;
@@ -1969,25 +1980,18 @@ where
                 }
                 return Err(unavailable());
             }
-            Err(ViewError::NonLinear { .. }) => {
-                if default {
-                    self.readiness.fail("rules unavailable");
-                }
-                return Err(text(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    &format!(
-                        "git-acl: non-linear history on {}: history cutoff unsafe",
-                        s.tenant.default_branch()
-                    ),
-                ));
-            }
         };
         let Some(view) = view else {
             return Ok(BranchState::Empty);
         };
-        let periods = gitfacet_engine::periods_codec::from_native_view(&view, |commit| {
-            Oid::from_hex(commit).ok()
-        });
+        let periods = match checked_periods_for_branch(&view, default) {
+            Ok(Some(periods)) => periods,
+            Ok(None) => return Ok(BranchState::Hidden),
+            Err(()) => {
+                self.readiness.fail("rules unavailable");
+                return Err(unavailable());
+            }
+        };
         if periods.rules.is_empty() {
             return Ok(BranchState::Empty);
         }
@@ -2238,10 +2242,12 @@ where
                     else {
                         continue;
                     };
-                    let periods =
-                        gitfacet_engine::periods_codec::from_native_view(&native, |commit| {
-                            Oid::from_hex(commit).ok()
-                        });
+                    let Ok(periods) = gitfacet_engine::periods_codec::from_native_view_checked(
+                        &native,
+                        |commit| Oid::from_hex(commit).ok(),
+                    ) else {
+                        continue;
+                    };
                     if periods.rules.is_empty() {
                         continue;
                     }
@@ -2711,6 +2717,22 @@ mod tests {
             route(&Method::POST, "/git-upload-pack", None),
             Route::Upload
         );
+    }
+
+    #[test]
+    fn corrupt_non_default_periods_are_hidden_while_default_fails() {
+        let view = acl::NativeView {
+            periods: vec![acl::NativePeriodRule {
+                start_main: Some("not-a-commit".into()),
+                include_dirs: vec![String::new()],
+                include_files: Vec::new(),
+                exclude_paths: Vec::new(),
+                history_no_splice: false,
+            }],
+            bounds: Vec::new(),
+        };
+        assert!(checked_periods_for_branch(&view, false).unwrap().is_none());
+        assert!(checked_periods_for_branch(&view, true).is_err());
     }
 
     #[test]

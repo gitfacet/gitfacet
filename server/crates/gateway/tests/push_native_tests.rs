@@ -996,6 +996,60 @@ async fn native_push_ff_invisible_advance_hidden_subtree_and_revocation_fence() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_linear_client_push_above_a_projected_merge_succeeds() {
+    let root = TempDir::new("push-above-merge");
+    let (seed, bare, _, _) = seed_fixture_upstream(root.path());
+
+    git(&seed, &["checkout", "-b", "side"]);
+    commit_files(&seed, &[("public/side.txt", Some("side\n"))], "side");
+    git(&seed, &["checkout", "main"]);
+    commit_files(&seed, &[("public/main.txt", Some("main\n"))], "main");
+    git(
+        &seed,
+        &[
+            "-c",
+            "user.name=Test User",
+            "-c",
+            "user.email=test@example.invalid",
+            "merge",
+            "--no-ff",
+            "-m",
+            "merge side",
+            "side",
+        ],
+    );
+    git(
+        &seed,
+        &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+    );
+
+    let upstream_addr = start_upstream_http(bare.clone()).await;
+    let (gw_addr, _app, _facets) =
+        start_gateway(root.path(), &format!("http://{upstream_addr}")).await;
+    let alice_url = format!("http://alice:pw@{gw_addr}/org/repo.git");
+    let client = root.path().join("client");
+    git(
+        root.path(),
+        &["clone", "-q", &alice_url, client.to_str().unwrap()],
+    );
+    commit_files(
+        &client,
+        &[("public/client.txt", Some("client\n"))],
+        "client",
+    );
+    let pushed = git_cmd(&client, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    assert!(
+        pushed.status.success(),
+        "linear push above merge failed: {}",
+        String::from_utf8_lossy(&pushed.stderr)
+    );
+    assert_eq!(
+        git(&bare, &["show", "refs/heads/main:public/client.txt"]),
+        "client"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_push_rejects_hidden_blob_graft_without_blob_in_pack() {
     let root = TempDir::new("hidden-graft");
     let (_seed, bare, hidden_blob, _) = seed_fixture_upstream(root.path());

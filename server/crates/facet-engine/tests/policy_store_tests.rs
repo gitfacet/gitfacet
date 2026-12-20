@@ -1,6 +1,8 @@
 use gitacl_core::acl_store::{AclStore, RulesError};
 use gitacl_core::{PolicyStore, RepoSession, TenantContext, UpstreamAccess};
 use gitfacet_engine::policy_store::NativePolicyStore;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStringExt;
 use std::process::Command;
 use std::sync::Arc;
 use tempfile::tempdir;
@@ -271,6 +273,130 @@ async fn exact_renames_at_reports_exact_content_renames() {
             .iter()
             .any(|(from, to)| from == "old.txt" && to == "new.txt")
     }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exact_renames_ignore_copy_of_an_old_blob_when_the_source_is_modified() {
+    let dir = tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    run_git(&work, &["init", "-b", "main"]);
+    run_git(&work, &["config", "user.name", "tests"]);
+    run_git(&work, &["config", "user.email", "tests@example.invalid"]);
+    std::fs::write(work.join("A"), b"old content").unwrap();
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-m", "initial"]);
+    std::fs::write(work.join("A"), b"new content").unwrap();
+    std::fs::write(work.join("B"), b"old content").unwrap();
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-m", "modify and copy"]);
+    let head = git_head(&work);
+    let remote = dir.path().join("tenant/org/repo/main.git");
+    std::fs::create_dir_all(remote.parent().unwrap()).unwrap();
+    Command::new("git")
+        .args(["init", "--bare"])
+        .arg(&remote)
+        .status()
+        .unwrap();
+    run_git(&work, &["push", remote.to_str().unwrap(), "main"]);
+
+    let renames = NativePolicyStore::new(dir.path())
+        .local_only()
+        .exact_renames_at(&session(), &head, 10)
+        .await
+        .unwrap();
+    assert!(!renames.iter().any(|commit| {
+        commit
+            .renames
+            .iter()
+            .any(|(from, to)| from == "A" && to == "B")
+    }));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn non_utf8_history_paths_do_not_fail_rename_scans_or_views() {
+    let dir = tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    run_git(&work, &["init", "-b", "main"]);
+    run_git(&work, &["config", "user.name", "tests"]);
+    run_git(&work, &["config", "user.email", "tests@example.invalid"]);
+    std::fs::write(work.join(".permissions"), b"version: 2\ngrants:\n").unwrap();
+    std::fs::create_dir_all(work.join(".org")).unwrap();
+    std::fs::write(
+        work.join(".org/identities.yaml"),
+        b"version: 3\nidentities:\n  alice:\n    sub: alice\n",
+    )
+    .unwrap();
+    let invalid = std::ffi::OsString::from_vec(b"history-\xff.txt".to_vec());
+    std::fs::write(work.join(invalid), b"old").unwrap();
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-m", "non utf8 path"]);
+    std::fs::write(work.join("ordinary.txt"), b"new").unwrap();
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-m", "follow up"]);
+    let head = git_head(&work);
+    let remote = dir.path().join("tenant/org/repo/main.git");
+    std::fs::create_dir_all(remote.parent().unwrap()).unwrap();
+    Command::new("git")
+        .args(["init", "--bare"])
+        .arg(&remote)
+        .status()
+        .unwrap();
+    run_git(&work, &["push", remote.to_str().unwrap(), "main"]);
+
+    let store = NativePolicyStore::new(dir.path()).local_only();
+    assert!(store.dag_renames_at(&session(), &head, 10).await.is_ok());
+    assert!(AclStore::new(store)
+        .view_at(&session(), &head, "alice")
+        .await
+        .is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dag_renames_keeps_merge_edges_separate_for_main_side_filtering() {
+    let dir = tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    run_git(&work, &["init", "-b", "main"]);
+    run_git(&work, &["config", "user.name", "tests"]);
+    run_git(&work, &["config", "user.email", "tests@example.invalid"]);
+    std::fs::write(work.join("old.txt"), b"same content").unwrap();
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-m", "root"]);
+    run_git(&work, &["checkout", "-b", "feat"]);
+    std::fs::write(work.join("side.txt"), b"side").unwrap();
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-m", "side"]);
+    run_git(&work, &["checkout", "main"]);
+    run_git(&work, &["mv", "old.txt", "new.txt"]);
+    run_git(&work, &["commit", "-am", "main rename"]);
+    run_git(&work, &["merge", "--no-ff", "-m", "merge", "feat"]);
+    let head = git_head(&work);
+    let remote = dir.path().join("tenant/org/repo/main.git");
+    std::fs::create_dir_all(remote.parent().unwrap()).unwrap();
+    Command::new("git")
+        .args(["init", "--bare"])
+        .arg(&remote)
+        .status()
+        .unwrap();
+    run_git(&work, &["push", remote.to_str().unwrap(), "main"]);
+
+    let store = NativePolicyStore::new(dir.path()).local_only();
+    let merge = store
+        .dag_renames_at(&session(), &head, 20)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.parents.len() == 2)
+        .expect("merge observation");
+    assert!(!merge.edge_renames[0]
+        .iter()
+        .any(|(from, to)| from == "old.txt" && to == "new.txt"));
+    assert!(merge.edge_renames[1]
+        .iter()
+        .any(|(from, to)| from == "old.txt" && to == "new.txt"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -578,4 +704,43 @@ async fn cached_linear_policy_and_moves_match_fresh_reads_across_grant_and_revok
         }
         old = next;
     }
+}
+
+#[tokio::test]
+async fn diff_trees_respects_git_directory_sort_order_for_sibling_prefix() {
+    let dir = tempdir().unwrap();
+    let _root = push_policy_commits(
+        dir.path(),
+        vec![vec![
+            (
+                ".org/identities.yaml",
+                b"version: 3\nidentities:\n  alice:\n    sub: alice\n",
+            ),
+            (".permissions", b"version: 2\ngrants:\n  alice: admin\n"),
+            // In Git tree order, blob "foo.txt" sorts before directory "foo/".
+            ("foo/stay.txt", b"unchanged subtree content\n"),
+            ("foo.txt", b"moved into foo directory\n"),
+        ]],
+    );
+    let work = dir.path().join("work");
+    let remote = dir.path().join("tenant/org/repo/main.git");
+
+    // Move foo.txt into foo/moved.txt while leaving foo/stay.txt untouched.
+    run_git(&work, &["mv", "foo.txt", "foo/moved.txt"]);
+    run_git(&work, &["commit", "-m", "move sibling into dir"]);
+    run_git(&work, &["push", remote.to_str().unwrap(), "main"]);
+    let head = git_head(&work);
+
+    let store = NativePolicyStore::new(dir.path()).local_only();
+    let s = session();
+    let moves = store.dag_renames_at(&s, &head, 100).await.unwrap();
+    let head_renames: Vec<&(String, String)> = moves
+        .iter()
+        .find(|obs| obs.commit == head)
+        .map(|obs| obs.renames.iter().collect())
+        .unwrap_or_default();
+    assert_eq!(
+        head_renames,
+        vec![&("foo.txt".to_string(), "foo/moved.txt".to_string())]
+    );
 }

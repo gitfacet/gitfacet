@@ -322,12 +322,6 @@ fn is_policy_path(path: &[u8]) -> bool {
     path == b".permissions" || path.ends_with(b"/.permissions") || path.starts_with(b".org/")
 }
 type TreeEntries = Vec<(String, Vec<u8>, gix::ObjectId)>;
-type RenameEntry = (
-    String,
-    Vec<String>,
-    Vec<(String, String)>,
-    Vec<(String, String)>,
-);
 
 fn walk_tree_paths(
     repo: &gix::Repository,
@@ -344,7 +338,10 @@ fn walk_tree_paths(
             walk_tree_paths(repo, entry.oid.to_owned(), prefix, out)?;
             prefix.truncate(old);
         } else {
-            out.push((String::from_utf8(prefix.clone())?, entry.oid.to_owned()));
+            out.push((
+                String::from_utf8_lossy(prefix).into_owned(),
+                entry.oid.to_owned(),
+            ));
             prefix.truncate(old);
         }
     }
@@ -366,7 +363,7 @@ fn walk_policy_tree(
             prefix.truncate(old);
         } else {
             if is_policy_path(prefix) {
-                let path = String::from_utf8(prefix.clone())?;
+                let path = String::from_utf8_lossy(prefix).into_owned();
                 if !acl::is_policy_file(&path) {
                     prefix.truncate(old);
                     continue;
@@ -401,6 +398,258 @@ fn commit_id(repo: &gix::Repository, head: &str) -> Result<gix::ObjectId> {
     let id = gix::ObjectId::from_hex(head.as_bytes())?;
     let commit = repo.find_commit(id)?;
     Ok(commit.tree_id()?.detach())
+}
+
+fn collect_tree_blobs(
+    repo: &gix::Repository,
+    tree_id: gix::ObjectId,
+    prefix: &mut Vec<u8>,
+    out: &mut Vec<(String, String)>,
+) -> Result<()> {
+    let tree = repo.find_tree(tree_id)?;
+    for entry in tree.decode()?.entries {
+        let old_len = prefix.len();
+        prefix.extend_from_slice(entry.filename.as_bytes());
+        if entry.mode.is_tree() {
+            prefix.push(b'/');
+            collect_tree_blobs(repo, entry.oid.to_owned(), prefix, out)?;
+        } else {
+            out.push((
+                String::from_utf8_lossy(prefix).into_owned(),
+                entry.oid.to_owned().to_hex().to_string(),
+            ));
+        }
+        prefix.truncate(old_len);
+    }
+    Ok(())
+}
+
+/// Compare two Git tree entries using Git's on-disk tree order (`base_name_compare`):
+/// directories sort as if their name ended with `/`, so `foo.txt` precedes directory `foo/`.
+fn cmp_git_tree_entry(
+    a_name: &[u8],
+    a_is_tree: bool,
+    b_name: &[u8],
+    b_is_tree: bool,
+) -> std::cmp::Ordering {
+    let min = a_name.len().min(b_name.len());
+    match a_name[..min].cmp(&b_name[..min]) {
+        std::cmp::Ordering::Equal => {
+            let a_next = if a_name.len() > min {
+                a_name[min]
+            } else if a_is_tree {
+                b'/'
+            } else {
+                0
+            };
+            let b_next = if b_name.len() > min {
+                b_name[min]
+            } else if b_is_tree {
+                b'/'
+            } else {
+                0
+            };
+            a_next.cmp(&b_next)
+        }
+        other => other,
+    }
+}
+
+/// Collect exact deletions and additions for one tree edge without walking unchanged trees.
+/// Entries are sorted in Git's tree order (directories sorted with a virtual trailing `/`), so a
+/// two-pointer merge visits only changed subtrees. In-place blob modifications are deliberately
+/// ignored because they are neither a deletion nor an addition for exact rename detection.
+fn diff_trees(
+    repo: &gix::Repository,
+    parent_tree: gix::ObjectId,
+    child_tree: gix::ObjectId,
+    prefix: &mut Vec<u8>,
+    deleted: &mut Vec<(String, String)>,
+    added: &mut Vec<(String, String)>,
+) -> Result<()> {
+    if parent_tree == child_tree {
+        return Ok(());
+    }
+    let parent_object = repo.find_tree(parent_tree)?;
+    let child_object = repo.find_tree(child_tree)?;
+    let parent = parent_object.decode()?.entries;
+    let child = child_object.decode()?.entries;
+    let mut before = 0;
+    let mut after = 0;
+    while before < parent.len() || after < child.len() {
+        match (parent.get(before), child.get(after)) {
+            (Some(old), Some(new)) => match cmp_git_tree_entry(
+                old.filename.as_bytes(),
+                old.mode.is_tree(),
+                new.filename.as_bytes(),
+                new.mode.is_tree(),
+            ) {
+                std::cmp::Ordering::Less => {
+                    collect_entry(
+                        repo,
+                        old.filename.as_bytes(),
+                        old.oid.to_owned(),
+                        old.mode.is_tree(),
+                        prefix,
+                        deleted,
+                    )?;
+                    before += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    collect_entry(
+                        repo,
+                        new.filename.as_bytes(),
+                        new.oid.to_owned(),
+                        new.mode.is_tree(),
+                        prefix,
+                        added,
+                    )?;
+                    after += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    let old_is_tree = old.mode.is_tree();
+                    let new_is_tree = new.mode.is_tree();
+                    let old_is_blob = !old_is_tree;
+                    let new_is_blob = !new_is_tree;
+                    if old.oid == new.oid && old_is_tree == new_is_tree {
+                        // Equal entries, including equal subtrees, need no descent.
+                    } else if old_is_tree && new_is_tree {
+                        let old_len = prefix.len();
+                        prefix.extend_from_slice(old.filename.as_bytes());
+                        prefix.push(b'/');
+                        diff_trees(
+                            repo,
+                            old.oid.to_owned(),
+                            new.oid.to_owned(),
+                            prefix,
+                            deleted,
+                            added,
+                        )?;
+                        prefix.truncate(old_len);
+                    } else if old_is_blob && new_is_blob {
+                        // A modification at the same path is not a move candidate.
+                    } else {
+                        collect_entry(
+                            repo,
+                            old.filename.as_bytes(),
+                            old.oid.to_owned(),
+                            old_is_tree,
+                            prefix,
+                            deleted,
+                        )?;
+                        collect_entry(
+                            repo,
+                            new.filename.as_bytes(),
+                            new.oid.to_owned(),
+                            new_is_tree,
+                            prefix,
+                            added,
+                        )?;
+                    }
+                    before += 1;
+                    after += 1;
+                }
+            },
+            (Some(old), None) => {
+                collect_entry(
+                    repo,
+                    old.filename.as_bytes(),
+                    old.oid.to_owned(),
+                    old.mode.is_tree(),
+                    prefix,
+                    deleted,
+                )?;
+                before += 1;
+            }
+            (None, Some(new)) => {
+                collect_entry(
+                    repo,
+                    new.filename.as_bytes(),
+                    new.oid.to_owned(),
+                    new.mode.is_tree(),
+                    prefix,
+                    added,
+                )?;
+                after += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    Ok(())
+}
+
+fn collect_entry(
+    repo: &gix::Repository,
+    filename: &[u8],
+    oid: gix::ObjectId,
+    is_tree: bool,
+    prefix: &mut Vec<u8>,
+    out: &mut Vec<(String, String)>,
+) -> Result<()> {
+    let old_len = prefix.len();
+    prefix.extend_from_slice(filename);
+    if is_tree {
+        prefix.push(b'/');
+        collect_tree_blobs(repo, oid, prefix, out)?;
+    } else {
+        out.push((
+            String::from_utf8_lossy(prefix).into_owned(),
+            oid.to_hex().to_string(),
+        ));
+    }
+    prefix.truncate(old_len);
+    Ok(())
+}
+
+fn rename_pairs_for_edge(
+    repo: &gix::Repository,
+    parent_tree: Option<gix::ObjectId>,
+    commit_tree: gix::ObjectId,
+) -> Result<Vec<(String, String)>> {
+    let mut deleted = Vec::new();
+    let mut added = Vec::new();
+    if let Some(parent_tree) = parent_tree {
+        diff_trees(
+            repo,
+            parent_tree,
+            commit_tree,
+            &mut Vec::new(),
+            &mut deleted,
+            &mut added,
+        )?;
+    } else {
+        collect_tree_blobs(repo, commit_tree, &mut Vec::new(), &mut added)?;
+    }
+    Ok(gitacl_core::pair_renames(&deleted, &added))
+}
+
+fn in_process_renames(
+    repo: &gix::Repository,
+    commits: Vec<(String, Vec<String>)>,
+) -> Result<Vec<CommitRenames>> {
+    let mut result = Vec::with_capacity(commits.len());
+    for (commit, parents) in commits {
+        let commit_id = gix::ObjectId::from_hex(commit.as_bytes())?;
+        let commit_tree = repo.find_commit(commit_id)?.tree_id()?.detach();
+        let mut edge_renames = Vec::with_capacity(parents.len().max(1));
+        if parents.is_empty() {
+            edge_renames.push(rename_pairs_for_edge(repo, None, commit_tree)?);
+        } else {
+            for parent in &parents {
+                let parent_id = gix::ObjectId::from_hex(parent.as_bytes())?;
+                let parent_tree = repo.find_commit(parent_id)?.tree_id()?.detach();
+                edge_renames.push(rename_pairs_for_edge(repo, Some(parent_tree), commit_tree)?);
+            }
+        }
+        let renames = edge_renames.first().cloned().unwrap_or_default();
+        result.push(CommitRenames {
+            commit,
+            parents,
+            renames,
+            edge_renames,
+        });
+    }
+    Ok(result)
 }
 impl PolicyStore for NativePolicyStore {
     fn purge_repo(
@@ -637,77 +886,30 @@ impl PolicyStore for NativePolicyStore {
         let h = head.to_string();
         async move {
             let key = s.cache_key().as_str().to_owned();
-            let immutable = gitacl_core::is_commit_id(&h);
-            if immutable {
-                let previous = me
+            if gitacl_core::is_commit_id(&h) {
+                if let Some((cached, _count, entries)) = me
                     .rights_logs
                     .lock()
                     .expect("rights log lock")
                     .get(&key)
-                    .cloned();
-                if let Some((cached, count, mut entries)) =
-                    previous.filter(|(_, count, _)| *count == limit)
+                    .cloned()
+                    .filter(|(cached, count, _)| cached == &h && *count == limit)
                 {
-                    if cached == h {
-                        return Ok(entries);
-                    }
-                    // rev-list --parents with a pathspec rewrites each parent to
-                    // the preceding policy commit. Extend only a proven linear
-                    // child, with the exact pathspec and limit of the cold query.
-                    let repo = me.open(s)?;
-                    let child = repo.find_commit(gix::ObjectId::from_hex(h.as_bytes())?)?;
-                    if child
-                        .parent_ids()
-                        .map(|id| id.to_string())
-                        .eq([cached.clone()])
-                    {
-                        let changed = me.run(
-                            s,
-                            &[
-                                "diff-tree",
-                                "--no-commit-id",
-                                "--name-only",
-                                "-r",
-                                "-z",
-                                &cached,
-                                &h,
-                                "--",
-                                ".org",
-                                ".permissions",
-                                ":(glob)**/.permissions",
-                            ],
-                        )?;
-                        if !changed.is_empty() {
-                            let parents = entries
-                                .first()
-                                .map(|entry| entry.original.clone())
-                                .into_iter()
-                                .collect();
-                            entries.insert(
-                                0,
-                                RightsLogEntry {
-                                    filtered: h.clone(),
-                                    original: h.clone(),
-                                    parents,
-                                },
-                            );
-                            entries.truncate(count);
-                        }
-                        me.rights_logs
-                            .lock()
-                            .expect("rights log lock")
-                            .insert(key, (h, count, entries.clone()));
-                        return Ok(entries);
-                    }
+                    let _ = cached;
+                    return Ok(entries);
                 }
             }
+            // Path-limited log yields the policy commits. Read their original parent columns
+            // directly from the local object database so one query does not spawn a subprocess
+            // per commit. This preserves merge parents, adoption roots, and unrelated parent
+            // edges while retaining the resolved main-tree diff.
             let n = limit.to_string();
             let out = me.run(
                 s,
                 &[
-                    "rev-list",
+                    "log",
                     "--first-parent",
-                    "--parents",
+                    "--format=%H",
                     &format!("--max-count={n}"),
                     &h,
                     "--",
@@ -716,26 +918,35 @@ impl PolicyStore for NativePolicyStore {
                     ":(glob)**/.permissions",
                 ],
             )?;
-            let mut r = Vec::new();
-            for line in String::from_utf8(out)?.lines() {
-                let mut p = line.split_whitespace();
-                let Some(c) = p.next() else { continue };
-                let parents = p.map(str::to_string).collect();
-                r.push(RightsLogEntry {
-                    filtered: c.to_string(),
-                    original: c.to_string(),
+            let repo = me.open(s)?;
+            let mut result = Vec::new();
+            for commit in String::from_utf8(out)?
+                .lines()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                let id = gix::ObjectId::from_hex(commit.as_bytes())?;
+                let commit_object = repo.find_commit(id)?;
+                let parents = commit_object
+                    .parent_ids()
+                    .map(|parent| parent.to_owned().to_hex().to_string())
+                    .collect();
+                result.push(RightsLogEntry {
+                    filtered: commit.to_string(),
+                    original: commit.to_string(),
                     parents,
                 });
             }
-            if immutable {
+            if gitacl_core::is_commit_id(&h) {
                 me.rights_logs
                     .lock()
                     .expect("rights log lock")
-                    .insert(key, (h, limit, r.clone()));
+                    .insert(key, (h, limit, result.clone()));
             }
-            Ok(r)
+            Ok(result)
         }
     }
+
     fn first_parent_history(
         &self,
         s: &RepoSession,
@@ -781,69 +992,54 @@ impl PolicyStore for NativePolicyStore {
             let out = me.run(
                 s,
                 &[
-                    "log",
+                    "rev-list",
                     "--first-parent",
-                    "--max-count",
-                    &n,
-                    "--raw",
-                    "--no-renames",
-                    "-z",
-                    "--format=commit %H %P",
+                    "--parents",
+                    &format!("--max-count={n}"),
                     &h,
                 ],
             )?;
-            let records: Vec<&[u8]> = out.split(|b| *b == 0).collect();
-            let mut result = Vec::new();
-            let mut current: Option<RenameEntry> = None;
-            let finish = |x: Option<RenameEntry>, r: &mut Vec<CommitRenames>| {
-                if let Some((commit, parents, d, a)) = x {
-                    r.push(CommitRenames {
-                        commit,
-                        parents,
-                        renames: gitacl_core::pair_renames(&d, &a),
-                    });
-                }
-            };
-            let mut i = 0;
-            while i < records.len() {
-                let rec = String::from_utf8_lossy(records[i])
-                    .trim_start_matches(['\n', '\r'])
-                    .to_string();
-                if let Some(rest) = rec.strip_prefix("commit ") {
-                    finish(current.take(), &mut result);
-                    let mut f = rest.split_whitespace();
-                    current = Some((
-                        f.next().unwrap_or_default().to_string(),
-                        f.map(str::to_string).collect(),
-                        Vec::new(),
-                        Vec::new(),
-                    ));
-                    i += 1;
-                    continue;
-                }
-                let Some((_, _, d, a)) = current.as_mut() else {
-                    i += 1;
+            let commits = String::from_utf8(out)?
+                .lines()
+                .map(|line| {
+                    let mut fields = line.split_whitespace();
+                    (
+                        fields.next().unwrap_or_default().to_string(),
+                        fields.map(str::to_string).collect(),
+                    )
+                })
+                .collect();
+            let repo = me.open(s)?;
+            in_process_renames(&repo, commits)
+        }
+    }
+    fn dag_renames_at(
+        &self,
+        s: &RepoSession,
+        from: &str,
+        limit: usize,
+    ) -> impl std::future::Future<Output = Result<Vec<CommitRenames>>> + Send {
+        let me = self.clone();
+        let h = from.to_string();
+        async move {
+            let n = limit.to_string();
+            let out = me.run(
+                s,
+                &["rev-list", "--parents", &format!("--max-count={n}"), &h],
+            )?;
+            let mut commits = Vec::new();
+            for line in String::from_utf8(out)?.lines() {
+                let mut fields = line.split_whitespace();
+                let Some(commit) = fields.next() else {
                     continue;
                 };
-                let fields: Vec<_> = rec
-                    .strip_prefix(':')
-                    .unwrap_or_default()
-                    .split_whitespace()
-                    .collect();
-                if fields.len() >= 5 && i + 1 < records.len() {
-                    let path = String::from_utf8_lossy(records[i + 1]).to_string();
-                    match fields[4].as_bytes().first().copied() {
-                        Some(b'D') => d.push((path, fields[2].to_string())),
-                        Some(b'A') => a.push((path, fields[3].to_string())),
-                        _ => {}
-                    }
-                    i += 2
-                } else {
-                    i += 1
-                }
+                commits.push((
+                    commit.to_string(),
+                    fields.map(str::to_string).collect::<Vec<_>>(),
+                ));
             }
-            finish(current, &mut result);
-            Ok(result)
+            let repo = me.open(s)?;
+            in_process_renames(&repo, commits)
         }
     }
     fn all_paths_at(

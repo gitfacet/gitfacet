@@ -361,6 +361,18 @@ pub trait PolicyStore: Send + Sync {
         async move { Ok(vec![]) }
     }
 
+    /// Exact rename observations for every commit reachable from `from`, including one entry
+    /// per ordered parent edge for merge commits. Legacy stores may return their first-parent
+    /// observations through the default implementation.
+    fn dag_renames_at(
+        &self,
+        s: &RepoSession,
+        from: &str,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<CommitRenames>>> + Send {
+        self.exact_renames_at(s, from, limit)
+    }
+
     /// All files on a branch tip at commit `head` (full paths), visible or hidden.
     fn all_paths_at(
         &self,
