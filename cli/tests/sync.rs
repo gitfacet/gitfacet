@@ -73,9 +73,27 @@ fn no_profile_fails_closed_without_replacing_branch() {
     let bare = root.with_extension("bare");
     fs::create_dir_all(&bare).unwrap();
     run(&bare, &["init", "--bare"]);
-    // Use a local origin URL so this test does not perform network I/O.
+    // Push to a local bare repo to populate refs, then point origin at an HTTPS URL with no stored profile.
+    // Binding::load rejects the missing profile before any network I/O occurs.
     run(&root, &["remote", "add", "origin", bare.to_str().unwrap()]);
     run(&root, &["push", "-u", "origin", "main"]);
+    run(
+        &root,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    run(
+        &root,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://gitfacet.example/org/repo.git",
+        ],
+    );
     let config = root.join("config");
     fs::create_dir_all(&config).unwrap();
     let before = String::from_utf8(
@@ -89,11 +107,16 @@ fn no_profile_fails_closed_without_replacing_branch() {
     )
     .unwrap();
     let out = invoke(&root, &config);
-    assert!(
-        matches!(out.status.code(), Some(2) | Some(6)),
+    assert_eq!(
+        out.status.code(),
+        Some(6),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["status"], "access_unavailable");
+    assert_eq!(json["exit"], 6);
+    assert_eq!(json["action"], "check_access");
     let after = String::from_utf8(
         Command::new("git")
             .arg("-C")
