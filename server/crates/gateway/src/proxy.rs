@@ -139,6 +139,19 @@ pub(crate) enum BranchState {
     Visible(BranchView),
 }
 
+fn checked_periods_for_branch(
+    view: &acl::NativeView,
+    default_branch: bool,
+) -> Result<Option<gitacl_core::FacetPeriods>, ()> {
+    match gitfacet_engine::periods_codec::from_native_view_checked(view, |commit| {
+        Oid::from_hex(commit).ok()
+    }) {
+        Ok(periods) => Ok(Some(periods)),
+        Err(_) if default_branch => Err(()),
+        Err(_) => Ok(None),
+    }
+}
+
 struct CounterGuard(Arc<AtomicUsize>);
 
 impl CounterGuard {
@@ -1971,17 +1984,14 @@ where
         let Some(view) = view else {
             return Ok(BranchState::Empty);
         };
-        let periods =
-            match gitfacet_engine::periods_codec::from_native_view_checked(&view, |commit| {
-                Oid::from_hex(commit).ok()
-            }) {
-                Ok(periods) => periods,
-                Err(_) if default => {
-                    self.readiness.fail("rules unavailable");
-                    return Err(unavailable());
-                }
-                Err(_) => return Ok(BranchState::Hidden),
-            };
+        let periods = match checked_periods_for_branch(&view, default) {
+            Ok(Some(periods)) => periods,
+            Ok(None) => return Ok(BranchState::Hidden),
+            Err(()) => {
+                self.readiness.fail("rules unavailable");
+                return Err(unavailable());
+            }
+        };
         if periods.rules.is_empty() {
             return Ok(BranchState::Empty);
         }
@@ -2707,6 +2717,22 @@ mod tests {
             route(&Method::POST, "/git-upload-pack", None),
             Route::Upload
         );
+    }
+
+    #[test]
+    fn corrupt_non_default_periods_are_hidden_while_default_fails() {
+        let view = acl::NativeView {
+            periods: vec![acl::NativePeriodRule {
+                start_main: Some("not-a-commit".into()),
+                include_dirs: vec![String::new()],
+                include_files: Vec::new(),
+                exclude_paths: Vec::new(),
+                history_no_splice: false,
+            }],
+            bounds: Vec::new(),
+        };
+        assert!(checked_periods_for_branch(&view, false).unwrap().is_none());
+        assert!(checked_periods_for_branch(&view, true).is_err());
     }
 
     #[test]
