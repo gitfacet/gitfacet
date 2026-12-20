@@ -164,7 +164,10 @@ pub async fn ls_remote_heads(
             continue;
         };
         if !gitacl_core::valid_branch(branch) {
-            return Err(EngineError::CorruptMetadata);
+            if branch == default_branch {
+                return Err(EngineError::CorruptMetadata);
+            }
+            continue;
         }
         if result.len() >= opts.max_branches {
             return Err(EngineError::BudgetExceeded);
@@ -365,7 +368,10 @@ async fn http_ls_refs_v0(
                 let branch =
                     std::str::from_utf8(branch).map_err(|_| EngineError::CorruptMetadata)?;
                 if !gitacl_core::valid_branch(branch) {
-                    return Err(EngineError::CorruptMetadata);
+                    if branch == _default_branch {
+                        return Err(EngineError::CorruptMetadata);
+                    }
+                    continue;
                 }
                 Oid::from_hex(std::str::from_utf8(oid).map_err(|_| EngineError::CorruptMetadata)?)
                     .map_err(|_| EngineError::CorruptMetadata)?;
@@ -440,14 +446,15 @@ async fn sync_main_locked(
         return Err(EngineError::Unavailable);
     }
     let mut fetch = TokioCommand::new("git");
-    fetch.arg("--git-dir").arg(repo.path()).args([
-        "fetch",
-        "--prune",
-        "--atomic",
-        "--no-tags",
-        remote,
-        "+refs/heads/*:refs/heads/*",
-    ]);
+    fetch
+        .arg("--git-dir")
+        .arg(repo.path())
+        .args(["fetch", "--atomic", "--no-tags", remote]);
+    for branch_name in remote_heads.keys() {
+        fetch.arg(format!(
+            "+refs/heads/{branch_name}:refs/heads/{branch_name}"
+        ));
+    }
     hardened_async(&mut fetch, opts);
     run_bounded(fetch, opts.timeout).await?;
     let symbolic = crate::git_command()
@@ -517,6 +524,9 @@ fn local_branches(
     for l in String::from_utf8_lossy(&out.stdout).lines() {
         let mut p = l.split_whitespace();
         if let (Some(b), Some(o)) = (p.next(), p.next()) {
+            if !gitacl_core::valid_branch(b) {
+                continue;
+            }
             if r.len() >= max {
                 return Err(EngineError::BudgetExceeded);
             }

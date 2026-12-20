@@ -113,12 +113,11 @@ sc_L12() {
   for u in antoine bob; do
     g "$u" ls-remote "$URL"; expect_rc0 "ls-remote $u"
     lines="$(printf '%s\n' "$OUT" | awk '{print $2}' | sort | tr '\n' ' ')"
-    if [ "$lines" = "HEAD refs/heads/main " ]; then ok; else ko "$u: advertised refs" "$OUT"; fi
-    expect_no_out "$u advertisement" refs/heads/draft
+    if [ "$lines" = "HEAD refs/heads/draft refs/heads/main " ]; then ok; else ko "$u: advertised refs" "$OUT"; fi
     expect_no_out "$u advertisement" refs/tags/v1
   done
   clone bob b
-  gi bob b fetch origin draft; expect_rcfail "fetch draft branch"
+  gi bob b fetch origin draft; expect_rc0 "fetch draft branch"
   gi bob b fetch origin "$draft_oid"; expect_rcfail "fetch draft commit"
   up_git update-ref -d refs/heads/draft; up_git tag -d v1 >/dev/null
   only_main
@@ -407,22 +406,28 @@ sc_M14() {
 # ---------------------------------------------------------------------------
 sc_M15() {
   up_git branch alpha main; up_git branch zeta main; up_git branch secret main
-  up_git branch feat/hidden main; up_git tag v1 main
+  local hidden_blob hidden_alice hidden_users hidden_tree hidden_commit
+  hidden_blob="$(printf 'hidden-only\n' | up_git hash-object -w --stdin | tr -d '\r')"
+  hidden_alice="$(printf '100644 blob %s\tnotes.md\n' "$hidden_blob" | up_git mktree | tr -d '\r')"
+  hidden_users="$(printf '040000 tree %s\talice\n' "$hidden_alice" | up_git mktree | tr -d '\r')"
+  hidden_tree="$(printf '040000 tree %s\tusers\n' "$hidden_users" | up_git mktree | tr -d '\r')"
+  hidden_commit="$(printf 'hidden-only\n' | up_git -c user.name=setup -c user.email=setup@example.test commit-tree "$hidden_tree" -p "$BASE" | tr -d '\r')"
+  up_git update-ref refs/heads/feat/hidden "$hidden_commit"
+  up_git tag v1 main
   local lines alpha_oid secret_oid
   alpha_oid="$(up_git rev-parse refs/heads/alpha | tr -d '\r')"
   secret_oid="$(up_git rev-parse refs/heads/secret | tr -d '\r')"
   g bob ls-remote "$URL"; expect_rc0 "M15 bob advertisement"
   lines="$(printf '%s\n' "$OUT" | awk '{print $2}' | sort | tr '\n' ' ')"
-  if [ "$lines" = "HEAD refs/heads/main " ]; then ok; else ko "M15 main-only advertisement" "$OUT"; fi
-  expect_no_out "M15 no alpha" refs/heads/alpha
-  expect_no_out "M15 no zeta" refs/heads/zeta
-  expect_no_out "M15 no secret" refs/heads/secret
-  expect_no_out "M15 no feat branch" refs/heads/feat/hidden
+  if [ "$lines" = "HEAD refs/heads/alpha refs/heads/main refs/heads/secret refs/heads/zeta " ]; then ok; else ko "M15 visible branch advertisement" "$OUT"; fi
+  expect_no_out "M15 no hidden-only branch" refs/heads/feat/hidden
   expect_no_out "M15 no tag" refs/tags/v1
   clone bob b
-  gi bob b fetch origin alpha; expect_rcfail "M15 fetch alpha refused"
+  gi bob b fetch origin alpha; expect_rc0 "M15 fetch alpha"
+  gi bob b fetch origin zeta; expect_rc0 "M15 fetch zeta"
+  gi bob b fetch origin secret; expect_rc0 "M15 fetch secret"
+  gi bob b fetch origin feat/hidden; expect_rcfail "M15 fetch hidden-only branch refused"
   gi bob b fetch origin "$alpha_oid"; expect_rcfail "M15 fetch alpha commit refused"
-  gi bob b fetch origin secret; expect_rcfail "M15 fetch secret refused"
   gi bob b fetch origin "$secret_oid"; expect_rcfail "M15 fetch secret commit refused"
   up_git update-ref -d refs/heads/alpha; up_git update-ref -d refs/heads/zeta
   up_git update-ref -d refs/heads/secret; up_git update-ref -d refs/heads/feat/hidden
@@ -435,10 +440,16 @@ sc_M16() {
   local lines
   g antoine ls-remote "$URL"; expect_rc0 "M16 admin advertisement"
   lines="$(printf '%s\n' "$OUT" | awk '{print $2}' | sort | tr '\n' ' ')"
-  if [ "$lines" = "HEAD refs/heads/main " ]; then ok; else ko "M16 feature branches hidden" "$OUT"; fi
+  if [ "$lines" = "HEAD refs/heads/feat/alpha refs/heads/feat/zeta refs/heads/main " ]; then ok; else ko "M16 feature branches advertised" "$OUT"; fi
   clone antoine a
-  gi antoine a fetch origin feat/alpha; expect_rcfail "M16 fetch feature branch refused"
-  gi antoine a fetch origin feat/zeta; expect_rcfail "M16 fetch second feature branch refused"
+  gi antoine a fetch origin feat/alpha; expect_rc0 "M16 fetch feature branch"
+  gi antoine a fetch origin feat/zeta; expect_rc0 "M16 fetch second feature branch"
+  local main_tip alpha_tip zeta_tip
+  main_tip="$(git -C "$(D a)" rev-parse refs/remotes/origin/main | tr -d '\r')"
+  alpha_tip="$(git -C "$(D a)" rev-parse refs/remotes/origin/feat/alpha | tr -d '\r')"
+  zeta_tip="$(git -C "$(D a)" rev-parse refs/remotes/origin/feat/zeta | tr -d '\r')"
+  check "M16 shared source facet OID main/alpha" test "$main_tip" = "$alpha_tip"
+  check "M16 shared source facet OID main/zeta" test "$main_tip" = "$zeta_tip"
   up_git update-ref -d refs/heads/feat/alpha; up_git update-ref -d refs/heads/feat/zeta
   only_main
 }
@@ -449,8 +460,8 @@ sc_M17() {
   before="$(up_refs)"
   g bob ls-remote "$URL" refs/heads/alpha refs/heads/zeta refs/tags/v1
   expect_rc0 "M17 explicit non-default refs"
-  expect_no_out "M17 alpha absent" refs/heads/alpha
-  expect_no_out "M17 zeta absent" refs/heads/zeta
+  expect_out "M17 alpha visible" refs/heads/alpha
+  expect_out "M17 zeta visible" refs/heads/zeta
   expect_no_out "M17 tag absent" refs/tags/v1
   refs="$(up_refs)"
   check "M17 upstream refs unchanged" test "$refs" = "$before"

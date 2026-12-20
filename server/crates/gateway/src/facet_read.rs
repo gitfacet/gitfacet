@@ -173,43 +173,38 @@ where
             .get("include_policy_texts")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let head = match self.facet_head(&session, &branch).await {
-            Ok(v) => v,
-            Err(response) => return response,
+        let snapshot = match self.gw.policy.branches(&session).await {
+            Ok(snapshot) => {
+                self.remember_branches(&session, snapshot.clone());
+                snapshot
+            }
+            Err(gitacl_core::RulesError::Unavailable(message))
+                if message.contains("default branch missing") =>
+            {
+                return json_response(
+                    json!({"status":"empty_repo","me":null,"caller_groups":[],"is_repo_admin":false,"facet_commit":null,"entries":[],"policy_files":{},"roles":{},"directory_summary":null}),
+                );
+            }
+            Err(_) => {
+                return text(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "git-acl: access rules unavailable",
+                )
+            }
         };
-        let Some(head) = head else {
+        let Some(policy) = (match self
+            .resolve_main_policy(&session, &identity, &snapshot)
+            .await
+        {
+            Ok(policy) => policy,
+            Err(response) => return response,
+        }) else {
             return json_response(
-                json!({"status":"empty_repo","me":null,"caller_groups":[],"is_repo_admin":false,"facet_commit":null,"entries":[],"policy_files":{},"roles":{},"directory_summary":null}),
+                json!({"status":"unlisted","me":null,"caller_groups":[],"is_repo_admin":false,"facet_commit":null,"entries":[],"policy_files":{},"roles":{},"directory_summary":null}),
             );
         };
-        // Resolve the caller before materializing the facet so an absent directory entry remains
-        // distinguishable from a listed caller whose view is empty.
-        let policy_head = match self.gw.policy.head(&session).await {
-            Ok(value) => value,
-            Err(_) => {
-                return text(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "git-acl: access rules unavailable",
-                )
-            }
-        };
-        let acl = match self.gw.policy.rules_at(&session, &policy_head).await {
-            Ok(v) => v,
-            Err(_) => {
-                return text(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "git-acl: access rules unavailable",
-                )
-            }
-        };
-        let me = match Self::resolve_name(&acl, &identity) {
-            Ok(person) => person,
-            Err(_) => {
-                return json_response(
-                    json!({"status":"unlisted","me":null,"caller_groups":[],"is_repo_admin":false,"facet_commit":null,"entries":[],"policy_files":{},"roles":{},"directory_summary":null}),
-                )
-            }
-        };
+        let acl = policy.acl.clone();
+        let me = policy.person.clone();
         // `resolve_person` can return a pending derived name for onboarding. It is not a listed
         // directory identity and must receive the same empty, non-disclosing facet as an unknown
         // caller.
@@ -218,14 +213,26 @@ where
                 json!({"status":"unlisted","me":null,"caller_groups":[],"is_repo_admin":false,"facet_commit":null,"entries":[],"policy_files":{},"roles":{},"directory_summary":null}),
             );
         }
+        let Some(head) = snapshot.heads.get(&branch) else {
+            return if branch == session.tenant.default_branch() {
+                json_response(
+                    json!({"status":"empty_repo","me":null,"caller_groups":[],"is_repo_admin":false,"facet_commit":null,"entries":[],"policy_files":{},"roles":{},"directory_summary":null}),
+                )
+            } else {
+                not_found()
+            };
+        };
         let state = match self
-            .ensure_facet_view(&session, &identity, &branch, &head)
+            .ensure_facet_view_with_policy(&session, &identity, &branch, head, &policy)
             .await
         {
             Ok(v) => v,
             Err(response) => return response,
         };
         let BranchState::Visible(view) = state else {
+            if branch != session.tenant.default_branch() {
+                return not_found();
+            }
             let empty = matches!(state, BranchState::Empty);
             let caller_groups = if empty {
                 acl.groups
@@ -270,11 +277,9 @@ where
             }
         };
         let mut policy_files = BTreeMap::new();
-        for entry in tree
-            .entries
-            .iter()
-            .filter(|entry| !entry.is_dir && policy_path(&entry.path))
-        {
+        for entry in tree.entries.iter().filter(|entry| {
+            branch == session.tenant.default_branch() && !entry.is_dir && policy_path(&entry.path)
+        }) {
             let Some(blob) = self
                 .gw
                 .facets
@@ -286,12 +291,18 @@ where
                 continue;
             };
             if blob.bytes.len() > MAX_RIGHTS_FILE_BYTES {
+                if branch != session.tenant.default_branch() {
+                    continue;
+                }
                 return text(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "git-acl: rights file too large",
                 );
             }
             let Ok(text_value) = String::from_utf8(blob.bytes) else {
+                if branch != session.tenant.default_branch() {
+                    continue;
+                }
                 return text(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "git-acl: invalid rights file",
@@ -385,47 +396,42 @@ where
         )
     }
 
-    async fn facet_head(
-        &self,
-        session: &RepoSession,
-        branch: &str,
-    ) -> Result<Option<String>, Response<Body>> {
-        match self.gw.policy.branches(session).await {
-            Ok(snapshot) => {
-                self.remember_branches(session, snapshot.clone());
-                Ok(snapshot.default_head(branch).map(str::to_string))
-            }
-            Err(gitacl_core::RulesError::Unavailable(ref msg))
-                if msg.contains("default branch missing") =>
-            {
-                Ok(None)
-            }
-            Err(error) => {
-                if matches!(error, gitacl_core::RulesError::UpstreamDenied(_)) {
-                    self.gw.tenants.upstream_denied(&session.tenant).await;
-                    return Err(crate::proxy::bad_gateway());
-                }
-                Err(text(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "git-acl: access rules unavailable",
-                ))
-            }
-        }
-    }
-
     async fn facet_blob_response(&self, value: Value, many: bool) -> Response<Body> {
         let (session, identity, branch) = match self.facet_session(&value).await {
             Ok(v) => v,
             Err(response) => return response,
         };
-        let Some(head) = (match self.facet_head(&session, &branch).await {
-            Ok(v) => v,
+        let snapshot = match self.gw.policy.branches(&session).await {
+            Ok(snapshot) => {
+                self.remember_branches(&session, snapshot.clone());
+                snapshot
+            }
+            Err(gitacl_core::RulesError::Unavailable(message))
+                if message.contains("default branch missing") =>
+            {
+                return not_found()
+            }
+            Err(_) => {
+                return text(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "git-acl: access rules unavailable",
+                )
+            }
+        };
+        let Some(policy) = (match self
+            .resolve_main_policy(&session, &identity, &snapshot)
+            .await
+        {
+            Ok(policy) => policy,
             Err(response) => return response,
         }) else {
             return not_found();
         };
+        let Some(head) = snapshot.heads.get(&branch) else {
+            return not_found();
+        };
         let state = match self
-            .ensure_facet_view(&session, &identity, &branch, &head)
+            .ensure_facet_view_with_policy(&session, &identity, &branch, head, &policy)
             .await
         {
             Ok(v) => v,

@@ -385,6 +385,18 @@ impl<P: PolicyStore> AclStore<P> {
         self.source.branches_only(s).await.map_err(source_error)
     }
 
+    pub async fn has_common_ancestor(
+        &self,
+        s: &RepoSession,
+        left: &str,
+        right: &str,
+    ) -> Result<bool, RulesError> {
+        self.source
+            .has_common_ancestor(s, left, right)
+            .await
+            .map_err(source_error)
+    }
+
     /// Repository loading lock, waited for at most `loading_wait` (never unbounded).
     async fn lock_loading(
         &self,

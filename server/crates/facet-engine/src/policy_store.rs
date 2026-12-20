@@ -231,11 +231,54 @@ impl NativePolicyStore {
                 .iter()
                 .any(|(branch, head)| local.get(branch) != Some(&head.to_hex()));
         if needs_fetch {
-            crate::sync::sync_main_with_options(&main, &self.remote(s), branch, &self.options(s))
-                .await
-                .map_err(Self::engine_error)?;
+            let report = crate::sync::sync_main_with_options(
+                &main,
+                &self.remote(s),
+                branch,
+                &self.options(s),
+            )
+            .await
+            .map_err(Self::engine_error)?;
+            self.prune_deleted_facets(s, &report.removed_branches)?;
         }
         Ok(main)
+    }
+
+    fn prune_deleted_facets(&self, s: &RepoSession, branches: &[String]) -> Result<()> {
+        if branches.is_empty() {
+            return Ok(());
+        }
+        let Some(shared) = &self.shared_repositories else {
+            return Ok(());
+        };
+        let key = s.cache_key().as_str().to_string();
+        let facets = shared
+            .lock()
+            .expect("repository map poisoned")
+            .get(&key)
+            .map(|(_, facets)| facets.clone());
+        let Some(facets) = facets else {
+            return Ok(());
+        };
+        let output = crate::git_command()
+            .arg("--git-dir")
+            .arg(facets.path())
+            .args(["for-each-ref", "--format=%(refname)", "refs/facets-meta"])
+            .output()?;
+        for reference in String::from_utf8_lossy(&output.stdout).lines() {
+            let Some(hash) = reference
+                .strip_prefix("refs/facets-meta/")
+                .and_then(|value| value.split('/').next())
+                .and_then(|value| gitacl_core::Sha256::from_hex(value).ok())
+            else {
+                continue;
+            };
+            for branch in branches {
+                crate::refs::prune_facet_branch(facets.path(), &hash, branch)
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            }
+        }
+        Ok(())
     }
 
     async fn shared_ensure_synced(&self, s: &RepoSession) -> Result<Arc<MainRepository>> {
@@ -977,6 +1020,20 @@ impl PolicyStore for NativePolicyStore {
                     )
                 })
                 .collect())
+        }
+    }
+    fn has_common_ancestor(
+        &self,
+        s: &RepoSession,
+        left: &str,
+        right: &str,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send {
+        let me = self.clone();
+        let left = left.to_string();
+        let right = right.to_string();
+        async move {
+            let out = me.run(s, &["merge-base", &left, &right])?;
+            Ok(!out.is_empty())
         }
     }
     fn exact_renames_at(

@@ -146,7 +146,7 @@ Prerequisite: before any write, every user must receive only their exact view.
 | **L09** | `[ ]` | `zoe` *(no group, built-in `@all`)* | `git clone` | **OK**: sees `/` and all directories opened by `@all` without being listed in any group file; no restricted directory (`rh/direction/**`, `rh/archives/confidentiel/**`, `users/**`, `juridique/**`). |
 | **L10** | `[ ]` | `claire`, `carole`, `bob` | Inspect `.permissions` after `clone` | Each user sees `.permissions` only for directories where they have at least `read` (`claire` sees `rh/.permissions`, never `rh/direction/.permissions`; `bob` sees `users/bob/.permissions`, never `users/alice/.permissions`). |
 | **L11** | `[~]` | `bob` | `git fetch` and raw `POST /git-upload-pack` for hidden commit, tree, blob and abbreviated blob IDs | **Denied** for every alternate path, 0 hidden objects received. This verifies the native alternates barrier. |
-| **L12** | `[~]` | `antoine`, `bob` | `git ls-remote` while upstream also has a `brouillon` branch and a `v1` tag | Output contains **exactly** `HEAD` (-> `refs/heads/main`) and `refs/heads/main`; `git fetch origin brouillon` fails. |
+| **L12** | `[~]` | `antoine`, `bob` | `git ls-remote` while upstream also has a `draft` branch and a `v1` tag | Output contains `HEAD` (-> `refs/heads/main`), `refs/heads/main`, and visible `refs/heads/draft`; `refs/tags/v1` is absent. `git fetch origin draft` succeeds, while fetching the raw upstream OID fails. |
 | **L13** | `[~]` | `alice` | Request to `.../depot.git:/.git`, `.../depot.git@<sha>.git`, `.../autre.git`, `.../depot.git/info/lfs/objects` | **HTTP `404`** after authentication. |
 | **L14** | `[~]` | `antoine`, `bob` | An invalid `.permissions` exists at upstream HEAD (injected directly upstream), then fixed | While invalid: **HTTP `503`** for everyone (even a repository admin) and `GET /ready` = **`503`**. After fix: automatic recovery without restart. |
 
@@ -197,7 +197,7 @@ Each user clones, deletes a file (`git rm`) or directory, commits, and runs `git
 
 ---
 
-### Block 3 — Intermediate Actions: MODIFY a File (`M01`–`M14`)
+### Block 3 — Intermediate Actions: MODIFY a File (`M01`–`M17`)
 
 Modifying existing files, multi-file commits, all-or-nothing, modifying `.permissions` and `.org/` files.
 
@@ -217,6 +217,10 @@ Modifying existing files, multi-file commits, all-or-nothing, modifying `.permis
 | **M12** | `[ ]` | `alice` | `admin` on `dev/`, but invalid or non-directory-granularity `.permissions` | Modifies `dev/.permissions` with: (a) broken YAML, (b) unknown key `foo: bar`, (c) unsupported `files:` key (directories only), (d) unknown role `owner`, (e) nonexistent group `@fantome`, (f) file > 64 KiB, (g) no `inherit` key, (h) `inherit: false` without any `admin` in the file | **Denied**: `dev/.permissions: format: ...`; (g) `format: inherit is required: write inherit: true or inherit: false`; (h) `format: inherit: false needs at least one admin in this file: repository admins don't see inside` | `HEAD` unchanged; service stays healthy (`/ready` = `200`) |
 | **M13** | `[ ]` | `bob` | Non-admin pushing invalid `.permissions` (reason priority order) | Modifies `rh/.permissions` (or creates `rh/direction/.permissions`) with broken YAML + push | **Denied** with **`unauthorized` only** (not `format`, no leak) | `HEAD` unchanged |
 | **M14** | `[ ]` | `carole` vs `antoine` | Modifying `.org/groups/rh.yaml` and the root `.permissions` | (a) `carole` adds `julien` to `.org/groups/rh.yaml`; (b) `antoine` adds `julien` to `.org/groups/rh.yaml`; (c) `antoine` pushes a root `.permissions` that grants `admin` to nobody | (a) **Denied (`unauthorized`)**; (b) **Accepted**; (c) **Denied**: `.permissions: format: the root .permissions must grant admin to at least one person (the repository admins)` | Only (b) modifies upstream |
+
+| **M15** | `[ ]` | `bob` | Upstream has visible `alpha`, `zeta`, and `secret` branches plus an empty hidden-only branch and a tag | `git ls-remote` advertises the three visible branches and omits the hidden-only branch and tag; fetches of visible branches succeed, the hidden-only branch and raw upstream OIDs are refused | Upstream branch and tag refs remain unchanged |
+| **M16** | `[ ]` | `antoine` | Two feature branches point to the same source commit as `main` | `feat/alpha` and `feat/zeta` are advertised and fetchable. Their filtered facet tips are identical to the `main` tip because the source vertex and main policy snapshot are shared | Upstream feature refs remain unchanged |
+| **M17** | `[ ]` | `bob` | Explicit `ls-remote` request for two branch refs and a tag | `refs/heads/alpha` and `refs/heads/zeta` are returned. `refs/tags/v1` is omitted | Upstream refs remain unchanged |
 
 ---
 

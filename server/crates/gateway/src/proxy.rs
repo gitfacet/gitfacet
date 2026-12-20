@@ -15,7 +15,6 @@ use std::{
     process::Stdio,
 };
 
-use acl::PeriodError;
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Method, Request, Response, StatusCode};
 use base64::Engine;
@@ -132,6 +131,14 @@ pub(crate) struct BranchView {
     pub(crate) person: String,
     pub(crate) filter: String,
     pub(crate) tip: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct MainPolicySnapshot {
+    pub(crate) main_head: String,
+    pub(crate) acl: Arc<acl::Acl>,
+    pub(crate) person: String,
+    pub(crate) periods: Option<gitacl_core::FacetPeriods>,
 }
 
 #[derive(Debug)]
@@ -1886,11 +1893,19 @@ where
             Ok(snapshot) => snapshot,
             Err(response) => return response,
         };
+        let policy = match self.resolve_main_policy(s, identity, &snapshot).await {
+            Ok(Some(policy)) => policy,
+            Ok(None) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
+            Err(response) => return response,
+        };
         let mut views = Vec::new();
         let mut listed = 0usize;
         let default_branch = s.tenant.default_branch();
         for (branch, head) in &snapshot.heads {
-            match self.ensure_facet_view(s, identity, branch, head).await {
+            match self
+                .ensure_facet_view_with_policy(s, identity, branch, head, &policy)
+                .await
+            {
                 Ok(BranchState::Visible(view)) => {
                     listed += 1;
                     views.push(view);
@@ -1956,6 +1971,50 @@ where
             .await
     }
 
+    pub(crate) async fn resolve_main_policy(
+        &self,
+        s: &RepoSession,
+        identity: &AuthenticatedIdentity,
+        snapshot: &BranchSnapshot,
+    ) -> Result<Option<MainPolicySnapshot>, Response<Body>> {
+        let Some(main_head) = snapshot.default_head(s.tenant.default_branch()) else {
+            return Err(upstream_unavailable());
+        };
+        let acl = match self.gw.policy.rules_at(s, main_head).await {
+            Ok(acl) => acl,
+            Err(error) => return Err(self.rules_failure_scoped(s, "-", &error, true).await),
+        };
+        let person = match Self::resolve_name(&acl, identity) {
+            Ok(person) => person,
+            Err(acl::DirectoryError::Unlisted | acl::DirectoryError::NameTaken(_)) => {
+                return Ok(None)
+            }
+        };
+        let native = match self.gw.policy.view_native_at(s, main_head, &person).await {
+            Ok(native) => native,
+            Err(ViewError::Rules(error)) => {
+                return Err(self.rules_failure_scoped(s, &person, &error, true).await)
+            }
+            Err(_) => return Err(unavailable()),
+        };
+        let periods = match native {
+            Some(view) => match checked_periods_for_branch(&view, true) {
+                Ok(periods) => periods,
+                Err(()) => {
+                    self.readiness.fail("rules unavailable");
+                    return Err(unavailable());
+                }
+            },
+            None => None,
+        };
+        Ok(Some(MainPolicySnapshot {
+            main_head: main_head.to_string(),
+            acl,
+            person,
+            periods,
+        }))
+    }
+
     pub(crate) async fn ensure_facet_view(
         &self,
         s: &RepoSession,
@@ -1963,76 +2022,34 @@ where
         branch: &str,
         head: &str,
     ) -> Result<BranchState, Response<Body>> {
-        let default = branch == s.tenant.default_branch();
-        let policy_head = if default {
-            head.to_string()
-        } else {
-            self.gw.policy.head(s).await.map_err(|_| unavailable())?
+        let snapshot = self.current_branches(s).await?;
+        let Some(policy) = self.resolve_main_policy(s, identity, &snapshot).await? else {
+            return Ok(BranchState::Hidden);
         };
-        let acl = match self.gw.policy.rules_at(s, &policy_head).await {
-            Ok(acl) => acl,
-            Err(_e @ RulesError::Invalid { .. }) if !default => {
-                tracing::error!(
-                    error_kind = "rules_unavailable",
-                    "ALERT branch rules unavailable"
-                );
-                return Ok(BranchState::Hidden);
-            }
-            Err(e) => return Err(self.rules_failure_scoped(s, "-", &e, default).await),
-        };
-        let person = match Self::resolve_name(&acl, identity) {
-            Ok(person) => person,
-            Err(acl::DirectoryError::Unlisted | acl::DirectoryError::NameTaken(_)) => {
-                return Ok(BranchState::Hidden)
-            }
-        };
-        let view = match self
-            .gw
-            .policy
-            .view_native_at(s, &policy_head, &person)
+        self.ensure_facet_view_with_policy(s, identity, branch, head, &policy)
             .await
+    }
+
+    pub(crate) async fn ensure_facet_view_with_policy(
+        &self,
+        s: &RepoSession,
+        _identity: &AuthenticatedIdentity,
+        branch: &str,
+        head: &str,
+        policy: &MainPolicySnapshot,
+    ) -> Result<BranchState, Response<Body>> {
+        if branch != s.tenant.default_branch()
+            && !self
+                .gw
+                .policy
+                .has_common_ancestor(s, head, &policy.main_head)
+                .await
+                .map_err(|_| unavailable())?
         {
-            Ok(view) => view,
-            Err(ViewError::Rules(RulesError::Invalid { .. })) if !default => {
-                return Ok(BranchState::Hidden)
-            }
-            Err(ViewError::Period(_)) if !default => return Ok(BranchState::Hidden),
-            Err(ViewError::Rules(error)) => {
-                if matches!(error, RulesError::UpstreamDenied(_)) {
-                    self.gw.tenants.upstream_denied(&s.tenant).await;
-                    return Err(bad_gateway());
-                }
-                if default {
-                    self.readiness.fail("rules unavailable");
-                }
-                return Err(self.rules_failure_scoped(s, &person, &error, default).await);
-            }
-            Err(ViewError::Period(PeriodError::Compile(_))) => {
-                if default {
-                    self.readiness.fail("rules unavailable");
-                }
-                return Err(text(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "git-acl: rules not compilable",
-                ));
-            }
-            Err(ViewError::Period(_)) => {
-                if default {
-                    self.readiness.fail("rules unavailable");
-                }
-                return Err(unavailable());
-            }
-        };
-        let Some(view) = view else {
+            return Ok(BranchState::Hidden);
+        }
+        let Some(periods) = policy.periods.clone() else {
             return Ok(BranchState::Empty);
-        };
-        let periods = match checked_periods_for_branch(&view, default) {
-            Ok(Some(periods)) => periods,
-            Ok(None) => return Ok(BranchState::Hidden),
-            Err(()) => {
-                self.readiness.fail("rules unavailable");
-                return Err(unavailable());
-            }
         };
         if periods.rules.is_empty() {
             return Ok(BranchState::Empty);
@@ -2104,19 +2121,19 @@ where
             return Ok(BranchState::Empty);
         };
         let facet_oid = Oid::from_hex(&tip).map_err(|_| unavailable())?;
-        let tree = self
+        let has_entries = self
             .gw
             .facets
-            .read_tree(&s.cache_key(), facet_oid)
+            .has_root_entries(&s.cache_key(), facet_oid)
             .await
             .map_err(|_| unavailable())?;
-        if !tree.entries.iter().any(|entry| !entry.is_dir) {
+        if !has_entries {
             return Ok(BranchState::Empty);
         }
         Ok(BranchState::Visible(BranchView {
             branch: branch.to_string(),
             head: head.to_string(),
-            person,
+            person: policy.person.clone(),
             filter: key.filter_hash.to_string(),
             tip,
         }))
@@ -2225,47 +2242,30 @@ where
             Ok(value) => value,
             Err(response) => return response,
         };
-        let Some(head) = snapshot.heads.get(s.tenant.default_branch()) else {
-            return text(
-                StatusCode::FORBIDDEN,
-                "git-acl: no access to this repository",
-            );
-        };
         // This route must remain strictly read-only.  Do not call `ensure_facet_view`, whose
         // normal read path is allowed to materialize an out-of-date facet.  A replay check only
         // succeeds when the already-published facet is fresh, otherwise it fails closed.
-        let acl = match self.gw.policy.rules_at(&s, head).await {
-            Ok(value) => value,
-            Err(error) => return self.rules_failure(&s, &identity.person, &error).await,
-        };
-        let person = match Self::resolve_name(&acl, identity) {
-            Ok(person) => person,
-            Err(acl::DirectoryError::Unlisted | acl::DirectoryError::NameTaken(_)) => {
-                return text(
-                    StatusCode::FORBIDDEN,
-                    "git-acl: no access to this repository",
-                )
-            }
-        };
-        let native = match self.gw.policy.view_native_at(&s, head, &person).await {
-            Ok(Some(view)) => view,
-            Ok(None) => {
-                return text(
-                    StatusCode::FORBIDDEN,
-                    "git-acl: no access to this repository",
-                )
-            }
-            Err(_) => return unavailable(),
-        };
-        let periods = gitfacet_engine::periods_codec::from_native_view(&native, |commit| {
-            Oid::from_hex(commit).ok()
-        });
-        if periods.rules.is_empty() {
+        let Some(policy) = (match self.resolve_main_policy(&s, identity, &snapshot).await {
+            Ok(policy) => policy,
+            Err(response) => return response,
+        }) else {
             return text(
                 StatusCode::FORBIDDEN,
                 "git-acl: no access to this repository",
             );
-        }
+        };
+        let Some(periods) = policy
+            .periods
+            .clone()
+            .filter(|periods| !periods.rules.is_empty())
+        else {
+            return text(
+                StatusCode::FORBIDDEN,
+                "git-acl: no access to this repository",
+            );
+        };
+        let acl = policy.acl.clone();
+        let person = policy.person.clone();
         let key = FacetKey {
             repo: s.cache_key(),
             filter_hash: periods.filter_hash,
@@ -2294,10 +2294,10 @@ where
                 continue;
             };
             if input.tip == tip {
-                let Ok(tree) = self.gw.facets.read_tree(&s.cache_key(), tip).await else {
+                let Ok(true) = self.gw.facets.has_root_entries(&s.cache_key(), tip).await else {
                     continue;
                 };
-                if tree.entries.iter().any(|entry| !entry.is_dir) {
+                if let Ok(tree) = self.gw.facets.read_tree(&s.cache_key(), tip).await {
                     matched_tip = Some(tip);
                     matched_tree = Some(tree);
                     break;
@@ -2373,9 +2373,17 @@ where
             Ok(value) => value,
             Err(response) => return response,
         };
+        let policy = match self.resolve_main_policy(&s, identity, &snapshot).await {
+            Ok(Some(policy)) => policy,
+            Ok(None) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
+            Err(response) => return response,
+        };
         let mut branch_views = Vec::with_capacity(snapshot.heads.len());
         for (branch, head) in &snapshot.heads {
-            match self.ensure_facet_view(&s, identity, branch, head).await {
+            match self
+                .ensure_facet_view_with_policy(&s, identity, branch, head, &policy)
+                .await
+            {
                 Ok(BranchState::Visible(view)) => branch_views.push(view),
                 Ok(BranchState::Empty | BranchState::Hidden) => {}
                 Err(response) if branch == s.tenant.default_branch() => return response,
@@ -2411,13 +2419,9 @@ where
                     let Some(arrival) = snapshot.heads.get(&entry.branch) else {
                         continue;
                     };
-                    let Ok(arrival_acl) = self.gw.policy.rules_at(&s, arrival).await else {
-                        continue;
-                    };
-                    let Ok(resolved_person) = Self::resolve_name(&arrival_acl, identity) else {
-                        continue;
-                    };
-                    if entry.person != resolved_person {
+                    // Branch policy-shaped files are ordinary content.  The current main
+                    // snapshot is the sole authority for caller resolution and periods.
+                    if entry.person != policy.person {
                         continue;
                     }
                     if !matches!(
@@ -2429,18 +2433,7 @@ where
                     ) {
                         continue;
                     }
-                    let Ok(Some(native)) = self
-                        .gw
-                        .policy
-                        .view_native_at(&s, &entry.head, &entry.person)
-                        .await
-                    else {
-                        continue;
-                    };
-                    let Ok(periods) = gitfacet_engine::periods_codec::from_native_view_checked(
-                        &native,
-                        |commit| Oid::from_hex(commit).ok(),
-                    ) else {
+                    let Some(periods) = policy.periods.clone() else {
                         continue;
                     };
                     if periods.rules.is_empty() {

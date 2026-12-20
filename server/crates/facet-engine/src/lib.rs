@@ -755,6 +755,19 @@ impl gitacl_core::FacetStore for FacetEngine {
         }
     }
 
+    fn has_root_entries(
+        &self,
+        repo: &gitacl_core::RepoKey,
+        facet_commit: Oid,
+    ) -> impl std::future::Future<Output = Result<bool, EngineError>> + Send {
+        let this = self.clone();
+        let repo = repo.clone();
+        async move {
+            let (_, facets) = this.repositories(&repo).await?;
+            read::has_root_entries(facets.path(), facet_commit)
+        }
+    }
+
     fn read_blob(
         &self,
         repo: &gitacl_core::RepoKey,
