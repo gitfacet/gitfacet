@@ -52,6 +52,22 @@ extern "C" {
     fn libc_geteuid() -> u32;
 }
 
+/// Git heads are passed as full ref names, never interpolated into a URL or query.
+/// Keep synchronization and both Git advertisements aligned with receive-pack.
+pub fn valid_head_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.bytes().any(|b| {
+            b.is_ascii_control()
+                || matches!(b, b' ' | b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        })
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
+}
+
 /// Branch name with no character that could break out of a URL or GraphQL query.
 pub fn valid_branch(b: &str) -> bool {
     !b.is_empty()

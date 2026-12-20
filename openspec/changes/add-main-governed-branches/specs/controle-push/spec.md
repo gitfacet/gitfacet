@@ -9,6 +9,18 @@
 
 ## MODIFIED Requirements
 
+### Requirement: Empty commits and atomic administrative offboarding
+A commit that changes no paths MUST be refused with `Code::EmptyCommit` (`empty-commit`) before any upstream write. On the configured default branch, a repository admin MAY submit one atomic offboarding commit whose changed paths are exclusively under `.org/**` and `**/.permissions`. The ACL update remains all-or-nothing and all format, history, and authorization checks still apply. Refusals MUST sanitize unreadable folder names and paths.
+
+#### Scenario: An administrative commit cannot bypass branch policy
+- **GIVEN** a repository admin removes a directory entry and its permission grants in one commit
+- **WHEN** the admin pushes that commit to a non-default branch
+- **THEN** the gateway returns the fixed policy-path refusal before replay and leaves every ref unchanged
+
+#### Scenario: Empty commit in a branch update
+- **WHEN** a writer submits a linear fast-forward update containing a commit identical to its parent's tree
+- **THEN** the gateway refuses the entire update with `empty-commit` before any upstream write
+
 ### Requirement: Check before write
 The gateway SHALL receive a push in a temporary repository created for that push, snapshot all branch heads and the current `main` policy under the repository write lock, apply every check in this capability to each new commit, and write no upstream ref before all checks pass. The result displayed by `git push` SHALL be decided from the targeted upstream branch write and uncached read-back.
 

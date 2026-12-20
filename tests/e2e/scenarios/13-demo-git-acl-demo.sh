@@ -82,7 +82,7 @@ deny_push() {
 deny_push read-only rh/politique-rh.md HEAD:main
 deny_push outside-view users/alice/notes.md HEAD:main
 deny_push collision rh/confidentiel HEAD:main
-deny_push other-branch users/bob/notes.md HEAD:refs/heads/hack
+deny_push other-branch rh/politique-rh.md HEAD:refs/heads/hack
 
 must "upstream unchanged after all attempts" "$head0" "$(up_git rev-parse main)"
 must "upstream: only main branch" "main" "$(up_git for-each-ref --format='%(refname:short)' refs/heads | tr -d '\r')"

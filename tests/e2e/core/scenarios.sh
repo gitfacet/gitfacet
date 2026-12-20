@@ -9,7 +9,10 @@ NOT_ALLOWED="unauthorized: write not allowed on this path"
 NO_ADMIN="the root .permissions must grant admin to at least one person (the repository admins)"
 NO_INHERIT="inherit is required: write inherit: true or inherit: false"
 NO_LOCAL_ADMIN="inherit: false needs at least one admin in this file: repository admins don't see inside"
-MAIN_ONLY_HINT="only refs/heads/main is accepted; rebase locally onto main and push main (for example, git rebase main && git push origin HEAD:main)"
+BRANCH_HINT="only a single valid refs/heads/<branch> command is accepted"
+DEFAULT_HINT="the default branch only accepts fast-forward updates"
+CREATE_HINT="cannot create branch from the supplied source"
+POLICY_HINT="policy files can only be changed on the default branch"
 
 # Same refusal assertions as refused, while allowing a directly seeded non-default upstream ref
 # to remain until the caller checks its unchanged OID and removes it.
@@ -402,17 +405,21 @@ sc_M14() {
 }
 
 # ---------------------------------------------------------------------------
-# Block M2 — Main-only upload-pack behavior.
+# Block M2 — Caller-scoped upload-pack behavior.
 # ---------------------------------------------------------------------------
-sc_M15() {
-  up_git branch alpha main; up_git branch zeta main; up_git branch secret main
+seed_hidden_branch() {
   local hidden_blob hidden_alice hidden_users hidden_tree hidden_commit
   hidden_blob="$(printf 'hidden-only\n' | up_git hash-object -w --stdin | tr -d '\r')"
   hidden_alice="$(printf '100644 blob %s\tnotes.md\n' "$hidden_blob" | up_git mktree | tr -d '\r')"
   hidden_users="$(printf '040000 tree %s\talice\n' "$hidden_alice" | up_git mktree | tr -d '\r')"
   hidden_tree="$(printf '040000 tree %s\tusers\n' "$hidden_users" | up_git mktree | tr -d '\r')"
   hidden_commit="$(printf 'hidden-only\n' | up_git -c user.name=setup -c user.email=setup@example.test commit-tree "$hidden_tree" -p "$BASE" | tr -d '\r')"
-  up_git update-ref refs/heads/feat/hidden "$hidden_commit"
+  up_git update-ref "refs/heads/$1" "$hidden_commit"
+}
+
+sc_M15() {
+  up_git branch alpha main; up_git branch zeta main; up_git branch secret main
+  seed_hidden_branch feat/hidden
   up_git tag v1 main
   local lines alpha_oid secret_oid
   alpha_oid="$(up_git rev-parse refs/heads/alpha | tr -d '\r')"
@@ -487,33 +494,45 @@ sc_M19() {
 }
 
 # ---------------------------------------------------------------------------
-# Block M3 — Main-only receive-pack branch updates, creation, deletion, and rewrites.
+# Block M3 — Main-governed branch writes.
 # ---------------------------------------------------------------------------
 sc_M20() {
   up_git branch feat/m3-update main
   clone bob b; put b dev/m3-update.md "feature update"; commit b "M20 ordinary update"
+  push bob b origin HEAD:refs/heads/feat/m3-update; expect_rc0 "M20 feature update"
+  local tip; tip="$(up_git rev-parse feat/m3-update)"
+  check "M20 full parent" test "$(up_git rev-parse feat/m3-update^)" = "$BASE"
+  check "M20 feature content" test "$(up_git show feat/m3-update:dev/m3-update.md)" = "feature update"
+  check "M20 hidden file preserved" test "$(up_git rev-parse feat/m3-update:rh/direction)" = "$(up_tree rh/direction)"
+  put b README.md "forbidden"; commit b "M20 unauthorized"
   push bob b origin HEAD:refs/heads/feat/m3-update
-  refused_branch "M20 non-default update" "refs/heads/feat/m3-update: branch: $MAIN_ONLY_HINT" dev/m3-update.md
-  check "M20 existing branch unchanged" test "$(up_git rev-parse refs/heads/feat/m3-update)" = "$BASE"
+  refused_branch "M20 unauthorized" "README.md: unauthorized" grille-salaires
+  check "M20 unchanged after denial" test "$(up_git rev-parse feat/m3-update)" = "$tip"
   up_git update-ref -d refs/heads/feat/m3-update
   only_main
 }
 
 sc_M21() {
   clone bob b; put b dev/m3-create.md "created branch"; commit b "M21 branch creation"
-  push bob b origin HEAD:refs/heads/feat/m3-create
-  refused "M21 non-default creation" "refs/heads/feat/m3-create: branch: $MAIN_ONLY_HINT" dev/m3-create.md
-  if up_git show refs/heads/feat/m3-create >/dev/null 2>&1; then ko "M21 branch was created"; else ok; fi
+  push bob b origin HEAD:refs/heads/feat/m3-create; expect_rc0 "M21 create"
+  check "M21 full parent" test "$(up_git rev-parse feat/m3-create^)" = "$BASE"
+  git -C "$(D b)" checkout -q --orphan orphan
+  commit b "M21 orphan"
+  push bob b origin HEAD:refs/heads/orphan
+  refused_branch "M21 orphan" "refs/heads/orphan: branch: $CREATE_HINT"
+  up_git update-ref -d refs/heads/feat/m3-create
+  only_main
 }
 
 sc_M22() {
   up_git branch feat/m3-delete main
   clone bob b; push bob b origin :refs/heads/main
-  refused_branch "M22 main deletion" "refs/heads/main: branch: $MAIN_ONLY_HINT"
+  refused_branch "M22 main deletion" "refs/heads/main: branch: $DEFAULT_HINT"
+  push bob b origin :refs/heads/feat/m3-delete
+  refused_branch "M22 empty range" "refs/heads/feat/m3-delete: unauthorized"
   clone antoine a; push antoine a origin :refs/heads/feat/m3-delete
-  refused_branch "M22 non-default deletion" "refs/heads/feat/m3-delete: branch: $MAIN_ONLY_HINT"
-  check "M22 non-default branch unchanged" test "$(up_git rev-parse refs/heads/feat/m3-delete)" = "$BASE"
-  up_git update-ref -d refs/heads/feat/m3-delete
+  expect_rc0 "M22 admin deletion"
+  check "M22 main unchanged" test "$(up_head)" = "$BASE"
   only_main
 }
 
@@ -540,27 +559,36 @@ sc_M24() {
 sc_M25() {
   clone bob b; put b dev/m3-multi.md "multi"; commit b "M25 multi-ref"
   push bob b origin HEAD:refs/heads/feat/m3-one HEAD:refs/heads/feat/m3-two
-  refused "M25 multi-ref push" "refs/heads/feat/m3-one: branch: $MAIN_ONLY_HINT" dev/m3-multi.md
+  refused "M25 multi-ref push" "refs/heads/feat/m3-one: branch: $BRANCH_HINT" dev/m3-multi.md
   if up_git show refs/heads/feat/m3-one >/dev/null 2>&1; then ko "M25 first ref was created"; else ok; fi
   if up_git show refs/heads/feat/m3-two >/dev/null 2>&1; then ko "M25 second ref was created"; else ok; fi
 }
 
 sc_M26() {
   up_git branch feat/m3-admin main
-  clone antoine a; put a dev/m3-admin.md "admin"; commit a "M26 admin update"
-  push antoine a origin HEAD:refs/heads/feat/m3-admin
-  refused_branch "M26 admin non-default update" "refs/heads/feat/m3-admin: branch: $MAIN_ONLY_HINT" dev/m3-admin.md
-  check "M26 admin branch unchanged" test "$(up_git rev-parse refs/heads/feat/m3-admin)" = "$BASE"
+  clone antoine a
+  local path
+  for path in dev/.permissions .org/groups/dev.yaml; do
+    fresh a
+    printf '# side edit\n' >>"$(D a)/$path"; commit a "M26 policy edit"
+    push antoine a origin HEAD:refs/heads/feat/m3-admin
+    refused_branch "M26 admin policy" "refs/heads/feat/m3-admin: branch: $POLICY_HINT" "$path"
+    check "M26 unchanged" test "$(up_git rev-parse feat/m3-admin)" = "$BASE"
+  done
   up_git update-ref -d refs/heads/feat/m3-admin
   only_main
 }
 
 sc_M27() {
-  up_git branch feat/m3-delete-admin main
-  clone antoine a; push antoine a origin :refs/heads/feat/m3-delete-admin
-  refused_branch "M27 admin non-default deletion" "refs/heads/feat/m3-delete-admin: branch: $MAIN_ONLY_HINT"
-  check "M27 admin branch unchanged" test "$(up_git rev-parse refs/heads/feat/m3-delete-admin)" = "$BASE"
-  up_git update-ref -d refs/heads/feat/m3-delete-admin
+  clone bob b; put b dev/m27.md "own"; commit b "M27 writer"
+  push bob b origin HEAD:refs/heads/own; expect_rc0 "M27 create"
+  push bob b origin :refs/heads/own; expect_rc0 "M27 writer delete"
+  clone claire c; put c rh/m27.md "other"; commit c "M27 other"
+  push claire c origin HEAD:refs/heads/other; expect_rc0 "M27 other create"
+  push bob b origin :refs/heads/other
+  refused_branch "M27 missing scope" "refs/heads/other: unauthorized" rh/m27.md
+  check "M27 other retained" up_git cat-file -e other:rh/m27.md
+  up_git update-ref -d refs/heads/other
   only_main
 }
 
@@ -568,28 +596,38 @@ sc_M28() {
   clone bob b; put b dev/m3-tag.md "tag"; commit b "M28 tag"
   git -C "$(D b)" tag v-m3
   push bob b origin refs/tags/v-m3
-  refused "M28 tag push" "refs/tags/v-m3: branch: $MAIN_ONLY_HINT" dev/m3-tag.md
+  refused "M28 tag push" "refs/tags/v-m3: branch: $BRANCH_HINT" dev/m3-tag.md
   if up_git show refs/tags/v-m3 >/dev/null 2>&1; then ko "M28 tag was created"; else ok; fi
 }
 
 sc_M29() {
-  up_git branch feat/m3-hidden main
-  local before; before="$(up_refs)"
+  seed_hidden_branch feat/m3-hidden
+  local before; before="$(up_git rev-parse feat/m3-hidden)"
   clone bob b; put b dev/m3-hidden.md "hidden"; commit b "M29 hidden branch"
   push bob b origin HEAD:refs/heads/feat/m3-hidden
-  refused_branch "M29 hidden branch creation" "refs/heads/feat/m3-hidden: branch: $MAIN_ONLY_HINT" dev/m3-hidden.md
-  check "M29 refs unchanged" test "$(up_refs)" = "$before"
+  refused_branch "M29 hidden collision" "refs/heads/feat/m3-hidden: branch: $CREATE_HINT" "$before" users/alice hidden-only setup
+  check "M29 branch unchanged" test "$(up_git rev-parse feat/m3-hidden)" = "$before"
   up_git update-ref -d refs/heads/feat/m3-hidden
   only_main
 }
 
 sc_M30() {
-  up_git branch feat/m3-last main
-  clone bob b; put b dev/m3-last.md "last"; commit b "M30 last branch"
-  push bob b origin HEAD:refs/heads/feat/m3-last
-  refused_branch "M30 final non-default push" "refs/heads/feat/m3-last: branch: $MAIN_ONLY_HINT" dev/m3-last.md
-  check "M30 final branch unchanged" test "$(up_git rev-parse refs/heads/feat/m3-last)" = "$BASE"
-  up_git update-ref -d refs/heads/feat/m3-last
+  clone bob b; put b dev/m30.md "first"; commit b "M30 initial"
+  push bob b origin HEAD:refs/heads/topic; expect_rc0 "M30 create"
+  put b dev/m30.md "replacement"
+  git -C "$(D b)" commit -qam "M30 rewrite" --amend
+  push bob b --force-with-lease origin HEAD:refs/heads/topic; expect_rc0 "M30 safe rewrite"
+  check "M30 rewritten parent" test "$(up_git rev-parse topic^)" = "$BASE"
+  check "M30 replacement" test "$(up_git show topic:dev/m30.md)" = replacement
+  clone carole c; gi carole c checkout -q topic; expect_rc0 "M30 checkout"
+  put c rh/direction/m30.md "M30-PRIVATE-CONTENT"; commit c "M30-PRIVATE-MESSAGE"
+  push carole c origin HEAD:refs/heads/topic; expect_rc0 "M30 hidden update"
+  local tip; tip="$(up_git rev-parse topic)"
+  git -C "$(D b)" commit -q --amend -m "M30 mixed rewrite"
+  push bob b --force-with-lease origin HEAD:refs/heads/topic
+  refused_branch "M30 mixed rewrite" "refs/heads/topic: fast-forward: run git pull --rebase and push again" "$tip" rh/direction M30-PRIVATE-CONTENT M30-PRIVATE-MESSAGE
+  check "M30 mixed branch retained" test "$(up_git rev-parse topic)" = "$tip"
+  up_git update-ref -d refs/heads/topic
   only_main
 }
 
@@ -719,9 +757,9 @@ sc_X07() {
   clone alice a; put a dev/test.md "test"; commit a X07
   git -C "$(D a)" tag v1
   push alice a origin v1
-  expect_rcfail "X07 (a)"; expect_out "X07 (a)" "denied: refs/tags/v1: branch: $MAIN_ONLY_HINT"
+  expect_rcfail "X07 (a)"; expect_out "X07 (a)" "denied: refs/tags/v1: branch: $BRANCH_HINT"
   clone bob b; push bob b origin :refs/heads/main
-  expect_rcfail "X07 (b)"; expect_out "X07 (b)" "denied: refs/heads/main: branch: $MAIN_ONLY_HINT"
+  expect_rcfail "X07 (b)"; expect_out "X07 (b)" "denied: refs/heads/main: branch: $DEFAULT_HINT"
   check "HEAD unchanged" test "$(up_head)" = "$BASE"
   check "refs unchanged" test "$(up_refs)" = "$refs_before"
 }

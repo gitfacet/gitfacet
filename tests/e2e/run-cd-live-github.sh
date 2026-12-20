@@ -392,11 +392,11 @@ case_l2b() {
   assert_refused "$rc" && assert_github_main "$SEED_SHA"
 }
 
-assert_main_only_hint() {
+assert_branch_hint() {
   local rc="$1" label="$2"
   assert_refused "$rc" || return 1
-  if ! grep -Fq 'only refs/heads/main is accepted' <<<"$GW_OUT"; then
-    fail "$label missing main-only hint: $(tail -n 3 <<<"$GW_OUT" | tr '\n' ' ')"
+  if ! grep -Fq 'only a single valid refs/heads/<branch> command is accepted' <<<"$GW_OUT"; then
+    fail "$label missing branch hint: $(tail -n 3 <<<"$GW_OUT" | tr '\n' ' ')"
     return 1
   fi
 }
@@ -409,7 +409,7 @@ case_l2c() {
   commit_all "$alice_clone" alice "L2c: non-default branch attempt" || return 1
 
   gw_git alice -C "$alice_clone" push origin HEAD:refs/tags/cd-live-tag || rc=$?
-  assert_main_only_hint "$rc" "L2c alice tag refusal" || return 1
+  assert_branch_hint "$rc" "L2c alice tag refusal" || return 1
   if [ -n "$(gh_git ls-remote "$(gh_url)" refs/tags/cd-live-tag | awk '{print $1}')" ]; then
     fail "tag cd-live-tag created on GitHub"
     return 1
@@ -418,30 +418,17 @@ case_l2c() {
   fresh_clone bob l2c-bob || return 1
   rc=0
   gw_git bob -C "$CLONE" push origin HEAD:refs/heads/bob-branch || rc=$?
-  assert_main_only_hint "$rc" "L2c bob branch refusal" || return 1
+  assert_refused "$rc" || return 1
   if [ -n "$(gh_head bob-branch)" ]; then
     fail "branch bob-branch created on GitHub"
     return 1
   fi
 
-  rc=0
-  gw_git alice -C "$alice_clone" push origin HEAD:refs/heads/autre || rc=$?
-  assert_main_only_hint "$rc" "L2c alice non-default branch refusal" || return 1
-  if [ -n "$(gh_head autre)" ]; then
-    fail "branch autre created on GitHub by alice"
-    return 1
-  fi
-
+  gw_git alice -C "$alice_clone" push origin HEAD:refs/heads/autre || return 1
+  [ -n "$(gh_head autre)" ] || { fail "feature branch missing"; return 1; }
   fresh_clone etienne l2c-admin || return 1
-  printf 'admin branch\n' >>"$CLONE/dev/notes.md"
-  commit_all "$CLONE" etienne "L2c: admin non-default branch attempt" || return 1
-  rc=0
-  gw_git etienne -C "$CLONE" push origin HEAD:refs/heads/autre || rc=$?
-  assert_main_only_hint "$rc" "L2c etienne non-default branch refusal" || return 1
-  if [ -n "$(gh_head autre)" ]; then
-    fail "branch autre created on GitHub by etienne"
-    return 1
-  fi
+  gw_git etienne -C "$CLONE" push origin :refs/heads/autre || return 1
+  [ -z "$(gh_head autre)" ] || { fail "admin deletion failed"; return 1; }
 
   assert_github_main "$SEED_SHA"
 }
@@ -634,7 +621,7 @@ run_case "L1b alice cannot fetch hidden objects" case_l1b
 run_case "L1c bob same view, etienne sees everything" case_l1c
 run_case "L2a write in direction/ denied" case_l2a
 run_case "L2b bob without write permission denied" case_l2b
-run_case "L2c tag and non-default branch creation denied (main only)" case_l2c
+run_case "L2c tag and empty creation refused, checked branch creation and admin deletion accepted" case_l2c
 run_case "L2d permissions file edit denied" case_l2d
 run_case "L2e branch deletion and force push denied" case_l2e
 run_case "L3 three commits accepted, hidden directories intact" case_l3

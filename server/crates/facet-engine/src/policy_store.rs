@@ -417,9 +417,9 @@ impl NativePolicyStore {
         )?;
         let mut heads = BTreeMap::new();
         for line in String::from_utf8(out)?.lines() {
-            let mut fields = line.split_whitespace();
+            let mut fields = line.split_ascii_whitespace();
             if let (Some(branch), Some(head)) = (fields.next(), fields.next()) {
-                if gitacl_core::valid_branch(branch) && Self::valid_oid(head) {
+                if gitacl_core::fsutil::valid_head_name(branch) && Self::valid_oid(head) {
                     heads.insert(branch.to_string(), head.to_string());
                 }
             }
@@ -445,7 +445,7 @@ impl NativePolicyStore {
         v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit())
     }
 }
-fn commits_share_ancestor(
+pub(crate) fn commits_share_ancestor(
     repo: &gix::Repository,
     left: gix::ObjectId,
     right: gix::ObjectId,
@@ -969,9 +969,9 @@ impl PolicyStore for NativePolicyStore {
             )?;
             let mut heads = std::collections::BTreeMap::new();
             for l in String::from_utf8(out)?.lines() {
-                let mut p = l.split_whitespace();
+                let mut p = l.split_ascii_whitespace();
                 if let (Some(b), Some(o)) = (p.next(), p.next()) {
-                    if gitacl_core::valid_branch(b) && Self::valid_oid(o) {
+                    if gitacl_core::fsutil::valid_head_name(b) && Self::valid_oid(o) {
                         heads.insert(b.to_string(), o.to_string());
                     }
                 }

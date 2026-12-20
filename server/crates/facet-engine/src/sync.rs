@@ -157,13 +157,13 @@ pub async fn ls_remote_heads(
     };
     let mut result = BTreeMap::new();
     for line in String::from_utf8_lossy(&output).lines() {
-        let mut p = line.split_whitespace();
+        let mut p = line.split_ascii_whitespace();
         let Some(oid) = p.next() else { continue };
         let Some(reference) = p.next() else { continue };
         let Some(branch) = reference.strip_prefix("refs/heads/") else {
             continue;
         };
-        if !gitacl_core::valid_branch(branch) {
+        if !gitacl_core::fsutil::valid_head_name(branch) {
             if branch == default_branch {
                 return Err(EngineError::CorruptMetadata);
             }
@@ -258,7 +258,7 @@ fn parse_ls_refs_v2(bytes: &[u8]) -> Option<Vec<u8>> {
         pos += len - 4;
         let line = raw_line.split(|b| *b == 0).next().unwrap_or(raw_line);
         let text = String::from_utf8_lossy(line);
-        let mut parts = text.split_whitespace();
+        let mut parts = text.split_ascii_whitespace();
         if let (Some(oid), Some(reference)) = (parts.next(), parts.next()) {
             if let Some(branch) = reference.strip_prefix("refs/heads/") {
                 heads.extend_from_slice(format!("{oid} refs/heads/{branch}\n").as_bytes());
@@ -367,7 +367,7 @@ async fn http_ls_refs_v0(
             if let Some(branch) = reference.strip_prefix(b"refs/heads/") {
                 let branch =
                     std::str::from_utf8(branch).map_err(|_| EngineError::CorruptMetadata)?;
-                if !gitacl_core::valid_branch(branch) {
+                if !gitacl_core::fsutil::valid_head_name(branch) {
                     if branch == _default_branch {
                         return Err(EngineError::CorruptMetadata);
                     }
@@ -522,9 +522,9 @@ fn local_branches(
         .map_err(|_| EngineError::Internal)?;
     let mut r = BTreeMap::new();
     for l in String::from_utf8_lossy(&out.stdout).lines() {
-        let mut p = l.split_whitespace();
+        let mut p = l.split_ascii_whitespace();
         if let (Some(b), Some(o)) = (p.next(), p.next()) {
-            if !gitacl_core::valid_branch(b) {
+            if !gitacl_core::fsutil::valid_head_name(b) {
                 continue;
             }
             if r.len() >= max {

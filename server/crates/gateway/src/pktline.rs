@@ -8,7 +8,7 @@
 
 use std::io::Read;
 
-use gitacl_core::valid_branch;
+use gitacl_core::fsutil::valid_head_name;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pkt<'a> {
@@ -119,10 +119,19 @@ pub fn build_upload_advertisement(
         .filter(|cap| !cap.starts_with("symref=") && !UNSAFE_CAPS.contains(cap))
         .collect::<Vec<_>>()
         .join(" ");
+    branch_advertisement("git-upload-pack", default_branch, &filtered_caps, visible)
+}
+
+fn branch_advertisement(
+    service: &str,
+    default_branch: &str,
+    filtered_caps: &str,
+    visible: &[(&str, Option<&str>)],
+) -> Vec<u8> {
     let refs: Vec<(&str, &str)> = visible
         .iter()
         .filter(|(branch, tip)| {
-            valid_branch(branch) && tip.as_ref().is_some_and(|tip| is_hex40(tip))
+            valid_head_name(branch) && tip.as_ref().is_some_and(|tip| is_hex40(tip))
         })
         .map(|(branch, tip)| (*branch, tip.expect("tip checked above")))
         .collect();
@@ -132,7 +141,7 @@ pub fn build_upload_advertisement(
         .map(|(_, tip)| *tip);
     let refs_empty = refs.is_empty();
     let mut out = Vec::new();
-    push_data(&mut out, b"# service=git-upload-pack\n");
+    push_data(&mut out, format!("# service={service}\n").as_bytes());
     push_flush(&mut out);
     if let Some(tip) = default_tip {
         push_data(
@@ -356,7 +365,7 @@ pub fn build_receive_advertisement(branch: &str, tip: Option<&str>) -> Vec<u8> {
     out
 }
 
-/// Receive advertisement restricted to the configured default branch.
+/// Receive advertisement for a repository whose default branch is main.
 pub fn build_receive_advertisement_for_branches(branches: &[(&str, Option<&str>)]) -> Vec<u8> {
     build_receive_advertisement_for_branches_with_default("main", branches)
 }
@@ -367,36 +376,7 @@ pub fn build_receive_advertisement_for_branches_with_default(
     default_branch: &str,
     branches: &[(&str, Option<&str>)],
 ) -> Vec<u8> {
-    let visible: Vec<(&str, &str)> = branches
-        .iter()
-        .filter(|(branch, tip)| {
-            *branch == default_branch
-                && valid_branch(branch)
-                && tip.as_ref().is_some_and(|tip| is_hex40(tip))
-        })
-        .map(|(branch, tip)| (*branch, tip.expect("tip checked above")))
-        .collect();
-    let mut out = Vec::new();
-    push_data(&mut out, b"# service=git-receive-pack\n");
-    push_flush(&mut out);
-    if let Some((_, tip)) = visible.first() {
-        push_data(
-            &mut out,
-            format!("{tip} HEAD\0{RECEIVE_CAPS} symref=HEAD:refs/heads/{default_branch}\n")
-                .as_bytes(),
-        );
-        push_data(
-            &mut out,
-            format!("{tip} refs/heads/{default_branch}\n").as_bytes(),
-        );
-    } else {
-        push_data(
-            &mut out,
-            format!("{ZERO_ID} capabilities^{{}}\0{RECEIVE_CAPS}\n").as_bytes(),
-        );
-    }
-    push_flush(&mut out);
-    out
+    branch_advertisement("git-receive-pack", default_branch, RECEIVE_CAPS, branches)
 }
 
 /// A reference update command: `<old> <new> <ref>`.
@@ -737,17 +717,20 @@ mod tests {
         let receive =
             build_receive_advertisement_for_branches(&[("zeta", Some(b)), ("main", Some(a))]);
         let receive_refs = refs_of(&receive);
-        assert_eq!(receive_refs.len(), 3);
+        assert_eq!(receive_refs.len(), 4);
         assert!(receive_refs[1].contains("HEAD\0"));
-        assert!(receive_refs[2].contains("refs/heads/main\n"));
+        assert_eq!(receive_refs[2], format!("{b} refs/heads/zeta\n"));
+        assert_eq!(receive_refs[3], format!("{a} refs/heads/main\n"));
 
         let hidden_default = build_receive_advertisement_for_branches_with_default(
             "main",
             &[("alpha", Some(a)), ("zeta", Some(b))],
         );
         let hidden_default_refs = refs_of(&hidden_default);
-        assert_eq!(hidden_default_refs.len(), 2);
-        assert!(hidden_default_refs[1].contains("capabilities^{}"));
+        assert_eq!(hidden_default_refs.len(), 3);
+        assert!(hidden_default_refs[1].contains("refs/heads/alpha\0report-status"));
+        assert!(!hidden_default_refs[1].contains("symref"));
+        assert_eq!(hidden_default_refs[2], format!("{b} refs/heads/zeta\n"));
     }
 
     #[test]

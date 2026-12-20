@@ -369,7 +369,7 @@ case_g2b() {
 case_g2c() {
   local rc=0
   fresh_clone alice g2c || return 1
-  printf 'unauthorized branch\n' >>"$CLONE/dev/notes.md"
+  printf 'unauthorized branch\n' >>"$CLONE/README.md"
   commit_all "$CLONE" alice "G2c: unauthorized branch" || return 1
   facet_run alice -C "$CLONE" push origin HEAD:refs/heads/unauthorized || rc=$?
   assert_refused "$rc" || return 1

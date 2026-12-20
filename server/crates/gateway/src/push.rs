@@ -1,38 +1,18 @@
 //! Push handling: full validation by the gateway, local replay, then one conditional upstream
 //! write.
 //!
-//! `GET info/refs?service=git-receive-pack` advertises only the served branch at the
-//! identity's view commit SHA for commit H (without push options). `POST git-receive-pack`:
+//! Both Git advertisements use the same visible tips. Receive-pack checks a single head
+//! command under the repository write lock, against the fresh default-branch policy. The
+//! incoming pack can borrow only caller-visible history. A separate private repository
+//! checks the upstream range for rewrites and deletes and replays authorized changes onto
+//! the full source tree. Every operation uses one exact lease (empty for creation).
 //!
-//! 1. size check, command parsing; refuse push options, any ref other than the served branch,
-//!    and branch deletion (`branch`);
-//! 2. read H, rules at H, identity's view at H, all upstream paths at H, and permission files
-//!    at H;
-//! 3. temporary bare repo (`state_dir/pushes/`, mode 0700, removed on completion);
-//! 4. materialize the caller's view at H (base V);
-//! 5. client's old SHA == V, otherwise `fast-forward`;
-//! 6. unpack received packfile (`git index-pack`);
-//! 7. new commit descends from V (`fast-forward`), single parent per commit (`merge`);
-//! 8. per-commit changes, oldest to newest, checked by `acl::push_policy::check_push`
-//!    (all-or-nothing);
-//! 9. write: each commit is replayed onto H's full tree (same author, dates, and message;
-//!    first parent H) in a repository borrowing only the temporary push objects and the local
-//!    reference objects. The replay repository pushes once, directly to the upstream URL, with
-//!    `--force-with-lease=refs/heads/<branch>:<H>` and no retry or force override.
-//! 10. after any write attempt (succeeded, failed, or interrupted), read the upstream tip G
-//!     back, uncached, with retries, 10 s in all (#83). G is the written commit C or descends
-//!     from it (bounded ancestry check in the replay repo) → accepted; a view of C that differs
-//!     from the client's commit only adds a warning. The write failed and G is past H without
-//!     C, or G is H (read twice) with an explicit upstream answer — the upstream's own status
-//!     line for the branch ([`upstream_refusal`]) → `upstream` (never upstream's raw message),
-//!     with an explanation chosen by
-//!     `acl::push_policy::classify_upstream_failure` (#23) from that status line only:
-//!     conflict, service-token permissions, upstream rule, or unknown cause. Anything
-//!     else (G unreadable or not related within the bounds, a failed write without answer, C
-//!     missing after a write reported ok) → failed status with the fixed line "push outcome
-//!     unknown", never a refusal.
+//! After each attempt, uncached read-back has ten seconds to confirm the new tip, a
+//! bounded descendant, or absence for deletion. Positive evidence wins over the command
+//! status. A stale lease gets fetch-first. Uncertain writes get push-outcome-unknown.
+//! Only fixed messages reach the caller, including a warning if the projected tip differs.
 //!
-//! Keepalive (#85, like Git's `receive.keepAlive`): steps 2 to 10 run after the body is fully
+//! Keepalive (#85, like Git's `receive.keepAlive`): validation and publication run after the body is fully
 //! read. With side-band negotiated and `GITACL_PUSH_KEEPALIVE_SECS` > 0, they run in their own
 //! task (holding the push permit); if they last longer than the interval, the response starts
 //! (HTTP 200) with the empty side-band packet [`KEEPALIVE`], repeated at each interval, then the
@@ -51,8 +31,9 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use acl::push_policy::{
-    check_push, classify_upstream_failure, needs_text, render_refusals, Change, Code, Entry,
-    PushCommit, PushContext, Refusal, UpstreamFailure, MAX_RIGHTS_FILE_BYTES, MODE_GITLINK,
+    check_branch_push, check_push, classify_upstream_failure, needs_text, render_refusals, Change,
+    Code, Entry, PushCommit, PushContext, Refusal, UpstreamFailure, MAX_RIGHTS_FILE_BYTES,
+    MODE_GITLINK,
 };
 use anyhow::{bail, Context, Result};
 use axum::body::Body;
@@ -61,7 +42,7 @@ use gitacl_core::gitcmd::{self, Input};
 use gitacl_core::{
     is_commit_id, private_dir, AclStore, AuthenticatedIdentity, FacetKey, FacetStore,
     FanoutRequest, FanoutTarget, IdentityProvider, Oid, PolicyStore, ProjectRequest,
-    ProjectionMode, RepoSession, RulesError, Secret, TenantContext, TenantResolver,
+    ProjectionMode, RepoSession, Secret, TenantContext, TenantResolver,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -117,19 +98,6 @@ where
     P: PolicyStore + 'static,
     F: FacetStore + 'static,
 {
-    fn resolve_branch_person(acl: &acl::Acl, identity: &AuthenticatedIdentity) -> Option<String> {
-        let claimed = acl::Claimed {
-            issuer: identity.issuer.as_deref(),
-            subject: &identity.external_subject,
-            email: identity.email.as_deref(),
-            derived: &identity.person,
-            machine: identity.machine,
-        };
-        acl.resolve_person(claimed)
-            .ok()
-            .map(|person| person.name().to_string())
-    }
-
     /// `GET info/refs?service=git-receive-pack`.
     pub(crate) async fn receive_advertise(
         &self,
@@ -145,45 +113,16 @@ where
             Ok(None) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
             Err(response) => return response,
         };
-        let mut refs: Vec<(String, Option<String>)> = Vec::new();
-        let mut listed = 0usize;
-        let default_branch = s.tenant.default_branch();
-        if let Some(head) = snapshot.heads.get(default_branch) {
-            let branch = default_branch.to_string();
-            let acl = match self.gw.policy.rules_at(s, head).await {
-                Ok(acl) => acl,
-                Err(e) => return self.rules_failure(s, &identity.person, &e).await,
-            };
-            if Self::resolve_branch_person(&acl, identity).is_some() {
-                listed += 1;
-                let tip = match self
-                    .ensure_facet_view_with_policy(s, identity, &branch, head, &policy)
-                    .await
-                {
-                    Ok(crate::proxy::BranchState::Visible(view)) => Some(view.tip),
-                    Ok(crate::proxy::BranchState::Empty | crate::proxy::BranchState::Hidden) => {
-                        None
-                    }
-                    Err(r) => return r,
-                };
-                if let Some(tip) = tip {
-                    refs.push((branch, Some(tip)));
-                }
-            }
-        }
-        if refs.is_empty() {
-            return if listed == 0 {
-                text(StatusCode::FORBIDDEN, ACCESS_DENIED)
-            } else {
-                text(
-                    StatusCode::FORBIDDEN,
-                    "git-acl: no access to this repository",
-                )
-            };
-        }
-        let refs: Vec<(&str, Option<&str>)> = refs
+        let views = match self
+            .visible_branch_views(s, identity, &snapshot, &policy)
+            .await
+        {
+            Ok(views) => views,
+            Err(response) => return response,
+        };
+        let refs: Vec<_> = views
             .iter()
-            .map(|(branch, tip)| (branch.as_str(), tip.as_deref()))
+            .map(|view| (view.branch.as_str(), Some(view.tip.as_str())))
             .collect();
         tracing::info!(user_id = %log_id(&identity.person), branches = refs.len(), rest = %"info/refs", "push: advertise");
         no_store(
@@ -229,26 +168,11 @@ where
         post: bool,
     ) -> Result<Option<(PushPermit, String)>, Response<Body>> {
         let repo = tenant.cache_key();
-        // Admission can reject from memory only when every known branch has cached rules and
-        // every cached branch rejects the identity. An uncached head keeps the full check open.
+        // Only the default directory can reject a caller at admission.
         if let Some((snapshot, _)) = self.last_branches.lock().unwrap().get(&repo) {
-            let mut all_cached = true;
-            let mut any_allowed = false;
-            let mut first_denial = None;
-            for head in snapshot.heads.values() {
-                match self.gw.policy.cached_rules(&repo, head) {
-                    Some(Ok(acl)) => match Self::name_in(&acl, identity) {
-                        Ok(_) => any_allowed = true,
-                        Err(response) => {
-                            first_denial.get_or_insert(response);
-                        }
-                    },
-                    _ => all_cached = false,
-                }
-            }
-            if all_cached && !any_allowed {
-                if let Some(response) = first_denial {
-                    return Err(response);
+            if let Some(head) = snapshot.default_head(tenant.default_branch()) {
+                if let Some(Ok(acl)) = self.gw.policy.cached_rules(&repo, head) {
+                    Self::name_in(&acl, identity)?;
                 }
             }
         }
@@ -456,56 +380,38 @@ where
         let outcome = Outcome {
             sideband: request.has_cap("side-band-64k"),
             report: request.has_cap("report-status"),
-            refs: request.commands.iter().map(|c| c.name.clone()).collect(),
-        };
-        if pack.len > app.gw.cfg.max_push_bytes {
-            let refs: Vec<Refusal> = request
+            refs: request
                 .commands
                 .iter()
-                .map(|c| Refusal::new(c.name.clone(), Code::PushTooLarge))
-                .collect();
-            return outcome.respond(&refs);
-        }
-
-        // 1. Commands. Namespace and cardinality are checked before any pack is indexed or
+                .map(|c| {
+                    if c.name.chars().any(char::is_control) {
+                        branch_ref.clone()
+                    } else {
+                        c.name.clone()
+                    }
+                })
+                .collect(),
+        };
+        // Namespace and cardinality are checked before any pack is indexed or
         // upstream state is consulted. The branch name itself is already client supplied, while
         // no hidden OID, path, or rule detail is used in these refusals.
-        let mut refusals = Vec::new();
-        if request.push_options {
-            refusals.push(Refusal::with(
-                branch_ref.clone(),
-                Code::Branch,
-                "push options are not accepted",
-            ));
-        }
-        if request.commands.len() != 1 {
-            refusals.push(Refusal::with(
-                request
-                    .commands
-                    .first()
-                    .map(|c| c.name.clone())
-                    .unwrap_or(branch_ref.clone()),
-                Code::Branch,
-                main_only_hint(s.tenant.default_branch()),
-            ));
-        }
-        for c in &request.commands {
-            if command_branch(&c.name).is_none() {
-                refusals.push(invalid_branch_ref(&c.name, s.tenant.default_branch()));
-            }
-        }
-        if !refusals.is_empty() {
-            tracing::info!(
-                user_id = %log_id(user),
-                refusal_count = refusals.len(),
-                "push refused"
-            );
-            return outcome.respond(&refusals);
-        }
         let command = request.commands[0].clone();
+        if request.push_options
+            || request.commands.len() != 1
+            || command_branch(&command.name).is_none()
+        {
+            return outcome.respond(&[Refusal::new(&outcome.refs[0], Code::Branch)]);
+        }
+        if pack.len > app.gw.cfg.max_push_bytes {
+            return outcome.respond(&[Refusal::new(&command.name, Code::PushTooLarge)]);
+        }
         let shallow_oids = request.shallow_oids;
-        if !is_main_only_update(&command, s.tenant.default_branch()) {
-            return outcome.respond(&[main_only_refusal(&command.name, s.tenant.default_branch())]);
+        if command.name == branch_ref && (command.is_delete() || command.old == ZERO_ID) {
+            return outcome.respond(&[Refusal::with(
+                &command.name,
+                Code::Branch,
+                "the default branch only accepts fast-forward updates",
+            )]);
         }
         // Count only a push whose body and command have passed the cheap checks above. The
         // admission check was deliberately non-recording, so a saturated permit or malformed
@@ -639,13 +545,7 @@ where
         }
     }
 
-    /// Whether `user` may write somewhere, from the default branch rules (loaded if not yet
-    /// cached) plus any cached rules of other known branches in `last_branches`.
-    ///
-    /// On a multi-branch repository, if the default branch is read-only for `user` and another
-    /// known branch is not yet cached in memory, this fails open (`Ok(true)`) only for the
-    /// pre-body `NO_WRITE_BODY_CAP` sizing check (design §2.1 / §6.6); authoritative branch-local
-    /// authorization still runs in `run_push` once the target branch is parsed.
+    /// Pre-body sizing only. Authorization is repeated on a fresh snapshot under the lock.
     async fn may_write_somewhere(
         &self,
         s: &RepoSession,
@@ -666,26 +566,14 @@ where
             .or_else(|| self.known_head(s))
         {
             Some(head) => head,
-            None => {
-                let head = self.current_head(s).await?;
-                head
-            }
+            None => self.current_head(s).await?,
         };
         let default_acl = match self.gw.policy.rules_at(s, &default_head).await {
             Ok(acl) => acl,
             Err(e) => return Err(self.rules_failure(s, &identity.person, &e).await),
         };
-        let default_person = Self::resolve_branch_person(&default_acl, identity);
-        if default_person
-            .as_deref()
-            .is_some_and(|person| default_acl.may_write_somewhere(person))
-        {
-            return Ok(true);
-        }
-        let Some(_snapshot) = snapshot else {
-            return Ok(true);
-        };
-        Ok(false)
+        Ok(Self::resolve_name(&default_acl, identity)
+            .is_ok_and(|person| default_acl.may_write_somewhere(&person)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -735,8 +623,7 @@ where
         };
 
         let check_started = Instant::now();
-        // 2. Base commit H_B, rules, view, upstream paths, permission files. The branch
-        // snapshot is read under the same repository lock as the eventual write, so unrelated
+        // The branch snapshot is read under the same repository lock as the eventual write, so unrelated
         // branches do not share a false lease.
         let target_branch = command_branch(&cmd.name).context("validated branch command")?;
         let snapshot = match app.gw.policy.branches_locked(s).await {
@@ -758,344 +645,257 @@ where
             Ok(None) => return refuse(Code::Unauthorized),
             Err(response) => return Ok(Verdict::Http(response)),
         };
-        let head = match snapshot.heads.get(target_branch) {
-            Some(head) => head.clone(),
-            None if cmd.old == ZERO_ID && !cmd.is_delete() => {
-                if !shallow_oids.is_empty() {
-                    return refuse(Code::FastForward);
-                }
-                return app
-                    .run_branch_creation(
-                        s,
-                        user,
-                        identity,
-                        cmd,
-                        work,
-                        pack,
-                        snapshot,
-                        policy.clone(),
-                    )
-                    .await;
-            }
-            None => {
-                // An update or deletion of an absent branch has the same generic refusal as an
-                // unauthorized healthy branch. The branch name is the only client-known value.
-                return Ok(Verdict::Refused(vec![Refusal::new(
-                    branch_ref.clone(),
-                    Code::Unauthorized,
-                )]));
-            }
-        };
-        if cmd.is_delete() {
-            if !shallow_oids.is_empty() {
-                return refuse(Code::FastForward);
-            }
-            return app
-                .run_branch_deletion(s, user, identity, cmd, head, snapshot, policy.clone())
-                .await;
+        let default = s.tenant.default_branch();
+        let is_main = target_branch == default;
+        let creating = cmd.old == ZERO_ID && !cmd.is_delete();
+        let branch_user = &policy.person;
+        let acl = &policy.acl;
+        if !is_main && !acl.may_write_somewhere(branch_user) {
+            return refuse(Code::Unauthorized);
         }
-        let acl = match app.gw.policy.rules_at(s, &head).await {
-            Ok(a) => a,
-            Err(e) => {
-                return Ok(Verdict::Http(
-                    app.rules_failure_scoped(
-                        s,
-                        user,
-                        &e,
-                        target_branch == s.tenant.default_branch(),
-                    )
-                    .await,
-                ))
+        if creating {
+            if let Some(denied) = app.limit_branch_creation(s, identity, &cmd.name) {
+                return Ok(denied);
             }
-        };
-        let branch_user = match Self::resolve_branch_person(&acl, identity) {
-            Some(person) => person,
-            None => return refuse(Code::Unauthorized),
-        };
-        let full_view = match app.gw.policy.view_native_at(s, &head, &branch_user).await {
-            Ok(Some(view)) => view.is_full_view(),
-            Ok(None) => return refuse(Code::Unauthorized),
-            Err(_) => return Ok(Verdict::Http(unavailable())),
-        };
-        let upstream_paths = match app.gw.policy.all_paths_at(s, &head).await {
-            Ok(p) => p,
-            Err(e) => {
-                return Ok(Verdict::Http(
-                    app.rules_failure_scoped(
-                        s,
-                        user,
-                        &e,
-                        target_branch == s.tenant.default_branch(),
-                    )
-                    .await,
-                ))
-            }
-        };
-        let base_rights = match app.gw.policy.rights_files_at(s, &head).await {
-            Ok(f) => f,
-            Err(e) => {
-                return Ok(Verdict::Http(
-                    app.rules_failure_scoped(
-                        s,
-                        user,
-                        &e,
-                        target_branch == s.tenant.default_branch(),
-                    )
-                    .await,
-                ))
-            }
-        };
-        // Publish the checked head into `last_head` only for the default branch after its base
-        // rules have loaded; non-default branch tips must never replace the default-branch cache
-        // read by `App::person`, `/status`, and `/ready`.
-        if target_branch == s.tenant.default_branch() {
-            app.last_head
-                .lock()
-                .unwrap()
-                .insert(s.cache_key(), (head.clone(), Instant::now()));
         }
-
-        // 4. Identity's view at H.
-        let base = match app
-            .ensure_facet_view_with_policy(s, identity, target_branch, &head, &policy)
+        let views = match app
+            .visible_branch_views(s, identity, &snapshot, &policy)
             .await
         {
-            Ok(crate::proxy::BranchState::Visible(view)) => Some(view.tip),
-            Ok(crate::proxy::BranchState::Empty | crate::proxy::BranchState::Hidden) => None,
-            Err(r) => return Ok(Verdict::Http(r)),
+            Ok(views) => views,
+            Err(response) => return Ok(Verdict::Http(response)),
         };
-        if !shallow_oids.is_empty() && base.is_none() {
-            return refuse(Code::FastForward);
-        }
-        if let Some(v) = &base {
-            let facets = app
-                .gw
-                .facets
-                .facets_repo_path(&s.cache_key())
-                .await
-                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-            let _guard = app
-                .gw
-                .facets
-                .acquire_reader_guard(&s.cache_key())
-                .await
-                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-            work.import_facet_commit(&facets, v).await?;
-            work.run(&["update-ref", "refs/heads/base", v]).await?;
-            let got = work.run(&["rev-parse", "refs/heads/base"]).await?;
-            if got.trim() != v {
-                bail!("fetched view {} differs from advertisement {v}", got.trim());
-            }
-        }
-
-        // 5. Old SHA == view at H.
-        let expected_old = base.clone().unwrap_or_else(|| ZERO_ID.to_string());
-        if cmd.old != expected_old {
-            return refuse(Code::FastForward);
-        }
-
-        // 6. Received packfile: valid objects (`--strict`), bounded size, and everything
-        // referenced by the new commit must be present (SEC-03).
-        let bad_pack = || {
-            Ok(Verdict::Refused(vec![Refusal::with(
-                branch_ref.clone(),
-                Code::Format,
-                BAD_PACK,
-            )]))
-        };
-        if pack.len > 0 {
-            if let Err(_e) = work.index_pack(pack, app.gw.cfg.max_push_bytes).await {
-                tracing::info!(user_id = %log_id(user), error_kind = "pack_rejected", "pack rejected");
-                return bad_pack();
-            }
-        }
-        if work.object_type(&cmd.new).await.as_deref() != Some("commit") {
-            return refuse(Code::FastForward);
-        }
-        if !work.is_complete(&cmd.new, base.as_deref()).await? {
-            tracing::info!(user_id = %log_id(user), error_kind = "pack_missing_objects", "pack rejected: missing objects");
-            return bad_pack();
-        }
-
-        // 7. Ancestry and linear history. Rewrites are restricted to branch-local
-        // repository admins on non-default branches and are replayed onto the nearest upstream
-        // anchor, never onto the current branch tip H_B.
-        let mut replay_base = base.clone();
-        let rewrite = match base.as_deref() {
-            Some(v) => !work.is_ancestor(v, &cmd.new).await?,
-            None => false,
-        };
-        if rewrite {
-            if !shallow_oids.is_empty()
-                || target_branch == s.tenant.default_branch()
-                || !acl.is_admin(&branch_user)
-            {
+        let main = views.iter().find(|view| view.branch == default);
+        let current = views.iter().find(|view| view.branch == target_branch);
+        let head = if creating {
+            ZERO_ID.to_string()
+        } else {
+            let Some(view) = current else {
+                return refuse(Code::Unauthorized);
+            };
+            if cmd.old != view.tip {
                 return refuse(Code::FastForward);
             }
-            // A rewrite is replayed onto upstream commits, which only a view of the whole tree
-            // shares: since ADR-019 a repository admin may not see folders that don't inherit.
-            // `filter` is this person's view at H, read above: a history cutoff or a hidden path
-            // makes it anything but `:/`, and a failure to compute it was already answered there.
-            if !full_view {
+            view.head.clone()
+        };
+        let facets_path = app
+            .gw
+            .facets
+            .facets_repo_path(&s.cache_key())
+            .await
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        // Never install this alternate in the incoming pack repository (SEC-03).
+        let replay = Work::new(&app.gw.cfg.state_dir, upstream_secret(s)).await?;
+        replay.borrow_objects_from_path(&facets_path.join("objects"))?;
+        if cmd.is_delete() {
+            if !shallow_oids.is_empty() || pack.len != 0 || is_main {
+                return refuse(Code::Branch);
+            }
+            if !acl.is_admin(branch_user)
+                && !replay
+                    .can_remove_range(&policy, &head, None)
+                    .await
+                    .unwrap_or(false)
+            {
+                return refuse(Code::Unauthorized);
+            }
+        }
+        let mut rewrite = false;
+        let mut replay_parent = head.clone();
+        let mut pushed = Vec::new();
+        if !cmd.is_delete() {
+            // Import the union once. Git may omit objects reachable from any advertised tip
+            // when sending a thin pack, including a rewrite rebased onto a new main.
+            let tips = views
+                .iter()
+                .map(|v| v.tip.as_str())
+                .collect::<std::collections::BTreeSet<_>>();
+            work.import_facet_commits(&facets_path, &tips).await?;
+            let invalid_range = || {
+                if creating {
+                    create_refusal(&cmd.name)
+                } else {
+                    Verdict::Refused(vec![Refusal::new(&cmd.name, Code::FastForward)])
+                }
+            };
+            if (pack.len > 0
+                && work
+                    .index_pack(pack, app.gw.cfg.max_push_bytes)
+                    .await
+                    .is_err())
+                || work.object_type(&cmd.new).await.as_deref() != Some("commit")
+                || !work
+                    .is_complete(&cmd.new, (!creating).then_some(cmd.old.as_str()))
+                    .await?
+            {
+                if !is_main {
+                    return Ok(invalid_range());
+                }
                 return Ok(Verdict::Refused(vec![Refusal::with(
-                    branch_ref.clone(),
-                    Code::FastForward,
-                    REWRITE_NEEDS_FULL_VIEW,
+                    &cmd.name,
+                    Code::Format,
+                    BAD_PACK,
                 )]));
             }
-            let path = app
-                .gw
-                .facets
-                .facets_repo_path(&s.cache_key())
-                .await
-                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-            work.borrow_objects_from_path(&path.join("objects"))?;
-            let upstream_heads: Vec<&str> = snapshot.heads.values().map(String::as_str).collect();
-            let mut anchor = None;
-            for upstream in &upstream_heads {
-                if work.is_ancestor(&cmd.new, upstream).await? {
-                    anchor = Some(cmd.new.clone());
-                    break;
-                }
+            rewrite = !creating && !work.is_ancestor(&cmd.old, &cmd.new).await?;
+            if rewrite && (is_main || !shallow_oids.is_empty()) {
+                return refuse(Code::FastForward);
             }
-            if anchor.is_none() {
-                let mut args = vec![
-                    "rev-list",
-                    "--reverse",
-                    "--topo-order",
-                    "--parents",
-                    cmd.new.as_str(),
-                    "--not",
-                ];
-                args.extend(upstream_heads.iter().copied());
-                let listing = work.run(&args).await?;
-                let mut lines = listing.lines();
-                let Some(first) = lines.next() else {
-                    return Ok(Verdict::Refused(vec![Refusal::with(
-                        branch_ref.clone(),
-                        Code::Branch,
-                        "orphan history without a common ancestor is not accepted",
-                    )]));
-                };
-                let mut fields = first.split_whitespace();
-                let _id = fields.next().context("empty rewrite history")?;
-                let parents: Vec<_> = fields.collect();
-                if parents.is_empty() {
-                    return Ok(Verdict::Refused(vec![Refusal::with(
-                        branch_ref.clone(),
-                        Code::Branch,
-                        "orphan history without a common ancestor is not accepted",
-                    )]));
-                }
-                if parents.len() > 1 {
+            let mut list = vec![
+                "rev-list",
+                "--reverse",
+                "--topo-order",
+                "--parents",
+                &cmd.new,
+                "--not",
+            ];
+            if creating || rewrite {
+                list.extend(tips.iter().copied());
+            } else {
+                list.push(&cmd.old);
+            }
+            let listing = work.run(&list).await?;
+            let mut commits = Vec::new();
+            for line in listing.lines() {
+                let mut ids = line.split_whitespace();
+                let id = ids.next().context("missing commit")?;
+                let parent = ids.next();
+                if parent.is_none() || ids.next().is_some() {
+                    if creating || rewrite {
+                        return Ok(invalid_range());
+                    }
                     return refuse(Code::Merge);
                 }
-                for line in lines {
-                    let mut fields = line.split_whitespace();
-                    let _id = fields.next().context("empty rewrite history")?;
-                    if fields.count() != 1 {
-                        return refuse(Code::Merge);
-                    }
+                commits.push((id.to_string(), parent.map(str::to_owned)));
+            }
+            let Some(base) = commits.first().and_then(|(_, parent)| parent.as_deref()) else {
+                return Ok(invalid_range());
+            };
+            if !validate_linear_chain(base, &cmd.new, &commits, shallow_oids) {
+                return Ok(invalid_range());
+            }
+            if creating {
+                let mut sources = views.iter().filter(|v| v.tip == base);
+                let Some(source) = sources.next() else {
+                    return Ok(invalid_range());
+                };
+                // Aliases of the same upstream vertex are safe. Distinct private trees
+                // collapsed to the same visible tip cannot be disambiguated by the client.
+                if sources.any(|other| other.head != source.head) {
+                    return Ok(invalid_range());
                 }
-                let parent = parents[0];
-                let mut has_upstream_ancestor = false;
-                for upstream in &upstream_heads {
-                    if work.is_ancestor(parent, upstream).await? {
-                        has_upstream_ancestor = true;
-                        break;
-                    }
+                replay_parent = source.head.clone();
+            } else if rewrite {
+                let Some(main) = main else {
+                    return refuse(Code::FastForward);
+                };
+                if !replay
+                    .can_remove_range(&policy, &head, Some((&main.tip, &cmd.old)))
+                    .await
+                    .unwrap_or(false)
+                    || !work.is_ancestor(base, &main.tip).await.unwrap_or(false)
+                {
+                    return refuse(Code::FastForward);
                 }
-                if !has_upstream_ancestor {
+                replay_parent = if base == main.tip {
+                    // Include invisible advances at the current main tip.
+                    policy.main_head.clone()
+                } else {
+                    let Some(periods) = &policy.periods else {
+                        return refuse(Code::FastForward);
+                    };
+                    let key = FacetKey {
+                        repo: s.cache_key(),
+                        filter_hash: periods.filter_hash,
+                    };
+                    let Ok(Some(mapped)) = app
+                        .gw
+                        .facets
+                        .read_f2m(&key, Oid::from_hex(base).map_err(anyhow::Error::msg)?)
+                        .await
+                    else {
+                        return refuse(Code::FastForward);
+                    };
+                    let mapped = mapped.to_string();
+                    if !replay
+                        .is_ancestor(&mapped, &policy.main_head)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        return refuse(Code::FastForward);
+                    }
+                    mapped
+                };
+            } else if base != cmd.old {
+                return refuse(Code::FastForward);
+            }
+
+            for (id, parent) in &commits {
+                pushed.push(PushCommit {
+                    id: id.clone(),
+                    changes: work.changes(parent.as_deref(), id).await?,
+                });
+            }
+            let paths = match app.gw.policy.all_paths_at(s, &replay_parent).await {
+                Ok(paths) => paths,
+                Err(e) => {
+                    return Ok(Verdict::Http(
+                        app.rules_failure_scoped(s, user, &e, is_main).await,
+                    ))
+                }
+            };
+            let rights = match app.gw.policy.rights_files_at(s, &policy.main_head).await {
+                Ok(files) => files,
+                Err(e) => return Ok(Verdict::Http(app.rules_failure(s, user, &e).await)),
+            };
+            let ctx = PushContext {
+                user: branch_user,
+                base: acl,
+                base_rights: &rights,
+                upstream_paths: &paths,
+                max_file_bytes: app.gw.cfg.max_file_bytes,
+            };
+            let refusals = if is_main {
+                check_push(&ctx, &pushed)
+            } else {
+                let main_paths = if policy.main_head == replay_parent {
+                    &paths
+                } else {
+                    &match app.gw.policy.all_paths_at(s, &policy.main_head).await {
+                        Ok(paths) => paths,
+                        Err(e) => return Ok(Verdict::Http(app.rules_failure(s, user, &e).await)),
+                    }
+                };
+                let names = work
+                    .run(&["ls-tree", "-r", "-z", "--name-only", base])
+                    .await?;
+                let visible = names.split_terminator('\0').collect();
+                check_branch_push(&ctx, &pushed, &cmd.name, main_paths, &visible)
+            };
+            if !refusals.is_empty() {
+                if rewrite && !refusals.iter().any(|r| r.code == Code::Branch) {
+                    return refuse(Code::FastForward);
+                }
+                return Ok(Verdict::Refused(refusals));
+            }
+            // These two create-only signals are available only after validating the exact
+            // source and authorizing every proposed commit under the lock.
+            if creating {
+                if snapshot.heads.contains_key(target_branch) {
+                    return Ok(create_refusal(&cmd.name));
+                }
+                if snapshot.heads.len() >= max_branches {
                     return Ok(Verdict::Refused(vec![Refusal::with(
-                        branch_ref.clone(),
+                        &cmd.name,
                         Code::Branch,
-                        "orphan history without a common ancestor is not accepted",
+                        "branch limit reached",
                     )]));
                 }
-                anchor = Some(parent.to_string());
-            }
-            let anchor = anchor.expect("rewrite anchor checked above");
-            replay_base = Some(anchor.clone());
-            if anchor == cmd.new {
-                let anchor_acl = match app.gw.policy.rules_at(s, &anchor).await {
-                    Ok(acl) => acl,
-                    Err(_) => return refuse(Code::Branch),
-                };
-                if anchor_acl.admins.is_empty() {
-                    return refuse(Code::Unauthorized);
-                }
-            }
-        }
-        let mut list = vec![
-            "rev-list",
-            "--reverse",
-            "--topo-order",
-            "--parents",
-            cmd.new.as_str(),
-        ];
-        let not_base;
-        if let Some(v) = &replay_base {
-            not_base = format!("^{v}");
-            list.push(&not_base);
-        }
-        let listing = work.run(&list).await?;
-        let mut commits: Vec<(String, Option<String>)> = Vec::new();
-        let mut ungrounded_root = false;
-        for (i, line) in listing.lines().enumerate() {
-            let mut ids = line.split(' ');
-            let id = ids.next().context("empty rev-list")?.to_string();
-            let parents: Vec<&str> = ids.collect();
-            match parents.len() {
-                1 => commits.push((id, Some(parents[0].to_string()))),
-                0 if replay_base.is_none() && i == 0 => commits.push((id, None)),
-                0 => ungrounded_root = true,
-                _ => return refuse(Code::Merge),
-            }
-        }
-        if ungrounded_root {
-            return refuse(if !shallow_oids.is_empty() {
-                Code::FastForward
-            } else {
-                Code::Merge
-            });
-        }
-        if commits.is_empty() && !rewrite {
-            // Nothing new: client already advertises the view.
-            return refuse(Code::FastForward);
-        }
-        if !shallow_oids.is_empty() {
-            let Some(base_oid) = base.as_deref() else {
-                return refuse(Code::FastForward);
-            };
-            if rewrite || !validate_shallow_linear_chain(base_oid, &cmd.new, &commits, shallow_oids)
-            {
-                return refuse(Code::FastForward);
             }
         }
 
-        // 8. Changes, all-or-nothing validation.
-        let mut pushed = Vec::with_capacity(commits.len());
-        for (id, parent) in &commits {
-            pushed.push(PushCommit {
-                id: id.clone(),
-                changes: work.changes(parent.as_deref(), id).await?,
-            });
-        }
-        let ctx = PushContext {
-            user: &branch_user,
-            base: &acl,
-            base_rights: &base_rights,
-            upstream_paths: &upstream_paths,
-            max_file_bytes: app.gw.cfg.max_file_bytes,
-        };
-        let refusals = check_push(&ctx, &pushed);
-        if !refusals.is_empty() {
-            return Ok(Verdict::Refused(refusals));
-        }
-
-        // 9. Replay onto H in a second repo (SEC-03): unfiltered H never enters the first.
-        // Guardrail: every replayed object exists in the first repo (identity's view + pushed
-        // objects, complete per step 6).
+        // Replay onto the full source in a second repo (SEC-03).
+        // Every replayed object must exist in the caller's view or in the incoming pack.
         let replayed: Vec<&str> = pushed
             .iter()
             .flat_map(|c| &c.changes)
@@ -1107,60 +907,38 @@ where
             bail!("replayed object missing from push repo: nothing written");
         }
         let check_ms = check_started.elapsed().as_millis() as u64;
-        let mut replay = Work::new(&app.gw.cfg.state_dir, upstream_secret(s)).await?;
         replay.borrow_objects_of(&work)?;
-        let facets_path = app
-            .gw
-            .facets
-            .facets_repo_path(&s.cache_key())
-            .await
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        replay.set_reader_guard(
-            app.gw
-                .facets
-                .acquire_reader_guard(&s.cache_key())
-                .await
-                .map_err(|e| anyhow::anyhow!(e.to_string()))?,
-        );
-        replay.borrow_objects_from_path(&facets_path.join("objects"))?;
         // Keep the first repo alive: the second borrows its objects.
         let _first = work;
         let work = replay;
-        // The replay repository borrows the checked base from the local reference repository.
-        // It never contacts upstream. Managed mode resolves the real upstream URL from
-        // `ReferenceGitService`; composed/reference-backed mode uses the policy source's real
-        // upstream URL so upstream writes remain direct CAS writes in both topologies.
+        // Both managed and reference-backed sessions write directly to the real upstream.
         let direct_upstream = app.gw.policy.upstream_url(s);
         let direct_write = direct_upstream.is_some();
         let write_upstream = git_url(direct_upstream.as_deref().unwrap_or(&s.repo_url()));
-        work.run(&["update-ref", "refs/heads/upstream", &head])
-            .await
-            .context("installing checked base")?;
         let replay_started = Instant::now();
-        let replay_parent = if rewrite {
-            replay_base.as_deref().unwrap_or(&head)
+        let tip = if cmd.is_delete() {
+            ZERO_ID.to_string()
         } else {
-            &head
+            telemetry::timed(
+                Phase::PushReplay,
+                work.replay_on(&replay_parent, &pushed),
+                |r| {
+                    if r.is_ok() {
+                        PhaseOutcome::Ok
+                    } else {
+                        PhaseOutcome::Error
+                    }
+                },
+            )
+            .await?
         };
-        let tip = telemetry::timed(
-            Phase::PushReplay,
-            work.replay_on(replay_parent, &pushed),
-            |r| {
-                if r.is_ok() {
-                    PhaseOutcome::Ok
-                } else {
-                    PhaseOutcome::Error
-                }
-            },
-        )
-        .await?;
         let replay_ms = replay_started.elapsed().as_millis() as u64;
-        let target = format!("{tip}:refs/heads/{target_branch}");
+        let target = format!("{}:{}", if cmd.is_delete() { "" } else { &tip }, cmd.name);
         // Condition Git's ref update on `refs/heads/<branch> == H` (catching both prior rollbacks
         // and advances before sending any packfile). Still confirm via read-back below: `(stale
         // info)` settles conflicts cleanly, while a positive read-back (`Tip`/`Descendant`) still
         // accepts if the exact same commit landed concurrently.
-        let lease_arg = force_with_lease(target_branch, &head);
+        let lease_arg = force_with_lease(target_branch, if creating { "" } else { &head });
         // Full output kept for the decision (#83) and debug logs, never sent to the client. A
         // failed or interrupted call (timeout, upstream gone) is a write attempt too: the upstream
         // may have applied it. `--porcelain`: one machine-readable status line per ref.
@@ -1208,7 +986,7 @@ where
             tracing::warn!(user_id = %log_id(user), answered = write.refusal.is_some(), "write rejected by upstream: {}", upstream_summary(&write.stderr));
         }
 
-        // 10. The upstream decides (#83): read its tip back, whatever the write call returned.
+        // The upstream decides (#83): read its tip back, whatever the write call returned.
         let read = || async {
             let snapshot = app
                 .gw
@@ -1224,6 +1002,7 @@ where
         };
         let sync_cause = if write.ok { "push" } else { "refusal" };
         let fetch_refspec = format!("+refs/heads/{target_branch}:refs/heads/after");
+        let rejected = write.lease_conflict || write.refusal.is_some();
         let relate = |g: String| {
             let (work, policy, head, tip, write_upstream, fetch_refspec) = (
                 &work,
@@ -1234,7 +1013,16 @@ where
                 fetch_refspec.as_str(),
             );
             async move {
-                relate_read_back_tip_mode(
+                if cmd.is_delete() || g == ZERO_ID {
+                    // A different live head cannot confirm deletion. Concurrent recreation
+                    // or removal after an apparently successful write remains uncertain.
+                    return Ok(if rejected {
+                        Observed::Moved
+                    } else {
+                        Observed::Unknown
+                    });
+                }
+                let observed = relate_read_back_tip_mode(
                     work,
                     policy,
                     s,
@@ -1245,10 +1033,16 @@ where
                     direct_write,
                     fetch_refspec,
                     sync_cause,
-                    rewrite,
-                    target_branch == s.tenant.default_branch(),
+                    rewrite || creating,
+                    is_main,
                 )
-                .await
+                .await?;
+                // A different lineage alone cannot rule out a successful feature
+                // write followed by another ref change.
+                if !is_main && !rejected && observed == Observed::Moved {
+                    return Ok(Observed::Unknown);
+                }
+                Ok(observed)
             }
         };
         let read_back_started = Instant::now();
@@ -1288,19 +1082,51 @@ where
                 if done.seen == Observed::Descendant {
                     tracing::info!(user_id = %log_id(user), "replayed commit already below a newer upstream tip");
                 }
-                if done.after.is_some() {
-                    match app.gw.policy.branches(s).await {
-                        Ok(snapshot) => app.remember_branches(s, snapshot),
-                        Err(_) => {
+                let refreshed = match app.gw.policy.branches_locked(s).await {
+                    Ok(snapshot) => {
+                        app.remember_branches(s, snapshot.clone());
+                        Some(snapshot)
+                    }
+                    Err(_) => {
+                        if is_main {
                             app.mark_rules_unavailable();
-                            tracing::warn!(
-                                error_kind = "rules_unavailable",
-                                "reference repository synchronization unavailable after accepted push"
-                            );
+                        }
+                        tracing::warn!(
+                            error_kind = "sync_unavailable",
+                            "post-write synchronization unavailable"
+                        );
+                        None
+                    }
+                };
+                if !is_main {
+                    // Synchronization atomically replaces upstream refs and prunes deleted
+                    // facets. Never publish branch-local policy or move main's watermark.
+                    let mut note = None;
+                    if let Some(snapshot) = refreshed {
+                        if !cmd.is_delete() && snapshot.heads.get(target_branch) == Some(&tip) {
+                            if let Ok(Some(fresh)) =
+                                app.resolve_main_policy(s, identity, &snapshot).await
+                            {
+                                note = app
+                                    .view_check(
+                                        s,
+                                        identity,
+                                        branch_user,
+                                        &tip,
+                                        &cmd.new,
+                                        target_branch,
+                                        fresh.main_head != policy.main_head,
+                                        &fresh,
+                                    )
+                                    .await;
+                            }
                         }
                     }
-                } else {
-                    app.mark_rules_unavailable();
+                    return Ok(Verdict::Accepted {
+                        head,
+                        new: cmd.new.clone(),
+                        note,
+                    });
                 }
                 // Synchronize and publish while the push lock is still held. Readers must never
                 // observe a new upstream head with an old policy snapshot. Fan-out is deferred
@@ -1339,7 +1165,7 @@ where
                             }
                         }
                         if let Ok(Some(native)) =
-                            app.gw.policy.view_native_at(s, after, &branch_user).await
+                            app.gw.policy.view_native_at(s, after, branch_user).await
                         {
                             if let Ok(periods) =
                                 gitfacet_engine::periods_codec::from_native_view_checked(
@@ -1507,7 +1333,7 @@ where
                     .view_check(
                         s,
                         identity,
-                        &branch_user,
+                        branch_user,
                         &tip,
                         &cmd.new,
                         target_branch,
@@ -1523,286 +1349,29 @@ where
             }
             PushOutcome::Unknown => Ok(Verdict::Unknown),
             PushOutcome::Refused { .. } => {
-                // A refusal caused by a moved main must publish the fetched head and its rules
-                // before the client receives `fetch first`. Fail closed if parsing the new rules
-                // is unavailable, while retaining the truthful refusal outcome.
-                let mut code = Code::Upstream;
                 if done.failure == UpstreamFailure::Conflict {
-                    if matches!(done.outcome, PushOutcome::Refused { head_moved: true }) {
-                        if let Some(after) = done.after.as_deref() {
-                            if after == head {
-                                code = Code::FastForward;
-                            } else if let Ok(snapshot) = app.gw.policy.branches(s).await {
-                                if snapshot
-                                    .heads
-                                    .get(target_branch)
-                                    .is_some_and(|got| got == after)
-                                {
-                                    app.remember_branches(s, snapshot);
-                                    code = Code::FastForward;
-                                }
-                            }
-                        }
-                    } else if done.after.is_some() {
-                        // An explicit `non-fast-forward`/`stale info` status with G still at X
-                        // needs no head switch, but it has the same standard Git reason.
-                        code = Code::FastForward;
+                    if let Ok(snapshot) = app.gw.policy.branches_locked(s).await {
+                        app.remember_branches(s, snapshot);
                     }
+                    return if creating {
+                        Ok(create_refusal(&cmd.name))
+                    } else {
+                        refuse(Code::FastForward)
+                    };
                 }
-                tracing::warn!(user_id = %log_id(user), error_kind = "upstream_write_rejected", "write rejected by upstream");
-                tracing::debug!(
-                    error_kind = "upstream_write_rejected",
-                    "git push output suppressed"
-                );
-                let refusal = if code == Code::FastForward {
-                    Refusal::new(branch_ref, Code::FastForward)
-                } else if done.failure == UpstreamFailure::Conflict {
-                    Refusal::with(
-                        branch_ref,
-                        code,
-                        format!(
-                            "{target_branch} changed during the push: run git pull --rebase and push again"
-                        ),
-                    )
-                } else {
-                    Refusal::with(branch_ref, code, done.failure.explanation())
-                };
+                let refusal =
+                    Refusal::with(&branch_ref, Code::Upstream, done.failure.explanation());
                 Ok(Verdict::Refused(vec![refusal]))
             }
         }
     }
 
-    /// Deletes a non-default branch after branch-local repository admin authorization and a fresh
-    /// exact lease. Absence, hidden branches, and healthy unauthorized branches intentionally
-    /// share the same refusal line.
-    #[allow(clippy::too_many_arguments)]
-    async fn run_branch_deletion(
+    fn limit_branch_creation(
         &self,
         s: &RepoSession,
-        user: &str,
         identity: &AuthenticatedIdentity,
-        cmd: &pktline::RefCommand,
-        head: String,
-        _snapshot: gitacl_core::BranchSnapshot,
-        policy: crate::proxy::MainPolicySnapshot,
-    ) -> Result<Verdict> {
-        let branch = command_branch(&cmd.name).context("validated branch command")?;
-        if branch == s.tenant.default_branch() {
-            return Ok(Verdict::Refused(vec![Refusal::with(
-                cmd.name.clone(),
-                Code::Branch,
-                "the default branch cannot be deleted",
-            )]));
-        }
-        let unauthorized = || {
-            Ok(Verdict::Refused(vec![Refusal::new(
-                cmd.name.clone(),
-                Code::Unauthorized,
-            )]))
-        };
-        let acl = match self.gw.policy.rules_at(s, &head).await {
-            Ok(acl) => acl,
-            Err(e @ RulesError::Invalid { .. }) => {
-                return Ok(Verdict::Http(
-                    self.rules_failure_scoped(s, user, &e, false).await,
-                ))
-            }
-            Err(e) => {
-                return Ok(Verdict::Http(
-                    self.rules_failure_scoped(s, user, &e, false).await,
-                ))
-            }
-        };
-        let branch_user = match Self::resolve_branch_person(&acl, identity) {
-            Some(person) => person,
-            None => return unauthorized(),
-        };
-        if !acl.is_admin(&branch_user) {
-            return unauthorized();
-        }
-        let _view = match self.gw.policy.view_native_at(s, &head, &branch_user).await {
-            Ok(Some(view)) => view,
-            Ok(None) => return unauthorized(),
-            Err(_) => return Ok(Verdict::Http(unavailable())),
-        };
-        let current_tip = match self
-            .ensure_facet_view_with_policy(s, identity, branch, &head, &policy)
-            .await
-        {
-            Ok(crate::proxy::BranchState::Visible(view)) => Some(view.tip),
-            Ok(crate::proxy::BranchState::Empty | crate::proxy::BranchState::Hidden) => None,
-            Err(r) => return Ok(Verdict::Http(r)),
-        };
-        if cmd.old != current_tip.unwrap_or_else(|| ZERO_ID.to_string()) {
-            return Ok(Verdict::Refused(vec![Refusal::new(
-                cmd.name.clone(),
-                Code::FastForward,
-            )]));
-        }
-        let work = Work::new(&self.gw.cfg.state_dir, upstream_secret(s)).await?;
-        let direct_upstream = self.gw.policy.upstream_url(s);
-        let direct_write = direct_upstream.is_some();
-        let write_upstream = git_url(direct_upstream.as_deref().unwrap_or(&s.repo_url()));
-        let lease_arg = force_with_lease(branch, &head);
-        let push_args = [
-            "push",
-            "--porcelain",
-            "--no-verify",
-            &lease_arg,
-            &write_upstream,
-            &format!(":refs/heads/{branch}"),
-        ];
-        if !write_starting() {
-            return std::future::pending().await;
-        }
-        let write = match if direct_write {
-            work.output_with_auth(&push_args, upstream_secret(s)).await
-        } else {
-            work.output(&push_args).await
-        } {
-            Ok(o) => WriteCall::new(
-                direct_write,
-                o.status.success(),
-                &String::from_utf8_lossy(&o.stdout),
-                &String::from_utf8_lossy(&o.stderr),
-                branch,
-            ),
-            Err(_) => WriteCall::failed(),
-        };
-        let deadline = Instant::now() + READ_BACK_BUDGET;
-        let mut same_head_reads = 0u32;
-        let mut last_present = None;
-        let mut after_absent = false;
-        loop {
-            if let Ok(after) = self.gw.policy.branches_only(s).await {
-                let present = after.heads.get(branch).cloned();
-                last_present = present.clone();
-                if present.is_none() {
-                    after_absent = true;
-                    break;
-                }
-                same_head_reads = if present.as_deref() == Some(head.as_str()) {
-                    same_head_reads + 1
-                } else {
-                    0
-                };
-                if present.as_deref() != Some(head.as_str()) {
-                    break;
-                }
-                if !write.ok && write.refusal.is_some() && same_head_reads >= REFUSAL_READS {
-                    break;
-                }
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            tokio::time::sleep(if same_head_reads > 0 {
-                REFUSAL_READ_GAP
-            } else {
-                READ_BACK_FIRST_DELAY
-            })
-            .await;
-        }
-        let outcome = if after_absent {
-            PushOutcome::Accepted
-        } else {
-            PushOutcome::Unknown
-        };
-        evict_refused_token(&write, outcome, &s.tenant.id, &s.tenant.repo, || {
-            self.gw.tenants.upstream_denied(&s.tenant)
-        })
-        .await;
-        if last_present
-            .as_deref()
-            .is_some_and(|got| got != head.as_str())
-        {
-            return Ok(Verdict::Refused(vec![Refusal::new(
-                cmd.name.clone(),
-                Code::FastForward,
-            )]));
-        }
-        if after_absent {
-            if let Ok(snapshot) = self.gw.policy.branches(s).await {
-                self.remember_branches(s, snapshot);
-            }
-            if let Ok(registered) = self.gw.facets.registered_facets(&s.cache_key()).await {
-                for (key, target) in registered {
-                    if target == branch {
-                        let _ = self.gw.facets.prune_facet_branch(&key, branch).await;
-                    }
-                }
-            }
-            return Ok(Verdict::Accepted {
-                head,
-                new: ZERO_ID.to_string(),
-                note: None,
-            });
-        }
-        if !write.ok && write.refusal.is_some() {
-            let failure = write
-                .refusal
-                .as_deref()
-                .map(|reason| {
-                    classify_upstream_failure(
-                        reason,
-                        last_present
-                            .as_deref()
-                            .is_some_and(|got| got != head.as_str()),
-                    )
-                })
-                .unwrap_or(UpstreamFailure::Unknown);
-            let code = if failure == UpstreamFailure::Conflict {
-                Code::FastForward
-            } else {
-                Code::Upstream
-            };
-            return Ok(Verdict::Refused(vec![if code == Code::FastForward {
-                Refusal::new(cmd.name.clone(), Code::FastForward)
-            } else {
-                Refusal::with(cmd.name.clone(), code, failure.explanation())
-            }]));
-        }
-        Ok(Verdict::Unknown)
-    }
-
-    /// Creates a branch from one of the caller's visible source views. The source selection is
-    /// deterministic and the upstream write is create-only (`--force-with-lease=<ref>:`).
-    #[allow(clippy::too_many_arguments)]
-    async fn run_branch_creation(
-        &self,
-        s: &RepoSession,
-        user: &str,
-        identity: &AuthenticatedIdentity,
-        cmd: &pktline::RefCommand,
-        work: Work,
-        pack: &PackFile,
-        snapshot: gitacl_core::BranchSnapshot,
-        policy: crate::proxy::MainPolicySnapshot,
-    ) -> Result<Verdict> {
-        let branch = command_branch(&cmd.name).context("validated branch command")?;
-        let facets_path = self
-            .gw
-            .facets
-            .facets_repo_path(&s.cache_key())
-            .await
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        let facet_reader_guard = self
-            .gw
-            .facets
-            .acquire_reader_guard(&s.cache_key())
-            .await
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        let mut work = work;
-        work.set_reader_guard(facet_reader_guard);
-        let refusal = |code: Code| Ok(Verdict::Refused(vec![Refusal::new(cmd.name.clone(), code)]));
-        let branch_limit = self.gw.cfg.max_branches;
-        if snapshot.heads.len() >= branch_limit {
-            return Ok(Verdict::Refused(vec![Refusal::with(
-                cmd.name.clone(),
-                Code::Branch,
-                "branch limit reached",
-            )]));
-        }
+        name: &str,
+    ) -> Option<Verdict> {
         let limit = self
             .gw
             .cfg
@@ -1821,442 +1390,17 @@ where
             let mut events = table.get(&key).unwrap_or_default();
             events.retain(|at| now.saturating_duration_since(*at) < Duration::from_secs(3600));
             if events.len() >= limit {
-                return Ok(Verdict::Refused(vec![Refusal::with(
-                    cmd.name.clone(),
+                return Some(Verdict::Refused(vec![Refusal::with(
+                    name,
                     Code::RateLimit,
                     "too many branch creations, retry later",
                 )]));
             }
             events.push(now);
-            table.insert(key.clone(), events);
+            table.insert(key, events);
         }
 
-        // Resolve visible source tips. The default branch is considered first, then other
-        // advertised views only when required by the requested commit.
-        let mut sources: Vec<CreationSource> = Vec::new();
-        for (source_branch, source_head) in &snapshot.heads {
-            let view = match self
-                .ensure_facet_view_with_policy(s, identity, source_branch, source_head, &policy)
-                .await
-            {
-                Ok(crate::proxy::BranchState::Visible(view)) => Some(view.tip),
-                Ok(crate::proxy::BranchState::Empty | crate::proxy::BranchState::Hidden) => None,
-                Err(r) => return Ok(Verdict::Http(r)),
-            };
-            if let Some(view) = view {
-                sources.push(CreationSource {
-                    branch: source_branch.clone(),
-                    head: source_head.clone(),
-                    view,
-                });
-            }
-        }
-        let mut candidates: Vec<CreationSource> = sources
-            .iter()
-            .filter(|source| source.view == cmd.new)
-            .cloned()
-            .collect();
-        if candidates.is_empty() {
-            if pack.len == 0 {
-                return refusal(Code::FastForward);
-            }
-            // Seed the isolated repository with the default-branch view before fixing a thin
-            // client pack. This lets `index-pack --fix-thin --strict` resolve the advertised
-            // parent without borrowing the reference repository.
-            if let Some(source) = sources
-                .iter()
-                .find(|source| source.branch == s.tenant.default_branch())
-            {
-                work.import_facet_commit(&facets_path, &source.view).await?;
-            }
-            // A non-empty creation is checked against visible source views after indexing.
-            let mut indexed = work
-                .index_pack(pack, self.gw.cfg.max_push_bytes)
-                .await
-                .is_ok();
-            if !indexed {
-                for source in sources
-                    .iter()
-                    .filter(|source| source.branch != s.tenant.default_branch())
-                {
-                    if work
-                        .import_facet_commit(&facets_path, &source.view)
-                        .await
-                        .is_err()
-                    {
-                        continue;
-                    }
-                    if work
-                        .index_pack(pack, self.gw.cfg.max_push_bytes)
-                        .await
-                        .is_ok()
-                    {
-                        indexed = true;
-                        break;
-                    }
-                }
-            }
-            if !indexed {
-                return Ok(Verdict::Refused(vec![Refusal::with(
-                    cmd.name.clone(),
-                    Code::Format,
-                    BAD_PACK,
-                )]));
-            }
-            if work.object_type(&cmd.new).await.as_deref() != Some("commit") {
-                return refusal(Code::Branch);
-            }
-            if !work.is_complete(&cmd.new, None).await? {
-                return Ok(Verdict::Refused(vec![Refusal::with(
-                    cmd.name.clone(),
-                    Code::Format,
-                    BAD_PACK,
-                )]));
-            }
-            // Fetch every visible source view into the isolated repository before resolving the
-            // strict first-parent relation. No reference-repository alternate is installed here.
-            for source in &sources {
-                if !work.has_commit(&source.view).await {
-                    work.import_facet_commit(&facets_path, &source.view).await?;
-                }
-            }
-            let mut rev_list = vec![
-                "rev-list",
-                "--reverse",
-                "--topo-order",
-                "--parents",
-                cmd.new.as_str(),
-                "--not",
-            ];
-            rev_list.extend(sources.iter().map(|source| source.view.as_str()));
-            let listing = work.run(&rev_list).await?;
-            let mut lines = listing.lines();
-            let Some(first) = lines.next() else {
-                return refusal(Code::FastForward);
-            };
-            let mut first_fields = first.split_whitespace();
-            let _first_id = first_fields.next().context("empty creation history")?;
-            let first_parents: Vec<_> = first_fields.collect();
-            if first_parents.is_empty() {
-                return Ok(Verdict::Refused(vec![Refusal::with(
-                    cmd.name.clone(),
-                    Code::Branch,
-                    "orphan history without a common ancestor is not accepted",
-                )]));
-            }
-            if first_parents.len() > 1 {
-                return refusal(Code::Merge);
-            }
-            for line in lines {
-                let mut fields = line.split_whitespace();
-                let _id = fields.next().context("empty creation history")?;
-                if fields.count() != 1 {
-                    return refusal(Code::Merge);
-                }
-            }
-            let parent = first_parents[0];
-            candidates = sources
-                .iter()
-                .filter(|source| source.view == parent)
-                .cloned()
-                .collect();
-            if candidates.is_empty() {
-                let mut has_strict_ancestor = false;
-                for source in &sources {
-                    if work.is_ancestor(parent, &source.view).await? {
-                        has_strict_ancestor = true;
-                        break;
-                    }
-                }
-                return refusal(if has_strict_ancestor {
-                    Code::FastForward
-                } else {
-                    Code::Branch
-                });
-            }
-        }
-        if candidates.is_empty() {
-            return Ok(Verdict::Refused(vec![Refusal::with(
-                cmd.name.clone(),
-                Code::Branch,
-                "orphan history without a common ancestor is not accepted",
-            )]));
-        }
-        let chosen = candidates
-            .iter()
-            .find(|candidate| candidate.branch == s.tenant.default_branch())
-            .cloned()
-            .or_else(|| {
-                candidates
-                    .windows(2)
-                    .all(|pair| pair[0].head == pair[1].head)
-                    .then(|| candidates[0].clone())
-            });
-        let Some(chosen) = chosen else {
-            return Ok(Verdict::Refused(vec![Refusal::with(
-                cmd.name.clone(),
-                Code::Branch,
-                "source branch is ambiguous",
-            )]));
-        };
-        let source_head = chosen.head.clone();
-        let source_view = chosen.view.clone();
-        let acl = match self.gw.policy.rules_at(s, &source_head).await {
-            Ok(acl) => acl,
-            Err(e) => {
-                return Ok(Verdict::Http(
-                    self.rules_failure_scoped(
-                        s,
-                        user,
-                        &e,
-                        chosen.branch == s.tenant.default_branch(),
-                    )
-                    .await,
-                ))
-            }
-        };
-        let Some(source_user) = Self::resolve_branch_person(&acl, identity) else {
-            return refusal(Code::Unauthorized);
-        };
-        if !acl.may_write_somewhere(&source_user) {
-            return refusal(Code::Unauthorized);
-        }
-        let (target, push_work, source_ref) = if cmd.new == source_view {
-            // The filtered client repository may not contain H_S when V_S != H_S. A dedicated
-            // replay repository borrows only the private reference objects, then exposes H_S as
-            // a local ref for the create-only push.
-            let mut replay = Work::new(&self.gw.cfg.state_dir, upstream_secret(s)).await?;
-            let facets_path = self
-                .gw
-                .facets
-                .facets_repo_path(&s.cache_key())
-                .await
-                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-            replay.set_reader_guard(
-                self.gw
-                    .facets
-                    .acquire_reader_guard(&s.cache_key())
-                    .await
-                    .map_err(|e| anyhow::anyhow!(e.to_string()))?,
-            );
-            replay.borrow_objects_from_path(&facets_path.join("objects"))?;
-            replay
-                .run(&["update-ref", "refs/heads/source", &source_head])
-                .await?;
-            (source_head.clone(), replay, "refs/heads/source".to_string())
-        } else {
-            if !work.has_commit(&source_view).await {
-                work.run(&["update-ref", "refs/heads/base", &source_view])
-                    .await?;
-            }
-            let mut list = vec![
-                "rev-list",
-                "--reverse",
-                "--topo-order",
-                "--parents",
-                cmd.new.as_str(),
-            ];
-            let not_base = format!("^{source_view}");
-            list.push(&not_base);
-            let listing = work.run(&list).await?;
-            let mut commits = Vec::new();
-            for line in listing.lines() {
-                let mut fields = line.split_whitespace();
-                let id = fields.next().context("empty creation history")?;
-                let parents: Vec<_> = fields.collect();
-                if parents.len() != 1 {
-                    return refusal(if parents.len() > 1 {
-                        Code::Merge
-                    } else {
-                        Code::Branch
-                    });
-                }
-                commits.push((id.to_string(), parents[0].to_string()));
-            }
-            if commits.first().map(|(_, p)| p.as_str()) != Some(source_view.as_str()) {
-                return refusal(Code::FastForward);
-            }
-            let mut pushed = Vec::with_capacity(commits.len());
-            for (id, parent) in &commits {
-                pushed.push(PushCommit {
-                    id: id.clone(),
-                    changes: work.changes(Some(parent), id).await?,
-                });
-            }
-            let upstream_paths = self
-                .gw
-                .policy
-                .all_paths_at(s, &source_head)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let rights = self
-                .gw
-                .policy
-                .rights_files_at(s, &source_head)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let ctx = PushContext {
-                user: &source_user,
-                base: &acl,
-                base_rights: &rights,
-                upstream_paths: &upstream_paths,
-                max_file_bytes: self.gw.cfg.max_file_bytes,
-            };
-            let refusals = check_push(&ctx, &pushed);
-            if !refusals.is_empty() {
-                return Ok(Verdict::Refused(refusals));
-            }
-            let mut replay = Work::new(&self.gw.cfg.state_dir, upstream_secret(s)).await?;
-            replay.borrow_objects_of(&work)?;
-            let path = self
-                .gw
-                .facets
-                .facets_repo_path(&s.cache_key())
-                .await
-                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-            replay.set_reader_guard(
-                self.gw
-                    .facets
-                    .acquire_reader_guard(&s.cache_key())
-                    .await
-                    .map_err(|e| anyhow::anyhow!(e.to_string()))?,
-            );
-            replay.borrow_objects_from_path(&path.join("objects"))?;
-            let target = replay.replay_on(&source_head, &pushed).await?;
-            (target, replay, String::new())
-        };
-        let direct_upstream = self.gw.policy.upstream_url(s);
-        let direct_write = direct_upstream.is_some();
-        let write_upstream = git_url(direct_upstream.as_deref().unwrap_or(&s.repo_url()));
-        let lease = force_with_lease(branch, "");
-        let target_ref = if source_ref.is_empty() {
-            format!("{target}:refs/heads/{branch}")
-        } else {
-            format!("{source_ref}:refs/heads/{branch}")
-        };
-        let push_args = [
-            "push",
-            "--porcelain",
-            "--no-verify",
-            &lease,
-            &write_upstream,
-            &target_ref,
-        ];
-        if !write_starting() {
-            return std::future::pending().await;
-        }
-        let write = match if direct_write {
-            push_work
-                .output_with_auth(&push_args, upstream_secret(s))
-                .await
-        } else {
-            push_work.output(&push_args).await
-        } {
-            Ok(o) => WriteCall::new(
-                direct_write,
-                o.status.success(),
-                &String::from_utf8_lossy(&o.stdout),
-                &String::from_utf8_lossy(&o.stderr),
-                branch,
-            ),
-            Err(_) => WriteCall::failed(),
-        };
-        let deadline = Instant::now() + READ_BACK_BUDGET;
-        let mut refusal_missing_reads = 0u32;
-        loop {
-            if let Ok(after) = self.gw.policy.branches_only(s).await {
-                let got = after.heads.get(branch).cloned();
-                let descendant = match got.as_deref() {
-                    Some(got) if got != target => {
-                        if !push_work.has_commit(got).await {
-                            let refspec = format!("+refs/heads/{branch}:refs/heads/readback");
-                            let _ = push_work
-                                .fetch_ref_direct(
-                                    &write_upstream,
-                                    &refspec,
-                                    direct_write,
-                                    upstream_secret(s),
-                                )
-                                .await;
-                        }
-                        push_work
-                            .is_bounded_descendant(&target, got)
-                            .await
-                            .unwrap_or(false)
-                    }
-                    _ => false,
-                };
-                if got.as_deref() == Some(target.as_str()) || descendant {
-                    if let Ok(synced) = self.gw.policy.branches(s).await {
-                        self.remember_branches(s, synced);
-                    }
-                    evict_refused_token(
-                        &write,
-                        PushOutcome::Accepted,
-                        &s.tenant.id,
-                        &s.tenant.repo,
-                        || self.gw.tenants.upstream_denied(&s.tenant),
-                    )
-                    .await;
-                    return Ok(Verdict::Accepted {
-                        head: source_head,
-                        new: cmd.new.clone(),
-                        note: None,
-                    });
-                }
-                if !write.ok && write.refusal.is_some() {
-                    if write.lease_conflict && got.is_some() {
-                        break;
-                    }
-                    if got.is_none() {
-                        refusal_missing_reads += 1;
-                        if refusal_missing_reads >= REFUSAL_READS {
-                            break;
-                        }
-                    } else {
-                        refusal_missing_reads = 0;
-                    }
-                }
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            tokio::time::sleep(if refusal_missing_reads > 0 {
-                REFUSAL_READ_GAP
-            } else {
-                Duration::from_millis(250)
-            })
-            .await;
-        }
-        let outcome = if write.ok {
-            PushOutcome::Unknown
-        } else if write.refusal.is_some() {
-            PushOutcome::Refused {
-                head_moved: write.lease_conflict,
-            }
-        } else {
-            PushOutcome::Unknown
-        };
-        evict_refused_token(&write, outcome, &s.tenant.id, &s.tenant.repo, || {
-            self.gw.tenants.upstream_denied(&s.tenant)
-        })
-        .await;
-        if !write.ok {
-            if let Some(reason) = write.refusal.as_deref() {
-                let failure = classify_upstream_failure(reason, write.lease_conflict);
-                let code = if failure == UpstreamFailure::Conflict {
-                    Code::FastForward
-                } else {
-                    Code::Upstream
-                };
-                return Ok(Verdict::Refused(vec![if code == Code::FastForward {
-                    Refusal::new(cmd.name.clone(), Code::FastForward)
-                } else {
-                    Refusal::with(cmd.name.clone(), code, failure.explanation())
-                }]));
-            }
-        }
-        Ok(Verdict::Unknown)
+        None
     }
 
     /// After an accepted push: the identity's view of the written commit C (`tip`) should be
@@ -3003,64 +2147,28 @@ fn too_big(branch_ref: &str) -> Response<Body> {
 /// This mirrors `git check-ref-format --branch` for the refname grammar used by the gateway.
 fn command_branch(name: &str) -> Option<&str> {
     let branch = name.strip_prefix("refs/heads/")?;
-    if branch.is_empty()
-        || branch == "@"
-        || branch.len() > MAX_BRANCH_NAME_BYTES
-        || branch.starts_with('-')
-    {
-        return None;
-    }
-    if branch.contains("..") || branch.contains("@{") || branch.ends_with('.') {
-        return None;
-    }
-    if branch.bytes().any(|b| {
-        b.is_ascii_control() || matches!(b, b' ' | b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
-    }) {
-        return None;
-    }
-    let components = branch.split('/');
-    if components.clone().any(|part| {
-        part.is_empty()
-            || part == "."
-            || part == ".."
-            || part.starts_with('.')
-            || part.ends_with(".lock")
-    }) {
-        return None;
-    }
-    if branch.starts_with('/') || branch.ends_with('/') {
-        return None;
-    }
-    Some(branch)
+    (gitacl_core::fsutil::valid_head_name(branch)
+        && branch.len() <= MAX_BRANCH_NAME_BYTES
+        && !branch.starts_with('-')
+        && !matches!(branch, "@" | "HEAD"))
+    .then_some(branch)
 }
 
-fn invalid_branch_ref(name: &str, default_branch: &str) -> Refusal {
-    main_only_refusal(name, default_branch)
+fn create_refusal(name: &str) -> Verdict {
+    Verdict::Refused(vec![Refusal::with(
+        name,
+        Code::Branch,
+        "cannot create branch from the supplied source",
+    )])
 }
 
-fn main_only_hint(default_branch: &str) -> String {
-    format!(
-        "only refs/heads/{default_branch} is accepted; rebase locally onto {default_branch} and push {default_branch} (for example, git rebase {default_branch} && git push origin HEAD:{default_branch})"
-    )
-}
-
-fn main_only_refusal(name: &str, default_branch: &str) -> Refusal {
-    Refusal::with(name, Code::Branch, main_only_hint(default_branch))
-}
-
-fn is_main_only_update(command: &pktline::RefCommand, default_branch: &str) -> bool {
-    command_branch(&command.name) == Some(default_branch)
-        && command.old != ZERO_ID
-        && !command.is_delete()
-}
-
-/// Validates strict fast-forward invariants for a push carrying `shallow <oid>` lines:
+/// Check a complete single-parent chain and any shallow boundaries supplied by the client:
 /// - `commits` is non-empty;
 /// - `commits[0]` has exact single parent `base`, each `commits[i]` has exact single parent
 ///   `commits[i - 1]`, and `commits.last()` equals `new_tip`;
 /// - no pushed commit OID in `(base, new_tip]` appears in `shallow_oids` (unrelated historical
 ///   shallow OIDs such as `base` or stale pre-rewrite entries are allowed).
-fn validate_shallow_linear_chain(
+fn validate_linear_chain(
     base: &str,
     new_tip: &str,
     commits: &[(String, Option<String>)],
@@ -3095,13 +2203,6 @@ enum Verdict {
     /// A write was attempted and the upstream tip could not confirm or rule it out (#83).
     Unknown,
     Http(Response<Body>),
-}
-
-#[derive(Clone)]
-struct CreationSource {
-    branch: String,
-    head: String,
-    view: String,
 }
 
 /// What the upstream tip G, read back after a write attempt, says about the written commit C
@@ -3259,10 +2360,6 @@ fn lease_refusal(stdout: &str, branch: &str) -> bool {
                 .is_some_and(|status| status.trim() == "[rejected] (stale info)")
     })
 }
-
-/// A rewrite (force push) by a repository admin whose view isn't the whole tree.
-const REWRITE_NEEDS_FULL_VIEW: &str =
-    "rewriting history needs a view of the whole repository; push the change as a new commit";
 
 fn force_with_lease(branch: &str, head: &str) -> String {
     format!("--force-with-lease=refs/heads/{branch}:{head}")
@@ -3647,31 +2744,29 @@ impl Work {
 
     /// Import only objects reachable from a materialized facet commit. This keeps the isolated
     /// push repository free of alternates while still repairing thin packs against visible data.
-    async fn import_facet_commit(&self, facets_repo: &Path, tip: &str) -> Result<()> {
-        let mut command = Command::new("git");
-        command
-            .arg("--git-dir")
-            .arg(facets_repo)
-            .args(["pack-objects", "--revs", "--stdout", "-q"])
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
-        let mut child = command.spawn().context("spawning facet pack export")?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(format!("{tip}\n").as_bytes()).await?;
+    async fn import_facet_commits(
+        &self,
+        facets_repo: &Path,
+        tips: &std::collections::BTreeSet<&str>,
+    ) -> Result<()> {
+        // Let Git write the pack and its index directly into the isolated repository.
+        // Buffering all advertised histories in memory would scale with repository size.
+        let mut revisions = String::new();
+        for tip in tips {
+            if !is_commit_id(tip) {
+                bail!("invalid projected tip");
+            }
+            revisions.push_str(tip);
+            revisions.push('\n');
         }
-        let output = child.wait_with_output().await?;
-        if !output.status.success() {
-            bail!("facet pack export failed");
-        }
-        self.run_bytes(&["index-pack", "--stdin", "--strict"], &output.stdout)
-            .await
-            .context("importing visible facet pack")?;
+        gitcmd::run(
+            gitcmd::git_command(facets_repo, None)
+                .args(["pack-objects", "--revs", "-q"])
+                .arg(self.dir.join("objects/pack/pack")),
+            Input::Bytes(revisions.as_bytes()),
+        )
+        .await
+        .context("importing visible facet pack")?;
         Ok(())
     }
 
@@ -3705,6 +2800,77 @@ impl Work {
             .open(self.dir.join("objects/info/alternates"))?;
         alternates.write_all(line.as_bytes())?;
         Ok(())
+    }
+
+    /// Authorize every path on every parent edge, including reverted and renamed paths.
+    /// A zero net diff requires an admin to delete even when the touched union is nonempty.
+    /// For rewrites, compare the complete raw delta stream (including commit boundaries)
+    /// with the caller's projection. A simplified commit or masked path fails closed.
+    async fn can_remove_range(
+        &self,
+        policy: &crate::proxy::MainPolicySnapshot,
+        head: &str,
+        rewrite_views: Option<(&str, &str)>,
+    ) -> Result<bool> {
+        let anchors = self
+            .run(&["merge-base", "--all", &policy.main_head, head])
+            .await?;
+        let anchor = anchors.trim();
+        if !is_commit_id(anchor) {
+            return Ok(false);
+        }
+        let range = format!("{anchor}..{head}");
+        let paths = self
+            .run(&[
+                "log",
+                "--format=",
+                "--name-only",
+                "--no-renames",
+                "-m",
+                "--root",
+                "-z",
+                &range,
+            ])
+            .await?;
+        let writable =
+            |path: &str| policy.acl.file_role(&policy.person, path) >= Some(acl::Role::Write);
+        if paths
+            .split_terminator('\0')
+            .any(|p| !writable(p) || (rewrite_views.is_some() && needs_text(p)))
+        {
+            return Ok(false);
+        }
+        if let Some((main_view, old_view)) = rewrite_views {
+            let visible = format!("{main_view}..{old_view}");
+            let full = self.range_deltas(&range).await?;
+            return Ok(full == self.range_deltas(&visible).await?);
+        }
+        if paths.is_empty() {
+            return Ok(false);
+        }
+        let diff = self
+            .output(&["diff", "--quiet", "--no-renames", anchor, head, "--"])
+            .await?;
+        Ok(diff.status.code() == Some(1))
+    }
+
+    async fn range_deltas(&self, range: &str) -> Result<Vec<u8>> {
+        self.run_bytes(
+            &[
+                "log",
+                "--topo-order",
+                "--format=%x00",
+                "--raw",
+                "--no-abbrev",
+                "--no-renames",
+                "-m",
+                "--root",
+                "-z",
+                range,
+            ],
+            b"",
+        )
+        .await
     }
 
     /// Replays pushed commits onto `head`'s full tree: each commit keeps its headers
@@ -5446,7 +4612,7 @@ Done\n";
 
     #[test]
     fn command_branch_matches_single_head_ref_rules() {
-        for branch in ["main", "feature/topic", "x.y", "x-y", "x_1"] {
+        for branch in ["main", "feature/topic", "x.y", "x-y", "x_1", "feat/élan+2"] {
             assert_eq!(
                 command_branch(&format!("refs/heads/{branch}")),
                 Some(branch)
@@ -5461,6 +4627,10 @@ Done\n";
             "refs/heads/x.lock",
             "refs/heads/-lead",
             "refs/heads/@",
+            "refs/heads/HEAD",
+            "refs/heads/end.",
+            "refs/heads/feat/.private",
+            "refs/heads/feat//x",
             "refs/heads/has space",
             "refs/heads/control\nchar",
         ] {
@@ -5968,44 +5138,19 @@ Done\n";
     }
 
     #[test]
-    fn non_default_refs_use_the_main_only_rebase_hint() {
-        let refusal = main_only_refusal("refs/heads/feature", "main");
-        assert_eq!(refusal.code, Code::Branch);
-        assert!(refusal.explanation.contains("git rebase main"));
-        assert!(refusal.explanation.contains("git push origin HEAD:main"));
-        assert!(invalid_branch_ref("refs/tags/v1", "main")
-            .explanation
-            .contains("push main"));
-    }
-
-    #[test]
-    fn main_only_update_rejects_creation_deletion_and_other_refs() {
-        let valid = pktline::RefCommand {
-            old: "0123456789012345678901234567890123456789".into(),
-            new: "abcdefabcdefabcdefabcdefabcdefabcdefabcd".into(),
-            name: "refs/heads/main".into(),
+    fn exact_branch_leases_and_opaque_creation_refusal() {
+        assert_eq!(
+            force_with_lease("feature/x", ""),
+            "--force-with-lease=refs/heads/feature/x:"
+        );
+        assert_eq!(
+            force_with_lease("feature/x", "checked"),
+            "--force-with-lease=refs/heads/feature/x:checked"
+        );
+        let Verdict::Refused(denied) = create_refusal("refs/heads/topic") else {
+            panic!()
         };
-        assert!(is_main_only_update(&valid, "main"));
-        for command in [
-            pktline::RefCommand {
-                old: ZERO_ID.into(),
-                new: valid.new.clone(),
-                name: valid.name.clone(),
-            },
-            pktline::RefCommand {
-                old: valid.old.clone(),
-                new: ZERO_ID.into(),
-                name: valid.name.clone(),
-            },
-            pktline::RefCommand {
-                old: valid.old.clone(),
-                new: valid.new.clone(),
-                name: "refs/heads/feature".into(),
-            },
-        ] {
-            assert!(!is_main_only_update(&command, "main"));
-            assert_eq!(main_only_refusal(&command.name, "main").code, Code::Branch);
-        }
+        assert_eq!(denied[0].line(), "git-acl: denied: refs/heads/topic: branch: cannot create branch from the supplied source");
     }
 
     #[test]
@@ -6021,13 +5166,13 @@ Done\n";
             (c1.to_string(), Some(base.to_string())),
             (c2.to_string(), Some(c1.to_string())),
         ];
-        assert!(validate_shallow_linear_chain(
+        assert!(validate_linear_chain(
             base,
             c1,
             &one,
             &[base.to_string(), stale.to_string()]
         ));
-        assert!(validate_shallow_linear_chain(
+        assert!(validate_linear_chain(
             base,
             c2,
             &two,
@@ -6035,27 +5180,17 @@ Done\n";
         ));
 
         // Empty commit list rejected.
-        assert!(!validate_shallow_linear_chain(
-            base,
-            base,
-            &[],
-            &[base.to_string()]
-        ));
+        assert!(!validate_linear_chain(base, base, &[], &[base.to_string()]));
 
         // Pushed commit appearing in shallow_oids rejected.
-        assert!(!validate_shallow_linear_chain(
-            base,
-            c1,
-            &one,
-            &[c1.to_string()]
-        ));
-        assert!(!validate_shallow_linear_chain(
+        assert!(!validate_linear_chain(base, c1, &one, &[c1.to_string()]));
+        assert!(!validate_linear_chain(
             base,
             c2,
             &two,
             &[base.to_string(), c1.to_string()]
         ));
-        assert!(!validate_shallow_linear_chain(
+        assert!(!validate_linear_chain(
             base,
             c2,
             &two,
@@ -6063,19 +5198,19 @@ Done\n";
         ));
 
         // Ungrounded parent, missing parent, broken chain, or mismatched tip rejected.
-        assert!(!validate_shallow_linear_chain(
+        assert!(!validate_linear_chain(
             base,
             c1,
             &[(c1.to_string(), None)],
             &[base.to_string()]
         ));
-        assert!(!validate_shallow_linear_chain(
+        assert!(!validate_linear_chain(
             base,
             c1,
             &[(c1.to_string(), Some(stale.to_string()))],
             &[base.to_string()]
         ));
-        assert!(!validate_shallow_linear_chain(
+        assert!(!validate_linear_chain(
             base,
             c2,
             &[
@@ -6084,7 +5219,7 @@ Done\n";
             ],
             &[base.to_string()]
         ));
-        assert!(!validate_shallow_linear_chain(
+        assert!(!validate_linear_chain(
             base,
             stale,
             &two,
