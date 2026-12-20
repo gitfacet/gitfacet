@@ -531,6 +531,35 @@ fn deep_merge_beyond_ancestry_max_commits_simplifies_cleanly() {
     };
     let (bytes, hash) = periods_codec::encode(&[rule]);
     let periods = periods_codec::decode_and_verify(&bytes, hash, 10, 65536).unwrap();
-    let outcome = project(&fixture, tip, periods, ProjectionMode::Rebuild, None);
+    // Even with a tiny 20-visit simplify budget on a 120-commit deep history, topological depth
+    // pruning stops BFS at depth(ancestor) instead of walking the entire pre-fork history.
+    let tight_config = EngineConfig {
+        cache_root: fixture._dir.path().join("cache"),
+        max_simplify_edge_visits: 20,
+        ..EngineConfig::default()
+    };
+    let key = FacetKey {
+        repo: gitacl_core::TenantContext {
+            id: "tenant".into(),
+            repo: fixture.main.repo().into(),
+            branch: "main".into(),
+        }
+        .cache_key(),
+        filter_hash: periods.filter_hash,
+    };
+    let outcome = gitfacet_engine::project::project_facet(
+        &tight_config,
+        &fixture.main,
+        &fixture.facets,
+        ProjectRequest {
+            key,
+            branch: "main".into(),
+            target_head: tip,
+            periods,
+            checkpoint: None,
+            mode: ProjectionMode::Rebuild,
+        },
+    )
+    .unwrap();
     assert!(outcome.facet_tip.is_some());
 }

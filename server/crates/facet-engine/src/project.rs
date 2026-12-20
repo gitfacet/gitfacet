@@ -82,8 +82,6 @@ impl ColdWalk {
     }
 }
 
-const MAX_SIMPLIFY_EDGE_VISITS: usize = 10_000_000;
-
 /// Search breadth first so a side branch cannot exhaust the old history
 /// before we discover a nearby checkpoint on the other parent.
 pub fn is_ancestor(repo: &gix::Repository, ancestor: Oid, descendant: Oid) -> bool {
@@ -98,28 +96,20 @@ pub fn try_is_ancestor(
     descendant: Oid,
     max_visits: usize,
 ) -> Result<bool, EngineError> {
-    let mut remaining = max_visits;
-    try_is_ancestor_budgeted(repo, ancestor, descendant, &mut remaining)
-}
-
-fn try_is_ancestor_budgeted(
-    repo: &gix::Repository,
-    ancestor: Oid,
-    descendant: Oid,
-    remaining_visits: &mut usize,
-) -> Result<bool, EngineError> {
     if ancestor == descendant {
         return Ok(true);
     }
     let mut queue = std::collections::VecDeque::from([descendant]);
     let mut seen = HashSet::new();
+    let mut visits = 0usize;
     while let Some(current) = queue.pop_front() {
         if !seen.insert(current) {
             continue;
         }
-        *remaining_visits = remaining_visits
-            .checked_sub(1)
-            .ok_or(EngineError::BudgetExceeded)?;
+        visits = visits.checked_add(1).ok_or(EngineError::BudgetExceeded)?;
+        if visits > max_visits {
+            return Err(EngineError::BudgetExceeded);
+        }
         let ps = commit::commit_parents(repo, current)?;
         if ps.contains(&ancestor) {
             return Ok(true);
@@ -127,6 +117,135 @@ fn try_is_ancestor_budgeted(
         queue.extend(ps);
     }
     Ok(false)
+}
+
+/// Cached facet DAG parent lists and topological generation depths (`0` for roots,
+/// `1 + max(parent depth)` otherwise). Because every strict ancestor has strictly smaller depth,
+/// reachability queries stop at `depth(ancestor)` instead of walking the full history per merge.
+#[derive(Default)]
+struct FacetGraph {
+    parents: HashMap<Oid, Vec<Oid>>,
+    depth: HashMap<Oid, usize>,
+}
+
+impl FacetGraph {
+    fn record_commit(
+        &mut self,
+        repo: &gix::Repository,
+        commit_oid: Oid,
+        parents: &[Oid],
+        max_nodes: usize,
+    ) -> Result<(), EngineError> {
+        let mut max_parent = None;
+        for &p in parents {
+            let d = self.ensure_depth(repo, p, max_nodes)?;
+            max_parent = Some(max_parent.map_or(d, |cur: usize| cur.max(d)));
+        }
+        let depth = max_parent.map_or(0, |d| d.saturating_add(1));
+        self.parents.insert(commit_oid, parents.to_vec());
+        self.depth.insert(commit_oid, depth);
+        Ok(())
+    }
+
+    fn ensure_depth(
+        &mut self,
+        repo: &gix::Repository,
+        root: Oid,
+        max_nodes: usize,
+    ) -> Result<usize, EngineError> {
+        if let Some(&d) = self.depth.get(&root) {
+            return Ok(d);
+        }
+        let mut stack = vec![(root, false)];
+        let mut visited = 0usize;
+        while let Some((node, ready)) = stack.pop() {
+            if self.depth.contains_key(&node) {
+                continue;
+            }
+            if ready {
+                let ps = self
+                    .parents
+                    .get(&node)
+                    .ok_or(EngineError::CorruptMetadata)?;
+                let mut max_parent = None;
+                for p in ps {
+                    let d = *self.depth.get(p).ok_or(EngineError::CorruptMetadata)?;
+                    max_parent = Some(max_parent.map_or(d, |cur: usize| cur.max(d)));
+                }
+                self.depth
+                    .insert(node, max_parent.map_or(0, |d| d.saturating_add(1)));
+                continue;
+            }
+            visited = visited.checked_add(1).ok_or(EngineError::BudgetExceeded)?;
+            if visited > max_nodes {
+                return Err(EngineError::BudgetExceeded);
+            }
+            let ps = match self.parents.get(&node) {
+                Some(existing) => existing.clone(),
+                None => {
+                    let loaded = commit::commit_parents(repo, node)?;
+                    self.parents.insert(node, loaded.clone());
+                    loaded
+                }
+            };
+            stack.push((node, true));
+            for p in ps {
+                if !self.depth.contains_key(&p) {
+                    stack.push((p, false));
+                }
+            }
+        }
+        self.depth
+            .get(&root)
+            .copied()
+            .ok_or(EngineError::CorruptMetadata)
+    }
+
+    fn is_ancestor(
+        &mut self,
+        repo: &gix::Repository,
+        ancestor: Oid,
+        descendant: Oid,
+        max_nodes: usize,
+        remaining_visits: &mut usize,
+    ) -> Result<bool, EngineError> {
+        if ancestor == descendant {
+            return Ok(true);
+        }
+        let target_depth = self.ensure_depth(repo, ancestor, max_nodes)?;
+        let start_depth = self.ensure_depth(repo, descendant, max_nodes)?;
+        if start_depth <= target_depth {
+            return Ok(false);
+        }
+        let mut queue = std::collections::VecDeque::from([descendant]);
+        let mut seen = HashSet::new();
+        while let Some(current) = queue.pop_front() {
+            if !seen.insert(current) {
+                continue;
+            }
+            *remaining_visits = remaining_visits
+                .checked_sub(1)
+                .ok_or(EngineError::BudgetExceeded)?;
+            let ps = match self.parents.get(&current) {
+                Some(existing) => existing.clone(),
+                None => {
+                    let loaded = commit::commit_parents(repo, current)?;
+                    self.parents.insert(current, loaded.clone());
+                    loaded
+                }
+            };
+            for p in ps {
+                if p == ancestor {
+                    return Ok(true);
+                }
+                let p_depth = self.ensure_depth(repo, p, max_nodes)?;
+                if p_depth > target_depth {
+                    queue.push_back(p);
+                }
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// A stored mapping may include other branches. Only a single-period
@@ -239,7 +358,9 @@ fn active_rule_index(
 
 fn simplify_parents(
     repo: &gix::Repository,
+    graph: &mut FacetGraph,
     parents: Vec<Oid>,
+    max_nodes: usize,
     remaining_visits: &mut usize,
 ) -> Result<Vec<Oid>, EngineError> {
     let mut unique = Vec::new();
@@ -248,10 +369,15 @@ fn simplify_parents(
             unique.push(parent);
         }
     }
+    if unique.len() <= 1 {
+        return Ok(unique);
+    }
     let mut keep = vec![true; unique.len()];
     for i in 0..unique.len() {
         for j in 0..unique.len() {
-            if i != j && try_is_ancestor_budgeted(repo, unique[i], unique[j], remaining_visits)? {
+            if i != j
+                && graph.is_ancestor(repo, unique[i], unique[j], max_nodes, remaining_visits)?
+            {
                 keep[i] = false;
                 break;
             }
@@ -545,7 +671,9 @@ pub fn project_facet(
         None
     };
     let mut skipped = 0usize;
-    let mut simplify_visits = MAX_SIMPLIFY_EDGE_VISITS;
+    let mut simplify_visits = config.max_simplify_edge_visits.max(1);
+    let max_graph_nodes = config.max_history_commits.max(1);
+    let mut facet_graph = FacetGraph::default();
     for main_oid in ordered.iter().copied() {
         if started.elapsed() > config.max_rebuild_wall_time {
             return Err(EngineError::BudgetExceeded);
@@ -586,7 +714,13 @@ pub fn project_facet(
                 }
             }
         }
-        facet_parents = simplify_parents(&facet_repo, facet_parents, &mut simplify_visits)?;
+        facet_parents = simplify_parents(
+            &facet_repo,
+            &mut facet_graph,
+            facet_parents,
+            max_graph_nodes,
+            &mut simplify_visits,
+        )?;
         let visible_rule = !rule.include_dirs.is_empty() || !rule.include_files.is_empty();
         let target_tree =
             filtered.or_else(|| (visible_rule && !facet_parents.is_empty()).then_some(EMPTY_TREE));
@@ -604,13 +738,15 @@ pub fn project_facet(
             } else if tree_oid == EMPTY_TREE && facet_parents.is_empty() {
                 None
             } else {
-                Some(commit::rewrite_commit(
+                let emitted = commit::rewrite_commit(
                     &main_repo,
                     &facet_repo,
                     main_oid,
                     tree_oid,
                     &facet_parents,
-                )?)
+                )?;
+                facet_graph.record_commit(&facet_repo, emitted, &facet_parents, max_graph_nodes)?;
+                Some(emitted)
             }
         } else {
             None
