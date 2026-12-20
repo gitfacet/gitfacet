@@ -32,21 +32,21 @@ The CLI SHALL isolate the Gateway credential helper and origin-scoped managed Gi
 ## ADDED Requirements
 
 ### Requirement: Synchronize a tracked branch after a main-governed rewrite
-`gfct sync` SHALL synchronize the checked-out tracked branch under the current `main` policy and expose the Foundation 1 JSON contract, including a stable deleted-remote outcome.
+`gfct sync` SHALL synchronize the checked-out tracked branch under the current `main` policy while preserving the closed Foundation 1 JSON outcome contract without distinguishing deleted, hidden and suspended remote branches.
 
 #### Scenario: preserved canonical contract
 - **GIVEN** the operation is evaluated under this requirement
 - **WHEN** the implementation applies the contract
 - **THEN** the following canonical clauses remain normative
 
-> `gfct sync` SHALL use the checked-out branch's configured merge ref and matching origin tracking ref. It MUST preserve pre-fetch evidence and quarantine uncertain local history. A deleted remote branch returns the machine-readable `remote_deleted` outcome with exit code `0`, `transition: null`, `replayed: 0`, `quarantine_ref: null`, `action: "remote_deleted"`, and no branch recreation. The `--json` object retains the Foundation 1 fields `version`, `status`, `exit`, `transition`, `old_remote`, `new_remote`, `replayed`, `quarantine_ref`, `action` and `purge`; `remote_deleted` is the explicit additional success status and does not change any existing status or exit mapping.
+> `gfct sync` SHALL use the checked-out branch's configured merge ref and matching origin tracking ref. It MUST preserve pre-fetch evidence and quarantine uncertain local history. When the tracked remote branch is absent from remote advertisement (whether deleted remotely, hidden by a revocation or suspended after a `main` rewrite), `gfct sync` MUST NOT silently claim deletion with exit `0` or recreate the ref; it MUST return the existing Foundation 1 `access_unavailable` outcome (`exit: 6`, `action: "check_access"`) while leaving the local branch, working tree and local evidence intact. The `--json` contract strictly preserves Foundation 1's closed set of statuses, exit codes and actions.
 
 #### Scenario: tracked feature branch after main rewrite
 - **GIVEN** the checkout tracks `feature/x`, and a revoke rewrites both `origin/main` and `origin/feature/x`
 - **WHEN** the user runs `gfct sync --json`
 - **THEN** the command uses the new main-governed branch tip, replays only proven visible local commits, or returns a quarantine result without losing old commits
 
-#### Scenario: tracked branch deleted remotely
-- **GIVEN** `origin/feature/x` was deleted after the last sync
+#### Scenario: tracked branch absent, hidden or suspended remotely
+- **GIVEN** `origin/feature/x` is no longer advertised after the last sync (deleted, hidden by revoke, or suspended)
 - **WHEN** the user runs `gfct sync --json`
-- **THEN** the result has `status: "remote_deleted"`, `exit: 0`, `transition: null`, `replayed: 0`, `quarantine_ref: null`, and `action: "remote_deleted"`, local evidence is retained and no branch is recreated
+- **THEN** the result uses the closed Foundation 1 contract with `status: "access_unavailable"`, `exit: 6`, and `action: "check_access"`, local commits and evidence remain intact, and no remote branch is recreated

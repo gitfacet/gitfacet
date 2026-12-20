@@ -30,7 +30,7 @@ Every branch SHALL use the fresh `main` policy snapshot. ACL identity resolution
 - **WHEN** the implementation applies the contract
 - **THEN** the following canonical clauses remain normative
 
-> A path SHALL be visible in a commit of an identity's view of any branch if and only if it has the right to read it in the fresh `main` permission state and all following valid `main` states up to that policy head, and it is not masked as the old path of a moved file. The gateway MUST evaluate `.org/identities.yaml` v3 or the `.org/users.yaml` v2 fallback, `.org/groups/*.yaml`, and every `**/.permissions` file at the configured default branch head. `acl.resolve_person(claimed)` SHALL be performed at that head before any branch view is compiled. If resolution is `Unlisted` or `NameTaken`, the gateway returns `403 ACCESS_DENIED`. If the caller is listed but the requested branch view computes empty (`None`), it returns `403 git-acl: no access to this repository`. Every branch uses this single `main` policy snapshot. A side branch's `.org/**` or `**/.permissions` files are ordinary content and cannot widen visibility. A hidden-only branch is absent from advertisements and direct reads with the same opaque result as a missing branch.
+> A path SHALL be visible in a commit of an identity's view of any branch if and only if it has the right to read it in the commit's effective `main` permission state (assigned by Foundation 1 DAG reachability against the `main` policy timeline) and in all following valid `main` states up to the fresh `main` policy head, and it is not masked as the old path of a moved file. The gateway MUST evaluate `.org/identities.yaml` v3 or the `.org/users.yaml` v2 fallback, `.org/groups/*.yaml`, and every `**/.permissions` file at the configured default branch head. `acl.resolve_person(claimed)` SHALL be performed at that head before any branch view is compiled. If resolution is `Unlisted` or `NameTaken`, the gateway returns `403 ACCESS_DENIED`. If the caller is listed but the requested branch view computes empty (`None`), it returns `403 git-acl: no access to this repository`. Every branch uses this single `main` policy snapshot. A side branch's `.org/**` or `**/.permissions` files are ordinary content and cannot widen visibility. A hidden-only branch is absent from advertisements and direct reads with the same opaque result as a missing branch.
 
 #### Scenario: carole becomes HR director (06)
 - **GIVEN** carole is added to `.org/groups/rh-directors.yaml` at commit G on `main`, while `rh/direction/grille-salaires.md` already has three versions on `main` and `feature/x`
@@ -118,9 +118,9 @@ The advertisement cache key SHALL include `main_head`, the complete visible bran
 > The gateway SHALL cache `PinnedView { tip, caps }` by `(RepoKey, main_head, visible_branches_digest, filter_sha256)` for the configured default policy snapshot. The `visible_branches_digest` MUST cover the complete caller-visible set of branch names and branch tips. An advertisement cache hit MUST NOT disclose another caller's identity or view. Any feature-branch tip update, deletion, suspension or visibility change MUST immediately invalidate the cached advertisement for affected callers, consistent with the Freshness Gate.
 
 #### Scenario: shared pinned view does not leak other caller branches
-- **GIVEN** alice sees `main` and `feat/x` while bob shares the same `(RepoKey, main_head, visible_branches_digest, filter_sha256)` only when the digest describes bob's visible set
-- **WHEN** alice populates the cache and bob runs `git ls-remote`
-- **THEN** bob receives only his visible branch set from cache with no disclosure of `feat/x` or alice's identity
+- **GIVEN** alice reads `docs/` and `hr/` so her visible branches at `main_head` are `main` and `feat/hr` (which modifies only `hr/`), while bob reads `docs/` only so his visible branch set is `main` only
+- **WHEN** alice populates the advertisement cache with `git ls-remote` and bob then runs `git ls-remote` at the same `main_head`
+- **THEN** bob's `visible_branches_digest` differs from alice's so bob does not hit alice's cache entry, and bob receives only `main` with no disclosure of `feat/hr` or alice's identity
 
 #### Scenario: feature tip update invalidates advertisement
 - **GIVEN** bob's cached advertisement includes `feature/x` at tip B1

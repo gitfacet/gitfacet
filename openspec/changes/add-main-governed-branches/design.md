@@ -38,7 +38,7 @@ ADR-024 records the decision. This document maps it to the code, data model and 
 | Mappings | `server/crates/facet-engine/src/mapping.rs:33-220` | Maintain shared `f2m` and `m2f` roots for a fixed policy snapshot and branch watermark. |
 | ACL resolution | `server/crates/core/src/acl_store.rs:35-46,570-636,991-1136` | Resolve `.org` and `.permissions` at main, then apply the result to branch trees and history bounds. |
 | Replay eligibility | `server/crates/core/src/replay_check.rs:13-109` | Check branch-local edits against main-defined rights before replay and refuse side policy authority. |
-| CLI recovery | `cli/src/sync.rs:471-575,578-779` | Use the checked-out branch merge ref and origin tracking ref. Extend the Foundation 1 JSON result with `remote_deleted`. |
+| CLI recovery | `cli/src/sync.rs:471-575,578-779` | Use the checked-out branch merge ref and origin tracking ref; map an absent, hidden or suspended remote branch to the closed Foundation 1 `access_unavailable` (exit `6`) outcome. |
 
 ## Policy authority and visibility
 
@@ -55,11 +55,14 @@ branch is refused before replay with the fixed policy-path refusal.
 
 The advertisement path evaluates every candidate branch against the caller's projected content.
 Branches with no visible path are omitted from Git `info/refs`, protocol-v2 `ls-refs`, web branch
-selectors and MCP responses. Direct requests return the same opaque result as an unknown branch.
-A branch with mixed visible and hidden paths is advertised to the caller who can see its visible
-paths. The response contains no hidden branch OID or private path. A create-only name collision
-can still reveal that a shared ref name is occupied to a caller who has write access in the
-namespace. This is the documented P-14 residual oracle and its response is fixed and redacted.
+selectors and MCP responses. Direct requests for a branch name MUST look up the caller's
+pre-resolved visible branch set rather than triggering on-demand projection for an unauthorized or
+hidden branch, so hidden-only and suspended branches return both the same opaque response and the
+same timing class as an unknown branch name (P-14). A branch with mixed visible and hidden paths is
+advertised to the caller who can see its visible paths. The response contains no hidden branch OID
+or private path. A create-only name collision can still reveal that a shared ref name is occupied
+to a caller who has write access in the namespace. This is the documented P-14 residual oracle and
+its response is fixed and redacted.
 
 The freshness gate rechecks main before a pack, web read, MCP read or push. A revoke, identity
 removal, directory closure or identity reassignment on main fences every old branch namespace.
@@ -78,9 +81,12 @@ bytes and mapping representative follow Foundation 1 rules.
 
 A branch with no visible common ancestor with the current projected main timeline becomes
 `SuspendedNoAnchor`. The engine removes it from advertisement and read routes, keeps its private
-upstream and facet objects for reconciliation, and never invents a merge base. Re-anchoring is an
-explicit operation. It must start from a visible main or visible branch commit and pass the same
-linear `check_push` rules under the current main snapshot.
+upstream and facet objects for reconciliation, and never invents a merge base. Suspended branches
+cannot be fast-forwarded or force-pushed directly (preserving `controle-push`'s uniform opaque
+refusal for suspended, absent and unauthorized branches). Reconciliation is explicit: either a
+repository `admin` deletes the suspended upstream ref and creates a replacement branch from a
+visible `main` commit, or a writer pushes salvaged local commits onto a new branch name created
+from a visible `main` tip under standard linear `check_push` rules.
 
 Checkpoint metadata stores the branch upstream watermark, facet tip, policy snapshot, period root,
 `f2m` root and `m2f` root. Reuse requires verified ancestry, identical policy semantics and move
@@ -134,11 +140,17 @@ Unknown, hidden or mixed-authority evidence fails closed with the opaque `fast-f
 
 ### Deletion
 
-Deleting main always fails. Deleting another branch requires a fresh exact lease and either
-repository-admin authority or write/admin authority over every path changed by that branch relative
-to its main anchor. A narrow-facet caller cannot delete a branch containing changes outside that
-scope. Absent, hidden and unauthorized branches share the same opaque refusal. Successful deletion
-removes the branch ref and its served facet only after the replacement branch snapshot is durable.
+Deleting main always fails. Deleting another branch requires a fresh exact lease and either:
+- repository-admin authority (`admin` at repo root under fresh `main`), or
+- a **non-empty** union of paths touched across all commits in the branch range `anchor..branch_tip`
+  (preventing vacuous authorization on empty-diff or no-op branches, including commit+revert
+  pairs with empty net diff) AND `write`/`admin` authority under fresh `main` over every path in
+  that union.
+
+A branch with zero touched paths relative to its `main` anchor can only be deleted by a repository
+`admin`. A narrow-facet caller cannot delete a branch containing changes outside that scope.
+Absent, hidden and unauthorized branches share the same opaque refusal. Successful deletion removes
+the branch ref and its served facet only after the replacement branch snapshot is durable.
 
 ## Reference synchronization and readiness
 
@@ -162,10 +174,12 @@ ref, proves the old remote line, and replays only proven eligible local commits.
 work, conflicts, unknown ancestry and missing rights retain the existing quarantine and stable
 exit behavior.
 
-A remote deletion is not silently recreated. `--json` returns version 1 with
-`status: "remote_deleted"`, `exit: 0`, `transition: null`, `replayed: 0`,
-`quarantine_ref: null`, `action: "remote_deleted"` and the existing `purge` field. Local evidence
-and recoverable refs remain intact. The command never pushes.
+When the tracked remote branch is absent from remote advertisement (whether deleted remotely,
+hidden by a revocation, or suspended after a `main` rewrite), `gfct sync` cannot distinguish those
+states without leaking P-14 metadata. It therefore preserves Foundation 1's closed JSON outcome
+contract, returning `status: "access_unavailable"`, `exit: 6`, and `action: "check_access"`,
+leaving the local branch, working tree and local evidence intact, and never recreating the remote
+ref or pushing.
 
 ## Foundation 3 handoff
 
@@ -183,10 +197,13 @@ The implementation is complete only when the following properties are covered by
 integration tests.
 
 - A revoke on main fences every branch before any object is sent.
-- A hidden-only branch has the same response as a missing branch across Git, web and MCP.
+- A hidden-only or suspended branch has the same opaque response and timing class (no on-demand
+  projection work on direct request) as a missing branch across Git, web and MCP.
 - A visible branch created from a visible tip has a linear checked range and one conditional write.
 - A safe rewrite preserves hidden files and refuses mixed-authority evidence.
-- A deleted branch is pruned only after a validated all-head snapshot.
+- A deleted branch is pruned only after a validated all-head snapshot, and non-admins cannot delete
+  empty-diff/zero-change branches.
 - A malformed feature branch leaves `/ready`, main and healthy feature branches available.
 - Shared source vertices have identical facet OIDs across branches under one main snapshot.
-- `gfct sync --json` returns the documented `remote_deleted` outcome without recreating a ref.
+- `gfct sync --json` returns the closed Foundation 1 `access_unavailable` (exit `6`) outcome when a
+  tracked branch is absent, hidden or suspended remotely without recreating the ref.

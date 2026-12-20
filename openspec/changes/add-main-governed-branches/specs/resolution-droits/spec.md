@@ -41,7 +41,7 @@ Every Git request MUST resolve one fresh `main` policy snapshot and use it for a
 
 #### Scenario: non-default policy edit is rejected
 - **GIVEN** bob has write access to visible content on `feature/x`
-- **WHEN** he pushes a change to `feature/x/.permissions` or `feature/x/.org/groups/team.yaml`
+- **WHEN** he pushes a commit on `feature/x` modifying `.permissions` or `.org/groups/team.yaml`
 - **THEN** the complete push is refused with the fixed policy-path refusal and no side policy takes effect
 
 ## MODIFIED Requirements
