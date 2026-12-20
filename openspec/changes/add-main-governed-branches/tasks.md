@@ -14,7 +14,7 @@
 
 ## 2. FacetEngine branches and recovery
 
-- [ ] 2.1 Fetch all heads with `--no-tags`, raise the default `GITACL_MAX_BRANCHES` anti-DoS ceiling to `1000` (from `100` in `config.rs`/`policy_store.rs` and `200` in `sync.rs`), propagate `max_branches` directly in `policy_store.rs`, reject only strictly above `max_branches` in `sync.rs`, and prune only deleted heads. Keep the default branch required.
+- [ ] 2.1 Fetch all heads with `--no-tags`, raise the default `GITACL_MAX_BRANCHES` anti-DoS ceiling to `1000` (from `100` in `config.rs`/`policy_store.rs` and `200` in `sync.rs`), propagate `max_branches` directly in `policy_store.rs`, keep `sync.rs:168`'s pre-insert ceiling check, and prune only deleted heads. Keep the default branch required.
 - [ ] 2.2 Key branch checkpoints and mappings by repository, facet key and main policy snapshot.
   Reuse immutable projected objects and validate every incoming edge before reuse.
 - [ ] 2.3 Apply the same main boundary timeline and canonical DAG writer to main and branch
