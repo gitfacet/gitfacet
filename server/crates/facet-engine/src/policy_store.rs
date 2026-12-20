@@ -445,21 +445,53 @@ impl NativePolicyStore {
         v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit())
     }
 }
-fn period_rule_visible(rule: &PeriodRule, path: &str) -> bool {
-    let included = rule.include_files.iter().any(|file| file == path)
-        || rule
-            .include_dirs
-            .iter()
-            .any(|dir| dir.is_empty() || path.starts_with(dir));
-    if !included {
-        return false;
+fn native_period_rule(rule: &PeriodRule) -> acl::NativePeriodRule {
+    acl::NativePeriodRule {
+        start_main: rule.start_main.map(|v| v.to_hex()),
+        include_dirs: rule.include_dirs.clone(),
+        include_files: rule.include_files.clone(),
+        exclude_paths: rule.exclude_paths.clone(),
+        history_no_splice: rule.history_no_splice,
     }
-    !rule.exclude_paths.iter().any(|excluded| {
-        path == excluded
-            || path
-                .strip_prefix(excluded)
-                .is_some_and(|suffix| suffix.starts_with('/'))
-    })
+}
+
+fn tree_has_visible_path(
+    repo: &gix::Repository,
+    id: gix::ObjectId,
+    prefix: &mut Vec<u8>,
+    rule: &acl::NativePeriodRule,
+) -> Result<bool> {
+    let tree = repo.find_tree(id)?;
+    for entry in tree.decode()?.entries {
+        let old = prefix.len();
+        prefix.extend_from_slice(entry.filename.as_bytes());
+        if entry.mode.is_tree() {
+            let may_contain = {
+                let dir = String::from_utf8_lossy(prefix);
+                rule.may_have_visible_descendants(&dir)
+            };
+            if may_contain {
+                prefix.push(b'/');
+                let found = tree_has_visible_path(repo, entry.oid.to_owned(), prefix, rule)?;
+                prefix.truncate(old);
+                if found {
+                    return Ok(true);
+                }
+            } else {
+                prefix.truncate(old);
+            }
+        } else {
+            let visible = {
+                let path = String::from_utf8_lossy(prefix);
+                rule.matches_path(&path)
+            };
+            prefix.truncate(old);
+            if visible {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn is_policy_path(path: &[u8]) -> bool {
@@ -1186,11 +1218,8 @@ impl PolicyStore for NativePolicyStore {
                     .unwrap_or(first_rule);
                 let commit = repo.find_commit(target_id)?;
                 let tree = commit.tree_id()?.detach();
-                let mut paths = Vec::new();
-                walk_tree_paths(&repo, tree, &mut Vec::new(), &mut paths)?;
-                Ok(paths
-                    .iter()
-                    .any(|(path, _)| period_rule_visible(rule, path)))
+                let native = native_period_rule(rule);
+                tree_has_visible_path(&repo, tree, &mut Vec::new(), &native)
             })
             .await
             .map_err(|error| anyhow::anyhow!(error.to_string()))?
@@ -1365,5 +1394,27 @@ impl PolicyStore for NativePolicyStore {
                 }
             }))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::native_period_rule;
+    use gitacl_core::{PeriodRule, Sha256};
+
+    #[test]
+    fn nested_regrant_under_excluded_prefix_remains_visible() {
+        let rule = native_period_rule(&PeriodRule {
+            start_main: None,
+            include_dirs: vec![String::new(), "a/secret/open/".to_string()],
+            include_files: Vec::new(),
+            exclude_paths: vec!["a/secret".to_string()],
+            history_no_splice: false,
+            rule_id: Sha256([0; 32]),
+        });
+        assert!(rule.may_have_visible_descendants("a"));
+        assert!(rule.may_have_visible_descendants("a/secret"));
+        assert!(rule.matches_path("a/secret/open/note.md"));
+        assert!(!rule.matches_path("a/secret/private.md"));
     }
 }

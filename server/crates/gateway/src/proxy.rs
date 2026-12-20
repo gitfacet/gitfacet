@@ -1910,6 +1910,7 @@ where
         };
         let mut views = Vec::new();
         let mut listed = 0usize;
+        let mut branch_failure = false;
         let default_branch = s.tenant.default_branch();
         for (branch, head) in &snapshot.heads {
             match self
@@ -1924,6 +1925,7 @@ where
                 Ok(BranchState::Hidden) => {}
                 Err(response) if branch == default_branch => return response,
                 Err(_) => {
+                    branch_failure = true;
                     tracing::error!(
                         error_kind = "branch_projection_failed",
                         "ALERT branch projection unavailable"
@@ -1941,15 +1943,17 @@ where
                 )
             };
         }
-        let cache_key = Self::visible_branches_cache_key(s, identity, &snapshot, &policy);
-        let visible_map = views
-            .iter()
-            .map(|view| (view.branch.clone(), view.clone()))
-            .collect::<BTreeMap<_, _>>();
-        self.visible_branches
-            .lock()
-            .unwrap()
-            .insert(cache_key, Arc::new(visible_map));
+        if !branch_failure {
+            let cache_key = Self::visible_branches_cache_key(s, identity, &snapshot, &policy);
+            let visible_map = views
+                .iter()
+                .map(|view| (view.branch.clone(), view.clone()))
+                .collect::<BTreeMap<_, _>>();
+            self.visible_branches
+                .lock()
+                .unwrap()
+                .insert(cache_key, Arc::new(visible_map));
+        }
         let caps = match self.native_capabilities(s, &views[0].filter).await {
             Ok(caps) => caps,
             Err(response) => return response,
@@ -2061,45 +2065,23 @@ where
         )
     }
 
-    /// Resolve the caller's visible branch set once for an immutable upstream snapshot.
-    /// Unknown branch names are deliberately absent from this map, so read routes can reject
-    /// them without running branch-specific ancestry or tree probes.
-    pub(crate) async fn visible_branch_views(
+    /// Look up a branch in the caller's cached visible branch map for the current immutable
+    /// snapshot. Returns `Some(true)` if cached as visible, `Some(false)` if cached as absent or
+    /// hidden, and `None` when no full snapshot advertisement has populated the cache yet.
+    pub(crate) fn cached_branch_visibility(
         &self,
         s: &RepoSession,
         identity: &AuthenticatedIdentity,
         snapshot: &BranchSnapshot,
         policy: &MainPolicySnapshot,
-    ) -> Result<Arc<BTreeMap<String, BranchView>>, Response<Body>> {
+        branch: &str,
+    ) -> Option<bool> {
         let cache_key = Self::visible_branches_cache_key(s, identity, snapshot, policy);
-        if let Some(views) = self.visible_branches.lock().unwrap().get(&cache_key) {
-            return Ok(views);
-        }
-        let mut views = BTreeMap::new();
-        for (branch, head) in &snapshot.heads {
-            match self
-                .ensure_facet_view_with_policy(s, identity, branch, head, policy)
-                .await
-            {
-                Ok(BranchState::Visible(view)) => {
-                    views.insert(branch.clone(), view);
-                }
-                Ok(BranchState::Empty | BranchState::Hidden) => {}
-                Err(response) if branch == s.tenant.default_branch() => return Err(response),
-                Err(_) => {
-                    tracing::error!(
-                        error_kind = "branch_projection_failed",
-                        "ALERT branch projection unavailable"
-                    );
-                }
-            }
-        }
-        let views = Arc::new(views);
         self.visible_branches
             .lock()
             .unwrap()
-            .insert(cache_key, Arc::clone(&views));
-        Ok(views)
+            .get(&cache_key)
+            .map(|views| views.contains_key(branch))
     }
 
     pub(crate) async fn ensure_facet_view_with_policy(

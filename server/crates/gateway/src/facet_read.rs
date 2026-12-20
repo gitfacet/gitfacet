@@ -231,14 +231,12 @@ where
                 Err(response) => return response,
             }
         } else {
-            let views = match self
-                .visible_branch_views(&session, &identity, &snapshot, &policy)
-                .await
+            if self.cached_branch_visibility(&session, &identity, &snapshot, &policy, &branch)
+                == Some(false)
             {
-                Ok(views) => views,
-                Err(response) => return response,
-            };
-            let Some(head) = views.get(&branch).and_then(|_| snapshot.heads.get(&branch)) else {
+                return not_found();
+            }
+            let Some(head) = snapshot.heads.get(&branch) else {
                 return not_found();
             };
             match self
@@ -246,7 +244,7 @@ where
                 .await
             {
                 Ok(state) => state,
-                Err(response) => return response,
+                Err(_) => return not_found(),
             }
         };
         let BranchState::Visible(view) = state else {
@@ -463,14 +461,12 @@ where
                 Err(response) => return response,
             }
         } else {
-            let views = match self
-                .visible_branch_views(&session, &identity, &snapshot, &policy)
-                .await
+            if self.cached_branch_visibility(&session, &identity, &snapshot, &policy, &branch)
+                == Some(false)
             {
-                Ok(views) => views,
-                Err(response) => return response,
-            };
-            let Some(head) = views.get(&branch).and_then(|_| snapshot.heads.get(&branch)) else {
+                return not_found();
+            }
+            let Some(head) = snapshot.heads.get(&branch) else {
                 return not_found();
             };
             match self
@@ -478,7 +474,7 @@ where
                 .await
             {
                 Ok(state) => state,
-                Err(response) => return response,
+                Err(_) => return not_found(),
             }
         };
         let BranchState::Visible(view) = state else {
