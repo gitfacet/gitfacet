@@ -2054,6 +2054,16 @@ where
         if periods.rules.is_empty() {
             return Ok(BranchState::Empty);
         }
+        if branch != s.tenant.default_branch()
+            && !self
+                .gw
+                .policy
+                .has_visible_source_path(s, head, &periods)
+                .await
+                .map_err(|_| unavailable())?
+        {
+            return Ok(BranchState::Hidden);
+        }
         let key = FacetKey {
             repo: s.cache_key(),
             filter_hash: periods.filter_hash,

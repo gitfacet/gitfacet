@@ -10,9 +10,9 @@ use anyhow::{bail, Result};
 
 use crate::acl_store::{CommitRenames, RightsLogEntry};
 use crate::facet_types::{
-    EngineError, EngineHealth, FacetBlob, FacetKey, FacetTree, FanoutOutcome, FanoutRequest,
-    FreshnessDecision, FreshnessRequest, Oid, ProjectOutcome, ProjectRequest, ReplayOutcome,
-    ReplayRequest,
+    EngineError, EngineHealth, FacetBlob, FacetKey, FacetPeriods, FacetTree, FanoutOutcome,
+    FanoutRequest, FreshnessDecision, FreshnessRequest, Oid, ProjectOutcome, ProjectRequest,
+    ReplayOutcome, ReplayRequest,
 };
 use crate::types::{
     AuthenticatedIdentity, BranchSnapshot, ProtectedResourceMetadata, RepoSession, RequestTarget,
@@ -370,6 +370,17 @@ pub trait PolicyStore: Send + Sync {
         _s: &RepoSession,
         _left: &str,
         _right: &str,
+    ) -> impl Future<Output = Result<bool>> + Send {
+        async { Ok(true) }
+    }
+
+    /// Return whether a source branch contains a path visible under the supplied main policy.
+    /// Implementations may use this cheap probe to avoid projecting hidden-only branches.
+    fn has_visible_source_path(
+        &self,
+        _s: &RepoSession,
+        _head: &str,
+        _periods: &FacetPeriods,
     ) -> impl Future<Output = Result<bool>> + Send {
         async { Ok(true) }
     }

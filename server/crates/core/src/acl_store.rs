@@ -397,6 +397,18 @@ impl<P: PolicyStore> AclStore<P> {
             .map_err(source_error)
     }
 
+    pub async fn has_visible_source_path(
+        &self,
+        s: &RepoSession,
+        head: &str,
+        periods: &crate::FacetPeriods,
+    ) -> Result<bool, RulesError> {
+        self.source
+            .has_visible_source_path(s, head, periods)
+            .await
+            .map_err(source_error)
+    }
+
     /// Repository loading lock, waited for at most `loading_wait` (never unbounded).
     async fn lock_loading(
         &self,

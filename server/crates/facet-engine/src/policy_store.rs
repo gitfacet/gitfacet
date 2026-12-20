@@ -1,6 +1,9 @@
 //! PolicyStore backed by a local bare main.git repository.
 use anyhow::{bail, Result};
-use gitacl_core::{BranchSnapshot, CommitRenames, PolicyStore, RepoSession, RightsLogEntry};
+use gitacl_core::{
+    BranchSnapshot, CommitRenames, FacetPeriods, PeriodRule, PolicyStore, RepoSession,
+    RightsLogEntry,
+};
 use gix::bstr::ByteSlice;
 use sha2::Digest;
 use std::collections::{BTreeMap, HashMap};
@@ -361,6 +364,23 @@ impl NativePolicyStore {
         v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit())
     }
 }
+fn period_rule_visible(rule: &PeriodRule, path: &str) -> bool {
+    let included = rule.include_files.iter().any(|file| file == path)
+        || rule
+            .include_dirs
+            .iter()
+            .any(|dir| dir.is_empty() || path.starts_with(dir));
+    if !included {
+        return false;
+    }
+    !rule.exclude_paths.iter().any(|excluded| {
+        path == excluded
+            || path
+                .strip_prefix(excluded)
+                .is_some_and(|suffix| suffix.starts_with('/'))
+    })
+}
+
 fn is_policy_path(path: &[u8]) -> bool {
     path == b".permissions" || path.ends_with(b"/.permissions") || path.starts_with(b".org/")
 }
@@ -1034,6 +1054,30 @@ impl PolicyStore for NativePolicyStore {
         async move {
             let out = me.run(s, &["merge-base", &left, &right])?;
             Ok(!out.is_empty())
+        }
+    }
+    fn has_visible_source_path(
+        &self,
+        s: &RepoSession,
+        head: &str,
+        periods: &FacetPeriods,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send {
+        let me = self.clone();
+        let head = head.to_string();
+        let periods = periods.clone();
+        async move {
+            let Some(rule) = periods.rules.last() else {
+                return Ok(false);
+            };
+            let repo = me.open(s)?;
+            let id = gix::ObjectId::from_hex(head.as_bytes())?;
+            let commit = repo.find_commit(id)?;
+            let tree = commit.tree_id()?.detach();
+            let mut paths = Vec::new();
+            walk_tree_paths(&repo, tree, &mut Vec::new(), &mut paths)?;
+            Ok(paths
+                .iter()
+                .any(|(path, _)| period_rule_visible(rule, path)))
         }
     }
     fn exact_renames_at(
