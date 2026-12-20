@@ -82,6 +82,8 @@ impl ColdWalk {
     }
 }
 
+const MAX_SIMPLIFY_EDGE_VISITS: usize = 10_000_000;
+
 /// Search breadth first so a side branch cannot exhaust the old history
 /// before we discover a nearby checkpoint on the other parent.
 pub fn is_ancestor(repo: &gix::Repository, ancestor: Oid, descendant: Oid) -> bool {
@@ -96,20 +98,28 @@ pub fn try_is_ancestor(
     descendant: Oid,
     max_visits: usize,
 ) -> Result<bool, EngineError> {
+    let mut remaining = max_visits;
+    try_is_ancestor_budgeted(repo, ancestor, descendant, &mut remaining)
+}
+
+fn try_is_ancestor_budgeted(
+    repo: &gix::Repository,
+    ancestor: Oid,
+    descendant: Oid,
+    remaining_visits: &mut usize,
+) -> Result<bool, EngineError> {
     if ancestor == descendant {
         return Ok(true);
     }
     let mut queue = std::collections::VecDeque::from([descendant]);
     let mut seen = HashSet::new();
-    let mut visits = 0usize;
     while let Some(current) = queue.pop_front() {
         if !seen.insert(current) {
             continue;
         }
-        visits = visits.checked_add(1).ok_or(EngineError::BudgetExceeded)?;
-        if visits > max_visits {
-            return Err(EngineError::BudgetExceeded);
-        }
+        *remaining_visits = remaining_visits
+            .checked_sub(1)
+            .ok_or(EngineError::BudgetExceeded)?;
         let ps = commit::commit_parents(repo, current)?;
         if ps.contains(&ancestor) {
             return Ok(true);
@@ -230,7 +240,7 @@ fn active_rule_index(
 fn simplify_parents(
     repo: &gix::Repository,
     parents: Vec<Oid>,
-    max_visits: usize,
+    remaining_visits: &mut usize,
 ) -> Result<Vec<Oid>, EngineError> {
     let mut unique = Vec::new();
     for parent in parents {
@@ -241,7 +251,7 @@ fn simplify_parents(
     let mut keep = vec![true; unique.len()];
     for i in 0..unique.len() {
         for j in 0..unique.len() {
-            if i != j && try_is_ancestor(repo, unique[i], unique[j], max_visits)? {
+            if i != j && try_is_ancestor_budgeted(repo, unique[i], unique[j], remaining_visits)? {
                 keep[i] = false;
                 break;
             }
@@ -535,6 +545,7 @@ pub fn project_facet(
         None
     };
     let mut skipped = 0usize;
+    let mut simplify_visits = MAX_SIMPLIFY_EDGE_VISITS;
     for main_oid in ordered.iter().copied() {
         if started.elapsed() > config.max_rebuild_wall_time {
             return Err(EngineError::BudgetExceeded);
@@ -575,11 +586,7 @@ pub fn project_facet(
                 }
             }
         }
-        facet_parents = simplify_parents(
-            &facet_repo,
-            facet_parents,
-            config.ancestry_max_commits.max(1),
-        )?;
+        facet_parents = simplify_parents(&facet_repo, facet_parents, &mut simplify_visits)?;
         let visible_rule = !rule.include_dirs.is_empty() || !rule.include_files.is_empty();
         let target_tree =
             filtered.or_else(|| (visible_rule && !facet_parents.is_empty()).then_some(EMPTY_TREE));

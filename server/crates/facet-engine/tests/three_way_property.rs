@@ -486,3 +486,51 @@ fn git_bloom_and_odb_rebuilds_agree_on_seeded_policy_dags() {
         assert_eq!(plain.m2f, accelerated.m2f, "seed {seed}");
     }
 }
+
+#[test]
+fn deep_merge_beyond_ancestry_max_commits_simplifies_cleanly() {
+    let fixture = PropertyFixture::new(909);
+    std::fs::create_dir_all(fixture.work.join("public")).unwrap();
+    // Build >110 commits on main (beyond default ancestry_max_commits = 100), then merge a side branch.
+    for i in 0..115 {
+        std::fs::write(fixture.work.join("public/main.txt"), format!("main-{i}\n")).unwrap();
+        git(&fixture.work, &["add", "-A"]);
+        git(&fixture.work, &["commit", "-q", "-m", &format!("main-{i}")]);
+    }
+    git(&fixture.work, &["checkout", "-q", "-b", "side"]);
+    std::fs::write(fixture.work.join("public/side.txt"), "side-1\n").unwrap();
+    git(&fixture.work, &["add", "-A"]);
+    git(&fixture.work, &["commit", "-q", "-m", "side-1"]);
+    git(&fixture.work, &["checkout", "-q", "main"]);
+    std::fs::write(fixture.work.join("public/main.txt"), "after\n").unwrap();
+    git(&fixture.work, &["add", "-A"]);
+    git(&fixture.work, &["commit", "-q", "-m", "main-after-fork"]);
+    git(
+        &fixture.work,
+        &["merge", "-q", "--no-ff", "side", "-m", "merge deep side"],
+    );
+    git(
+        &fixture.work,
+        &["push", "-q", fixture.main.path().to_str().unwrap(), "main"],
+    );
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&fixture.work)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let tip = Oid::from_hex(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+
+    let rule = PeriodRule {
+        rule_id: Sha256([0; 32]),
+        start_main: None,
+        include_dirs: vec!["public/".into()],
+        include_files: Vec::new(),
+        exclude_paths: Vec::new(),
+        history_no_splice: false,
+    };
+    let (bytes, hash) = periods_codec::encode(&[rule]);
+    let periods = periods_codec::decode_and_verify(&bytes, hash, 10, 65536).unwrap();
+    let outcome = project(&fixture, tip, periods, ProjectionMode::Rebuild, None);
+    assert!(outcome.facet_tip.is_some());
+}

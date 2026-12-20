@@ -755,7 +755,7 @@ impl<P: PolicyStore> AclStore<P> {
         let unavailable = source_error;
         let observations = self
             .source
-            .dag_renames_at(s, head, self.limits.chain_walk)
+            .dag_renames_at(s, head, self.limits.chain_walk.saturating_add(1))
             .await
             .map_err(unavailable)?;
         if observations.len() > self.limits.chain_walk {
@@ -1495,15 +1495,17 @@ mod tests {
             &self,
             _s: &RepoSession,
             from: &str,
-            _limit: usize,
+            limit: usize,
         ) -> Result<Vec<CommitRenames>> {
-            Ok(self
+            let mut list = self
                 .renames
                 .lock()
                 .unwrap()
                 .get(from)
                 .cloned()
-                .unwrap_or_default())
+                .unwrap_or_default();
+            list.truncate(limit);
+            Ok(list)
         }
     }
 
@@ -1920,5 +1922,48 @@ mod tests {
         assert!(store.rules_at(&session("fast"), H1).await.is_ok());
         assert!(t.elapsed() < std::time::Duration::from_secs(2));
         first.abort();
+    }
+
+    #[tokio::test]
+    async fn move_scan_truncation_is_refused_even_when_main_is_shorter() {
+        // Short 2-commit main history, but 4 reachable commits including a side branch.
+        // With chain_walk = 3, requesting chain_walk + 1 exposes the 4th commit and fails closed.
+        let src = Hist::linear(2, |_| DIR_CLAIRE);
+        src.renames.lock().unwrap().insert(
+            cid(2),
+            vec![
+                CommitRenames {
+                    commit: cid(2),
+                    parents: vec![cid(1), cid(10)],
+                    renames: vec![],
+                    edge_renames: vec![vec![], vec![]],
+                },
+                CommitRenames {
+                    commit: cid(10),
+                    parents: vec![cid(11)],
+                    renames: vec![],
+                    edge_renames: vec![vec![]],
+                },
+                CommitRenames {
+                    commit: cid(11),
+                    parents: vec![cid(1)],
+                    renames: vec![],
+                    edge_renames: vec![vec![]],
+                },
+                CommitRenames {
+                    commit: cid(1),
+                    parents: vec![],
+                    renames: vec![],
+                    edge_renames: vec![],
+                },
+            ],
+        );
+        let mut store = AclStore::with_source(src);
+        store.limits.chain_walk = 3;
+        assert!(matches!(
+            store.view_at(&sess(), &cid(2), "claire").await,
+            Err(ViewError::Rules(RulesError::Unavailable(msg)))
+                if msg.contains("move scan exceeded limit")
+        ));
     }
 }
