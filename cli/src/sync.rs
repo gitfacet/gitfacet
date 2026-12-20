@@ -468,6 +468,40 @@ fn verified_candidate(
     Ok(candidate)
 }
 
+fn tracked_branch(root: &Path) -> SyncResult<(String, String, String)> {
+    let branch =
+        git(root, &["symbolic-ref", "--no-recurse", "HEAD"]).map_err(|_| Stop::Unsupported)?;
+    let name = branch
+        .strip_prefix("refs/heads/")
+        .ok_or(Stop::Unsupported)?;
+    // Reject ambiguous upstreams instead of silently choosing the last value.
+    let setting = |key: &str| {
+        let mut value = git(
+            root,
+            &["config", "-z", "--get-all", &format!("branch.{name}.{key}")],
+        )
+        .map_err(|_| Stop::Unsupported)?;
+        if value.pop() != Some('\0') || value.contains('\0') {
+            return Err(Stop::Unsupported);
+        }
+        Ok(value)
+    };
+    if setting("remote")? != "origin" {
+        return Err(Stop::Unsupported);
+    }
+    let merge_ref = setting("merge")?;
+    let remote_branch = merge_ref
+        .strip_prefix("refs/heads/")
+        .ok_or(Stop::Unsupported)?;
+    git(root, &["check-ref-format", &merge_ref]).map_err(|_| Stop::Unsupported)?;
+    let track = format!("refs/remotes/origin/{remote_branch}");
+    // A symbolic destination could redirect the fetch to an unrelated branch.
+    if git_test(root, &["symbolic-ref", "-q", &track]).map_err(|_| Stop::Unsupported)? {
+        return Err(Stop::Unsupported);
+    }
+    Ok((branch, merge_ref, track))
+}
+
 fn sync(out: &mut SyncOutput, purge: bool) -> SyncResult<()> {
     let repo = Repo::open()?;
     let root = &repo.root;
@@ -504,25 +538,7 @@ fn sync(out: &mut SyncOutput, purge: bool) -> SyncResult<()> {
     {
         return Err(Stop::Unsupported);
     }
-    let branch = git(root, &["symbolic-ref", "HEAD"]).map_err(|_| Stop::Unsupported)?;
-    let name = branch
-        .strip_prefix("refs/heads/")
-        .ok_or(Stop::Unsupported)?;
-    let merge_ref =
-        git(root, &["config", &format!("branch.{name}.merge")]).map_err(|_| Stop::Unsupported)?;
-    let remote_branch = merge_ref
-        .strip_prefix("refs/heads/")
-        .ok_or(Stop::Unsupported)?;
-    git(root, &["check-ref-format", &merge_ref]).map_err(|_| Stop::Unsupported)?;
-    let track = format!("refs/remotes/origin/{remote_branch}");
-    if git(root, &["config", &format!("branch.{name}.remote")]).map_err(|_| Stop::Unsupported)?
-        != "origin"
-        || git(root, &["symbolic-ref", "refs/remotes/origin/HEAD"])
-            .map_err(|_| Stop::Unsupported)?
-            != track
-    {
-        return Err(Stop::Unsupported);
-    }
+    let (branch, merge_ref, track) = tracked_branch(root)?;
     let host =
         Binding::load(root, &Store::load().map_err(|_| Stop::Access)?).map_err(|_| Stop::Access)?;
     let binding = state::digest(&[
@@ -531,6 +547,7 @@ fn sync(out: &mut SyncOutput, purge: bool) -> SyncResult<()> {
         &track,
         &serde_json::to_string(&host).map_err(|_| Stop::Local)?,
     ]);
+    let resuming = pending.is_some();
     let mut j = if let Some(mut j) = pending {
         if j.binding != binding || j.track != track {
             return Err(Stop::Recovery);
@@ -560,6 +577,10 @@ fn sync(out: &mut SyncOutput, purge: bool) -> SyncResult<()> {
     }
     repo.save(&j)?;
     let result = synchronize(&repo, &mut j, &merge_ref, &host, out);
+    // A failed fetch cannot replace evidence saved before an interruption.
+    if resuming && j.phase == Phase::BeforeFetch && result.is_err() {
+        return result;
+    }
     // Retain every pin when the state of the main checkout is uncertain.
     if j.phase == Phase::FilesInstalled {
         // Any unexpected I/O failure after checkout must leave both pins intact.
@@ -575,6 +596,51 @@ fn sync(out: &mut SyncOutput, purge: bool) -> SyncResult<()> {
     Ok(())
 }
 
+fn fetch_tracked(root: &Path, host: &Binding, merge_ref: &str, track: &str) -> SyncResult<()> {
+    // Disable opportunistic updates through remote.origin.fetch. Inspect only
+    // Git's own C-locale diagnostics from this fetch, never a later snapshot.
+    let fetch = command(root)
+        .env("LC_ALL", "C")
+        .args([
+            "fetch",
+            "--no-write-fetch-head",
+            "--no-tags",
+            "--no-prune",
+            "--no-recurse-submodules",
+            "--no-auto-maintenance",
+            "--refmap=",
+            "origin",
+            &format!("+{merge_ref}:{track}"),
+        ])
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|_| Stop::Retry)?;
+    if !fetch.status.success() {
+        let current = Store::load().map_err(|_| Stop::Access)?;
+        if Binding::load(root, &current).as_ref().ok() != Some(host)
+            || current.hosts[&host.origin].profiles[&host.profile]
+                .id_token
+                .is_none()
+        {
+            return Err(Stop::Access);
+        }
+        // Git emits this exact error after resolving a literal ref against
+        // the advertisement. A generic fetch failure proves no absence.
+        let missing = format!("fatal: couldn't find remote ref {merge_ref}");
+        let stderr = String::from_utf8_lossy(&fetch.stderr);
+        if stderr.lines().any(|line| {
+            line == missing
+                || line.starts_with("fatal: Authentication failed for ")
+                || (line.starts_with("fatal: unable to access ")
+                    && line.ends_with("The requested URL returned error: 403"))
+        }) {
+            return Err(Stop::Access);
+        }
+        return Err(Stop::Retry);
+    }
+    Ok(())
+}
+
 fn synchronize(
     repo: &Repo,
     j: &mut Journal,
@@ -584,31 +650,7 @@ fn synchronize(
 ) -> SyncResult<()> {
     let root = &repo.root;
     out.old_remote = Some(j.tracking.clone());
-    if git(
-        root,
-        &[
-            "fetch",
-            "--no-write-fetch-head",
-            "--no-tags",
-            "--no-prune",
-            "--no-recurse-submodules",
-            "--no-auto-maintenance",
-            "origin",
-            &format!("+{merge_ref}:{}", j.track),
-        ],
-    )
-    .is_err()
-    {
-        let current = Store::load().map_err(|_| Stop::Access)?;
-        if Binding::load(root, &current).as_ref().ok() != Some(host)
-            || current.hosts[&host.origin].profiles[&host.profile]
-                .id_token
-                .is_none()
-        {
-            return Err(Stop::Access);
-        }
-        return Err(Stop::Retry);
-    }
+    fetch_tracked(root, host, merge_ref, &j.track)?;
     let new = oid(root, &j.track).map_err(|_| Stop::Access)?;
     out.new_remote = Some(new.clone());
     if Binding::load(root, &Store::load().map_err(|_| Stop::Access)?)
@@ -638,9 +680,20 @@ fn synchronize(
     let originals = if contained || ancestor(root, head, &old)? {
         vec![]
     } else {
-        let base = git(root, &["merge-base", "--all", &old, head]).map_err(|_| Stop::Base)?;
-        if !valid_oid(&base) {
-            return Err(Stop::Base);
+        let base = command(root)
+            .args(["merge-base", "--all", &old, head])
+            .output()
+            .map_err(|_| Stop::Base)?;
+        match base.status.code() {
+            Some(0) if valid_oid(String::from_utf8_lossy(&base.stdout).trim_end()) => {}
+            Some(1) => {
+                // O is known but the checkout has no fork on its line. Pin
+                // the entire unrelated history without attempting replay.
+                let range = commits(root, &old, head)?;
+                out.quarantine_ref = Some(repo.quarantine(j, &range, 0, "unknown_ancestry")?);
+                return Err(Stop::Quarantined);
+            }
+            _ => return Err(Stop::Base),
         }
         commits(root, &old, head)?
     };
