@@ -338,7 +338,10 @@ fn walk_tree_paths(
             walk_tree_paths(repo, entry.oid.to_owned(), prefix, out)?;
             prefix.truncate(old);
         } else {
-            out.push((String::from_utf8(prefix.clone())?, entry.oid.to_owned()));
+            out.push((
+                String::from_utf8_lossy(prefix).into_owned(),
+                entry.oid.to_owned(),
+            ));
             prefix.truncate(old);
         }
     }
@@ -360,7 +363,7 @@ fn walk_policy_tree(
             prefix.truncate(old);
         } else {
             if is_policy_path(prefix) {
-                let path = String::from_utf8(prefix.clone())?;
+                let path = String::from_utf8_lossy(prefix).into_owned();
                 if !acl::is_policy_file(&path) {
                     prefix.truncate(old);
                     continue;
@@ -397,50 +400,190 @@ fn commit_id(repo: &gix::Repository, head: &str) -> Result<gix::ObjectId> {
     Ok(commit.tree_id()?.detach())
 }
 
+fn collect_tree_blobs(
+    repo: &gix::Repository,
+    tree_id: gix::ObjectId,
+    prefix: &mut Vec<u8>,
+    out: &mut Vec<(String, String)>,
+) -> Result<()> {
+    let tree = repo.find_tree(tree_id)?;
+    for entry in tree.decode()?.entries {
+        let old_len = prefix.len();
+        prefix.extend_from_slice(entry.filename.as_bytes());
+        if entry.mode.is_tree() {
+            prefix.push(b'/');
+            collect_tree_blobs(repo, entry.oid.to_owned(), prefix, out)?;
+        } else {
+            out.push((
+                String::from_utf8_lossy(prefix).into_owned(),
+                entry.oid.to_owned().to_hex().to_string(),
+            ));
+        }
+        prefix.truncate(old_len);
+    }
+    Ok(())
+}
+
+/// Collect exact deletions and additions for one tree edge without walking unchanged trees.
+/// Entries are sorted by Git's raw filename bytes, so a two-pointer merge visits only changed
+/// subtrees. In-place blob modifications are deliberately ignored because they are neither a
+/// deletion nor an addition for exact rename detection.
+fn diff_trees(
+    repo: &gix::Repository,
+    parent_tree: gix::ObjectId,
+    child_tree: gix::ObjectId,
+    prefix: &mut Vec<u8>,
+    deleted: &mut Vec<(String, String)>,
+    added: &mut Vec<(String, String)>,
+) -> Result<()> {
+    if parent_tree == child_tree {
+        return Ok(());
+    }
+    let parent_object = repo.find_tree(parent_tree)?;
+    let child_object = repo.find_tree(child_tree)?;
+    let parent = parent_object.decode()?.entries;
+    let child = child_object.decode()?.entries;
+    let mut before = 0;
+    let mut after = 0;
+    while before < parent.len() || after < child.len() {
+        match (parent.get(before), child.get(after)) {
+            (Some(old), Some(new)) => match old.filename.as_bytes().cmp(new.filename.as_bytes()) {
+                std::cmp::Ordering::Less => {
+                    collect_entry(
+                        repo,
+                        old.filename.as_bytes(),
+                        old.oid.to_owned(),
+                        old.mode.is_tree(),
+                        prefix,
+                        deleted,
+                    )?;
+                    before += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    collect_entry(
+                        repo,
+                        new.filename.as_bytes(),
+                        new.oid.to_owned(),
+                        new.mode.is_tree(),
+                        prefix,
+                        added,
+                    )?;
+                    after += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    let old_is_tree = old.mode.is_tree();
+                    let new_is_tree = new.mode.is_tree();
+                    let old_is_blob = !old_is_tree;
+                    let new_is_blob = !new_is_tree;
+                    if old.oid == new.oid && old_is_tree == new_is_tree {
+                        // Equal entries, including equal subtrees, need no descent.
+                    } else if old_is_tree && new_is_tree {
+                        let old_len = prefix.len();
+                        prefix.extend_from_slice(old.filename.as_bytes());
+                        prefix.push(b'/');
+                        diff_trees(
+                            repo,
+                            old.oid.to_owned(),
+                            new.oid.to_owned(),
+                            prefix,
+                            deleted,
+                            added,
+                        )?;
+                        prefix.truncate(old_len);
+                    } else if old_is_blob && new_is_blob {
+                        // A modification at the same path is not a move candidate.
+                    } else {
+                        collect_entry(
+                            repo,
+                            old.filename.as_bytes(),
+                            old.oid.to_owned(),
+                            old_is_tree,
+                            prefix,
+                            deleted,
+                        )?;
+                        collect_entry(
+                            repo,
+                            new.filename.as_bytes(),
+                            new.oid.to_owned(),
+                            new_is_tree,
+                            prefix,
+                            added,
+                        )?;
+                    }
+                    before += 1;
+                    after += 1;
+                }
+            },
+            (Some(old), None) => {
+                collect_entry(
+                    repo,
+                    old.filename.as_bytes(),
+                    old.oid.to_owned(),
+                    old.mode.is_tree(),
+                    prefix,
+                    deleted,
+                )?;
+                before += 1;
+            }
+            (None, Some(new)) => {
+                collect_entry(
+                    repo,
+                    new.filename.as_bytes(),
+                    new.oid.to_owned(),
+                    new.mode.is_tree(),
+                    prefix,
+                    added,
+                )?;
+                after += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    Ok(())
+}
+
+fn collect_entry(
+    repo: &gix::Repository,
+    filename: &[u8],
+    oid: gix::ObjectId,
+    is_tree: bool,
+    prefix: &mut Vec<u8>,
+    out: &mut Vec<(String, String)>,
+) -> Result<()> {
+    let old_len = prefix.len();
+    prefix.extend_from_slice(filename);
+    if is_tree {
+        prefix.push(b'/');
+        collect_tree_blobs(repo, oid, prefix, out)?;
+    } else {
+        out.push((
+            String::from_utf8_lossy(prefix).into_owned(),
+            oid.to_hex().to_string(),
+        ));
+    }
+    prefix.truncate(old_len);
+    Ok(())
+}
+
 fn rename_pairs_for_edge(
     repo: &gix::Repository,
     parent_tree: Option<gix::ObjectId>,
     commit_tree: gix::ObjectId,
-    trees: &mut HashMap<gix::ObjectId, Vec<(String, String)>>,
 ) -> Result<Vec<(String, String)>> {
-    let paths = |tree: gix::ObjectId,
-                 trees: &mut HashMap<gix::ObjectId, Vec<(String, String)>>|
-     -> Result<Vec<(String, String)>> {
-        if let Some(paths) = trees.get(&tree) {
-            return Ok(paths.clone());
-        }
-        let mut entries = Vec::new();
-        walk_tree_paths(repo, tree, &mut Vec::new(), &mut entries)?;
-        let paths = entries
-            .into_iter()
-            .map(|(path, oid)| (path, oid.to_hex().to_string()))
-            .collect::<Vec<_>>();
-        trees.insert(tree, paths.clone());
-        Ok(paths)
-    };
-    let before = parent_tree
-        .map(|tree| paths(tree, trees))
-        .transpose()?
-        .unwrap_or_default();
-    let after = paths(commit_tree, trees)?;
-    let after_by_path = after
-        .iter()
-        .map(|(path, oid)| (path.as_str(), oid.as_str()))
-        .collect::<HashMap<_, _>>();
-    let before_by_path = before
-        .iter()
-        .map(|(path, oid)| (path.as_str(), oid.as_str()))
-        .collect::<HashMap<_, _>>();
-    let deleted = before
-        .iter()
-        .filter(|(path, oid)| after_by_path.get(path.as_str()) != Some(&oid.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
-    let added = after
-        .iter()
-        .filter(|(path, oid)| before_by_path.get(path.as_str()) != Some(&oid.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
+    let mut deleted = Vec::new();
+    let mut added = Vec::new();
+    if let Some(parent_tree) = parent_tree {
+        diff_trees(
+            repo,
+            parent_tree,
+            commit_tree,
+            &mut Vec::new(),
+            &mut deleted,
+            &mut added,
+        )?;
+    } else {
+        collect_tree_blobs(repo, commit_tree, &mut Vec::new(), &mut added)?;
+    }
     Ok(gitacl_core::pair_renames(&deleted, &added))
 }
 
@@ -448,24 +591,18 @@ fn in_process_renames(
     repo: &gix::Repository,
     commits: Vec<(String, Vec<String>)>,
 ) -> Result<Vec<CommitRenames>> {
-    let mut trees = HashMap::new();
     let mut result = Vec::with_capacity(commits.len());
     for (commit, parents) in commits {
         let commit_id = gix::ObjectId::from_hex(commit.as_bytes())?;
         let commit_tree = repo.find_commit(commit_id)?.tree_id()?.detach();
         let mut edge_renames = Vec::with_capacity(parents.len().max(1));
         if parents.is_empty() {
-            edge_renames.push(rename_pairs_for_edge(repo, None, commit_tree, &mut trees)?);
+            edge_renames.push(rename_pairs_for_edge(repo, None, commit_tree)?);
         } else {
             for parent in &parents {
                 let parent_id = gix::ObjectId::from_hex(parent.as_bytes())?;
                 let parent_tree = repo.find_commit(parent_id)?.tree_id()?.detach();
-                edge_renames.push(rename_pairs_for_edge(
-                    repo,
-                    Some(parent_tree),
-                    commit_tree,
-                    &mut trees,
-                )?);
+                edge_renames.push(rename_pairs_for_edge(repo, Some(parent_tree), commit_tree)?);
             }
         }
         let renames = edge_renames.first().cloned().unwrap_or_default();
@@ -726,10 +863,10 @@ impl PolicyStore for NativePolicyStore {
                     return Ok(entries);
                 }
             }
-            // Path-limited rev-list rewrites parent columns to the previous matching policy
-            // commit. Read only the commit ids from the path-limited first-parent log, then read
-            // each full raw commit header separately. This preserves merge parents, adoption
-            // roots, and unrelated parent edges while retaining the resolved main-tree diff.
+            // Path-limited log yields the policy commits. Read their original parent columns
+            // directly from the local object database so one query does not spawn a subprocess
+            // per commit. This preserves merge parents, adoption roots, and unrelated parent
+            // edges while retaining the resolved main-tree diff.
             let n = limit.to_string();
             let out = me.run(
                 s,
@@ -745,25 +882,23 @@ impl PolicyStore for NativePolicyStore {
                     ":(glob)**/.permissions",
                 ],
             )?;
+            let repo = me.open(s)?;
             let mut result = Vec::new();
             for commit in String::from_utf8(out)?
                 .lines()
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
             {
-                let raw = me.run(s, &["rev-list", "--parents", "-1", commit])?;
-                let raw_text = String::from_utf8(raw)?;
-                let mut fields = raw_text.split_whitespace().map(str::to_string);
-                let Some(original) = fields.next() else {
-                    continue;
-                };
-                if original != commit {
-                    bail!("inconsistent policy commit header for {commit}");
-                }
+                let id = gix::ObjectId::from_hex(commit.as_bytes())?;
+                let commit_object = repo.find_commit(id)?;
+                let parents = commit_object
+                    .parent_ids()
+                    .map(|parent| parent.to_owned().to_hex().to_string())
+                    .collect();
                 result.push(RightsLogEntry {
                     filtered: commit.to_string(),
-                    original,
-                    parents: fields.collect(),
+                    original: commit.to_string(),
+                    parents,
                 });
             }
             if gitacl_core::is_commit_id(&h) {

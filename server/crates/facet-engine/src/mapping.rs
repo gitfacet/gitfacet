@@ -296,3 +296,47 @@ pub fn stage_mapping_updates(
         .collect();
     write_tree(&r, roots).map(|id| core_oid(id).unwrap())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn oid(last: u8) -> Oid {
+        let mut bytes = [0; 20];
+        bytes[19] = last;
+        Oid(bytes)
+    }
+
+    #[test]
+    fn saved_and_new_collisions_reduce_and_both_roots_remain_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        gix::init_bare(dir.path()).unwrap();
+        let key = oid(1);
+        let other_key = oid(2);
+        let high = oid(9);
+        let low = oid(3);
+        let value = oid(4);
+        let saved = stage_mapping_updates(dir.path(), None, &[(key, high)]).unwrap();
+        let updated = stage_mapping_updates(
+            dir.path(),
+            Some(saved),
+            &[(key, low), (key, high), (other_key, value)],
+        )
+        .unwrap();
+        assert_eq!(
+            enumerate(dir.path(), updated).unwrap(),
+            vec![(key, low), (other_key, value)]
+        );
+
+        let reverse = stage_mapping_updates(
+            dir.path(),
+            None,
+            &[(high, key), (low, key), (value, other_key)],
+        )
+        .unwrap();
+        assert_eq!(
+            enumerate(dir.path(), reverse).unwrap(),
+            vec![(low, key), (value, other_key), (high, key)]
+        );
+    }
+}

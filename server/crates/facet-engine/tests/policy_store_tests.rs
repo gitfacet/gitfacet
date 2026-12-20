@@ -1,6 +1,8 @@
 use gitacl_core::acl_store::{AclStore, RulesError};
 use gitacl_core::{PolicyStore, RepoSession, TenantContext, UpstreamAccess};
 use gitfacet_engine::policy_store::NativePolicyStore;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStringExt;
 use std::process::Command;
 use std::sync::Arc;
 use tempfile::tempdir;
@@ -271,6 +273,85 @@ async fn exact_renames_at_reports_exact_content_renames() {
             .iter()
             .any(|(from, to)| from == "old.txt" && to == "new.txt")
     }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exact_renames_ignore_copy_of_an_old_blob_when_the_source_is_modified() {
+    let dir = tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    run_git(&work, &["init", "-b", "main"]);
+    run_git(&work, &["config", "user.name", "tests"]);
+    run_git(&work, &["config", "user.email", "tests@example.invalid"]);
+    std::fs::write(work.join("A"), b"old content").unwrap();
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-m", "initial"]);
+    std::fs::write(work.join("A"), b"new content").unwrap();
+    std::fs::write(work.join("B"), b"old content").unwrap();
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-m", "modify and copy"]);
+    let head = git_head(&work);
+    let remote = dir.path().join("tenant/org/repo/main.git");
+    std::fs::create_dir_all(remote.parent().unwrap()).unwrap();
+    Command::new("git")
+        .args(["init", "--bare"])
+        .arg(&remote)
+        .status()
+        .unwrap();
+    run_git(&work, &["push", remote.to_str().unwrap(), "main"]);
+
+    let renames = NativePolicyStore::new(dir.path())
+        .local_only()
+        .exact_renames_at(&session(), &head, 10)
+        .await
+        .unwrap();
+    assert!(!renames.iter().any(|commit| {
+        commit
+            .renames
+            .iter()
+            .any(|(from, to)| from == "A" && to == "B")
+    }));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn non_utf8_history_paths_do_not_fail_rename_scans_or_views() {
+    let dir = tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    run_git(&work, &["init", "-b", "main"]);
+    run_git(&work, &["config", "user.name", "tests"]);
+    run_git(&work, &["config", "user.email", "tests@example.invalid"]);
+    std::fs::write(work.join(".permissions"), b"version: 2\ngrants:\n").unwrap();
+    std::fs::create_dir_all(work.join(".org")).unwrap();
+    std::fs::write(
+        work.join(".org/identities.yaml"),
+        b"version: 3\nidentities:\n  alice:\n    sub: alice\n",
+    )
+    .unwrap();
+    let invalid = std::ffi::OsString::from_vec(b"history-\xff.txt".to_vec());
+    std::fs::write(work.join(invalid), b"old").unwrap();
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-m", "non utf8 path"]);
+    std::fs::write(work.join("ordinary.txt"), b"new").unwrap();
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-m", "follow up"]);
+    let head = git_head(&work);
+    let remote = dir.path().join("tenant/org/repo/main.git");
+    std::fs::create_dir_all(remote.parent().unwrap()).unwrap();
+    Command::new("git")
+        .args(["init", "--bare"])
+        .arg(&remote)
+        .status()
+        .unwrap();
+    run_git(&work, &["push", remote.to_str().unwrap(), "main"]);
+
+    let store = NativePolicyStore::new(dir.path()).local_only();
+    assert!(store.dag_renames_at(&session(), &head, 10).await.is_ok());
+    assert!(AclStore::new(store)
+        .view_at(&session(), &head, "alice")
+        .await
+        .is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread")]

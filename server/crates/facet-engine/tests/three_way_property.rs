@@ -320,6 +320,100 @@ fn seeded_merge_dags_match_incremental_and_rebuild_projection() {
 }
 
 #[test]
+fn seeded_merge_oracle_preserves_parent_order_across_cold_incremental_and_restart() {
+    let fixture = PropertyFixture::new(0x5eed);
+    std::fs::create_dir_all(fixture.work.join("public")).unwrap();
+    std::fs::write(fixture.work.join("public/root"), "root").unwrap();
+    let root = fixture.commit("root");
+    git(&fixture.work, &["checkout", "-b", "side"]);
+    std::fs::write(fixture.work.join("public/side"), "side").unwrap();
+    let side = fixture.commit("side");
+    git(&fixture.work, &["checkout", "main"]);
+    std::fs::write(fixture.work.join("public/main"), "main").unwrap();
+    fixture.commit("main");
+    git(
+        &fixture.work,
+        &["merge", "--no-ff", "-m", "merge", &side.to_hex()],
+    );
+    let head = Oid::from_hex(
+        String::from_utf8_lossy(
+            &Command::new("git")
+                .arg("-C")
+                .arg(&fixture.work)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim(),
+    )
+    .unwrap();
+    git(
+        &fixture.work,
+        &["push", fixture.main.path().to_str().unwrap(), "main"],
+    );
+    let periods = fixture_periods(0x5eed);
+    let cold = project(
+        &fixture,
+        root,
+        periods.clone(),
+        ProjectionMode::Rebuild,
+        None,
+    );
+    let periods_oid = gitfacet_engine::refs::ref_oid(
+        fixture.facets.path(),
+        &gitfacet_engine::refs::periods_ref(&periods.filter_hash),
+    )
+    .unwrap()
+    .unwrap();
+    let checkpoint = Checkpoint {
+        last_upstream: root,
+        facet_tip: cold.facet_tip,
+        periods_blob_oid: periods_oid,
+        periods_hash: periods.filter_hash,
+    };
+    let incremental = project(
+        &fixture,
+        head,
+        periods.clone(),
+        ProjectionMode::Incremental,
+        Some(checkpoint.clone()),
+    );
+    let restarted = project(&fixture, head, periods, ProjectionMode::Rebuild, None);
+    assert_eq!(incremental.facet_tip, restarted.facet_tip);
+    assert_ne!(incremental.facet_tip, None);
+
+    let main_repo = gix::open(fixture.main.path()).unwrap();
+    let commit = main_repo
+        .find_commit(gix::ObjectId::from_bytes_or_panic(head.as_bytes()))
+        .unwrap();
+    let raw_parents: Vec<Oid> = commit
+        .parent_ids()
+        .map(|parent| Oid::from_hex(&parent.to_hex().to_string()).unwrap())
+        .collect();
+    assert_eq!(raw_parents.len(), 2);
+    assert_eq!(raw_parents[1], side);
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pending = vec![head];
+    while let Some(current) = pending.pop() {
+        if !seen.insert(current) {
+            continue;
+        }
+        let current_commit = main_repo
+            .find_commit(gix::ObjectId::from_bytes_or_panic(current.as_bytes()))
+            .unwrap();
+        pending.extend(
+            current_commit
+                .parent_ids()
+                .map(|parent| Oid::from_hex(&parent.to_hex().to_string()).unwrap()),
+        );
+    }
+    assert!(seen.contains(&root));
+    assert!(seen.contains(&side));
+}
+
+#[test]
 fn git_bloom_and_odb_rebuilds_agree_on_seeded_policy_dags() {
     for seed in 0..6 {
         let fixture = PropertyFixture::new(seed);
