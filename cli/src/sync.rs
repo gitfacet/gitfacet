@@ -624,21 +624,30 @@ fn fetch_tracked(root: &Path, host: &Binding, merge_ref: &str, track: &str) -> S
         {
             return Err(Stop::Access);
         }
-        // Git emits this exact error after resolving a literal ref against
-        // the advertisement. A generic fetch failure proves no absence.
-        let missing = format!("fatal: couldn't find remote ref {merge_ref}");
+        // Git emits these exact C-locale diagnostics after resolving a literal
+        // ref against the advertisement or failing authentication / credential
+        // lookup with terminal prompts disabled. A generic fetch failure proves
+        // neither ref absence nor auth loss and stays retryable.
         let stderr = String::from_utf8_lossy(&fetch.stderr);
-        if stderr.lines().any(|line| {
-            line == missing
-                || line.starts_with("fatal: Authentication failed for ")
-                || (line.starts_with("fatal: unable to access ")
-                    && line.ends_with("The requested URL returned error: 403"))
-        }) {
+        if fetch_stderr_indicates_access_unavailable(&stderr, merge_ref) {
             return Err(Stop::Access);
         }
         return Err(Stop::Retry);
     }
     Ok(())
+}
+
+fn fetch_stderr_indicates_access_unavailable(stderr: &str, merge_ref: &str) -> bool {
+    let missing = format!("fatal: couldn't find remote ref {merge_ref}");
+    stderr.lines().any(|line| {
+        line == missing
+            || line.starts_with("fatal: Authentication failed for ")
+            || line.starts_with("fatal: could not read Username for ")
+            || line.starts_with("fatal: could not read Password for ")
+            || (line.starts_with("fatal: unable to access ")
+                && (line.ends_with("The requested URL returned error: 401")
+                    || line.ends_with("The requested URL returned error: 403")))
+    })
 }
 
 fn synchronize(
@@ -876,4 +885,53 @@ fn old_line(repo: &Repo, j: &Journal, new: &str) -> SyncResult<String> {
         }
     }
     Ok(j.tracking.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fetch_stderr_indicates_access_unavailable;
+
+    #[test]
+    fn fetch_stderr_classifies_missing_ref_and_auth_failures_as_access_unavailable() {
+        assert!(fetch_stderr_indicates_access_unavailable(
+            "fatal: couldn't find remote ref refs/heads/feature/x\n",
+            "refs/heads/feature/x"
+        ));
+        assert!(fetch_stderr_indicates_access_unavailable(
+            "gfct: session expired for https://git.example.test; run `gfct auth login --url https://git.example.test`\nfatal: could not read Username for 'https://git.example.test': terminal prompts disabled\n",
+            "refs/heads/feature/x"
+        ));
+        assert!(fetch_stderr_indicates_access_unavailable(
+            "fatal: could not read Password for 'https://alice@git.example.test': terminal prompts disabled\n",
+            "refs/heads/feature/x"
+        ));
+        assert!(fetch_stderr_indicates_access_unavailable(
+            "fatal: Authentication failed for 'https://git.example.test/acme/repo.git/'\n",
+            "refs/heads/feature/x"
+        ));
+        assert!(fetch_stderr_indicates_access_unavailable(
+            "fatal: unable to access 'https://git.example.test/acme/repo.git/': The requested URL returned error: 401\n",
+            "refs/heads/feature/x"
+        ));
+        assert!(fetch_stderr_indicates_access_unavailable(
+            "fatal: unable to access 'https://git.example.test/acme/repo.git/': The requested URL returned error: 403\n",
+            "refs/heads/feature/x"
+        ));
+    }
+
+    #[test]
+    fn fetch_stderr_keeps_transient_and_unrelated_errors_retryable() {
+        assert!(!fetch_stderr_indicates_access_unavailable(
+            "fatal: couldn't find remote ref refs/heads/other\n",
+            "refs/heads/feature/x"
+        ));
+        assert!(!fetch_stderr_indicates_access_unavailable(
+            "fatal: unable to access 'https://git.example.test/acme/repo.git/': The requested URL returned error: 503\n",
+            "refs/heads/feature/x"
+        ));
+        assert!(!fetch_stderr_indicates_access_unavailable(
+            "fatal: unable to access 'https://git.example.test/acme/repo.git/': Failed to connect to git.example.test port 443\n",
+            "refs/heads/feature/x"
+        ));
+    }
 }
