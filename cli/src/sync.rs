@@ -1,14 +1,16 @@
 //! Guarded synchronization and rewrite recovery for `gfct sync`.
-use anyhow::{anyhow, bail, Context, Result};
+mod state;
+
+use anyhow::{bail, Context, Result};
 use clap::Args;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
-use crate::store::{origin, Host, Store};
+use crate::store::{origin, Store};
+use state::{Journal, Phase, Repo};
 
 #[derive(Args, Debug)]
 pub struct SyncArgs {
@@ -18,7 +20,8 @@ pub struct SyncArgs {
     /// Emit one stable machine-readable result.
     #[arg(long)]
     pub json: bool,
-    /// Expire local unreachable objects after a successful alignment.
+    /// Irreversibly expire all repository reflogs and prune unreachable objects,
+    /// including unrelated work. Other refs and backups may retain data.
     #[arg(long)]
     pub purge_local: bool,
 }
@@ -37,786 +40,785 @@ struct SyncOutput {
     purge: &'static str,
 }
 
-impl SyncOutput {
-    fn code(&self) -> u8 {
-        self.exit
+#[derive(Debug, Clone, Copy)]
+enum Stop {
+    Local,
+    Unsupported,
+    Dirty,
+    Quarantined,
+    Base,
+    Access,
+    Retry,
+    Recovery,
+    Purge,
+}
+
+impl Stop {
+    fn report(self) -> (u8, &'static str, &'static str) {
+        match self {
+            Self::Local => (1, "error", "inspect_local"),
+            Self::Unsupported => (2, "unsupported", "check_setup"),
+            Self::Dirty => (3, "dirty", "save_work"),
+            Self::Quarantined => (4, "quarantined", "review_local"),
+            Self::Base => (5, "base_unknown", "verify_base"),
+            Self::Access => (6, "access_unavailable", "check_access"),
+            Self::Retry => (7, "retry_later", "retry_later"),
+            Self::Recovery => (8, "recovery_required", "inspect_local"),
+            Self::Purge => (9, "purge_incomplete", "inspect_retention"),
+        }
     }
 }
 
-fn output(out: &SyncOutput, json: bool) {
-    if json {
-        if let Ok(s) = serde_json::to_string(out) {
-            println!("{s}");
-        }
+impl From<anyhow::Error> for Stop {
+    fn from(_: anyhow::Error) -> Self {
+        Self::Local
+    }
+}
+impl From<std::io::Error> for Stop {
+    fn from(_: std::io::Error) -> Self {
+        Self::Local
+    }
+}
+
+type SyncResult<T> = Result<T, Stop>;
+
+pub fn run(args: SyncArgs) -> Result<std::process::ExitCode> {
+    let mut out = SyncOutput {
+        version: 1,
+        status: "unchanged",
+        exit: 0,
+        transition: None,
+        old_remote: None,
+        new_remote: None,
+        replayed: 0,
+        quarantine_ref: None,
+        action: "none",
+        purge: if args.purge_local {
+            "skipped"
+        } else {
+            "not_requested"
+        },
+    };
+    if args.purge_local && !args.json {
+        eprintln!("Purge permanently expires all repository reflogs and prunes unreachable objects, including unrelated work. Other refs and backups may retain data.");
+    }
+    if let Err(stop) = sync(&mut out, args.purge_local) {
+        (out.exit, out.status, out.action) = stop.report();
+    }
+    if args.json {
+        println!("{}", serde_json::to_string(&out)?);
     } else {
         println!("{}", out.status);
         if out.exit != 0 {
             eprintln!("gfct sync: {}", out.action);
         }
+        if out.exit == 3 {
+            eprintln!("Commit or manually stash your changes, including untracked files.");
+        }
+        if let (Some(reference), Some(old)) = (&out.quarantine_ref, &out.old_remote) {
+            eprintln!("Inspect git log {old}..{reference} and git show <oid>. Recover with git branch private-review {reference}, then rebuild only reviewed changes on the new tip.");
+        }
+        if out.exit == 8 {
+            eprintln!("Inspect the sync journal and pinned histories in the common Git directory before resuming.");
+        }
     }
+    Ok(std::process::ExitCode::from(out.exit))
 }
 
-fn result(
-    code: u8,
-    status: &'static str,
-    transition: Option<&'static str>,
-    old: Option<String>,
-    new: Option<String>,
-    action: &'static str,
-) -> SyncOutput {
-    SyncOutput {
-        version: 1,
-        status,
-        exit: code,
-        transition,
-        old_remote: old,
-        new_remote: new,
-        replayed: 0,
-        quarantine_ref: None,
-        action,
-        purge: "not_requested",
-    }
-}
-
-fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
-        .arg("-C")
+fn command(root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(root)
-        .args(args)
-        .output()
-        .with_context(|| format!("running git {}", args.join(" ")))?;
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "false")
+        .env("GIT_EDITOR", "false")
+        .env("GIT_SEQUENCE_EDITOR", "false")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    for setting in [
+        "core.hooksPath=/dev/null",
+        "maintenance.auto=false",
+        "gc.auto=0",
+        "rebase.autoStash=false",
+        "rebase.updateRefs=false",
+        "rebase.rebaseMerges=false",
+        "rerere.enabled=false",
+        "merge.renames=false",
+        "commit.gpgSign=false",
+        "http.followRedirects=false",
+        "http.lowSpeedLimit=1",
+        "http.lowSpeedTime=30",
+    ] {
+        cmd.args(["-c", setting]);
+    }
+    cmd
+}
+
+fn git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let out = command(root).args(args).output()?;
     if !out.status.success() {
         bail!("git command failed");
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    Ok(out.stdout)
 }
-fn git_status(root: &Path, args: &[&str]) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
+
+fn git(root: &Path, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8(git_bytes(root, args)?)?
+        .trim_end_matches('\n')
+        .to_owned())
+}
+
+fn git_test(root: &Path, args: &[&str]) -> Result<bool> {
+    match command(root)
         .args(args)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-fn git_output(root: &Path, args: &[&str]) -> std::process::Output {
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .expect("git executable")
-}
-fn oid(root: &Path, rev: &str) -> Option<String> {
-    git(root, &["rev-parse", "--verify", rev])
-        .ok()
-        .filter(|s| s.len() == 40)
-}
-fn is_ancestor(root: &Path, a: &str, b: &str) -> bool {
-    git_status(root, &["merge-base", "--is-ancestor", a, b])
-}
-
-fn repo_root() -> Result<PathBuf> {
-    std::env::current_dir()?
-        .canonicalize()?
-        .pipe(|p| git(&p, &["rev-parse", "--show-toplevel"]).map(PathBuf::from))
-}
-trait Pipe: Sized {
-    fn pipe<T>(self, f: impl FnOnce(Self) -> T) -> T {
-        f(self)
-    }
-}
-impl<T> Pipe for T {}
-
-fn select_host(origin_name: &str) -> Result<Host> {
-    let store = Store::load()?;
-    let entry = store
-        .hosts
-        .get(origin_name)
-        .ok_or_else(|| anyhow!("no authorized profile for origin"))?;
-    let name = std::env::var("GF_PROFILE")
-        .ok()
-        .or_else(|| entry.active.clone())
-        .ok_or_else(|| anyhow!("no active profile"))?;
-    entry
-        .profiles
-        .get(&name)
-        .cloned()
-        .ok_or_else(|| anyhow!("selected profile is unavailable"))
-}
-fn remote_origin(url: &str) -> Result<(String, String)> {
-    let raw = url.trim();
-    let (origin_url, path) = if let Some(rest) = raw.strip_prefix("https://") {
-        let (host, p) = rest
-            .split_once('/')
-            .ok_or_else(|| anyhow!("remote URL has no repository"))?;
-        (format!("https://{host}"), p.to_string())
-    } else if let Some(rest) = raw.strip_prefix("http://") {
-        let (host, p) = rest
-            .split_once('/')
-            .ok_or_else(|| anyhow!("remote URL has no repository"))?;
-        (format!("http://{host}"), p.to_string())
-    } else if let Some((host, p)) = raw.split_once(':') {
-        (format!("https://{host}"), p.to_string())
-    } else {
-        bail!("unsupported remote URL")
-    };
-    Ok((origin(&origin_url)?, path))
-}
-
-struct SyncLock {
-    file: fs::File,
-    path: PathBuf,
-}
-
-impl Drop for SyncLock {
-    fn drop(&mut self) {
-        // The lock is create-only so a crashed process leaves a visible marker. A
-        // running process always removes its marker when the guard is dropped.
-        let _ = self.file.sync_all();
-        let _ = fs::remove_file(&self.path);
+        .stdout(Stdio::null())
+        .status()?
+        .code()
+    {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!("git query failed"),
     }
 }
 
-fn lock(root: &Path) -> Result<SyncLock> {
-    let git_dir = PathBuf::from(git(root, &["rev-parse", "--git-dir"])?);
-    let path = if git_dir.is_absolute() {
-        git_dir
-    } else {
-        root.join(git_dir)
-    };
-    let p = path.join("gfct-sync.lock");
-    let f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&p)
-        .with_context(|| "another gfct sync is already running")?;
-    Ok(SyncLock { file: f, path: p })
+fn oid(root: &Path, rev: &str) -> Result<String> {
+    let value = git(root, &["rev-parse", "--verify", rev])?;
+    if !valid_oid(&value) {
+        bail!("invalid oid");
+    }
+    Ok(value)
 }
-fn journal(root: &Path, text: &str) -> Result<()> {
-    let gd = root.join(git(root, &["rev-parse", "--git-dir"])?);
-    let d = if gd.is_absolute() { gd } else { root.join(gd) };
-    let dir = d.join("gfct-sync");
-    fs::create_dir_all(&dir)?;
-    let p = dir.join("journal.json");
-    let tmp = dir.join("journal.json.tmp");
-    let mut f = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&tmp)?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()?;
-    fs::rename(tmp, p)?;
-    Ok(())
-}
-fn operation_id(repo: &str, branch: &str, o: &str, l: &str, n: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(repo.as_bytes());
-    h.update([0]);
-    h.update(branch.as_bytes());
-    h.update([0]);
-    h.update(o.as_bytes());
-    h.update([0]);
-    h.update(l.as_bytes());
-    h.update([0]);
-    h.update(n.as_bytes());
-    hex(&h.finalize()[..16])
-}
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+fn valid_oid(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn changed_paths(root: &Path, commit: &str) -> Result<Vec<String>> {
-    let out = git(
+fn ancestor(root: &Path, a: &str, b: &str) -> SyncResult<bool> {
+    git_test(root, &["merge-base", "--is-ancestor", a, b]).map_err(|_| Stop::Base)
+}
+
+fn clean(root: &Path) -> Result<bool> {
+    Ok(git_bytes(
         root,
         &[
-            "diff-tree",
-            "--no-commit-id",
-            "--name-only",
-            "-r",
-            "-M",
-            "-C",
-            commit,
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
         ],
-    )?;
-    let paths = out
-        .lines()
-        .filter(|p| !p.is_empty())
-        .map(|p| p.replace('\\', "/"))
-        .collect::<Vec<_>>();
-    if paths
-        .iter()
-        .any(|p| p.starts_with('/') || p.split('/').any(|x| x == ".."))
-    {
-        bail!("invalid path")
+    )?
+    .is_empty())
+}
+
+#[derive(PartialEq, Serialize)]
+struct Binding {
+    origin: String,
+    path: String,
+    profile: String,
+    issuer: String,
+    client: String,
+    email: Option<String>,
+    service: bool,
+}
+
+impl Binding {
+    fn load(root: &Path, store: &Store) -> Result<Self> {
+        let url = git(root, &["remote", "get-url", "origin"])?;
+        let url = url::Url::parse(&url)?;
+        if url.query().is_some() || url.fragment().is_some() || url.path().len() <= 1 {
+            bail!("unsupported remote");
+        }
+        let origin = origin(url.as_str())?;
+        let entry = store.hosts.get(&origin).context("unknown origin")?;
+        let profile = std::env::var("GF_PROFILE")
+            .ok()
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty())
+            .or_else(|| entry.active.clone())
+            .context("no profile")?;
+        let host = entry.profiles.get(&profile).context("unknown profile")?;
+        Ok(Self {
+            origin,
+            path: url.path().trim_end_matches('/').to_owned(),
+            profile,
+            issuer: host.issuer.clone(),
+            client: host.client_id.clone(),
+            email: host.email.clone(),
+            service: host.client_credentials,
+        })
     }
-    Ok(paths)
+
+    fn token(&self, root: &Path) -> Result<String> {
+        // Git's helper may have rotated both tokens while fetching.
+        let _lock = Store::lock()?;
+        let mut store = Store::load()?;
+        if Self::load(root, &store)? != *self {
+            bail!("binding changed");
+        }
+        crate::credential::fresh_token(&mut store, &self.origin, &self.profile)
+    }
 }
 
-fn commit_metadata(root: &Path, commit: &str) -> Result<String> {
-    git(
-        root,
-        &["show", "-s", "--format=%an%x00%ae%x00%aI%x00%B", commit],
-    )
+#[derive(PartialEq)]
+enum ReplayCheckOutcome {
+    Eligible,
+    Denied,
+    StaleTip,
+    AccessUnavailable,
+    Unsupported,
+    Unavailable,
 }
 
-fn is_single_parent(root: &Path, commit: &str) -> bool {
-    git(root, &["rev-list", "--parents", "-n", "1", commit])
-        .map(|line| line.split_whitespace().count() == 2)
-        .unwrap_or(false)
+fn replay_check(root: &Path, binding: &Binding, tip: &str, paths: &[String]) -> ReplayCheckOutcome {
+    use ReplayCheckOutcome::*;
+    let body = serde_json::json!({"version":1,"tip":tip,"paths":paths}).to_string();
+    if paths.len() > 256 || body.len() > 64 * 1024 {
+        return Denied;
+    }
+    let Ok(token) = binding.token(root) else {
+        return AccessUnavailable;
+    };
+    let Ok(client) = crate::login::http() else {
+        return Unavailable;
+    };
+    let url = format!("{}{}/gitfacet/replay-check", binding.origin, binding.path);
+    let Ok(response) = client
+        .post(url)
+        .basic_auth(binding.email.as_deref().unwrap_or("gfct"), Some(token))
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+    else {
+        return Unavailable;
+    };
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reply {
+        eligible: bool,
+    }
+    match response.status().as_u16() {
+        200 => match response.json::<Reply>() {
+            Ok(reply) if reply.eligible => Eligible,
+            Ok(_) => Denied,
+            Err(_) => Unavailable,
+        },
+        401 | 403 => AccessUnavailable,
+        409 => StaleTip,
+        404 | 405 => Unsupported,
+        _ => Unavailable,
+    }
 }
-fn commits(root: &Path, old: &str, head: &str) -> Result<Vec<String>> {
-    let out = git(
+
+fn commits(root: &Path, base: &str, head: &str) -> Result<Vec<String>> {
+    Ok(git(
         root,
         &[
             "rev-list",
             "--reverse",
             "--topo-order",
-            &format!("{old}..{head}"),
+            &format!("{base}..{head}"),
+        ],
+    )?
+    .lines()
+    .map(str::to_owned)
+    .collect())
+}
+
+/// Compare raw changes, including modes and operation, without Git's rename
+/// collapsing or path quoting. Both halves must pass the same checks.
+#[derive(PartialEq)]
+struct Changes {
+    paths: Vec<String>,
+    operations: Vec<String>,
+}
+
+fn changed_paths(root: &Path, commit: &str) -> Result<Changes> {
+    let bytes = git_bytes(
+        root,
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--no-renames",
+            "--raw",
+            "-r",
+            "-z",
+            commit,
         ],
     )?;
-    let cs = out
-        .lines()
-        .filter(|x| !x.is_empty())
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    for c in &cs {
-        let parents = git(root, &["rev-list", "--parents", "-n", "1", c])?;
-        if parents.split_whitespace().count() != 2 {
-            bail!("local merge cannot be replayed")
-        }
-    }
-    Ok(cs)
-}
-
-fn replay_check(
-    origin_name: &str,
-    repo_path: &str,
-    host: &Host,
-    tip: &str,
-    paths: &[String],
-) -> Result<bool> {
-    if paths.len() > 256
-        || serde_json::to_vec(&serde_json::json!({"version":1,"tip":tip,"paths":paths}))?.len()
-            > 64 * 1024
-    {
-        return Ok(false);
-    }
-    let token = host
-        .id_token
-        .as_deref()
-        .ok_or_else(|| anyhow!("authentication unavailable"))?;
-    let url = format!(
-        "{}/{}/gitfacet/replay-check",
-        origin_name.trim_end_matches('/'),
-        repo_path.trim_start_matches('/')
-    );
-    let body = serde_json::json!({"version":1,"tip":tip,"paths":paths});
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
-    let response = client
-        .post(url)
-        // GitFacet's authenticated Git routes use the same Basic envelope as the credential
-        // helper. The token remains the password and is never included in diagnostics.
-        .basic_auth("gitfacet", Some(token))
-        .header("content-type", "application/json")
-        .json(&body)
-        .send();
-    let response = match response {
-        Ok(r) => r,
-        Err(_) => bail!("gateway unavailable"),
+    let text = std::str::from_utf8(&bytes)?;
+    let mut fields = text.split_terminator('\0');
+    let mut changes = Changes {
+        paths: vec![],
+        operations: vec![],
     };
-    if response.status().as_u16() == 503 || response.status().as_u16() == 429 {
-        bail!("gateway temporarily unavailable")
-    }
-    if response.status().as_u16() == 401 || response.status().as_u16() == 403 {
-        bail!("access unavailable")
-    }
-    if response.status().as_u16() == 409 {
-        return Ok(false);
-    }
-    if !response.status().is_success() {
-        bail!("gateway rejected replay check")
-    }
-    #[derive(serde::Deserialize)]
-    struct Reply {
-        eligible: bool,
-    }
-    Ok(response
-        .json::<Reply>()
-        .map(|r| r.eligible)
-        .unwrap_or(false))
-}
-
-fn quarantine(
-    root: &Path,
-    id: &str,
-    head: &str,
-    old: &str,
-    new: &str,
-    commits: &[String],
-    reason: &str,
-) -> Result<String> {
-    let r = format!("refs/gitfacet/quarantine/{id}");
-    let current = oid(root, &r);
-    if current.as_deref() != Some(head) {
-        git(root, &["update-ref", &r, head, ""])?;
-    }
-    let gd = PathBuf::from(git(root, &["rev-parse", "--git-dir"])?);
-    let gd = if gd.is_absolute() { gd } else { root.join(gd) };
-    let dir = gd.join("gitfacet/quarantine");
-    fs::create_dir_all(&dir)?;
-    let m = serde_json::json!({"version":1,"old_remote":old,"new_remote":new,"commits":commits,"reason":reason});
-    let p = dir.join(format!("{id}.json"));
-    let mut f = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&p)
-        .or_else(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                OpenOptions::new().write(true).open(&p)
-            } else {
-                Err(e)
-            }
-        })?;
-    f.write_all(serde_json::to_string(&m)?.as_bytes())?;
-    f.sync_all()?;
-    Ok(r)
-}
-
-pub fn run(args: SyncArgs) -> Result<std::process::ExitCode> {
-    // JSON mode implies non-interactive behavior. The converse is deliberately
-    // false so an operator can request quiet, human-readable status text.
-    let json = args.json;
-    let root = match repo_root() {
-        Ok(r) => r,
-        Err(_e) => {
-            let o = result(1, "error", None, None, None, "not_a_repository");
-            output(&o, json);
-            return Ok(std::process::ExitCode::from(o.code()));
-        }
-    };
-    let status = git_output(&root, &["status", "--porcelain", "--untracked-files=all"]);
-    if !status.stdout.is_empty() {
-        let o = result(3, "dirty", None, None, None, "save_work");
-        output(&o, json);
-        return Ok(std::process::ExitCode::from(o.code()));
-    }
-    let _guard = match lock(&root) {
-        Ok(f) => f,
-        Err(_) => {
-            let o = result(7, "retry_later", None, None, None, "lock_busy");
-            output(&o, json);
-            return Ok(std::process::ExitCode::from(o.code()));
-        }
-    };
-    let branch = match git(&root, &["symbolic-ref", "--short", "HEAD"]) {
-        Ok(b) => b,
-        Err(_) => {
-            let o = result(1, "error", None, None, None, "attached_branch_required");
-            output(&o, json);
-            return Ok(std::process::ExitCode::from(o.code()));
-        }
-    };
-    let remote = git(&root, &["config", &format!("branch.{branch}.remote")]).unwrap_or_default();
-    if remote != "origin" {
-        let o = result(2, "unsupported", None, None, None, "origin_required");
-        output(&o, json);
-        return Ok(std::process::ExitCode::from(o.code()));
-    }
-    let merge_ref = git(&root, &["config", &format!("branch.{branch}.merge")]).unwrap_or_default();
-    if !merge_ref.starts_with("refs/heads/") {
-        let o = result(
-            2,
-            "unsupported",
-            None,
-            None,
-            None,
-            "tracking_branch_required",
-        );
-        output(&o, json);
-        return Ok(std::process::ExitCode::from(o.code()));
-    }
-    let track = format!(
-        "refs/remotes/origin/{}",
-        merge_ref.trim_start_matches("refs/heads/")
-    );
-    let l = match oid(&root, "HEAD") {
-        Some(x) => x,
-        None => {
-            let o = result(1, "error", None, None, None, "head_unavailable");
-            output(&o, json);
-            return Ok(std::process::ExitCode::from(o.code()));
-        }
-    };
-    let old_tip = match oid(&root, &track) {
-        Some(x) => x,
-        None => {
-            let o = result(
-                5,
-                "base_unknown",
-                None,
-                None,
-                None,
-                "tracking_tip_unavailable",
-            );
-            output(&o, json);
-            return Ok(std::process::ExitCode::from(o.code()));
-        }
-    };
-    let remote_url =
-        match git(&root, &["remote", "get-url", "origin"]).and_then(|u| remote_origin(&u)) {
-            Ok(v) => v,
-            Err(_) => {
-                let o = result(2, "unsupported", None, None, None, "unsupported_server");
-                output(&o, json);
-                return Ok(std::process::ExitCode::from(o.code()));
-            }
+    while let Some(header) = fields.next() {
+        let path = fields.next().context("missing path")?;
+        let columns: Vec<_> = header.trim_start_matches(':').split_whitespace().collect();
+        let [before, after, _, _, op] = columns[..] else {
+            bail!("bad diff");
         };
-    let host = match select_host(&remote_url.0) {
-        Ok(h) => h,
-        Err(_) => {
-            // Do not report the tracking OID before caller authentication and
-            // profile binding have succeeded.
-            let o = result(
-                6,
-                "access_unavailable",
-                None,
-                None,
-                None,
-                "profile_unavailable",
-            );
-            output(&o, json);
-            return Ok(std::process::ExitCode::from(o.code()));
+        if !matches!(before, "100644" | "100755" | "000000")
+            || !matches!(after, "100644" | "100755" | "000000")
+            || path.contains('\\')
+            || path.chars().any(char::is_control)
+            || acl::is_policy_file(path)
+            || path.starts_with(".org/")
+        {
+            bail!("unsupported change");
+        }
+        changes.paths.push(path.to_owned());
+        changes.operations.push(format!("{before} {after} {op}"));
+    }
+    if changes.paths.is_empty() {
+        bail!("empty change");
+    }
+    Ok(changes)
+}
+
+fn visible(root: &Path, tip: &str, path: &str) -> Result<bool> {
+    let entry = git_bytes(root, &["ls-tree", "-z", tip, "--", path])?;
+    Ok(entry.starts_with(b"100644 blob ") || entry.starts_with(b"100755 blob "))
+}
+
+fn metadata(root: &Path, commit: &str) -> Result<Vec<u8>> {
+    git_bytes(
+        root,
+        &["show", "-s", "--format=%an%x00%ae%x00%aI%x00%B", commit],
+    )
+}
+
+fn single_parent(root: &Path, commit: &str) -> Result<String> {
+    let line = git(root, &["rev-list", "--parents", "-n", "1", commit])?;
+    let parts: Vec<_> = line.split_whitespace().collect();
+    if parts.len() != 2 {
+        bail!("not a single-parent commit");
+    }
+    Ok(parts[1].to_owned())
+}
+
+fn verified_candidate(
+    tmp: &Path,
+    new: &str,
+    originals: &[String],
+    changes: &[Changes],
+) -> Result<String> {
+    let candidate = oid(tmp, "HEAD")?;
+    let replacements = commits(tmp, new, &candidate)?;
+    if replacements.len() != originals.len() {
+        bail!("unexpected replay length");
+    }
+    // Independently apply the original patches to a scratch index rooted at
+    // N. Matching paths alone would accept an unexpected merge resolution.
+    let index = PathBuf::from(git(tmp, &["rev-parse", "--absolute-git-dir"])?).join("verify-index");
+    let scratch = |args: &[&str]| {
+        let mut cmd = command(tmp);
+        cmd.env("GIT_INDEX_FILE", &index).args(args);
+        cmd
+    };
+    if !scratch(&["read-tree", new])
+        .stdout(Stdio::null())
+        .status()?
+        .success()
+    {
+        bail!("could not prepare verification index");
+    }
+    let mut parent = new;
+    for ((commit, original), expected) in replacements.iter().zip(originals).zip(changes) {
+        if single_parent(tmp, commit)? != parent
+            || changed_paths(tmp, commit)? != *expected
+            || metadata(tmp, commit)? != metadata(tmp, original)?
+        {
+            bail!("unexpected replay result");
+        }
+        let patch = git_bytes(
+            tmp,
+            &[
+                "diff",
+                "--binary",
+                "--full-index",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                &format!("{original}^"),
+                original,
+            ],
+        )?;
+        let mut apply = scratch(&["apply", "--cached", "--whitespace=nowarn", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let written = apply
+            .stdin
+            .take()
+            .context("missing patch pipe")?
+            .write_all(&patch);
+        if !apply.wait()?.success() || written.is_err() {
+            bail!("patch did not apply");
+        }
+        let tree = scratch(&["write-tree"]).output()?;
+        if !tree.status.success()
+            || String::from_utf8(tree.stdout)?.trim() != oid(tmp, &format!("{commit}^{{tree}}"))?
+        {
+            bail!("replayed tree differs from patch");
+        }
+        parent = commit;
+    }
+    Ok(candidate)
+}
+
+fn sync(out: &mut SyncOutput, purge: bool) -> SyncResult<()> {
+    let repo = Repo::open()?;
+    let root = &repo.root;
+    let _lock = repo.lock()?;
+    let pending = repo.recover().map_err(|_| Stop::Recovery)?;
+    for marker in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+        "index.lock",
+    ] {
+        if repo.git_dir.join(marker).try_exists()? {
+            return Err(Stop::Dirty);
+        }
+    }
+    if !clean(root)? {
+        return Err(Stop::Dirty);
+    }
+    if git(root, &["rev-parse", "--is-shallow-repository"])? != "false"
+        || repo.common.join("info/grafts").try_exists()?
+        || !git(root, &["for-each-ref", "refs/replace"])?.is_empty()
+        || git_test(
+            root,
+            &[
+                "config",
+                "--get-regexp",
+                r"^(remote\..*\.promisor|extensions\.partialclone|merge\..*\.driver|core\.sparsecheckout)$",
+            ],
+        )?
+    {
+        return Err(Stop::Unsupported);
+    }
+    let branch = git(root, &["symbolic-ref", "HEAD"]).map_err(|_| Stop::Unsupported)?;
+    let name = branch
+        .strip_prefix("refs/heads/")
+        .ok_or(Stop::Unsupported)?;
+    let merge_ref =
+        git(root, &["config", &format!("branch.{name}.merge")]).map_err(|_| Stop::Unsupported)?;
+    let remote_branch = merge_ref
+        .strip_prefix("refs/heads/")
+        .ok_or(Stop::Unsupported)?;
+    git(root, &["check-ref-format", &merge_ref]).map_err(|_| Stop::Unsupported)?;
+    let track = format!("refs/remotes/origin/{remote_branch}");
+    if git(root, &["config", &format!("branch.{name}.remote")]).map_err(|_| Stop::Unsupported)?
+        != "origin"
+        || git(root, &["symbolic-ref", "refs/remotes/origin/HEAD"]).is_ok_and(|s| s != track)
+    {
+        return Err(Stop::Unsupported);
+    }
+    let host =
+        Binding::load(root, &Store::load().map_err(|_| Stop::Access)?).map_err(|_| Stop::Access)?;
+    let binding = state::digest(&[
+        &repo.common.to_string_lossy(),
+        &branch,
+        &track,
+        &serde_json::to_string(&host).map_err(|_| Stop::Local)?,
+    ]);
+    let mut j = if let Some(mut j) = pending {
+        if j.binding != binding || j.track != track {
+            return Err(Stop::Recovery);
+        }
+        j.phase = Phase::BeforeFetch;
+        j
+    } else {
+        Journal {
+            version: 1,
+            phase: Phase::BeforeFetch,
+            binding,
+            branch,
+            head: oid(root, "HEAD")?,
+            tracking: oid(root, &track).map_err(|_| Stop::Base)?,
+            reflog: repo.tracking_history(&track)?,
+            track,
+            old: None,
+            new: None,
+            candidate: None,
         }
     };
-    let before_reflog = git(&root, &["reflog", "show", "--format=%H", &track]).unwrap_or_default();
-    let _ = journal(
-        &root,
-        &serde_json::json!({"phase":"before_fetch","head":l,"tracking":old_tip,"branch":branch})
-            .to_string(),
-    );
-    let fetched = git_output(
-        &root,
+    if repo.paused(&j, out)? {
+        if repo.journal().try_exists()? {
+            repo.finish(&j)?;
+        }
+        return Err(Stop::Quarantined);
+    }
+    repo.save(&j)?;
+    let result = synchronize(&repo, &mut j, &merge_ref, &host, out);
+    // Retain every pin when the state of the main checkout is uncertain.
+    if j.phase == Phase::FilesInstalled {
+        // Any unexpected I/O failure after checkout must leave both pins intact.
+        return Err(Stop::Recovery);
+    }
+    if !matches!(result, Err(Stop::Recovery)) && j.phase != Phase::Published {
+        repo.finish(&j)?;
+    }
+    result?;
+    if purge {
+        repo.purge(out)?;
+    }
+    Ok(())
+}
+
+fn synchronize(
+    repo: &Repo,
+    j: &mut Journal,
+    merge_ref: &str,
+    host: &Binding,
+    out: &mut SyncOutput,
+) -> SyncResult<()> {
+    let root = &repo.root;
+    out.old_remote = Some(j.tracking.clone());
+    if git(
+        root,
         &[
-            "-c",
-            "core.hooksPath=/dev/null",
             "fetch",
             "--no-write-fetch-head",
             "--no-tags",
             "--no-prune",
+            "--no-recurse-submodules",
+            "--no-auto-maintenance",
             "origin",
-            &format!("{merge_ref}:{track}"),
+            &format!("+{merge_ref}:{}", j.track),
         ],
-    );
-    if !fetched.status.success() {
-        let o = result(7, "retry_later", None, Some(old_tip), None, "fetch_failed");
-        output(&o, json);
-        return Ok(std::process::ExitCode::from(o.code()));
-    }
-    let n = match oid(&root, &track) {
-        Some(x) => x,
-        None => {
-            let o = result(
-                5,
-                "base_unknown",
-                None,
-                Some(old_tip),
-                None,
-                "new_tip_unavailable",
-            );
-            output(&o, json);
-            return Ok(std::process::ExitCode::from(o.code()));
+    )
+    .is_err()
+    {
+        let current = Store::load().map_err(|_| Stop::Access)?;
+        if Binding::load(root, &current).as_ref().ok() != Some(host)
+            || current.hosts[&host.origin].profiles[&host.profile]
+                .id_token
+                .is_none()
+        {
+            return Err(Stop::Access);
         }
+        return Err(Stop::Retry);
+    }
+    let new = oid(root, &j.track).map_err(|_| Stop::Access)?;
+    out.new_remote = Some(new.clone());
+    if Binding::load(root, &Store::load().map_err(|_| Stop::Access)?)
+        .as_ref()
+        .ok()
+        != Some(host)
+    {
+        return Err(Stop::Access);
+    }
+    let old = old_line(repo, j, &new)?;
+    out.old_remote = Some(old.clone());
+    let rewrite = !ancestor(root, &old, &new)?;
+    out.transition = Some(if old == new {
+        "unchanged"
+    } else if rewrite {
+        "rewrite"
+    } else {
+        "fast_forward"
+    });
+    j.phase = Phase::Replay;
+    j.old = Some(old.clone());
+    j.new = Some(new.clone());
+    repo.save(j)?;
+
+    let head = &j.head;
+    let contained = ancestor(root, head, &new)?;
+    let originals = if contained || ancestor(root, head, &old)? {
+        vec![]
+    } else {
+        let base = git(root, &["merge-base", "--all", &old, head]).map_err(|_| Stop::Base)?;
+        if !valid_oid(&base) {
+            return Err(Stop::Base);
+        }
+        commits(root, &old, head)?
     };
-    let mut old = old_tip.clone();
-    let mut transition = "unchanged";
-    // A forced update can be followed by a manual fast-forward of the tracking
-    // ref before sync starts. In that case the current tracking tip equals N,
-    // while an older reflog entry is the only evidence of the retired line.
-    if old == n && l != n {
-        for candidate in before_reflog.lines().skip(1).filter(|x| x.len() == 40) {
-            if is_ancestor(&root, candidate, &l) && !is_ancestor(&root, candidate, &n) {
-                old = candidate.to_string();
-                transition = "rewrite";
-                break;
-            }
+    let pause = |pos, reason, out: &mut SyncOutput| -> SyncResult<()> {
+        out.quarantine_ref = Some(repo.quarantine(j, &originals, pos, reason)?);
+        Err(Stop::Quarantined)
+    };
+    for (pos, c) in originals.iter().enumerate() {
+        if single_parent(root, c).is_err() {
+            return pause(pos, "unsupported_local_history", out);
         }
     }
-    if old != n {
-        transition = if is_ancestor(&root, &old, &n) {
-            "fast_forward"
-        } else {
-            "rewrite"
-        };
-        if transition == "fast_forward" {
-            for candidate in before_reflog.lines().filter(|x| x.len() == 40) {
-                if is_ancestor(&root, candidate, &l) && !is_ancestor(&root, candidate, &n) {
-                    old = candidate.to_string();
-                    transition = "rewrite";
-                    break;
+
+    let ahead = !rewrite && !contained && ancestor(root, &new, head)?;
+    let mut changes = Vec::new();
+    if !ahead {
+        for (pos, c) in originals.iter().enumerate() {
+            if ancestor(root, c, &new)? {
+                return pause(pos, "already_published", out);
+            }
+            let Ok(diff) = changed_paths(root, c) else {
+                return pause(pos, "unsupported_change", out);
+            };
+            for path in &diff.paths {
+                if !visible(root, &new, path)? {
+                    return pause(pos, "unavailable_path", out);
                 }
             }
+            changes.push(diff);
         }
     }
-    let id = operation_id(&root.to_string_lossy(), &branch, &old, &l, &n);
-    let mut out = result(
-        0,
-        "unchanged",
-        Some(transition),
-        Some(old.clone()),
-        Some(n.clone()),
-        "none",
-    );
-    let cs = if old == l {
-        Vec::new()
-    } else if is_ancestor(&root, &old, &l) {
-        match commits(&root, &old, &l) {
-            Ok(v) => v,
-            Err(_) => {
-                let q = quarantine(&root, &id, &l, &old, &n, &[], "unsupported_local_history")
-                    .unwrap_or_default();
-                out.exit = 4;
-                out.status = "quarantined";
-                out.action = "review_local";
-                out.quarantine_ref = Some(q);
-                output(&out, json);
-                return Ok(std::process::ExitCode::from(out.code()));
+    let check = |pos, paths: &[String], out: &mut SyncOutput| -> SyncResult<()> {
+        match replay_check(root, host, &new, paths) {
+            ReplayCheckOutcome::Eligible => Ok(()),
+            ReplayCheckOutcome::Denied if !paths.is_empty() => {
+                pause(pos, "replay_not_eligible", out)
             }
+            ReplayCheckOutcome::AccessUnavailable | ReplayCheckOutcome::Denied => Err(Stop::Access),
+            ReplayCheckOutcome::Unsupported => Err(Stop::Unsupported),
+            ReplayCheckOutcome::StaleTip | ReplayCheckOutcome::Unavailable => Err(Stop::Retry),
+        }
+    };
+    let (candidate, status) = if changes.is_empty() {
+        check(0, &[], out)?;
+        if ahead {
+            (head.clone(), "ahead")
+        } else if *head == new {
+            (new.clone(), "unchanged")
+        } else if contained {
+            (new.clone(), "fast_forwarded")
+        } else {
+            (new.clone(), "realigned")
         }
     } else {
-        let q = quarantine(&root, &id, &l, &old, &n, &[], "base_unknown").unwrap_or_default();
-        out.exit = 5;
-        out.status = "base_unknown";
-        out.action = "review_local";
-        out.quarantine_ref = Some(q);
-        output(&out, json);
-        return Ok(std::process::ExitCode::from(out.code()));
-    };
-    if !cs.is_empty() {
-        let mut paths = Vec::new();
-        for c in &cs {
-            match changed_paths(&root, c) {
-                Ok(ps) if ps.is_empty() => {
-                    let q = quarantine(&root, &id, &l, &old, &n, &cs, "empty_commit")
-                        .unwrap_or_default();
-                    out.exit = 4;
-                    out.status = "quarantined";
-                    out.action = "review_local";
-                    out.quarantine_ref = Some(q);
-                    output(&out, json);
-                    return Ok(std::process::ExitCode::from(out.code()));
-                }
-                Ok(ps) => paths.extend(ps),
-                Err(_) => {
-                    let q = quarantine(&root, &id, &l, &old, &n, &cs, "invalid_paths")
-                        .unwrap_or_default();
-                    out.exit = 4;
-                    out.status = "quarantined";
-                    out.action = "review_local";
-                    out.quarantine_ref = Some(q);
-                    output(&out, json);
-                    return Ok(std::process::ExitCode::from(out.code()));
-                }
-            }
+        for (pos, diff) in changes.iter().enumerate() {
+            check(pos, &diff.paths, out)?;
         }
-        paths.sort();
-        paths.dedup();
-        match replay_check(&remote_url.0, &remote_url.1, &host, &n, &paths) {
-            Ok(true) => {}
-            Ok(false) => {
-                let q = quarantine(&root, &id, &l, &old, &n, &cs, "replay_not_eligible")
-                    .unwrap_or_default();
-                out.exit = 4;
-                out.status = "quarantined";
-                out.action = "review_local";
-                out.quarantine_ref = Some(q);
-                output(&out, json);
-                return Ok(std::process::ExitCode::from(out.code()));
-            }
-            Err(_) => {
-                out.exit = 7;
-                out.status = "retry_later";
-                out.action = "gateway_unavailable";
-                output(&out, json);
-                return Ok(std::process::ExitCode::from(out.code()));
-            }
+        // A creation is never an automatic replay, even when N happens to
+        // contain a file at the destination of a rename.
+        if let Some(pos) = changes
+            .iter()
+            .position(|diff| diff.operations.iter().any(|op| op.ends_with(" A")))
+        {
+            return pause(pos, "new_path", out);
         }
-        let backup = format!("refs/gitfacet/backup/{id}");
-        let _ = git(&root, &["update-ref", &backup, &l]);
-        let tmp = std::env::temp_dir().join(format!("gfct-rebase-{id}"));
-        let _ = fs::remove_dir_all(&tmp);
-        if !git_status(
-            &root,
-            &["worktree", "add", "--detach", tmp.to_str().unwrap(), &n],
-        ) {
-            let q = quarantine(&root, &id, &l, &old, &n, &cs, "worktree_unavailable")
-                .unwrap_or_default();
-            out.exit = 4;
-            out.status = "quarantined";
-            out.action = "review_local";
-            out.quarantine_ref = Some(q);
-            output(&out, json);
-            return Ok(std::process::ExitCode::from(out.code()));
-        }
-        let reb = git_output(
+        let tmp = repo.tmp();
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                tmp.to_str().ok_or(Stop::Local)?,
+                head,
+            ],
+        )?;
+        if git(
             &tmp,
             &[
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "rebase.autoStash=false",
-                "-c",
-                "rebase.autoSquash=false",
                 "rebase",
+                "--merge",
+                "--no-fork-point",
+                "--no-autostash",
+                "--no-update-refs",
+                "--no-autosquash",
                 "--reapply-cherry-picks",
+                "--keep-empty",
                 "--empty=keep",
+                "-Xno-renames",
                 "--onto",
-                &n,
+                &new,
                 &old,
-                &l,
             ],
-        );
-        let candidate = oid(&tmp, "HEAD");
-        let _ = git(
-            &root,
-            &["worktree", "remove", "--force", tmp.to_str().unwrap()],
-        );
-        let _ = fs::remove_dir_all(&tmp);
-        if !reb.status.success() || candidate.is_none() {
-            let q =
-                quarantine(&root, &id, &l, &old, &n, &cs, "replay_conflict").unwrap_or_default();
-            out.exit = 4;
-            out.status = "quarantined";
-            out.action = "review_local";
-            out.quarantine_ref = Some(q);
-            output(&out, json);
-            return Ok(std::process::ExitCode::from(out.code()));
-        }
-        let candidate = candidate.unwrap();
-        let replayed_commits_output = git(
-            &tmp,
-            &["rev-list", "--reverse", &format!("{n}..{candidate}")],
         )
-        .unwrap_or_default();
-        let replayed_commits = replayed_commits_output
-            .lines()
-            .filter(|line| !line.is_empty())
-            .collect::<Vec<_>>();
-        if replayed_commits.len() != cs.len()
-            || replayed_commits.iter().any(|commit| {
-                changed_paths(&tmp, commit)
-                    .map(|paths| paths.is_empty())
-                    .unwrap_or(true)
-            })
-            || replayed_commits
-                .iter()
-                .zip(cs.iter())
-                .any(|(new_commit, original)| {
-                    !is_single_parent(&tmp, new_commit)
-                        || commit_metadata(&tmp, new_commit).ok()
-                            != commit_metadata(&root, original).ok()
-                })
+        .is_err()
         {
-            let q = quarantine(&root, &id, &l, &old, &n, &cs, "empty_replay").unwrap_or_default();
-            out.exit = 4;
-            out.status = "quarantined";
-            out.action = "review_local";
-            out.quarantine_ref = Some(q);
-            output(&out, json);
-            return Ok(std::process::ExitCode::from(out.code()));
+            let blocked = oid(&tmp, "REBASE_HEAD")
+                .ok()
+                .and_then(|oid| originals.iter().position(|c| *c == oid))
+                .unwrap_or(0);
+            return pause(blocked, "replay_conflict", out);
         }
-        let _ = journal(
-            &root,
-            &serde_json::json!({"phase":"install","old_head":l,"candidate":candidate}).to_string(),
-        );
-        if !git_status(
-            &root,
-            &[
-                "update-ref",
-                &format!("refs/heads/{branch}"),
-                &candidate,
-                &l,
-            ],
-        ) {
-            out.exit = 7;
-            out.status = "retry_later";
-            out.action = "ref_changed";
-            output(&out, json);
-            return Ok(std::process::ExitCode::from(out.code()));
-        }
-        if !git_status(&root, &["reset", "--hard", &candidate]) {
-            out.exit = 8;
-            out.status = "recovery_required";
-            out.action = "recover_checkout";
-            output(&out, json);
-            return Ok(std::process::ExitCode::from(out.code()));
-        }
-        out.status = "rebased";
-        out.action = "none";
-        out.replayed = cs.len() as u32;
-    } else if old != n {
-        if !git_status(
-            &root,
-            &["update-ref", &format!("refs/heads/{branch}"), &n, &l],
-        ) {
-            out.exit = 7;
-            out.status = "retry_later";
-            out.action = "ref_changed";
-            output(&out, json);
-            return Ok(std::process::ExitCode::from(out.code()));
-        }
-        if !git_status(&root, &["reset", "--hard", &n]) {
-            out.exit = 8;
-            out.status = "recovery_required";
-            out.action = "recover_checkout";
-            output(&out, json);
-            return Ok(std::process::ExitCode::from(out.code()));
-        }
-        out.status = if transition == "fast_forward" {
-            "fast_forwarded"
-        } else {
-            "realigned"
+        let Ok(candidate) = verified_candidate(&tmp, &new, &originals, &changes) else {
+            return pause(0, "unverified_replay", out);
         };
-        out.action = "none";
-    } else if !cs.is_empty() {
-        out.status = "ahead";
+        // Verification and repeated eligibility checks run while the detached
+        // checkout still pins the candidate.
+        for (pos, diff) in changes.iter().enumerate() {
+            check(pos, &diff.paths, out)?;
+        }
+        (candidate, "rebased")
+    };
+    if oid(root, &j.track).as_ref().ok() != Some(&new)
+        || oid(root, "HEAD").as_ref().ok() != Some(head)
+        || git(root, &["symbolic-ref", "HEAD"])? != j.branch
+    {
+        return Err(Stop::Retry);
     }
-    if args.purge_local {
-        if out.exit != 0
-            || root
-                .join(".git")
-                .join("gitfacet")
-                .join("quarantine")
-                .exists()
-        {
-            out.exit = 9;
-            out.status = "purge_incomplete";
-            out.purge = "skipped";
-            out.action = "purge_guard";
-        } else if git_status(
-            &root,
-            &[
-                "reflog",
-                "expire",
-                "--expire=now",
-                "--expire-unreachable=now",
-                "--all",
-            ],
-        ) && git_status(&root, &["gc", "--prune=now"])
-        {
-            out.purge = "completed";
-        } else {
-            out.exit = 9;
-            out.status = "purge_incomplete";
-            out.purge = "failed";
-            out.action = "purge_failed";
+    if Binding::load(root, &Store::load().map_err(|_| Stop::Access)?)
+        .as_ref()
+        .ok()
+        != Some(host)
+        || git(root, &["rev-parse", "--symbolic-full-name", "@{upstream}"])? != j.track
+    {
+        return Err(Stop::Access);
+    }
+    if candidate != *head {
+        repo.install(j, &candidate)?;
+    } else {
+        if !clean(root)? {
+            return Err(Stop::Dirty);
+        }
+        repo.anchor(j)?;
+    }
+    out.status = status;
+    out.replayed = changes.len() as u32;
+    Ok(())
+}
+
+/// Walk the captured remote history across manual fetches. In particular a
+/// rewind's new tip may itself be an ancestor of the local branch.
+fn old_line(repo: &Repo, j: &Journal, new: &str) -> SyncResult<String> {
+    let root = &repo.root;
+    let anchor = repo.last_anchor(&j.binding)?;
+    if anchor.as_ref() == Some(&j.tracking) || ancestor(root, &j.head, new)? {
+        return Ok(j.tracking.clone());
+    }
+    if j.reflog.first().is_some_and(|tip| tip != &j.tracking) {
+        return Err(Stop::Base);
+    }
+    let mut newer = &j.tracking;
+    for prior in j.reflog.iter().skip(1) {
+        if !ancestor(root, prior, newer)? {
+            if ancestor(root, prior, &j.head)? {
+                return Ok(prior.clone());
+            }
+            // A prior fetch may have advanced O past the local fork before
+            // the rewrite. Use that whole old run, excluding its remote tail.
+            if let Some(base) = &anchor {
+                if ancestor(root, base, prior)? && ancestor(root, base, &j.head)? {
+                    return Ok(prior.clone());
+                }
+            }
+        }
+        if Some(prior) == anchor.as_ref() {
+            break;
+        }
+        newer = prior;
+    }
+    if let Some(anchor) = anchor {
+        if !ancestor(root, &anchor, &j.tracking)? && ancestor(root, &anchor, &j.head)? {
+            return Ok(anchor);
+        }
+    } else if j.reflog.is_empty() && j.tracking != j.head {
+        // Clone creates origin/main without a tracking reflog on some Git
+        // versions. The initial local branch reflog still records its fork.
+        let local = git(root, &["reflog", "show", "--format=%H", &j.branch])?;
+        if local.lines().next_back() != Some(&j.tracking) {
+            return Err(Stop::Base);
         }
     }
-    output(&out, json);
-    Ok(std::process::ExitCode::from(out.code()))
+    Ok(j.tracking.clone())
 }

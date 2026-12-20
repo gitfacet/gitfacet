@@ -29,6 +29,29 @@ gfct auth login --url https://git.acme.test
 git clone https://git.acme.test/acme/brain.git
 ```
 
+## `gfct sync [--non-interactive] [--json] [--purge-local]`
+
+Use a clean, full clone on a branch tracking the default branch at `origin`.
+Stop other Git writers while sync runs. It fetches the tracked ref, checks the
+current profile’s eligibility, and replays eligible local commits in a detached
+worktree. It never pushes. A successful replay can change commit IDs and drop
+signatures. The originals stay under `refs/gitfacet/backup/`.
+
+With `--json`, read the single result object and its `action`. Only exit 7
+permits a bounded retry after backoff. On exit 4, the original branch stays
+intact. Inspect `git log <old_remote>..<quarantine_ref>` and `git show <oid>`,
+then create a private review branch from the quarantine ref. Rebuild reviewed
+changes on the new tip. Never push recovery refs or mirror the repository.
+On exit 8, preserve the checkout and inspect `gfct-sync/journal.json` in the
+common Git directory along with `refs/gitfacet/sync/` before manual recovery.
+
+**Use `--purge-local` only with exclusive access.** It releases verified completed
+backups, irreversibly expires **all** repository reflogs, and prunes unreachable
+objects, including unrelated work. Linked worktrees, shared object stores and
+quarantines prevent cleanup. Exit 9 leaves the alignment in place. Even a
+completed purge cannot guarantee erasure from other refs, stashes, packs,
+clones, snapshots or backups.
+
 ## `gfct validate [PATH]`
 
 Validate permission files before pushing. Use `--read-compat` for the gateway's backwards-compatible read format and `--json` for machine-readable output.

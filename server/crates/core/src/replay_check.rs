@@ -35,7 +35,6 @@ pub enum ReplayCheckError {
 pub fn valid_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 4096
-        && !acl::is_policy_file(path)
         && !path.starts_with('/')
         && !path.ends_with('/')
         && !path.contains("//")
@@ -50,10 +49,9 @@ pub fn valid_path(path: &str) -> bool {
 pub fn validate_paths(paths: &[String]) -> Result<(), ReplayCheckError> {
     let mut distinct = HashSet::with_capacity(paths.len());
     for path in paths {
-        if !valid_path(path) {
+        if !valid_path(path) || !distinct.insert(path) {
             return Err(ReplayCheckError::InvalidPath);
         }
-        distinct.insert(path);
         if distinct.len() > MAX_REPLAY_CHECK_PATHS {
             return Err(ReplayCheckError::TooManyPaths);
         }
@@ -69,13 +67,16 @@ pub fn eligible(acl: &Acl, user: &str, tree: &FacetTree, paths: &[String]) -> bo
         return true;
     }
     paths.iter().all(|path| {
-        tree.entries
-            .iter()
-            .any(|entry| !entry.is_dir && entry.path == *path)
+        !acl::is_policy_file(path)
+            && !path.starts_with(".org/")
+            && tree
+                .entries
+                .iter()
+                .any(|entry| !entry.is_dir && entry.path == *path)
             && acl
                 .file_role(user, path)
                 .is_some_and(|role| role >= Role::Write)
-    })
+    }) && acl::push_policy::same_readers(acl, paths)
 }
 
 #[cfg(test)]
@@ -84,18 +85,7 @@ mod tests {
 
     #[test]
     fn paths_are_strictly_repository_relative() {
-        for path in [
-            "",
-            "/a",
-            "a/",
-            "a//b",
-            "a/./b",
-            "a/../b",
-            "a\\b",
-            "a\n",
-            ".permissions",
-            ".org/users.yaml",
-        ] {
+        for path in ["", "/a", "a/", "a//b", "a/./b", "a/../b", "a\\b", "a\n"] {
             assert!(!valid_path(path), "accepted {path:?}");
         }
         for path in ["a", "a/b.txt", ".hidden/file"] {
