@@ -16,7 +16,9 @@ independent while their effective policy remains current `main`.
 - Advertise and serve only branches with visible content. Hidden-only branches are indistinguishable
   from missing branches across Git, web and MCP reads.
 - Preserve shared projected OIDs across `main` and branches before and after a main rewrite.
-  Suspend a branch with no visible common anchor until explicitly reconciled (admin delete + recreate or writer push to a new branch from a visible `main` commit).
+  Suspend a branch with no visible common anchor until explicitly reconciled (writer push to a new
+  branch from a visible `main` commit, plus normal admin gateway delete when still anchored for an
+  admin or upstream ref deletion when globally unanchored).
 - Define safe creation, fast-forward update, constrained force-with-lease rebase, and deletion
   predicates. Keep one ref command per push and refuse tags.
 - Isolate branch materialization failures and extend `gfct sync` to tracked non-default branches.

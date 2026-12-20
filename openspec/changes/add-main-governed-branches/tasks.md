@@ -20,7 +20,9 @@
   Reuse immutable projected objects and validate every incoming edge before reuse.
 - [ ] 2.3 Apply the same main boundary timeline and canonical DAG writer to main and branch
   projections. Add shared-ancestor OID tests before and after revoke rewrites.
-- [ ] 2.4 Add `SuspendedNoAnchor` state and explicit reconciliation (admin delete + recreate or writer push onto a new branch from a visible `main` commit). Never synthesize a merge
+- [ ] 2.4 Add `SuspendedNoAnchor` state and explicit reconciliation (writer push onto a new branch
+  from a visible `main` commit, plus normal admin gateway delete when still anchored for an admin
+  or upstream ref deletion pruned on sync when globally unanchored). Never synthesize a merge
   base or serve an unanchored branch.
 - [ ] 2.5 Isolate non-default projection, mapping, rules and budget failures from `/ready`, main and
   healthy branches. Add branch queue and object-visit metrics within existing budgets.

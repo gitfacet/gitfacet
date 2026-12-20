@@ -1,5 +1,12 @@
 # Spec Delta
 
+## REMOVED Requirements
+
+### Requirement: Default branch refs only
+
+**Reason**: Visible non-default branches are now supported under the single main policy authority.
+**Migration**: Apply the branch namespace, command cardinality, visibility and write predicates in `"Branch namespace and command cardinality"`.
+
 ## MODIFIED Requirements
 
 ### Requirement: Check before write
@@ -20,42 +27,6 @@ The gateway SHALL receive a push in a temporary repository created for that push
 - **GIVEN** bob pushes three commits to `feature/x` and the second changes a path not writable under the current `main` policy
 - **WHEN** the gateway validates the range
 - **THEN** all three are refused and no upstream branch ref changes
-
-## REMOVED Requirements
-
-### Requirement: Default branch refs only
-
-**Reason**: Visible non-default branches are now supported under the single main policy authority.
-**Migration**: Apply the branch command, visibility and write predicates in the added requirement.
-
-## ADDED Requirements
-
-### Requirement: Branch refs accepted under the main policy
-The gateway SHALL accept one `refs/heads/<branch>` command under the current `main` policy. Tags, non-head refs and multi-ref pushes MUST be refused.
-
-#### Scenario: preserved canonical contract
-- **GIVEN** the operation is evaluated under this requirement
-- **WHEN** the implementation applies the contract
-- **THEN** the following canonical clauses remain normative
-
-> The gateway SHALL accept exactly one update command for `refs/heads/<branch>` in the head namespace. The configured default branch (normally `refs/heads/main`) is fast-forward-only and cannot be deleted or force-pushed. A non-default branch may be created, fast-forwarded, safely rewritten with the explicit predicate, or deleted only under its branch-specific safety predicate. Tags, every non-head namespace and multi-ref pushes MUST be refused with `Code::Branch` and a fixed English hint. Hidden-only, suspended, absent and unauthorized branches share an opaque refusal and reveal no branch state.
-
-#### Scenario: non-default reference update is checked under main
-- **GIVEN** bob has a visible `feature/x` facet and the fresh `main` policy grants him write access to its changed paths
-- **WHEN** bob updates exactly `refs/heads/feature/x`
-- **THEN** the gateway checks the range under the current `main` policy, performs one conditional branch write, and leaves `main` unchanged
-
-#### Scenario: non-default branch creation and deletion use safety predicates
-- **GIVEN** a caller creates a branch from an existing visible facet tip or deletes an existing branch
-- **WHEN** the command satisfies the source, exact-lease, visibility, authorization and complete-linear-range predicates
-- **THEN** the gateway accepts the operation without changing any other branch; otherwise it returns an opaque refusal and leaves upstream unchanged
-
-#### Scenario: tag, non-head namespace and multi-ref push refused
-- **WHEN** a client sends a tag, a non-`refs/heads/*` ref, or more than one ref command
-- **THEN** the gateway returns `Code::Branch` and performs no upstream write
-
-
-## MODIFIED Requirements
 
 ### Requirement: Fast-forward only
 Ordinary updates MUST start from the caller facet tip. The default branch never accepts non-fast-forwards. A non-default rewrite MUST satisfy the safe predicate and exact lease.
@@ -245,11 +216,28 @@ Each branch write MUST use one exact `--force-with-lease=refs/heads/<branch>:<ex
 
 
 ### Requirement: Branch namespace and command cardinality
-The parser MUST accept exactly one valid `refs/heads/<branch>` command. Absent, hidden, suspended and unauthorized branches use opaque responses. Creation uses an existing visible facet tip as its exact source and a zero expected-old lease. A create CAS reveals no OID or contents. Tags, non-head namespaces and multiple commands are refused before any upstream write.
+A receive-pack request SHALL contain exactly one valid `refs/heads/<branch>` command under the current `main` policy. Tags, non-head namespaces and multi-ref pushes MUST be refused with `Code::Branch` before any upstream write.
+
+#### Scenario: preserved canonical contract
+- **GIVEN** the operation is evaluated under this requirement
+- **WHEN** the implementation applies the contract
+- **THEN** the following canonical clauses remain normative
+
+> A receive-pack request SHALL contain exactly one ref command named `refs/heads/<branch>` and passing Git refname rules under the current `main` policy. The configured default branch (normally `refs/heads/main`) is fast-forward-only and cannot be deleted or force-pushed. A non-default branch may be created from an existing visible facet tip with a zero expected-old lease and a non-empty linear checked range, fast-forwarded from the caller's current facet tip, safely rewritten via `--force-with-lease` under the complete safe rewrite predicate, or deleted under a fresh exact lease by a repository `admin` or by a caller with `write`/`admin` under fresh `main` over a non-empty union of paths touched across `anchor..branch_tip`. Tags, every non-head namespace and multi-ref pushes such as `git push --all` MUST be refused with `Code::Branch` and a fixed English hint before any upstream write. Hidden-only, suspended (for the caller), absent and unauthorized branches share an opaque refusal and reveal no branch state, and a create CAS collision reveals no hidden branch OID, path, identity or policy detail.
 
 #### Scenario: tag and multi-ref push refused
-- **WHEN** a client pushes a tag or sends two head commands in one request
+- **WHEN** a client pushes a tag, a non-`refs/heads/*` ref, or sends two head commands in one request
 - **THEN** the gateway returns `Code::Branch` and does not change any upstream ref
+
+#### Scenario: non-default reference update is checked under main
+- **GIVEN** bob has a visible `feature/x` facet and the fresh `main` policy grants him write access to its changed paths
+- **WHEN** bob updates exactly `refs/heads/feature/x`
+- **THEN** the gateway checks the range under the current `main` policy, performs one conditional branch write, and leaves `main` unchanged
+
+#### Scenario: non-default branch creation and deletion use safety predicates
+- **GIVEN** a caller creates a branch from an existing visible facet tip or deletes an existing branch
+- **WHEN** the command satisfies the source, exact-lease, visibility, authorization and complete-linear-range predicates
+- **THEN** the gateway accepts the operation without changing any other branch; otherwise it returns an opaque refusal and leaves upstream unchanged
 
 #### Scenario: hidden branch collision
 - **GIVEN** a hidden branch already uses `feature/x`

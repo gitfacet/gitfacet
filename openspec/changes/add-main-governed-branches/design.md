@@ -79,14 +79,20 @@ source_vertex)`, `f2m` and `m2f` resolve to the same facet object regardless of 
 vertex is reached through main or a feature branch. Parent order, simplified ancestors, commit
 bytes and mapping representative follow Foundation 1 rules.
 
-A branch with no visible common ancestor with the current projected main timeline becomes
-`SuspendedNoAnchor`. The engine removes it from advertisement and read routes, keeps its private
-upstream and facet objects for reconciliation, and never invents a merge base. Suspended branches
-cannot be fast-forwarded or force-pushed directly (preserving `controle-push`'s uniform opaque
-refusal for suspended, absent and unauthorized branches). Reconciliation is explicit: either a
-repository `admin` deletes the suspended upstream ref and creates a replacement branch from a
-visible `main` commit, or a writer pushes salvaged local commits onto a new branch name created
-from a visible `main` tip under standard linear `check_push` rules.
+A branch with no visible common ancestor with the current projected `main` timeline for a caller
+becomes `SuspendedNoAnchor` in that caller's view (and globally when no upstream common ancestor
+with `main` exists). The engine removes it from advertisement and read routes for affected callers,
+keeps its private upstream and facet objects intact, and never invents a merge base. Through the
+gateway, a branch that is suspended for the caller cannot be fast-forwarded, force-pushed or
+deleted, preserving `controle-push`'s uniform opaque refusal and fresh exact-lease requirement for
+suspended, absent and unauthorized branches. Reconciliation is explicit:
+- any authorized writer can push salvaged local commits onto a new branch name created from a
+  visible `main` tip under standard linear `check_push` rules;
+- removing the obsolete ref uses the normal gateway delete path (with its advertised exact lease)
+  when the branch remains visible and anchored to a repository `admin` (per-caller suspension after
+  a narrow revocation), or direct deletion on the upstream host by an operator when the branch is
+  globally suspended (no upstream anchor even for repository admins), after which `MainRepository`
+  prunes the ref on the next validated snapshot.
 
 Checkpoint metadata stores the branch upstream watermark, facet tip, policy snapshot, period root,
 `f2m` root and `m2f` root. Reuse requires verified ancestry, identical policy semantics and move
