@@ -129,35 +129,33 @@ struct FacetGraph {
 }
 
 impl FacetGraph {
-    fn record_commit(
-        &mut self,
-        repo: &gix::Repository,
-        commit_oid: Oid,
-        parents: &[Oid],
-        max_nodes: usize,
-    ) -> Result<(), EngineError> {
+    /// Record an emitted facet commit in O(1) without reading pre-checkpoint history from disk.
+    /// During a cold rebuild (topological order from roots), every parent already has a cached
+    /// depth so depths populate eagerly for free; during an incremental projection, depths are
+    /// resolved lazily only if a merge commit actually needs parent simplification.
+    fn record_commit(&mut self, commit_oid: Oid, parents: &[Oid]) {
+        self.parents.insert(commit_oid, parents.to_vec());
         let mut max_parent = None;
         for &p in parents {
-            let d = self.ensure_depth(repo, p, max_nodes)?;
+            let Some(&d) = self.depth.get(&p) else {
+                return;
+            };
             max_parent = Some(max_parent.map_or(d, |cur: usize| cur.max(d)));
         }
         let depth = max_parent.map_or(0, |d| d.saturating_add(1));
-        self.parents.insert(commit_oid, parents.to_vec());
         self.depth.insert(commit_oid, depth);
-        Ok(())
     }
 
     fn ensure_depth(
         &mut self,
         repo: &gix::Repository,
         root: Oid,
-        max_nodes: usize,
+        remaining_visits: &mut usize,
     ) -> Result<usize, EngineError> {
         if let Some(&d) = self.depth.get(&root) {
             return Ok(d);
         }
         let mut stack = vec![(root, false)];
-        let mut visited = 0usize;
         while let Some((node, ready)) = stack.pop() {
             if self.depth.contains_key(&node) {
                 continue;
@@ -176,10 +174,9 @@ impl FacetGraph {
                     .insert(node, max_parent.map_or(0, |d| d.saturating_add(1)));
                 continue;
             }
-            visited = visited.checked_add(1).ok_or(EngineError::BudgetExceeded)?;
-            if visited > max_nodes {
-                return Err(EngineError::BudgetExceeded);
-            }
+            *remaining_visits = remaining_visits
+                .checked_sub(1)
+                .ok_or(EngineError::BudgetExceeded)?;
             let ps = match self.parents.get(&node) {
                 Some(existing) => existing.clone(),
                 None => {
@@ -206,14 +203,13 @@ impl FacetGraph {
         repo: &gix::Repository,
         ancestor: Oid,
         descendant: Oid,
-        max_nodes: usize,
         remaining_visits: &mut usize,
     ) -> Result<bool, EngineError> {
         if ancestor == descendant {
             return Ok(true);
         }
-        let target_depth = self.ensure_depth(repo, ancestor, max_nodes)?;
-        let start_depth = self.ensure_depth(repo, descendant, max_nodes)?;
+        let target_depth = self.ensure_depth(repo, ancestor, remaining_visits)?;
+        let start_depth = self.ensure_depth(repo, descendant, remaining_visits)?;
         if start_depth <= target_depth {
             return Ok(false);
         }
@@ -238,7 +234,7 @@ impl FacetGraph {
                 if p == ancestor {
                     return Ok(true);
                 }
-                let p_depth = self.ensure_depth(repo, p, max_nodes)?;
+                let p_depth = self.ensure_depth(repo, p, remaining_visits)?;
                 if p_depth > target_depth {
                     queue.push_back(p);
                 }
@@ -360,7 +356,6 @@ fn simplify_parents(
     repo: &gix::Repository,
     graph: &mut FacetGraph,
     parents: Vec<Oid>,
-    max_nodes: usize,
     remaining_visits: &mut usize,
 ) -> Result<Vec<Oid>, EngineError> {
     let mut unique = Vec::new();
@@ -375,9 +370,7 @@ fn simplify_parents(
     let mut keep = vec![true; unique.len()];
     for i in 0..unique.len() {
         for j in 0..unique.len() {
-            if i != j
-                && graph.is_ancestor(repo, unique[i], unique[j], max_nodes, remaining_visits)?
-            {
+            if i != j && graph.is_ancestor(repo, unique[i], unique[j], remaining_visits)? {
                 keep[i] = false;
                 break;
             }
@@ -672,7 +665,6 @@ pub fn project_facet(
     };
     let mut skipped = 0usize;
     let mut simplify_visits = config.max_simplify_edge_visits.max(1);
-    let max_graph_nodes = config.max_history_commits.max(1);
     let mut facet_graph = FacetGraph::default();
     for main_oid in ordered.iter().copied() {
         if started.elapsed() > config.max_rebuild_wall_time {
@@ -718,7 +710,6 @@ pub fn project_facet(
             &facet_repo,
             &mut facet_graph,
             facet_parents,
-            max_graph_nodes,
             &mut simplify_visits,
         )?;
         let visible_rule = !rule.include_dirs.is_empty() || !rule.include_files.is_empty();
@@ -745,7 +736,7 @@ pub fn project_facet(
                     tree_oid,
                     &facet_parents,
                 )?;
-                facet_graph.record_commit(&facet_repo, emitted, &facet_parents, max_graph_nodes)?;
+                facet_graph.record_commit(emitted, &facet_parents);
                 Some(emitted)
             }
         } else {

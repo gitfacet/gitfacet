@@ -502,9 +502,16 @@ fn deep_merge_beyond_ancestry_max_commits_simplifies_cleanly() {
     git(&fixture.work, &["add", "-A"]);
     git(&fixture.work, &["commit", "-q", "-m", "side-1"]);
     git(&fixture.work, &["checkout", "-q", "main"]);
-    std::fs::write(fixture.work.join("public/main.txt"), "after\n").unwrap();
-    git(&fixture.work, &["add", "-A"]);
-    git(&fixture.work, &["commit", "-q", "-m", "main-after-fork"]);
+    // Advance main 3 commits past the fork so main's parent depth (118) strictly exceeds
+    // side's parent depth (116), exercising the BFS depth-pruning path rather than the shortcut.
+    for j in 0..3 {
+        std::fs::write(fixture.work.join("public/main.txt"), format!("after-{j}\n")).unwrap();
+        git(&fixture.work, &["add", "-A"]);
+        git(
+            &fixture.work,
+            &["commit", "-q", "-m", &format!("main-after-fork-{j}")],
+        );
+    }
     git(
         &fixture.work,
         &["merge", "-q", "--no-ff", "side", "-m", "merge deep side"],
@@ -561,5 +568,19 @@ fn deep_merge_beyond_ancestry_max_commits_simplifies_cleanly() {
         },
     )
     .unwrap();
-    assert!(outcome.facet_tip.is_some());
+    let facet_tip = outcome.facet_tip.expect("deep merge must emit facet tip");
+    let parents_out = Command::new("git")
+        .arg("-C")
+        .arg(fixture.facets.path())
+        .args(["rev-list", "--parents", "-1", &facet_tip.to_hex()])
+        .output()
+        .unwrap();
+    assert!(parents_out.status.success());
+    let parents_text = String::from_utf8_lossy(&parents_out.stdout);
+    let fields: Vec<&str> = parents_text.split_whitespace().collect();
+    assert_eq!(
+        fields.len(),
+        3,
+        "deep merge facet commit must keep both parents: {fields:?}"
+    );
 }
