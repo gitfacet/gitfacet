@@ -11,7 +11,7 @@ and main policy snapshot. No branch name, wall clock or host service enters the 
 ### Implementation map
 
 Line numbers refer to [e6e6c99](https://github.com/gitfacet/gitfacet/tree/e6e6c999dfb2f1a4d7bc7895b12188873765ef81).
-Server paths below are relative to `server/crates/`, with `engine` standing for `facet-engine/src/`.
+Server paths below are relative to `server/crates/`, with `engine` standing for `facet-engine/src/`; `cli/` paths are relative to the repository root.
 
 | Current implementation | Consequence for this change |
 | --- | --- |

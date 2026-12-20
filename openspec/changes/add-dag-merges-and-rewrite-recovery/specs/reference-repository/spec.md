@@ -4,7 +4,7 @@
 
 ### Requirement: Rules of a new head that cannot be loaded
 
-The gateway SHALL fetch a new default head and load required policy within `GITACL_RULES_FAIL_SECS=15` in total. Invalid head rules, invalid
+The gateway SHALL fetch a new default head and load required policy within `GITACL_RULES_FAIL_SECS=30` in total. Invalid head rules, invalid
 periods, unprovable main boundaries or timeout MUST fail closed with generic HTTP 503 or
 failed sideband status after keepalive, `/ready` at 503 and `ALERT rules unavailable`
 without paths. Transient failures remain request-level 503/502 outcomes. A merge alone
@@ -16,9 +16,9 @@ MUST NOT fail. Never fall back to the old head.
 - **THEN** the gateway and readiness return 503 and the alert omits the file name
 
 #### Scenario: slow rules load
-- **GIVEN** a main revocation whose policy load takes 20 seconds
+- **GIVEN** a main revocation whose policy load takes 35 seconds
 - **WHEN** the caller fetches under the default rules deadline
-- **THEN** the request fails after 15 seconds and the old view is never served
+- **THEN** the request fails after 30 seconds and the old view is never served
 
 #### Scenario: fix written on GitHub
 - **GIVEN** the previous head failed deterministic policy loading
