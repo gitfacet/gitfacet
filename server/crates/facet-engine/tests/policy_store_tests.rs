@@ -1,5 +1,7 @@
 use gitacl_core::acl_store::{AclStore, RulesError};
-use gitacl_core::{PolicyStore, RepoSession, TenantContext, UpstreamAccess};
+use gitacl_core::{
+    FacetPeriods, Oid, PeriodRule, PolicyStore, RepoSession, Sha256, TenantContext, UpstreamAccess,
+};
 use gitfacet_engine::policy_store::NativePolicyStore;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
@@ -120,6 +122,102 @@ fn policy_store_keeps_repository_root() {
     let dir = tempdir().unwrap();
     let store = NativePolicyStore::new(dir.path());
     assert_eq!(store.root, dir.path());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_base_without_common_ancestor_is_a_hidden_branch() {
+    let dir = tempdir().unwrap();
+    let main = commit_fixture(dir.path());
+    let remote = dir.path().join("tenant/org/repo/main.git");
+    let tree = String::from_utf8(
+        Command::new("git")
+            .args([
+                "--git-dir",
+                remote.to_str().unwrap(),
+                "rev-parse",
+                &format!("{main}^{{tree}}"),
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let orphan = Command::new("git")
+        .env("GIT_AUTHOR_NAME", "tests")
+        .env("GIT_AUTHOR_EMAIL", "tests@example.invalid")
+        .env("GIT_COMMITTER_NAME", "tests")
+        .env("GIT_COMMITTER_EMAIL", "tests@example.invalid")
+        .args([
+            "--git-dir",
+            remote.to_str().unwrap(),
+            "commit-tree",
+            tree.trim(),
+            "-m",
+            "orphan",
+        ])
+        .output()
+        .unwrap();
+    assert!(orphan.status.success());
+    let orphan = String::from_utf8(orphan.stdout).unwrap().trim().to_owned();
+    run_git(&remote, &["update-ref", "refs/heads/orphan", &orphan]);
+    let store = NativePolicyStore::new(dir.path()).local_only();
+    assert!(!store
+        .has_common_ancestor(&session(), &main, &orphan)
+        .await
+        .unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn visible_source_probe_uses_rule_active_at_branch_head() {
+    let dir = tempdir().unwrap();
+    let base = commit_fixture(dir.path());
+    let work = dir.path().join("work");
+    let remote = dir.path().join("tenant/org/repo/main.git");
+
+    run_git(&work, &["checkout", "-b", "feature"]);
+    std::fs::create_dir_all(work.join("public")).unwrap();
+    std::fs::write(work.join("public/feature.txt"), b"feature").unwrap();
+    run_git(&work, &["add", "public/feature.txt"]);
+    run_git(&work, &["commit", "-m", "feature"]);
+    let feature = git_head(&work);
+    run_git(&work, &["push", remote.to_str().unwrap(), "feature"]);
+
+    run_git(&work, &["checkout", "main"]);
+    std::fs::create_dir_all(work.join("later")).unwrap();
+    std::fs::write(work.join("later/main.txt"), b"main").unwrap();
+    run_git(&work, &["add", "later/main.txt"]);
+    run_git(&work, &["commit", "-m", "later"]);
+    let later = git_head(&work);
+    run_git(&work, &["push", remote.to_str().unwrap(), "main"]);
+
+    let periods = FacetPeriods {
+        rules: vec![
+            PeriodRule {
+                rule_id: Sha256::from_hex(&"11".repeat(32)).unwrap(),
+                start_main: None,
+                include_dirs: vec!["public".into()],
+                include_files: Vec::new(),
+                exclude_paths: Vec::new(),
+                history_no_splice: false,
+            },
+            PeriodRule {
+                rule_id: Sha256::from_hex(&"22".repeat(32)).unwrap(),
+                start_main: Some(Oid::from_hex(&later).unwrap()),
+                include_dirs: vec!["later".into()],
+                include_files: Vec::new(),
+                exclude_paths: Vec::new(),
+                history_no_splice: false,
+            },
+        ],
+        canonical_blob: Vec::new(),
+        canonical_blob_oid: Oid::from_hex(&base).unwrap(),
+        filter_hash: Sha256::from_hex(&"33".repeat(32)).unwrap(),
+    };
+    let store = NativePolicyStore::new(dir.path()).local_only();
+    assert!(store
+        .has_visible_source_path(&session(), &feature, &periods)
+        .await
+        .unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread")]

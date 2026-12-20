@@ -1,9 +1,12 @@
 //! PolicyStore backed by a local bare main.git repository.
 use anyhow::{bail, Result};
-use gitacl_core::{BranchSnapshot, CommitRenames, PolicyStore, RepoSession, RightsLogEntry};
+use gitacl_core::{
+    BranchSnapshot, CommitRenames, FacetPeriods, FacetStore, PeriodRule, PolicyStore, RepoSession,
+    RightsLogEntry,
+};
 use gix::bstr::ByteSlice;
 use sha2::Digest;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
@@ -53,11 +56,13 @@ pub struct NativePolicyStore {
     pub(crate) locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     repos: Arc<Mutex<HashMap<String, Arc<MainRepository>>>>,
     shared_repositories: Option<Arc<Mutex<crate::RepositoryMap>>>,
+    facet_engine: Option<crate::FacetEngine>,
     upstream_base: Option<String>,
     sync_options: SyncOptions,
     local_only: bool,
     max_branches: usize,
     snapshot_flights: Arc<tokio::sync::Mutex<HashMap<String, Arc<SnapshotFlight>>>>,
+    pending_prunes: Arc<Mutex<HashMap<String, BTreeSet<String>>>>,
 }
 impl NativePolicyStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
@@ -67,17 +72,20 @@ impl NativePolicyStore {
             locks: Arc::new(Mutex::new(HashMap::new())),
             repos: Arc::new(Mutex::new(HashMap::new())),
             shared_repositories: None,
+            facet_engine: None,
             upstream_base: None,
             sync_options: SyncOptions::default(),
             local_only: false,
-            max_branches: 100,
+            max_branches: 1000,
             snapshot_flights: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            pending_prunes: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     pub(crate) fn from_shared(
         root: PathBuf,
         shared_repositories: Arc<Mutex<crate::RepositoryMap>>,
+        facet_engine: crate::FacetEngine,
         upstream_base: Option<String>,
         sync_options: SyncOptions,
     ) -> Self {
@@ -87,11 +95,13 @@ impl NativePolicyStore {
             locks: Arc::new(Mutex::new(HashMap::new())),
             repos: Arc::new(Mutex::new(HashMap::new())),
             shared_repositories: Some(shared_repositories),
+            facet_engine: Some(facet_engine),
             upstream_base,
             sync_options,
             local_only: false,
-            max_branches: 100,
+            max_branches: 1000,
             snapshot_flights: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            pending_prunes: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -181,13 +191,13 @@ impl NativePolicyStore {
 
     fn cap_heads(
         &self,
-        mut heads: BTreeMap<String, String>,
-        default_branch: &str,
-    ) -> BTreeMap<String, String> {
-        heads
-            .remove(default_branch)
-            .map(|head| BTreeMap::from([(default_branch.to_string(), head)]))
-            .unwrap_or_default()
+        heads: BTreeMap<String, String>,
+        _default_branch: &str,
+    ) -> Result<BTreeMap<String, String>> {
+        if heads.len() > self.max_branches {
+            bail!("branches ceiling")
+        }
+        Ok(heads)
     }
     fn remote(&self, s: &RepoSession) -> String {
         self.upstream_base
@@ -197,7 +207,7 @@ impl NativePolicyStore {
     }
     fn options(&self, s: &RepoSession) -> SyncOptions {
         let mut options = self.sync_options.clone();
-        options.max_branches = options.max_branches.min(self.max_branches);
+        options.max_branches = self.max_branches;
         options.authorization = s.upstream.authorization.clone();
         options
     }
@@ -224,6 +234,7 @@ impl NativePolicyStore {
             if local.contains_key(branch) {
                 let _ = self.run(s, &["update-ref", "-d", &format!("refs/heads/{branch}")]);
             }
+            self.prune_deleted_facets(s, &[], &heads).await;
             return Ok(main);
         }
         let needs_fetch = local.len() != heads.len()
@@ -231,11 +242,127 @@ impl NativePolicyStore {
                 .iter()
                 .any(|(branch, head)| local.get(branch) != Some(&head.to_hex()));
         if needs_fetch {
-            crate::sync::sync_main_with_options(&main, &self.remote(s), branch, &self.options(s))
-                .await
-                .map_err(Self::engine_error)?;
+            let report = crate::sync::sync_main_with_options(
+                &main,
+                &self.remote(s),
+                branch,
+                &self.options(s),
+            )
+            .await
+            .map_err(Self::engine_error)?;
+            self.prune_deleted_facets(s, &report.removed_branches, &heads)
+                .await;
+        } else {
+            self.prune_deleted_facets(s, &[], &heads).await;
         }
         Ok(main)
+    }
+
+    async fn prune_deleted_facets(
+        &self,
+        s: &RepoSession,
+        branches: &[String],
+        heads: &BTreeMap<String, gitacl_core::Oid>,
+    ) {
+        let key = s.cache_key().as_str().to_string();
+        let candidates = {
+            let mut pending = self.pending_prunes.lock().expect("prune lock poisoned");
+            let entry = pending.entry(key.clone()).or_default();
+            entry.extend(
+                branches
+                    .iter()
+                    .filter(|branch| !heads.contains_key(*branch))
+                    .cloned(),
+            );
+            entry.retain(|branch| !heads.contains_key(branch));
+            entry.iter().cloned().collect::<Vec<_>>()
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        let Some(shared) = &self.shared_repositories else {
+            return;
+        };
+        let Some(engine) = &self.facet_engine else {
+            return;
+        };
+        let facets = shared
+            .lock()
+            .expect("repository map poisoned")
+            .get(&key)
+            .map(|(_, facets)| facets.clone());
+        let Some(facets) = facets else {
+            return;
+        };
+        let path = facets.path().to_path_buf();
+        let hashes = match tokio::task::spawn_blocking(move || {
+            let output = crate::git_command()
+                .arg("--git-dir")
+                .arg(path)
+                .args(["for-each-ref", "--format=%(refname)", "refs/facets-meta"])
+                .output()
+                .map_err(|error| error.to_string())?;
+            if !output.status.success() {
+                return Err("facet metadata enumeration failed".to_string());
+            }
+            Ok::<_, String>(
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .filter_map(|reference| {
+                        reference
+                            .strip_prefix("refs/facets-meta/")
+                            .and_then(|value| value.split('/').next())
+                            .and_then(|value| gitacl_core::Sha256::from_hex(value).ok())
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .await
+        {
+            Ok(Ok(hashes)) => hashes,
+            Ok(Err(_error)) => {
+                tracing::warn!(
+                    error_kind = "facet_branch_prune_failed",
+                    "facet branch prune skipped"
+                );
+                return;
+            }
+            Err(_error) => {
+                tracing::warn!(
+                    error_kind = "facet_branch_prune_failed",
+                    "facet branch prune skipped"
+                );
+                return;
+            }
+        };
+        let mut failed = BTreeSet::new();
+        for hash in hashes {
+            let facet_key = gitacl_core::FacetKey {
+                repo: s.cache_key(),
+                filter_hash: hash,
+            };
+            for branch in &candidates {
+                if let Err(error) = engine.prune_facet_branch(&facet_key, branch).await {
+                    tracing::warn!(
+                        error_kind = "facet_branch_prune_failed",
+                        "facet branch prune skipped"
+                    );
+                    let _ = error;
+                    failed.insert(branch.clone());
+                }
+            }
+        }
+        let mut pending = self.pending_prunes.lock().expect("prune lock poisoned");
+        let entry = pending.entry(key.clone()).or_default();
+        for branch in &candidates {
+            if !failed.contains(branch) {
+                entry.remove(branch);
+            }
+        }
+        entry.extend(failed);
+        if entry.is_empty() {
+            pending.remove(&key);
+        }
     }
 
     async fn shared_ensure_synced(&self, s: &RepoSession) -> Result<Arc<MainRepository>> {
@@ -318,6 +445,107 @@ impl NativePolicyStore {
         v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit())
     }
 }
+fn commits_share_ancestor(
+    repo: &gix::Repository,
+    left: gix::ObjectId,
+    right: gix::ObjectId,
+) -> Result<bool> {
+    if left == right {
+        return Ok(true);
+    }
+    const MAX_VISITS: usize = 200_000;
+    let mut seen_left = std::collections::HashSet::from([left]);
+    let mut seen_right = std::collections::HashSet::from([right]);
+    let mut queue_left = std::collections::VecDeque::from([left]);
+    let mut queue_right = std::collections::VecDeque::from([right]);
+    let mut visits = 0usize;
+
+    while !queue_left.is_empty() || !queue_right.is_empty() {
+        if let Some(current) = queue_left.pop_front() {
+            visits += 1;
+            if visits > MAX_VISITS {
+                bail!("common ancestor search exceeded visit limit");
+            }
+            let commit = repo.find_commit(current)?;
+            for parent in commit.parent_ids() {
+                let parent_id = parent.detach();
+                if seen_right.contains(&parent_id) {
+                    return Ok(true);
+                }
+                if seen_left.insert(parent_id) {
+                    queue_left.push_back(parent_id);
+                }
+            }
+        }
+        if let Some(current) = queue_right.pop_front() {
+            visits += 1;
+            if visits > MAX_VISITS {
+                bail!("common ancestor search exceeded visit limit");
+            }
+            let commit = repo.find_commit(current)?;
+            for parent in commit.parent_ids() {
+                let parent_id = parent.detach();
+                if seen_left.contains(&parent_id) {
+                    return Ok(true);
+                }
+                if seen_right.insert(parent_id) {
+                    queue_right.push_back(parent_id);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn native_period_rule(rule: &PeriodRule) -> acl::NativePeriodRule {
+    acl::NativePeriodRule {
+        start_main: rule.start_main.map(|v| v.to_hex()),
+        include_dirs: rule.include_dirs.clone(),
+        include_files: rule.include_files.clone(),
+        exclude_paths: rule.exclude_paths.clone(),
+        history_no_splice: rule.history_no_splice,
+    }
+}
+
+fn tree_has_visible_path(
+    repo: &gix::Repository,
+    id: gix::ObjectId,
+    prefix: &mut Vec<u8>,
+    rule: &acl::NativePeriodRule,
+) -> Result<bool> {
+    let tree = repo.find_tree(id)?;
+    for entry in tree.decode()?.entries {
+        let old = prefix.len();
+        prefix.extend_from_slice(entry.filename.as_bytes());
+        if entry.mode.is_tree() {
+            let may_contain = {
+                let dir = String::from_utf8_lossy(prefix);
+                rule.may_have_visible_descendants(&dir)
+            };
+            if may_contain {
+                prefix.push(b'/');
+                let found = tree_has_visible_path(repo, entry.oid.to_owned(), prefix, rule)?;
+                prefix.truncate(old);
+                if found {
+                    return Ok(true);
+                }
+            } else {
+                prefix.truncate(old);
+            }
+        } else {
+            let visible = {
+                let path = String::from_utf8_lossy(prefix);
+                rule.matches_path(&path)
+            };
+            prefix.truncate(old);
+            if visible {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn is_policy_path(path: &[u8]) -> bool {
     path == b".permissions" || path.ends_with(b"/.permissions") || path.starts_with(b".org/")
 }
@@ -672,6 +900,10 @@ impl PolicyStore for NativePolicyStore {
                 .lock()
                 .expect("rights log lock")
                 .remove(&key);
+            this.pending_prunes
+                .lock()
+                .expect("prune lock poisoned")
+                .remove(&key);
             this.snapshot_flights.lock().await.remove(&key);
             Ok(())
         }
@@ -687,6 +919,10 @@ impl PolicyStore for NativePolicyStore {
             this.rights_logs
                 .lock()
                 .expect("rights log lock")
+                .retain(|key, _| !key.starts_with(&prefix));
+            this.pending_prunes
+                .lock()
+                .expect("prune lock poisoned")
                 .retain(|key, _| !key.starts_with(&prefix));
             let keys = this
                 .repos
@@ -743,7 +979,7 @@ impl PolicyStore for NativePolicyStore {
             if !heads.contains_key(tenant.default_branch()) {
                 bail!("default branch missing")
             }
-            heads = me.cap_heads(heads, tenant.default_branch());
+            heads = me.cap_heads(heads, tenant.default_branch())?;
             Ok(BranchSnapshot { heads })
         }
     }
@@ -761,7 +997,7 @@ impl PolicyStore for NativePolicyStore {
             if !heads.contains_key(&default_branch) {
                 bail!("default branch missing")
             }
-            let heads = me.cap_heads(heads, &default_branch);
+            let heads = me.cap_heads(heads, &default_branch)?;
             Ok(BranchSnapshot { heads })
         }
     }
@@ -780,7 +1016,7 @@ impl PolicyStore for NativePolicyStore {
                 }
                 let heads = heads.into_iter().map(|(b, o)| (b, o.to_hex())).collect();
                 Ok(BranchSnapshot {
-                    heads: me.cap_heads(heads, s.tenant.default_branch()),
+                    heads: me.cap_heads(heads, s.tenant.default_branch())?,
                 })
             }
         }
@@ -979,6 +1215,62 @@ impl PolicyStore for NativePolicyStore {
                 .collect())
         }
     }
+    fn has_common_ancestor(
+        &self,
+        s: &RepoSession,
+        left: &str,
+        right: &str,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send {
+        let path = self.path(s);
+        let left = left.to_string();
+        let right = right.to_string();
+        async move {
+            let path = path?;
+            tokio::task::spawn_blocking(move || {
+                let repo = gix::open(path)?;
+                let left_id = gix::ObjectId::from_hex(left.as_bytes())?;
+                let right_id = gix::ObjectId::from_hex(right.as_bytes())?;
+                commits_share_ancestor(&repo, left_id, right_id)
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?
+        }
+    }
+    fn has_visible_source_path(
+        &self,
+        s: &RepoSession,
+        head: &str,
+        periods: &FacetPeriods,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send {
+        let path = self.path(s);
+        let head = head.to_string();
+        let periods = periods.clone();
+        async move {
+            let path = path?;
+            tokio::task::spawn_blocking(move || {
+                let Some(first_rule) = periods.rules.first() else {
+                    return Ok(false);
+                };
+                let repo = gix::open(path)?;
+                let target = gitacl_core::Oid::from_hex(&head).map_err(anyhow::Error::msg)?;
+                let target_id = gix::ObjectId::from_hex(head.as_bytes())?;
+                let rule = periods
+                    .rules
+                    .iter()
+                    .rfind(|rule| {
+                        rule.start_main
+                            .is_none_or(|start| crate::project::is_ancestor(&repo, start, target))
+                    })
+                    .unwrap_or(first_rule);
+                let commit = repo.find_commit(target_id)?;
+                let tree = commit.tree_id()?.detach();
+                let native = native_period_rule(rule);
+                tree_has_visible_path(&repo, tree, &mut Vec::new(), &native)
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?
+        }
+    }
     fn exact_renames_at(
         &self,
         s: &RepoSession,
@@ -1148,5 +1440,27 @@ impl PolicyStore for NativePolicyStore {
                 }
             }))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::native_period_rule;
+    use gitacl_core::{PeriodRule, Sha256};
+
+    #[test]
+    fn nested_regrant_under_excluded_prefix_remains_visible() {
+        let rule = native_period_rule(&PeriodRule {
+            start_main: None,
+            include_dirs: vec![String::new(), "a/secret/open/".to_string()],
+            include_files: Vec::new(),
+            exclude_paths: vec!["a/secret".to_string()],
+            history_no_splice: false,
+            rule_id: Sha256([0; 32]),
+        });
+        assert!(rule.may_have_visible_descendants("a"));
+        assert!(rule.may_have_visible_descendants("a/secret"));
+        assert!(rule.matches_path("a/secret/open/note.md"));
+        assert!(!rule.matches_path("a/secret/private.md"));
     }
 }

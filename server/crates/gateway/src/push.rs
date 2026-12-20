@@ -140,6 +140,11 @@ where
             Ok(snapshot) => snapshot,
             Err(r) => return r,
         };
+        let policy = match self.resolve_main_policy(s, identity, &snapshot).await {
+            Ok(Some(policy)) => policy,
+            Ok(None) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
+            Err(response) => return response,
+        };
         let mut refs: Vec<(String, Option<String>)> = Vec::new();
         let mut listed = 0usize;
         let default_branch = s.tenant.default_branch();
@@ -151,7 +156,10 @@ where
             };
             if Self::resolve_branch_person(&acl, identity).is_some() {
                 listed += 1;
-                let tip = match self.ensure_facet_view(s, identity, &branch, head).await {
+                let tip = match self
+                    .ensure_facet_view_with_policy(s, identity, &branch, head, &policy)
+                    .await
+                {
                     Ok(crate::proxy::BranchState::Visible(view)) => Some(view.tip),
                     Ok(crate::proxy::BranchState::Empty | crate::proxy::BranchState::Hidden) => {
                         None
@@ -745,6 +753,11 @@ where
             );
             return Ok(Verdict::Http(unavailable()));
         }
+        let policy = match app.resolve_main_policy(s, identity, &snapshot).await {
+            Ok(Some(policy)) => policy,
+            Ok(None) => return refuse(Code::Unauthorized),
+            Err(response) => return Ok(Verdict::Http(response)),
+        };
         let head = match snapshot.heads.get(target_branch) {
             Some(head) => head.clone(),
             None if cmd.old == ZERO_ID && !cmd.is_delete() => {
@@ -752,7 +765,16 @@ where
                     return refuse(Code::FastForward);
                 }
                 return app
-                    .run_branch_creation(s, user, identity, cmd, work, pack, snapshot)
+                    .run_branch_creation(
+                        s,
+                        user,
+                        identity,
+                        cmd,
+                        work,
+                        pack,
+                        snapshot,
+                        policy.clone(),
+                    )
                     .await;
             }
             None => {
@@ -769,7 +791,7 @@ where
                 return refuse(Code::FastForward);
             }
             return app
-                .run_branch_deletion(s, user, identity, cmd, head, snapshot)
+                .run_branch_deletion(s, user, identity, cmd, head, snapshot, policy.clone())
                 .await;
         }
         let acl = match app.gw.policy.rules_at(s, &head).await {
@@ -835,7 +857,7 @@ where
 
         // 4. Identity's view at H.
         let base = match app
-            .ensure_facet_view(s, identity, target_branch, &head)
+            .ensure_facet_view_with_policy(s, identity, target_branch, &head, &policy)
             .await
         {
             Ok(crate::proxy::BranchState::Visible(view)) => Some(view.tip),
@@ -1490,6 +1512,7 @@ where
                         &cmd.new,
                         target_branch,
                         rights_changed,
+                        &policy,
                     )
                     .await;
                 Ok(Verdict::Accepted {
@@ -1552,6 +1575,7 @@ where
     /// Deletes a non-default branch after branch-local repository admin authorization and a fresh
     /// exact lease. Absence, hidden branches, and healthy unauthorized branches intentionally
     /// share the same refusal line.
+    #[allow(clippy::too_many_arguments)]
     async fn run_branch_deletion(
         &self,
         s: &RepoSession,
@@ -1560,6 +1584,7 @@ where
         cmd: &pktline::RefCommand,
         head: String,
         _snapshot: gitacl_core::BranchSnapshot,
+        policy: crate::proxy::MainPolicySnapshot,
     ) -> Result<Verdict> {
         let branch = command_branch(&cmd.name).context("validated branch command")?;
         if branch == s.tenant.default_branch() {
@@ -1600,7 +1625,10 @@ where
             Ok(None) => return unauthorized(),
             Err(_) => return Ok(Verdict::Http(unavailable())),
         };
-        let current_tip = match self.ensure_facet_view(s, identity, branch, &head).await {
+        let current_tip = match self
+            .ensure_facet_view_with_policy(s, identity, branch, &head, &policy)
+            .await
+        {
             Ok(crate::proxy::BranchState::Visible(view)) => Some(view.tip),
             Ok(crate::proxy::BranchState::Empty | crate::proxy::BranchState::Hidden) => None,
             Err(r) => return Ok(Verdict::Http(r)),
@@ -1749,6 +1777,7 @@ where
         work: Work,
         pack: &PackFile,
         snapshot: gitacl_core::BranchSnapshot,
+        policy: crate::proxy::MainPolicySnapshot,
     ) -> Result<Verdict> {
         let branch = command_branch(&cmd.name).context("validated branch command")?;
         let facets_path = self
@@ -1806,38 +1835,8 @@ where
         // advertised views only when required by the requested commit.
         let mut sources: Vec<CreationSource> = Vec::new();
         for (source_branch, source_head) in &snapshot.heads {
-            let source_acl = match self.gw.policy.rules_at(s, source_head).await {
-                Ok(acl) => acl,
-                Err(e) if source_branch != s.tenant.default_branch() => {
-                    if matches!(e, RulesError::Invalid { .. }) {
-                        let _ = self.rules_failure_scoped(s, user, &e, false).await;
-                        continue;
-                    }
-                    return Ok(Verdict::Http(
-                        self.rules_failure_scoped(s, user, &e, false).await,
-                    ));
-                }
-                Err(e) => {
-                    return Ok(Verdict::Http(
-                        self.rules_failure_scoped(s, user, &e, true).await,
-                    ))
-                }
-            };
-            let Some(source_user) = Self::resolve_branch_person(&source_acl, identity) else {
-                continue;
-            };
-            let _view = match self
-                .gw
-                .policy
-                .view_native_at(s, source_head, &source_user)
-                .await
-            {
-                Ok(Some(view)) => view,
-                Ok(None) => continue,
-                Err(_) => continue,
-            };
             let view = match self
-                .ensure_facet_view(s, identity, source_branch, source_head)
+                .ensure_facet_view_with_policy(s, identity, source_branch, source_head, &policy)
                 .await
             {
                 Ok(crate::proxy::BranchState::Visible(view)) => Some(view.tip),
@@ -2274,8 +2273,12 @@ where
         new: &str,
         branch: &str,
         rights_changed: bool,
+        policy: &crate::proxy::MainPolicySnapshot,
     ) -> Option<&'static str> {
-        let view = match self.ensure_facet_view(s, identity, branch, tip).await {
+        let view = match self
+            .ensure_facet_view_with_policy(s, identity, branch, tip, policy)
+            .await
+        {
             Ok(crate::proxy::BranchState::Visible(view)) => Some(view.tip),
             _ => None,
         };

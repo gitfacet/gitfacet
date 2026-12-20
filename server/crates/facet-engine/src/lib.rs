@@ -357,6 +357,7 @@ impl FacetEngine {
         policy_store::NativePolicyStore::from_shared(
             self.config.cache_root.clone(),
             self.repositories.clone(),
+            self.clone(),
             upstream_base,
             sync_options,
         )
@@ -752,6 +753,19 @@ impl gitacl_core::FacetStore for FacetEngine {
         async move {
             let (_, facets) = this.repositories(&repo).await?;
             read::tree(facets.path(), facet_commit)
+        }
+    }
+
+    fn has_root_entries(
+        &self,
+        repo: &gitacl_core::RepoKey,
+        facet_commit: Oid,
+    ) -> impl std::future::Future<Output = Result<bool, EngineError>> + Send {
+        let this = self.clone();
+        let repo = repo.clone();
+        async move {
+            let (_, facets) = this.repositories(&repo).await?;
+            read::has_root_entries(facets.path(), facet_commit)
         }
     }
 

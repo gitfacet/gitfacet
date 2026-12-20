@@ -874,3 +874,236 @@ async fn empty_upstream_repo_returns_empty_repo_status_and_404_blob() {
     .await;
     assert_eq!(blob_status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_default_branch_reads_enforce_main_policy_and_missing_hidden_equivalence() {
+    let root = TempDir::new("branches");
+    let seed = root.path().join("seed");
+    let bare = root.path().join("upstream.git");
+    std::fs::create_dir_all(&seed).unwrap();
+    git(
+        root.path(),
+        &["init", "-q", "-b", "main", seed.to_str().unwrap()],
+    );
+    commit_files(
+        &seed,
+        &[
+            (
+                ".org/identities.yaml",
+                "version: 3\nidentities:\n  alice:\n    type: user\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    sub: user_bob\n    email: bob@example.test\n  eve:\n    type: user\n    sub: user_eve\n    email: eve@example.test\n",
+            ),
+            (
+                ".org/groups/eng.yaml",
+                "version: 2\nmembers:\n  - bob\n",
+            ),
+            (
+                ".permissions",
+                "version: 2\ngrants:\n  alice: admin\n",
+            ),
+            (
+                "eng/.permissions",
+                "version: 2\ninherit: false\ngrants:\n  alice: admin\n  \"@eng\": read\n",
+            ),
+            (
+                "secret/.permissions",
+                "version: 2\ninherit: false\ngrants:\n  alice: admin\n",
+            ),
+            ("eng/doc.md", "# Engineering Doc\n"),
+            ("secret/flag.txt", "top secret payload\n"),
+        ],
+        "seed main",
+    );
+
+    // Visible feature branch for bob & alice
+    git(&seed, &["checkout", "-q", "-b", "feature/eng"]);
+    commit_files(
+        &seed,
+        &[("eng/feature.md", "# Feature Doc\n")],
+        "add eng feature doc",
+    );
+
+    // Hidden-only branch for bob (only secret/ remains, no eng/ files)
+    git(
+        &seed,
+        &["checkout", "-q", "-b", "feature/secret-only", "main"],
+    );
+    git(&seed, &["rm", "-q", "-r", "eng"]);
+    commit_files(
+        &seed,
+        &[("secret/only.txt", "secret only\n")],
+        "keep only secret files",
+    );
+
+    // Orphan unanchored branch (no common ancestor with main)
+    git(&seed, &["checkout", "-q", "--orphan", "orphan/unanchored"]);
+    git(&seed, &["rm", "-q", "-rf", "."]);
+    commit_files(
+        &seed,
+        &[("eng/orphan.md", "# Orphan Doc\n")],
+        "orphan commit",
+    );
+    git(&seed, &["checkout", "-q", "main"]);
+
+    git(
+        root.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            seed.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+
+    let upstream_addr = start_upstream_http(bare).await;
+    let mut vars = BTreeMap::new();
+    vars.insert(
+        "GITACL_STATE_DIR",
+        root.path().join("state").to_string_lossy().into_owned(),
+    );
+    vars.insert(
+        "GITACL_CACHE_DIR",
+        root.path().join("cache").to_string_lossy().into_owned(),
+    );
+    vars.insert("GITACL_UPSTREAM_URL", format!("http://{upstream_addr}"));
+    vars.insert("GITACL_LISTEN", "127.0.0.1:0".to_string());
+    vars.insert("GITACL_PUSHES_PER_MINUTE", "1000".to_string());
+    let cfg = GatewayConfig::from_lookup(|name| vars.get(name).cloned()).unwrap();
+    cfg.prepare_state_dir().unwrap();
+
+    let facets = FacetEngine::new(EngineConfig {
+        cache_root: cfg.cache_dir.clone(),
+        ..Default::default()
+    });
+    let policy_store = facets
+        .policy_store(Some(cfg.upstream_url.clone()), SyncOptions::default())
+        .with_max_branches(cfg.max_branches);
+    let policy = AclStore::with_source(policy_store);
+    let app = Arc::new(App::new(Gateway {
+        cfg: cfg.clone(),
+        tenants: SingleTenant,
+        identity: TestIdentity,
+        policy,
+        facets: facets.clone(),
+        http: http_client(&cfg).unwrap(),
+        telemetry: Telemetry::disabled(),
+        internal_api_secret: Some(gitacl_core::Secret::new(SECRET)),
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router(app)).await.unwrap() });
+
+    // Bob can read visible feature/eng tree & blob, while secret/ stays hidden
+    let (status, tree) = post_signed(
+        addr,
+        "/internal/facet/tree",
+        json!({ "repo_path": "org/repo", "branch": "feature/eng", "caller": caller("bob") }),
+        "bob-feat-tree-01",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "tree={tree}");
+    let paths: Vec<&str> = tree["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+    assert!(paths.contains(&"eng/feature.md"), "paths={paths:?}");
+    assert!(!paths.iter().any(|p| p.starts_with("secret")));
+
+    let (status, blob) = post_signed(
+        addr,
+        "/internal/facet/blob",
+        json!({ "repo_path": "org/repo", "branch": "feature/eng", "caller": caller("bob"), "path": "eng/feature.md" }),
+        "bob-feat-blob-01",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "blob={blob}");
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(blob["content_base64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(decoded, b"# Feature Doc\n");
+
+    let (secret_status, _) = post_signed(
+        addr,
+        "/internal/facet/blob",
+        json!({ "repo_path": "org/repo", "branch": "feature/eng", "caller": caller("bob"), "path": "secret/flag.txt" }),
+        "bob-feat-blob-02",
+    )
+    .await;
+    assert_eq!(secret_status, StatusCode::NOT_FOUND);
+
+    // Absent, hidden-only, and orphan/suspended non-default branches return identical 404 on tree & blob
+    let (missing_tree_st, missing_tree_body) = post_signed(
+        addr,
+        "/internal/facet/tree",
+        json!({ "repo_path": "org/repo", "branch": "does-not-exist", "caller": caller("bob") }),
+        "bob-missing-t001",
+    )
+    .await;
+    let (hidden_tree_st, hidden_tree_body) = post_signed(
+        addr,
+        "/internal/facet/tree",
+        json!({ "repo_path": "org/repo", "branch": "feature/secret-only", "caller": caller("bob") }),
+        "bob-hidden-t0001",
+    )
+    .await;
+    let (orphan_tree_st, orphan_tree_body) = post_signed(
+        addr,
+        "/internal/facet/tree",
+        json!({ "repo_path": "org/repo", "branch": "orphan/unanchored", "caller": caller("bob") }),
+        "bob-orphan-t0001",
+    )
+    .await;
+    assert_eq!(missing_tree_st, StatusCode::NOT_FOUND);
+    assert_eq!(hidden_tree_st, missing_tree_st);
+    assert_eq!(orphan_tree_st, missing_tree_st);
+    assert_eq!(hidden_tree_body, missing_tree_body);
+    assert_eq!(orphan_tree_body, missing_tree_body);
+
+    let (missing_blob_st, missing_blob_body) = post_signed(
+        addr,
+        "/internal/facet/blob",
+        json!({ "repo_path": "org/repo", "branch": "does-not-exist", "caller": caller("bob"), "path": "secret/only.txt" }),
+        "bob-missing-b001",
+    )
+    .await;
+    let (hidden_blob_st, hidden_blob_body) = post_signed(
+        addr,
+        "/internal/facet/blob",
+        json!({ "repo_path": "org/repo", "branch": "feature/secret-only", "caller": caller("bob"), "path": "secret/only.txt" }),
+        "bob-hidden-b0001",
+    )
+    .await;
+    let (orphan_blob_st, orphan_blob_body) = post_signed(
+        addr,
+        "/internal/facet/blob",
+        json!({ "repo_path": "org/repo", "branch": "orphan/unanchored", "caller": caller("bob"), "path": "eng/orphan.md" }),
+        "bob-orphan-b0001",
+    )
+    .await;
+    assert_eq!(missing_blob_st, StatusCode::NOT_FOUND);
+    assert_eq!(hidden_blob_st, missing_blob_st);
+    assert_eq!(orphan_blob_st, missing_blob_st);
+    assert_eq!(hidden_blob_body, missing_blob_body);
+    assert_eq!(orphan_blob_body, missing_blob_body);
+
+    // Zero-access listed member Eve receives identical 404 on feature/eng and absent branch
+    let (eve_feat_st, eve_feat_body) = post_signed(
+        addr,
+        "/internal/facet/tree",
+        json!({ "repo_path": "org/repo", "branch": "feature/eng", "caller": caller("eve") }),
+        "eve-feat-tree001",
+    )
+    .await;
+    let (eve_miss_st, eve_miss_body) = post_signed(
+        addr,
+        "/internal/facet/tree",
+        json!({ "repo_path": "org/repo", "branch": "does-not-exist", "caller": caller("eve") }),
+        "eve-miss-tree001",
+    )
+    .await;
+    assert_eq!(eve_feat_st, StatusCode::NOT_FOUND);
+    assert_eq!(eve_miss_st, StatusCode::NOT_FOUND);
+    assert_eq!(eve_feat_body, eve_miss_body);
+}
