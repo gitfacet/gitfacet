@@ -85,24 +85,38 @@ impl ColdWalk {
 /// Search breadth first so a side branch cannot exhaust the old history
 /// before we discover a nearby checkpoint on the other parent.
 pub fn is_ancestor(repo: &gix::Repository, ancestor: Oid, descendant: Oid) -> bool {
+    try_is_ancestor(repo, ancestor, descendant, 250_000).unwrap_or(false)
+}
+
+/// Fallible, bounded ancestry proof used by projection. A missing or malformed parent is an
+/// unavailable proof, never evidence that two vertices are unrelated.
+pub fn try_is_ancestor(
+    repo: &gix::Repository,
+    ancestor: Oid,
+    descendant: Oid,
+    max_visits: usize,
+) -> Result<bool, EngineError> {
     if ancestor == descendant {
-        return true;
+        return Ok(true);
     }
     let mut queue = std::collections::VecDeque::from([descendant]);
     let mut seen = HashSet::new();
+    let mut visits = 0usize;
     while let Some(current) = queue.pop_front() {
         if !seen.insert(current) {
             continue;
         }
-        let Ok(ps) = commit::commit_parents(repo, current) else {
-            continue;
-        };
+        visits = visits.checked_add(1).ok_or(EngineError::BudgetExceeded)?;
+        if visits > max_visits {
+            return Err(EngineError::BudgetExceeded);
+        }
+        let ps = commit::commit_parents(repo, current)?;
         if ps.contains(&ancestor) {
-            return true;
+            return Ok(true);
         }
         queue.extend(ps);
     }
-    false
+    Ok(false)
 }
 
 /// A stored mapping may include other branches. Only a single-period
@@ -213,7 +227,11 @@ fn active_rule_index(
     active
 }
 
-fn simplify_parents(repo: &gix::Repository, parents: Vec<Oid>) -> Vec<Oid> {
+fn simplify_parents(
+    repo: &gix::Repository,
+    parents: Vec<Oid>,
+    max_visits: usize,
+) -> Result<Vec<Oid>, EngineError> {
     let mut unique = Vec::new();
     for parent in parents {
         if !unique.contains(&parent) {
@@ -223,17 +241,17 @@ fn simplify_parents(repo: &gix::Repository, parents: Vec<Oid>) -> Vec<Oid> {
     let mut keep = vec![true; unique.len()];
     for i in 0..unique.len() {
         for j in 0..unique.len() {
-            if i != j && is_ancestor(repo, unique[i], unique[j]) {
+            if i != j && try_is_ancestor(repo, unique[i], unique[j], max_visits)? {
                 keep[i] = false;
                 break;
             }
         }
     }
-    unique
+    Ok(unique
         .into_iter()
         .enumerate()
         .filter_map(|(i, parent)| keep[i].then_some(parent))
-        .collect()
+        .collect())
 }
 
 /// Event classes used by fan-out and rebuild policy decisions.
@@ -533,7 +551,7 @@ pub fn project_facet(
                 // A definite miss has the same effective tree and sole parent.
                 // Keep m2f for future forks, but emit neither a commit nor f2m.
                 skipped += 1;
-                let inherited = m2f_map[parent];
+                let inherited = mapping_parent(facets, checkpoint_m2f, &m2f_map, *parent)?;
                 m2f_map.insert(main_oid, inherited);
                 if let Some(tip) = inherited {
                     m2f_updates.push((main_oid, tip));
@@ -557,7 +575,11 @@ pub fn project_facet(
                 }
             }
         }
-        facet_parents = simplify_parents(&facet_repo, facet_parents);
+        facet_parents = simplify_parents(
+            &facet_repo,
+            facet_parents,
+            config.ancestry_max_commits.max(1),
+        )?;
         let visible_rule = !rule.include_dirs.is_empty() || !rule.include_files.is_empty();
         let target_tree =
             filtered.or_else(|| (visible_rule && !facet_parents.is_empty()).then_some(EMPTY_TREE));

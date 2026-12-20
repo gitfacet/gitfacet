@@ -1941,9 +1941,7 @@ where
             Err(ViewError::Rules(RulesError::Invalid { .. })) if !default => {
                 return Ok(BranchState::Hidden)
             }
-            Err(ViewError::Period(_) | ViewError::NonLinear { .. }) if !default => {
-                return Ok(BranchState::Hidden)
-            }
+            Err(ViewError::Period(_)) if !default => return Ok(BranchState::Hidden),
             Err(ViewError::Rules(error)) => {
                 if matches!(error, RulesError::UpstreamDenied(_)) {
                     self.gw.tenants.upstream_denied(&s.tenant).await;
@@ -1969,25 +1967,17 @@ where
                 }
                 return Err(unavailable());
             }
-            Err(ViewError::NonLinear { .. }) => {
-                if default {
-                    self.readiness.fail("rules unavailable");
-                }
-                return Err(text(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    &format!(
-                        "git-acl: non-linear history on {}: history cutoff unsafe",
-                        s.tenant.default_branch()
-                    ),
-                ));
-            }
         };
         let Some(view) = view else {
             return Ok(BranchState::Empty);
         };
-        let periods = gitfacet_engine::periods_codec::from_native_view(&view, |commit| {
+        let periods = gitfacet_engine::periods_codec::from_native_view_checked(&view, |commit| {
             Oid::from_hex(commit).ok()
-        });
+        })
+        .map_err(|_| {
+            self.readiness.fail("rules unavailable");
+            unavailable()
+        })?;
         if periods.rules.is_empty() {
             return Ok(BranchState::Empty);
         }
@@ -2238,10 +2228,12 @@ where
                     else {
                         continue;
                     };
-                    let periods =
-                        gitfacet_engine::periods_codec::from_native_view(&native, |commit| {
-                            Oid::from_hex(commit).ok()
-                        });
+                    let Ok(periods) = gitfacet_engine::periods_codec::from_native_view_checked(
+                        &native,
+                        |commit| Oid::from_hex(commit).ok(),
+                    ) else {
+                        continue;
+                    };
                     if periods.rules.is_empty() {
                         continue;
                     }

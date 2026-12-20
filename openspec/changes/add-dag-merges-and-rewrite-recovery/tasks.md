@@ -4,15 +4,15 @@
 
 - [ ] 1.1 Add real Git fixtures to `policy_store_tests.rs` for path-simplified parents, non-root adoption, invalid historical states, unrelated roots and merges adopting or discarding side policy.
 - [ ] 1.2 Read raw first-parent positions and resolved policy changes in `NativePolicyStore`. Prove the retained floor, D12 and cache equivalence across pages and the 5,001st rights change.
-- [ ] 1.3 Replace `Chain.linear` and `ViewError::NonLinear` in both ACL view paths and gateway readiness. Replace `merge_after_the_oldest_bound_is_refused` with positive coverage and keep negative evidence tests.
-- [ ] 1.4 Enumerate exact full-ID moves per parent across merges. Track observation and main integration ranks, close chained masks to a fixed point and test later closure, return moves, duplicate blobs and recreations.
+- [x] 1.3 Replace `Chain.linear` and `ViewError::NonLinear` in both ACL view paths and gateway readiness. Replace `merge_after_the_oldest_bound_is_refused` with positive coverage and keep negative evidence tests.
+- [x] 1.4 Enumerate exact full-ID moves per parent across merges. Track observation and main integration ranks, close chained masks to a fixed point and test later closure, return moves, duplicate blobs and recreations.
 - [ ] 1.5 Validate chronological coalesced starts, fail on unresolved OIDs, and compare native and compatibility cell visibility within their respective limits.
 
 ## 2. Materialization and deterministic replay of history
 
 - [ ] 2.1 Propagate adoption eligibility and maximum boundary per vertex. Prove each checkpoint frontier parent separately, including null results, and fall back cold on uncertainty.
-- [ ] 2.2 Make ancestry and tree reads fallible. Implement bounded parent simplification, canonical join, empty-tree and no-op rules with golden object bytes.
-- [ ] 2.3 Reduce inverse mapping collisions across saved and new entries, verify both map roots and test crash-safe atomic publication, invalidation and restart.
+- [x] 2.2 Make ancestry and tree reads fallible. Implement bounded parent simplification, canonical join, empty-tree and no-op rules with golden object bytes.
+- [x] 2.3 Reduce inverse mapping collisions across saved and new entries, verify both map roots and test crash-safe atomic publication, invalidation and restart.
 - [ ] 2.4 Bound graph, memory, ancestry and move work across all phases. Test each threshold, deadline, corrupt graph and Bloom fallback without changing visibility.
 - [ ] 2.5 Verify revocation fences on read, write, race, empty facet and identity reassignment. Invalidate pre-change caches and exercise rebuild on upgrade and rollback.
 - [ ] 2.6 Generate arbitrary seeded DAGs in `three_way_property.rs` through real ACL compilation. Check intermediate heads, all checkpoint positions on small graphs, sampled schedules on large graphs and an independent exhaustive ancestry oracle.

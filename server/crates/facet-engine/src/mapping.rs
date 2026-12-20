@@ -214,6 +214,20 @@ pub fn stage_mapping_updates(
     updates: &[(Oid, Oid)],
 ) -> Result<Oid, EngineError> {
     let r = repo(repo_path)?;
+    // A fan-in can emit the same facet bytes for several source commits. Mapping publication is
+    // commutative, so reduce collisions before touching any tree object and retain the smallest
+    // raw source representative. This also makes restarted and incremental projections agree.
+    let mut reduced = BTreeMap::<Oid, Oid>::new();
+    for &(key, value) in updates {
+        reduced
+            .entry(key)
+            .and_modify(|current| {
+                if value < *current {
+                    *current = value;
+                }
+            })
+            .or_insert(value);
+    }
     let mut buckets: BTreeMap<String, HashMap<Vec<u8>, gix::ObjectId>> = BTreeMap::new();
     let mut bucket_ids: BTreeMap<String, gix::ObjectId> = BTreeMap::new();
     if let Some(root) = existing {
@@ -235,7 +249,7 @@ pub fn stage_mapping_updates(
     }
     let mut touched = std::collections::BTreeSet::new();
     let mut val_blobs: HashMap<Oid, gix::ObjectId> = HashMap::new();
-    for &(key, val) in updates {
+    for (&key, &val) in &reduced {
         let h = key.to_hex();
         let fan = h[..2].to_string();
         let leaf = h[2..].to_string();

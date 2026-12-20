@@ -1319,35 +1319,38 @@ where
                         if let Ok(Some(native)) =
                             app.gw.policy.view_native_at(s, after, &branch_user).await
                         {
-                            let periods = gitfacet_engine::periods_codec::from_native_view(
-                                &native,
-                                |commit| Oid::from_hex(commit).ok(),
-                            );
-                            if !periods.rules.is_empty() {
-                                let key = FacetKey {
-                                    repo: s.cache_key(),
-                                    filter_hash: periods.filter_hash,
-                                };
-                                if app
-                                    .gw
-                                    .facets
-                                    .project_facet(ProjectRequest {
-                                        key: key.clone(),
-                                        branch: target_branch.to_string(),
-                                        target_head: remote_head,
-                                        periods,
-                                        checkpoint: None,
-                                        mode: ProjectionMode::Incremental,
-                                    })
-                                    .await
-                                    .is_ok_and(|outcome| outcome.upstream_tip == remote_head)
-                                {
-                                    projected_key = Some(key.clone());
-                                    let _ = app
+                            if let Ok(periods) =
+                                gitfacet_engine::periods_codec::from_native_view_checked(
+                                    &native,
+                                    |commit| Oid::from_hex(commit).ok(),
+                                )
+                            {
+                                if !periods.rules.is_empty() {
+                                    let key = FacetKey {
+                                        repo: s.cache_key(),
+                                        filter_hash: periods.filter_hash,
+                                    };
+                                    if app
                                         .gw
                                         .facets
-                                        .clear_branch_revocation_fence(&key, target_branch)
-                                        .await;
+                                        .project_facet(ProjectRequest {
+                                            key: key.clone(),
+                                            branch: target_branch.to_string(),
+                                            target_head: remote_head,
+                                            periods,
+                                            checkpoint: None,
+                                            mode: ProjectionMode::Incremental,
+                                        })
+                                        .await
+                                        .is_ok_and(|outcome| outcome.upstream_tip == remote_head)
+                                    {
+                                        projected_key = Some(key.clone());
+                                        let _ = app
+                                            .gw
+                                            .facets
+                                            .clear_branch_revocation_fence(&key, target_branch)
+                                            .await;
+                                    }
                                 }
                             }
                         }
@@ -1379,11 +1382,15 @@ where
                                 for person in acl_after.users.keys() {
                                     match app.gw.policy.view_native_at(s, after, person).await {
                                         Ok(Some(native)) => {
-                                            let periods =
-                                                gitfacet_engine::periods_codec::from_native_view(
+                                            let Ok(periods) =
+                                                gitfacet_engine::periods_codec::from_native_view_checked(
                                                     &native,
                                                     |commit| Oid::from_hex(commit).ok(),
-                                                );
+                                                )
+                                            else {
+                                                complete = false;
+                                                continue;
+                                            };
                                             if !periods.rules.is_empty() {
                                                 let key = FacetKey {
                                                     repo: s.cache_key(),

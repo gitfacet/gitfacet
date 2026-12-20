@@ -637,77 +637,30 @@ impl PolicyStore for NativePolicyStore {
         let h = head.to_string();
         async move {
             let key = s.cache_key().as_str().to_owned();
-            let immutable = gitacl_core::is_commit_id(&h);
-            if immutable {
-                let previous = me
+            if gitacl_core::is_commit_id(&h) {
+                if let Some((cached, _count, entries)) = me
                     .rights_logs
                     .lock()
                     .expect("rights log lock")
                     .get(&key)
-                    .cloned();
-                if let Some((cached, count, mut entries)) =
-                    previous.filter(|(_, count, _)| *count == limit)
+                    .cloned()
+                    .filter(|(cached, count, _)| cached == &h && *count == limit)
                 {
-                    if cached == h {
-                        return Ok(entries);
-                    }
-                    // rev-list --parents with a pathspec rewrites each parent to
-                    // the preceding policy commit. Extend only a proven linear
-                    // child, with the exact pathspec and limit of the cold query.
-                    let repo = me.open(s)?;
-                    let child = repo.find_commit(gix::ObjectId::from_hex(h.as_bytes())?)?;
-                    if child
-                        .parent_ids()
-                        .map(|id| id.to_string())
-                        .eq([cached.clone()])
-                    {
-                        let changed = me.run(
-                            s,
-                            &[
-                                "diff-tree",
-                                "--no-commit-id",
-                                "--name-only",
-                                "-r",
-                                "-z",
-                                &cached,
-                                &h,
-                                "--",
-                                ".org",
-                                ".permissions",
-                                ":(glob)**/.permissions",
-                            ],
-                        )?;
-                        if !changed.is_empty() {
-                            let parents = entries
-                                .first()
-                                .map(|entry| entry.original.clone())
-                                .into_iter()
-                                .collect();
-                            entries.insert(
-                                0,
-                                RightsLogEntry {
-                                    filtered: h.clone(),
-                                    original: h.clone(),
-                                    parents,
-                                },
-                            );
-                            entries.truncate(count);
-                        }
-                        me.rights_logs
-                            .lock()
-                            .expect("rights log lock")
-                            .insert(key, (h, count, entries.clone()));
-                        return Ok(entries);
-                    }
+                    let _ = cached;
+                    return Ok(entries);
                 }
             }
+            // Path-limited rev-list rewrites parent columns to the previous matching policy
+            // commit. Read only the commit ids from the path-limited first-parent log, then read
+            // each full raw commit header separately. This preserves merge parents, adoption
+            // roots, and unrelated parent edges while retaining the resolved main-tree diff.
             let n = limit.to_string();
             let out = me.run(
                 s,
                 &[
-                    "rev-list",
+                    "log",
                     "--first-parent",
-                    "--parents",
+                    "--format=%H",
                     &format!("--max-count={n}"),
                     &h,
                     "--",
@@ -716,26 +669,37 @@ impl PolicyStore for NativePolicyStore {
                     ":(glob)**/.permissions",
                 ],
             )?;
-            let mut r = Vec::new();
-            for line in String::from_utf8(out)?.lines() {
-                let mut p = line.split_whitespace();
-                let Some(c) = p.next() else { continue };
-                let parents = p.map(str::to_string).collect();
-                r.push(RightsLogEntry {
-                    filtered: c.to_string(),
-                    original: c.to_string(),
-                    parents,
+            let mut result = Vec::new();
+            for commit in String::from_utf8(out)?
+                .lines()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                let raw = me.run(s, &["rev-list", "--parents", "-1", commit])?;
+                let raw_text = String::from_utf8(raw)?;
+                let mut fields = raw_text.split_whitespace().map(str::to_string);
+                let Some(original) = fields.next() else {
+                    continue;
+                };
+                if original != commit {
+                    bail!("inconsistent policy commit header for {commit}");
+                }
+                result.push(RightsLogEntry {
+                    filtered: commit.to_string(),
+                    original,
+                    parents: fields.collect(),
                 });
             }
-            if immutable {
+            if gitacl_core::is_commit_id(&h) {
                 me.rights_logs
                     .lock()
                     .expect("rights log lock")
-                    .insert(key, (h, limit, r.clone()));
+                    .insert(key, (h, limit, result.clone()));
             }
-            Ok(r)
+            Ok(result)
         }
     }
+
     fn first_parent_history(
         &self,
         s: &RepoSession,
@@ -801,6 +765,7 @@ impl PolicyStore for NativePolicyStore {
                         commit,
                         parents,
                         renames: gitacl_core::pair_renames(&d, &a),
+                        edge_renames: vec![gitacl_core::pair_renames(&d, &a)],
                     });
                 }
             };
@@ -843,6 +808,102 @@ impl PolicyStore for NativePolicyStore {
                 }
             }
             finish(current, &mut result);
+            Ok(result)
+        }
+    }
+    fn dag_renames_at(
+        &self,
+        s: &RepoSession,
+        from: &str,
+        limit: usize,
+    ) -> impl std::future::Future<Output = Result<Vec<CommitRenames>>> + Send {
+        let me = self.clone();
+        let h = from.to_string();
+        async move {
+            let n = limit.to_string();
+            let out = me.run(
+                s,
+                &["rev-list", "--parents", &format!("--max-count={n}"), &h],
+            )?;
+            let mut commits = Vec::new();
+            for line in String::from_utf8(out)?.lines() {
+                let mut fields = line.split_whitespace();
+                let Some(commit) = fields.next() else {
+                    continue;
+                };
+                commits.push((
+                    commit.to_string(),
+                    fields.map(str::to_string).collect::<Vec<_>>(),
+                ));
+            }
+            let parse_diff = |bytes: Vec<u8>| -> Result<Vec<(String, String)>> {
+                let records: Vec<&[u8]> = bytes.split(|byte| *byte == 0).collect();
+                let mut deleted = Vec::new();
+                let mut added = Vec::new();
+                let mut index = 0;
+                while index + 1 < records.len() {
+                    let header = String::from_utf8_lossy(records[index]);
+                    let fields: Vec<_> = header
+                        .strip_prefix(':')
+                        .unwrap_or_default()
+                        .split_whitespace()
+                        .collect();
+                    if fields.len() >= 5 {
+                        let path = String::from_utf8_lossy(records[index + 1]).to_string();
+                        match fields[4].as_bytes().first().copied() {
+                            Some(b'D') => deleted.push((path, fields[2].to_string())),
+                            Some(b'A') => added.push((path, fields[3].to_string())),
+                            _ => {}
+                        }
+                    }
+                    index += 2;
+                }
+                Ok(gitacl_core::pair_renames(&deleted, &added))
+            };
+            let mut result = Vec::with_capacity(commits.len());
+            for (commit, parents) in commits {
+                let mut edge_renames = Vec::with_capacity(parents.len().max(1));
+                if parents.is_empty() {
+                    let bytes = me.run(
+                        s,
+                        &[
+                            "diff-tree",
+                            "--root",
+                            "--no-commit-id",
+                            "--raw",
+                            "--no-renames",
+                            "-r",
+                            "-z",
+                            &commit,
+                        ],
+                    )?;
+                    edge_renames.push(parse_diff(bytes)?);
+                } else {
+                    for parent in &parents {
+                        let bytes = me.run(
+                            s,
+                            &[
+                                "diff-tree",
+                                "--no-commit-id",
+                                "--raw",
+                                "--no-renames",
+                                "-r",
+                                "-z",
+                                parent,
+                                &commit,
+                            ],
+                        )?;
+                        edge_renames.push(parse_diff(bytes)?);
+                    }
+                }
+                let renames = edge_renames.first().cloned().unwrap_or_default();
+                result.push(CommitRenames {
+                    commit,
+                    parents,
+                    renames,
+                    edge_renames,
+                });
+            }
             Ok(result)
         }
     }

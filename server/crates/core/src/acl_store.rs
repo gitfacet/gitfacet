@@ -6,7 +6,7 @@
 //! (503): never fall back to another commit's rules.
 //!
 //! History cutoff (design section 7) walks the policy source's rights history up to H and checks
-//! branch linearity at every period boundary. The per-period view is computed from
+//! reachability at every period boundary. The per-period view is computed from
 //! `acl::RightsHistory::view`. The result is cached by `(H, identity)`.
 //!
 //! All caches are keyed by served repository ([`RepoKey`]) first: two workspaces at the same
@@ -29,7 +29,7 @@ use crate::types::{BranchSnapshot, RepoKey, RepoSession};
 const HEADS_KEPT: usize = 512;
 /// Number of views `(head, identity)` cached in memory.
 const VIEWS_KEPT: usize = 4096;
-/// Number of heads whose rights history and linearity are cached in memory.
+/// Number of heads whose rights history and ancestry proofs are cached in memory.
 const HISTORIES_KEPT: usize = 256;
 /// Previously parsed permission states, keyed by rights-view commit.
 const STATES_KEPT: usize = 8192;
@@ -39,7 +39,7 @@ const STATES_KEPT: usize = 8192;
 pub const MAX_RIGHTS_LOG: usize = 5000;
 /// Commits read per query when walking a branch tip along first parents.
 pub const CHAIN_PAGE: usize = 2000;
-/// Maximum commits walked to verify linearity of a new head (excluding segments already
+/// Maximum commits walked to verify ancestry of a new head (excluding segments already
 /// verified for an earlier head). Beyond this, an unreached boundary returns 503.
 pub const MAX_CHAIN_WALK: usize = 250_000;
 /// Commits read per query when searching for exact renames on a branch tip.
@@ -97,6 +97,10 @@ pub struct CommitRenames {
     pub commit: String,
     pub parents: Vec<String>,
     pub renames: Vec<(String, String)>,
+    /// Exact rename pairs for every ordered parent edge. The first entry is parent zero.
+    /// Keeping this separate from `renames` preserves compatibility with older policy stores
+    /// while allowing merge-aware move closure.
+    pub edge_renames: Vec<Vec<(String, String)>>,
 }
 
 /// Pairs deleted and added files in a commit that share the same content hash: identical
@@ -158,8 +162,6 @@ pub enum ViewError {
     Rules(RulesError),
     /// Filter cannot be constructed (unrepresentable path, too long): 500 or 503.
     Period(PeriodError),
-    /// Merge commit or boundary off the branch first-parent chain after the oldest boundary.
-    NonLinear { periods: usize },
 }
 
 impl std::fmt::Display for ViewError {
@@ -167,10 +169,6 @@ impl std::fmt::Display for ViewError {
         match self {
             ViewError::Rules(e) => write!(f, "{e}"),
             ViewError::Period(e) => write!(f, "{e}"),
-            ViewError::NonLinear { periods } => write!(
-                f,
-                "non-linear history after the oldest boundary ({periods} periods)"
-            ),
         }
     }
 }
@@ -179,7 +177,8 @@ impl std::fmt::Display for ViewError {
 /// crossing a merge (a merge that is itself a rights commit is included).
 #[derive(Debug, Default)]
 struct Chain {
-    linear: HashSet<String>,
+    /// Commits proven reachable through any parent edge from the requested head.
+    reachable: HashSet<String>,
 }
 
 /// Small bounded map: evicts the oldest inserted entry when full.
@@ -244,7 +243,6 @@ type StateEntry = Option<Arc<Acl>>;
 #[derive(Clone)]
 struct CachedHistory {
     history: Arc<RightsHistory>,
-    move_commits: usize,
 }
 
 pub struct AclStore<P> {
@@ -594,10 +592,10 @@ impl<P: PolicyStore> AclStore<P> {
                     .chain_at(s, head, &rights)
                     .await
                     .map_err(ViewError::Rules)?;
-                if !v.bounds.iter().all(|b| chain.linear.contains(b)) {
-                    return Err(ViewError::NonLinear {
-                        periods: v.bounds.len() + 1,
-                    });
+                if !v.bounds.iter().all(|b| chain.reachable.contains(b)) {
+                    return Err(ViewError::Rules(RulesError::Unavailable(
+                        "history boundary is not reachable from the verified head".into(),
+                    )));
                 }
             }
         }
@@ -628,10 +626,10 @@ impl<P: PolicyStore> AclStore<P> {
                     .chain_at(s, head, &rights)
                     .await
                     .map_err(ViewError::Rules)?;
-                if !v.bounds.iter().all(|bound| chain.linear.contains(bound)) {
-                    return Err(ViewError::NonLinear {
-                        periods: v.bounds.len() + 1,
-                    });
+                if !v.bounds.iter().all(|bound| chain.reachable.contains(bound)) {
+                    return Err(ViewError::Rules(RulesError::Unavailable(
+                        "history boundary is not reachable from the verified head".into(),
+                    )));
                 }
             }
         }
@@ -696,9 +694,9 @@ impl<P: PolicyStore> AclStore<P> {
                 "rights history truncated: nothing is visible before the oldest read state"
             );
         }
-        let (history, move_commits) = if log.is_empty() {
+        let history = if log.is_empty() {
             // No permission files in history: single state, that of the tip.
-            (RightsHistory::single(head, acl), 0)
+            RightsHistory::single(head, acl)
         } else {
             let mut states = Vec::with_capacity(log.len());
             for (i, e) in log.iter().enumerate() {
@@ -715,22 +713,27 @@ impl<P: PolicyStore> AclStore<P> {
             }
             states.reverse();
             let from_root = !truncated && log.last().is_some_and(|e| e.parents.is_empty());
-            let (moves, count) = self.moves_at(s, head, &states).await?;
-            (
-                RightsHistory {
-                    states,
-                    from_root,
-                    moves,
-                },
-                count,
-            )
+            let moves = match self.moves_at(s, head, &states).await {
+                Err(RulesError::Unavailable(message))
+                    if message.contains("history-less source") =>
+                {
+                    // A non-reference policy source cannot expose rename history. It remains
+                    // safe for a one-state view because there is no policy boundary to splice.
+                    Vec::new()
+                }
+                result => result?.0,
+            };
+            RightsHistory {
+                states,
+                from_root,
+                moves,
+            }
         };
         let history = Arc::new(history);
         self.histories.lock().unwrap().insert(
             hkey,
             CachedHistory {
                 history: history.clone(),
-                move_commits,
             },
         );
         Ok(history)
@@ -746,99 +749,135 @@ impl<P: PolicyStore> AclStore<P> {
         head: &str,
         states: &[RightsState],
     ) -> Result<(Vec<Move>, usize), RulesError> {
-        let unavailable = source_error;
-        let Some(mut idx) = states.len().checked_sub(1) else {
+        let Some(_) = states.last() else {
             return Ok((vec![], 0));
         };
-        let mut moves = Vec::new();
-        let mut cur = head.to_string();
-        let mut walked = 0usize;
-        'walk: loop {
-            let page = self
-                .source
-                .exact_renames_at(s, &cur, RENAMES_PAGE)
-                .await
-                .map_err(unavailable)?;
-            if page.is_empty() {
+        let unavailable = source_error;
+        let observations = self
+            .source
+            .dag_renames_at(s, head, self.limits.chain_walk)
+            .await
+            .map_err(unavailable)?;
+        if observations.len() > self.limits.chain_walk {
+            return Err(RulesError::Unavailable("move scan exceeded limit".into()));
+        }
+        if !observations.iter().any(|entry| {
+            !entry.renames.is_empty() || entry.edge_renames.iter().any(|e| !e.is_empty())
+        }) {
+            return Ok((Vec::new(), observations.len()));
+        }
+        // The policy timeline is always the raw first-parent chain. Keep a rank for every
+        // commit, including content-only commits, so a side edge can be assigned to the first
+        // main merge that integrates it.
+        let main = self
+            .source
+            .first_parent_history(s, head, self.limits.chain_walk)
+            .await
+            .map_err(unavailable)?;
+        if main.is_empty() || main[0].0 != head {
+            return Err(RulesError::Unavailable(format!(
+                "inconsistent main history at {head}"
+            )));
+        }
+        let mut rank = HashMap::new();
+        for (index, (commit, parents)) in main.iter().enumerate() {
+            if index > 0 && main[index - 1].1.first() != Some(commit) {
+                return Err(RulesError::Unavailable(
+                    "inconsistent first-parent timeline".into(),
+                ));
+            }
+            rank.insert(commit.clone(), main.len() - index - 1);
+            if parents.is_empty() {
                 break;
             }
-            if page[0].commit != cur {
-                return Err(RulesError::Unavailable(format!(
-                    "inconsistent branch history at {cur}"
-                )));
+        }
+        if main.last().is_some_and(|(_, parents)| !parents.is_empty())
+            && main.len() >= self.limits.chain_walk
+        {
+            return Err(RulesError::Unavailable(
+                "main history walk exceeded limit".into(),
+            ));
+        }
+
+        let by_commit: HashMap<String, &CommitRenames> = observations
+            .iter()
+            .map(|entry| (entry.commit.clone(), entry))
+            .collect();
+        // Propagate the first main integration boundary from the requested head down every edge.
+        // A main commit establishes its own cut for both parent lines. Side commits inherit the
+        // outer main merge cut, which keeps their observations separate from policy boundaries.
+        let mut cut_cache = HashMap::<String, Option<usize>>::new();
+        let mut queue = VecDeque::from([(head.to_string(), rank.get(head).copied())]);
+        while let Some((commit, inherited)) = queue.pop_front() {
+            let current = rank.get(&commit).copied().or(inherited);
+            let replace = match cut_cache.get(&commit).copied().flatten() {
+                Some(previous) => current.is_some_and(|candidate| candidate < previous),
+                None => true,
+            };
+            if !replace {
+                continue;
             }
-            let mut next = None;
-            for (i, c) in page.iter().enumerate() {
-                if i > 0 && Some(&c.commit) != page[i - 1].parents.first() {
-                    return Err(RulesError::Unavailable(format!(
-                        "inconsistent branch history after {}",
-                        page[i - 1].commit
-                    )));
+            cut_cache.insert(commit.clone(), current);
+            if let Some(entry) = by_commit.get(&commit) {
+                let edge_cut = rank.get(&commit).copied().or(inherited);
+                for parent in &entry.parents {
+                    queue.push_back((parent.clone(), edge_cut));
                 }
-                if c.parents.len() > 1 {
-                    if !c.renames.is_empty() || idx > 0 {
-                        tracing::warn!("merge on branch: earlier moves ignored");
-                    }
-                    break 'walk;
-                }
-                for (from, to) in &c.renames {
-                    moves.push(Move {
-                        commit: c.commit.clone(),
-                        state: idx,
-                        from: from.clone(),
-                        to: to.clone(),
-                    });
-                }
-                walked += 1;
-                if c.commit == states[idx].commit {
-                    if idx == 0 {
-                        break 'walk;
-                    }
-                    idx -= 1;
-                }
-                if c.parents.is_empty() {
-                    break 'walk;
-                }
-                if walked >= self.limits.chain_walk {
-                    return Err(RulesError::Unavailable(format!(
-                        "move scan aborted after {walked} commits"
-                    )));
-                }
-                // Reuse a direct parent's verified scan only if its state
-                // numbering is identical. A shifted cutoff must rescan, and
-                // the combined walk must still respect the original limit.
-                if walked == 1 {
-                    let parent = self
-                        .histories
-                        .lock()
-                        .unwrap()
-                        .get(&(s.cache_key(), c.parents[0].clone()));
-                    if let Some(cached) = parent {
-                        let old = &cached.history;
-                        if cached.move_commits > 0
-                            && old.states.len() == idx + 1
-                            && old
-                                .states
-                                .iter()
-                                .zip(states)
-                                .all(|(a, b)| a.commit == b.commit)
-                            && cached.move_commits + walked <= self.limits.chain_walk
-                        {
-                            moves.extend(old.moves.iter().rev().cloned());
-                            walked += cached.move_commits;
-                            break 'walk;
-                        }
-                    }
-                }
-                next = Some(c.parents[0].clone());
-            }
-            match next {
-                Some(n) if page.len() >= RENAMES_PAGE => cur = n,
-                _ => break,
             }
         }
-        moves.reverse();
-        Ok((moves, walked))
+
+        let mut moves = Vec::new();
+        for entry in &observations {
+            let Some(cut_rank) = cut_cache.get(&entry.commit).copied().flatten() else {
+                // A move from an unresolved object cannot safely be retained.
+                if !entry.edge_renames.is_empty() || !entry.renames.is_empty() {
+                    return Err(RulesError::Unavailable(format!(
+                        "unresolved move integration for {}",
+                        entry.commit
+                    )));
+                }
+                continue;
+            };
+            let cut_commit = rank
+                .iter()
+                .find_map(|(commit, value)| (*value == cut_rank).then_some(commit.clone()))
+                .unwrap_or_else(|| entry.commit.clone());
+            let state = states
+                .iter()
+                .enumerate()
+                .rposition(|(_, state)| {
+                    rank.get(&state.commit)
+                        .is_some_and(|value| *value <= cut_rank)
+                })
+                .unwrap_or(0);
+            let edges = if entry.edge_renames.is_empty() {
+                vec![entry.renames.clone()]
+            } else {
+                entry.edge_renames.clone()
+            };
+            for edge in edges {
+                for (from, to) in edge {
+                    moves.push(Move {
+                        // `Move.commit` is the integration cut. The observation remains
+                        // represented by the ordering of the source entry and does not become a
+                        // policy boundary of its own.
+                        commit: cut_commit.clone(),
+                        state,
+                        from,
+                        to,
+                    });
+                }
+            }
+        }
+        moves.sort_by(|a, b| {
+            let ar = rank.get(&a.commit).copied().unwrap_or(usize::MAX);
+            let br = rank.get(&b.commit).copied().unwrap_or(usize::MAX);
+            ar.cmp(&br)
+                .then_with(|| a.from.cmp(&b.from))
+                .then_with(|| a.to.cmp(&b.to))
+        });
+        moves.dedup();
+        Ok((moves, observations.len()))
     }
 
     /// Permission files at commit `head`: path → text.
@@ -926,8 +965,9 @@ impl<P: PolicyStore> AclStore<P> {
         Ok(state)
     }
 
-    /// Rights commits reached from `head` along first parents without crossing a merge.
-    /// Reuses the segment already verified for an earlier head.
+    /// Prove that every requested boundary is reachable from `head` through any ordered parent
+    /// edge. The walk is bounded and validates page continuity. A merge is ordinary ancestry and
+    /// does not make an otherwise valid view unavailable.
     async fn chain_at(
         &self,
         s: &RepoSession,
@@ -935,71 +975,136 @@ impl<P: PolicyStore> AclStore<P> {
         rights: &HashSet<String>,
     ) -> Result<Arc<Chain>, RulesError> {
         let repo = s.cache_key();
-        if let Some(c) = self
+        if let Some(cached) = self
             .chains
             .lock()
             .unwrap()
             .get(&(repo.clone(), head.to_string()))
         {
-            return Ok(c);
+            return Ok(cached);
+        }
+        if rights.is_empty() {
+            let chain = Arc::new(Chain {
+                reachable: HashSet::new(),
+            });
+            self.chains
+                .lock()
+                .unwrap()
+                .insert((repo, head.to_string()), chain.clone());
+            return Ok(chain);
         }
         let unavailable = source_error;
-        let mut linear = HashSet::new();
-        let mut cur = head.to_string();
+        let mut queue = VecDeque::from([head.to_string()]);
+        let mut seen = HashSet::new();
+        let mut reachable = HashSet::new();
         let mut walked = 0usize;
-        'walk: loop {
-            let page = self
-                .source
-                .first_parent_history(s, &cur, self.limits.chain_page)
-                .await
-                .map_err(unavailable)?;
-            if page.first().map(|(c, _)| c.as_str()) != Some(cur.as_str()) {
+        while let Some(start) = queue.pop_front() {
+            if !seen.insert(start.clone()) {
+                continue;
+            }
+            if start != head {
+                let cached = self
+                    .chains
+                    .lock()
+                    .unwrap()
+                    .get(&(repo.clone(), start.clone()));
+                if let Some(cached) = cached {
+                    reachable.extend(cached.reachable.iter().cloned());
+                    if reachable.len() == rights.len() {
+                        let chain = Arc::new(Chain { reachable });
+                        self.chains
+                            .lock()
+                            .unwrap()
+                            .insert((repo.clone(), head.to_string()), chain.clone());
+                        return Ok(chain);
+                    }
+                    continue;
+                }
+            }
+            if walked >= self.limits.chain_walk {
                 return Err(RulesError::Unavailable(format!(
-                    "inconsistent branch history at {cur}"
+                    "history walk exceeded limit {}",
+                    self.limits.chain_walk
                 )));
             }
-            let mut next = None;
-            for (i, (commit, parents)) in page.iter().enumerate() {
-                if i > 0 && Some(commit) != page[i - 1].1.first() {
+            let page = self
+                .source
+                .first_parent_history(s, &start, self.limits.chain_page)
+                .await
+                .map_err(unavailable)?;
+            if page.first().map(|(commit, _)| commit.as_str()) != Some(start.as_str()) {
+                return Err(RulesError::Unavailable(format!(
+                    "inconsistent branch history at {start}"
+                )));
+            }
+            for (index, (commit, parents)) in page.iter().enumerate() {
+                if index > 0 && page[index - 1].1.first() != Some(commit) {
                     return Err(RulesError::Unavailable(format!(
                         "inconsistent branch history after {}",
-                        page[i - 1].0
+                        page[index - 1].0
                     )));
                 }
                 if commit != head {
-                    let known = self
+                    let cached = self
                         .chains
                         .lock()
                         .unwrap()
                         .get(&(repo.clone(), commit.clone()));
-                    if let Some(known) = known {
-                        linear.extend(known.linear.iter().cloned());
-                        break 'walk;
+                    if let Some(cached) = cached {
+                        reachable.extend(cached.reachable.iter().cloned());
+                        if reachable.len() == rights.len() {
+                            let chain = Arc::new(Chain { reachable });
+                            self.chains
+                                .lock()
+                                .unwrap()
+                                .insert((repo.clone(), head.to_string()), chain.clone());
+                            return Ok(chain);
+                        }
                     }
                 }
-                if rights.contains(commit) {
-                    linear.insert(commit.clone());
-                }
                 walked += 1;
-                if parents.len() != 1 || linear.len() == rights.len() {
-                    break 'walk;
+                if walked > self.limits.chain_walk {
+                    return Err(RulesError::Unavailable(format!(
+                        "history walk exceeded limit {}",
+                        self.limits.chain_walk
+                    )));
                 }
-                if walked >= self.limits.chain_walk {
-                    tracing::error!(
-                        limit = self.limits.chain_walk,
-                        "branch history walk aborted"
-                    );
-                    break 'walk;
+                if rights.contains(commit) {
+                    reachable.insert(commit.clone());
                 }
-                next = Some(parents[0].clone());
+                // The first parent is covered by the current page and its continuation. Queue
+                // side parents separately so a linear timeline is fetched once per page.
+                for parent in parents.iter().skip(1) {
+                    if !seen.contains(parent) {
+                        queue.push_back(parent.clone());
+                    }
+                }
+                if reachable.len() == rights.len() {
+                    let chain = Arc::new(Chain { reachable });
+                    self.chains
+                        .lock()
+                        .unwrap()
+                        .insert((repo, head.to_string()), chain.clone());
+                    return Ok(chain);
+                }
             }
-            match next {
-                Some(n) if page.len() >= self.limits.chain_page => cur = n,
-                // Incomplete page without root or merge: upstream returned nothing further.
-                _ => break,
+            if page.len() == self.limits.chain_page {
+                if let Some(last) = page.last().and_then(|(_, parents)| parents.first()) {
+                    if !seen.contains(last) {
+                        queue.push_front(last.clone());
+                    }
+                }
+            } else if page.last().is_some_and(|(_, parents)| !parents.is_empty()) {
+                // A short page with a parent means the source silently truncated the walk.
+                return Err(RulesError::Unavailable("incomplete ancestry page".into()));
             }
         }
-        let chain = Arc::new(Chain { linear });
+        if reachable.len() != rights.len() {
+            return Err(RulesError::Unavailable(
+                "history boundary is not reachable from head".into(),
+            ));
+        }
+        let chain = Arc::new(Chain { reachable });
         self.chains
             .lock()
             .unwrap()
@@ -1236,7 +1341,7 @@ mod tests {
         assert_eq!(b.get(&"c"), Some(4));
     }
 
-    // ---- Rights history, history cutoff, and linearity.
+    // ---- Rights history, history cutoff, and ancestry.
 
     /// Fake source with history: `main` is a commit → parents map; each commit carries a
     /// permission state; the rights view keeps only commits that change it.
@@ -1451,7 +1556,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn linearity_is_checked_incrementally() {
+    async fn ancestry_is_checked_incrementally() {
         // main: 1..=40, grant to claire at commit 2, then 38 commits with no rights change.
         let mut src = Hist::linear(40, |i| if i < 2 { DIR_CLOSED } else { DIR_CLAIRE });
         src.head = Mutex::new(cid(30));
@@ -1485,21 +1590,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn merge_after_the_oldest_bound_is_refused() {
-        // Grant at commit 3, merge at commit 5 of a branch forked from commit 2.
+    async fn merge_after_the_oldest_bound_is_accepted() {
+        // Grant at commit 3, merge at commit 5 of a branch forked from commit 2. The merge is
+        // valid because the grant boundary remains reachable through parent zero.
         let mut src = Hist::linear(6, |i| if i < 3 { DIR_CLOSED } else { DIR_CLAIRE });
         merge_at(&mut src, 5, 2);
         let store = AclStore::with_source(src);
-        assert!(matches!(
-            store.view_at(&sess(), &cid(6), "claire").await,
-            Err(ViewError::NonLinear { periods: 2 })
-        ));
-        // bob, without boundary: served normally.
-        assert!(store
-            .view_at(&sess(), &cid(6), "bob")
+        let view = store
+            .view_at(&sess(), &cid(6), "claire")
             .await
             .unwrap()
-            .is_some());
+            .unwrap();
+        assert_eq!(view.bounds, vec![cid(3)]);
     }
 
     #[tokio::test]
@@ -1535,7 +1637,7 @@ mod tests {
         store.limits.chain_walk = 3;
         assert!(matches!(
             store.view_at(&sess(), &cid(8), "claire").await,
-            Err(ViewError::NonLinear { .. })
+            Err(ViewError::Rules(RulesError::Unavailable(_)))
         ));
     }
 
