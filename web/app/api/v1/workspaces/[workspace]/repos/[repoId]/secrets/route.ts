@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { contextForSecret, declaredSecrets, declarationCommit, fail, noStore, OPAQUE, ciRunnerClient, visibleSecretFolders } from "@/lib/server/ci-secrets";
-import { deriveSecretRunnerRepo } from "@/lib/ci-runners";
+import { checkOrigin } from "@/lib/org";
 
 export const dynamic = "force-dynamic";
 type Ctx = { params: Promise<{ workspace: string; repoId: string }> };
@@ -21,11 +21,15 @@ export async function GET(req: Request, ctx: Ctx) {
   try {
     const configured = new Set(await ciRunnerClient().listSecrets(c.target));
     return noStore({ folder: c.folder, secrets: names.map((name) => ({ name, configured: configured.has(name) })) });
-  } catch { return fail(503, "unavailable", "CI secret service unavailable"); }
+  } catch (error) {
+    if ((error as { status?: number }).status === 404) return noStore({ folder: c.folder, secrets: names.map((name) => ({ name, configured: false })) });
+    return fail(503, "unavailable", "CI secret service unavailable");
+  }
 }
 
 const putSchema = z.strictObject({ folder: folderSchema, name: z.string(), key_id: z.string().min(1), encrypted_value: z.string().min(1) });
 export async function PUT(req: Request, ctx: Ctx) {
+  if (req.headers.has("origin") && !checkOrigin(req.headers.get("origin"), process.env.APP_URL)) return fail(403, "bad_origin", "Request refused (unexpected origin).");
   const { repoId } = await ctx.params;
   const body = await req.json().catch(() => null);
   const parsed = putSchema.safeParse(body);
@@ -50,6 +54,7 @@ export async function PUT(req: Request, ctx: Ctx) {
 
 const deleteSchema = z.strictObject({ folder: folderSchema, name: z.string() });
 export async function DELETE(req: Request, ctx: Ctx) {
+  if (req.headers.has("origin") && !checkOrigin(req.headers.get("origin"), process.env.APP_URL)) return fail(403, "bad_origin", "Request refused (unexpected origin).");
   const { repoId } = await ctx.params;
   const parsed = deleteSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return fail(400, "invalid_request", "Invalid secret request");

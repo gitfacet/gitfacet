@@ -1,0 +1,65 @@
+import "server-only";
+import { reconcileRunnerSecrets, type OrphanRow, type ReconcileBackend, type RunnerTarget } from "@/lib/ci-reconcile";
+import { ciRunnerClient } from "@/lib/server/ci-runners";
+import { runnerTarget } from "@/lib/server/ci-secrets";
+import { readableRepo } from "@/lib/server/repo-write";
+import { store } from "@/lib/server/store";
+import { query, type Queryable } from "@/lib/server/db";
+
+export function createPostgresOrphanStore(db: Queryable = { query }): Pick<ReconcileBackend, "getOrphan" | "recordOrphan" | "clearOrphan"> {
+  return {
+    async getOrphan(runnerRepo, nameDigest) {
+      const { rows } = await db.query<{ first_orphaned_at: Date | string }>(
+        "SELECT first_orphaned_at FROM ci_runner_orphans WHERE runner_repo = $1 AND name_digest = $2",
+        [runnerRepo, nameDigest],
+      );
+      const row = rows[0];
+      return row ? { runnerRepo, nameDigest, firstOrphanedAt: new Date(row.first_orphaned_at).getTime() } : null;
+    },
+    async recordOrphan(row: OrphanRow) {
+      await db.query(
+        "INSERT INTO ci_runner_orphans (runner_repo, name_digest, first_orphaned_at) VALUES ($1, $2, to_timestamp($3 / 1000.0)) ON CONFLICT (runner_repo, name_digest) DO NOTHING",
+        [row.runnerRepo, row.nameDigest, row.firstOrphanedAt],
+      );
+    },
+    async clearOrphan(runnerRepo, nameDigest) {
+      await db.query("DELETE FROM ci_runner_orphans WHERE runner_repo = $1 AND name_digest = $2", [runnerRepo, nameDigest]);
+    },
+  };
+}
+
+function isMissingRunner(error: unknown): boolean {
+  return typeof error === "object" && error !== null && Number((error as { status?: unknown }).status) === 404;
+}
+
+export async function reconcileRepositoryCiSecrets(workspaceSlug: string, repoId: string, options: Parameters<typeof reconcileRunnerSecrets>[3] = {}) {
+  const workspace = await store.getWorkspaceBySlug(workspaceSlug);
+  if (!workspace) return { inspected: 0, recorded: 0, deleted: 0, cleared: 0 };
+  const targetRepo = await readableRepo(workspace.orgId, repoId);
+  if (targetRepo instanceof Response) return { inspected: 0, recorded: 0, deleted: 0, cleared: 0 };
+  const head = await targetRepo.deps.loadHead();
+  const orphanStore = createPostgresOrphanStore();
+  const client = ciRunnerClient();
+  let total = { inspected: 0, recorded: 0, deleted: 0, cleared: 0 };
+  for (const folder of Object.keys(head.model.perms)) {
+    const perm = head.model.perms[folder];
+    if (!folder || perm.folder.inherit || perm.folder.grants.some((grant) => grant.principal === "@all")) continue;
+    const declared = perm.folder.secrets_ci || [];
+    const runner = await runnerTarget(targetRepo.repo, folder);
+    const backend: ReconcileBackend = {
+      ...orphanStore,
+      async listSecrets(target: RunnerTarget) {
+        try { return await client.listSecrets(target); } catch (error) { if (isMissingRunner(error)) return []; throw error; }
+      },
+      async deleteSecret(target: RunnerTarget, name: string) { await client.deleteSecret(target, name); },
+    };
+    const result = await reconcileRunnerSecrets(backend, runner, declared, options);
+    total = {
+      inspected: total.inspected + result.inspected,
+      recorded: total.recorded + result.recorded,
+      deleted: total.deleted + result.deleted,
+      cleared: total.cleared + result.cleared,
+    };
+  }
+  return total;
+}

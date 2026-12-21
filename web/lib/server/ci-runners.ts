@@ -2,9 +2,11 @@ import "server-only";
 import { parsePrivateKey } from "@/lib/github-app";
 import { InstallationMutationQueue, request, StorageAlreadyExistsError, type StorageTokenProvider } from "@/lib/github-storage";
 import { parseCiRunnerConfig } from "@/lib/github-ci-config";
-import { CI_BOOTSTRAPPER, CI_NO_SECRET_BOOTSTRAPPER, type CiPublicKey, type CiRunnerRepo } from "@/lib/ci-runners";
+import { ciBootstrapperWorkflow, type CiPublicKey, type CiRunnerRepo } from "@/lib/ci-runners";
 import { githubApiUrl } from "./env";
 import { createStorageTokenProvider } from "@/lib/github-storage";
+import { appUrl } from "./auth";
+import { gatewayUrl } from "./env";
 
 export type CiRunnerTarget = { org: string; installationId: number; repoName: string };
 type Backend = ReturnType<typeof createMockCiRunnerBackend> | ReturnType<typeof createCiRunnerClient>;
@@ -68,7 +70,7 @@ export function createCiRunnerClient(input: { apiUrl?: string; fetch?: typeof fe
   }
   async function putWorkflow(target: CiRunnerTarget, noSecret = false): Promise<void> {
     const token = await input.tokens.repoWriteToken({ installationId: target.installationId, storageRepoName: target.repoName });
-    const body = { message: "Initialize CI runner", content: Buffer.from(noSecret ? CI_NO_SECRET_BOOTSTRAPPER : CI_BOOTSTRAPPER).toString("base64"), branch: "main" };
+    const body = { message: "Initialize CI runner", content: Buffer.from(ciBootstrapperWorkflow({ noSecret, ciUrl: appUrl(), gatewayUrl: gatewayUrl() })).toString("base64"), branch: "main" };
     await queue.run(target.installationId, () => request(fetcher, `${path(target.org, target.repoName)}/contents/.github/workflows/gitfacet-run.yml`, { method: "PUT", headers: headers(token.token), body: JSON.stringify(body) }, opts));
   }
   async function provisionRunner(target: CiRunnerTarget, noSecret = false): Promise<CiRunnerRepo> {
@@ -79,7 +81,7 @@ export function createCiRunnerClient(input: { apiUrl?: string; fetch?: typeof fe
     else if (!existing.ok) throw new Error("CI runner workflow verification failed");
     else {
       const body = await existing.json() as { content?: string; encoding?: string };
-      const expected = noSecret ? CI_NO_SECRET_BOOTSTRAPPER : CI_BOOTSTRAPPER;
+      const expected = ciBootstrapperWorkflow({ noSecret, ciUrl: appUrl(), gatewayUrl: gatewayUrl() });
       if (body.encoding !== "base64" || !body.content || Buffer.from(body.content.replace(/\s+/g, ""), "base64").toString("utf8") !== expected) throw new Error("CI runner workflow verification failed");
       const tree = await request(fetcher, `${path(target.org, target.repoName)}/git/trees/main?recursive=1`, { headers: headers(readToken) }, opts);
       const entries = ((await tree.json()) as { tree?: { path?: string; type?: string }[] }).tree || [];
@@ -148,7 +150,7 @@ export function createMockCiRunnerBackend() {
     async provisionRunner(target: CiRunnerTarget, noSecret = false) {
       const repo = await this.createPrivateRepo(target);
       const stored = get(target);
-      const workflow = noSecret ? CI_NO_SECRET_BOOTSTRAPPER : CI_BOOTSTRAPPER;
+      const workflow = ciBootstrapperWorkflow({ noSecret, ciUrl: appUrl(), gatewayUrl: gatewayUrl() });
       if (stored.files.size === 0) stored.files.set(".github/workflows/gitfacet-run.yml", workflow);
       if (stored.files.size !== 1 || !stored.files.has(".github/workflows/gitfacet-run.yml") || stored.files.get(".github/workflows/gitfacet-run.yml") !== workflow) throw new Error("CI runner workflow tree verification failed");
       return repo;

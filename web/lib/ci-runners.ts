@@ -66,6 +66,92 @@ export type CiRunnerRepo = {
 export type CiPublicKey = { key_id: string; key?: string; public_key: string };
 export type CiSecretStatus = { name: string; configured: boolean };
 
-export const CI_BOOTSTRAPPER = `name: GitFacet CI\n\non:\n  workflow_dispatch:\n    inputs:\n      job_id:\n        required: true\n        type: string\n\npermissions:\n  id-token: write\n\nconcurrency:\n  group: gitfacet-ci-job\n  cancel-in-progress: false\n\njobs:\n  run:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Claim job\n        id: claim\n        shell: bash\n        env:\n          JOB_ID: \${{ inputs.job_id }}\n          OIDC_AUDIENCE: gitfacet-ci\n        run: |\n          set -euo pipefail\n          token=\$(curl --fail-with-body --silent --show-error -H "Authorization: bearer \${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "\${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=\${OIDC_AUDIENCE}")\n          response=\$(curl --fail-with-body --silent --show-error -X POST -H "Content-Type: application/json" -d "{\\\"job_id\\\":\\\"\${JOB_ID}\\\",\\\"oidc_token\\\":\${token}}" "\${GITFACET_CI_URL}/api/internal/ci/claim")\n          printf '%s' "\${response}" > "\${GITHUB_OUTPUT}"\n      - name: Execute pinned commands\n        shell: bash\n        env:\n          GITFACET_TOKEN: \${{ steps.claim.outputs.token }}\n        run: |\n          set -euo pipefail\n          unset GITHUB_TOKEN GH_TOKEN ACTIONS_RUNTIME_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL\n          git clone --no-checkout "\${GITFACET_GATEWAY_URL}" source\n          cd source\n          git checkout --detach "\${{ steps.claim.outputs.head_sha }}"\n          # Commands and the allowlisted environment are supplied by the claim response.\n          timeout "\${{ steps.claim.outputs.timeout_minutes }}m" bash -c "\${{ steps.claim.outputs.commands }}"\n      - name: Report completion\n        if: always()\n        shell: bash\n        run: curl --fail-with-body --silent --show-error -X POST -H "Authorization: Bearer \${{ steps.claim.outputs.callback_token }}" -H 'Content-Type: application/json' -d '{"conclusion":"\${{ job.status }}"}' "\${GITFACET_CI_URL}/api/internal/ci/callback"\n`;
+const WORKFLOW_LINES = [
+  "name: GitFacet CI",
+  "",
+  "on:",
+  "  workflow_dispatch:",
+  "    inputs:",
+  "      job_id:",
+  "        required: true",
+  "        type: string",
+  "",
+  "permissions:",
+  "  id-token: write",
+  "",
+  "env:",
+  "  GITFACET_CI_URL: __GITFACET_CI_URL__",
+  "  GITFACET_GATEWAY_URL: __GITFACET_GATEWAY_URL__",
+  "",
+  "jobs:",
+  "  run:",
+  "    runs-on: ubuntu-latest",
+  "    steps:",
+  "      - name: Claim job",
+  "        id: claim",
+  "        shell: bash",
+  "        env:",
+  "          JOB_ID: ${{ inputs.job_id }}",
+  "        run: |",
+  "          set -euo pipefail",
+  "          claim_json=$(curl --fail-with-body --silent --show-error -H \"Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}\" \"${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=gitfacet-ci\")",
+  "          response=$(curl --fail-with-body --silent --show-error -X POST -H \"Content-Type: application/json\" -d \"{\\\"job_id\\\":\\\"${JOB_ID}\\\",\\\"oidc_token\\\":${claim_json}}\" \"${GITFACET_CI_URL}/api/internal/ci/claim\")",
+  "          token=$(jq -er '.token' <<<\"${response}\")",
+  "          callback_token=$(jq -er '.callback_token' <<<\"${response}\")",
+  "          head_sha=$(jq -er '.head_sha' <<<\"${response}\")",
+  "          timeout_minutes=$(jq -er '.timeout_minutes' <<<\"${response}\")",
+  "          commands_b64=$(jq -er '.commands_b64' <<<\"${response}\")",
+  "          allowlist_json=$(jq -ec '.allowlist_json // []' <<<\"${response}\")",
+  "          echo \"::add-mask::${token}\"",
+  "          echo \"::add-mask::${callback_token}\"",
+  "          {",
+  "            echo \"token=${token}\"",
+  "            echo \"head_sha=${head_sha}\"",
+  "            echo \"timeout_minutes=${timeout_minutes}\"",
+  "            echo \"callback_token=${callback_token}\"",
+  "            echo \"commands_b64=${commands_b64}\"",
+  "            echo \"allowlist_json=${allowlist_json}\"",
+  "          } >> \"${GITHUB_OUTPUT}\"",
+  "          while IFS= read -r name; do",
+  "            value=$(jq -er --arg name \"${name}\" '.secrets[$name] // empty' <<<\"${response}\")",
+  "            printf -v \"${name}\" '%s' \"${value}\"",
+  "            export \"${name}\"",
+  "            { echo \"${name}<<GITFACET_SECRET_EOF\"; echo \"${value}\"; echo GITFACET_SECRET_EOF; } >> \"${GITHUB_ENV}\"",
+  "          done < <(jq -er '.[]' <<<\"${allowlist_json}\")",
+  "      - name: Execute pinned commands",
+  "        shell: bash",
+  "        env:",
+  "          GITFACET_TOKEN: ${{ steps.claim.outputs.token }}",
+  "          GITFACET_ALLOWLIST: ${{ steps.claim.outputs.allowlist_json }}",
+  "        run: |",
+  "          set -euo pipefail",
+  "          declare -A allowed_secrets=()",
+  "          while IFS= read -r name; do allowed_secrets[\"${name}\"]=1; done < <(jq -er '.[]' <<<\"${GITFACET_ALLOWLIST}\")",
+  "          while IFS='=' read -r env_name _; do",
+  "            case \"${env_name}\" in GITHUB_*|RUNNER_*|CI|HOME|PATH|PWD|OLDPWD|SHLVL|GITFACET_TOKEN|GITFACET_ALLOWLIST|GITFACET_CI_URL|GITFACET_GATEWAY_URL) ;; *) if [[ -z \"${allowed_secrets[${env_name}]+x}\" ]]; then unset \"${env_name}\"; fi ;; esac",
+  "          done < <(env)",
+  "          git clone --no-checkout \"${GITFACET_GATEWAY_URL}\" source",
+  "          cd source",
+  "          git checkout --detach \"${{ steps.claim.outputs.head_sha }}\"",
+  "          commands=$(printf '%s' \"${{ steps.claim.outputs.commands_b64 }}\" | base64 --decode)",
+  "          timeout \"${{ steps.claim.outputs.timeout_minutes }}m\" bash -c \"${commands}\"",
+  "      - name: Report completion",
+  "        if: always()",
+  "        shell: bash",
+  "        run: |",
+  "          curl --fail-with-body --silent --show-error -X POST -H \"Authorization: Bearer ${{ steps.claim.outputs.callback_token }}\" -H 'Content-Type: application/json' -d '{\"conclusion\":\"${{ job.status }}\"}' \"${GITFACET_CI_URL}/api/internal/ci/callback\"",
+];
 
-export const CI_NO_SECRET_BOOTSTRAPPER = CI_BOOTSTRAPPER.replace("name: GitFacet CI", "name: GitFacet CI\n# actions/cache is intentionally unavailable for no-secret jobs").replace("    runs-on: ubuntu-latest", "    runs-on: ubuntu-latest\n    env:\n      ACTIONS_CACHE_URL: ''\n      ACTIONS_RUNTIME_URL: ''");
+export function ciBootstrapperWorkflow(input: { ciUrl?: string; gatewayUrl?: string; noSecret?: boolean } = {}): string {
+  let workflow = WORKFLOW_LINES.join("\n")
+    .replaceAll("__GITFACET_CI_URL__", input.ciUrl || "https://git.gitfacet.com")
+    .replaceAll("__GITFACET_GATEWAY_URL__", input.gatewayUrl || "https://git.gitfacet.com");
+  if (input.noSecret) {
+    workflow = workflow.replace("name: GitFacet CI", "name: GitFacet CI\n# actions/cache is intentionally disabled for no-secret jobs");
+    workflow = workflow.replace("    runs-on: ubuntu-latest", "    runs-on: ubuntu-latest\n    env:\n      ACTIONS_CACHE_URL: ''\n      ACTIONS_RUNTIME_URL: ''");
+  }
+  return workflow;
+}
+
+export const CI_BOOTSTRAPPER = ciBootstrapperWorkflow();
+export const CI_NO_SECRET_BOOTSTRAPPER = ciBootstrapperWorkflow({ noSecret: true });

@@ -7,7 +7,7 @@ test("orphan reconciliation respects grace period and re-declaration", async () 
   const deleted: string[] = [];
   const backend = {
     async listSecrets() { return ["OLD", "RESTORED"]; },
-    async deleteSecret(_repo: string, name: string) { deleted.push(name); },
+    async deleteSecret(_target: { repoName: string }, name: string) { deleted.push(name); },
     async getOrphan(repo: string, digest: string) { return rows.get(`${repo}:${digest}`) || null; },
     async recordOrphan(row: OrphanRow) { rows.set(`${row.runnerRepo}:${row.nameDigest}`, row); },
     async clearOrphan(repo: string, digest: string) { rows.delete(`${repo}:${digest}`); },
@@ -15,6 +15,6 @@ test("orphan reconciliation respects grace period and re-declaration", async () 
   const now = 1_000_000;
   rows.set(`ci-x:${orphanNameDigest("ci-x", "OLD")}`, { runnerRepo: "ci-x", nameDigest: orphanNameDigest("ci-x", "OLD"), firstOrphanedAt: now - 8 * 86400000 });
   rows.set(`ci-x:${orphanNameDigest("ci-x", "RESTORED")}`, { runnerRepo: "ci-x", nameDigest: orphanNameDigest("ci-x", "RESTORED"), firstOrphanedAt: now - 8 * 86400000 });
-  assert.deepEqual(await reconcileRunnerSecrets(backend, "ci-x", ["RESTORED"], { now }), { inspected: 2, recorded: 0, deleted: 1, cleared: 1 });
+  assert.deepEqual(await reconcileRunnerSecrets(backend, { org: "acme", installationId: 1, repoName: "ci-x" }, ["RESTORED"], { now }), { inspected: 2, recorded: 0, deleted: 1, cleared: 1 });
   assert.deepEqual(deleted, ["OLD"]);
 });

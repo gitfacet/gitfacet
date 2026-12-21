@@ -1,12 +1,14 @@
 import "server-only";
-import { parseDocument, stringify } from "yaml";
+import { isMap, parseDocument } from "yaml";
 import { directoryName, resolve, type RepoModel } from "@/lib/acl";
 import { currentIdentity, currentSession } from "@/lib/server/session";
 import { readableRepo, writableRepo, noStore, fail } from "@/lib/server/repo-write";
 import { findOrgManagedRepo } from "@/lib/server/repo-access";
 import { query } from "@/lib/server/db";
+import { MAX_PERMISSIONS_BYTES } from "@/lib/permissions-edit";
 import { deriveSecretRunnerRepo } from "@/lib/ci-runners";
 import { ciRunnerClient, ciRunnerConfig, type CiRunnerTarget } from "@/lib/server/ci-runners";
+import type { RepoRecord } from "@/lib/store";
 
 export const SECRET_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
 export const SECRET_QUOTA = 100;
@@ -28,13 +30,13 @@ export function humanFolderAdmin(model: RepoModel, folder: string, caller: { sub
   return !!me && (model.org.directory || []).some((entry) => entry.name === me && entry.type !== "service") && resolve(model, me, folder, "dir").role === "admin";
 }
 
-async function runnerTarget(repo: RepoRecord): Promise<CiRunnerTarget> {
+export async function runnerTarget(repo: RepoRecord, folder = ""): Promise<CiRunnerTarget> {
   const cfg = ciRunnerConfig();
   const { rows } = await query<{ org: string | null; installation_id: number | null }>("SELECT ci_runner_org AS org, ci_runner_installation_id AS installation_id FROM workspaces WHERE id = $1", [repo.workspaceId]);
   const org = rows[0]?.org || cfg.org;
   const installationId = rows[0]?.installation_id == null ? (cfg.installationId ?? (cfg.mode === "mock" ? 1 : undefined)) : Number(rows[0].installation_id);
   if (!installationId) throw new Error("CI runner installation is not configured");
-  return { org, installationId, repoName: deriveSecretRunnerRepo(repo.workspaceId, repo.id, "") };
+  return { org, installationId, repoName: deriveSecretRunnerRepo(repo.workspaceId, repo.id, folder) };
 }
 
 export async function contextForSecret(req: Request, repoId: string, folder: unknown) {
@@ -51,7 +53,7 @@ export async function contextForSecret(req: Request, repoId: string, folder: unk
   const head = await target.deps.loadHead();
   if (!humanFolderAdmin(head.model, folder, caller)) return null;
   const runnerRepo = deriveSecretRunnerRepo(target.repo.workspaceId, target.repo.id, folder);
-  const cfg = await runnerTarget(target.repo);
+  const cfg = await runnerTarget(target.repo, folder);
   return { repo: target.repo, deps: target.deps, model: head.model, sha: head.sha, folder, caller, target: { ...cfg, repoName: runnerRepo } };
 }
 
@@ -62,21 +64,23 @@ export async function visibleSecretFolders(repoId: string): Promise<string[] | n
   const target = await readableRepo(session.orgId, repoId).catch(() => null);
   if (!target || target instanceof Response) return null;
   const head = await target.deps.loadHead();
-  return Object.keys(head.model.perms).filter((folder) => humanFolderAdmin(head.model, folder, caller) && (head.model.perms[folder].folder.secrets_ci || []).length > 0).sort();
+  return Object.keys(head.model.perms).filter((folder) => humanFolderAdmin(head.model, folder, caller)).sort();
 }
 
 export async function declarationCommit(repoId: string, ctx: Awaited<ReturnType<typeof contextForSecret>>, next: string[]): Promise<string> {
   if (!ctx) throw new Error("not found");
-  const writable = await writableRepo((await currentSession())!.orgId!, repoId, ctx.caller);
+  const writable = await writableRepo((await currentSession())!.orgId!, ctx.repo.id, ctx.caller);
   if (writable instanceof Response) throw new Error("gateway unavailable");
   const path = ctx.folder ? `${ctx.folder}/.permissions` : ".permissions";
   const current = await writable.deps.readText(ctx.sha, path);
   const doc = parseDocument(current);
-  const root = (doc.toJS() || {}) as Record<string, unknown>;
-  const secrets = (root.secrets && typeof root.secrets === "object" ? root.secrets : {}) as Record<string, unknown>;
-  secrets.ci = next;
-  root.secrets = secrets;
-  const text = stringify(root);
+  if (!isMap(doc.contents)) throw new Error("invalid permissions document");
+  const currentSecrets = doc.get("secrets", true);
+  if (currentSecrets !== undefined && !isMap(currentSecrets)) throw new Error("invalid secrets declaration");
+  if (currentSecrets === undefined) doc.set("secrets", doc.createNode({}));
+  doc.setIn(["secrets", "ci"], next);
+  const text = doc.toString({ lineWidth: 0 });
+  if (new TextEncoder().encode(text).length > MAX_PERMISSIONS_BYTES) throw new Error("permissions file exceeds 65536 bytes");
   const commit = await writable.deps.createCommit(ctx.sha, { files: [{ path, text }], message: "Update CI secret declarations" });
   await writable.deps.compareAndSwap(ctx.sha, commit.sha);
   return commit.sha;

@@ -10,7 +10,9 @@ all-features = true
 yanked = "deny"
 # Each exception: `{ id = "RUSTSEC-YYYY-NNNN", reason = "..." }` with review date (90 days max).
 # `cargo audit` in CI (security-rust job) greps double-quoted `id = "RUSTSEC-..."` entries here.
-ignore = []
+ignore = [
+  { id = "RUSTSEC-2026-0620", reason = "crypto_box 0.9.1 is required for libsodium sealed-box compatibility. The upstream crypto_box release that moves to curve25519-dalek 5.x is not compatible with the current RustCrypto AEAD release set. Revisit when a stable compatible release is available." },
+]
 
 [licenses]
 confidence-threshold = 0.9

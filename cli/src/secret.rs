@@ -61,7 +61,9 @@ fn request(method: &str, url: &str, token: &str, body: Option<Value>) -> Result<
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()?;
-    let mut req = client.request(method.parse()?, url).basic_auth("gfct", Some(token));
+    let mut req = client
+        .request(method.parse()?, url)
+        .basic_auth("gfct", Some(token));
     if let Some(value) = body {
         req = req.json(&value);
     }

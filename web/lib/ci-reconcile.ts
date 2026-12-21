@@ -1,9 +1,10 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 
 export type OrphanRow = { runnerRepo: string; nameDigest: string; firstOrphanedAt: number };
+export type RunnerTarget = { org: string; installationId: number; repoName: string };
 export type ReconcileBackend = {
-  listSecrets(runnerRepo: string, pageSize: number): Promise<string[]>;
-  deleteSecret(runnerRepo: string, name: string): Promise<void>;
+  listSecrets(target: RunnerTarget, pageSize: number): Promise<string[]>;
+  deleteSecret(target: RunnerTarget, name: string): Promise<void>;
   getOrphan(runnerRepo: string, digest: string): Promise<OrphanRow | null>;
   recordOrphan(row: OrphanRow): Promise<void>;
   clearOrphan(runnerRepo: string, digest: string): Promise<void>;
@@ -24,7 +25,7 @@ export function orphanNameDigest(runnerRepo: string, secretName: string): string
 /** Deletes only long-lived undeclared secrets, with a bounded amount of work per sweep. */
 export async function reconcileRunnerSecrets(
   backend: ReconcileBackend,
-  runnerRepo: string,
+  target: RunnerTarget,
   declaredNames: Iterable<string>,
   options: ReconcileOptions = {},
 ): Promise<{ inspected: number; recorded: number; deleted: number; cleared: number }> {
@@ -33,7 +34,8 @@ export async function reconcileRunnerSecrets(
   const grace = Math.max(0, options.gracePeriodMs ?? 7 * 24 * 60 * 60 * 1000);
   const now = options.now ?? Date.now();
   const declared = new Set(declaredNames);
-  const names = await backend.listSecrets(runnerRepo, pageSize);
+  const runnerRepo = target.repoName;
+  const names = await backend.listSecrets(target, pageSize);
   let inspected = 0, recorded = 0, deleted = 0, cleared = 0;
   for (const name of names) {
     if (inspected >= maxWork) break;
@@ -53,7 +55,7 @@ export async function reconcileRunnerSecrets(
       continue;
     }
     if (now - existing.firstOrphanedAt >= grace && deleted < (options.maxDeletes ?? maxWork)) {
-      await backend.deleteSecret(runnerRepo, name);
+      await backend.deleteSecret(target, name);
       await backend.clearOrphan(runnerRepo, digest);
       deleted += 1;
     }

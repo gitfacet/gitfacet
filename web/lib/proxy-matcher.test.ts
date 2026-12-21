@@ -100,6 +100,7 @@ test("every page and route handler under app/ runs through the session check exc
     "app/api/internal/repo-token/route.ts",
     "app/api/internal/pulls/route.ts",
     "app/api/internal/check-runs/[repoId]/route.ts",
+    "app/api/internal/ci/reconcile/route.ts",
     "app/api/github/webhook/route.ts",
     "app/api/health/route.ts",
     "app/api/oauth/token/route.ts",
