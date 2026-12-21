@@ -256,3 +256,16 @@ gfct auth logout --url https://git.acme.test --profile personal
 gfct auth logout --url https://git.acme.test --all
 gfct auth logout --all
 ```
+# `gfct secret`
+
+CI secret values are sealed locally with a GitHub Actions sealed box. GitFacet receives only the
+ciphertext. A human administrator can list declarations, deposit a value, or remove a value.
+
+```text
+gfct secret list --dir app/prod [--json]
+gfct secret set --dir app/prod DEPLOY_TOKEN --value-stdin
+gfct secret rm --dir app/prod DEPLOY_TOKEN
+```
+
+Without `--value-stdin`, `secret set` reads an interactive non-echoing prompt. Secret values are
+never command-line arguments or log output.

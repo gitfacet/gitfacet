@@ -11,6 +11,7 @@ mod clone;
 mod credential;
 mod login;
 mod pr;
+mod secret;
 mod store;
 mod sync;
 mod validate;
@@ -38,6 +39,8 @@ enum Command {
     },
     /// Validate permission files in a repository tree.
     Validate(validate::ValidateArgs),
+    /// Manage write-only CI secrets.
+    Secret(secret::Args),
     /// Safely synchronize GitFacet branches and recover local work.
     Sync(sync::SyncArgs),
     /// Install the GitFacet pre-rebase guard in this checkout.
@@ -97,6 +100,7 @@ fn main() -> ExitCode {
         Command::Pr(args) => pr::run(args),
         Command::Sync(args) => sync::run(args),
         Command::Validate(args) => validate::run(args),
+        Command::Secret(args) => secret::run(args),
         Command::Setup { force } => {
             setup::run(std::path::Path::new("."), force).map(|_| ExitCode::SUCCESS)
         }

@@ -32,12 +32,21 @@ function readScope(map: YAMLMap, lc: LineCounter, label: string, errors: string[
       grants.push({ principal, role: role as Role, line: lineOf(lc, item.key) ?? 0 });
     }
   }
+  const secretsPair = findPair(map, "secrets");
+  let secrets_ci: string[] | undefined;
+  if (secretsPair && isMap(secretsPair.value)) {
+    const ci = findPair(secretsPair.value, "ci");
+    if (ci && Array.isArray((ci.value as { items?: unknown[] }).items)) {
+      secrets_ci = (ci.value as { items: unknown[] }).items.map((item) => isScalar(item) ? String(item.value) : "").filter(Boolean);
+    }
+  }
   return {
     inherit,
     inheritLine: inheritPair ? lineOf(lc, inheritPair.key) : undefined,
     pushMode: pushMode && isScalar(pushMode.value) ? (pushMode.value.value as Scope["pushMode"]) : undefined,
     historyOnGrant: history && isScalar(history.value) ? (history.value.value as Scope["historyOnGrant"]) : undefined,
     grants,
+    ...(secrets_ci ? { secrets_ci } : {}),
   };
 }
 
