@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
-import { fetchFacetBlobs, fetchFacetTree } from "./gateway-facet.ts";
+import { fetchFacetBlobs, fetchFacetBranches, fetchFacetTree } from "./gateway-facet.ts";
 
 process.env.GITACL_GATEWAY_INTERNAL_URL = "https://gateway.example";
 process.env.INTERNAL_API_SECRET = "a".repeat(32);
@@ -28,6 +28,27 @@ test("batch facet requests map repoPath to repo_path", async () => {
     return new Response(JSON.stringify({ facet_commit: "abc", blobs: { "README.md": null } }), { status: 200 });
   });
   assert.deepEqual(JSON.parse(body), { repo_path: "ws/gh/acme/repo", branch: "main", caller: { sub: "user_1", emails: [] }, paths: ["README.md"] });
+});
+
+test("branch facet requests use the same HMAC protocol and parse visible branches", async () => {
+  let captured: { url: string; init: RequestInit } | undefined;
+  await fetchFacetBranches({ repoPath: "ws/gh/acme/repo", caller: { sub: "user_1", emails: ["a@example.com"] } }, async (url, init) => {
+    captured = { url: String(url), init };
+    return new Response(JSON.stringify({
+      status: "ok",
+      default_branch: "main",
+      branches: [{ name: "main", facet_commit: "a".repeat(40) }, { name: "feature/docs", facet_commit: "b".repeat(40) }],
+    }), { status: 200 });
+  });
+  assert.equal(captured?.url, "https://gateway.example/internal/facet/branches");
+  const body = String(captured?.init.body);
+  assert.deepEqual(JSON.parse(body), { repo_path: "ws/gh/acme/repo", caller: { sub: "user_1", emails: ["a@example.com"] } });
+  const headers = captured?.init.headers as Record<string, string>;
+  const canonical = `POST\n/internal/facet/branches\n${headers["x-gitfacet-timestamp"]}\n${headers["x-gitfacet-nonce"]}\n${createHash("sha256").update(body).digest("hex")}`;
+  assert.equal(headers["x-gitfacet-signature"], `sha256=${createHmac("sha256", process.env.INTERNAL_API_SECRET!).update(canonical).digest("hex")}`);
+  assert.deepEqual(await fetchFacetBranches({ repoPath: "ws/gh/acme/repo", caller: { sub: "user_1", emails: [] } }, async () => new Response(JSON.stringify({ status: "empty", default_branch: "main", branches: [] }))), {
+    status: "empty", default_branch: "main", branches: [],
+  });
 });
 
 test("facet gateway failures fail closed", async () => {

@@ -34,17 +34,18 @@ export function NodeIcon({ node, open, className }: { node: ReaderNode; open?: b
   return isDoc(node.name) ? <FileText className={className} /> : <FileCode className={className} />;
 }
 
-function Row({ node, depth, base, current, open, toggle }: {
+function Row({ node, depth, base, query, current, open, toggle }: {
   node: ReaderNode;
   depth: number;
   base: string;
+  query: string;
   current: string;
   open: Set<string>;
   toggle: (path: string) => void;
 }) {
   const isOpen = open.has(node.path);
   const active = current === node.path;
-  const href = `${base}/${node.path.split("/").map(encodeURIComponent).join("/")}`;
+  const href = `${base}/${node.path.split("/").map(encodeURIComponent).join("/")}${query}`;
   return (
     <li>
       <div
@@ -84,7 +85,7 @@ function Row({ node, depth, base, current, open, toggle }: {
               No pages inside
             </li>
           ) : (
-            node.children!.map((c) => <Row key={c.path} node={c} depth={depth + 1} base={base} current={current} open={open} toggle={toggle} />)
+            node.children!.map((c) => <Row key={c.path} node={c} depth={depth + 1} base={base} query={query} current={current} open={open} toggle={toggle} />)
           )}
         </ul>
       )}
@@ -134,7 +135,7 @@ function RepoSwitcher({ workspace, workspaceHref, repos, current }: {
   );
 }
 
-export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, connectHref, integrationsHref, repos, current: currentRepo, me }: {
+export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, connectHref, integrationsHref, repos, current: currentRepo, me, branch, defaultBranch }: {
   tree: ReaderNode;
   base: string;
   title: string;
@@ -149,9 +150,12 @@ export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, con
   /** The workspace's integrations page, to use these pages from an AI assistant. */
   integrationsHref: string;
   me: string | null;
+  branch?: string;
+  defaultBranch?: string;
 }) {
   const pathname = usePathname();
   const current = currentPath(pathname, base);
+  const query = branch && defaultBranch && branch !== defaultBranch ? `?branch=${encodeURIComponent(branch)}` : "";
   const [open, setOpen] = useState<Set<string>>(() => new Set(current ? ancestors(current) : []));
 
   // Opening a page from a link in the content unfolds the way to it.
@@ -184,7 +188,7 @@ export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, con
           <p className="truncate px-2 text-xs text-muted-foreground">{workspace}</p>
         )}
         <Link
-          href={base}
+          href={`${base}${query}`}
           className={cn(
             "mt-1 flex items-center gap-2 rounded-md px-2 py-1.5 text-sm font-semibold hover:bg-foreground/[0.055]",
             current === "" && "bg-foreground/[0.07]",
@@ -200,7 +204,7 @@ export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, con
         ) : (
           <ul>
             {tree.children!.map((c) => (
-              <Row key={c.path} node={c} depth={0} base={base} current={current} open={open} toggle={toggle} />
+              <Row key={c.path} node={c} depth={0} base={base} query={query} current={current} open={open} toggle={toggle} />
             ))}
           </ul>
         )}

@@ -42,6 +42,7 @@ export default async function ReplicaPage({
     view?: string;
     setup?: string;
     github_error?: string;
+    branch?: string;
   }>;
 }) {
   const [{ workspace: slug, owner, repo }, sp] = await Promise.all([
@@ -83,7 +84,8 @@ export default async function ReplicaPage({
     const admin = (await currentSession())?.orgRole === "org:admin";
     try {
       const identity = await currentIdentity();
-      const ctx = identity ? await readerContextCore(identity, workspace.slug, fullName, { workspace, record }) : { kind: "none" as const };
+      const ctx = identity ? await readerContextCore(identity, workspace.slug, fullName, { workspace, record }, sp.branch) : { kind: "none" as const };
+      if (sp.branch && sp.branch !== record.defaultBranch && ctx.kind === "none") throw new Error("invalid branch");
       if (ctx.kind === "empty") {
         offerSetup = admin;
         explorer = <p className="text-sm text-muted-foreground">This repository is empty.</p>;
@@ -101,15 +103,22 @@ export default async function ReplicaPage({
             url: `${githubWebUrl()}/${record.githubRepo}`,
             readerBase: readerPath(workspace.slug, record.githubRepo),
             permissionsUrl: `/api/org/repos/${record.id}/permissions`,
+            branch: ctx.branch,
+            defaultBranch: record.defaultBranch,
+            branches: ctx.branches ?? [{ name: record.defaultBranch, facet_commit: "" }],
           }}
           initialPath={sp.path ?? ""}
           initialAs={sp.as ?? ""}
           initialView={sp.view ?? ""}
+          branch={ctx.branch}
+          defaultBranch={record.defaultBranch}
+          branches={ctx.branches ?? [{ name: record.defaultBranch, facet_commit: "" }]}
           currentUser={ctx.me ?? ""}
         />
         );
       }
     } catch (err) {
+      if ((err as Error).message === "invalid branch") notFound();
       console.error("explorer:", (err as Error).message);
       explorer = <p className="text-sm text-muted-foreground">This repository&apos;s contents are temporarily unavailable. Try again in a moment.</p>;
     }

@@ -431,6 +431,8 @@ export type ReaderCoreContext<Source = unknown> =
       workspace: { slug: string; name: string };
       record: RepoRecord;
       source: Source;
+      branch: string;
+      branches?: { name: string; facet_commit: string }[];
       sha: string;
       model: RepoModel;
       /** Name of the signed-in person in `.org/users.yaml`, or `null` if they aren't in it (no rights). */
@@ -449,21 +451,24 @@ export async function resolveReaderCore<Source>(
   repoFullName: string,
   verified: { workspace: { slug: string; name: string }; record: RepoRecord },
   deps: {
-    buildSource: (record: RepoRecord) => Promise<Source>;
+    buildSource: (record: RepoRecord, branch?: string) => Promise<Source>;
     loadRepo: (source: Source) => Promise<{ sha: string; model: RepoModel; me?: string | null; tree?: ReaderNode; facetRoles?: Record<string, string>; isRepoAdmin?: boolean; hiddenParentDirs?: string[]; emptyRepo?: boolean }>;
     onError?: (err: unknown) => void;
   },
+  branch?: string,
+  branches?: { name: string; facet_commit: string }[],
 ): Promise<ReaderCoreContext<Source>> {
   if (!isValidRepo(repoFullName)) return { kind: "none" };
   const { workspace, record } = verified;
   if (!record.enabled) return { kind: "disabled", workspace, record };
   try {
-    const source = await deps.buildSource(record);
+    const selectedBranch = branch ?? record.defaultBranch;
+    const source = await deps.buildSource(record, selectedBranch);
     const loaded = await deps.loadRepo(source);
     if (loaded.emptyRepo) return { kind: "empty", workspace, record };
     const { sha, model } = loaded;
     const me = loaded.me === undefined ? directoryName(model.org, identity.sub, identity.emails, identity.iss) : loaded.me;
-    return { kind: "ok", workspace, record, source, sha, model, me, facetRoles: loaded.facetRoles, isRepoAdmin: loaded.isRepoAdmin, hiddenParentDirs: loaded.hiddenParentDirs, tree: loaded.tree ?? visibleTree(model, me ?? "") };
+    return { kind: "ok", workspace, record, source, branch: selectedBranch, branches, sha, model, me, facetRoles: loaded.facetRoles, isRepoAdmin: loaded.isRepoAdmin, hiddenParentDirs: loaded.hiddenParentDirs, tree: loaded.tree ?? visibleTree(model, me ?? "") };
   } catch (err) {
     deps.onError?.(err);
     return { kind: "error", workspace, record };

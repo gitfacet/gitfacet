@@ -67,13 +67,13 @@ export default async function ManagedReaderPage({
   searchParams,
 }: {
   params: Promise<{ workspace: string; repo: string; path?: string[] }>;
-  searchParams: Promise<{ group?: string }>;
+  searchParams: Promise<{ group?: string; branch?: string }>;
 }) {
   const { workspace: slug, repo: repoSlug, path: segments = [] } = await params;
   const sp = await searchParams;
   if (RESERVED_WORKSPACE_SECTIONS.has(repoSlug.toLowerCase())) notFound();
 
-  const ctx = await managedReaderContext(slug, repoSlug);
+  const ctx = await managedReaderContext(slug, repoSlug, sp.branch);
   if (ctx.kind !== "ok") notFound();
 
   const raw = segments.join("/");
@@ -83,7 +83,8 @@ export default async function ManagedReaderPage({
 
   const me = ctx.me ?? "";
   const name = ctx.record.repoSlug ?? repoSlug;
-  const link = (target: string, hash = "") => `${managedReaderPath(ctx.workspace.slug, name, target)}${hash}`;
+  const branchQuery = ctx.branch !== ctx.record.defaultBranch ? `?branch=${encodeURIComponent(ctx.branch)}` : "";
+  const link = (target: string, hash = "") => `${managedReaderPath(ctx.workspace.slug, name, target)}${branchQuery}${hash}`;
   const node = pageNode(ctx.tree, ctx.model, me, path, ctx.facetRoles);
   if (!node) {
     return (
@@ -141,13 +142,13 @@ export default async function ManagedReaderPage({
     <Page
       crumbs={crumbs(path, name, link)}
       actions={
-        <PermissionsMenu
+        ctx.branch === ctx.record.defaultBranch ? <PermissionsMenu
           key={access.dir}
           access={access}
           repoName={name}
           url={`/api/org/repos/${ctx.record.id}/permissions`}
-          explorerHref={`${managedRepoPath(ctx.workspace.slug, name)}${path ? `?path=${encodeURIComponent(path)}` : ""}`}
-        />
+          explorerHref={`${managedRepoPath(ctx.workspace.slug, name)}?${new URLSearchParams({ ...(path ? { path } : {}), ...(branchQuery ? { branch: ctx.branch } : {}) }).toString()}`}
+        /> : null
       }
       aside={
         headings.length >= 3 ? (
@@ -176,7 +177,7 @@ export default async function ManagedReaderPage({
           <span className="font-mono text-xs">{path || name}</span>
           <span>·</span>
           <span>
-            {ctx.record.defaultBranch} @ <span className="font-mono text-xs">{ctx.sha.slice(0, 7)}</span>
+            {ctx.branch} @ <span className="font-mono text-xs">{ctx.sha.slice(0, 7)}</span>
           </span>
         </p>
       </header>

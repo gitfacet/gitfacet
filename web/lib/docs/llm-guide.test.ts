@@ -32,6 +32,11 @@ test("LLM guide covers domain-scoped git config, shallow workflow, moves, rewrit
   assert.match(LLM_GUIDE, /rebase\.autoStash/);
   assert.match(LLM_GUIDE, /hasconfig:remote\.\*\.url/);
   assert.match(LLM_GUIDE, /--depth=1/);
+  assert.match(LLM_GUIDE, /policy authority/);
+  assert.match(LLM_GUIDE, /--force-with-lease/);
+  assert.match(LLM_GUIDE, /gfct sync --all/);
+  assert.match(LLM_GUIDE, /quarantine/);
+  assert.match(LLM_GUIDE, /--purge-local/);
   assert.match(LLM_GUIDE, /git pull --rebase/);
   assert.match(LLM_GUIDE, /--fork-point/);
   assert.match(LLM_GUIDE, /git reflog expire --expire=now --all/);

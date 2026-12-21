@@ -43,6 +43,12 @@ test("AGENT_SKILL covers domain-scoped git config, shallow workflow, moves, rewr
   assert.match(AGENT_SKILL, /hasconfig:remote\.\*\.url/);
   assert.match(AGENT_SKILL, /--skip-git-config/);
   assert.match(AGENT_SKILL, /--depth=1/);
+  assert.match(AGENT_SKILL, /policy authority/);
+  assert.match(AGENT_SKILL, /--force-with-lease/);
+  assert.match(AGENT_SKILL, /gfct sync --all/);
+  assert.match(AGENT_SKILL, /quarantine/);
+  assert.match(AGENT_SKILL, /--purge-local/);
+  assert.doesNotMatch(AGENT_SKILL, /Non-default branches, tags, branch creation\/deletion, and force pushes are refused/);
   assert.match(AGENT_SKILL, /git pull --rebase/);
   assert.match(AGENT_SKILL, /--no-rebase/);
   assert.match(AGENT_SKILL, /--fork-point/);

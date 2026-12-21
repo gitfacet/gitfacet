@@ -45,24 +45,26 @@ async function modelFor(user: string | null = "alice") {
   return { model, me: user, sha: "a".repeat(40) };
 }
 
-function harness(opts: { repos?: RepoRecord[]; user?: string | null; extra?: (model: RepoModel) => void; contents?: Record<string, string> } = {}) {
+function harness(opts: { repos?: RepoRecord[]; user?: string | null; extra?: (model: RepoModel) => void; contents?: Record<string, string>; branches?: { name: string; facet_commit: string }[] } = {}) {
   const fetched: string[] = [];
   const cache = new BlobCache(2);
   const loaded = new Map<string, LoadedRepo>();
-  const load = async (r: RepoRecord, _id: McpIdentity) => {
-    let value = loaded.get(r.id);
+  const load = async (r: RepoRecord, _id: McpIdentity, _workspace?: unknown, branch?: string) => {
+    const key = `${r.id}:${branch ?? r.defaultBranch}`;
+    let value = loaded.get(key);
     if (!value) {
       const me = opts.user === undefined ? "alice" : opts.user;
       const built = await modelFor(me);
       opts.extra?.(built.model);
-      value = { record: r, source: { owner: "Acme", name: "Brain", branch: "main" }, sha: built.sha, model: built.model, me: built.me, visibility: visibilityMap(built.model, built.me ?? "") };
-      loaded.set(r.id, value);
+      value = { record: r, source: { owner: "Acme", name: "Brain", branch: branch ?? "main" }, sha: built.sha, model: built.model, me: built.me, visibility: visibilityMap(built.model, built.me ?? "") };
+      loaded.set(key, value);
     }
     return value;
   };
   const caller = createToolCaller({
     listRepos: async () => opts.repos ?? [record],
     loadRepo: load,
+    listBranches: async (r) => opts.branches ?? [{ name: r.defaultBranch, facet_commit: "" }],
     readFile: async (ctx, entry) => cache.get(entry.sha ?? entry.path, async () => {
       fetched.push(entry.path);
       return opts.contents?.[entry.path] ?? fs.readFileSync(path.join(fixture, entry.path), "utf8");
@@ -171,7 +173,7 @@ const withDocs = (names: (keyof typeof docs)[]) => (model: RepoModel) => {
 const ORIGIN = { origin: "https://app.gitfacet.test" };
 
 test("connector text: instructions and a description for every tool and parameter", () => {
-  assert.deepEqual(MCP_TOOL_NAMES, ["list_repositories", "search", "fetch", "list_files"]);
+  assert.deepEqual(MCP_TOOL_NAMES, ["list_repositories", "list_branches", "search", "fetch", "list_files"]);
   assert.deepEqual(Object.keys(MCP_TOOL_TEXT), [...MCP_TOOL_NAMES]);
   assert.ok(MCP_INSTRUCTIONS.length < 1500, `instructions are ${MCP_INSTRUCTIONS.length} characters`);
   assert.match(MCP_INSTRUCTIONS, /search/);
@@ -356,6 +358,22 @@ test("list_files: ids and links, repo optional with one readable repository, hid
 
   const carol = harness({ user: null });
   assert.equal((await carol.caller("list_files", {}, workspace, identity, ORIGIN)).content[0].text, "repository not found. You can't read any repository in this workspace yet.");
+});
+
+test("list_branches is caller-scoped and read tools accept visible branches", async () => {
+  const branches = [{ name: "main", facet_commit: "a".repeat(40) }, { name: "feature/docs", facet_commit: "b".repeat(40) }];
+  const { caller } = harness({ branches });
+  const listed = json(await caller("list_branches", { repo: "Acme/Brain" }, workspace, identity, ORIGIN));
+  assert.equal(listed.default_branch, "main");
+  assert.deepEqual(listed.branches, branches);
+  assert.equal((await caller("list_files", { branch: "feature/docs" }, workspace, identity, ORIGIN)).isError, undefined);
+  assert.equal((await caller("fetch", { id: "Acme/Brain:visible/readme.md", branch: "feature/docs" }, workspace, identity, ORIGIN)).isError, undefined);
+
+  const hidden = harness({ branches: [{ name: "main", facet_commit: "a".repeat(40) }] });
+  const absent = await hidden.caller("list_files", { branch: "feature/docs" }, workspace, identity, ORIGIN);
+  assert.equal(absent.content[0].text, "not found");
+  const missing = await hidden.caller("list_files", { branch: "does-not-exist" }, workspace, identity, ORIGIN);
+  assert.equal(missing.content[0].text, "not found");
 });
 
 test("section and blob caches, source failures, and the call log", async () => {

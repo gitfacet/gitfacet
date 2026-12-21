@@ -137,7 +137,8 @@ Standard Git clones and pushes go through the \`gfct\` CLI (OAuth for people, cl
 - Autonomous agents / CI (service accounts): set \`GITFACET_CLIENT_ID\` and \`GITFACET_CLIENT_SECRET\`, then run \`gfct auth login --url https://git.gitfacet.com\` (no browser required; \`GITFACET_CLIENT_SECRET\` is never written to disk)
 - Multiple profiles: inspect with \`gfct auth whoami\`, switch with \`gfct auth switch --profile <name>\`, or override per command with \`GF_PROFILE=<name> git ...\`
 - Domain-scoped Git config: \`gfct auth login\` automatically configures the credential helper plus \`pull.rebase = true\` and \`rebase.autoStash = true\` scoped strictly to the gateway origin via \`includeIf "hasconfig:remote.*.url:<origin>/**"\`, leaving GitHub and other remotes untouched. On Git < 2.36 or when using \`--skip-git-config\`, run \`git config pull.rebase true && git config rebase.autoStash true\` inside each clone.
-- Recommended clone & sync workflow (single branch \`main\`): use shallow clones by default (\`git clone --depth=1 https://git.gitfacet.com/<org>/<repo>.git\`). Shallow clones minimize local storage, support normal fast-forward pushes, and sync with \`git pull --rebase --depth=1\`.
+- Recommended clone & sync workflow: use shallow clones by default (\`git clone --depth=1 https://git.gitfacet.com/<org>/<repo>.git\`). The default branch (normally \`main\`) is the single policy authority. Create non-default branches only from visible tips, update them fast-forward, use a constrained \`--force-with-lease\` only for an allowed safe rewrite, and delete them with a fresh lease. Tags and multi-ref pushes are refused. Changes to \`.permissions\` and \`.org/**\` are allowed on \`main\` only.
+- After a permission revocation or visible history rewrite, use \`gfct sync\` instead of raw \`git pull --rebase\`. Use \`git sync\` when the Git integration provides it, or \`gfct sync --all\` to synchronize multiple local branches, including local-only branches. Uncertain local work is kept in a quarantine ref for review. Run \`gfct sync --purge-local\` only after alignment is complete, no quarantine remains, and the clone is exclusive.
 - Install the reusable GitFacet Agent Skill for Claude Code, Codex, or Cursor: \`npx skills add https://gitfacet.com\` (also served directly at \`https://gitfacet.com/skill.md\` and \`https://gitfacet.com/.well-known/skills/gitfacet/SKILL.md\`).
 
 ## Moving files, history rewrites, and troubleshooting
@@ -147,7 +148,7 @@ Standard Git clones and pushes go through the \`gfct\` CLI (OAuth for people, cl
   - **Private → broader / shared folder (2 commits):** a single-commit \`git mv\` is refused with \`different-readers\`. Commit 1: copy to destination (noting this shares the file with broader readers). Commit 2: delete the source (\`git rm\`).
   - **Shared / broader → private / narrower folder (single-commit exact \`git mv\`):** commit \`git mv <src> <dst>\` alone with no content edits or other changes (edit in a following commit if needed). This intentionally triggers retroactive history rewriting so readers who lose access no longer see past versions of the file.
 - **Recovering from history rewrites:** revocations, \`inherit: false\` closures, and exact narrowing moves rewrite visible commit SHAs (\`forced update\` on \`origin/main\`).
-  - Always sync with \`git pull --rebase\` (or \`git pull --rebase --depth=1\` in shallow clones; without local commits, \`git fetch && git reset --hard origin/main\`).
+  - After a revocation or visible rewrite, always sync with \`gfct sync\` (or \`git sync\`; use \`gfct sync --all\` for multiple local branches, including local-only branches). For a routine unchanged history, \`git pull --rebase\` remains available.
   - Never run \`git pull --no-rebase\` (creates a merge commit, rejected with \`merge: redo your work with git pull --rebase\`).
   - Never run bare \`git rebase origin/main\` without \`--fork-point\` after a rewrite (can replay masked commits and cause conflicts or \`unauthorized\` errors; \`git pull --rebase\` uses \`--fork-point\` automatically).
   - On a \`DU\` (modify/delete) conflict during rebase for a file hidden or moved upstream, run \`git rm <path>\` (or move your edits to an allowed path first) then \`git rebase --continue\`.
@@ -157,12 +158,12 @@ Standard Git clones and pushes go through the \`gfct\` CLI (OAuth for people, cl
   - \`different-readers\`: split commits by folder/reader set; for narrowing moves use exact \`git mv\` alone then edit in commit 2; for broadening moves copy then delete in 2 commits.
   - \`fast-forward\` (\`fetch first\`): run \`git pull --rebase\` (or \`git pull --rebase --depth=1\`) and push again; never force-push.
   - \`merge\`: linearize with \`git pull --rebase\` (never \`git pull --no-rebase\`).
-  - \`branch\`: push only to \`main\`.
+  - \`branch\`: tags and multi-ref pushes are refused. Push a visible branch only under the main-governed branch rules.
   - \`format\`: fix invalid \`.permissions\`/\`.org/*.yaml\`, reserved/ambiguous filename, or disallowed symlink/submodule, amend the offending commit, and push again.
   - \`file-too-large\` (> 100 MiB; Git LFS unsupported) / \`push-too-large\` (> 256 MiB): remove oversized files from every unpushed commit or push in smaller batches.
   - \`rate-limit\` (HTTP \`429\`): wait ~60 s and push fewer batches.
   - \`empty-commit\`: drop empty commits via \`git rebase origin/main\`.
-  - \`VIEW_DIFFERS\` warning: push **succeeded**, but your view SHA changed — run \`git pull --rebase\` before your next push.
+  - \`VIEW_DIFFERS\` warning: push **succeeded**, but your view SHA changed — run \`gfct sync\` before your next push.
   - HTTP \`401\` / \`403\` / \`503\`: on \`401\` re-run \`gfct auth login\` (check service-account env vars); on \`403\` check \`gfct auth whoami\` / \`GF_PROFILE\` or \`.org/identities.yaml\`; on \`503\` wait briefly and retry (Git keeps your token on \`503\`; if \`access rules unavailable\` persists, an admin must fix invalid rules on \`main\`).
 
 ## Setup and migration guides

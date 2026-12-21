@@ -56,10 +56,10 @@ type Doc =
   | { kind: "binary" }
   | { kind: "error" };
 
-export default async function ReaderPage({ params, searchParams }: { params: Promise<Params>; searchParams: Promise<{ setup?: string; github_error?: string; group?: string }> }) {
+export default async function ReaderPage({ params, searchParams }: { params: Promise<Params>; searchParams: Promise<{ setup?: string; github_error?: string; group?: string; branch?: string }> }) {
   const sp = await searchParams;
   const { workspace: slug, owner, repo, path: segments = [] } = await params;
-  const ctx = await readerContext(slug, owner, repo);
+  const ctx = await readerContext(slug, owner, repo, sp.branch);
   if (ctx.kind !== "ok") notFound(); // the layout already rendered the reason
 
   // Params may arrive encoded or not depending on the router: take the reading that names a visible path.
@@ -71,7 +71,8 @@ export default async function ReaderPage({ params, searchParams }: { params: Pro
   const canAddSelf = !ctx.me && (await currentSession())?.orgRole === "org:admin";
   const node = pageNode(ctx.tree, ctx.model, me, path, ctx.facetRoles);
   const repoName = ctx.record.githubRepo.split("/")[1];
-  const link = (p: string, hash = "") => readerPath(ctx.workspace.slug, ctx.record.githubRepo, p) + hash;
+  const branchQuery = ctx.branch !== ctx.record.defaultBranch ? `?branch=${encodeURIComponent(ctx.branch)}` : "";
+  const link = (p: string, hash = "") => readerPath(ctx.workspace.slug, ctx.record.githubRepo, p) + branchQuery + hash;
 
   // Unknown, or hidden by the reader's rights: same answer, so the page reveals nothing.
   if (!node) {
@@ -120,7 +121,7 @@ export default async function ReaderPage({ params, searchParams }: { params: Pro
     body = split.body;
   }
   const headings = doc?.kind === "markdown" ? outline(body).filter((h) => h.level <= 3) : [];
-  const githubHref = `${githubWebUrl()}/${ctx.record.githubRepo}/${node.type === "dir" ? "tree" : "blob"}/${ctx.record.defaultBranch}/${path}`;
+  const githubHref = `${githubWebUrl()}/${ctx.record.githubRepo}/${node.type === "dir" ? "tree" : "blob"}/${ctx.branch}/${path}`;
 
   if (groupsPage) {
     return (
@@ -135,13 +136,13 @@ export default async function ReaderPage({ params, searchParams }: { params: Pro
       crumbs={crumbs(path, repoName, link)}
       actions={
         <>
-          <PermissionsMenu
+          {ctx.branch === ctx.record.defaultBranch && <PermissionsMenu
             key={access.dir}
             access={access}
             repoName={repoName}
             url={`/api/org/repos/${ctx.record.id}/permissions`}
-            explorerHref={`${replicaPath(ctx.workspace.slug, ctx.record.githubRepo)}${path ? `?path=${encodeURIComponent(path)}` : ""}`}
-          />
+            explorerHref={`${replicaPath(ctx.workspace.slug, ctx.record.githubRepo)}?${new URLSearchParams({ ...(path ? { path } : {}), ...(branchQuery ? { branch: ctx.branch } : {}) }).toString()}`}
+          />}
           <a href={githubHref} target="_blank" rel="noreferrer noopener" className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 hover:bg-muted hover:text-foreground">
             <ExternalLink className="size-3.5" />
             GitHub
@@ -170,7 +171,7 @@ export default async function ReaderPage({ params, searchParams }: { params: Pro
           <span className="font-mono text-xs">{path || ctx.record.githubRepo}</span>
           <span>·</span>
           <span>
-            {ctx.record.defaultBranch} @ <span className="font-mono text-xs">{ctx.sha.slice(0, 7)}</span>
+            {ctx.branch} @ <span className="font-mono text-xs">{ctx.sha.slice(0, 7)}</span>
           </span>
         </p>
       </header>

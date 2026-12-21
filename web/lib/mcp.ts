@@ -38,7 +38,8 @@ export type ToolResult = { content: [{ type: "text"; text: string }]; isError?: 
 export type LogLine = { time: string; userId: string; workspace: string; repo: string; tool: string; target: string; sha: string; outcome: string };
 export type McpDeps = {
   listRepos: (workspace: McpWorkspace) => Promise<RepoRecord[]>;
-  loadRepo: (record: RepoRecord, identity: McpIdentity, workspace: McpWorkspace) => Promise<LoadedRepo>;
+  loadRepo: (record: RepoRecord, identity: McpIdentity, workspace: McpWorkspace, branch?: string) => Promise<LoadedRepo>;
+  listBranches?: (record: RepoRecord, identity: McpIdentity, workspace: McpWorkspace) => Promise<{ name: string; facet_commit: string }[]>;
   readFile: (ctx: LoadedRepo, entry: Entry) => Promise<string>;
   /** Indexed sections by blob; one per process by default. */
   sections?: SectionCache;
@@ -49,7 +50,7 @@ export type McpDeps = {
 };
 
 export const MCP_TOOL_ANNOTATIONS = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
-export const MCP_TOOL_NAMES = ["list_repositories", "search", "fetch", "list_files"] as const;
+export const MCP_TOOL_NAMES = ["list_repositories", "list_branches", "search", "fetch", "list_files"] as const;
 
 export { publicOrigin };
 
@@ -184,6 +185,15 @@ export async function handleMcpRequest<W extends McpWorkspace>(
   // The callbacks intentionally re-check repository state on each call. The route is stateless.
   mcp.registerTool("list_repositories", { description: MCP_TOOL_TEXT.list_repositories.description, annotations: MCP_TOOL_ANNOTATIONS }, async () => run("list_repositories")());
   mcp.registerTool(
+    "list_branches",
+    {
+      description: MCP_TOOL_TEXT.list_branches.description,
+      inputSchema: { repo: z.string().optional().describe(param("list_branches", "repo")) },
+      annotations: MCP_TOOL_ANNOTATIONS,
+    },
+    run("list_branches"),
+  );
+  mcp.registerTool(
     "search",
     {
       description: MCP_TOOL_TEXT.search.description,
@@ -191,6 +201,7 @@ export async function handleMcpRequest<W extends McpWorkspace>(
         query: z.string().min(1).describe(param("search", "query")),
         repo: z.string().optional().describe(param("search", "repo")),
         path: z.string().optional().describe(param("search", "path")),
+        branch: z.string().optional().describe(param("search", "branch")),
       },
       annotations: MCP_TOOL_ANNOTATIONS,
     },
@@ -204,6 +215,7 @@ export async function handleMcpRequest<W extends McpWorkspace>(
         id: z.string().min(1).describe(param("fetch", "id")),
         start_line: z.number().int().optional().describe(param("fetch", "start_line")),
         max_lines: z.number().int().optional().describe(param("fetch", "max_lines")),
+        branch: z.string().optional().describe(param("fetch", "branch")),
       },
       annotations: MCP_TOOL_ANNOTATIONS,
     },
@@ -217,6 +229,7 @@ export async function handleMcpRequest<W extends McpWorkspace>(
         repo: z.string().optional().describe(param("list_files", "repo")),
         path: z.string().optional().describe(param("list_files", "path")),
         depth: z.number().int().optional().describe(param("list_files", "depth")),
+        branch: z.string().optional().describe(param("list_files", "branch")),
       },
       annotations: MCP_TOOL_ANNOTATIONS,
     },
@@ -323,9 +336,13 @@ export function parseDocumentId(id: string): { repo: string; path: string } | nu
 }
 
 /** Reader page of a document, with the section's anchor. */
-export function documentUrl(origin: string, workspace: string, githubRepo: string, path: string, anchor?: string | null, record?: RepoRecord): string {
+export function documentUrl(origin: string, workspace: string, githubRepo: string, path: string, anchor?: string | null, record?: RepoRecord, branch?: string): string {
   const base = record ? repoReaderPath(workspace, record) : `/${encodeURIComponent(workspace)}/gh/${githubRepo.split("/").map(encodeURIComponent).join("/")}/read`;
-  return `${origin}${record ? `${base}${path ? `/${path.split("/").map(encodeURIComponent).join("/")}` : ""}` : base.replace(/\/read$/, `/read${path ? `/${path.split("/").map(encodeURIComponent).join("/")}` : ""}`)}${anchor ? `#${encodeURIComponent(anchor)}` : ""}`;
+  const pathUrl = record
+    ? `${base}${path ? `/${path.split("/").map(encodeURIComponent).join("/")}` : ""}`
+    : base.replace(/\/read$/, `/read${path ? `/${path.split("/").map(encodeURIComponent).join("/")}` : ""}`);
+  const query = branch && branch !== record?.defaultBranch ? `?branch=${encodeURIComponent(branch)}` : "";
+  return `${origin}${pathUrl}${query}${anchor ? `#${encodeURIComponent(anchor)}` : ""}`;
 }
 
 /** One error for a repository that is unknown, disabled, not linked or unreadable, listing what the caller can read. */
@@ -359,10 +376,20 @@ export function createToolCaller(deps: McpDeps) {
   }
 
   return async function callTool(tool: string, args: Record<string, unknown>, workspace: McpWorkspace, identity: McpIdentity, call: CallContext = { origin: "" }): Promise<ToolResult> {
-    const url = (repo: string, path: string, anchor?: string | null, record?: RepoRecord) => documentUrl(call.origin, workspace.slug, repo, path, anchor, record);
     let target = safeString(args, "id") ?? safeString(args, "query") ?? safeString(args, "path") ?? "";
     let repoName = safeString(args, "repo") ?? "";
     let sha = "";
+    const requestedBranch = safeString(args, "branch");
+    const url = (repo: string, path: string, anchor?: string | null, record?: RepoRecord) => documentUrl(call.origin, workspace.slug, repo, path, anchor, record, requestedBranch);
+    const listBranches = async (record: RepoRecord) => {
+      const branches = await (deps.listBranches?.(record, identity, workspace) ?? Promise.resolve([{ name: record.defaultBranch, facet_commit: "" }]));
+      return branches.filter((item) => item && typeof item.name === "string" && typeof item.facet_commit === "string");
+    };
+    const loadBranch = async (record: RepoRecord, branch?: string): Promise<LoadedRepo | null> => {
+      const selected = branch || record.defaultBranch;
+      if (selected !== record.defaultBranch && !(await listBranches(record)).some((item) => item.name === selected)) return null;
+      return deps.loadRepo(record, identity, workspace, selected);
+    };
     const done = (result: ToolResult) => {
       logCall(identity, workspace.slug, tool, target, repoName, sha, result.isError ? "error" : "ok", deps);
       return result;
@@ -384,6 +411,19 @@ export function createToolCaller(deps: McpDeps) {
         }));
       }
 
+      if (tool === "list_branches") {
+        const readable = await readableRepos(workspace, identity);
+        const requested = safeString(args, "repo");
+        let selected = readable;
+        if (requested) selected = readable.filter((item) => sameRepo(repoPublicId(workspace.slug, item.record), requested));
+        else if (readable.length !== 1) return done(repoError(readable, workspace.slug, "repo is required"));
+        if (selected.length !== 1) return done(repoError(readable, workspace.slug));
+        const ctx = selected[0];
+        repoName = repoPublicId(workspace.slug, ctx.record);
+        sha = ctx.sha;
+        return done(textResult({ repo: repoName, default_branch: ctx.record.defaultBranch, branches: await listBranches(ctx.record) }));
+      }
+
       if (tool === "fetch") {
         const id = safeString(args, "id") ?? "";
         const parsed = parseDocumentId(id);
@@ -392,7 +432,8 @@ export function createToolCaller(deps: McpDeps) {
         target = parsed.path;
         const record = (await deps.listRepos(workspace)).find((r) => r.enabled && !(r.storageProvider === "managed_github" && r.provisioningState !== "ready") && sameRepo(repoPublicId(workspace.slug, r), parsed.repo));
         if (!record) return done(notFound());
-        const ctx = await deps.loadRepo(record, identity, workspace);
+        const ctx = await loadBranch(record, requestedBranch);
+        if (!ctx) return done(notFound());
         sha = ctx.sha;
         const entry = ctx.me ? visibleTarget(ctx, parsed.path, "file") : undefined;
         if (!entry) return done(notFound());
@@ -424,6 +465,11 @@ export function createToolCaller(deps: McpDeps) {
         else if (readable.length === 1) ctx = readable[0];
         else if (readable.length > 1) return done(repoError(readable, workspace.slug, "repo is required"));
         if (!ctx) return done(repoError(readable, workspace.slug));
+        if (requestedBranch) {
+          const branched = await loadBranch(ctx.record, requestedBranch);
+          if (!branched) return done(notFound());
+          ctx = branched;
+        }
         repoName = repoPublicId(workspace.slug, ctx.record);
         sha = ctx.sha;
         const repo = repoPublicId(workspace.slug, ctx.record);
@@ -455,12 +501,24 @@ export function createToolCaller(deps: McpDeps) {
         if (requested) {
           const one = readable.find((r) => sameRepo(repoPublicId(workspace.slug, r.record), requested));
           if (!one) return done(repoError(readable, workspace.slug));
-          scope = [one];
+          if (requestedBranch) {
+            const branched = await loadBranch(one.record, requestedBranch);
+            if (!branched) return done(notFound());
+            scope = [branched];
+          } else scope = [one];
         } else if (prefix) {
           if (readable.length !== 1) return done(repoError(readable, workspace.slug, "path needs repo"));
           scope = readable;
         }
-        if (prefix && (!isSafePath(prefix) || !visibleTarget(scope[0], prefix))) return done(notFound());
+        if (requestedBranch && !requested) {
+          const branched: LoadedRepo[] = [];
+          for (const item of scope) {
+            const value = await loadBranch(item.record, requestedBranch);
+            if (value) branched.push(value);
+          }
+          scope = branched.filter(hasReadableAccess);
+        }
+        if (prefix && (!scope[0] || !isSafePath(prefix) || !visibleTarget(scope[0], prefix))) return done(notFound());
         repoName = scope.map((r) => repoPublicId(workspace.slug, r.record)).join(",");
         sha = scope.map((r) => r.sha).join(",");
         const commits = Object.fromEntries(scope.map((r) => [repoPublicId(workspace.slug, r.record), r.sha]));
@@ -529,10 +587,12 @@ export function createServerMcpCaller<S = McpSource>(deps: {
     slug: string,
     repoFullName: string,
     verified: { workspace: { slug: string; name: string }; record: RepoRecord },
+    branch?: string,
   ) => Promise<ReaderCoreContext<S>>;
   readBlob?: (source: S, path: string) => Promise<string>;
   rawBlobText?: (source: S, sha: string) => Promise<string>;
   rawText?: (source: S, sha: string, path: string) => Promise<string>;
+  listBranches?: (record: RepoRecord, identity: McpIdentity, workspace: McpWorkspace) => Promise<{ name: string; facet_commit: string }[]>;
   cacheSize?: number;
   now?: () => string;
   log?: (line: LogLine) => void;
@@ -540,12 +600,13 @@ export function createServerMcpCaller<S = McpSource>(deps: {
   const blobCache = new BlobCache(deps.cacheSize ?? 100);
   return createToolCaller({
     listRepos: (workspace) => deps.listWorkspaceRepos(workspace.id),
-    async loadRepo(record, identity, workspace) {
+    async loadRepo(record, identity, workspace, branch) {
       const res = await deps.loadReaderContext(
         { sub: identity.userId, emails: identity.emails, iss: issuer() },
         workspace.slug,
         repoPublicId(workspace.slug, record).toLowerCase(),
         { workspace: { slug: workspace.slug, name: workspace.name }, record },
+        branch,
       );
       if (res.kind !== "ok") throw new Error(`repo ${res.kind}`);
       const visibility = res.facetRoles
@@ -560,6 +621,16 @@ export function createServerMcpCaller<S = McpSource>(deps: {
         visibility,
       } satisfies LoadedRepo;
     },
+    listBranches: deps.listBranches ?? (async (record, identity, workspace) => {
+      const source = await deps.loadReaderContext(
+        { sub: identity.userId, emails: identity.emails, iss: issuer() },
+        workspace.slug,
+        repoPublicId(workspace.slug, record).toLowerCase(),
+        { workspace: { slug: workspace.slug, name: workspace.name }, record },
+      );
+      if (source.kind !== "ok") return [{ name: record.defaultBranch, facet_commit: "" }];
+      return source.branches ?? [{ name: record.defaultBranch, facet_commit: "" }];
+    }),
     readFile: async (ctx, entry) => {
       if (deps.readBlob) return blobCache.get(entry.sha ?? `${ctx.sha}:${entry.path}`, () => deps.readBlob!(ctx.source as S, entry.path));
       if (entry.sha && deps.rawBlobText) return blobCache.get(entry.sha, () => deps.rawBlobText!(ctx.source as S, entry.sha!));

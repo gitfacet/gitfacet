@@ -1,7 +1,7 @@
 import "server-only";
 import { withGroupsFolder } from "@/lib/groups";
 import { cache } from "react";
-import { fetchFacetBlob, fetchFacetTree, type FacetSource as GatewayFacetSource } from "@/lib/gateway-facet";
+import { fetchFacetBlob, fetchFacetBranches, fetchFacetTree, type FacetBranch, type FacetSource as GatewayFacetSource } from "@/lib/gateway-facet";
 import { resolveReaderCore, type ReaderCoreContext } from "@/lib/reader";
 import { buildFacetRepoFromTree } from "@/lib/facet-model";
 import { readableRepos } from "@/lib/member-home";
@@ -19,7 +19,7 @@ export type ReaderContext =
   | ReaderCoreContext<FacetSource>
   | { kind: "switch"; orgId: string; name: string };
 
-export const managedReaderContext = cache(async (slug: string, repoSlug: string): Promise<ReaderContext> => {
+export const managedReaderContext = cache(async (slug: string, repoSlug: string, branch?: string): Promise<ReaderContext> => {
   const access = await workspaceAccess(slug);
   if (access.kind === "none") return { kind: "none" };
   if (access.kind === "switch") return { kind: "switch", orgId: access.workspace.orgId, name: access.workspace.name };
@@ -30,7 +30,7 @@ export const managedReaderContext = cache(async (slug: string, repoSlug: string)
   try {
     const identity = await currentIdentity();
     if (!identity) return { kind: "none" };
-    return readerContextCore(identity, workspace.slug, repoPublicId(workspace.slug, record), { workspace, record });
+    return readerContextCore(identity, workspace.slug, repoPublicId(workspace.slug, record), { workspace, record }, branch);
   } catch (err) {
       console.error("reader: unavailable");
     return { kind: "error", workspace, record };
@@ -43,7 +43,7 @@ export const managedReaderContext = cache(async (slug: string, repoSlug: string)
  * workspace role, exactly like a clone through the gateway.
  */
 export const readerContext = cache(
-  async (slug: string, owner: string, repo: string): Promise<ReaderContext> => {
+  async (slug: string, owner: string, repo: string, branch?: string): Promise<ReaderContext> => {
     const fullName = `${owner}/${repo}`.toLowerCase();
     if (!isValidRepo(fullName)) return { kind: "none" };
     const access = await workspaceAccess(slug);
@@ -64,7 +64,7 @@ export const readerContext = cache(
     try {
       const identity = await currentIdentity();
       if (!identity) return { kind: "none" };
-      return readerContextCore(identity, slug, fullName, { workspace, record });
+      return readerContextCore(identity, slug, fullName, { workspace, record }, branch);
     } catch (err) {
       console.error("reader: unavailable");
       return { kind: "error", workspace, record };
@@ -107,21 +107,38 @@ export async function readerContextCore(
   slug: string,
   repoFullName: string,
   verified: { workspace: { slug: string; name: string }; record: RepoRecord },
+  branch?: string,
 ): Promise<ReaderCoreContext<FacetSource>> {
+  const caller = { ...identity, iss: identity.iss ?? issuerUrl() };
+  const defaultBranch = verified.record.defaultBranch;
+  let branches: FacetBranch[] = [{ name: defaultBranch, facet_commit: "" }];
+  try {
+    const source = await buildSource(verified.record, caller, slug, defaultBranch);
+    const response = await fetchFacetBranches({ repoPath: source.repoPath, caller: source.caller });
+    const visible = Array.isArray(response.branches)
+      ? response.branches.filter((item): item is FacetBranch => typeof item?.name === "string" && typeof item?.facet_commit === "string")
+      : [];
+    if (response.status === "ok" && visible.some((item) => item.name === defaultBranch)) branches = visible;
+    else if (response.status === "ok" && visible.length) branches = [{ name: defaultBranch, facet_commit: "" }, ...visible];
+  } catch {
+    // Older gateways do not have the branches endpoint yet. The default branch remains usable.
+  }
+  const selectedBranch = branch || defaultBranch;
+  if (selectedBranch !== defaultBranch && !branches.some((item) => item.name === selectedBranch)) return { kind: "none" };
   const ctx = await resolveReaderCore({ ...identity, iss: identity.iss ?? issuerUrl() }, slug, repoFullName, verified, {
-    buildSource: (record) => buildSource(record, { ...identity, iss: identity.iss ?? issuerUrl() }, slug),
+    buildSource: (record, selected) => buildSource(record, caller, slug, selected ?? selectedBranch),
     loadRepo: loadFacetRepo,
     onError: () => console.error("reader: unavailable"),
-  });
+  }, selectedBranch, branches);
   // The browser reader always offers .org/groups, to create the first group from there.
-  return ctx.kind === "ok" ? { ...ctx, tree: withGroupsFolder(ctx.tree) } : ctx;
+  return ctx.kind === "ok" ? { ...ctx, tree: withGroupsFolder(ctx.tree), branches } : ctx;
 }
 
-async function buildSource(record: RepoRecord, identity: { sub: string; emails: string[]; iss?: string }, slug: string): Promise<FacetSource> {
+async function buildSource(record: RepoRecord, identity: { sub: string; emails: string[]; iss?: string }, slug: string, branch = record.defaultBranch): Promise<FacetSource> {
   const repoPath = record.storageProvider === "managed_github"
     ? `${slug}/${record.repoSlug ?? "workspace"}`
     : `${slug}/gh/${record.githubRepo}`;
-  return { repoPath, branch: record.defaultBranch, caller: identity };
+  return { repoPath, branch, caller: identity };
 }
 
 const MAX_TEXT = 512 * 1024;

@@ -1,7 +1,7 @@
 import "server-only";
 import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
 import { authenticateMcpRequest, createServerMcpCaller, type McpTokenBackend } from "@/lib/mcp";
-import { fetchFacetBlob } from "@/lib/gateway-facet";
+import { fetchFacetBlob, fetchFacetBranches } from "@/lib/gateway-facet";
 import { auth, issuerUrl } from "./auth";
 import { query } from "./db";
 import { readerContextCore, type FacetSource } from "./reader";
@@ -42,5 +42,18 @@ export const callTool = createServerMcpCaller<FacetSource>({
   readBlob: async (source, path) => {
     const blob = await fetchFacetBlob({ ...source, path });
     return Buffer.from(blob.content_base64, "base64").toString("utf8");
+  },
+  listBranches: async (record, identity, workspace) => {
+    const repoPath = record.storageProvider === "managed_github"
+      ? `${workspace.slug}/${record.repoSlug ?? "workspace"}`
+      : `${workspace.slug}/gh/${record.githubRepo}`;
+    try {
+      const response = await fetchFacetBranches({ repoPath, caller: { sub: identity.userId, emails: identity.emails, iss: issuerUrl() } });
+      return response.status === "ok" && response.branches.some((item) => item.name === record.defaultBranch)
+        ? response.branches
+        : [{ name: record.defaultBranch, facet_commit: "" }];
+    } catch {
+      return [{ name: record.defaultBranch, facet_commit: "" }];
+    }
   },
 });
