@@ -3,7 +3,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 export type OrphanRow = { runnerRepo: string; nameDigest: string; firstOrphanedAt: number };
 export type RunnerTarget = { org: string; installationId: number; repoName: string };
 export type ReconcileBackend = {
-  listSecrets(target: RunnerTarget, pageSize: number): Promise<string[]>;
+  listSecrets(target: RunnerTarget, pageSize: number): Promise<string[] | { names: string[]; truncated?: boolean }>;
   deleteSecret(target: RunnerTarget, name: string): Promise<void>;
   getOrphan(runnerRepo: string, digest: string): Promise<OrphanRow | null>;
   recordOrphan(row: OrphanRow): Promise<void>;
@@ -28,14 +28,16 @@ export async function reconcileRunnerSecrets(
   target: RunnerTarget,
   declaredNames: Iterable<string>,
   options: ReconcileOptions = {},
-): Promise<{ inspected: number; recorded: number; deleted: number; cleared: number }> {
+): Promise<{ inspected: number; recorded: number; deleted: number; cleared: number; remaining: number; truncated: boolean }> {
   const pageSize = Math.min(100, Math.max(1, Math.trunc(options.pageSize ?? 100)));
   const maxWork = Math.max(1, Math.trunc(options.maxWork ?? 100));
   const grace = Math.max(0, options.gracePeriodMs ?? 7 * 24 * 60 * 60 * 1000);
   const now = options.now ?? Date.now();
   const declared = new Set(declaredNames);
   const runnerRepo = target.repoName;
-  const names = await backend.listSecrets(target, pageSize);
+  const listed = await backend.listSecrets(target, pageSize);
+  const names = Array.isArray(listed) ? listed : listed.names;
+  const pageTruncated = !Array.isArray(listed) && listed.truncated === true;
   let inspected = 0, recorded = 0, deleted = 0, cleared = 0;
   for (const name of names) {
     if (inspected >= maxWork) break;
@@ -60,5 +62,5 @@ export async function reconcileRunnerSecrets(
       deleted += 1;
     }
   }
-  return { inspected, recorded, deleted, cleared };
+  return { inspected, recorded, deleted, cleared, remaining: Math.max(0, names.length - deleted), truncated: pageTruncated || inspected < names.length };
 }

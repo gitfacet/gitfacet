@@ -2,7 +2,7 @@ import "server-only";
 import { parsePrivateKey } from "@/lib/github-app";
 import { InstallationMutationQueue, request, StorageAlreadyExistsError, type StorageTokenProvider } from "@/lib/github-storage";
 import { parseCiRunnerConfig } from "@/lib/github-ci-config";
-import { ciBootstrapperWorkflow, createCiRunnerTokenProvider, type CiPublicKey, type CiRunnerRepo } from "@/lib/ci-runners";
+import { ciBootstrapperWorkflow, createCiRunnerTokenProvider, RunnerRepoNotFoundError, type CiPublicKey, type CiRunnerRepo } from "@/lib/ci-runners";
 import { githubApiUrl } from "./env";
 import { appUrl } from "./auth";
 import { gatewayUrl } from "./env";
@@ -118,7 +118,9 @@ export function createCiRunnerClient(input: { apiUrl?: string; fetch?: typeof fe
     const token = await input.tokens.repoReadToken({ installationId: target.installationId, storageRepoName: target.repoName });
     const names: string[] = [];
     for (let page = 1; page <= 10; page++) {
-      const response = await request(fetcher, `${path(target.org, target.repoName)}/actions/secrets?per_page=100&page=${page}`, { headers: headers(token.token) }, opts);
+      let response: Response;
+      try { response = await request(fetcher, `${path(target.org, target.repoName)}/actions/secrets?per_page=100&page=${page}`, { headers: headers(token.token) }, opts); }
+      catch (error) { if ((error as { status?: unknown }).status === 404) throw new RunnerRepoNotFoundError(); throw error; }
       const body = await response.json() as { secrets?: { name?: string }[]; total_count?: number };
       for (const secret of body.secrets || []) if (typeof secret.name === "string") names.push(secret.name);
       if ((body.secrets || []).length < 100) break;
@@ -178,7 +180,7 @@ export function createMockCiRunnerBackend() {
     async publicKey(target: CiRunnerTarget) { return get(target).key; },
     async getPublicKey(target: CiRunnerTarget) { return get(target).key; },
     async rotatePublicKey(target: CiRunnerTarget) { const repo = get(target); const n = Number(repo.key.key_id.replace("key-", "")) + 1; repo.key = { key_id: `key-${n}`, public_key: Buffer.from(Array.from({ length: 32 }, (_, i) => (n + i) % 256)).toString("base64") }; return repo.key; },
-    async listSecrets(target: CiRunnerTarget) { return [...get(target).secrets.keys()]; },
+    async listSecrets(target: CiRunnerTarget) { try { return [...get(target).secrets.keys()]; } catch { throw new RunnerRepoNotFoundError(); } },
     async listSecretNames(target: CiRunnerTarget) { return [...get(target).secrets.keys()]; },
     async putSecret(target: CiRunnerTarget, name: string, encryptedValue: string, keyId: string) { const repo = get(target); if (keyId !== repo.key.key_id) throw new Error("stale CI public key"); repo.secrets.set(name, { encryptedValue, keyId }); },
     async deleteSecret(target: CiRunnerTarget, name: string) { get(target).secrets.delete(name); },

@@ -209,7 +209,7 @@ type TokenProviderInput = {
   readPermissions?: Record<string, string>;
   writePermissions?: Record<string, string>;
   repoAdminPermissions?: Record<string, string>;
-  repoAdminRepositories?: boolean;
+  missingRepoError?: () => Error;
   client?: {
     createInstallationToken(
       jwt: string,
@@ -309,9 +309,11 @@ export function createStorageTokenProvider(
       if (rate)
         throw new StorageRateLimitError(retryDelayMs(response, now) / 1000);
       if (response.status === 401) throw new StorageAppRejectedError();
-      if (response.status === 403 || response.status === 404)
+      if (response.status === 404)
+        throw input.missingRepoError?.() ?? new StorageForbiddenError();
+      if (response.status === 403)
         throw new StorageForbiddenError();
-      if (response.status === 422) throw new StorageValidationError();
+      if (response.status === 422) throw input.missingRepoError?.() ?? new StorageValidationError();
       if (response.status >= 500)
         throw statusError(
           new Error("storage token service unavailable"),
@@ -404,9 +406,7 @@ export function createStorageTokenProvider(
         input.readPermissions ?? { contents: "read", metadata: "read" },
         opts,
       ),
-    repoAdminToken: (target) => input.repoAdminRepositories === false
-      ? mint(target.installationId, { permissions: input.repoAdminPermissions ?? { administration: "write", metadata: "read" } })
-      : get(
+    repoAdminToken: (target) => get(
           "admin",
           target.installationId,
           target.storageRepoName,

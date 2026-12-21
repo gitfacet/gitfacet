@@ -1,6 +1,7 @@
 import "server-only";
 import { reconcileRunnerSecrets, type OrphanRow, type ReconcileBackend, type RunnerTarget } from "@/lib/ci-reconcile";
 import { ciRunnerClient } from "@/lib/server/ci-runners";
+import { RunnerRepoNotFoundError } from "@/lib/ci-runners";
 import { runnerTarget } from "@/lib/server/ci-secrets";
 import { readableRepo } from "@/lib/server/repo-write";
 import { store } from "@/lib/server/store";
@@ -53,7 +54,7 @@ export async function reconcileRepositoryCiSecrets(workspaceSlug: string, repoId
     const backend: ReconcileBackend = {
       ...orphanStore,
       async listSecrets(target: RunnerTarget) {
-        try { return await client.listSecrets(target); } catch (error) { if (isMissingRunner(error)) { missingRunner = true; return []; } throw error; }
+        try { return await client.listSecrets(target); } catch (error) { if (error instanceof RunnerRepoNotFoundError || isMissingRunner(error)) { missingRunner = true; return []; } throw error; }
       },
       async deleteSecret(target: RunnerTarget, name: string) { await client.deleteSecret(target, name); },
     };
@@ -66,7 +67,8 @@ export async function reconcileRepositoryCiSecrets(workspaceSlug: string, repoId
     // This keeps the aggregate budget bounded across historical runner rows.
     remainingWork = Math.max(0, remainingWork - Math.max(1, result.inspected));
     remainingDeletes = Math.max(0, remainingDeletes - result.deleted);
-    if (historical && (missingRunner || result.inspected === 0 || (declared.length === 0 && result.deleted === result.inspected))) {
+    if (historical && (missingRunner || (!result.truncated && result.remaining === 0))) {
+      await query("DELETE FROM ci_runner_orphans WHERE runner_repo = $1", [runner.repoName]);
       await query("DELETE FROM ci_runner_repos WHERE repo_id = $1 AND runner_repo = $2", [targetRepo.repo.id, runner.repoName]);
     }
     total = {

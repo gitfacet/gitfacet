@@ -3,6 +3,7 @@ import { contextForSecret, declaredSecrets, declarationCommit, fail, noStore, OP
 import { checkOrigin } from "@/lib/org";
 import { recordCiRunnerRepo } from "@/lib/server/ci-runners";
 import { validSecretName } from "@/lib/ci-secret-policy";
+import { RunnerRepoNotFoundError } from "@/lib/ci-runners";
 
 export const dynamic = "force-dynamic";
 type Ctx = { params: Promise<{ workspace: string; repoId: string }> };
@@ -24,7 +25,7 @@ export async function GET(req: Request, ctx: Ctx) {
     const configured = new Set(await ciRunnerClient().listSecrets(c.target));
     return noStore({ folder: c.folder, secrets: names.map((name) => ({ name, configured: configured.has(name) })) });
   } catch (error) {
-    if ((error as { status?: number }).status === 404) return noStore({ folder: c.folder, secrets: names.map((name) => ({ name, configured: false })) });
+    if (error instanceof RunnerRepoNotFoundError || (error as { status?: number }).status === 404) return noStore({ folder: c.folder, secrets: names.map((name) => ({ name, configured: false })) });
     return fail(503, "unavailable", "CI secret service unavailable");
   }
 }

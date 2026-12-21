@@ -2,6 +2,13 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { createStorageTokenProvider, type StorageTokenProvider } from "./github-storage.ts";
 import type { parsePrivateKey, FetchLike } from "./github-app.ts";
 
+export class RunnerRepoNotFoundError extends Error {
+  constructor() {
+    super("CI runner repository not found");
+    this.name = "RunnerRepoNotFoundError";
+  }
+}
+
 /** The opaque repository name used for a folder's secret runner. */
 export function deriveSecretRunnerRepo(workspaceId: string, repoId: string, canonicalFolder: string): string {
   return deriveRunner("secret\0" + workspaceId + "\0" + repoId + "\0" + canonicalFolder);
@@ -37,7 +44,7 @@ export function createCiRunnerTokenProvider(input: CiTokenProviderInput): Storag
     readPermissions: { contents: "read", secrets: "read", actions: "read", variables: "read", metadata: "read" },
     writePermissions: { contents: "write", workflows: "write", secrets: "write", actions: "write", variables: "write", metadata: "read" },
     repoAdminPermissions: { administration: "write", metadata: "read" },
-    repoAdminRepositories: false,
+    missingRepoError: () => new RunnerRepoNotFoundError(),
   });
 }
 

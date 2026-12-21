@@ -6,6 +6,7 @@ import { issuerUrl } from "@/lib/server/auth";
 import { contextForSecretAs, declaredSecrets, declarationCommitAs, fail, noStore, OPAQUE, ciRunnerClient } from "@/lib/server/ci-secrets";
 import { recordCiRunnerRepo } from "@/lib/server/ci-runners";
 import { validSecretName } from "@/lib/ci-secret-policy";
+import { RunnerRepoNotFoundError } from "@/lib/ci-runners";
 
 const requestSchema = z.union([
   z.strictObject({ action: z.literal("list"), folder: z.string() }),
@@ -44,7 +45,7 @@ export async function POST(req: Request) {
       const configured = new Set(await client.listSecrets(ctx.target));
       return noStore({ folder: ctx.folder, secrets: names.map((name) => ({ name, configured: configured.has(name) })) });
     } catch (error) {
-      if ((error as { status?: number }).status === 404) return noStore({ folder: ctx.folder, secrets: names.map((name) => ({ name, configured: false })) });
+      if (error instanceof RunnerRepoNotFoundError || (error as { status?: number }).status === 404) return noStore({ folder: ctx.folder, secrets: names.map((name) => ({ name, configured: false })) });
       return fail(503, "unavailable", "CI secret service unavailable");
     }
   }

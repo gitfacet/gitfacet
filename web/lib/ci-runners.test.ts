@@ -47,6 +47,6 @@ test("CI token provider scopes ci runner names and permissions", async () => {
   await provider.repoWriteToken(target);
   assert.deepEqual(bodies[0], { repositories: [target.storageRepoName], permissions: { contents: "write", workflows: "write", secrets: "write", actions: "write", variables: "write", metadata: "read" } });
   await provider.repoAdminToken?.(target);
-  assert.deepEqual(bodies[1], { permissions: { administration: "write", metadata: "read" } });
+  assert.deepEqual(bodies[1], { repositories: [target.storageRepoName], permissions: { administration: "write", metadata: "read" } });
   await assert.rejects(() => provider.repoReadToken({ ...target, storageRepoName: "bad" }));
 });
