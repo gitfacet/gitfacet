@@ -923,23 +923,25 @@ fn describe(e: &reqwest::Error) -> String {
     }
 }
 
-impl TenantResolver for ControlPlaneResolver {
-    async fn pull_request(
+impl ControlPlaneResolver {
+    async fn forward_control(
         &self,
+        path: &str,
         tenant: &TenantContext,
         identity: &AuthenticatedIdentity,
         body: &[u8],
     ) -> Result<(u16, Vec<u8>), TenantError> {
-        if identity.machine || !is_user_subject(&identity.external_subject) {
-            return Err(TenantError::Unknown);
-        }
         let request: serde_json::Value =
             serde_json::from_slice(body).map_err(|_| TenantError::Unknown)?;
-        let unavailable = || TenantError::Unavailable("review service unavailable".into());
-        let bytes=serde_json::to_vec(&serde_json::json!({
-            "workspace":tenant.id,"repo":tenant.repo,"sub":identity.external_subject,"iss":identity.issuer,"request":request
-        })).map_err(|_|unavailable())?;
-        let path = "/api/internal/pulls";
+        let unavailable = || TenantError::Unavailable("control plane unavailable".into());
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "workspace": tenant.id,
+            "repo": tenant.repo,
+            "sub": identity.external_subject,
+            "iss": identity.issuer,
+            "request": request
+        }))
+        .map_err(|_| unavailable())?;
         let timestamp = unix_now().to_string();
         let nonce = format!("{:032x}", random::<u128>());
         let signature = request_signature(
@@ -981,6 +983,34 @@ impl TenantResolver for ControlPlaneResolver {
             result.extend_from_slice(&chunk);
         }
         Ok((status.as_u16(), result))
+    }
+}
+
+impl TenantResolver for ControlPlaneResolver {
+    async fn pull_request(
+        &self,
+        tenant: &TenantContext,
+        identity: &AuthenticatedIdentity,
+        body: &[u8],
+    ) -> Result<(u16, Vec<u8>), TenantError> {
+        if identity.machine || !is_user_subject(&identity.external_subject) {
+            return Err(TenantError::Unknown);
+        }
+        self.forward_control("/api/internal/pulls", tenant, identity, body)
+            .await
+    }
+
+    async fn secret_request(
+        &self,
+        tenant: &TenantContext,
+        identity: &AuthenticatedIdentity,
+        body: &[u8],
+    ) -> Result<(u16, Vec<u8>), TenantError> {
+        if identity.machine || !is_user_subject(&identity.external_subject) {
+            return Err(TenantError::Unknown);
+        }
+        self.forward_control("/api/internal/secrets", tenant, identity, body)
+            .await
     }
 
     fn name(&self) -> &'static str {

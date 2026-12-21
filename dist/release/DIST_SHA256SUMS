@@ -1,5 +1,5 @@
 b0f66c69c09b1f771f70bec75427481e97d51346bab2fefaa46ca136b8dba7ec  ./.dockerignore
-ff4852eefc53f12e0fe19c473e9acf6d590928eb8bef387ba3baf4033e5841e1  ./DIST_MANIFEST.txt
+2ed936841894ee84c0c13fc18af9d8636e0112e078185b9d7256c0a89e8b8a8a  ./DIST_MANIFEST.txt
 bc9f4ac3133e4ddb8df1f25c600364ca0d5aad2dbc14beac5f02768e81ee2f03  ./Dockerfile
 d8ff08044ffe053fd05f5bbd64450e099b2d7922596c44434bb079467521657c  ./README.md
 85060b7428a22e64423ca4e9e391306e463cfe540449525a8d4140120472768d  ./docker-compose.yml
@@ -64,8 +64,8 @@ e57a55f8e808215000c7b95b36501aa5790bfe1749cd4b08e925a38b97f70b71  ./server/crate
 0e8dbcc13136de99274c9054e7adbf755238951b1c88d89bf095687b88e16dee  ./server/crates/core/src/person_id_vectors.json
 3c1d3b09e90fdb0980a123bffa57c15ded746035c4b51e17c42a43d6b00fbe96  ./server/crates/core/src/replay_check.rs
 d67be1ab7d8eeecb0a0b3362358c55fe5efcc7b10d45a72ce4badff1084d9740  ./server/crates/core/src/secret.rs
-8c207963db97c95916759b9c3f065f7208da677ae87a4e834924bbb40128a89e  ./server/crates/core/src/traits.rs
-c636fb66d80cc1ba474d7d59c1faec19c8c6c5cd0b5a96c5c50ea4a7bf00a3d7  ./server/crates/core/src/types.rs
+6297d99311cf2e392b5c9b53732eb7fe29acc84ae39fad05c9f49c40df21ba06  ./server/crates/core/src/traits.rs
+8290b565d80063a8234bda088afaf136286cec06f7607e7cdc11fa0b3ffb8eb0  ./server/crates/core/src/types.rs
 d6007175d6efb2f302d70a0d0c15629d200dc7b8101859d20087a8658903043e  ./server/crates/facet-engine/Cargo.toml
 25416b3432c149e6b194eecfd28cd3b50a257dba2b47dfa8d1ae7bd432f36233  ./server/crates/facet-engine/examples/facet-bench-driver.rs
 118db1da7bd29a94d18e6991ef8e9978b23458c044f16e3206e87da2cc3114fc  ./server/crates/facet-engine/src/bloom.rs
@@ -98,12 +98,12 @@ b422ae87d8c2c3a287972ef1d7f7f33b54a452b45130f94368c4ba11fc1da97e  ./server/crate
 daaac5bf599fe2831a07c3cafd277b38c5c89694bf61dc54853a94aa2109e2eb  ./server/crates/gateway/src/limits.rs
 df4414dcf47bd2d56f461d8c0accd0b7f34df0336958fcc1e8e46fd3f67f1d25  ./server/crates/gateway/src/main.rs
 510f4cecf983309a174ee25eaf3327d00791799db690cce96682f563194a77e8  ./server/crates/gateway/src/pktline.rs
-5ad544f1ad89d3346c6e0ca19f3c261584af4078351f549279c549d5b0a43fc6  ./server/crates/gateway/src/proxy.rs
+2720f92f72c14a7b26fb01199cf522a8c98d641ff3c2c93d98f07e8dde6a7ef8  ./server/crates/gateway/src/proxy.rs
 1b044d03ec873700d93b3c613933e378bc5987a43b948a717912a492185eba0f  ./server/crates/gateway/src/push.rs
 6d9ff7483403b203ddf170269c740e3351a3ba80096823bb05b0223f30ae8723  ./server/crates/gateway/src/push/pulls.rs
 12004b3346ad2e79cdc3e24de7c67fafa3e9dcf1a572353e181b2a59e7eb94ae  ./server/crates/gateway/src/readiness.rs
 5d1cc741fda822e313907ee8278fa2d4fb5d4d414d936773f68eea73d5f2d3c2  ./server/crates/gateway/src/telemetry.rs
-bb0f9e631c89d2de9ab2115b57ad7ce702e7fe9c54270cc2a025ccf29314ab5b  ./server/crates/gateway/src/telemetry_enabled.rs
+0054d650210322ea4b2adb102b0a0d06c306fa2af6e79bb8c74996a9fa6066c9  ./server/crates/gateway/src/telemetry_enabled.rs
 36dd3fd17d413a6dcd6774f2e24efc81927c7caf057fabbcbbb71ab31a7ea121  ./server/crates/gateway/src/tests/proxy_telemetry.rs
 aa553a0b093b6657f99edb74518d1c337438299bc4aa14908ed74a7c570ae0da  ./server/crates/gateway/src/tests/push_telemetry.rs
 62096a3f8ce56ca94efe6316fb0a4def4ba083906826006128058ead816f71d4  ./server/crates/gateway/tests/facet_read_tests.rs
@@ -115,7 +115,7 @@ aa553a0b093b6657f99edb74518d1c337438299bc4aa14908ed74a7c570ae0da  ./server/crate
 9617caf61cf6a81144bfe81fcbf90565ba9c3981db5e62819da6cd6c580cfb2c  ./server/modules/identity-oidc/Cargo.toml
 d5393be4383485e383feff2e2fb8143198a94fc0e6ee50103c232d6128e155d2  ./server/modules/identity-oidc/src/lib.rs
 e6ce92543ef55b1da55c0cdd136412d2d6154cf89974e27320ecf1486390f28f  ./server/modules/tenant-saas/Cargo.toml
-03985e5d3b62fb8f26301b00844aaa6ecae45c752f2ea49732d0fb36cd6f7975  ./server/modules/tenant-saas/src/lib.rs
+920d0187500cfff3c6bfdf86aa7e7379f4ee51a028d1f59bb7eddaba689a0d7d  ./server/modules/tenant-saas/src/lib.rs
 e9912ef85b0c55760456350e6205855d0edfc46b83713b5ba8a6e2d5d8117993  ./server/modules/tenant-saas/src/tests.rs
 025a8110d345f6020db76363ec5c084e0e39ac2ae2793ccf8c9a77fa6b8255cd  ./server/modules/tenant-single/Cargo.toml
 52957eeb74da023f481bfcf86d985ae40234306447854e276c576419f85a6ed9  ./server/modules/tenant-single/src/lib.rs

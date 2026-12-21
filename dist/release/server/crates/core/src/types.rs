@@ -42,6 +42,7 @@ pub const GIT_SUFFIXES: &[&str] = &[
     "/git-receive-pack",
     "/gitfacet/replay-check",
     "/gitfacet/pulls",
+    "/gitfacet/secrets",
 ];
 
 /// Already-validated repository path (§2.3). Only constructor: [`RepoPath::parse`].
