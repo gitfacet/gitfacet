@@ -52,7 +52,7 @@ test("pages and API routes go through the middleware", () => {
 });
 
 test("only Next.js internals, real public files and self-authenticated routes skip it", () => {
-  for (const p of ["/_next/static/chunks/chunk.js", "/_next/static/css/app.css", "/_next/image", "/api/internal/repo-token", "/api/github/webhook", "/api/health", "/api/oauth/token", "/api/auth/sign-in/email", "/api/auth/oauth2/token", "/api/auth/jwks",
+  for (const p of ["/_next/static/chunks/chunk.js", "/_next/static/css/app.css", "/_next/image", "/api/internal/repo-access", "/api/internal/repo-token", "/api/github/webhook", "/api/health", "/api/oauth/token", "/api/auth/sign-in/email", "/api/auth/oauth2/token", "/api/auth/jwks",
     "/.well-known/oauth-authorization-server/api/auth", "/.well-known/openid-configuration/api/auth",
     "/.well-known/oauth-protected-resource/acme/mcp", "/.well-known/oauth-protected-resource/a-2/mcp/",
     "/.well-known/oauth-protected-resource/Acme/mcp", "/.well-known/oauth-protected-resource/Acme/mcp/",
@@ -97,6 +97,7 @@ test("reserved app and platform segments never bypass the session check on /<slu
 
 test("every page and route handler under app/ runs through the session check except the explicit self-authenticated list", () => {
   const selfAuthRoutes = new Set([
+    "app/api/internal/repo-access/route.ts",
     "app/api/internal/repo-token/route.ts",
     "app/api/internal/pulls/route.ts",
     "app/api/internal/check-runs/[repoId]/route.ts",

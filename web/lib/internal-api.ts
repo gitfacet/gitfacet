@@ -1,7 +1,7 @@
 // Authentication and replay protection for signed internal routes.
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { pruneRateLimits } from "./rate-limit.ts";
-import { resolveRepoToken, type RepoTokenDeps } from "./repo-token.ts";
+import { resolveRepoAccess, resolveRepoToken, type RepoAccessDeps, type RepoTokenDeps } from "./repo-token.ts";
 import type { Queryable } from "./server/db.ts";
 
 export const MIN_SECRET_LENGTH = 32;
@@ -155,12 +155,8 @@ export async function readLimited(req: Request, limit: number): Promise<Uint8Arr
   return out;
 }
 
-/** Full route handler, with injected dependencies. */
-export async function handleRepoTokenRequest(
-  req: Request,
-  deps: RepoTokenDeps,
-  env: InternalApiEnv,
-): Promise<Response> {
+/** Shared bearer, body limit, timestamp, nonce and signed body verification. */
+async function verifyInternalApi(req: Request, env: InternalApiEnv): Promise<Response | Record<string, unknown>> {
   if (!checkInternalSecret(req.headers.get("authorization"), env)) {
     return json({ error: "unauthorized" }, 401);
   }
@@ -180,6 +176,19 @@ export async function handleRepoTokenRequest(
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return json({ error: "invalid_request", detail: "body must be a JSON object" }, 400);
   }
-  const res = await resolveRepoToken(body as Record<string, unknown>, deps);
+  return body as Record<string, unknown>;
+}
+
+export async function handleRepoAccessRequest(req: Request, deps: RepoAccessDeps, env: InternalApiEnv): Promise<Response> {
+  const body = await verifyInternalApi(req, { ...env, signingRequired: true });
+  if (body instanceof Response) return body;
+  const res = await resolveRepoAccess(body, deps);
+  return json(res.body, res.status);
+}
+
+export async function handleRepoTokenRequest(req: Request, deps: RepoTokenDeps, env: InternalApiEnv): Promise<Response> {
+  const body = await verifyInternalApi(req, env);
+  if (body instanceof Response) return body;
+  const res = await resolveRepoToken(body, deps);
   return json(res.body, res.status);
 }

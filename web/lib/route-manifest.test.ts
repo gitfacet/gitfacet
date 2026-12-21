@@ -80,6 +80,7 @@ const exemptions = new Map([
   ["app/api/oauth/token/route.ts", "exempt-oauth-bearer"],
   ["app/api/auth/[...all]/route.ts", "exempt-better-auth"],
   ["app/api/forms/route.ts", "exempt-public-form"],
+  ["app/api/internal/repo-access/route.ts", "exempt-hmac"],
   ["app/api/internal/repo-token/route.ts", "exempt-hmac"],
   ["app/api/internal/pulls/route.ts", "exempt-hmac"],
   ["app/api/internal/check-runs/[repoId]/route.ts", "exempt-hmac"],
@@ -227,4 +228,24 @@ test("SEC-29: web routes and repository writer contain no direct GitHub content 
   const forbidden = /(?:@\/lib\/github(?:["']|$)|loadRepo|rawText|headSha|createMultiFileCommit|seedEmptyRepoFiles|compareAndSwapBranch|readTokenForRepo|writeTokenForRepo)/;
   for (const [file, source] of sources) assert.doesNotMatch(source, forbidden, file);
   assert.doesNotMatch(read("lib/server/repo-write.ts"), forbidden, "lib/server/repo-write.ts");
+});
+
+test("repo-access uses only signed metadata authorization and has no GitHub client", () => {
+  const file = "app/api/internal/repo-access/route.ts";
+  const program = modules.get(file)!;
+  const handler = exportedHandlers(program).get("POST")!;
+  assert.ok(imports(program, "handleRepoAccessRequest", "@/lib/internal-api"));
+  assert.equal(calls(handler, "handleRepoAccessRequest").length, 1);
+  assert.equal(calls(handler, "repoAccessDeps").length, 1);
+  const forbidden = /api\.github\.com|\bfetch\b|githubClient|[Rr]epoToken|github_token|expires_at|privateKey/;
+  assert.doesNotMatch(read(file), forbidden);
+  for (const [source, name] of [
+    ["lib/internal-api.ts", "handleRepoAccessRequest"],
+    ["lib/server/wiring.ts", "repoAccessDeps"],
+    ["lib/repo-token.ts", "authorizeRepo"],
+    ["lib/repo-token.ts", "resolveRepoAccess"],
+  ]) {
+    const fn = lookup(parseModule(source), name)!;
+    assert.doesNotMatch(read(source).slice(fn.start!, fn.end!), forbidden, name);
+  }
 });
