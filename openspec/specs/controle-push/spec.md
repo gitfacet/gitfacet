@@ -306,9 +306,10 @@ different-readers, and format validation. `.github` files outside the workflow s
 their ordinary ACL behavior.
 
 Blocking `.github/workflows/**` prevents direct workflow injection by non-super-admins. It does
-**not** close RIS-35 if a non-admin writer can modify a script, configuration, or manifest that an
-existing workflow executes. That risk is mitigated separately with opt-in path-based merge
-protections and isolated runners under ADR-026.
+**not** close the residual upstream-CI execution risk (tracked in the external scenario register as
+RIS-35) if a non-admin writer can modify a script, configuration, or manifest that an existing
+workflow executes. That risk is mitigated separately with opt-in path-based merge protections and
+isolated runners under ADR-026.
 
 #### Scenario: non-admin workflow changes refused
 - **WHEN** a caller with `write` on `.github/` creates, modifies, deletes, or renames a workflow

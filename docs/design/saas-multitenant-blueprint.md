@@ -944,7 +944,8 @@ The Rust gateway explicitly governs `.github/workflows` and every descendant. Cr
 deleting, or renaming one of these paths requires a repository super-admin, and unauthorized
 callers receive the same generic refusal regardless of whether the path exists, is hidden, or is
 new. This policy remains enforced even if the GitHub App has no `Workflows` permission. Blocking
-`.github/workflows/**` alone does **not** close RIS-35 when a non-admin writer can modify a script,
+`.github/workflows/**` alone does **not** close the residual upstream-CI execution risk (tracked
+in the external scenario register as RIS-35) when a non-admin writer can modify a script,
 configuration, or manifest executed by an existing workflow. That residual risk is mitigated
 separately through opt-in path-based merge protections and isolated runners under ADR-026.
 

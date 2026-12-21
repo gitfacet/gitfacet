@@ -670,10 +670,6 @@ fn check_push_mode(
             .get(&fold(p))
             .is_some_and(|s| s.iter().any(|u| *u != p))
     };
-    let file_tree_collision = |p: &str| {
-        prefixes(p).any(|q| q != p && base_files.contains(q))
-            || base_files.iter().any(|q| q.starts_with(&format!("{p}/")))
-    };
 
     // Pushed paths present after their commit: mutually ambiguous names.
     let mut pushed_prefixes: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
@@ -707,6 +703,21 @@ fn check_push_mode(
                     .is_some_and(|hidden| touches_hidden(hidden, p))
         };
 
+        let commit_deleted: BTreeSet<&str> = commit
+            .changes
+            .iter()
+            .filter(|ch| ch.new.is_none())
+            .map(|ch| ch.path.as_str())
+            .collect();
+        let workflow_collision = |p: &str| {
+            let prefix = format!("{p}/");
+            prefixes(p)
+                .any(|q| q != p && current_files.contains(q) && !commit_deleted.contains(q))
+                || current_files
+                    .iter()
+                    .any(|q| q.starts_with(&prefix) && !commit_deleted.contains(q))
+        };
+
         // 1. Per-path checks against the effective ACL and file tree produced by the previous commit.
         let mut commit_unauthorized = false;
         let mut unauthorized_paths: BTreeSet<&str> = BTreeSet::new();
@@ -737,7 +748,7 @@ fn check_push_mode(
             };
             let wf_variant = workflow_authority && is_workflow_variant(p);
             let collides = touches_hidden_now(p)
-                || (is_github_workflow_path(p) && file_tree_collision(p))
+                || (c.new.is_some() && is_github_workflow_path(p) && workflow_collision(p))
                 || prefixes(p)
                     .filter(|q| {
                         !(variant && *q == p) && !(wf_variant && (*q == p || *q == parent_dir(p)))
@@ -3064,6 +3075,16 @@ mod tests {
             ),
             one(".github/workflows/new.yml", Unauthorized)
         );
+        // Deleting the shadowing file and adding a workflow in the same commit succeeds.
+        assert!(check(
+            &shadowed,
+            "antoine",
+            vec![commit(vec![
+                del(".github/workflows", "old"),
+                add_text(".github/workflows/new.yml", "workflow"),
+            ])]
+        )
+        .is_empty());
 
         // A neighboring path retains its ordinary folder ACL.
         assert!(check(
