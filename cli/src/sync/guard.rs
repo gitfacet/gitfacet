@@ -137,12 +137,23 @@ pub(super) fn rewritten(repo: &Repo, track: &str, source: &str, target: &str) ->
     if retired.is_empty() {
         return false;
     }
+    let track_tip = commit(root, track).ok();
+    // A saved tip still present on the current tracking line is not a rewrite;
+    // e.g. an ordinary interactive rebase (`git rebase -i HEAD~N`) targets an
+    // older ancestor of the un-rewritten tracking line.
+    let still_live = |old: &str| {
+        track_tip.as_deref().is_some_and(|tip| {
+            git_test(root, &["merge-base", "--is-ancestor", old, tip]).unwrap_or(false)
+                && git_test(root, &["merge-base", "--is-ancestor", target, tip]).unwrap_or(false)
+        })
+    };
     if let Ok(bytes) = fs::read(repo.common.join("logs").join(track)) {
         for row in bytes.split(|b| *b == b'\n').rev() {
             let mut fields = row.split(|b| *b == b' ').take(2).map(std::str::from_utf8);
             if let (Some(Ok(old)), Some(Ok(new))) = (fields.next(), fields.next()) {
                 if valid_oid(new)
                     && retired.contains(old)
+                    && !still_live(old)
                     && (new == target
                         || git_test(root, &["merge-base", "--is-ancestor", new, target])
                             .unwrap_or(false))
@@ -152,34 +163,53 @@ pub(super) fn rewritten(repo: &Repo, track: &str, source: &str, target: &str) ->
             }
         }
     }
-    // A local interactive rebase can deliberately name an older base.
-    // Saved tips still on the tracking line are not retired in that case.
-    if commit(root, track).is_ok_and(|tip| {
-        retired.contains(tip.as_str())
-            && git_test(root, &["merge-base", "--is-ancestor", target, &tip]).unwrap_or(false)
-    }) {
-        return false;
-    }
     let remote = format!("refs/heads/{}", track.trim_start_matches(ORIGIN));
+    if repo.transitions().unwrap_or_default().iter().any(|t| {
+        t.remote_branch == remote
+            && retired.contains(t.old_remote.as_str())
+            && !still_live(&t.old_remote)
+            && (t.new_remote == target
+                || git_test(
+                    root,
+                    &["merge-base", "--is-ancestor", &t.new_remote, target],
+                )
+                .unwrap_or(false))
+    }) {
+        return true;
+    }
     if repo
-        .transitions()
-        .unwrap_or_default()
-        .iter()
-        .any(|t| t.remote_branch == remote && retired.contains(t.old_remote.as_str()))
+        .track_anchor(track)
+        .ok()
+        .flatten()
+        .is_some_and(|old| retired.contains(old.as_str()) && !still_live(&old))
     {
         return true;
     }
-    let Ok(files) = fs::read_dir(repo.common.join("gfct-sync")) else {
-        return false;
-    };
-    files.flatten().any(|file| {
-        let name = file.file_name();
-        let name = name.to_string_lossy();
-        name.starts_with("anchor-")
-            && name.ends_with(".json")
-            && fs::read(file.path())
-                .ok()
-                .and_then(|b| serde_json::from_slice::<String>(&b).ok())
-                .is_some_and(|old| retired.contains(old.as_str()))
-    })
+    // Legacy compatibility: anchors created before track-anchor files existed
+    // are scoped to this exact repository, branch ref, tracking ref and profile.
+    if let Ok(store) = Store::inspect() {
+        if let Ok(host) = Binding::load(root, &store) {
+            if let Ok(identity) = serde_json::to_string(&host) {
+                let common = repo.common.to_string_lossy();
+                let mut refs = vec![remote];
+                if let Ok(head_ref) = git(root, &["symbolic-ref", "-q", "HEAD"]) {
+                    if head_ref.starts_with("refs/heads/") && !refs.contains(&head_ref) {
+                        refs.push(head_ref);
+                    }
+                }
+                for branch_ref in refs {
+                    let binding = state::digest(&[&common, &branch_ref, track, &identity]);
+                    if repo
+                        .last_anchor(&binding)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|old| retired.contains(old.as_str()) && !still_live(&old))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }

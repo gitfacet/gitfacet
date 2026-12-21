@@ -71,7 +71,7 @@ impl Journal {
 pub(super) struct Transition {
     pub(super) remote_branch: String,
     pub(super) old_remote: String,
-    new_remote: String,
+    pub(super) new_remote: String,
     binding: String,
     timestamp: i64,
 }
@@ -316,11 +316,25 @@ impl Repo {
         write(
             &self.dir().join(format!("anchor-{}.json", j.binding)),
             &j.new,
-        )
+        )?;
+        if let Some(new) = &j.new {
+            let key = digest(&[&j.track]);
+            write(&self.dir().join(format!("track-anchor-{key}.json")), new)?;
+        }
+        Ok(())
     }
 
     pub fn last_anchor(&self, binding: &str) -> Result<Option<String>> {
         let path = self.dir().join(format!("anchor-{binding}.json"));
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::from_slice(&fs::read(path)?)?))
+    }
+
+    pub fn track_anchor(&self, track: &str) -> Result<Option<String>> {
+        let key = digest(&[track]);
+        let path = self.dir().join(format!("track-anchor-{key}.json"));
         if !path.try_exists()? {
             return Ok(None);
         }

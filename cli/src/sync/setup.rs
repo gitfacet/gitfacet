@@ -55,15 +55,8 @@ Add this to your pre-rebase hook (propagate its failure if you chain other comma
 GFCT='{path}'; if [ -x "$GFCT" ]; then "$GFCT" {INVOCATION} "$@"; elif command -v gfct >/dev/null 2>&1; then gfct {INVOCATION} "$@"; fi"#
         )
     };
-    let dir = match custom_dir(&repo)? {
-        Some(_) if !force => {
-            return Err(manual(
-                "Custom core.hooksPath detected (e.g. Husky or pre-commit)",
-            ))
-        }
-        Some(path) => path,
-        None => repo.common.join("hooks"),
-    };
+    let custom = custom_dir(&repo)?;
+    let dir = custom.clone().unwrap_or_else(|| repo.common.join("hooks"));
     let hook = dir.join("pre-rebase");
     if hook.try_exists()? || hook.is_symlink() {
         let bytes = fs::read(&hook)?;
@@ -74,9 +67,17 @@ GFCT='{path}'; if [ -x "$GFCT" ]; then "$GFCT" {INVOCATION} "$@"; elif command -
                 return Ok(());
             }
             if !force {
-                return Err(manual("Found an existing unowned pre-rebase hook"));
+                return Err(manual(if custom.is_some() {
+                    "Custom core.hooksPath detected (e.g. Husky or pre-commit)"
+                } else {
+                    "Found an existing unowned pre-rebase hook"
+                }));
             }
         }
+    } else if custom.is_some() && !force {
+        return Err(manual(
+            "Custom core.hooksPath detected (e.g. Husky or pre-commit)",
+        ));
     }
     let script = format!(
         r#"#!/bin/sh

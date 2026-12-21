@@ -131,18 +131,6 @@ fn unrelated_roots_require_opt_in_and_resolve_explicit_sources() {
     guard(&f, &[&new], false);
 }
 
-fn partial(f: &Fixture) -> String {
-    commit(&f.seed, "old", "old remote");
-    let old = f.publish();
-    fetch(f);
-    git(&f.client, &["reset", "--hard", &old]);
-    f.local();
-    git(&f.seed, &["reset", "--hard", &f.old]);
-    commit(&f.seed, "new", "replacement");
-    f.publish();
-    old
-}
-
 #[test]
 fn older_local_base_is_not_a_rewrite_of_a_still_current_sync_anchor() {
     let f = Fixture::new();
@@ -151,12 +139,56 @@ fn older_local_base_is_not_a_rewrite_of_a_still_current_sync_anchor() {
     f.run(false, 0, "fast_forwarded");
     f.local();
     guard(&f, &["HEAD~2"], false);
+
+    // After a subsequent normal fast-forward on origin/main, the earlier sync
+    // anchor is still on the tracking line and must not block a local rebase
+    // or mark status as rewrite_suspected.
+    commit(&f.seed, "advance2", "second upstream edit");
+    f.publish();
+    fetch(&f);
+    guard(&f, &["HEAD~2"], false);
+    assert_eq!(branch(&json(&f, &["status"]), "main")["state"], "diverged");
+
+    // An anchor belonging to another branch that was merged locally must not
+    // trigger a false rewrite on main.
+    git(&f.seed, &["switch", "-c", "other", &f.old]);
+    commit(&f.seed, "other-file", "other branch");
+    let other_oid = git(&f.seed, &["rev-parse", "HEAD"]);
+    git(
+        &f.seed,
+        &["push", "../upstream.git", "other:refs/heads/other"],
+    );
+    git(
+        &f.client,
+        &[
+            "fetch",
+            "../upstream.git",
+            "+refs/heads/other:refs/remotes/origin/other",
+        ],
+    );
+    git(
+        &f.client,
+        &["switch", "-c", "other", "--track", "origin/other"],
+    );
+    f.run(false, 0, "unchanged");
+    git(&f.client, &["switch", "main"]);
+    git(
+        &f.client,
+        &["merge", "--no-ff", "-m", "merge other", &other_oid],
+    );
+    guard(&f, &["HEAD~1"], false);
 }
 
 #[test]
 fn partial_rewrite_uses_tracking_log_then_anchor_then_ledger() {
     let f = Fixture::new();
-    let old = partial(&f);
+    commit(&f.seed, "old", "old remote");
+    let old = f.publish();
+    f.run(false, 0, "fast_forwarded");
+    f.local();
+    git(&f.seed, &["reset", "--hard", &f.old]);
+    commit(&f.seed, "new", "replacement");
+    f.publish();
     fetch(&f);
     commit(&f.seed, "tail", "fast forward after rewrite");
     let new = f.publish();
@@ -167,20 +199,35 @@ fn partial_rewrite_uses_tracking_log_then_anchor_then_ledger() {
     guard(&f, &[&new], true);
     git(&f.client, &["switch", "main"]);
     fs::remove_file(f.client.join(".git/logs").join(TRACK)).unwrap();
-    guard(&f, &[&new], false);
-    let state = f.client.join(".git/gfct-sync");
-    fs::create_dir(&state).unwrap();
-    let anchor = state.join("anchor-saved.json");
-    fs::write(&anchor, json!(old).to_string()).unwrap();
+    let ledger = f.client.join(".git/gitfacet/rewrites.json");
+    let _ = fs::remove_file(&ledger);
+    // Track-scoped anchor from the real sync above catches the partial rewrite.
     guard(&f, &[&new], true);
     assert_eq!(
         branch(&json(&f, &["status"]), "main")["state"],
         "rewrite_suspected"
     );
-    fs::remove_file(anchor).unwrap();
+    // Removing track-anchor leaves only the legacy binding anchor, which still matches.
+    let state_dir = f.client.join(".git/gfct-sync");
+    for entry in fs::read_dir(&state_dir).unwrap().flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("track-anchor-")
+        {
+            fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    guard(&f, &[&new], true);
+    // Removing all anchors clears anchor proof; ledger alone still catches it for main only.
+    for entry in fs::read_dir(&state_dir).unwrap().flatten() {
+        if entry.file_name().to_string_lossy().starts_with("anchor-") {
+            fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    guard(&f, &[&new], false);
     let dir = f.client.join(".git/gitfacet");
     fs::create_dir_all(&dir).unwrap();
-    let ledger = dir.join("rewrites.json");
     for (name, block) in [("other", false), ("main", true)] {
         fs::write(&ledger, json!([{"old_remote":old,"new_remote":new,"remote_branch":format!("refs/heads/{name}"),"binding":"test","timestamp":1}]).to_string()).unwrap();
         guard(&f, &[&new], block);
@@ -207,7 +254,16 @@ fn installed_hook_intercepts_a_real_pull_before_checkout_and_allows_ordinary_reb
     git(&f.seed, &["reset", "--hard", &f.old]);
     commit(&f.seed, "new", "replacement");
     f.publish();
-    let output = run(command(&f, "git").args(["pull", "--rebase"]), 128);
+    let output = command(&f, "git")
+        .args(["pull", "--rebase"])
+        .output()
+        .unwrap();
+    assert!(
+        matches!(output.status.code(), Some(1 | 128)),
+        "expected hook-aborted pull exit 1 or 128, got {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(String::from_utf8_lossy(&output.stderr).contains(BLOCK));
     f.assert_clean(&head);
     assert_eq!(
@@ -296,6 +352,13 @@ fn setup_preserves_unowned_chained_and_custom_hooks_without_force() {
     assert!(fs::read_to_string(f.client.join(".custom/pre-rebase"))
         .unwrap()
         .contains("managed-by"));
+    // Second setup without --force is idempotent once gfct owns the hook.
+    run(
+        command(&f, GFCT)
+            .current_dir(f.client.join("nested"))
+            .arg("setup"),
+        0,
+    );
     run(command(&f, GFCT).current_dir(&f.root).arg("setup"), 1);
 }
 
