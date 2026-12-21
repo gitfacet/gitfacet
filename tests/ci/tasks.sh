@@ -284,15 +284,16 @@ task_e2e-oidc() {
 # SaaS image (dist/Dockerfile.saas, identity-dev feature), the same build the suite would run
 # itself: removed afterward.
 task_e2e-multitenant() {
+  local multitenant_img="gitfacet-saas:e2e-${CI_IMAGE_STAMP:-local}"
   # shellcheck disable=SC2329 # invoked by the EXIT trap
   cleanup_multitenant_image() {
-    docker image rm -f gitfacet-saas:e2e >/dev/null 2>&1 || true
+    docker image rm -f "gitfacet-saas:e2e-${CI_IMAGE_STAMP:-local}" >/dev/null 2>&1 || true
   }
   trap cleanup_multitenant_image EXIT
   trap 'exit 143' INT TERM HUP
   docker_build 3 gitfacet-saas-e2e -f dist/Dockerfile.saas --build-arg CARGO_FEATURES=identity-dev \
-    -t gitfacet-saas:e2e .
-  MULTITENANT_IMAGE=gitfacet-saas:e2e bash tests/e2e/run-multitenant-e2e.sh
+    -t "$multitenant_img" .
+  MULTITENANT_IMAGE="$multitenant_img" bash tests/e2e/run-multitenant-e2e.sh
 }
 
 # Distributable image: packaging checks, then the suites that run on it.
@@ -442,17 +443,18 @@ public_verify() (
   else
     echo "export build directory seed skipped: ${available_kb} KiB free, ${seeded_kb} KiB source, 4 GiB headroom required"
   fi
-  PUBLIC_EXPORT_IMAGE=gitfacet-server-public:ci VERIFY_PUBLIC_TARGET_DIR="$tgt" \
+  PUBLIC_EXPORT_IMAGE="gitfacet-server-public:ci-${CI_IMAGE_STAMP:-local}" VERIFY_PUBLIC_TARGET_DIR="$tgt" \
     bash tests/ci/verify-public-export.sh "$exp" || rc=$?
   exit "$rc"
 )
 
 task_public-export() {
   local exp="$OUT/public-export" boot="$OUT/public-bootstrap" a b f
+  local public_img="gitfacet-server-public:ci-${CI_IMAGE_STAMP:-local}"
   # shellcheck disable=SC2329 # invoked by the EXIT trap
   cleanup_public_export() {
     rm -rf "$OUT/public-export" "$OUT/public-bootstrap"
-    docker image rm -f gitfacet-server-public:ci >/dev/null 2>&1 || true
+    docker image rm -f "gitfacet-server-public:ci-${CI_IMAGE_STAMP:-local}" >/dev/null 2>&1 || true
   }
   trap cleanup_public_export EXIT
   trap 'exit 143' INT TERM HUP
@@ -461,7 +463,7 @@ task_public-export() {
   shellcheck tests/ci/verify-public-export.sh tests/ci/verify-public-sync.sh tests/ci/test-public-sync.sh
   rm -rf "$exp" "$boot"
   ./dist/assemble-public.sh "$exp"
-  build_image gitfacet-server-public:ci "$exp" gitfacet-server-public 5
+  build_image "$public_img" "$exp" gitfacet-server-public 5
   # Mostly Rust compilation of the export (fmt, clippy, tests in a separate target directory).
   compute 5 public_verify "$exp" "${RUNNER_TEMP:-$OUT}/public-verify-target"
   # Governance files (initial commit of the public repository).
