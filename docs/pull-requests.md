@@ -56,9 +56,12 @@ separate limit of 300 submissions per repository per 60 seconds. Web HTTP
 routes return 429 `slow_down` with the wait in seconds in `Retry-After`.
 
 A repository can have up to 500 active pull requests in `open` or `pending`
-state. Closed and merged requests remain in the historical record and do not
-consume this capacity. Further creation while all 500 slots are active returns
-409 `limit_exceeded`. A PR retains up to 100 revisions, including the initial
+state. Further creation while all 500 active slots are in use returns 409
+`limit_exceeded`. Closed and merged requests do not consume active capacity;
+GitFacet retains up to 500 of the most recent closed or merged pull requests
+per repository and automatically prunes older historical records (along with
+their revisions, feedback and checks) while pull request numbers remain
+monotonic. A PR retains up to 100 revisions, including the initial
 one. If a change requires another revision beyond that limit, GitFacet hides
 that PR and continues to evaluate the other requests. It keeps earlier
 revisions for permission checks.
