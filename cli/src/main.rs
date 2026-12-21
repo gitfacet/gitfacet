@@ -7,6 +7,7 @@
 
 mod auth_status;
 mod client_credentials;
+mod clone;
 mod credential;
 mod login;
 mod store;
@@ -16,6 +17,7 @@ mod validate;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use sync::{guard, quarantine, setup, status};
 
 #[derive(Parser)]
 #[command(name = "gfct", version, about = "GitFacet CLI")]
@@ -35,6 +37,36 @@ enum Command {
     Validate(validate::ValidateArgs),
     /// Safely synchronize GitFacet branches and recover local work.
     Sync(sync::SyncArgs),
+    /// Install the GitFacet pre-rebase guard in this checkout.
+    Setup {
+        /// Replace an existing hook or install into a custom hooks directory.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Clone a repository and install its pre-rebase guard.
+    Clone(clone::CloneArgs),
+    /// Inspect local changes, branch sync states and recovery options.
+    Status(status::StatusArgs),
+    /// Inspect or discard quarantined work.
+    Quarantine {
+        #[command(subcommand)]
+        command: quarantine::QuarantineCommand,
+    },
+    #[command(hide = true)]
+    Internal {
+        #[command(subcommand)]
+        command: InternalCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum InternalCommand {
+    PreRebaseGuard {
+        #[arg(allow_hyphen_values = true)]
+        upstream: Option<String>,
+        #[arg(allow_hyphen_values = true)]
+        branch: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -59,34 +91,28 @@ enum AuthCommand {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Sync(args) => {
-            return match sync::run(args) {
-                Ok(code) => code,
-                Err(e) => {
-                    eprintln!("gfct: {e:#}");
-                    ExitCode::from(1)
-                }
-            }
+        Command::Sync(args) => sync::run(args),
+        Command::Validate(args) => validate::run(args),
+        Command::Setup { force } => {
+            setup::run(std::path::Path::new("."), force).map(|_| ExitCode::SUCCESS)
         }
-        Command::Validate(args) => {
-            return match validate::run(args) {
-                Ok(code) => code,
-                Err(e) => {
-                    eprintln!("gfct: {e:#}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        Command::Clone(args) => clone::run(args),
+        Command::Status(args) => status::run(args).map(|_| ExitCode::SUCCESS),
+        Command::Quarantine { command } => quarantine::run(command).map(|_| ExitCode::SUCCESS),
+        Command::Internal {
+            command: InternalCommand::PreRebaseGuard { upstream, branch },
+        } => return guard::run(upstream.as_deref(), branch.as_deref()),
         Command::Auth { command } => match command {
             AuthCommand::Login(args) => login::run(args),
             AuthCommand::Whoami(args) => auth_status::whoami(args),
             AuthCommand::Switch(args) => auth_status::switch(args),
             AuthCommand::Logout(args) => auth_status::logout(args),
             AuthCommand::GitCredential { operation } => credential::run(&operation),
-        },
+        }
+        .map(|_| ExitCode::SUCCESS),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("gfct: {e:#}");
             ExitCode::FAILURE

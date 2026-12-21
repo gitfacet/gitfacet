@@ -205,6 +205,18 @@ pub fn origin_gitconfig_path(origin: &str) -> Result<PathBuf> {
 pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     let dir = path.parent().context("target directory not found")?;
     ensure_dir(dir)?;
+    write_atomic_file(path, contents, false)
+}
+
+/// Hooks live in user-managed directories. Preserve their directory permissions
+/// and publish the executable mode together with the new contents.
+pub(crate) fn write_hook(path: &Path, contents: &[u8]) -> Result<()> {
+    fs::create_dir_all(path.parent().context("missing hooks directory")?)?;
+    write_atomic_file(path, contents, true)
+}
+
+fn write_atomic_file(path: &Path, contents: &[u8], _executable: bool) -> Result<()> {
+    let dir = path.parent().context("target directory not found")?;
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -222,6 +234,11 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
         .with_context(|| format!("writing {}", tmp.display()))?;
     let written = (|| -> Result<()> {
         f.write_all(contents)?;
+        #[cfg(unix)]
+        if _executable {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o755))?;
+        }
         f.sync_all()?;
         Ok(())
     })();
@@ -287,7 +304,20 @@ impl Store {
         let p = path()?;
         #[cfg(unix)]
         tighten_file(&p)?;
-        match fs::read(&p) {
+        Self::read(&p)
+    }
+
+    /// Inspect gateway bindings without chmod or warnings during Git hooks and status.
+    pub fn inspect() -> Result<Self> {
+        let p = path()?;
+        if p.is_symlink() {
+            bail!("refusing symlinked store");
+        }
+        Self::read(&p)
+    }
+
+    fn read(p: &Path) -> Result<Self> {
+        match fs::read(p) {
             Ok(bytes) => {
                 serde_json::from_slice(&bytes).with_context(|| format!("reading {}", p.display()))
             }

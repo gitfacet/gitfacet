@@ -42,7 +42,7 @@ pub(super) struct Journal {
 }
 
 impl Journal {
-    fn id(&self) -> Result<String> {
+    pub(super) fn id(&self) -> Result<String> {
         Ok(digest(&[
             "v1",
             &self.binding,
@@ -68,9 +68,9 @@ impl Journal {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Transition {
-    remote_branch: String,
-    old_remote: String,
+pub(super) struct Transition {
+    pub(super) remote_branch: String,
+    pub(super) old_remote: String,
     new_remote: String,
     binding: String,
     timestamp: i64,
@@ -105,9 +105,12 @@ fn write(path: &Path, record: &impl Serialize) -> Result<()> {
 
 impl Repo {
     pub fn open() -> SyncResult<Self> {
-        let cwd = std::env::current_dir()?;
+        Self::open_at(&std::env::current_dir()?)
+    }
+
+    pub fn open_at(cwd: &Path) -> SyncResult<Self> {
         let root = PathBuf::from(
-            git(&cwd, &["rev-parse", "--show-toplevel"]).map_err(|_| Stop::Unsupported)?,
+            git(cwd, &["rev-parse", "--show-toplevel"]).map_err(|_| Stop::Unsupported)?,
         );
         let dir =
             |flag| git(&root, &["rev-parse", "--path-format=absolute", flag]).map(PathBuf::from);
@@ -141,7 +144,7 @@ impl Repo {
     pub fn tmp(&self) -> PathBuf {
         self.dir().join("replay")
     }
-    fn manifest(&self, id: &str) -> PathBuf {
+    pub(super) fn manifest(&self, id: &str) -> PathBuf {
         self.common
             .join("gitfacet/quarantine")
             .join(format!("{id}.json"))
@@ -151,7 +154,7 @@ impl Repo {
         self.common.join("gitfacet/rewrites.json")
     }
 
-    fn transitions(&self) -> Result<Vec<Transition>> {
+    pub(super) fn transitions(&self) -> Result<Vec<Transition>> {
         let path = self.ledger();
         if !path.try_exists()? {
             return Ok(Vec::new());
@@ -407,7 +410,7 @@ impl Repo {
             old,
         )?;
         let manifest = serde_json::json!({
-            "version":1,"old_remote":old,"new_remote":j.new,"head":j.head,
+            "version":1,"branch":j.branch,"old_remote":old,"new_remote":j.new,"head":j.head,
             "commits":commits,"blocked_positions":[blocked+1],"reason":reason,
             "range":format!("{old}..{reference}"),
             "recovery":[format!("git log {old}..{reference}"),"git show <oid>",format!("git branch private-review {reference}")]
@@ -648,7 +651,7 @@ impl Repo {
     }
 }
 
-fn update_refs(root: &Path, commands: &str) -> Result<()> {
+pub(super) fn update_refs(root: &Path, commands: &str) -> Result<()> {
     let mut child = command(root)
         .args(["update-ref", "--no-deref", "--stdin"])
         .stdin(Stdio::piped())
