@@ -109,7 +109,7 @@ A recognized workflow SHALL be strict YAML 1.2 with `version: 1`, a `jobs` map a
 
 ### Requirement: Cross-folder dispatch authorization
 
-Before a branch or pull-request job runs, GitFacet SHALL verify the trigger holds `read+` on every folder readable by `as` on `main` except `secrets_from`; otherwise the job is skipped with a safe opaque record. Any secret folder unreadable by the trigger MUST be excluded from the claimed Git facet so its files are never checked out into the runner. Secret jobs use their folder runner; other jobs use the `"nosecret"` runner.
+Before any job (`push:main`, `push:branch` or `pull_request`) dispatches, GitFacet SHALL verify the triggering identity holds `read+` on every folder readable by `as` on `main`, including `secrets_from`. Any missing folder right skips dispatch with a safe opaque record so trigger-head code can exfiltrate neither hidden files nor restricted secrets. Secret jobs use their folder runner; other jobs use the `"nosecret"` runner.
 
 #### Scenario: branch job cannot exfiltrate a hidden source
 
@@ -118,20 +118,21 @@ Before a branch or pull-request job runs, GitFacet SHALL verify the trigger hold
 - **WHEN** a `push:branch` job is considered
 - **THEN** dispatch is skipped with an opaque safe record and no hidden folder name is returned
 
-#### Scenario: branch job checkout excludes unreadable secret folder files
+#### Scenario: writer without secret-folder rights cannot trigger secret job
 
-- **GIVEN** `agent-ci-app` has `read+` on `app/` and closed secret folder `app/prod/` (which holds
-  a private file alongside `.permissions`), while Bob holds `write` on `app/` and no rights on
-  `app/prod/`
-- **WHEN** Bob's `pull_request` job with `secrets_from: app/prod` claims its scoped Git token
-- **THEN** the runner clones `app/` and receives allowlisted `secrets.ci` env vars, while
-  `app/prod/` files are absent from the projected Git checkout
+- **GIVEN** `agent-deploy-prod` has `read+` on `app/` and closed secret folder `app/prod/` (holding
+  `STRIPE_LIVE_KEY`), while Bob holds `write` on `app/` and no rights on `app/prod/`
+- **WHEN** Bob pushes a script change in `app/` on a branch, pull request, or `main`
+- **THEN** dispatch of the job with `secrets_from: app/prod` is skipped with an opaque safe record
+  and no runner receives `STRIPE_LIVE_KEY`
 
-#### Scenario: fully covered branch job dispatches
+#### Scenario: authorized trigger dispatches write-only secret job
 
-- **GIVEN** the trigger can read every folder readable by `agent-deploy` outside `secrets_from`
-- **WHEN** a `pull_request` job is considered
-- **THEN** it may dispatch with exactly one opaque job id
+- **GIVEN** Alice holds `read+` on `app/` and on `app/envs/ci/` (which declares write-only
+  `STAGING_TOKEN`), and `agent-ci-app` reads only those folders
+- **WHEN** Alice triggers a `pull_request` job with `secrets_from: app/envs/ci`
+- **THEN** the job dispatches with one opaque `job_id` while `STAGING_TOKEN` remains write-only and
+  unreadable locally
 
 ### Requirement: Mutual OIDC job claim
 

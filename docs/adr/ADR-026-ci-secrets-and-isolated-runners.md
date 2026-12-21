@@ -77,13 +77,14 @@ provide the policy, write boundary and GitHub API integration on which a narrowe
    callers receive generic `non-autorise` even when the target folder is hidden.
 
 7. **Dispatch uses a mutual OIDC claim.** GitFacet reads workflow configuration only from `main`.
-   Before a branch or pull-request job is dispatched, it proves that the triggering person can read
-   every folder readable by the `as` service identity under current `main`, excluding only the job's
-   `secrets_from` folder. Any mismatch skips the job with a safe record and no hidden names.
-   Whenever the triggering person cannot read `secrets_from` on `main`, the issued scoped Git clone
-   token explicitly excludes `secrets_from` (and any other secret-declaring folder unreadable by the
-   trigger) from the projected Git facet so no files inside a secret folder can ever be checked out
-   or exfiltrated by untrusted branch code. Dispatch inputs contain only an opaque `job_id`.
+   Before any job (`push:main`, `push:branch` or `pull_request`) is dispatched, GitFacet proves
+   that the triggering identity holds effective `read+` on **every** folder readable by the `as`
+   service identity under current `main` — including `secrets_from`. Because `secrets.ci` are
+   write-only, holding `read+` on a secret folder grants a human permission to trigger CI runs that
+   consume those secrets without ever exposing their plaintext locally; a writer who lacks `read+`
+   on `secrets_from` (such as `app/prod`) cannot trigger that job or exfiltrate its secrets via
+   modified repository scripts on any branch or push. Any mismatch skips the job with a safe record
+   and no hidden names. Dispatch inputs contain only an opaque `job_id`.
 
    The pinned bootstrapper has only `id-token: write` and no `contents` or `actions` permission.
    It requests a native GitHub Actions OIDC JWT with the configured audience and calls
@@ -93,15 +94,16 @@ provide the policy, write boundary and GitHub API integration on which a narrowe
    `run_id` claim, claim TTL, and an atomic single-use `queued -> running` transition (`github_run_id
    IS NULL`), recording `jwt.run_id` on the run row (with uniqueness per runner repository) for
    subsequent callback validation and log fetches. The claim returns a single-use 15-minute scoped
-   Git token acting as `as` (with unreadable secret folders excluded from the projected tree), the
-   exact `head_sha`, commands pinned from `main` and the `secrets.ci` allowlist. The bootstrapper
-   unsets every other secret, runs the commands and reports the conclusion with a job-scoped
-   callback token.
+   Git token acting as `as` (every folder in that facet is already verified readable by the
+   triggering identity), the exact `head_sha`, commands pinned from `main` and the `secrets.ci`
+   allowlist. The bootstrapper unsets every other secret, runs the commands and reports the
+   conclusion with a job-scoped callback token.
 
 8. **Run listings and logs are caller-scoped and execution metadata is non-secret.** Postgres stores
    only opaque `ci_runs` execution records, including job and repository identifiers, ref, head SHA,
-   job name, workflow directory, agent identity, source-folder log scope, status, conclusion,
-   recorded GitHub run id, timestamps and workspace CI-minute usage. It stores no secret name or
+   job name, workflow directory, triggering identity, agent identity, runner repository,
+   source-folder log scope, status, conclusion, recorded GitHub run id, claim deadline, timestamps
+   and workspace CI-minute usage. It stores no secret name or
    value. Both `GET /api/.../ci/runs?sha=...` and on-demand GitHub log fetches perform a live `main`
    check requiring `read+` on every recorded source folder (and on the workflow's containing folder).
    Unauthorized runs are omitted from list responses and answered with an opaque 404 on single-run

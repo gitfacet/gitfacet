@@ -4,7 +4,7 @@
 
 ### Requirement: Fields of a .permissions file
 
-A `.permissions` file SHALL accept exactly `version` (mandatory, value `2`), `inherit` (boolean), `grants` (optional map principal → role) and `secrets` (optional write-only CI secret declarations). Below the root, `inherit` MUST be written (read default `true` for legacy files) and `inherit: false` MUST grant `admin` to at least one principal. Absent or empty `grants` adds no rights beyond inheritance. Rights apply at folder granularity (ADR-001).
+A `.permissions` SHALL accept only `version` (integer `2`, mandatory), `inherit` (boolean), `grants` (optional map) and `secrets` (optional). Below root, `inherit` MUST be set (`format`: `inherit is required: write inherit: true or inherit: false`; read default `true`); `inherit: false` MUST grant `admin` (`format`: `inherit: false needs at least one admin in this file: repository admins don't see inside`). Empty `grants` inherit only; restrict a file in an `inherit: false` subfolder (ADR-001).
 
 #### Scenario: valid minimal file
 

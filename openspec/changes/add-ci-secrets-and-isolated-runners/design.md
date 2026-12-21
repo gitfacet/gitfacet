@@ -21,7 +21,8 @@ The implementation keeps these invariants.
    identity and consume a queued job exactly once before it receives commands or a scoped Git token.
 6. A job can expose only the names declared on current `main`. Removing a declaration blocks
    exposure before GitHub secret cleanup completes.
-7. A log response is authorized from current `main` rights for every recorded source folder.
+7. Run listings, single-run lookups and on-demand logs are authorized from current `main` rights
+   for every recorded source folder and the workflow's containing folder.
 
 ## Existing implementation boundaries
 
@@ -217,9 +218,9 @@ work limit. It does not claim a GitHub soft-delete operation.
 ### Job record and triggers
 
 A dispatch creates an opaque ULID `job_id` and a `ci_runs` row containing `repo_id`, triggering
-`ref`, exact `head_sha`, normalized `job_name`, workflow directory, `agent_identity`,
-`log_scope_folders`, status `queued`, empty conclusion, optional GitHub run id, timestamps and
-workspace CI-minute accounting fields. It contains no secret names, ciphertext, values, dispatch
+`ref`, exact `head_sha`, normalized `job_name`, workflow directory, `trigger_identity`,
+`agent_identity`, `runner_repo`, `log_scope_folders`, status `queued`, empty conclusion, optional
+GitHub run id, claim deadline, timestamps and workspace CI-minute accounting fields. It contains no secret names, ciphertext, values, dispatch
 inputs or source paths that are hidden from the caller. The workflow path and source folders are
 stored only where needed for authorization and are returned only after the caller passes live
 rights checks.
@@ -228,19 +229,23 @@ rights checks.
 trigger head, but workflow commands and `as` identity always come from `main`. The dispatch request uses GitHub `workflow_dispatch` and contains exactly `{job_id}`. GitHub titles, paths, branch code, tokens and secret names
 are excluded from inputs.
 
-Before dispatching a branch or pull-request job, compute every folder readable by `as` from the
-current `main` ACL, excluding only the job's declared `secrets_from` folder (if any). Use `readers`
-and `readers_subset` with the same identity universe as push validation. The trigger identity must
-hold `read+` on every resulting folder. If any comparison fails, mark the run skipped or refused
-with a fixed safe reason and omit the folder name. The same check runs for `push:main` when its
-trigger identity is not the service identity.
+Before dispatching any job (`push:main`, `push:branch` or `pull_request`), compute **every** folder
+readable by `as` from the current `main` ACL — **including** the job's declared `secrets_from`
+folder (if any). Use `readers` and `readers_subset` with the same identity universe as push
+validation. The triggering identity (the pusher on `push:main` or `push:branch`, or the PR author /
+merging identity on `pull_request`) MUST hold effective `read+` on every resulting folder.
 
-To ensure files inside a secret folder can never escape through the runner checkout, whenever the
-trigger identity does not hold `read+` on `secrets_from` (or on any other secret-declaring folder
-readable by `as`) at current `main`, the issued scoped Git clone token explicitly excludes those
-secret folders from the projected facet tree. The runner still receives the allowlisted `secrets.ci`
-environment variables from GitHub Actions, while the secret folder's Git files remain physically
-absent from the checkout.
+This enforces a single unified anti-exfiltration boundary across both code and secrets:
+- Because `secrets.ci` are write-only, granting a team (e.g. `@devs`) `read` on a CI-secret folder
+  (`app/envs/ci/`) authorizes them to trigger CI jobs that consume those secrets without ever
+  allowing local plaintext reads.
+- Conversely, a writer on `app/` who has no `read+` right on a restricted secret folder
+  (`app/prod/`) cannot trigger a job with `secrets_from: app/prod` on a branch, pull request or
+  direct push — eliminating secret exfiltration through modified repository scripts (such as
+  `./scripts/deploy.sh`) run inside the checkout.
+
+If any comparison fails, mark the run skipped or refused with a fixed safe reason and omit the
+folder name.
 
 A job with `secrets_from` dispatches to that folder's derived repository. A job without it uses the
 repository-level no-secret runner. No runner receives a GitFacet upstream GitHub token. The
@@ -274,31 +279,32 @@ non-GitHub issuer returns the same closed refusal class without a token or comma
 
 On success, the claim returns a single-use token valid for 15 minutes. The token acts as the
 `as` service identity, is limited to the exact `head_sha`, and projects the facet `as` can read
-minus any secret folder (`secrets_from` or other folder declaring `secrets.ci`) that the triggering
-identity cannot read on `main`. The bootstrapper clones through the GitFacet gateway, never directly
-from upstream GitHub. It receives normalized command bytes from the verified `main` workflow and
-the exact `secrets.ci` name allowlist from the same snapshot. The bootstrapper unsets
-non-allowlisted variables, runs within the bounded timeout and reports status and conclusion with a
-job-scoped callback token. The callback cannot claim another job or read logs.
+(every folder in that facet — including `secrets_from` — was already verified readable by the
+triggering identity at dispatch time, and is re-checked against fresh `main` at claim time so a
+revocation between dispatch and claim aborts execution). The bootstrapper clones through the
+GitFacet gateway, never directly from upstream GitHub. It receives normalized command bytes from
+the verified `main` workflow and the exact `secrets.ci` name allowlist from the same snapshot. The
+bootstrapper unsets non-allowlisted variables, runs within the bounded timeout and reports status
+and conclusion with a job-scoped callback token. The callback cannot claim another job or read logs.
 
-### Branch and pull-request anti-exfiltration
+### Cross-folder and secret anti-exfiltration
 
-The check is deliberately based on the folders readable by the service identity, not only on
-folders named in `paths`. A branch can add a command that reads any path in the service facet, so
-two invariants hold together: (1) the trigger must be authorized for every folder readable by `as`
-outside `secrets_from`, and (2) any secret folder (`secrets_from` or other `secrets.ci` folder)
-unreadable by the trigger is stripped from the runner's projected Git clone facet by the gateway
-before packfile generation. Secret folder Git files are therefore physically absent from untrusted
-branch checkouts. If the service can read any other hidden folder, dispatch is skipped before the
-runner receives branch code. The record contains only a fixed redacted reason.
+The check is deliberately based on **every** folder readable by the service identity (including
+`secrets_from`), not only on folders named in `paths`. Even when workflow commands come from `main`,
+those commands execute inside the trigger head checkout (for example running a script under `app/`).
+Requiring the triggering identity to hold `read+` on every folder readable by `as` — including
+`secrets_from` — ensures an unauthorized writer can exfiltrate neither hidden source files nor
+restricted secret values on a branch, pull request or push. If the service can read any folder
+hidden from the trigger, dispatch is skipped before the runner receives any code or secrets. The
+record contains only a fixed redacted reason.
 
 ## Storage, logs and quotas
 
 Postgres has one execution table for CI runs. Its columns are the opaque job id, repository and ref
-identifiers, exact head SHA, normalized job name, workflow directory, service identity,
-`runner_repo`, log-scope folder identifiers, lifecycle status, conclusion, recorded GitHub run id
-(nullable until claimed, unique per `runner_repo`), claim deadline, created, started and finished
-timestamps, and workspace CI-minute usage. Secret names and values are structurally absent. A
+identifiers, exact head SHA, normalized job name, workflow directory, `trigger_identity`, service
+identity, `runner_repo`, log-scope folder identifiers, lifecycle status, conclusion, recorded GitHub
+run id (nullable until claimed, unique per `runner_repo`), claim deadline, created, started and
+finished timestamps, and workspace CI-minute usage. Secret names and values are structurally absent. A
 migration must reject accidental secret columns in review and tests must inspect serialized rows.
 
 `GET /api/.../ci/runs?sha=...` enforces live per-caller authorization against the fresh `main` ACL
@@ -311,7 +317,8 @@ inputs, callback tokens, GitHub repository names, secret names or hidden source 
 
 Log retrieval is a separate on-demand operation. Before calling the GitHub Actions API, resolve the
 caller against the fresh `main` ACL and require effective `read+` on every folder in
-`log_scope_folders`. A missing run, hidden run and failed scope check share an opaque 404 and the
+`log_scope_folders` **and on the workflow's containing folder** (identical to run listing and
+single-run lookup). A missing run, hidden run and failed scope check share an opaque 404 and the
 same bounded timing class. A caller who loses access after execution therefore cannot retain log
 access. GitHub log bytes are streamed or bounded in memory and are not written to Postgres.
 

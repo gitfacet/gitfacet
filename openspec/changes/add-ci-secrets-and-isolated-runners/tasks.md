@@ -40,9 +40,10 @@
 
 - [ ] 4.1 Persist opaque `ci_runs` metadata and workspace CI-minute usage only. Refuse any secret
   name or value column or payload.
-- [ ] 4.2 Dispatch only `{job_id}` to the derived runner repository. Enforce the branch/PR
-  cross-folder anti-exfiltration check, strip unreadable secret folders from issued runner facets,
-  and record skipped jobs without hidden names.
+- [ ] 4.2 Dispatch only `{job_id}` to the derived runner repository. Enforce the unified
+  anti-exfiltration check across every folder readable by `as` (including `secrets_from`) on
+  `push:main`, `push:branch` and `pull_request`, re-checking at claim time and recording skipped
+  jobs without hidden names.
 - [ ] 4.3 Pin and verify bootstrapper OIDC claims (issuer, audience, repository, workflow ref,
   unused numeric `run_id`, claim deadline), atomically consume `queued` jobs recording
   `github_run_id`, and issue a single-use 15-minute scoped token, command list and `main` allowlist.
