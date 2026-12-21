@@ -617,12 +617,15 @@ impl Repo {
         Ok(())
     }
 
-    pub fn purge(&self, purge: &mut &'static str) -> SyncResult<()> {
+    pub fn purge(&self, purge: &mut &'static str, synchronized: &[String]) -> SyncResult<()> {
         let root = &self.root;
         let allowed = || -> Result<bool> {
             Ok(self.common == self.git_dir
                 && !self.journal().try_exists()?
-                && !self.common.join("gitfacet/quarantine").try_exists()?
+                && (!self.common.join("gitfacet/quarantine").try_exists()?
+                    || fs::read_dir(self.common.join("gitfacet/quarantine"))?
+                        .next()
+                        .is_none())
                 && !self.common.join("objects/info/alternates").try_exists()?
                 && !self.common.join("objects").is_symlink()
                 && std::env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES").is_none()
@@ -648,18 +651,26 @@ impl Repo {
             return Err(Stop::Purge);
         }
         *purge = "failed";
-        git(
-            root,
-            &[
-                "reflog",
-                "expire",
-                "--expire=now",
-                "--expire-unreachable=now",
-                "--all",
-            ],
-        )
-        .and_then(|_| git(root, &["gc", "--prune=now"]))
-        .map_err(|_| Stop::Purge)?;
+        let mut refs = vec!["HEAD".to_owned()];
+        for branch in synchronized {
+            refs.push(format!("refs/heads/{branch}"));
+            let tracking = format!("refs/remotes/origin/{branch}");
+            if oid(root, &tracking).is_ok() {
+                refs.push(tracking);
+            }
+        }
+        let mut expire = vec![
+            "reflog".to_owned(),
+            "expire".to_owned(),
+            "--expire-unreachable=now".to_owned(),
+            "--".to_owned(),
+        ];
+        expire.extend(refs);
+        let expire_args: Vec<_> = expire.iter().map(String::as_str).collect();
+        git(root, &expire_args)
+            .map(|_| ())
+            .and_then(|_| git(root, &["gc", "--prune=now"]).map(|_| ()))
+            .map_err(|_| Stop::Purge)?;
         *purge = "completed";
         Ok(())
     }

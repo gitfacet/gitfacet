@@ -324,6 +324,7 @@ impl Fixture {
         if purge {
             cmd.arg("--purge-local");
         }
+        cmd.arg("--current");
         let output = cmd.output().unwrap();
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(

@@ -1076,7 +1076,7 @@ pub fn print_git_configured(origin: &str) {
     let origin = sanitize(origin);
     eprintln!("✓ git uses gfct for {origin} credentials");
     eprintln!("✓ git enables pull.rebase and rebase.autoStash for {origin} repositories");
-    eprintln!("✓ Run git sync or git sync --all in {origin} repositories");
+    eprintln!("✓ Run gfct sync (all local branches by default), or gfct sync --current --json for one branch in {origin} repositories");
 }
 
 fn git_config_path(path: &Path) -> Result<String> {

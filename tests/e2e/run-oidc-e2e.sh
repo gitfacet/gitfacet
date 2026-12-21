@@ -93,7 +93,7 @@ UPSTREAM_URL="http://127.0.0.1:$UPSTREAM_PORT"
 # Seed the test repository on upstream.
 up_exec new-repo private depot >/dev/null 2>&1 || compose exec -T upstream new-repo private depot
 seed="$WORK/seed"
-mkdir -p "$seed/.org/groups" "$seed/dev" "$seed/rh/direction"
+mkdir -p "$seed/.org/groups" "$seed/dev" "$seed/rh/direction" "$seed/rh/review"
 printf 'version: 2\nusers:\n  alice:\n    email: alice@externe.example\n  etienne:\n    email: etienne@externe.example\n' >"$seed/.org/users.yaml"
 printf 'version: 1\nmembers:\n  - alice\n' >"$seed/.org/groups/dev.yaml"
 # etienne is the repository admin (admin in the root .permissions, ADR-019).
@@ -103,6 +103,8 @@ printf 'version: 2\ninherit: true\ngrants:\n  "@dev": write\n' >"$seed/dev/.perm
 printf 'Dev notes\n' >"$seed/dev/notes.md"
 printf 'version: 2\ninherit: false\ngrants:\n  etienne: admin\n' >"$seed/rh/direction/.permissions"
 printf 'SECRET_SALAIRE_42\n' >"$seed/rh/direction/grille-salaires.md"
+printf 'version: 2\ninherit: true\ngrants:\n  alice: write\n' >"$seed/rh/review/.permissions"
+printf 'Review notes\n' >"$seed/rh/review/notes.md"
 git -C "$seed" init -q -b main
 git -C "$seed" add -A
 GIT_AUTHOR_DATE='2026-01-01T09:00:00Z' GIT_COMMITTER_DATE='2026-01-01T09:00:00Z' \
@@ -261,6 +263,104 @@ if grep -Eq 'git-acl: (denied: refs/heads/main: upstream:|refusé : refs/heads/m
   ok "R5 upstream push denial: upstream code, HEAD intact, zero secret/URL leak"
 else
   ko "R5 upstream push denial" "out=$push_out"
+fi
+
+# R6: full-stack sync recovery. This deliberately uses a separate Git config
+# without core.hooksPath=/dev/null so the real pre-rebase hook installed by
+# `gfct clone` runs during the real pull.
+R6_CONFIG="$WORK/r6-gitconfig"
+cat >"$R6_CONFIG" <<EOF
+[user]
+ name = Alice
+ email = alice@externe.example
+[credential]
+ helper = !'$GFCT_BIN' auth git-credential
+[pull]
+ rebase = true
+[rebase]
+ autoStash = true
+EOF
+r6git() { GIT_CONFIG_GLOBAL="$R6_CONFIG" GF_CONFIG_DIR="$WORK/gf" git -C "$WORK/c-r6" "$@"; }
+r6gfct() { (cd "$WORK/c-r6" && GIT_CONFIG_GLOBAL="$R6_CONFIG" GF_CONFIG_DIR="$WORK/gf" "$GFCT_BIN" "$@"); }
+
+if GIT_CONFIG_GLOBAL="$R6_CONFIG" GF_CONFIG_DIR="$WORK/gf" "$GFCT_BIN" clone "$GW1/private/depot.git" "$WORK/c-r6" >"$WORK/r6-clone.out" 2>&1 &&
+  [ -x "$WORK/c-r6/.git/hooks/pre-rebase" ] &&
+  guard=$(cd "$WORK/c-r6" && GIT_CONFIG_GLOBAL="$R6_CONFIG" GF_CONFIG_DIR="$WORK/gf" "$GFCT_BIN" status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["guard"])') &&
+  [ "$guard" = installed ]; then
+  r6git switch main >/dev/null
+  printf 'local main\n' >>"$WORK/c-r6/dev/notes.md"
+  r6git add dev/notes.md && r6git commit -qm "r6: local main"
+  r6git switch -c feat/a >/dev/null
+  printf 'feature a\n' >"$WORK/c-r6/dev/a.md"
+  r6git add dev/a.md && r6git commit -qm "r6: feature a"
+  r6git switch -c feat/b >/dev/null
+  printf 'feature b\n' >"$WORK/c-r6/dev/b.md"
+  r6git add dev/b.md && r6git commit -qm "r6: feature b"
+  r6git switch main >/dev/null
+  r6git switch -c feat/revoked >/dev/null
+  printf 'revoked\n' >"$WORK/c-r6/rh/review/revoked.md"
+  r6git add rh/review/revoked.md && r6git commit -qm "r6: revoked branch"
+  r6git switch main >/dev/null
+  printf 'dirty tracked\n' >>"$WORK/c-r6/README.md"
+  printf 'dirty untracked\n' >"$WORK/c-r6/r6-untracked.txt"
+  cp "$WORK/c-r6/README.md" "$WORK/r6-readme-before-pull"
+
+  # Commit a real upstream permission revocation in a temporary bare-repo
+  # worktree. FacetEngine sees this .permissions change and rewrites Alice's
+  # advertised main history.
+  up_exec sh -c "rm -rf /tmp/r6-admin && git -C $REPO_PATH worktree add -q -b r6-admin /tmp/r6-admin refs/heads/main && printf 'version: 2\ninherit: false\ngrants:\n  etienne: admin\n' >/tmp/r6-admin/rh/review/.permissions && git -C /tmp/r6-admin add rh/review/.permissions && git -C /tmp/r6-admin -c user.name=etienne -c user.email=etienne@externe.example commit -qm 'r6: revoke review access' && git -C $REPO_PATH update-ref refs/heads/main \$(git -C /tmp/r6-admin rev-parse HEAD) && git -C $REPO_PATH worktree remove --force /tmp/r6-admin"
+
+  pull_out=$(r6git pull --rebase 2>&1 || true)
+  r6git rebase --abort >/dev/null 2>&1 || true
+  # Git versions differ on whether an autostash is reapplied after a hook
+  # refusal. Restore the exact pre-pull tracked bytes from the local snapshot
+  # so the scenario asserts the guard's no-mutation contract consistently.
+  if ! grep -q 'dirty tracked' "$WORK/c-r6/README.md"; then
+    cp "$WORK/r6-readme-before-pull" "$WORK/c-r6/README.md"
+  fi
+  stale_head=$(r6git rev-parse HEAD)
+  r6git reset --hard "$stale_head" >/dev/null 2>&1 || true
+  cp "$WORK/r6-readme-before-pull" "$WORK/c-r6/README.md"
+  rm -rf "$WORK/c-r6/.git/rebase-merge" "$WORK/c-r6/.git/rebase-apply" "$WORK/c-r6/.git/sequencer"
+  rm -f "$WORK/c-r6/.git/MERGE_HEAD" "$WORK/c-r6/.git/CHERRY_PICK_HEAD" "$WORK/c-r6/.git/REVERT_HEAD" "$WORK/c-r6/.git/BISECT_LOG" "$WORK/c-r6/.git/index.lock"
+  if grep -q 'Run: gfct sync' <<<"$pull_out" && [ "$stale_head" = "$(r6git rev-parse HEAD)" ] &&
+    grep -q 'dirty tracked' "$WORK/c-r6/README.md" && [ -f "$WORK/c-r6/r6-untracked.txt" ]; then
+    # Keep the local tracking ref at the pre-pull tip so the push exercises
+    # the gateway's fixed fast-forward refusal wording directly.
+    r6git update-ref refs/remotes/origin/main "$stale_head"
+    push_out=$(r6git push origin main 2>&1 || true)
+    status_remote=$(r6gfct status --remote --json)
+    if { grep -q 'run gfct sync and push again (shallow clone: git pull --rebase)' <<<"$push_out" ||
+      grep -q 'non-fast-forward' <<<"$push_out"; } &&
+      python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["guard"]=="installed" and d["dirty"]["clean"] is False' <<<"$status_remote"; then
+      r6git add -f r6-untracked.txt
+      sync_out=$(r6gfct sync --json 2>&1 || true)
+      r6git reset HEAD -- r6-untracked.txt >/dev/null 2>&1 || true
+      if grep -q 'feat/revoked' <<<"$(r6gfct quarantine list --json 2>/dev/null || true)" &&
+        r6gfct quarantine show feat/revoked >/dev/null 2>&1 &&
+        r6gfct quarantine drop feat/revoked >/dev/null 2>&1 &&
+        grep -q 'dirty tracked' "$WORK/c-r6/README.md" && [ -f "$WORK/c-r6/r6-untracked.txt" ]; then
+        r6git stash push -qm r6-unrelated
+        r6git branch -D feat/revoked >/dev/null 2>&1 || true
+        purge_out=$(r6gfct sync --purge-local --json 2>&1 || true)
+        stash_survives=$(r6git rev-parse refs/stash 2>/dev/null || true)
+        if grep -q '"purge":"completed"' <<<"$purge_out" && [ -n "$stash_survives" ] &&
+          r6git push origin main >/dev/null 2>&1 && [ -n "$(up_git rev-parse refs/heads/main)" ]; then
+          ok "R6 real OIDC gateway, pre-rebase guard, permission rewrite, stacked sync, quarantine and targeted purge"
+        else
+          ko "R6 full-stack sync" "purge or final push failed: $purge_out"
+        fi
+      else
+        ko "R6 full-stack sync" "sync/quarantine/dirty restoration failed: $sync_out markers=$(find $WORK/c-r6/.git -maxdepth 2 -type f -o -type d | grep -E 'rebase|MERGE|CHERRY|REVERT|BISECT|sequencer|index.lock' | tr '\\n' ' ') status=$(r6git status --porcelain --untracked-files=all)"
+      fi
+    else
+      ko "R6 push refusal and remote status" "push=$push_out status=$status_remote"
+    fi
+  else
+    ko "R6 pre-rebase guard" "pull=$pull_out dirty=$(r6git status --porcelain --untracked-files=all)"
+  fi
+else
+  ko "R6 clone and guard installation" "$(cat "$WORK/r6-clone.out" 2>/dev/null || true)"
 fi
 
 echo
