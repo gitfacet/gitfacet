@@ -502,6 +502,8 @@ test("bootstrap route enforces authorization, ownership, enabled status, origin,
   // Origin, confirm, and username input checks on POST.
   assert.equal((await handleBootstrapPost(postReq({ confirm: true }, "https://evil.example"), "repo_1", routeDeps())).status, 403);
   assert.equal((await handleBootstrapPost(postReq({ confirm: true }, null), "repo_1", routeDeps())).status, 403);
+  assert.equal((await handleBootstrapPost(postReq({ confirm: true }), "repo_1", routeDeps({ appOrigin: () => undefined }))).status, 403);
+  assert.equal((await handleBootstrapPost(postReq({ confirm: true }), "repo_1", routeDeps({ appOrigin: () => "" }))).status, 403);
   assert.equal((await handleBootstrapPost(postReq({ confirm: false }), "repo_1", routeDeps())).status, 400);
   assert.equal((await handleBootstrapPost(postReq({ confirm: true, username: "agent-ci" }), "repo_1", routeDeps())).status, 400);
 
