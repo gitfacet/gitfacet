@@ -554,9 +554,10 @@ fn sync_branch(
     };
     let resuming = pending.is_some();
     let mut j = if let Some(mut j) = pending {
-        if j.binding != binding || &j.track != track || j.isolated != isolated {
+        if j.binding != binding || &j.track != track {
             return Err(Stop::Recovery);
         }
+        j.isolated = isolated;
         j.phase = Phase::BeforeFetch;
         j
     } else {
