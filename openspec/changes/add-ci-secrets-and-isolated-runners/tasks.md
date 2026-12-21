@@ -25,16 +25,16 @@
 
 ## 3. Runner provisioning and sealed-box deposits
 
-- [ ] 3.1 Implement domain-separated SHA-256 repository-name derivation (`"secret"` vs `"nosecret"`
+- [x] 3.1 Implement domain-separated SHA-256 repository-name derivation (`"secret"` vs `"nosecret"`
   prefixes), including BYO organization selection and idempotent provisioning.
-- [ ] 3.2 Create only the pinned bootstrapper workflow in empty private runner repositories and
+- [x] 3.2 Create only the pinned bootstrapper workflow in empty private runner repositories and
   verify that names, commits and source content contain no tenant, repository or folder metadata.
-- [ ] 3.3 Add web and `gfct secret set|list|rm` flows for key retrieval, local `crypto_box_seal`
+- [x] 3.3 Add web and `gfct secret set|list|rm` flows for key retrieval, local `crypto_box_seal`
   encryption, ciphertext forwarding and declaration commits by a human folder admin.
-- [ ] 3.4 Add tests proving service accounts, non-admin callers, stale key ids and invalid quotas
+- [x] 3.4 Add tests proving service accounts, non-admin callers, stale key ids and invalid quotas
   cannot list, deposit or remove secrets (with opaque refusals and no GitHub call on hidden or
   missing folders), and that plaintext is absent from logs and database writes.
-- [ ] 3.5 Implement declaration-first revocation and a bounded orphan reconciliation sweep with a
+- [x] 3.5 Implement declaration-first revocation and a bounded orphan reconciliation sweep with a
   documented grace period. Test a revert inside and outside that window.
 
 ## 4. Dispatch, claim and execution
