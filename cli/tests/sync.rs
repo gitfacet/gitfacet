@@ -774,7 +774,7 @@ fn unrelated_ledger_binding_cannot_supply_a_fork_after_reflog_expiry() {
 #[test]
 fn human_summaries_and_quarantine_commands_are_actionable() {
     let f = Fixture::new();
-    let run = |all| {
+    let run = |extra: &[&str]| {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_gfct"));
         cmd.current_dir(&f.client)
             .envs(
@@ -782,26 +782,22 @@ fn human_summaries_and_quarantine_commands_are_actionable() {
                     .get_envs()
                     .filter_map(|(k, v)| v.map(|v| (k, v))),
             )
-            .arg("sync");
-        if all {
-            cmd.arg("--all");
-        }
+            .arg("sync")
+            .args(extra);
         let output = cmd.output().unwrap();
         (
             String::from_utf8(output.stdout).unwrap(),
             String::from_utf8(output.stderr).unwrap(),
         )
     };
-    assert_eq!(run(false).0.trim(), "✓ main — unchanged");
+    assert_eq!(run(&[]).0.trim(), "✓ main — unchanged");
     git(&f.client, &["switch", "-c", "feat/local"]);
-    f.local();
+    // Touch a file that disappears on the rewritten remote tip so default
+    // all-mode sync aligns main and quarantines feat/local with actionable guidance.
+    commit(&f.client, "vanished", "local work on soon-removed file");
     f.rewrite();
-    f.gateway.deny.store(true, SeqCst);
-    let (summary, advice) = run(false);
-    assert!(
-        summary.contains("feat/local") && summary.contains("skipped (parent main"),
-        "summary={summary}"
-    );
+    let (summary, advice) = run(&[]);
+    assert!(summary.contains("✓ main"), "summary={summary}");
     let reference = git(
         &f.client,
         &[
@@ -810,14 +806,21 @@ fn human_summaries_and_quarantine_commands_are_actionable() {
             "refs/gitfacet/quarantine",
         ],
     );
-    if reference.is_empty() {
-        assert!(advice.contains("parent main") || advice.contains("access"));
-        return;
-    }
-    assert!(advice.contains(&format!("git log {}..{reference}", f.old)));
-    assert!(advice.contains(&format!("git branch private-review {reference}")));
-    f.gateway.deny.store(false, SeqCst);
-    let (summary, advice) = run(true);
+    assert!(!reference.is_empty(), "expected quarantine ref");
+    assert!(
+        summary.contains(&format!("! feat/local — quarantined ({reference})")),
+        "summary={summary}"
+    );
+    assert!(
+        advice.contains(&format!("git log {}..{reference}", f.old)),
+        "advice={advice}"
+    );
+    assert!(
+        advice.contains(&format!("git branch private-review {reference}")),
+        "advice={advice}"
+    );
+    // Repeated run in --all alias mode returns the same actionable quarantine guidance.
+    let (summary, advice) = run(&["--all"]);
     assert!(summary.contains("✓ main"));
     assert!(summary.contains(&format!("! feat/local — quarantined ({reference})")));
     assert!(advice.contains(&format!("git branch private-review {reference}")));

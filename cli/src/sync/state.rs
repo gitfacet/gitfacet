@@ -318,8 +318,10 @@ impl Repo {
             &j.new,
         )?;
         if let Some(new) = &j.new {
-            let key = digest(&[&j.track]);
-            write(&self.dir().join(format!("track-anchor-{key}.json")), new)?;
+            if j.track.starts_with("refs/remotes/origin/") {
+                let key = digest(&[&j.track]);
+                write(&self.dir().join(format!("track-anchor-{key}.json")), new)?;
+            }
         }
         Ok(())
     }
@@ -651,12 +653,10 @@ impl Repo {
             return Err(Stop::Purge);
         }
         *purge = "failed";
-        let mut refs = vec!["HEAD".to_owned()];
-        for branch in synchronized {
-            refs.push(format!("refs/heads/{branch}"));
-            let tracking = format!("refs/remotes/origin/{branch}");
-            if oid(root, &tracking).is_ok() {
-                refs.push(tracking);
+        let mut refs = std::collections::BTreeSet::from(["HEAD".to_owned()]);
+        for reference in synchronized {
+            if oid(root, reference).is_ok() {
+                refs.insert(reference.clone());
             }
         }
         let mut expire = vec![

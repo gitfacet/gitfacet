@@ -189,7 +189,7 @@ pub(super) fn print(
             }
         }
         if failure.is_some() {
-            eprintln!("gfct sync --all: {status}");
+            eprintln!("gfct sync: {status}");
             global.guidance("gfct sync");
         }
         if args.purge_local {

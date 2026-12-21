@@ -213,7 +213,7 @@ fn killed_replay_releases_lock_and_resumes_with_original_snapshot() {
         &remote,
         &["config", "uploadpack.hideRefs", "refs/heads/main"],
     );
-    f.run(false, 8, "recovery_required");
+    f.run(false, 6, "access_unavailable");
     assert!(dir.join("journal.json").is_file());
     assert_eq!(
         git(&f.client, &["rev-parse", "refs/gitfacet/sync/tracking"]),

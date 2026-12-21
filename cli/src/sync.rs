@@ -19,7 +19,7 @@ use std::process::{Command, Stdio};
 use crate::store::{origin, Store};
 use branches::{Branch, Target};
 use output::{BranchReport, SyncOutput};
-use state::{update_refs, Journal, Phase, Repo};
+use state::{Journal, Phase, Repo};
 
 #[derive(Args, Debug)]
 pub struct SyncArgs {
@@ -245,11 +245,26 @@ struct AutoStash {
     branch: String,
 }
 
+fn stash_command(root: &Path) -> Command {
+    // `git stash push --include-untracked` relies on Git's internal pathspec
+    // magic to collect and remove untracked files; GIT_LITERAL_PATHSPECS=1
+    // breaks untracked-file stashing silently.
+    let mut cmd = command(root);
+    cmd.env_remove("GIT_LITERAL_PATHSPECS");
+    if git(root, &["config", "--get", "user.name"]).is_err() {
+        cmd.args(["-c", "user.name=gfct"]);
+    }
+    if git(root, &["config", "--get", "user.email"]).is_err() {
+        cmd.args(["-c", "user.email=gfct@local"]);
+    }
+    cmd
+}
+
 fn create_autostash(repo: &Repo, branch: &str) -> SyncResult<AutoStash> {
     let root = &repo.root;
     let before = oid(root, "refs/stash").ok();
     let pre_head = oid(root, &format!("refs/heads/{branch}"))?;
-    if !command(root)
+    if !stash_command(root)
         .args([
             "stash",
             "push",
@@ -265,7 +280,15 @@ fn create_autostash(repo: &Repo, branch: &str) -> SyncResult<AutoStash> {
         return Err(Stop::Dirty);
     }
     let stash = oid(root, "refs/stash").map_err(|_| Stop::Dirty)?;
-    if before.as_deref() == Some(stash.as_str()) || !clean(root).map_err(|_| Stop::Dirty)? {
+    if before.as_deref() == Some(stash.as_str()) {
+        return Err(Stop::Dirty);
+    }
+    if !clean(root).map_err(|_| Stop::Dirty)? {
+        let _ = stash_command(root)
+            .args(["stash", "apply", "--index", &stash])
+            .stdout(Stdio::null())
+            .status();
+        let _ = drop_exact_stash(root, &stash);
         return Err(Stop::Dirty);
     }
     Ok(AutoStash {
@@ -294,7 +317,7 @@ fn drop_exact_stash(root: &Path, stash: &str) -> Result<()> {
     if oid(root, &entry)?.as_str() != stash {
         bail!("stash entry changed");
     }
-    command(root)
+    stash_command(root)
         .args(["stash", "drop", &entry])
         .stdout(Stdio::null())
         .status()?
@@ -303,32 +326,38 @@ fn drop_exact_stash(root: &Path, stash: &str) -> Result<()> {
         .context("stash drop failed")
 }
 
-fn restore_autostash(repo: &Repo, stash: &AutoStash, moved: bool) -> bool {
+fn restore_autostash(repo: &Repo, stash: &AutoStash) -> bool {
     let root = &repo.root;
     let post_head = oid(root, &format!("refs/heads/{}", stash.branch)).ok();
     let Some(post_head) = post_head else {
         return false;
     };
-    let moved = moved && post_head != stash.pre_head;
+    let moved = post_head != stash.pre_head;
     if !moved {
-        let applied = command(root)
+        let applied = stash_command(root)
             .args(["stash", "apply", "--index", &stash.oid])
+            .stdout(Stdio::null())
             .status()
             .map(|s| s.success() && clean_unmerged(root).unwrap_or(false))
             .unwrap_or(false);
-        if applied && clean(root).unwrap_or(false) && drop_exact_stash(root, &stash.oid).is_ok() {
+        if applied && drop_exact_stash(root, &stash.oid).is_ok() {
             return true;
         }
-        let _ = command(root)
+        let _ = stash_command(root)
             .args(["reset", "--hard", &stash.pre_head])
+            .stdout(Stdio::null())
             .status();
-        let _ = command(root).args(["clean", "-fd"]).status();
+        let _ = stash_command(root)
+            .args(["clean", "-fd"])
+            .stdout(Stdio::null())
+            .status();
         return false;
     }
     let dry = detached(repo, &post_head).ok();
     let Some(tmp) = dry else { return false };
-    let indexed = command(&tmp)
+    let indexed = stash_command(&tmp)
         .args(["stash", "apply", "--index", &stash.oid])
+        .stdout(Stdio::null())
         .status()
         .map(|s| s.success() && clean_unmerged(&tmp).unwrap_or(false))
         .unwrap_or(false);
@@ -336,35 +365,47 @@ fn restore_autostash(repo: &Repo, stash: &AutoStash, moved: bool) -> bool {
     let dry_ok = if indexed {
         true
     } else {
-        let _ = command(&tmp).args(["reset", "--hard", &post_head]).status();
-        let _ = command(&tmp).args(["clean", "-fd"]).status();
-        command(&tmp)
+        let _ = stash_command(&tmp)
+            .args(["reset", "--hard", &post_head])
+            .stdout(Stdio::null())
+            .status();
+        let _ = stash_command(&tmp)
+            .args(["clean", "-fd"])
+            .stdout(Stdio::null())
+            .status();
+        stash_command(&tmp)
             .args(["stash", "apply", &stash.oid])
+            .stdout(Stdio::null())
             .status()
             .map(|s| s.success() && clean_unmerged(&tmp).unwrap_or(false))
             .unwrap_or(false)
     };
     let _ = repo.remove_worktree();
     if !dry_ok {
-        let _ = command(root).args(["reset", "--hard", &post_head]).status();
-        let _ = command(root).args(["clean", "-fd"]).status();
         return false;
     }
-    let mut apply = command(root);
+    let mut apply = stash_command(root);
     apply.args(["stash", "apply"]);
     if use_index {
         apply.arg("--index");
     }
     let applied = apply
         .arg(&stash.oid)
+        .stdout(Stdio::null())
         .status()
         .map(|s| s.success() && clean_unmerged(root).unwrap_or(false))
         .unwrap_or(false);
-    if applied && clean(root).unwrap_or(false) && drop_exact_stash(root, &stash.oid).is_ok() {
+    if applied && drop_exact_stash(root, &stash.oid).is_ok() {
         return true;
     }
-    let _ = command(root).args(["reset", "--hard", &post_head]).status();
-    let _ = command(root).args(["clean", "-fd"]).status();
+    let _ = stash_command(root)
+        .args(["reset", "--hard", &post_head])
+        .stdout(Stdio::null())
+        .status();
+    let _ = stash_command(root)
+        .args(["clean", "-fd"])
+        .stdout(Stdio::null())
+        .status();
     false
 }
 
@@ -645,7 +686,7 @@ fn branch_order(
         let child_tip = pre_tips.get(&child.name).ok_or(Stop::Base)?;
         let mut candidates = Vec::new();
         for parent in branches {
-            if parent.name == child.name {
+            if parent.name == child.name || parent.target.is_err() {
                 continue;
             }
             let Some(parent_tip) = pre_tips.get(&parent.name) else {
@@ -710,216 +751,186 @@ fn branch_order(
     Ok((ordered, parents))
 }
 
+struct ParentContext<'a> {
+    name: &'a str,
+    old_tip: &'a str,
+    report: &'a BranchReport,
+    remote_tip: Option<&'a str>,
+}
+
 fn local_child_sync(
     repo: &Repo,
     branch: &Branch,
-    parent: &str,
-    pre_tips: &BTreeMap<String, String>,
-    parent_report: &BranchReport,
+    isolated: bool,
+    b_old: &str,
+    parent: &ParentContext<'_>,
     out: &mut SyncOutput,
-) -> SyncResult<()> {
-    if parent_report.outcome.exit != 0 {
+) -> SyncResult<Option<String>> {
+    if parent.report.outcome.exit != 0 {
         return Err(Stop::Parent);
     }
     let root = &repo.root;
-    let b_old = pre_tips.get(&branch.name).ok_or(Stop::Base)?.clone();
-    let p_old = pre_tips.get(parent).ok_or(Stop::Base)?.clone();
-    let p_new = oid(root, &format!("refs/heads/{parent}"))?;
-    let p_remote_tip = parent_report
-        .outcome
-        .new_remote
-        .as_deref()
-        .unwrap_or(&p_new);
-    if let Some(path) = branches::linked_worktrees(&repo.root)?.get(&branch.reference()) {
-        if fs::canonicalize(path).ok() != fs::canonicalize(root).ok() {
-            return Err(Stop::Worktree);
-        }
+    let reference = branch.reference();
+    if isolated {
+        branches::ensure_free(root, &reference)?;
+    } else if git(root, &["symbolic-ref", "--no-recurse", "HEAD"])? != reference {
+        return Err(Stop::Retry);
     }
-    let install = |candidate: &str| -> SyncResult<()> {
-        let checked_out = git(root, &["symbolic-ref", "--no-recurse", "HEAD"])
-            .ok()
-            .as_deref()
-            == Some(branch.reference().as_str());
-        if checked_out {
-            if !clean(root).map_err(|_| Stop::Dirty)?
-                || git(root, &["read-tree", "-m", "-u", &b_old, candidate]).is_err()
-            {
-                return Err(Stop::Dirty);
-            }
-            if !clean(root).map_err(|_| Stop::Dirty)? {
-                git(root, &["reset", "--hard", candidate]).map_err(|_| Stop::Dirty)?;
-            }
-            if oid(root, &branch.reference()).ok().as_deref() == Some(candidate) {
-                return Ok(());
-            }
-        }
-        update_refs(
-            root,
-            &format!("update {} {candidate} {b_old}\n", branch.reference()),
-        )
-        .map_err(|_| Stop::Retry)
+    if git_test(root, &["symbolic-ref", "-q", &reference])? {
+        return Err(Stop::Unsupported);
+    }
+    let b_old = b_old.to_owned();
+    let p_old = parent.old_tip.to_owned();
+    let p_new = oid(root, &format!("refs/heads/{}", parent.name))?;
+    let p_remote_tip = parent
+        .remote_tip
+        .or(parent.report.outcome.new_remote.as_deref())
+        .ok_or(Stop::Base)?;
+    let target = branch.target.as_ref().map_err(|stop| *stop)?;
+    let host =
+        Binding::load(root, &Store::load().map_err(|_| Stop::Access)?).map_err(|_| Stop::Access)?;
+    let identity = serde_json::to_string(&host).map_err(|_| Stop::Local)?;
+    let common = repo.common.to_string_lossy();
+    let parent_ref = format!("refs/heads/{}", parent.name);
+    let lineage = state::digest(&[&common, &target.track, &identity]);
+    let binding = state::digest(&["local", &reference, &lineage]);
+    let mut j = Journal {
+        version: 1,
+        phase: Phase::Replay,
+        binding,
+        branch: reference,
+        isolated,
+        track: parent_ref,
+        head: b_old.clone(),
+        tracking: p_old.clone(),
+        reflog: Vec::new(),
+        old: Some(p_old.clone()),
+        new: Some(p_new.clone()),
+        candidate: None,
     };
+    if repo.paused(&j, out)? {
+        return Err(Stop::Quarantined);
+    }
     out.old_remote = Some(p_old.clone());
     out.new_remote = Some(p_new.clone());
-    out.transition = parent_report.outcome.transition;
-    out.status = if p_old == p_new {
-        if b_old == p_new {
-            "unchanged"
-        } else {
-            "ahead"
-        }
-    } else if b_old == p_old {
-        if ancestor(root, &p_old, &p_new)? {
+    out.transition = parent.report.outcome.transition;
+    if p_old == p_new {
+        out.status = if b_old == p_new { "unchanged" } else { "ahead" };
+        return Ok(Some(p_remote_tip.to_owned()));
+    }
+    if b_old == p_old {
+        let status = if ancestor(root, &p_old, &p_new)? {
             "fast_forwarded"
         } else {
             "realigned"
+        };
+        repo.save(&j)?;
+        let res = repo.install(&mut j, &p_new);
+        if j.phase == Phase::FilesInstalled {
+            return Err(Stop::Recovery);
         }
-    } else {
-        "rebased"
-    };
-    if p_old == p_new || b_old == p_old {
-        if b_old == p_old && b_old != p_new {
-            install(&p_new)?;
+        if !matches!(res, Err(Stop::Recovery)) && j.phase != Phase::Published {
+            let _ = repo.finish(&j);
         }
-        return Ok(());
+        res?;
+        out.status = status;
+        return Ok(Some(p_remote_tip.to_owned()));
     }
     let originals = commits(root, &p_old, &b_old).map_err(|_| Stop::Base)?;
-    let tmp = detached(repo, &b_old)?;
-    for commit in &originals {
+    let pause = |pos, reason, out: &mut SyncOutput| -> SyncResult<Option<String>> {
+        out.quarantine_ref = Some(repo.quarantine(&j, &originals, pos, reason)?);
+        Err(Stop::Quarantined)
+    };
+    for (pos, commit) in originals.iter().enumerate() {
         if single_parent(root, commit).is_err() {
-            let _ = repo.remove_worktree();
-            let j = local_child_journal(branch, &b_old, &p_old, &p_new, p_remote_tip);
-            out.quarantine_ref =
-                Some(repo.quarantine(&j, &originals, 0, "unsupported_local_history")?);
-            return Err(Stop::Quarantined);
+            return pause(pos, "unsupported_local_history", out);
         }
     }
     let mut changes = Vec::new();
     for (pos, commit) in originals.iter().enumerate() {
-        let diff = match changed_paths(root, commit) {
-            Ok(diff) => diff,
-            Err(_) => {
-                let _ = repo.remove_worktree();
-                return Err(Stop::Quarantined);
-            }
+        let Ok(diff) = changed_paths(root, commit) else {
+            return pause(pos, "unsupported_change", out);
         };
         if diff.operations.iter().any(|op| op.ends_with(" A")) {
-            let _ = repo.remove_worktree();
-            let j = local_child_journal(branch, &b_old, &p_old, &p_new, p_remote_tip);
-            out.quarantine_ref = Some(repo.quarantine(&j, &originals, pos, "new_path")?);
-            return Err(Stop::Quarantined);
+            return pause(pos, "new_path", out);
         }
         for path in &diff.paths {
-            if !visible(root, p_remote_tip, path).map_err(|_| {
-                let _ = repo.remove_worktree();
-                Stop::Base
-            })? {
-                let _ = repo.remove_worktree();
-                let j = local_child_journal(branch, &b_old, &p_old, &p_new, p_remote_tip);
-                out.quarantine_ref =
-                    Some(repo.quarantine(&j, &originals, pos, "unavailable_path")?);
-                return Err(Stop::Quarantined);
-            }
-        }
-        match replay_check(
-            root,
-            &Binding::load(root, &Store::load().map_err(|_| Stop::Access)?)
-                .map_err(|_| Stop::Access)?,
-            p_remote_tip,
-            &diff.paths,
-        ) {
-            ReplayCheckOutcome::Eligible => {}
-            ReplayCheckOutcome::Denied => {
-                let _ = repo.remove_worktree();
-                let j = local_child_journal(branch, &b_old, &p_old, &p_new, p_remote_tip);
-                out.quarantine_ref =
-                    Some(repo.quarantine(&j, &originals, pos, "replay_not_eligible")?);
-                return Err(Stop::Quarantined);
-            }
-            ReplayCheckOutcome::AccessUnavailable => {
-                let _ = repo.remove_worktree();
-                return Err(Stop::Access);
-            }
-            ReplayCheckOutcome::Unsupported => {
-                let _ = repo.remove_worktree();
-                return Err(Stop::Unsupported);
-            }
-            ReplayCheckOutcome::StaleTip | ReplayCheckOutcome::Unavailable => {
-                let _ = repo.remove_worktree();
-                return Err(Stop::Retry);
+            if !visible(root, p_remote_tip, path).map_err(|_| Stop::Base)? {
+                return pause(pos, "unavailable_path", out);
             }
         }
         changes.push(diff);
     }
-    let rebased = git(
-        &tmp,
-        &[
-            "rebase",
-            "--merge",
-            "--no-fork-point",
-            "--no-autostash",
-            "--onto",
-            &p_new,
-            &p_old,
-        ],
-    )
-    .is_ok();
-    let candidate = if rebased {
-        verified_candidate(&tmp, &p_new, &originals, &changes).ok()
-    } else {
-        None
-    };
-    let _ = repo.remove_worktree();
-    let Some(candidate) = candidate else {
-        let j = local_child_journal(branch, &b_old, &p_old, &p_new, p_remote_tip);
-        out.quarantine_ref = Some(repo.quarantine(&j, &originals, 0, "replay_conflict")?);
-        return Err(Stop::Quarantined);
-    };
-    let tx = format!("update {} {candidate} {b_old}\n", branch.reference());
-    let checked_out = git(root, &["symbolic-ref", "--no-recurse", "HEAD"])
-        .ok()
-        .as_deref()
-        == Some(branch.reference().as_str());
-    if checked_out {
-        if !clean(root).map_err(|_| Stop::Dirty)?
-            || git(root, &["read-tree", "-m", "-u", &b_old, &candidate]).is_err()
+    let check =
+        |journal: &Journal, pos: usize, paths: &[String], out: &mut SyncOutput| -> SyncResult<()> {
+            match replay_check(root, &host, p_remote_tip, paths) {
+                ReplayCheckOutcome::Eligible => Ok(()),
+                ReplayCheckOutcome::Denied if !paths.is_empty() => {
+                    out.quarantine_ref =
+                        Some(repo.quarantine(journal, &originals, pos, "replay_not_eligible")?);
+                    Err(Stop::Quarantined)
+                }
+                ReplayCheckOutcome::AccessUnavailable | ReplayCheckOutcome::Denied => {
+                    Err(Stop::Access)
+                }
+                ReplayCheckOutcome::Unsupported => Err(Stop::Unsupported),
+                ReplayCheckOutcome::StaleTip | ReplayCheckOutcome::Unavailable => Err(Stop::Retry),
+            }
+        };
+    repo.save(&j)?;
+    let result = (|| -> SyncResult<()> {
+        let tmp = detached(repo, &b_old)?;
+        for (pos, diff) in changes.iter().enumerate() {
+            check(&j, pos, &diff.paths, out)?;
+        }
+        if git(
+            &tmp,
+            &[
+                "rebase",
+                "--merge",
+                "--no-fork-point",
+                "--no-autostash",
+                "--no-update-refs",
+                "--no-autosquash",
+                "--reapply-cherry-picks",
+                "--keep-empty",
+                "--empty=keep",
+                "-Xno-renames",
+                "--onto",
+                &p_new,
+                &p_old,
+            ],
+        )
+        .is_err()
         {
-            return Err(Stop::Dirty);
+            let blocked = oid(&tmp, "REBASE_HEAD")
+                .ok()
+                .and_then(|oid| originals.iter().position(|c| *c == oid))
+                .unwrap_or(0);
+            out.quarantine_ref =
+                Some(repo.quarantine(&j, &originals, blocked, "replay_conflict")?);
+            return Err(Stop::Quarantined);
         }
-        if !clean(root).map_err(|_| Stop::Dirty)? {
-            git(root, &["reset", "--hard", &candidate]).map_err(|_| Stop::Dirty)?;
+        let Ok(candidate) = verified_candidate(&tmp, &p_new, &originals, &changes) else {
+            out.quarantine_ref = Some(repo.quarantine(&j, &originals, 0, "unverified_replay")?);
+            return Err(Stop::Quarantined);
+        };
+        for (pos, diff) in changes.iter().enumerate() {
+            check(&j, pos, &diff.paths, out)?;
         }
-        if oid(root, &branch.reference()).ok().as_deref() == Some(candidate.as_str()) {
-            out.replayed = originals.len() as u32;
-            return Ok(());
-        }
+        repo.install(&mut j, &candidate)?;
+        out.status = "rebased";
+        out.replayed = originals.len() as u32;
+        Ok(())
+    })();
+    if j.phase == Phase::FilesInstalled {
+        return Err(Stop::Recovery);
     }
-    update_refs(root, &tx).map_err(|_| Stop::Retry)?;
-    out.replayed = originals.len() as u32;
-    Ok(())
-}
-
-fn local_child_journal(
-    branch: &Branch,
-    head: &str,
-    old: &str,
-    new: &str,
-    tracking: &str,
-) -> Journal {
-    Journal {
-        version: 1,
-        phase: Phase::Replay,
-        binding: state::digest(&["local-child", &branch.reference()]),
-        branch: branch.reference(),
-        isolated: true,
-        track: format!("refs/remotes/origin/{}", branch.name),
-        head: head.to_owned(),
-        tracking: tracking.to_owned(),
-        reflog: Vec::new(),
-        old: Some(old.to_owned()),
-        new: Some(new.to_owned()),
-        candidate: None,
+    if !matches!(result, Err(Stop::Recovery)) && j.phase != Phase::Published {
+        let _ = repo.finish(&j);
     }
+    result?;
+    Ok(Some(p_remote_tip.to_owned()))
 }
 
 fn sync(
@@ -939,6 +950,17 @@ fn sync(
         *current = name.to_owned();
     }
     let mut pending = repo.recover().map_err(|_| Stop::Recovery)?;
+    // A stacked local-child journal does not own remote fetch reflog evidence:
+    // once `recover()` has confirmed the branch is untouched and cleaned up any
+    // detached replay worktree, release the journal and let normal topological
+    // synchronization recompute the branch cleanly.
+    if let Some(j) = pending.take() {
+        if j.track.starts_with("refs/heads/") {
+            repo.finish(&j).map_err(|_| Stop::Recovery)?;
+        } else {
+            pending = Some(j);
+        }
+    }
     if let Some(marker) = active_operation(&repo) {
         if !args.json {
             print_operation_guidance(marker);
@@ -965,21 +987,9 @@ fn sync(
     if pending.is_some() && !clean(root)? {
         return Err(Stop::Dirty);
     }
-    let dirty = !clean(root)?;
-    let stash = if dirty {
-        if args.no_autostash || pending.is_some() {
-            return Err(Stop::Dirty);
-        }
-        let stash = create_autostash(&repo, name.ok_or(Stop::Unsupported)?)?;
-        if !args.json {
-            eprintln!("Stashed local changes (auto-stash)...");
-        }
-        Some(stash)
-    } else {
-        None
-    };
+    let current_name = name.ok_or(Stop::Unsupported)?;
     let all = !args.current;
-    let discovered = branches::discover(root, name.ok_or(Stop::Unsupported)?, all)?;
+    let discovered = branches::discover(root, current_name, all)?;
     let mut pre_tips = BTreeMap::new();
     for branch in &discovered {
         pre_tips.insert(branch.name.clone(), oid(root, &branch.reference())?);
@@ -998,94 +1008,147 @@ fn sync(
         0
     };
     let linked = branches::linked_worktrees(root)?;
+    let dirty = !clean(root)?;
+    let stash = if dirty {
+        if args.no_autostash || pending.is_some() {
+            return Err(Stop::Dirty);
+        }
+        let stash = create_autostash(&repo, current_name)?;
+        if !args.json {
+            eprintln!("Stashed local changes (auto-stash)...");
+        }
+        Some(stash)
+    } else {
+        None
+    };
     let mut sync_failure = None;
-    let mut outcomes = BTreeMap::<String, usize>::new();
-    for branch in branches {
-        let mut report = branch.report();
-        let parent = parents.get(&branch.name).cloned();
-        let mut linked_repo = None;
-        let (linked_path, isolated) = if branch.name == *current {
-            (None, false)
-        } else if let Some(path) = linked.get(&branch.reference()) {
-            let eligible = path.is_dir()
-                && Repo::open_at(path).ok().is_some_and(|linked_repo| {
-                    linked_repo.common == repo.common
-                        && active_operation(&linked_repo).is_none()
-                        && git(path, &["symbolic-ref", "--no-recurse", "HEAD"])
-                            .ok()
-                            .as_deref()
-                            == Some(branch.reference().as_str())
-                        && clean(path).unwrap_or(false)
-                        && Store::load().ok().is_some_and(|store| {
-                            Binding::load(path, &store)
+    let mut synced_refs = Vec::<String>::new();
+    let loop_result = (|| -> SyncResult<()> {
+        let mut outcomes = BTreeMap::<String, usize>::new();
+        let mut remote_tips = BTreeMap::<String, String>::new();
+        for branch in branches {
+            let mut report = branch.report();
+            let parent = parents.get(&branch.name).cloned();
+            let mut linked_repo = None;
+            let (linked_path, isolated) = if branch.name == *current {
+                (None, false)
+            } else if let Some(path) = linked.get(&branch.reference()) {
+                let candidate_repo = if path.is_dir() {
+                    Repo::open_at(path).ok().filter(|lr| {
+                        lr.common == repo.common
+                            && active_operation(lr).is_none()
+                            && git(path, &["symbolic-ref", "--no-recurse", "HEAD"])
                                 .ok()
-                                .zip(Binding::load(root, &store).ok())
-                                .is_some_and(|(linked, host)| linked == host)
-                        })
-                });
-            if !eligible {
-                report.worktree = Some(path.clone());
-                report.outcome.fail(Stop::Worktree);
-                outcomes.insert(branch.name.clone(), reports.len());
-                reports.push(report);
-                continue;
-            }
-            linked_repo = Some(Repo::open_at(path).map_err(|_| Stop::Worktree)?);
-            (Some(path.clone()), false)
-        } else {
-            (None, true)
-        };
-        let target_repo = linked_repo.as_ref().unwrap_or(&repo);
-        let result = if let Some(parent) = parent {
-            if let Some(parent_index) = outcomes.get(&parent) {
-                let parent_report = &reports[*parent_index];
-                report.base = parent.clone();
-                local_child_sync(
+                                .as_deref()
+                                == Some(branch.reference().as_str())
+                            && clean(path).unwrap_or(false)
+                            && Store::load().ok().is_some_and(|store| {
+                                Binding::load(path, &store)
+                                    .ok()
+                                    .zip(Binding::load(root, &store).ok())
+                                    .is_some_and(|(linked, host)| linked == host)
+                            })
+                    })
+                } else {
+                    None
+                };
+                let Some(lr) = candidate_repo else {
+                    report.worktree = Some(path.clone());
+                    report.outcome.fail(Stop::Worktree);
+                    outcomes.insert(branch.name.clone(), reports.len());
+                    reports.push(report);
+                    continue;
+                };
+                linked_repo = Some(lr);
+                (Some(path.clone()), false)
+            } else {
+                (None, true)
+            };
+            let target_repo = linked_repo.as_ref().unwrap_or(&repo);
+            let resuming_this = pending
+                .as_ref()
+                .is_some_and(|j| j.branch == branch.reference());
+            let result = if let (Some(parent), false) = (parent, resuming_this) {
+                if let Some(parent_index) = outcomes.get(&parent) {
+                    let parent_report = &reports[*parent_index];
+                    report.base = parent.clone();
+                    let parent_ctx = ParentContext {
+                        name: &parent,
+                        old_tip: pre_tips.get(&parent).ok_or(Stop::Base)?,
+                        report: parent_report,
+                        remote_tip: remote_tips.get(&parent).map(String::as_str),
+                    };
+                    let b_old = pre_tips.get(&branch.name).ok_or(Stop::Base)?;
+                    match local_child_sync(
+                        target_repo,
+                        &branch,
+                        isolated,
+                        b_old,
+                        &parent_ctx,
+                        &mut report.outcome,
+                    ) {
+                        Ok(Some(tip)) => {
+                            remote_tips.insert(branch.name.clone(), tip);
+                            Ok(())
+                        }
+                        Ok(None) => Ok(()),
+                        Err(stop) => Err(stop),
+                    }
+                } else {
+                    Err(Stop::Parent)
+                }
+            } else {
+                let res = sync_branch(
                     target_repo,
                     &branch,
-                    &parent,
-                    &pre_tips,
-                    parent_report,
+                    isolated,
+                    pending.take(),
                     &mut report.outcome,
-                )
+                );
+                if res.is_ok() {
+                    if let Some(tip) = report.outcome.new_remote.clone() {
+                        remote_tips.insert(branch.name.clone(), tip);
+                    }
+                }
+                res
+            };
+            if let Err(stop) = result {
+                report.outcome.fail(stop);
+                if linked_path.is_some() && stop == Stop::Dirty {
+                    report.worktree = linked_path.clone();
+                    report.outcome.fail(Stop::Worktree);
+                }
             } else {
-                Err(Stop::Parent)
+                synced_refs.push(branch.reference());
+                if let Ok(target) = &branch.target {
+                    synced_refs.push(target.track.clone());
+                }
             }
-        } else {
-            sync_branch(
-                target_repo,
-                &branch,
-                isolated,
-                pending.take(),
-                &mut report.outcome,
-            )
-        };
-        if let Err(stop) = result {
-            report.outcome.fail(stop);
-            if linked_path.is_some() && stop == Stop::Dirty {
-                report.outcome.fail(Stop::Worktree);
+            outcomes.insert(branch.name.clone(), reports.len());
+            reports.push(report);
+            // Never start the next branch or purge over an unresolved journal.
+            // Preserve the branch's own error (e.g. access_unavailable/retry_later)
+            // when a resumed fetch intentionally retained its pre-fetch snapshot.
+            if repo.journal().try_exists()? {
+                if result.is_ok() {
+                    sync_failure = Some(Stop::Recovery);
+                }
+                break;
             }
         }
-        outcomes.insert(branch.name.clone(), reports.len());
-        reports.push(report);
-        // Never start the next branch or purge over an unresolved journal.
-        if repo.journal().try_exists()? {
-            sync_failure = Some(Stop::Recovery);
-            break;
-        }
+        Ok(())
+    })();
+    if let Err(stop) = loop_result {
+        sync_failure.get_or_insert(stop);
     }
     // Keep the public ordering stable even when resuming an interrupted branch.
     if !reports.is_empty() && resumed < reports.len() {
         reports[..=resumed].rotate_left(1);
     }
+    let mut stash_present = false;
     if let Some(stash) = stash {
-        let moved = reports
-            .iter()
-            .find(|report| report.branch == *current)
-            .is_some_and(|report| {
-                report.outcome.exit == 0 && report.outcome.transition != Some("unchanged")
-            });
-        if !restore_autostash(&repo, &stash, moved) {
+        stash_present = true;
+        if !restore_autostash(&repo, &stash) {
             if let Some(report) = reports.iter_mut().find(|report| report.branch == *current) {
                 report.outcome.fail(Stop::Dirty);
                 report.outcome.action = "apply_stash";
@@ -1097,19 +1160,20 @@ fn sync(
             } else {
                 sync_failure = Some(Stop::Dirty);
             }
-        } else if !args.json && moved {
-            println!("✓ Restored local changes");
+        } else if !args.json {
+            eprintln!("✓ Restored local changes");
         }
     }
     if let Some(failure) = sync_failure {
         return Err(failure);
     }
-    if args.purge_local && reports.iter().all(|report| report.outcome.exit == 0) {
-        let refs = reports
-            .iter()
-            .map(|report| report.branch.clone())
-            .collect::<Vec<_>>();
-        repo.purge(purge, &refs)?;
+    if args.purge_local {
+        if stash_present {
+            return Err(Stop::Purge);
+        }
+        if reports.iter().all(|report| report.outcome.exit == 0) {
+            repo.purge(purge, &synced_refs)?;
+        }
     }
     Ok(())
 }
