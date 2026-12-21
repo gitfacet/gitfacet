@@ -1013,6 +1013,75 @@ impl TenantResolver for ControlPlaneResolver {
             .await
     }
 
+    async fn record_branch_pushers(
+        &self,
+        tenant: &TenantContext,
+        identity: &AuthenticatedIdentity,
+        commits: &[String],
+        person: &str,
+    ) -> Result<Vec<String>, TenantError> {
+        let mut inserted = Vec::new();
+        for batch in commits.chunks(500) {
+            let body = serde_json::to_vec(&serde_json::json!({"repo_id": tenant.repo, "commits": batch, "pusher_identity": person, "pusher_sub": identity.external_subject, "pusher_iss": identity.issuer})).map_err(|_| TenantError::Unavailable("control plane unavailable".into()))?;
+            let response = self
+                .forward_control("/api/internal/ci/branch-pushers", tenant, identity, &body)
+                .await;
+            let (status, bytes) = match response {
+                Ok(pair) if (200..300).contains(&pair.0) => pair,
+                Ok(_) | Err(_) => {
+                    if !inserted.is_empty() {
+                        let _ = self
+                            .rollback_branch_pushers(tenant, identity, &inserted, person)
+                            .await;
+                    }
+                    return Err(TenantError::Unavailable("control plane unavailable".into()));
+                }
+            };
+            let _ = status;
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                if let Some(values) = value.get("inserted").and_then(|v| v.as_array()) {
+                    inserted.extend(values.iter().filter_map(|v| v.as_str().map(str::to_owned)));
+                }
+            }
+        }
+        Ok(inserted)
+    }
+
+    async fn rollback_branch_pushers(
+        &self,
+        tenant: &TenantContext,
+        identity: &AuthenticatedIdentity,
+        commits: &[String],
+        person: &str,
+    ) -> Result<(), TenantError> {
+        for batch in commits.chunks(500) {
+            let body = serde_json::to_vec(&serde_json::json!({"repo_id": tenant.repo, "commits": batch, "pusher_identity": person, "pusher_sub": identity.external_subject, "pusher_iss": identity.issuer, "action": "rollback"})).map_err(|_| TenantError::Unavailable("control plane unavailable".into()))?;
+            let (status, _) = self
+                .forward_control("/api/internal/ci/branch-pushers", tenant, identity, &body)
+                .await?;
+            if !(200..300).contains(&status) {
+                return Err(TenantError::Unavailable("control plane unavailable".into()));
+            }
+        }
+        Ok(())
+    }
+
+    async fn notify_ci_push(
+        &self,
+        tenant: &TenantContext,
+        identity: &AuthenticatedIdentity,
+        body: &[u8],
+    ) -> Result<(), TenantError> {
+        let (status, _) = self
+            .forward_control("/api/internal/ci/dispatch", tenant, identity, body)
+            .await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(TenantError::Unavailable("control plane unavailable".into()))
+        }
+    }
+
     fn name(&self) -> &'static str {
         "saas"
     }
