@@ -32,6 +32,7 @@ export async function GET(req: Request, ctx: Ctx) {
 const putSchema = z.strictObject({ folder: folderSchema, name: z.string(), key_id: z.string().min(1), encrypted_value: z.string().min(1) });
 export async function PUT(req: Request, ctx: Ctx) {
   if (req.headers.has("origin") && !checkOrigin(req.headers.get("origin"), process.env.APP_URL)) return fail(403, "bad_origin", "Request refused (unexpected origin).");
+  if ((req.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase() !== "application/json") return fail(400, "invalid_request", "Invalid secret request");
   const { repoId } = await ctx.params;
   const body = await req.json().catch(() => null);
   const parsed = putSchema.safeParse(body);
@@ -58,6 +59,7 @@ export async function PUT(req: Request, ctx: Ctx) {
 const deleteSchema = z.strictObject({ folder: folderSchema, name: z.string() });
 export async function DELETE(req: Request, ctx: Ctx) {
   if (req.headers.has("origin") && !checkOrigin(req.headers.get("origin"), process.env.APP_URL)) return fail(403, "bad_origin", "Request refused (unexpected origin).");
+  if ((req.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase() !== "application/json") return fail(400, "invalid_request", "Invalid secret request");
   const { repoId } = await ctx.params;
   const parsed = deleteSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return fail(400, "invalid_request", "Invalid secret request");
