@@ -72,7 +72,14 @@ pub fn workflow_variant_dir(path: &str) -> Option<String> {
     }
     let ci = parts.pop()?;
     let facet = parts.pop()?;
-    if !ci.nfc().eq("ci.yaml".nfc()) || !facet.nfc().eq(".gitfacet".nfc()) {
+    let fold = |value: &str| {
+        value
+            .nfc()
+            .flat_map(char::to_lowercase)
+            .nfc()
+            .collect::<String>()
+    };
+    if fold(ci) != "ci.yaml" || fold(facet) != ".gitfacet" {
         return None;
     }
     let dir = parts.join("/");
@@ -85,6 +92,10 @@ pub fn workflow_variant_dir(path: &str) -> Option<String> {
         return None;
     }
     Some(dir)
+}
+
+pub fn is_workflow_variant(path: &str) -> bool {
+    workflow_dir_or_root(path).is_none() && workflow_variant_dir(path).is_some()
 }
 
 /// Parse a strict workflow. `workflow_dir` is empty for a root workflow.
@@ -242,7 +253,7 @@ pub fn parse_workflow(
 
 /// Extract `secrets_from` folder names without validating the rest of the workflow. This is used
 /// for P-14 authorization ordering, so an unauthorized caller receives no format or existence leak.
-pub fn workflow_secret_jobs(text: &str) -> BTreeMap<String, String> {
+fn workflow_jobs_raw(text: &str) -> BTreeMap<String, (Option<String>, String)> {
     let Ok(Value::Mapping(root)) = yaml_serde::from_str::<Value>(text) else {
         return BTreeMap::new();
     };
@@ -259,13 +270,41 @@ pub fn workflow_secret_jobs(text: &str) -> BTreeMap<String, String> {
             let Value::Mapping(fields) = value else {
                 return None;
             };
-            let dir = fields
+            let secret = fields
                 .iter()
                 .find(|(k, _)| k.as_str() == Some("secrets_from"))
-                .and_then(|(_, v)| v.as_str())?
-                .to_string();
-            Some((id, dir))
+                .and_then(|(_, v)| v.as_str())
+                .map(str::to_string);
+            let canonical = yaml_serde::to_string(value).ok()?;
+            Some((id, (secret, canonical)))
         })
+        .collect()
+}
+
+/// Returns secret-folder references for jobs whose full raw job definition changed.
+pub fn workflow_changed_secret_dirs(old: Option<&str>, new: Option<&str>) -> Vec<String> {
+    let old = old.map(workflow_jobs_raw).unwrap_or_default();
+    let new = new.map(workflow_jobs_raw).unwrap_or_default();
+    let ids: BTreeSet<String> = old.keys().chain(new.keys()).cloned().collect();
+    ids.into_iter()
+        .filter(|id| old.get(id) != new.get(id))
+        .flat_map(|id| {
+            [
+                old.get(&id).and_then(|j| j.0.as_ref()),
+                new.get(&id).and_then(|j| j.0.as_ref()),
+            ]
+        })
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+pub fn workflow_secret_jobs(text: &str) -> BTreeMap<String, String> {
+    workflow_jobs_raw(text)
+        .into_iter()
+        .filter_map(|(id, (secret, _))| secret.map(|s| (id, s)))
         .collect()
 }
 
@@ -527,6 +566,21 @@ mod tests {
             "version: 1\njobs: {build: {on: push:main, as: alice, run: [echo]}}\n",
             "version: 1\njobs: {build: {on: push:main, as: agent-deploy, run: [echo], timeout_minutes: 61}}\n",
         ] { assert!(parse_workflow("app/.gitfacet/ci.yaml", text, "app", &a).is_err(), "{text}"); }
+    }
+
+    #[test]
+    fn workflow_variants_fold_case_and_job_changes_include_secret_sources() {
+        assert_eq!(
+            workflow_variant_dir("app/.Gitfacet/CI.YAML").as_deref(),
+            Some("app")
+        );
+        assert!(is_workflow_variant("app/.gitfacet/CI.YAML"));
+        let old = "version: 1\njobs:\n  deploy:\n    on: push:main\n    as: agent-deploy\n    secrets_from: app/prod\n    run: [echo old]\n";
+        let new = old.replace("echo old", "echo new");
+        assert_eq!(
+            workflow_changed_secret_dirs(Some(old), Some(&new)),
+            vec!["app/prod"]
+        );
     }
 
     #[test]

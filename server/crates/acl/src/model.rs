@@ -35,8 +35,6 @@ pub enum HistoryOnGrant {
 pub struct Scope {
     /// Write-only CI secret names declared for this scope.
     pub secrets_ci: BTreeSet<String>,
-    /// Compatibility alias for the canonical `secrets.ci` declaration.
-    pub secrets: BTreeSet<String>,
     pub inherit: bool,
     pub push_mode: Option<PushMode>,
     pub history_on_grant: Option<HistoryOnGrant>,
@@ -78,18 +76,14 @@ impl Acl {
         let mut right = other.clone();
         for p in left.perms.values_mut() {
             p.folder.secrets_ci.clear();
-            p.folder.secrets.clear();
             for scope in p.files.values_mut() {
                 scope.secrets_ci.clear();
-                scope.secrets.clear();
             }
         }
         for p in right.perms.values_mut() {
             p.folder.secrets_ci.clear();
-            p.folder.secrets.clear();
             for scope in p.files.values_mut() {
                 scope.secrets_ci.clear();
-                scope.secrets.clear();
             }
         }
         left == right

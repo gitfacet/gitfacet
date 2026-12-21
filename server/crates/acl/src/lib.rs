@@ -28,7 +28,8 @@ pub use resolve::{base_name, parent_dir};
 pub use validate::{validate_tree, TreeFile, ValidateOptions, ValidationIssue, ValidationReport};
 pub use workflow::{
     caller_can_view_run, can_identities_dispatch_job, derive_nosecret_runner_repo,
-    derive_secret_runner_repo, is_workflow_path, job_log_scope_folders, parse_workflow,
-    parse_workflow_text, workflow_digest, workflow_dir, workflow_dir_or_root, workflow_secret_dirs,
-    workflow_secret_jobs, workflow_variant_dir, JobSpec, Workflow, WorkflowError,
+    derive_secret_runner_repo, is_workflow_path, is_workflow_variant, job_log_scope_folders,
+    parse_workflow, parse_workflow_text, workflow_changed_secret_dirs, workflow_digest,
+    workflow_dir, workflow_dir_or_root, workflow_secret_dirs, workflow_secret_jobs,
+    workflow_variant_dir, JobSpec, Workflow, WorkflowError,
 };

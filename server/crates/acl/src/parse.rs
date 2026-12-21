@@ -383,8 +383,7 @@ fn scope(
     secrets: BTreeSet<String>,
 ) -> Scope {
     Scope {
-        secrets_ci: secrets.clone(),
-        secrets,
+        secrets_ci: secrets,
         inherit,
         push_mode,
         history_on_grant,

@@ -10,6 +10,7 @@ use crate::push_policy::{
     validate_permissions, NO_ADMIN, NO_LOCAL_ADMIN,
 };
 use crate::resolve::{base_name, parent_dir};
+use crate::workflow::{is_workflow_variant, parse_workflow, workflow_dir_or_root};
 use crate::Acl;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -103,6 +104,13 @@ pub fn validate_tree(files: &[TreeFile], opts: &ValidateOptions) -> ValidationRe
                     &mut issues,
                     safe_path(&f.path),
                     "reserved name, only lowercase .permissions is accepted",
+                );
+            }
+            if is_workflow_variant(&f.path) {
+                issue(
+                    &mut issues,
+                    safe_path(&f.path),
+                    "reserved name, only lowercase .gitfacet/ci.yaml is accepted",
                 );
             }
             folded
@@ -222,6 +230,25 @@ pub fn validate_tree(files: &[TreeFile], opts: &ValidateOptions) -> ValidationRe
     if !skipped_directory {
         match Acl::from_files(readable.iter().copied()) {
             Ok(acl) => {
+                if strict {
+                    for f in &policy {
+                        if !matches!(
+                            rights_kind(&f.path),
+                            Some(crate::push_policy::RightsKind::Workflow)
+                        ) || strict_failed.contains(&f.path)
+                        {
+                            continue;
+                        }
+                        let Some(text) = &f.text else { continue };
+                        let Some(dir) = workflow_dir_or_root(&f.path) else {
+                            continue;
+                        };
+                        if let Err(error) = parse_workflow(&f.path, text, dir, &acl) {
+                            strict_failed.insert(f.path.clone());
+                            issue(&mut issues, &f.path, error.to_string());
+                        }
+                    }
+                }
                 if strict && acl.admins.is_empty() {
                     issue(&mut issues, ".permissions", NO_ADMIN);
                 }
@@ -357,6 +384,28 @@ mod tests {
             .issues
             .iter()
             .any(|i| i.path == ".Permissions" && i.message.contains("reserved name")));
+    }
+
+    #[test]
+    fn strict_validation_checks_workflow_schema_against_declared_acl() {
+        let base = [
+            file(".org/identities.yaml", "version: 3\nidentities:\n  alice:\n    sub: alice\n  agent-deploy:\n    type: service\n    sub: deploy\n"),
+            file(".permissions", "version: 2\ngrants:\n  alice: admin\n"),
+            file("app/.permissions", "version: 2\ninherit: false\ngrants:\n  alice: admin\n  agent-deploy: read\n"),
+        ];
+        let invalid = file(
+            "app/.gitfacet/ci.yaml",
+            "version: 1\njobs:\n  deploy:\n    on: push:main\n    as: alice\n    run: [echo]\n",
+        );
+        let mut files = base.to_vec();
+        files.push(invalid);
+        let report = validate_tree(&files, &ValidateOptions::default());
+        assert!(!report.valid);
+        assert!(report
+            .issues
+            .iter()
+            .any(|issue| issue.path == "app/.gitfacet/ci.yaml"
+                && issue.message.contains("service identity")));
     }
 
     #[test]

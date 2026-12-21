@@ -28,8 +28,8 @@ use crate::model::{Acl, Role, ALL_GROUP};
 use crate::parse::{group_name, is_directory_path, permissions_dir, IDENTITIES_PATH, USERS_PATH};
 use crate::resolve::{base_name, parent_dir};
 use crate::workflow::{
-    is_workflow_path, parse_workflow, workflow_dir_or_root, workflow_secret_jobs,
-    workflow_variant_dir,
+    is_workflow_path, is_workflow_variant, parse_workflow, workflow_changed_secret_dirs,
+    workflow_dir_or_root, workflow_variant_dir,
 };
 
 pub use crate::parse::MAX_RIGHTS_FILE_BYTES;
@@ -583,7 +583,11 @@ pub fn check_branch_push(
     visible_base: &BTreeSet<&str>,
 ) -> Vec<Refusal> {
     let changes = || commits.iter().flat_map(|commit| &commit.changes);
-    if changes().any(|change| needs_text(&change.path)) {
+    if changes().any(|change| {
+        needs_text(&change.path)
+            && !is_workflow_path(&change.path)
+            && !is_workflow_variant(&change.path)
+    }) {
         return vec![Refusal::with(
             branch_ref,
             Code::Branch,
@@ -603,11 +607,19 @@ pub fn check_branch_push(
     if changes().any(|change| touches_hidden(&hidden, &change.path)) {
         return vec![Refusal::new(branch_ref, Code::Unauthorized)];
     }
-    check_push(ctx, commits)
+    check_push_mode(ctx, commits, false)
 }
 
 /// Full push validation.
 pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal> {
+    check_push_mode(ctx, commits, true)
+}
+
+fn check_push_mode(
+    ctx: &PushContext<'_>,
+    commits: &[PushCommit],
+    workflow_authority: bool,
+) -> Vec<Refusal> {
     let user = ctx.user;
     let base_acl = ctx.base;
     let mut reasons = Reasons::default();
@@ -689,14 +701,15 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
             let name = base_name(p);
             let variant = is_permissions_variant(name);
             // Write permission, evaluated against `current_acl` and `current_files` before this commit.
-            let workflow_dir_for_auth = workflow_dir_or_root(p)
-                .map(str::to_string)
-                .or_else(|| workflow_variant_dir(p));
+            let workflow_dir_for_auth = workflow_authority
+                .then(|| {
+                    workflow_dir_or_root(p)
+                        .map(str::to_string)
+                        .or_else(|| workflow_variant_dir(p))
+                })
+                .flatten();
             let allowed = if let Some(dir) = workflow_dir_for_auth.as_deref() {
-                current_acl
-                    .perms
-                    .get(dir)
-                    .is_some_and(|perm| current_acl.scope_admins(&perm.folder).contains(user))
+                current_acl.dir_role(user, dir) == Some(Role::Admin)
             } else if p.starts_with(".org/") {
                 current_acl.is_admin(user)
             } else if name == ".permissions" || variant {
@@ -711,31 +724,14 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
                     .filter(|q| !(variant && *q == p))
                     .any(&differs_from_upstream);
             let mut workflow_secret_unauthorized = false;
-            if allowed && workflow_dir_or_root(p).is_some() {
-                let old_jobs = c
-                    .old
-                    .as_ref()
-                    .and_then(|e| e.text.as_deref())
-                    .map(workflow_secret_jobs)
-                    .unwrap_or_default();
-                let new_jobs = c
-                    .new
-                    .as_ref()
-                    .and_then(|e| e.text.as_deref())
-                    .map(workflow_secret_jobs)
-                    .unwrap_or_default();
-                let ids: BTreeSet<String> =
-                    old_jobs.keys().chain(new_jobs.keys()).cloned().collect();
-                workflow_secret_unauthorized = ids
+            if workflow_authority && allowed && workflow_dir_or_root(p).is_some() {
+                let secret_dirs = workflow_changed_secret_dirs(
+                    c.old.as_ref().and_then(|e| e.text.as_deref()),
+                    c.new.as_ref().and_then(|e| e.text.as_deref()),
+                );
+                workflow_secret_unauthorized = secret_dirs
                     .into_iter()
-                    .filter(|id| old_jobs.get(id) != new_jobs.get(id))
-                    .flat_map(|id| [old_jobs.get(&id), new_jobs.get(&id)])
-                    .flatten()
-                    .any(|dir| {
-                        current_acl.perms.get(dir).is_none_or(|perm| {
-                            !current_acl.scope_admins(&perm.folder).contains(user)
-                        })
-                    });
+                    .any(|dir| current_acl.dir_role(user, &dir) != Some(Role::Admin));
             }
             if !allowed || collides || workflow_secret_unauthorized {
                 commit_unauthorized = true;
@@ -750,6 +746,16 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
                         p,
                         Code::Format,
                         "reserved name, only lowercase .permissions is accepted",
+                    ),
+                );
+            }
+            if workflow_authority && is_workflow_variant(p) {
+                reasons.add(
+                    Some(&commit.id),
+                    Refusal::with(
+                        p,
+                        Code::Format,
+                        "reserved name, only lowercase .gitfacet/ci.yaml is accepted",
                     ),
                 );
             }
@@ -807,7 +813,11 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
         let mut next_rights = current_rights.clone();
         let mut changed: Vec<&Change> = Vec::new();
         for c in &commit.changes {
-            if !needs_text(&c.path) || unauthorized_paths.contains(c.path.as_str()) {
+            if (!needs_text(&c.path)
+                || (!workflow_authority
+                    && (is_workflow_path(&c.path) || is_workflow_variant(&c.path))))
+                || unauthorized_paths.contains(c.path.as_str())
+            {
                 continue;
             }
             match &c.new {
