@@ -147,7 +147,136 @@ async function batch(compare: Compare, items: unknown[]) {
 }
 
 export type PullCiDispatch = (input: { prNumber: number; headSha: string; triggerIdentity: string; explicitApproval: boolean; changedPaths: string[]; sourceBranch: string; unmergedCommits: string[]; unmergedCommitsTruncated?: boolean }) => Promise<void>;
-export function pullService(store: Store, actor: Actor, defaultBranch: string, compare: Compare, dispatchCi?: PullCiDispatch) {
+export const DEFAULT_PROTECTED_PATH_PATTERNS = [
+  ".github/**",
+  ".org/**",
+  "AGENTS.md",
+  "**/AGENTS.md",
+  "CLAUDE.md",
+  "**/CLAUDE.md",
+  ".claude/**",
+  "**/.claude/**",
+  "skills/**",
+  "**/skills/**",
+  ".agents/skills/**",
+  "**/.agents/skills/**",
+  "SKILL.md",
+  "**/SKILL.md",
+] as const;
+export const MAX_PROTECTED_PATH_PATTERNS = 128;
+export const MAX_PROTECTED_PATH_PATTERN_LENGTH = 1024;
+export const protectedPathPatternsSchema = z
+  .array(z.string().min(1).max(MAX_PROTECTED_PATH_PATTERN_LENGTH).refine((value) => !value.includes("\0")))
+  .max(MAX_PROTECTED_PATH_PATTERNS);
+export type MergeProtectionPolicy = {
+  enabled: boolean;
+  protectedPaths: string[];
+  requireThirdPartyApproval: boolean;
+  requireGreenCi: boolean;
+};
+export const mergeProtectionPolicySchema = z.strictObject({
+  enabled: z.boolean(),
+  protectedPaths: protectedPathPatternsSchema,
+  requireThirdPartyApproval: z.boolean(),
+  requireGreenCi: z.boolean(),
+});
+export const DEFAULT_MERGE_PROTECTION_POLICY: MergeProtectionPolicy = {
+  enabled: false,
+  protectedPaths: [...DEFAULT_PROTECTED_PATH_PATTERNS],
+  requireThirdPartyApproval: true,
+  requireGreenCi: true,
+};
+export type MergeProtectionResolver = MergeProtectionPolicy | ((p: Pull) => Promise<MergeProtectionPolicy | null>);
+
+const normalizeProtectedPath = (value: string) => {
+  if (value.includes("\0")) return null;
+  let normalized = value.normalize("NFC").toLocaleLowerCase("und");
+  while (normalized.startsWith("./")) normalized = normalized.slice(2);
+  while (normalized.startsWith("/")) normalized = normalized.slice(1);
+  return normalized;
+};
+
+// Match a single path segment without constructing a regular expression.
+function protectedSegmentMatches(pattern: string, value: string) {
+  let p = 0;
+  let v = 0;
+  let star = -1;
+  let retry = 0;
+  while (v < value.length) {
+    if (p < pattern.length && pattern[p] === value[v]) {
+      p++;
+      v++;
+    } else if (p < pattern.length && pattern[p] === "*") {
+      star = p++;
+      retry = v;
+    } else if (star >= 0) {
+      p = star + 1;
+      v = ++retry;
+    } else {
+      return false;
+    }
+  }
+  while (p < pattern.length && pattern[p] === "*") p++;
+  return p === pattern.length;
+}
+
+function protectedPathMatches(pattern: string, path: string) {
+  const patternParts = pattern.split("/");
+  const pathParts = path.split("/");
+  const table = Array.from({ length: patternParts.length + 1 }, () => new Array<boolean>(pathParts.length + 1).fill(false));
+  table[0][0] = true;
+  for (let i = 0; i <= patternParts.length; i++) {
+    for (let j = 0; j <= pathParts.length; j++) {
+      if (!table[i][j] || i === patternParts.length) continue;
+      if (patternParts[i] === "**") {
+        table[i + 1][j] = true;
+        if (j < pathParts.length) table[i][j + 1] = true;
+      } else if (j < pathParts.length && protectedSegmentMatches(patternParts[i], pathParts[j])) {
+        table[i + 1][j + 1] = true;
+      }
+    }
+  }
+  return table[patternParts.length][pathParts.length];
+}
+
+export function matchesProtectedPath(path: string, patterns: readonly string[] = DEFAULT_PROTECTED_PATH_PATTERNS) {
+  const normalizedPath = normalizeProtectedPath(path);
+  if (!normalizedPath || normalizedPath.length > MAX_PROTECTED_PATH_PATTERN_LENGTH * 4) return false;
+  return patterns.slice(0, MAX_PROTECTED_PATH_PATTERNS).some((pattern) => {
+    const normalizedPattern = normalizeProtectedPath(pattern);
+    return normalizedPattern !== null && normalizedPattern.length <= MAX_PROTECTED_PATH_PATTERN_LENGTH && protectedPathMatches(normalizedPattern, normalizedPath);
+  });
+}
+
+async function enforceMergeProtection(store: Store, p: Pull, resolver: MergeProtectionResolver | undefined) {
+  if (!resolver) return;
+  const supplied = typeof resolver === "function" ? await resolver(p) : resolver;
+  if (!supplied) return;
+  const parsed = mergeProtectionPolicySchema.safeParse(supplied);
+  if (!parsed.success) throw new PullError(500, "merge_protection_invalid");
+  const policy = parsed.data;
+  if (!policy.enabled) return;
+  const patch = await store.patch(p);
+  if (!patch.some((file) => matchesProtectedPath(file.path, policy.protectedPaths))) return;
+  if (policy.requireThirdPartyApproval) {
+    const detail = await store.detail(p);
+    const latest = new Map<string, "approve" | "request_changes">();
+    for (const feedback of detail.feedback) {
+      if (feedback.revision !== p.revision || (feedback.opinion !== "approve" && feedback.opinion !== "request_changes")) continue;
+      latest.set(feedback.author, feedback.opinion);
+    }
+    const hasThirdPartyApproval = Array.from(latest, ([author, opinion]) => author !== p.opener && opinion === "approve").some(Boolean);
+    const hasActiveChanges = Array.from(latest.values()).some((opinion) => opinion === "request_changes");
+    if (!hasThirdPartyApproval || hasActiveChanges) throw new PullError(409, "protected_path_approval_required");
+  }
+  if (policy.requireGreenCi) {
+    const runs = await store.runs(p);
+    const green = runs.length > 0 && runs.every((run) => run.state === "completed" && run.conclusion !== undefined && run.conclusion !== "failure" && run.conclusion !== "cancelled") && runs.some((run) => run.conclusion === "success");
+    if (!green) throw new PullError(409, "protected_path_ci_required");
+  }
+}
+
+export function pullService(store: Store, actor: Actor, defaultBranch: string, compare: Compare, dispatchCi?: PullCiDispatch, mergeProtection?: MergeProtectionResolver) {
   async function visible() {
     const candidates = await store.candidates();
     const results = await batch(
@@ -240,6 +369,7 @@ export function pullService(store: Store, actor: Actor, defaultBranch: string, c
         return store.close(p);
       case "merge": {
         if (!writable) throw new PullError(403, "forbidden");
+        await enforceMergeProtection(store, p, mergeProtection);
         const base = comparison(p);
         if (!base) return missing();
         const plan = { ...base, strategy: cmd.strategy };
