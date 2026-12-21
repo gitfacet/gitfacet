@@ -193,7 +193,7 @@ export default async function ReaderPage({ params, searchParams }: { params: Pro
 
       {groupFile && groupFile !== "all" && (
         <Notice>
-          <Link href={`${link(GROUPS_DIR)}?group=${encodeURIComponent(groupFile)}`} className="font-medium text-foreground underline underline-offset-4">
+          <Link href={`${link(GROUPS_DIR)}${branchQuery ? "&" : "?"}group=${encodeURIComponent(groupFile)}`} className="font-medium text-foreground underline underline-offset-4">
             {groupAdmin ? `Edit @${groupFile} in Groups` : `See @${groupFile} in Groups`}
           </Link>
         </Notice>
