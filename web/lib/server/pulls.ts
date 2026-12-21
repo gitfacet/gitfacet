@@ -55,7 +55,7 @@ export async function pullsFor(slug: string, repoKey: string, sub: string, byNam
     repo.storageProvider === "managed_github"
       ? `${workspace.slug}/${repo.repoSlug}`
       : `${workspace.slug}/gh/${repo.githubRepo}`;
-  const dispatchCi = async (input: { prNumber: number; headSha: string; triggerIdentity: string; explicitApproval: boolean; changedPaths: string[]; sourceBranch: string; unmergedCommits: string[] }) => {
+  const dispatchCi = async (input: { prNumber: number; headSha: string; triggerIdentity: string; explicitApproval: boolean; changedPaths: string[]; sourceBranch: string; unmergedCommits: string[]; unmergedCommitsTruncated?: boolean }) => {
     const secret = process.env.INTERNAL_API_SECRET;
     if (!secret || secret.length < 32) return;
     const upstreamRepo = repo.storageProvider === "managed_github" ? `${repo.storageOrg}/${repo.storageRepoName}` : repo.githubRepo;
@@ -64,7 +64,7 @@ export async function pullsFor(slug: string, repoKey: string, sub: string, byNam
     const triggerIdentity = head ? directoryName(head.model.org, actor.sub, actor.emails, actor.iss) : null;
     if (!triggerIdentity) return;
     const url = new URL("/api/internal/ci/dispatch", appUrl());
-    const body = new TextEncoder().encode(JSON.stringify({ workspace: workspace.id, repo: upstreamRepo, sub: actor.sub, iss: actor.iss, request: { trigger_event: "pull_request", repo_id: repo.id, ref: input.sourceBranch, head_sha: input.headSha, trigger_identity: triggerIdentity, changed_paths: input.changedPaths, unmerged_commits: input.unmergedCommits, permissions_changed: false, pr_number: input.prNumber, explicitApproval: input.explicitApproval, ...(input.explicitApproval ? { explicit_head_sha: input.headSha } : {}) } }));
+    const body = new TextEncoder().encode(JSON.stringify({ workspace: workspace.id, repo: upstreamRepo, sub: actor.sub, iss: actor.iss, request: { trigger_event: "pull_request", repo_id: repo.id, ref: input.sourceBranch, head_sha: input.headSha, trigger_identity: triggerIdentity, changed_paths: input.changedPaths, unmerged_commits: input.unmergedCommits, unmerged_commits_truncated: Boolean(input.unmergedCommitsTruncated), permissions_changed: false, pr_number: input.prNumber, explicitApproval: input.explicitApproval, ...(input.explicitApproval ? { explicit_head_sha: input.headSha } : {}) } }));
     const timestamp = String(Math.floor(Date.now() / 1000));
     const nonce = randomBytes(16).toString("base64url");
     const canonical = `POST\n${url.pathname}\n${timestamp}\n${nonce}\n${createHash("sha256").update(body).digest("hex")}`;

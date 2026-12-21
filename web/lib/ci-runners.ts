@@ -89,6 +89,7 @@ const WORKFLOW_LINES = [
   "        shell: bash",
   "        env:",
   "          JOB_ID: ${{ inputs.job_id }}",
+  "          ALL_SECRETS: ${{ toJSON(secrets) }}",
   "        run: |",
   "          set -euo pipefail",
   "          claim_json=$(curl --fail-with-body --silent --show-error -H \"Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}\" \"${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=gitfacet-ci\")",
@@ -112,26 +113,27 @@ const WORKFLOW_LINES = [
   "            echo \"allowlist_json=${allowlist_json}\"",
   "            echo \"clone_url=${clone_url}\"",
   "          } >> \"${GITHUB_OUTPUT}\"",
+  "          delim=\"GITFACET_EOF_$(openssl rand -hex 16)\"",
+  "          while IFS= read -r name; do",
+  "            value=$(jq -r --arg name \"${name}\" '.[$name] // empty' <<<\"${ALL_SECRETS}\")",
+  "            if [[ -n \"${value}\" ]]; then echo \"::add-mask::${value}\"; fi",
+  "            { echo \"${name}<<${delim}\"; printf '%s\\n' \"${value}\"; echo \"${delim}\"; } >> \"${GITHUB_ENV}\"",
+  "          done < <(jq -r '.[]' <<<\"${allowlist_json}\")",
+  "          unset ALL_SECRETS value delim",
   "      - name: Execute pinned commands",
   "        shell: bash",
   "        env:",
   "          GITFACET_TOKEN: ${{ steps.claim.outputs.token }}",
   "          CLONE_URL: ${{ steps.claim.outputs.clone_url }}",
   "          GITFACET_ALLOWLIST: ${{ steps.claim.outputs.allowlist_json }}",
-  "          ALL_SECRETS: ${{ toJSON(secrets) }}",
   "        run: |",
   "          set -euo pipefail",
   "          auth=$(printf 'gfct:%s' \"${GITFACET_TOKEN}\" | base64 -w0)",
   "          echo \"::add-mask::${auth}\"",
   "          git init source && cd source && git -c http.extraHeader=\"Authorization: Basic ${auth}\" fetch --depth=1 \"${CLONE_URL}\" HEAD && git checkout --detach FETCH_HEAD",
   "          declare -A allowed_secrets=()",
-  "          while IFS= read -r name; do",
-  "            allowed_secrets[\"${name}\"]=1",
-  "            value=$(jq -r --arg name \"${name}\" '.[$name] // empty' <<<\"${ALL_SECRETS}\")",
-  "            printf -v \"${name}\" '%s' \"${value}\"",
-  "            export \"${name}\"",
-  "          done < <(jq -r '.[]' <<<\"${GITFACET_ALLOWLIST}\")",
-  "          unset ALL_SECRETS GITFACET_TOKEN auth value",
+  "          while IFS= read -r name; do allowed_secrets[\"${name}\"]=1; done < <(jq -r '.[]' <<<\"${GITFACET_ALLOWLIST}\")",
+  "          unset GITFACET_TOKEN auth",
   "          while IFS='=' read -r env_name _; do",
   "            case \"${env_name}\" in HOME|PATH|PWD|OLDPWD|SHLVL|CI) ;; *) if [[ -z \"${allowed_secrets[${env_name}]+x}\" ]]; then unset \"${env_name}\"; fi ;; esac",
   "          done < <(env)",
@@ -152,7 +154,8 @@ export function ciBootstrapperWorkflow(input: { ciUrl?: string; gatewayUrl?: str
   if (input.noSecret) {
     workflow = workflow.replace("name: GitFacet CI", "name: GitFacet CI\n# actions/cache is intentionally disabled for no-secret jobs");
     workflow = workflow.replace("          ALL_SECRETS: ${{ toJSON(secrets) }}\n", "");
-    workflow = workflow.replace(/          declare -A allowed_secrets=\(\)[\s\S]*?          unset ALL_SECRETS GITFACET_TOKEN auth value\n/, "          unset GITFACET_TOKEN auth\n");
+    workflow = workflow.replace(/          delim="GITFACET_EOF_[\s\S]*?          unset ALL_SECRETS value delim\n/, "");
+    workflow = workflow.replace(/          declare -A allowed_secrets=\(\)\n          while IFS= read -r name; do allowed_secrets\["\$\{name\}"\]=1; done < <\(jq -r '\.\[\]' <<<"\$\{GITFACET_ALLOWLIST\}"\)\n/, "");
     workflow = workflow.replace(/          while IFS='=' read -r env_name _; do[\s\S]*?          done < <\(env\)\n/, "");
     workflow = workflow.replace("    runs-on: ubuntu-latest", "    runs-on: ubuntu-latest\n    env:\n      ACTIONS_CACHE_URL: ''\n      ACTIONS_RUNTIME_URL: ''");
   }

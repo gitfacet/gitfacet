@@ -246,6 +246,19 @@ test("mutual GitHub OIDC claim verifies JWKS + rotation, binds run_id atomically
   );
   assert.equal(closedRefusedCount, 1);
   assert.equal(storedRun.status, "refused");
+
+  // 7. Failing JWT mint never consumes the queued run
+  storedRun = baseRun();
+  let consumeCalled = 0;
+  await assert.rejects(
+    () => claimCiJob(makeDeps({
+      mintJwt: async () => { throw new Error("signing unavailable"); },
+      consume: async () => { consumeCalled += 1; return true; },
+    }), { job_id: storedRun.job_id, oidc_token: rotatedJwt }),
+    /signing unavailable/,
+  );
+  assert.equal(consumeCalled, 0);
+  assert.equal(storedRun.status, "queued");
 });
 
 test("callback enforces single-use token hash, charges capped minutes, syncs check_runs and detects timeouts", async () => {

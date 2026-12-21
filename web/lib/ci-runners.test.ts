@@ -31,7 +31,9 @@ test("bootstrapper is valid strict workflow YAML and emits structured outputs", 
   const noSecret = ciBootstrapperWorkflow({ noSecret: true });
   assert.doesNotThrow(() => parse(noSecret));
   assert.match(noSecret, /ACTIONS_CACHE_URL: ''/);
-  assert.doesNotMatch(noSecret, /ALL_SECRETS|allowed_secrets/);
+  assert.doesNotMatch(noSecret, /ALL_SECRETS|allowed_secrets|GITHUB_ENV/);
+  const [, execStep = ""] = workflow.split("- name: Execute pinned commands");
+  assert.doesNotMatch(execStep, /ALL_SECRETS|toJSON\(secrets\)/);
   assert.match(workflow, /set -euo pipefail/);
   assert.doesNotMatch(readFileSync(new URL("./ci-runners.ts", import.meta.url), "utf8"), /node:child_process/);
   for (const source of [workflow, noSecret]) {

@@ -51,7 +51,7 @@ export const pullCommands = z.discriminatedUnion("action", [
 export type Actor = { iss: string; sub: string; emails: string[] };
 type Compare = (items: unknown[]) => Promise<unknown[]>;
 type Store = ReturnType<typeof pullStore>;
-type Result = Snapshot & { merged?: boolean; intended?: string; outcome?: "refused" | "merged" | "pending" };
+type Result = Snapshot & { merged?: boolean; intended?: string; outcome?: "refused" | "merged" | "pending"; commits?: string[]; commits_truncated?: boolean };
 const missing = (): never => {
   throw new PullError();
 };
@@ -146,7 +146,7 @@ async function batch(compare: Compare, items: unknown[]) {
   return results;
 }
 
-export type PullCiDispatch = (input: { prNumber: number; headSha: string; triggerIdentity: string; explicitApproval: boolean; changedPaths: string[]; sourceBranch: string; unmergedCommits: string[] }) => Promise<void>;
+export type PullCiDispatch = (input: { prNumber: number; headSha: string; triggerIdentity: string; explicitApproval: boolean; changedPaths: string[]; sourceBranch: string; unmergedCommits: string[]; unmergedCommitsTruncated?: boolean }) => Promise<void>;
 export function pullService(store: Store, actor: Actor, defaultBranch: string, compare: Compare, dispatchCi?: PullCiDispatch) {
   async function visible() {
     const candidates = await store.candidates();
@@ -199,7 +199,7 @@ export function pullService(store: Store, actor: Actor, defaultBranch: string, c
       const [snap] = await batch(compare, [{ source: cmd.source, target }]);
       if (!snap?.evidence || !snap.patch.length) return missing();
       const created = await store.create(actor, { ...cmd, target }, snap);
-      if (dispatchCi && created && typeof created === "object" && "number" in created) await dispatchCi({ prNumber: Number(created.number), headSha: snap.evidence.head, triggerIdentity: actor.sub, explicitApproval: false, changedPaths: snap.patch.map((file) => file.path), sourceBranch: cmd.source, unmergedCommits: [snap.evidence.head] });
+      if (dispatchCi && created && typeof created === "object" && "number" in created) await dispatchCi({ prNumber: Number(created.number), headSha: snap.evidence.head, triggerIdentity: actor.sub, explicitApproval: false, changedPaths: snap.patch.map((file) => file.path), sourceBranch: cmd.source, unmergedCommits: Array.isArray(snap.commits) ? snap.commits : [], unmergedCommitsTruncated: Boolean(snap.commits_truncated) });
       return created;
     }
     const allowed = await visible();

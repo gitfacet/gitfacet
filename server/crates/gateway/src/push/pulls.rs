@@ -267,7 +267,30 @@ impl Review<'_> {
         } else {
             self.work.patch(&e).await?
         };
-        Ok(json!({"evidence":e,"writable":writable,"patch":patch}))
+        let mut commits = Vec::new();
+        let mut commits_truncated = false;
+        let range = format!("{}..{head}", self.policy.main_head);
+        if let Ok(out) = self
+            .work
+            .output(&["rev-list", "--max-count=513", &range])
+            .await
+        {
+            if out.status.success() {
+                commits = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|sha| is_commit_id(sha))
+                    .map(str::to_owned)
+                    .collect();
+                if commits.len() > 512 {
+                    commits.truncate(512);
+                    commits_truncated = true;
+                }
+            }
+        }
+        Ok(
+            json!({"evidence":e,"writable":writable,"patch":patch,"commits":commits,"commits_truncated":commits_truncated}),
+        )
     }
 }
 
