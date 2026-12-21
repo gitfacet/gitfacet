@@ -1,7 +1,11 @@
 //! Guarded synchronization and rewrite recovery for `gfct sync`.
 mod branches;
+pub(crate) mod guard;
 mod output;
+pub(crate) mod quarantine;
+pub(crate) mod setup;
 mod state;
+pub(crate) mod status;
 
 use anyhow::{bail, Context, Result};
 use clap::Args;
@@ -122,8 +126,17 @@ fn command(root: &Path) -> Command {
     cmd
 }
 
+// Do not let a local object query turn into a network request on a partial
+// clone. Older Git versions do not recognize GIT_NO_LAZY_FETCH.
+fn local_command(root: &Path) -> Command {
+    let mut cmd = command(root);
+    cmd.env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "");
+    cmd
+}
+
 fn git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let out = command(root).args(args).output()?;
+    let out = local_command(root).args(args).output()?;
     if !out.status.success() {
         bail!("git command failed");
     }
@@ -137,7 +150,7 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn git_test(root: &Path, args: &[&str]) -> Result<bool> {
-    match command(root)
+    match local_command(root)
         .args(args)
         .stdout(Stdio::null())
         .status()?
