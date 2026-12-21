@@ -88,6 +88,14 @@ where
             ),
         )
         .route(
+            "/internal/facet/branches",
+            axum::routing::post(
+                |State(app): State<Arc<App<T, I, P, F>>>, req: Request<Body>| async move {
+                    app.internal_facet_branches(req).await
+                },
+            ),
+        )
+        .route(
             "/internal/facet/blob",
             axum::routing::post(
                 |State(app): State<Arc<App<T, I, P, F>>>, req: Request<Body>| async move {
