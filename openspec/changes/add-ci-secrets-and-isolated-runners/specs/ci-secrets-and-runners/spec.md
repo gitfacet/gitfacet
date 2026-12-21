@@ -109,7 +109,7 @@ A recognized workflow SHALL be strict YAML 1.2 with `version: 1`, a `jobs` map a
 
 ### Requirement: Cross-folder dispatch authorization
 
-`trigger_identity` SHALL be the gateway-authenticated pusher of `head_sha` (or an explicit approver of exact `head_sha` on `pull_request`). Before dispatch, `trigger_identity` — plus every recorded unapproved pusher on that branch since its `main` merge-base — MUST hold `read+` on every folder readable by `as` on `main`, including `secrets_from`. `read+` on `secrets_from` defines its CI trust boundary; unauthorized triggers skip safely.
+`trigger_identity` SHALL be the gateway-authenticated pusher (or explicit approver) of `head_sha`. Non-default branch pushes MUST fail closed if durable commit provenance (`ci_branch_pushers`) cannot be written. Before dispatch, `trigger_identity` — plus every unmerged branch commit's recorded pusher (failing closed if any commit lacks provenance) — MUST hold `read+` on every folder readable by `as` on `main`, including `secrets_from`. Unauthorized triggers skip safely.
 
 #### Scenario: branch job cannot exfiltrate a hidden source
 
@@ -126,10 +126,17 @@ A recognized workflow SHALL be strict YAML 1.2 with `version: 1`, a `jobs` map a
 - **THEN** dispatch of the job with `secrets_from: app/prod` is skipped with an opaque safe record
   and no runner receives `STRIPE_LIVE_KEY`
 
-#### Scenario: shared branch with lower-privileged pusher requires explicit approval
+#### Scenario: branch push fails closed when provenance cannot be recorded
 
-- **GIVEN** Bob (lacking `read+` on `app/envs/ci/`) pushed an unmerged commit to `feat/shared`, and
-  Alice (holding `read+` on `app/` and `app/envs/ci/`) later pushes another commit to `feat/shared`
+- **GIVEN** the provenance store (`ci_branch_pushers`) is unavailable during a non-default branch push
+- **WHEN** Bob pushes commits to `feat/shared`
+- **THEN** the gateway refuses the push without advancing the upstream ref
+
+#### Scenario: missing commit provenance or lower-privileged pusher blocks automatic dispatch
+
+- **GIVEN** an unmerged commit in `merge_base..head_sha` on `feat/shared` either lacks a
+  `ci_branch_pushers` record or was pushed by Bob (lacking `read+` on `app/envs/ci/`), and Alice
+  (holding `read+` on `app/` and `app/envs/ci/`) later pushes another commit
 - **WHEN** automatic `push:branch` or `pull_request` dispatch is evaluated without explicit approval
   of exact `head_sha`
 - **THEN** dispatch is skipped until an authorized reviewer explicitly approves that exact
@@ -138,30 +145,40 @@ A recognized workflow SHALL be strict YAML 1.2 with `version: 1`, a `jobs` map a
 #### Scenario: authorized trigger dispatches write-only secret job
 
 - **GIVEN** Alice holds `read+` on `app/` and on `app/envs/ci/` (placing her inside `app/envs/ci/`'s
-  CI trust boundary for `STAGING_TOKEN`), and she is the sole unmerged pusher on the branch
+  CI trust boundary for `STAGING_TOKEN`), and every unmerged commit on the branch has durable
+  provenance for Alice
 - **WHEN** Alice triggers a `pull_request` job with `secrets_from: app/envs/ci`
 - **THEN** the job dispatches with one opaque `job_id` while `STAGING_TOKEN` remains write-only via
   API and CLI
 
 ### Requirement: Mutual OIDC job claim
 
-Dispatch SHALL send only opaque `job_id` via `workflow_dispatch`, leaving `github_run_id` unset until claimed. At `/api/internal/ci/claim`, GitFacet MUST verify GitHub OIDC (`iss`, `aud`, runner repo, default-branch workflow ref, unused numeric `run_id`), deadline, `queued` state, and fresh `main` rights for `trigger_identity`, unapproved pushers and `as`. Valid claims atomically record `github_run_id` and return a 15-min token, SHA, main commands and allowlist.
+Dispatch SHALL send only opaque `job_id` via `workflow_dispatch`, leaving `github_run_id` unset until claimed. At `/api/internal/ci/claim`, GitFacet MUST verify GitHub OIDC (`iss`, `aud`, runner repo, default-branch workflow ref, unused `run_id`), deadline, `queued` state, unchanged `as`/`secrets_from`/`workflow_digest` on fresh `main`, and fresh `main` rights for `trigger_identity`, `branch_pushers` and `as`. Valid claims record `github_run_id` and return token, SHA, commands and allowlist.
 
 #### Scenario: valid claim is single-use and binds run id
 
 - **GIVEN** an unexpired queued job with unset `github_run_id` in its expected runner repository,
-  matching native OIDC JWT with numeric `run_id`, and valid fresh `main` rights
+  matching native OIDC JWT with numeric `run_id`, matching fresh `main` job digest and `secrets_from`,
+  and valid fresh `main` rights
 - **WHEN** the bootstrapper claims it
 - **THEN** GitFacet atomically marks it running, records `github_run_id` on `ci_runs`, and returns
   the scoped token, exact SHA, commands and allowlist
 
+#### Scenario: changed secrets_from or workflow digest aborts claim
+
+- **GIVEN** a queued job dispatched for `secrets_from: app/prod`, and `main` changes the job's
+  `secrets_from` to `app/staging` (or modifies `as` or `run`) before claim
+- **WHEN** the bootstrapper calls `/api/internal/ci/claim`
+- **THEN** GitFacet refuses the claim with the closed refusal class and closes the run without
+  returning a token, commands or allowlist
+
 #### Scenario: revoked trigger or service rights abort claim
 
-- **GIVEN** a queued job whose `trigger_identity` or `as` service identity lost `read+` on a
-  required folder on `main` after dispatch
+- **GIVEN** a queued job whose `trigger_identity`, snapshotted `branch_pushers` or `as` service
+  identity lost `read+` on a required folder on `main` after dispatch
 - **WHEN** the bootstrapper calls `/api/internal/ci/claim`
-- **THEN** GitFacet refuses the claim with the closed refusal class, closes the run without issuing
-  a token, commands or secret allowlist
+- **THEN** GitFacet refuses the claim with the closed refusal class and closes the run without
+  issuing a token, commands or secret allowlist
 
 #### Scenario: replayed, expired, or mismatched claim refused
 
@@ -176,7 +193,7 @@ Dispatch SHALL send only opaque `job_id` via `workflow_dispatch`, leaving `githu
 
 ### Requirement: Opaque CI execution records and scoped logs
 
-Postgres SHALL store only non-secret `ci_runs` metadata and CI-minute usage. `GET /api/.../ci/runs?sha=...` MUST check caller `read+` live on `main` across every `log_scope_folders` entry and the workflow folder, omitting unauthorized runs silently. Single-run (`GET /api/.../ci/runs/<job_id>`) and on-demand GitHub log endpoints MUST enforce the same live `main` check and return opaque 404 on missing or unauthorized runs.
+Postgres SHALL store only non-secret CI metadata in `ci_runs` (including `workflow_digest`, `secrets_from`, `trigger_identity`, `branch_pushers` and CI-minute usage) and `ci_branch_pushers` (durable commit pusher provenance), with no secret names or values. `GET /api/.../ci/runs?sha=...` MUST check live `main` `read+` on every `log_scope_folders` entry and the workflow folder, omitting unauthorized runs; single-run and log lookups return opaque 404.
 
 #### Scenario: authorized log reader
 

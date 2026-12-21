@@ -38,15 +38,17 @@
 
 ## 4. Dispatch, claim and execution
 
-- [ ] 4.1 Persist opaque `ci_runs` metadata and workspace CI-minute usage only. Refuse any secret
-  name or value column or payload.
+- [ ] 4.1 Persist non-secret `ci_runs` (with `workflow_digest`, `secrets_from`, `trigger_identity`,
+  `branch_pushers`, and CI-minute usage) and `ci_branch_pushers` provenance only, failing branch
+  pushes closed when provenance cannot be recorded. Refuse any secret name or value column.
 - [ ] 4.2 Dispatch only `{job_id}` to the derived runner repository. Enforce the unified
-  anti-exfiltration check across every folder readable by `as` (including `secrets_from`) on
-  `push:main`, `push:branch` and `pull_request`, re-checking at claim time and recording skipped
-  jobs without hidden names.
+  anti-exfiltration check across every folder readable by `as` (including `secrets_from`) and every
+  unmerged commit's provenance on `push:main`, `push:branch` and `pull_request`, failing closed on
+  missing provenance and recording skipped jobs without hidden names.
 - [ ] 4.3 Pin and verify bootstrapper OIDC claims (issuer, audience, repository, workflow ref,
-  unused numeric `run_id`, claim deadline), atomically consume `queued` jobs recording
-  `github_run_id`, and issue a single-use 15-minute scoped token, command list and `main` allowlist.
+  unused numeric `run_id`, claim deadline), re-verify unchanged `as`/`secrets_from`/`workflow_digest`
+  and fresh `main` rights on claim, atomically consume `queued` jobs recording `github_run_id`, and
+  issue a single-use 15-minute scoped token, command list and `main` allowlist.
 - [ ] 4.4 Unset undeclared secrets, execute commands, report status with a job-scoped callback token
   and enforce timeout and CI-minute quotas.
 - [ ] 4.5 Enforce live `main` `read+` authorization on `GET /api/.../ci/runs?sha=...` (omitting

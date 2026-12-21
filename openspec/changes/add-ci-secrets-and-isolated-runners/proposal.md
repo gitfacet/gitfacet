@@ -23,8 +23,9 @@ provide the per-folder cache isolation required by Foundation 4.
 - Dispatch with an opaque job id and mutually validate the native GitHub Actions OIDC JWT before
   issuing a single-use scoped token, command list and secret allowlist. Apply a branch/PR
   cross-folder read guard and proxy logs only to callers with live `main` rights.
-- Keep only opaque `ci_runs` execution records and CI-minute accounting in Postgres. Expose a
-  Foundation 3-compatible run query API without coupling pull-request storage to CI execution.
+- Keep only non-secret CI execution metadata (`ci_runs` and `ci_branch_pushers`) and CI-minute
+  accounting in Postgres. Expose a Foundation 3-compatible run query API without coupling
+  pull-request storage to CI execution.
 
 ## Capabilities
 

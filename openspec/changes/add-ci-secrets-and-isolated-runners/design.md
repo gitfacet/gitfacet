@@ -218,11 +218,11 @@ work limit. It does not claim a GitHub soft-delete operation.
 ### Job record and triggers
 
 A dispatch creates an opaque ULID `job_id` and a `ci_runs` row containing `repo_id`, triggering
-`ref`, exact `head_sha`, normalized `job_name`, workflow directory, `trigger_identity`,
-`branch_pushers` (snapshotted unapproved branch pushers since `main` merge-base, empty on
-`push:main` or explicit `head_sha` approval), `agent_identity`, `runner_repo`,
-`log_scope_folders`, status `queued`, empty conclusion, optional GitHub run id, claim deadline,
-timestamps and workspace CI-minute accounting fields. It contains no secret names, ciphertext, values, dispatch
+`ref`, exact `head_sha`, normalized `job_name`, workflow directory, `workflow_digest`,
+`secrets_from`, `trigger_identity`, `branch_pushers` (snapshotted unapproved branch pushers since
+`main` merge-base, empty on `push:main` or explicit `head_sha` approval), `agent_identity`,
+`runner_repo`, `log_scope_folders`, status `queued`, empty conclusion, optional GitHub run id,
+claim deadline, timestamps and workspace CI-minute accounting fields. It contains no secret names, ciphertext, values, dispatch
 inputs or source paths that are hidden from the caller. The workflow path and source folders are
 stored only where needed for authorization and are returned only after the caller passes live
 rights checks.
@@ -243,16 +243,23 @@ unauthenticated Git `Author:` or `Committer:` commit headers):
   produces a new `head_sha` with its own pusher identity).
 
 To prevent shared-branch privilege escalation (where a lower-privileged collaborator pushes commit
-C1 to a branch and a higher-privileged user pushes C2 without reviewing C1), the gateway records
-authenticated pushers per `(repo_id, ref, head_sha)` on non-default branches. Before dispatching
-any job (`push:main`, `push:branch` or `pull_request`), compute **every** folder readable by `as`
-from the current `main` ACL — **including** the job's declared `secrets_from` folder (if any). Use
-`readers` and `readers_subset` with the same identity universe as push validation:
+C1 to a branch and a higher-privileged user pushes C2 without reviewing C1), the gateway durably
+records the authenticated pusher in `ci_branch_pushers(repo_id, commit_sha, pusher_identity,
+pushed_at)` for every commit in the pushed range on non-default branch pushes **before** confirming
+the push. This recording is strictly **fail-closed**: if provenance cannot be written durably, the
+gateway MUST refuse the branch push without advancing the upstream ref.
+
+Before dispatching any job (`push:main`, `push:branch` or `pull_request`), compute **every** folder
+readable by `as` from the current `main` ACL — **including** the job's declared `secrets_from`
+folder (if any). Use `readers` and `readers_subset` with the same identity universe as push
+validation:
 
 1. `trigger_identity` MUST hold effective `read+` on every resulting folder on current `main`.
 2. For automatic `push:branch` or `pull_request` dispatch (i.e. without an explicit approval bound
-   to exact `head_sha`), **every** recorded authenticated pusher of unmerged commits on that branch
-   since its `main` merge-base MUST ALSO hold effective `read+` on every resulting folder.
+   to exact `head_sha`), **every** unmerged commit in `merge_base..head_sha` MUST have a durable
+   provenance row in `ci_branch_pushers` (if any commit lacks provenance, dispatch fails closed and
+   skips safely until an authorized reviewer explicitly approves exact `head_sha` or merges it to
+   `main`), and **every** recorded pusher MUST hold effective `read+` on every resulting folder.
 
 Explicit trust boundary:
 - Because CI executes commands from `main` inside the trigger head checkout (e.g. `./scripts/deploy.sh`
@@ -292,9 +299,14 @@ requires:
 - a `workflow_ref` that points to the pinned bootstrapper on the default branch
 - a valid, non-empty numeric `run_id` claim not already recorded for another run on the same runner repository
 - a job row in `queued` state with `github_run_id IS NULL` and an unexpired claim deadline
-- a fresh `main` policy re-check confirming that the workflow job still exists, `as` still holds
-  `read+` on `secrets_from` (when set), and `trigger_identity` (plus all recorded unapproved branch
-  pushers on automatic branch/PR runs) still holds `read+` on every folder readable by `as`
+- a fresh `main` policy re-check that recomputes the job from current `main` and confirms:
+  1. the workflow job still exists with the exact same `as`, `secrets_from` (hence exact same
+     derived `runner_repo`), and normalized `workflow_digest` stored on `ci_runs` (preventing a
+     post-dispatch switch of `secrets_from` from pairing an old runner repository with a different
+     folder's `secrets.ci` allowlist),
+  2. `as` still holds `read+` on `secrets_from` (when set), and
+  3. `trigger_identity` (plus all snapshotted `branch_pushers` on automatic branch/PR runs) still
+     holds `read+` on every folder readable by `as`
 
 The state transition `queued -> running` is atomic and single-use, and records
 `ci_runs.github_run_id = jwt.run_id` in the same database statement (enforced by a unique index on
@@ -327,13 +339,13 @@ redacted reason.
 ## Storage, logs and quotas
 
 Postgres stores only non-secret CI execution metadata across two minimal tables: `ci_runs` and
-`ci_branch_pushers` (recording authenticated gateway pushers per `(repo_id, ref, head_sha)` on
-non-default branches for shared-branch dispatch provenance). `ci_runs` columns are the opaque job
-id, repository and ref identifiers, exact head SHA, normalized job name, workflow directory,
-`trigger_identity`, `branch_pushers`, service identity, `runner_repo`, log-scope folder
-identifiers, lifecycle status, conclusion, recorded GitHub run id (nullable until claimed, unique
-per `runner_repo`), claim deadline, created, started and finished timestamps, and workspace
-CI-minute usage. Secret names and values are structurally absent. A migration must reject
+`ci_branch_pushers` (durably recording authenticated gateway pushers per `(repo_id, commit_sha)`
+for every commit pushed to non-default branches, enforced fail-closed). `ci_runs` columns are the
+opaque job id, repository and ref identifiers, exact head SHA, normalized job name, workflow
+directory, `workflow_digest`, `secrets_from`, `trigger_identity`, `branch_pushers`, service
+identity, `runner_repo`, log-scope folder identifiers, lifecycle status, conclusion, recorded GitHub
+run id (nullable until claimed, unique per `runner_repo`), claim deadline, created, started and
+finished timestamps, and workspace CI-minute usage. Secret names and values are structurally absent. A migration must reject
 accidental secret columns in review and tests must inspect serialized rows.
 
 `GET /api/.../ci/runs?sha=...` enforces live per-caller authorization against the fresh `main` ACL

@@ -78,12 +78,14 @@ provide the policy, write boundary and GitHub API integration on which a narrowe
 
 7. **Dispatch uses a mutual OIDC claim.** GitFacet reads workflow configuration only from `main`.
    `trigger_identity` is the authenticated gateway identity that pushed `head_sha` (or explicitly
-   approved/re-triggered exact `head_sha` on a pull request). Before any job (`push:main`,
-   `push:branch` or `pull_request`) is dispatched, GitFacet proves that `trigger_identity` — and,
-   for automatic `push:branch`/`pull_request` dispatch without explicit approval of `head_sha`,
-   every recorded gateway pusher of unmerged commits on that branch since its `main` merge-base —
-   holds effective `read+` on **every** folder readable by the `as` service identity under current
-   `main`, including `secrets_from`.
+   approved/re-triggered exact `head_sha` on a pull request). Non-default branch pushes fail closed
+   if durable provenance (`ci_branch_pushers`) cannot be recorded for every commit in the pushed
+   range; before any automatic `push:branch`/`pull_request` dispatch without explicit approval of
+   exact `head_sha`, GitFacet verifies that **every** unmerged commit since the `main` merge-base
+   has recorded provenance (failing closed if any commit lacks provenance) and that every recorded
+   pusher plus `trigger_identity` holds effective `read+` on **every** folder readable by the `as`
+   service identity under current `main`, including `secrets_from`. On `push:main`, `trigger_identity`
+   must hold that same `read+` set.
 
    Trust boundary: granting a person `read+` on a secret folder explicitly places them inside that
    folder's CI execution trust boundary (values remain write-only via API/CLI, but code they are
@@ -99,21 +101,22 @@ provide the policy, write boundary and GitHub API integration on which a narrowe
    with no run id, `ci_runs.github_run_id` starts unset. At claim time, GitFacet validates issuer,
    audience, exact derived repository, default-branch workflow reference, a valid non-empty numeric
    `run_id` claim, claim TTL, an atomic single-use `queued -> running` transition (`github_run_id
-   IS NULL`), **and re-verifies against fresh `main` that `trigger_identity` (and any recorded
-   unapproved branch pushers) plus the `as` service identity still satisfy every dispatch rights
-   requirement** (aborting and closing the run on revocation). On success, GitFacet records
-   `jwt.run_id` on the run row (with uniqueness per runner repository) and returns a single-use
-   15-minute scoped Git token acting as `as`, the exact `head_sha`, commands pinned from `main` and
-   the `secrets.ci` allowlist. The bootstrapper unsets every other secret, runs the commands and
-   reports the conclusion with a job-scoped callback token.
+   IS NULL`), **re-computes the job from fresh `main` confirming that `as`, `secrets_from` (hence
+   the derived `runner_repo`) and `workflow_digest` still match `ci_runs`, and re-verifies that
+   `trigger_identity` (and any snapshotted unapproved branch pushers) plus `as` still satisfy every
+   dispatch rights requirement** (aborting and closing the run on any drift or revocation). On
+   success, GitFacet records `jwt.run_id` on the run row (with uniqueness per runner repository) and
+   returns a single-use 15-minute scoped Git token acting as `as`, the exact `head_sha`, commands
+   pinned from `main` and the `secrets.ci` allowlist. The bootstrapper unsets every other secret,
+   runs the commands and reports the conclusion with a job-scoped callback token.
 
 8. **Run listings and logs are caller-scoped and execution metadata is non-secret.** Postgres stores
    only non-secret CI execution records (`ci_runs` plus authenticated branch-push provenance
    `ci_branch_pushers`), including job and repository identifiers, ref, head SHA, job name,
-   workflow directory, triggering identity, unapproved branch pushers, agent identity, runner
-   repository, source-folder log scope, status, conclusion, recorded GitHub run id, claim deadline,
-   timestamps and workspace CI-minute usage. It stores no secret name or
-   value. Both `GET /api/.../ci/runs?sha=...` and on-demand GitHub log fetches perform a live `main`
+   workflow directory, `workflow_digest`, `secrets_from`, triggering identity, snapshotted
+   unapproved branch pushers, agent identity, runner repository, source-folder log scope, status,
+   conclusion, recorded GitHub run id, claim deadline, timestamps and workspace CI-minute usage. It
+   stores no secret name or value. Both `GET /api/.../ci/runs?sha=...` and on-demand GitHub log fetches perform a live `main`
    check requiring `read+` on every recorded source folder (and on the workflow's containing folder).
    Unauthorized runs are omitted from list responses and answered with an opaque 404 on single-run
    and log endpoints. `GET /api/.../ci/runs?sha=...` is the clean read API for Foundation 3.
