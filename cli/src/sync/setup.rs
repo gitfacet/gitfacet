@@ -27,17 +27,27 @@ fn custom_dir(repo: &Repo) -> Result<Option<PathBuf>> {
 }
 
 pub(super) fn state(repo: &Repo) -> Result<&'static str> {
-    if custom_dir(repo)?.is_some() {
-        return Ok("custom_hooks_path");
-    }
-    let path = repo.common.join("hooks/pre-rebase");
+    let custom = custom_dir(repo)?;
+    let path = custom
+        .as_ref()
+        .map(|dir| dir.join("pre-rebase"))
+        .unwrap_or_else(|| repo.common.join("hooks/pre-rebase"));
     let mut installed = fs::read_to_string(&path).is_ok_and(|s| s.contains(INVOCATION));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        installed = installed && fs::metadata(path)?.permissions().mode() & 0o111 != 0;
+        installed = installed
+            && fs::metadata(&path)
+                .map(|m| m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false);
     }
-    Ok(if installed { "installed" } else { "missing" })
+    if installed {
+        Ok("installed")
+    } else if custom.is_some() {
+        Ok("custom_hooks_path")
+    } else {
+        Ok("missing")
+    }
 }
 
 pub fn run(cwd: &Path, force: bool) -> Result<()> {

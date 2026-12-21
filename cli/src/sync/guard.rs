@@ -138,13 +138,12 @@ pub(super) fn rewritten(repo: &Repo, track: &str, source: &str, target: &str) ->
         return false;
     }
     let track_tip = commit(root, track).ok();
-    // A saved tip still present on the current tracking line is not a rewrite;
-    // e.g. an ordinary interactive rebase (`git rebase -i HEAD~N`) targets an
-    // older ancestor of the un-rewritten tracking line.
+    // A saved tip still present on the current tracking line was never retired
+    // from that remote branch (for example, an interactive rebase `HEAD~N` or
+    // rebasing a synced feature branch onto an advancing `origin/main`).
     let still_live = |old: &str| {
         track_tip.as_deref().is_some_and(|tip| {
             git_test(root, &["merge-base", "--is-ancestor", old, tip]).unwrap_or(false)
-                && git_test(root, &["merge-base", "--is-ancestor", target, tip]).unwrap_or(false)
         })
     };
     if let Ok(bytes) = fs::read(repo.common.join("logs").join(track)) {

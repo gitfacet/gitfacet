@@ -171,6 +171,9 @@ fn older_local_base_is_not_a_rewrite_of_a_still_current_sync_anchor() {
         &["switch", "-c", "other", "--track", "origin/other"],
     );
     f.run(false, 0, "unchanged");
+    // Rebasing a synced feature branch onto an advancing origin/main must not
+    // be mistaken for a rewrite of origin/other.
+    guard(&f, &["origin/main"], false);
     git(&f.client, &["switch", "main"]);
     git(
         &f.client,
@@ -352,7 +355,9 @@ fn setup_preserves_unowned_chained_and_custom_hooks_without_force() {
     assert!(fs::read_to_string(f.client.join(".custom/pre-rebase"))
         .unwrap()
         .contains("managed-by"));
-    // Second setup without --force is idempotent once gfct owns the hook.
+    // Second setup without --force is idempotent once gfct owns the hook,
+    // and status reports it as installed.
+    assert_eq!(json(&f, &["status"])["guard"], "installed");
     run(
         command(&f, GFCT)
             .current_dir(f.client.join("nested"))
