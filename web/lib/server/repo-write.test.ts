@@ -35,19 +35,31 @@ test("classifyGatewayOutput distinguishes protected branches, conflicts, denials
   assert.equal(classifyPushFailure(conflictOut.status, conflictOut.message), "conflict");
 
   const gwFastForwardOut = classifyGatewayOutput(
-    "! [remote rejected] HEAD -> main (git-acl: denied: refs/heads/main: fast-forward: run git pull --rebase and push again)",
+    "! [remote rejected] HEAD -> main (git-acl: denied: refs/heads/main: fast-forward: run gfct sync and push again (shallow clone: git pull --rebase))",
   );
   assert.equal(gwFastForwardOut.status, 409);
   assert.equal(classifyPushFailure(gwFastForwardOut.status, gwFastForwardOut.message), "conflict");
 
+  const legacyFastForwardOut = classifyGatewayOutput(
+    "! [remote rejected] HEAD -> main (git-acl: denied: refs/heads/main: fast-forward: run git pull --rebase and push again)",
+  );
+  assert.equal(legacyFastForwardOut.status, 409);
+  assert.equal(classifyPushFailure(legacyFastForwardOut.status, legacyFastForwardOut.message), "conflict");
+
   const gwMovedOut = classifyGatewayOutput(
-    "! [remote rejected] HEAD -> main (git-acl: denied: refs/heads/main: upstream: main changed during the push: run git pull --rebase and push again)",
+    "! [remote rejected] HEAD -> main (git-acl: denied: refs/heads/main: upstream: main changed during the push: run gfct sync and push again (shallow clone: git pull --rebase))",
   );
   assert.equal(gwMovedOut.status, 409);
   assert.equal(classifyPushFailure(gwMovedOut.status, gwMovedOut.message), "conflict");
 
+  const legacyMovedOut = classifyGatewayOutput(
+    "! [remote rejected] HEAD -> main (git-acl: denied: refs/heads/main: upstream: main changed during the push: run git pull --rebase and push again)",
+  );
+  assert.equal(legacyMovedOut.status, 409);
+  assert.equal(classifyPushFailure(legacyMovedOut.status, legacyMovedOut.message), "conflict");
+
   const gwTrunkMovedOut = classifyGatewayOutput(
-    "! [remote rejected] HEAD -> trunk (git-acl: denied: refs/heads/trunk: upstream: trunk changed during the push: run git pull --rebase and push again)",
+    "! [remote rejected] HEAD -> trunk (git-acl: denied: refs/heads/trunk: upstream: trunk changed during the push: run gfct sync and push again (shallow clone: git pull --rebase))",
   );
   assert.equal(gwTrunkMovedOut.status, 409);
   assert.equal(classifyPushFailure(gwTrunkMovedOut.status, gwTrunkMovedOut.message), "conflict");

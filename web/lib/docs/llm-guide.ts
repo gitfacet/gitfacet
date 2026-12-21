@@ -156,7 +156,7 @@ Standard Git clones and pushes go through the \`gfct\` CLI (OAuth for people, cl
 - **Common \`git-acl\` push refusals & HTTP errors:**
   - \`unauthorized\`: missing \`write\`/\`admin\` on path, hidden-path collision, or case/Unicode variant — check \`gfct auth whoami\` / \`GF_PROFILE\` and drop or relocate unauthorized edits.
   - \`different-readers\`: split commits by folder/reader set; for narrowing moves use exact \`git mv\` alone then edit in commit 2; for broadening moves copy then delete in 2 commits.
-  - \`fast-forward\` (\`fetch first\`): run \`git pull --rebase\` (or \`git pull --rebase --depth=1\`) and push again; never force-push.
+  - \`fast-forward\` (\`fetch first\`): run \`gfct sync\` (or \`git pull --rebase --depth=1\` in a shallow clone) and push again; never force-push.
   - \`merge\`: linearize with \`git pull --rebase\` (never \`git pull --no-rebase\`).
   - \`branch\`: tags and multi-ref pushes are refused. Push a visible branch only under the main-governed branch rules.
   - \`format\`: fix invalid \`.permissions\`/\`.org/*.yaml\`, reserved/ambiguous filename, or disallowed symlink/submodule, amend the offending commit, and push again.

@@ -541,7 +541,7 @@ sc_M23() {
   push bob b; accepted "M23 main base" bob b 1 dev/m3-force.md
   git -C "$(D b)" commit --amend -q -m "M23 force rewrite"
   push bob b --force origin HEAD:main
-  refused "M23 main force-push" "refs/heads/main: fast-forward: run git pull --rebase and push again"
+  refused "M23 main force-push" "refs/heads/main: fast-forward: run gfct sync and push again (shallow clone: git pull --rebase)"
 }
 
 sc_M24() {
@@ -625,7 +625,7 @@ sc_M30() {
   local tip; tip="$(up_git rev-parse topic)"
   git -C "$(D b)" commit -q --amend -m "M30 mixed rewrite"
   push bob b --force-with-lease origin HEAD:refs/heads/topic
-  refused_branch "M30 mixed rewrite" "refs/heads/topic: fast-forward: run git pull --rebase and push again" "$tip" rh/direction M30-PRIVATE-CONTENT M30-PRIVATE-MESSAGE
+  refused_branch "M30 mixed rewrite" "refs/heads/topic: fast-forward: run gfct sync and push again (shallow clone: git pull --rebase)" "$tip" rh/direction M30-PRIVATE-CONTENT M30-PRIVATE-MESSAGE
   check "M30 mixed branch retained" test "$(up_git rev-parse topic)" = "$tip"
   up_git update-ref -d refs/heads/topic
   only_main
@@ -678,7 +678,7 @@ sc_C10() {
   check "alice spec intact" up_contains dev/spec.md 'content dev/spec.md'
   # Even force-pushed: rejected by the gateway itself.
   push bob b --force origin HEAD:main
-  refused "C10 forced" "refs/heads/main: fast-forward: run git pull --rebase and push again"
+  refused "C10 forced" "refs/heads/main: fast-forward: run gfct sync and push again (shallow clone: git pull --rebase)"
   rebase bob b; expect_rc0 "C10 pull --rebase"
   push bob b; accepted "C10 after rebase" bob b 1 dev/spec.md
 }
