@@ -78,7 +78,8 @@ export function createCiRunnerClient(input: { apiUrl?: string; fetch?: typeof fe
     try {
       await queue.run(target.installationId, () => request(fetcher, `${path(target.org, target.repoName)}/actions/variables`, { method: "POST", headers: headers(token.token), body: JSON.stringify({ name, value }) }, opts));
     } catch (error) {
-      if (!(error instanceof StorageAlreadyExistsError)) throw error;
+      const status = (error as { status?: unknown }).status;
+      if (!(error instanceof StorageAlreadyExistsError) && status !== 409) throw error;
       await queue.run(target.installationId, () => request(fetcher, `${path(target.org, target.repoName)}/actions/variables/${encodeURIComponent(name)}`, { method: "PATCH", headers: headers(token.token), body: JSON.stringify({ name, value }) }, opts));
     }
   }
