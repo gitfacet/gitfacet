@@ -226,7 +226,9 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
         <div className="gf-container gf-split">
           <div>
             <p className="gf-label">Under the hood</p>
-            <h2 id="under-the-hood-title">It&apos;s just Git.</h2>
+            <h2 id="under-the-hood-title">
+              It&apos;s just Git <span className="gf-dim">(…but you don&apos;t need to know)</span>
+            </h2>
             <p className="gf-lead">
               Your knowledge is a standard Git repository on your own GitHub. Developers clone it with plain{" "}
               <code>git</code>, and each clone holds only the folders that person may read, history included.
