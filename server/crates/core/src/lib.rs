@@ -35,7 +35,7 @@ pub use secret::{log_id, loggable, mask_credentials, Secret};
 pub use traits::{FacetStore, IdentityProvider, PolicyStore, TenantResolver, UpstreamBackend};
 pub use types::{
     is_external_subject, is_person_id, parse_git_path, person_id_from_email_local, valid_tenant_id,
-    AuthenticatedIdentity, BranchSnapshot, InvalidPolicyFile, ProtectedResourceMetadata, RepoKey,
-    RepoPath, RepoSession, RequestTarget, Resolution, TenantContext, TenantError, UpstreamAccess,
-    UpstreamDenied, Verdict,
+    AuthenticatedIdentity, BranchSnapshot, CiTokenScope, InvalidPolicyFile,
+    ProtectedResourceMetadata, RepoKey, RepoPath, RepoSession, RequestTarget, Resolution,
+    TenantContext, TenantError, UpstreamAccess, UpstreamDenied, Verdict,
 };

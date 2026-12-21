@@ -34,6 +34,7 @@ struct Review<'a> {
     work: &'a Work,
     policy: &'a MainPolicySnapshot,
     views: &'a [BranchView],
+    actor: &'a AuthenticatedIdentity,
 }
 
 impl Work {
@@ -364,6 +365,7 @@ impl<
             work: &work,
             policy: &policy,
             views: &views,
+            actor,
         };
         let mut out = Vec::new();
         for item in items {
@@ -590,6 +592,28 @@ impl<
         let lease = force_with_lease(target, head);
         let dest = format!("{tip}:refs/heads/{target}");
         let args = ["push", "--porcelain", "--no-verify", &lease, &remote, &dest];
+        if item.target != s.tenant.default_branch() {
+            let range = format!("{head}..{tip}");
+            let provenance = r.work.output(&["rev-list", &range]).await?;
+            if !provenance.status.success() {
+                return Ok(json!([{"outcome":"refused"}]));
+            }
+            let commits: Vec<String> = String::from_utf8_lossy(&provenance.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|sha| is_commit_id(sha))
+                .map(str::to_string)
+                .collect();
+            if self
+                .gw
+                .tenants
+                .record_branch_pushers(&s.tenant, r.actor, &commits, &r.actor.person)
+                .await
+                .is_err()
+            {
+                return Ok(json!([{"outcome":"refused"}]));
+            }
+        }
         let write = match r.work.output_with_auth(&args, upstream_secret(s)).await {
             Ok(o) => WriteCall::new(
                 direct.is_some(),
@@ -636,6 +660,19 @@ impl<
             PushOutcome::Accepted => {
                 if let Ok(snapshot) = self.gw.policy.branches_locked(s).await {
                     self.remember_branches(s, snapshot);
+                }
+                let body = serde_json::to_vec(&json!({"trigger_event": if item.target == s.tenant.default_branch() { "push:main" } else { "push:branch" }, "repo_id": s.tenant.repo, "ref": item.target, "head_sha": tip, "trigger_identity": r.actor.person, "permissions_changed": false})).unwrap_or_default();
+                if self
+                    .gw
+                    .tenants
+                    .notify_ci_push(&s.tenant, r.actor, &body)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(
+                        error_kind = "ci_dispatch_unavailable",
+                        "CI notification unavailable after merged pull"
+                    );
                 }
                 "merged"
             }

@@ -159,6 +159,7 @@ fn identity_with(subject: &str, machine: bool) -> AuthenticatedIdentity {
         email: None,
         machine,
         secret_id: None,
+        ci_scope: None,
     }
 }
 

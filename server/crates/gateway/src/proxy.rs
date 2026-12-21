@@ -2,7 +2,7 @@
 //! tenant, native facet freshness, permissions, then an advertisement at the materialized tip
 //! and object requests restricted to that tip.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -230,6 +230,8 @@ pub struct App<T, I, P, F> {
     visible_branches: Mutex<Bounded<String, Arc<BTreeMap<String, BranchView>>>>,
     /// Recently accepted purge nonces, bounded to the authentication window.
     internal_replays: Mutex<Bounded<String, Instant>>,
+    /// Single-use CI clone handshakes keyed by scoped token JTI.
+    ci_tokens: Mutex<HashMap<String, u8>>,
     /// `/ready` state: last background refresh (`readiness` module).
     readiness: Readiness,
 }
@@ -634,6 +636,7 @@ where
             last_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
             visible_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
             internal_replays: Mutex::new(Bounded::new(2048)),
+            ci_tokens: Mutex::new(HashMap::new()),
             readiness: Readiness::default(),
         }
     }
@@ -1051,6 +1054,32 @@ where
             resolution.upstream,
             self.gw.cfg.upstream_url.clone(),
         );
+
+        // CI clone tokens are read-only, repository-bound and consumed after one clone pair.
+        if let Some(scope) = &identity.ci_scope {
+            if !scope.single_use || !scope.repo.eq_ignore_ascii_case(&session.tenant.repo) {
+                return text(StatusCode::FORBIDDEN, "git-acl: ci token refused");
+            }
+            if matches!(route, Route::ReceivePack | Route::Pulls | Route::Secrets) {
+                return text(StatusCode::FORBIDDEN, "git-acl: ci token is read-only");
+            }
+            let mut states = self.ci_tokens.lock().unwrap();
+            match route {
+                Route::Advertise => {
+                    if states.get(&scope.jti).is_some() {
+                        return text(StatusCode::FORBIDDEN, "git-acl: ci token already used");
+                    }
+                    states.insert(scope.jti.clone(), 1);
+                }
+                Route::Upload => {
+                    if states.get(&scope.jti) != Some(&1) {
+                        return text(StatusCode::FORBIDDEN, "git-acl: ci token already used");
+                    }
+                    states.insert(scope.jti.clone(), 2);
+                }
+                _ => {}
+            }
+        }
 
         // Reads and writes resolve the caller against the verified default branch.
         match route {

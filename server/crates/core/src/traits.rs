@@ -67,6 +67,27 @@ pub trait TenantResolver: Send + Sync {
         async { Err(TenantError::Unknown) }
     }
 
+    /// Record immutable branch pusher provenance before an upstream branch write.
+    fn record_branch_pushers(
+        &self,
+        _tenant: &TenantContext,
+        _identity: &AuthenticatedIdentity,
+        _commits: &[String],
+        _person: &str,
+    ) -> impl Future<Output = Result<(), TenantError>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Notify the control plane after a committed push.
+    fn notify_ci_push(
+        &self,
+        _tenant: &TenantContext,
+        _identity: &AuthenticatedIdentity,
+        _body: &[u8],
+    ) -> impl Future<Output = Result<(), TenantError>> + Send {
+        async { Ok(()) }
+    }
+
     /// Evict control-plane membership and upstream-token state for one repository.
     fn purge_repo(
         &self,
