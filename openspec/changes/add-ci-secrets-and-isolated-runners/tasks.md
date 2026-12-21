@@ -25,8 +25,8 @@
 
 ## 3. Runner provisioning and sealed-box deposits
 
-- [ ] 3.1 Implement the exact SHA-256 repository-name derivation for secret folders and the
-  `__nosecrets__` runner, including BYO organization selection and idempotent provisioning.
+- [ ] 3.1 Implement domain-separated SHA-256 repository-name derivation (`"secret"` vs `"nosecret"`
+  prefixes), including BYO organization selection and idempotent provisioning.
 - [ ] 3.2 Create only the pinned bootstrapper workflow in empty private runner repositories and
   verify that names, commits and source content contain no tenant, repository or folder metadata.
 - [ ] 3.3 Add web and `gfct secret set|list|rm` flows for key retrieval, local `crypto_box_seal`
@@ -40,14 +40,16 @@
 
 - [ ] 4.1 Persist opaque `ci_runs` metadata and workspace CI-minute usage only. Refuse any secret
   name or value column or payload.
-- [ ] 4.2 Dispatch only `{job_id}` to the derived runner repository. Apply the branch/PR
-  cross-folder anti-exfiltration check before dispatch and record skipped jobs without hidden names.
-- [ ] 4.3 Pin and verify the bootstrapper OIDC claims, atomically consume `queued` jobs, and issue
-  a single-use 15-minute scoped token, command list and `main` allowlist.
+- [ ] 4.2 Dispatch only `{job_id}` to the derived runner repository. Enforce the branch/PR
+  cross-folder anti-exfiltration check, strip unreadable secret folders from issued runner facets,
+  and record skipped jobs without hidden names.
+- [ ] 4.3 Pin and verify bootstrapper OIDC claims (issuer, audience, repository, workflow ref,
+  unused numeric `run_id`, claim deadline), atomically consume `queued` jobs recording
+  `github_run_id`, and issue a single-use 15-minute scoped token, command list and `main` allowlist.
 - [ ] 4.4 Unset undeclared secrets, execute commands, report status with a job-scoped callback token
   and enforce timeout and CI-minute quotas.
-- [ ] 4.5 Proxy logs only after a live `main` `read+` check for every recorded source folder and
-  return opaque 404 for unauthorized callers. Add `GET /api/.../ci/runs?sha=...` tests.
+- [ ] 4.5 Enforce live `main` `read+` authorization on `GET /api/.../ci/runs?sha=...` (omitting
+  hidden runs), single-run lookup (opaque 404), and on-demand log proxying (opaque 404).
 
 ## 5. Verification and handoff
 

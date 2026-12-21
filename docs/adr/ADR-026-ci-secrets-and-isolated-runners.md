@@ -40,13 +40,17 @@ provide the policy, write boundary and GitHub API integration on which a narrowe
 
 3. **Each secret folder has an opaque empty runner repository.** GitFacet provisions a private
    repository in the dedicated `gitfacet-runners` organization through the `gitfacet-ci` GitHub
-   App. For `(workspace_id, repo_id, canonical_secret_dir)`, the name is
-   `ci-<hex(sha256(workspace_id + "\\0" + repo_id + "\\0" + canonical_secret_dir))[0..24]>`,
-   matching `^ci-[0-9a-f]{24}$`. A no-secret job uses the same derivation with
-   `__nosecrets__`. Runner repositories contain no tenant, repository or folder names, no source
-   code and only a pinned `.github/workflows/gitfacet-run.yml` bootstrapper. This works on GitHub
-   Free and gives every folder its own `actions/cache` namespace. A customer may select a BYO
-   runner organization in workspace settings.
+   App. Hash inputs are domain-separated by runner type:
+   - Secret folder `(workspace_id, repo_id, canonical_secret_dir)`:
+     `ci-<hex(sha256("secret\\0" + workspace_id + "\\0" + repo_id + "\\0" + canonical_secret_dir))[0..24]>`
+   - Repository-level no-secret runner `(workspace_id, repo_id)`:
+     `ci-<hex(sha256("nosecret\\0" + workspace_id + "\\0" + repo_id))[0..24]>`
+
+   Both forms match `^ci-[0-9a-f]{24}$` and cannot collide with any legal folder name. Runner
+   repositories contain no tenant, repository or folder names, no source code and only a pinned
+   `.github/workflows/gitfacet-run.yml` bootstrapper. This works on GitHub Free and gives every
+   folder its own `actions/cache` namespace. A customer may select a BYO runner organization in
+   workspace settings.
 
 4. **Deposits are client-side sealed boxes.** Web and CLI clients fetch `{key_id, public_key}`
    only after GitFacet verifies a human `admin` on the folder at current `main` and has provisioned
@@ -74,25 +78,34 @@ provide the policy, write boundary and GitHub API integration on which a narrowe
 
 7. **Dispatch uses a mutual OIDC claim.** GitFacet reads workflow configuration only from `main`.
    Before a branch or pull-request job is dispatched, it proves that the triggering person can read
-   every non-secret source folder readable by the `as` service identity under current `main`. A
-   mismatch skips the job with a safe record and no hidden names. Dispatch inputs contain only an
-   opaque `job_id`.
+   every folder readable by the `as` service identity under current `main`, excluding only the job's
+   `secrets_from` folder. Any mismatch skips the job with a safe record and no hidden names.
+   Whenever the triggering person cannot read `secrets_from` on `main`, the issued scoped Git clone
+   token explicitly excludes `secrets_from` (and any other secret-declaring folder unreadable by the
+   trigger) from the projected Git facet so no files inside a secret folder can ever be checked out
+   or exfiltrated by untrusted branch code. Dispatch inputs contain only an opaque `job_id`.
 
    The pinned bootstrapper has only `id-token: write` and no `contents` or `actions` permission.
    It requests a native GitHub Actions OIDC JWT with the configured audience and calls
-   `POST /api/internal/ci/claim`. GitFacet validates issuer, audience, exact repository,
-   default-branch workflow reference, run id and an atomic single-use `queued -> running` state.
-   The claim returns a single-use 15-minute scoped Git token acting as `as`, the exact `head_sha`,
-   commands pinned from `main` and the `secrets.ci` allowlist. The bootstrapper unsets every other
-   secret, runs the commands and reports the conclusion with a job-scoped callback token.
+   `POST /api/internal/ci/claim`. Because GitHub's `workflow_dispatch` endpoint returns HTTP 204
+   with no run id, `ci_runs.github_run_id` starts unset. At claim time, GitFacet validates issuer,
+   audience, exact derived repository, default-branch workflow reference, a valid non-empty numeric
+   `run_id` claim, claim TTL, and an atomic single-use `queued -> running` transition (`github_run_id
+   IS NULL`), recording `jwt.run_id` on the run row (with uniqueness per runner repository) for
+   subsequent callback validation and log fetches. The claim returns a single-use 15-minute scoped
+   Git token acting as `as` (with unreadable secret folders excluded from the projected tree), the
+   exact `head_sha`, commands pinned from `main` and the `secrets.ci` allowlist. The bootstrapper
+   unsets every other secret, runs the commands and reports the conclusion with a job-scoped
+   callback token.
 
-8. **Logs are caller-scoped and execution metadata is non-secret.** Postgres stores only opaque
-   `ci_runs` execution records, including job and repository identifiers, ref, head SHA, job name,
-   workflow directory, agent identity, source-folder log scope, status, conclusion, GitHub run id,
-   timestamps and workspace CI-minute usage. It stores no secret name or value. Logs are fetched on
-   demand from GitHub only after a live `main` check proves `read+` on every recorded source folder.
-   A failed check is an opaque 404. `GET /api/.../ci/runs?sha=...` is the clean read API for
-   Foundation 3.
+8. **Run listings and logs are caller-scoped and execution metadata is non-secret.** Postgres stores
+   only opaque `ci_runs` execution records, including job and repository identifiers, ref, head SHA,
+   job name, workflow directory, agent identity, source-folder log scope, status, conclusion,
+   recorded GitHub run id, timestamps and workspace CI-minute usage. It stores no secret name or
+   value. Both `GET /api/.../ci/runs?sha=...` and on-demand GitHub log fetches perform a live `main`
+   check requiring `read+` on every recorded source folder (and on the workflow's containing folder).
+   Unauthorized runs are omitted from list responses and answered with an opaque 404 on single-run
+   and log endpoints. `GET /api/.../ci/runs?sha=...` is the clean read API for Foundation 3.
 
 ## Consequences
 

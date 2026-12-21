@@ -9,7 +9,7 @@ workflow configuration, isolated execution and caller-scoped CI run records for 
 
 ### Requirement: Opaque per-folder runner repositories
 
-Each secret folder SHALL get an empty private repository in `gitfacet-runners` through `gitfacet-ci`. Its name is derived from workspace, repository and canonical folder with the specified SHA-256 formula and matches `^ci-[0-9a-f]{24}$`. A no-secret job uses `__nosecrets__`. Only the pinned bootstrapper is committed. Names, source code and cache state are isolated, and GitHub Free is sufficient.
+Each secret folder SHALL get an empty private repository in `gitfacet-runners` through `gitfacet-ci`. Runner names MUST domain-separate SHA-256 inputs (`"secret\0" + ws + "\0" + repo + "\0" + folder` vs `"nosecret\0" + ws + "\0" + repo`) so no folder path collides with the no-secret runner, matching `^ci-[0-9a-f]{24}$`. Only the pinned bootstrapper is committed; names, source code and caches stay isolated on GitHub Free.
 
 #### Scenario: deterministic folder isolation
 
@@ -29,11 +29,12 @@ Each secret folder SHALL get an empty private repository in `gitfacet-runners` t
 - **THEN** the new canonical path derives a different repository and requires explicit redeposit or
   migration by an administrator; the old repository is not silently adopted
 
-#### Scenario: no-secret job
+#### Scenario: no-secret job and domain separation
 
-- **WHEN** a job has no `secrets_from`
-- **THEN** it dispatches to the repository derived from `__nosecrets__`, whose bootstrapper has
-  `actions/cache` disabled
+- **WHEN** a job has no `secrets_from`, and a real closed folder is named `__nosecrets__`
+- **THEN** the no-secret job dispatches to the `"nosecret"`-prefixed repository (whose bootstrapper
+  has `actions/cache` disabled), and its derived name differs from the `"secret"`-prefixed
+  repository derived for folder `__nosecrets__`
 
 ### Requirement: Sealed-box secret deposits
 
@@ -108,7 +109,7 @@ A recognized workflow SHALL be strict YAML 1.2 with `version: 1`, a `jobs` map a
 
 ### Requirement: Cross-folder dispatch authorization
 
-Before a branch or pull-request job runs, GitFacet SHALL compute every non-secret source folder readable by `as` on `main`. The trigger must read all of them. Otherwise the job is skipped or refused with a safe record that omits hidden names. Secret jobs use the folder runner. Other jobs use the `__nosecrets__` runner.
+Before a branch or pull-request job runs, GitFacet SHALL verify the trigger holds `read+` on every folder readable by `as` on `main` except `secrets_from`; otherwise the job is skipped with a safe opaque record. Any secret folder unreadable by the trigger MUST be excluded from the claimed Git facet so its files are never checked out into the runner. Secret jobs use their folder runner; other jobs use the `"nosecret"` runner.
 
 #### Scenario: branch job cannot exfiltrate a hidden source
 
@@ -117,27 +118,37 @@ Before a branch or pull-request job runs, GitFacet SHALL compute every non-secre
 - **WHEN** a `push:branch` job is considered
 - **THEN** dispatch is skipped with an opaque safe record and no hidden folder name is returned
 
+#### Scenario: branch job checkout excludes unreadable secret folder files
+
+- **GIVEN** `agent-ci-app` has `read+` on `app/` and closed secret folder `app/prod/` (which holds
+  a private file alongside `.permissions`), while Bob holds `write` on `app/` and no rights on
+  `app/prod/`
+- **WHEN** Bob's `pull_request` job with `secrets_from: app/prod` claims its scoped Git token
+- **THEN** the runner clones `app/` and receives allowlisted `secrets.ci` env vars, while
+  `app/prod/` files are absent from the projected Git checkout
+
 #### Scenario: fully covered branch job dispatches
 
-- **GIVEN** the trigger can read every non-secret source folder readable by `agent-deploy`
+- **GIVEN** the trigger can read every folder readable by `agent-deploy` outside `secrets_from`
 - **WHEN** a `pull_request` job is considered
 - **THEN** it may dispatch with exactly one opaque job id
 
 ### Requirement: Mutual OIDC job claim
 
-Dispatch SHALL use GitHub `workflow_dispatch` and send only an opaque ULID `job_id`. The bootstrapper has only `id-token: write`, obtains a GitHub OIDC JWT and calls `/api/internal/ci/claim`. GitFacet validates issuer, audience, repository, default-branch workflow reference, run id and a single-use queued state. It returns a 15-minute scoped token, exact SHA, main-pinned commands and the secret-name allowlist.
+Dispatch SHALL send only an opaque ULID `job_id` via `workflow_dispatch`, leaving `github_run_id` unset until claimed before its deadline. The `id-token: write` bootstrapper calls `/api/internal/ci/claim` with a GitHub OIDC JWT. GitFacet validates issuer, audience, runner repository, default-branch workflow ref, unused numeric `run_id`, deadline and `queued` state, atomically recording `github_run_id` and returning a 15-minute scoped Git token, SHA, main-pinned commands and secret allowlist.
 
-#### Scenario: valid claim is single-use
+#### Scenario: valid claim is single-use and binds run id
 
-- **GIVEN** a queued job in its expected runner repository and a matching native OIDC JWT
+- **GIVEN** an unexpired queued job with unset `github_run_id` in its expected runner repository and
+  a matching native OIDC JWT carrying numeric `run_id`
 - **WHEN** the bootstrapper claims it
-- **THEN** GitFacet atomically marks it running and returns the scoped token, exact SHA, commands
-  and allowlist
+- **THEN** GitFacet atomically marks it running, records `github_run_id` on `ci_runs`, and returns
+  the scoped token, exact SHA, commands and allowlist
 
-#### Scenario: replayed or mismatched claim refused
+#### Scenario: replayed, expired, or mismatched claim refused
 
-- **WHEN** a second request reuses the job id, changes repository or workflow reference, uses the
-  wrong audience, or presents a non-GitHub issuer
+- **WHEN** a second request reuses the job id or `run_id`, arrives after the claim deadline, changes
+  repository or workflow reference, uses the wrong audience, or presents a non-GitHub issuer
 - **THEN** the claim is refused without returning a token, command or secret name
 
 #### Scenario: bootstrapper cannot use a general token
@@ -147,22 +158,30 @@ Dispatch SHALL use GitHub `workflow_dispatch` and send only an opaque ULID `job_
 
 ### Requirement: Opaque CI execution records and scoped logs
 
-Postgres SHALL store only opaque `ci_runs` execution metadata and CI-minute usage. It stores no secret names or values. Run status is available through `GET /api/.../ci/runs?sha=...`. Logs are fetched from GitHub only after a live `main` check grants `read+` on every recorded source folder. Failure returns opaque 404.
+Postgres SHALL store only non-secret `ci_runs` metadata and CI-minute usage. `GET /api/.../ci/runs?sha=...` MUST check caller `read+` live on `main` across every `log_scope_folders` entry and the workflow folder, omitting unauthorized runs silently. Single-run (`GET /api/.../ci/runs/<job_id>`) and on-demand GitHub log endpoints MUST enforce the same live `main` check and return opaque 404 on missing or unauthorized runs.
 
 #### Scenario: authorized log reader
 
-- **GIVEN** Carole has `read+` on every recorded source folder at current `main`
+- **GIVEN** Carole has `read+` on every recorded source folder and the workflow folder at current `main`
 - **WHEN** she requests a run's logs
-- **THEN** GitFacet fetches them on demand from GitHub and returns no hidden metadata
+- **THEN** GitFacet fetches them on demand from GitHub using the recorded `github_run_id` and
+  returns no hidden metadata
 
 #### Scenario: scope revoked after execution
 
 - **GIVEN** Bob could read a source folder when a run completed but no longer can at `main`
-- **WHEN** he requests that run's logs
+- **WHEN** he requests that run's logs or queries `GET /api/.../ci/runs/<job_id>`
 - **THEN** GitFacet returns opaque 404 and does not call GitHub for the log
+
+#### Scenario: hidden run omitted from listing
+
+- **GIVEN** a commit SHA has a CI run in hidden folder `rh/` and another in visible folder `app/`
+- **WHEN** Bob (who can read only `app/` at current `main`) calls `GET /api/.../ci/runs?sha=...`
+- **THEN** only the `app/` run is returned, and querying a SHA that has only `rh/` runs returns an
+  empty list with no job name, service identity or workflow directory leaked
 
 #### Scenario: run listing contains no secret material
 
-- **WHEN** a caller queries runs by SHA
+- **WHEN** an authorized caller queries visible runs by SHA
 - **THEN** the response contains execution metadata only and no secret names, values, dispatch tokens
   or hidden source paths

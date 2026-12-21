@@ -1,5 +1,47 @@
 # Spec Delta
 
+## MODIFIED Requirements
+
+### Requirement: Fields of a .permissions file
+
+A `.permissions` file SHALL accept exactly `version` (mandatory, value `2`), `inherit` (boolean), `grants` (optional map principal → role) and `secrets` (optional write-only CI secret declarations). Below the root, `inherit` MUST be written (read default `true` for legacy files) and `inherit: false` MUST grant `admin` to at least one principal. Absent or empty `grants` adds no rights beyond inheritance. Rights apply at folder granularity (ADR-001).
+
+#### Scenario: valid minimal file
+
+- **GIVEN** the file `dev/.permissions` containing `version: 2`, `inherit: true` and `grants: {"@dev": write, "alice": admin}`
+- **WHEN** alice pushes it
+- **THEN** the format validation succeeds
+
+#### Scenario: inherit left out below the root
+
+- **WHEN** alice pushes a `dev/.permissions` containing `version: 2` and `grants: {"@dev": write, "alice": admin}`
+- **THEN** the push is refused with the `format` code and the message `inherit is required: write inherit: true or inherit: false`
+
+#### Scenario: inherit left out at the root
+
+- **WHEN** etienne, repository admin, pushes a `/.permissions` containing `version: 2` and `grants: {"@all": read, "etienne": admin}`
+- **THEN** the format validation succeeds
+
+#### Scenario: version absent or different from 2
+
+- **WHEN** carole pushes a `rh/.permissions` without a `version` key, then another one with `version: 1`
+- **THEN** both pushes are refused with the `format` code and the message `version doit valoir 2` ("version must be 2")
+
+#### Scenario: closed folder without an admin of its own
+
+- **WHEN** etienne pushes an `archives/.permissions` containing `version: 2`, `inherit: false` and `grants: {}`, then one with `grants: {"@managers": read}`
+- **THEN** both pushes are refused with the `format` code and the message `inherit: false needs at least one admin in this file: repository admins don't see inside`
+
+#### Scenario: closed folder kept by one person
+
+- **WHEN** etienne pushes an `archives/.permissions` containing `version: 2`, `inherit: false` and `grants: {"etienne": admin}`
+- **THEN** the format validation succeeds, and only etienne then has access to `archives/`
+
+#### Scenario: valid file with optional secrets declaration
+
+- **WHEN** alice pushes `app/prod/.permissions` containing `version: 2`, `inherit: false`, `grants: {"alice": admin, "agent-deploy": read}` and `secrets: {ci: [STRIPE_LIVE_KEY]}`
+- **THEN** the `secrets` key is accepted by the `.permissions` field contract
+
 ## ADDED Requirements
 
 ### Requirement: Write-only CI secret declarations
