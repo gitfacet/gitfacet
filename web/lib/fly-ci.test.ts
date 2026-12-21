@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
-import { parseFlyCiConfig } from "./fly-ci-config.ts";
-import { createFlyCiClient, deriveFlySecretApp, deriveFlyNoSecretApp } from "./fly-ci-runners.ts";
+import { managedFlyAvailable, parseFlyCiConfig } from "./fly-ci-config.ts";
+import { createFlyCiClient, deriveFlySecretApp, deriveFlyNoSecretApp, safeFlySecret } from "./fly-ci-runners.ts";
 import { resolveRunnerTarget } from "./ci-provider.ts";
 import { CiRunnerNotConfiguredError } from "./github-ci-config.ts";
 import { RunnerRepoNotFoundError } from "./ci-runners.ts";
@@ -39,6 +39,39 @@ test("managed Fly is the default, with a complete verified workspace pair taking
   assert.equal(byo.installationId, 7);
   for (const [actual, bytes] of [[app, "secret\0w\0r\0prod"], [deriveFlyNoSecretApp("w", "r"), "nosecret\0w\0r"]]) {
     assert.equal(actual, "gfct-ci-" + createHash("sha256").update(bytes).digest("hex").slice(0, 24));
+  }
+});
+
+test("settings show managed CI as unavailable for disabled or invalid Fly configurations", () => {
+  assert.equal(managedFlyAvailable(env), true);
+  assert.equal(managedFlyAvailable({ FLY_CI_MODE: "mock" }), true);
+  assert.equal(managedFlyAvailable({}), false);
+  for (const invalid of [
+    { FLY_CI_MODE: "fly", FLY_CI_ORG: "incomplete" },
+    { ...env, FLY_CI_RUNNER_IMAGE: "runner:latest" },
+    { ...env, FLY_CI_API_URL: "invalid" },
+    { FLY_CI_MODE: "mock", NODE_ENV: "production" },
+  ]) {
+    assert.equal(managedFlyAvailable(invalid), false);
+    assert.throws(() => parseFlyCiConfig(invalid));
+  }
+});
+
+test("Fly reserves runner and transport variables before depositing or launching", async () => {
+  const client = createFlyCiClient({ ...config, fetch: async () => assert.fail("unexpected Fly request") });
+  assert.equal(safeFlySecret("CI_DEPLOY_TOKEN"), true);
+  for (const name of [
+    "GITFACET_CI_URL", "GITFACET_JOB_ID", "GITFACET_OIDC_AUDIENCE", "GITHUB_TOKEN",
+    "FLY_API_SOCKET", "FLY_APP_NAME", "FLY_MACHINE_ID", "FLY_REGION", "FLY_CUSTOM",
+    "HOME", "PATH", "PWD", "OLDPWD", "SHLVL", "CI", "BASH_ENV", "LD_PRELOAD", "SHELLOPTS",
+    "GIT_CONFIG", "CURL_HOME", "HTTPS_PROXY", "CALLBACK_TOKEN", "lowercase",
+  ]) {
+    assert.equal(safeFlySecret(name), false, name);
+    await assert.rejects(client.setSecret(app, name, "value"), /Reserved/);
+    await assert.rejects(client.launchMachine(app, {
+      jobId: "job", noSecret: false, allowlist: ["TOKEN", name],
+      ciUrl: "https://ci.test", image: config.image, audience: config.audience,
+    }), /Reserved/);
   }
 });
 

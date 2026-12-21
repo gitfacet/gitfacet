@@ -26,6 +26,7 @@ enum Command {
     Set {
         #[arg(long)]
         dir: String,
+        /// Read from stdin, removing one final LF or CRLF.
         #[arg(long)]
         value_stdin: bool,
         name: String,
@@ -61,11 +62,21 @@ fn request(url: &str, token: &str, body: Value) -> Result<Value> {
     Ok(value)
 }
 
+fn read_piped_value(mut input: impl Read) -> Result<String> {
+    let mut value = String::new();
+    input.read_to_string(&mut value)?;
+    if value.ends_with('\n') {
+        value.pop();
+        if value.ends_with('\r') {
+            value.pop();
+        }
+    }
+    Ok(value)
+}
+
 fn read_value(from_stdin: bool) -> Result<String> {
     if from_stdin {
-        let mut value = String::new();
-        io::stdin().read_to_string(&mut value)?;
-        return Ok(value);
+        return read_piped_value(io::stdin().lock());
     }
     Ok(rpassword::prompt_password("Secret value: ")?)
 }
@@ -154,6 +165,30 @@ pub fn run(args: Args) -> Result<std::process::ExitCode> {
 mod tests {
     use super::*;
     use crypto_box::SecretKey;
+
+    #[test]
+    fn piped_value_removes_only_one_final_line_ending() {
+        for (input, expected) in [
+            ("TOKEN\n", "TOKEN"),
+            ("TOKEN\r\n", "TOKEN"),
+            ("TOKEN\n\n", "TOKEN\n"),
+            ("TOKEN\r\n\r\n", "TOKEN\r\n"),
+            ("TOKEN\r", "TOKEN\r"),
+            (" TOKEN ", " TOKEN "),
+            ("", ""),
+        ] {
+            assert_eq!(read_piped_value(input.as_bytes()).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn piped_openssh_key_preserves_interior_line_endings() {
+        let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nfirst\r\nsecond\n-----END OPENSSH PRIVATE KEY-----";
+        for suffix in ["", "\n", "\r\n"] {
+            let input = format!("{key}{suffix}");
+            assert_eq!(read_piped_value(input.as_bytes()).unwrap(), key);
+        }
+    }
 
     #[test]
     fn deposit_is_strictly_provider_specific() {

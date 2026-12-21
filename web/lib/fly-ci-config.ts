@@ -36,3 +36,12 @@ export function parseFlyCiConfig(env: Record<string, string | undefined> = proce
   if (region && !/^[a-z0-9]{3}$/.test(region)) throw new Error("Invalid FLY_CI_REGION");
   return { mode, token, org, image, region, apiUrl: api.href.replace(/\/+$/, ""), audience: flyAudience(env) };
 }
+
+// Settings must remain accessible to admins even when the managed backend is misconfigured.
+export function managedFlyAvailable(env: Record<string, string | undefined> = process.env): boolean {
+  try {
+    return parseFlyCiConfig(env).mode !== "disabled";
+  } catch {
+    return false;
+  }
+}

@@ -11,8 +11,15 @@ export function deriveFlyNoSecretApp(workspaceId: string, repoId: string) {
 
 // Process secrets are present before the first instruction of the runner. Never
 // let a declaration configure its loader, shell, HTTP client or Git transport.
+const reservedNames = new Set([
+  "CI", "PATH", "HOME", "PWD", "OLDPWD", "SHLVL", "SHELLOPTS", "ENV", "IFS", "CDPATH", "PS4",
+  "LANG", "LANGUAGE", "TMPDIR", "TZ", "LOCPATH", "CALLBACK_TOKEN", "ALL_PROXY", "HTTP_PROXY",
+  "HTTPS_PROXY", "NO_PROXY",
+]);
+const reservedPrefixes = /^(?:FLY_|LD_|DYLD_|BASH|GIT_|CURL_|PYTHON|SSL_|LC_|MALLOC_|GCONV_|OPENSSL_)/;
+
 export function safeFlySecret(name: string) {
-  return validSecretName(name) && !/^(?:LD_|DYLD_|BASH|GIT_|CURL_|FLY_API_SOCKET$|PYTHON|SSL_|LC_|MALLOC_|GCONV_|OPENSSL_|(?:ALL|HTTP|HTTPS|NO)_PROXY$|(?:PATH|HOME|PWD|OLDPWD|SHELLOPTS|ENV|IFS|CDPATH|PS4|SHLVL|LANG|LANGUAGE|TMPDIR|TZ|LOCPATH|CALLBACK_TOKEN)$)/.test(name);
+  return validSecretName(name) && !reservedNames.has(name) && !reservedPrefixes.test(name);
 }
 
 export type LaunchInput = {

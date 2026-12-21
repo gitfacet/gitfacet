@@ -15,11 +15,16 @@ Route each job's Git requests to the same gateway process for single-use enforce
 
 Fly deposits pass through GitFacet memory over TLS to Fly Vault. Disable body capture on
 proxies, tracing and logs. A separate Fly App holds each folder's secrets. Only names declared
-on `main` are bound at launch. Avoid shell, loader and transport control variables such as
-`BASH_ENV`, `PATH` or `GIT_CONFIG`. An ephemeral machine claims with Fly OIDC. The runner masks
+on `main` are bound at launch. Fly rejects `FLY_*`, `CI`, and shell, loader and transport
+control variables such as `BASH_ENV`, `PATH` or `GIT_CONFIG`. Both providers reserve
+`GITFACET_*` and `GITHUB_*`. An ephemeral machine claims with Fly OIDC. The runner masks
 literal secret lines in output before uploading at most 1 MiB. GitFacet expires logs after
 seven days. Schedule authenticated CI reconciliation for idle repositories to reclaim expired
 rows and clean orphan secrets. Expired logs are unreadable even between sweeps.
+
+For both providers, `gfct secret set --value-stdin` removes one final LF or CRLF and preserves
+interior line breaks. To retain a final newline in a key file, append one extra newline when
+piping it into the CLI.
 
 ### Local verification
 
