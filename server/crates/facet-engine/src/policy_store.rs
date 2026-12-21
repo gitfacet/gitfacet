@@ -1367,13 +1367,10 @@ impl PolicyStore for NativePolicyStore {
                 .lines()
                 .map(str::to_string)
                 .collect();
-            if !paths.iter().any(|p| is_policy_path(p.as_bytes())) {
-                return Ok(false);
-            }
-            if paths.iter().any(|p| {
-                p.starts_with(".org/") || !p.ends_with("/.permissions") && p != ".permissions"
-            }) {
-                return Ok(true);
+            match classify_policy_diff(&paths) {
+                PolicyDiff::NoPolicyChanges => return Ok(false),
+                PolicyDiff::OrgChanged => return Ok(true),
+                PolicyDiff::PermissionsOnly => {}
             }
             let before_acl = me.rules_files(s, &a).await.ok().and_then(|(_, files)| {
                 acl::Acl::from_files(files.iter().map(|(p, t)| (p.as_str(), t.as_str()))).ok()
@@ -1461,9 +1458,34 @@ impl PolicyStore for NativePolicyStore {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolicyDiff {
+    NoPolicyChanges,
+    OrgChanged,
+    PermissionsOnly,
+}
+
+fn classify_policy_diff(paths: &[String]) -> PolicyDiff {
+    let mut saw_permissions = false;
+    for p in paths {
+        if !is_policy_path(p.as_bytes()) {
+            continue;
+        }
+        if p.starts_with(".org/") {
+            return PolicyDiff::OrgChanged;
+        }
+        saw_permissions = true;
+    }
+    if saw_permissions {
+        PolicyDiff::PermissionsOnly
+    } else {
+        PolicyDiff::NoPolicyChanges
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::native_period_rule;
+    use super::{classify_policy_diff, native_period_rule, PolicyDiff};
     use gitacl_core::{PeriodRule, Sha256};
 
     #[test]
@@ -1480,5 +1502,26 @@ mod tests {
         assert!(rule.may_have_visible_descendants("a/secret"));
         assert!(rule.matches_path("a/secret/open/note.md"));
         assert!(!rule.matches_path("a/secret/private.md"));
+    }
+
+    #[test]
+    fn mixed_content_and_permissions_commit_stays_permissions_only() {
+        let paths = vec![
+            "app/README.md".to_string(),
+            "app/prod/.permissions".to_string(),
+            "app/src/main.rs".to_string(),
+        ];
+        assert_eq!(classify_policy_diff(&paths), PolicyDiff::PermissionsOnly);
+        assert_eq!(
+            classify_policy_diff(&["app/README.md".to_string()]),
+            PolicyDiff::NoPolicyChanges
+        );
+        assert_eq!(
+            classify_policy_diff(&[
+                "app/prod/.permissions".to_string(),
+                ".org/identities.yaml".to_string(),
+            ]),
+            PolicyDiff::OrgChanged
+        );
     }
 }
