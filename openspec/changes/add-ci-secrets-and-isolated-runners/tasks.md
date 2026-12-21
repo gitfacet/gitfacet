@@ -1,0 +1,58 @@
+# Implementation tasks
+
+## 1. Permission format and policy authority
+
+- [ ] 1.1 Extend the `.permissions` parser and schema with optional `secrets.ci`, rejecting
+  `secrets.local`, duplicate names, invalid names, reserved prefixes and more than 100 entries.
+- [ ] 1.2 Enforce the root, `inherit: false`, no-`@all` and effective-human-admin guardrails with
+  generic `format` refusals. Keep legacy files without `secrets` valid.
+- [ ] 1.3 Add tests proving that a declaration-only edit does not create a visibility period or
+  facet history rewrite, while a visibility edit still follows existing period semantics.
+- [ ] 1.4 Treat policy declarations on non-default branches as ordinary content until merge to
+  `main`, consistent with ADR-024.
+
+## 2. Workflow format and push control
+
+- [ ] 2.1 Validate root and folder `.gitfacet/ci.yaml` paths, strict YAML 1.2, size, symlink,
+  case-variant and `.org/` exclusions.
+- [ ] 2.2 Validate `version: 1`, `jobs`, triggers, confined paths, service identity, one
+  `secrets_from`, bounded timeout and non-empty command list against `main`.
+- [ ] 2.3 Require a human `admin` on the workflow folder for create, edit and delete. Require a
+  human `admin` on every referenced secret folder for the relevant job changes, with opaque
+  `non-autorise` responses for hidden folders.
+- [ ] 2.4 Add P-14 regression tests for an `app/` administrator attempting to point a job at a
+  hidden `app/prod` folder.
+
+## 3. Runner provisioning and sealed-box deposits
+
+- [ ] 3.1 Implement the exact SHA-256 repository-name derivation for secret folders and the
+  `__nosecrets__` runner, including BYO organization selection and idempotent provisioning.
+- [ ] 3.2 Create only the pinned bootstrapper workflow in empty private runner repositories and
+  verify that names, commits and source content contain no tenant, repository or folder metadata.
+- [ ] 3.3 Add web and `gfct secret set|list|rm` flows for key retrieval, local `crypto_box_seal`
+  encryption, ciphertext forwarding and declaration commits by a human folder admin.
+- [ ] 3.4 Add tests proving service accounts, write-only users, stale key ids and invalid quotas
+  cannot deposit or remove secrets, and that plaintext is absent from logs and database writes.
+- [ ] 3.5 Implement declaration-first revocation and a bounded orphan reconciliation sweep with a
+  documented grace period. Test a revert inside and outside that window.
+
+## 4. Dispatch, claim and execution
+
+- [ ] 4.1 Persist opaque `ci_runs` metadata and workspace CI-minute usage only. Refuse any secret
+  name or value column or payload.
+- [ ] 4.2 Dispatch only `{job_id}` to the derived runner repository. Apply the branch/PR
+  cross-folder anti-exfiltration check before dispatch and record skipped jobs without hidden names.
+- [ ] 4.3 Pin and verify the bootstrapper OIDC claims, atomically consume `queued` jobs, and issue
+  a single-use 15-minute scoped token, command list and `main` allowlist.
+- [ ] 4.4 Unset undeclared secrets, execute commands, report status with a job-scoped callback token
+  and enforce timeout and CI-minute quotas.
+- [ ] 4.5 Proxy logs only after a live `main` `read+` check for every recorded source folder and
+  return opaque 404 for unauthorized callers. Add `GET /api/.../ci/runs?sha=...` tests.
+
+## 5. Verification and handoff
+
+- [ ] 5.1 Add end-to-end tests for `push:main`, `push:branch`, no-secret jobs, secret jobs,
+  revocation, folder rename, cache isolation and GitHub Free repository-secret behavior.
+- [ ] 5.2 Verify no requirement title in this change collides with any active canonical spec or
+  unarchived change.
+- [ ] 5.3 Run the strict OpenSpec validator and document the result.

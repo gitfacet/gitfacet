@@ -1,0 +1,71 @@
+# Spec Delta
+
+## ADDED Requirements
+
+### Requirement: Write-only CI secret declarations
+
+A version 2 `.permissions` file MAY contain an optional `secrets` mapping. V1 SHALL accept only `secrets.ci` and SHALL reject `secrets.local` with code `format`. `secrets.ci` SHALL be a unique YAML list of names matching `^[A-Z][A-Z0-9_]{0,63}$`, with at most 100 entries. `GITHUB_` and `GITFACET_` prefixes are reserved. Files without `secrets` remain valid.
+
+#### Scenario: a valid CI declaration
+
+- **GIVEN** `deploy/.permissions` is version 2 and has `secrets: {ci: [STRIPE_LIVE_KEY, RAILWAY_DEPLOY_TOKEN]}`
+- **WHEN** an authorized administrator pushes the file
+- **THEN** the permission file is accepted and no secret value is read from the commit
+
+#### Scenario: missing optional declaration remains compatible
+
+- **GIVEN** a version 2 `.permissions` file has no `secrets` key
+- **WHEN** it is parsed
+- **THEN** it remains valid with no CI secret names
+
+#### Scenario: malformed name, duplicate or quota overflow
+
+- **WHEN** a declaration contains `stripe_live_key`, a duplicate name, or 101 names
+- **THEN** the push is refused with code `format`
+
+#### Scenario: reserved provider name
+
+- **WHEN** a declaration contains `GITHUB_TOKEN` or `GITFACET_INTERNAL`
+- **THEN** the push is refused with code `format` and identifies the reserved prefix
+
+#### Scenario: local slot is reserved
+
+- **WHEN** a version 2 `.permissions` file contains `secrets.local`
+- **THEN** the push is refused with code `format` and says that V1 supports only write-only `secrets.ci`
+
+### Requirement: Secret declaration isolation guardrails
+
+A non-empty `secrets.ci` MUST be in a non-root folder with explicit `inherit: false`, no `@all` grant and an effective declared human `admin`. The existing closed-folder rule applies. A root, inherited, public or service-only declaration MUST be refused with code `format`. A names-only edit MUST NOT change visibility periods or facet history. A side-branch declaration has no authority until merged to `main`.
+
+#### Scenario: CI secrets require an isolated folder
+
+- **WHEN** `deploy/.permissions` declares a non-empty `secrets.ci` list with `inherit: false`, a
+  named human `admin`, and no `@all`
+- **THEN** the declaration is accepted
+
+#### Scenario: root declaration refused
+
+- **WHEN** the root `.permissions` declares a non-empty `secrets.ci`
+- **THEN** the push is refused with code `format`
+
+#### Scenario: inherited or public declaration refused
+
+- **WHEN** a non-root file declares `secrets.ci` with `inherit: true` or grants `@all`
+- **THEN** the push is refused with code `format`
+
+#### Scenario: service-only folder refused
+
+- **WHEN** a closed folder's only `admin` grant resolves to a `type: service` identity
+- **THEN** the push is refused with the existing closed-folder administrator error
+
+#### Scenario: declaration-only edit keeps facet history stable
+
+- **GIVEN** a folder's effective `grants` and `inherit` do not change
+- **WHEN** its `secrets.ci` list changes on `main`
+- **THEN** no new visibility period is created and no facet history rewrite is scheduled
+
+#### Scenario: non-default declaration has no authority
+
+- **WHEN** a feature branch adds or edits `secrets.ci`
+- **THEN** branch reads and CI dispatch continue to use `main`, and the side declaration grants no
+  access and provisions no runner

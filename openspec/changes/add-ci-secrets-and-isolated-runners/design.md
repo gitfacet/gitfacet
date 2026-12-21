@@ -1,0 +1,328 @@
+# Foundation 4 design
+
+## Scope and invariants
+
+Foundation 4 adds write-only CI secrets and isolated GitHub Actions execution on top of ADR-024's
+single `main` policy authority. An environment is an isolated folder whose `.permissions` has
+`inherit: false` and identities with access. The design has no `dev`, `ci` or `prod` environment
+names and introduces no Postgres secret table.
+
+The implementation keeps these invariants.
+
+1. A secret value is encrypted before it leaves the browser or CLI. GitFacet forwards ciphertext
+   and never decrypts, logs or persists plaintext.
+2. A non-empty `secrets.ci` declaration is a closed, non-root folder with no `@all` grant and an
+   effective declared human administrator. `secrets.local` is rejected in V1.
+3. `main` is the only authority for secret declarations, workflow configuration, identity
+   resolution, service rights and command bytes. A side branch cannot grant CI authority.
+4. A secret folder maps to exactly one opaque private runner repository. The repository name is
+   derived from the workspace, repository and canonical folder, not from customer names.
+5. A job receives only a single opaque dispatch id. A bootstrapper must prove its GitHub OIDC
+   identity and consume a queued job exactly once before it receives commands or a scoped Git token.
+6. A job can expose only the names declared on current `main`. Removing a declaration blocks
+   exposure before GitHub secret cleanup completes.
+7. A log response is authorized from current `main` rights for every recorded source folder.
+
+## Existing implementation boundaries
+
+The target is `origin/main` at the worktree base. The following existing symbols are the semantic
+or integration boundaries. New Foundation 4 code should call these boundaries rather than create a
+second ACL or facet implementation.
+
+| Area | Existing source and symbols | Foundation 4 responsibility |
+| --- | --- | --- |
+| Permission syntax | `server/crates/acl/src/parse.rs`: `RawPerm`, `parse_permissions`, `permissions_dir`, `Acl::from_files`, `MAX_RIGHTS_FILE_BYTES` | Add optional declaration data to the parsed v2 model while preserving files without `secrets`. Keep values out of the model. |
+| Push format | `server/crates/acl/src/push_policy.rs`: `Code`, `Refusal`, `PushContext`, `check_push`, `check_branch_push`, `needs_text`, `rights_kind`, `validate_change`, `validate_permissions` | Validate secret names, isolation guardrails and workflow paths. Use `Code::Format` for shape violations and existing generic authorization rendering for hidden targets. |
+| Reader sets | `readers`, `readers_subset`, `same_readers` in `push_policy.rs` | Compare effective source-folder readers for the branch and pull-request anti-exfiltration predicate. `read+` means `read` or a stronger effective role. |
+| History | `server/crates/acl/src/periods.rs`: `RightsHistory`, `RightsState`; `server/crates/acl/src/facet_periods.rs`: `Acl::compile_native`, `RightsHistory::view_native`, `NativePeriodRule`, `NativeView` | Exclude secret-name-only changes from visibility-period inputs. Preserve normal period boundaries when `inherit` or `grants` change. |
+| Native facets | `server/crates/facet-engine/src/project.rs`: `classify_event`, `project_facet`; `server/crates/facet-engine/src/tree.rs`: `filter_tree_native_memoized`; `server/crates/facet-engine/src/freshness.rs`: `FreshnessGate`, `rules_semantically_equal`; `server/crates/facet-engine/src/refs.rs`: `commit_facet_transaction` | Reuse existing policy snapshots and transaction fences. A declaration-only edit invalidates CI metadata, not folder visibility or facet history. |
+| Branch authority | `server/crates/acl/src/push_policy.rs`: `check_branch_push`; ADR-024 main snapshot | Treat side-branch `.permissions` and `.gitfacet/ci.yaml` as ordinary content with no authority until merge to `main`. |
+| GitHub storage | `web/lib/github-storage.ts`: `generateOpaqueRepoName`, `isOpaqueRepoName`, `InstallationMutationQueue`, `createStorageTokenProvider`, `createStorageClient`, `request`, `createMockStorageBackend` | Reuse the bounded GitHub request, queue and token patterns with the separate CI App and runner organization. CI names have a separate derivation and must not use storage names. |
+| Web storage facade | `web/lib/server/github-storage.ts`: `storageConfig`, `storageTokens`, `storageClient` | Keep CI App credentials and organization selection in a separate configuration boundary from managed storage. |
+| Gateway routing | `server/crates/gateway/src/proxy.rs`: `Route`, `route`, `App` | Keep Git Smart HTTP and the internal claim boundary separate. The claim endpoint is authenticated by validated GitHub OIDC, not by a repository clone token. |
+
+The implementation must not claim that a new symbol already exists in these files. New CI service
+code can be introduced beside the existing boundaries, with tests that exercise the boundary
+symbols named above.
+
+## Permission representation and validation
+
+### Parsed state
+
+The existing `PermFile` and `Scope` carry effective visibility and grants. Foundation 4 adds a
+separate optional declaration field to the v2 permission representation. The field stores only an
+ordered or canonicalized set of names. It does not contain values, key ids, ciphertext, runner
+names or GitHub identifiers. The order used for semantic comparison is sorted and deduplicated.
+
+`parse_permissions` continues to accept the current v2 shape. It accepts a missing `secrets` key
+for backward compatibility. A `secrets` value must be a mapping with only `ci`. `ci` must be a
+sequence of unique strings with the schema pattern and 100-entry limit. `secrets.local` is rejected
+with a clear V1 message. The JSON schema in `docs/permissions.schema.json` expresses the version,
+array, uniqueness, quota and name pattern. The Rust validator remains authoritative for push-time
+errors and isolation checks.
+
+Validation is ordered to preserve existing refusal safety.
+
+1. Existing path and identity authorization runs first. A caller who cannot edit the policy file
+   receives the normal opaque authorization response.
+2. The YAML mapping is parsed strictly with the existing duplicate-key and anchor protections.
+3. Name syntax, duplicate names, quota and reserved prefixes return `Code::Format`.
+4. `secrets.ci` is required to be empty at the root, and a non-empty list below the root requires
+   an explicit `inherit: false` and no `@all` key in that file's `grants`.
+5. The closed-folder check resolves grants against `.org/identities.yaml` and groups. At least one
+   effective `admin` must be a human `type: user`. A service account never satisfies this guard.
+6. A declaration on a non-default branch is parsed as ordinary text by `check_branch_push` and is
+   not loaded into the main policy snapshot.
+
+A declaration-only change has no effect on `Acl::compile_native`, `RightsHistory::view_native`,
+`NativePeriodRule`, or `NativeView`. The facet event classifier must compare effective visibility
+before scheduling a period or rewrite. A change to `inherit` or `grants` still follows the existing
+period and freshness behavior.
+
+### Schema and error contract
+
+`secrets.local` is physically separate in the syntax even though its value is not accepted. The
+error says that V1 supports only write-only `secrets.ci` and that a readable local feature will use
+the reserved slot with an external OIDC vault. This prevents a future implementation from silently
+moving a CI value into a readable local channel.
+
+The schema's negative prefix pattern rejects `GITHUB_` and `GITFACET_`. The Rust validator repeats
+that check so a schema consumer cannot bypass push control. Error text may identify the invalid
+name when the policy file itself is visible to the pusher. Hidden-folder redaction continues to use
+the existing `sanitize_directory_error` path in `push_policy.rs`.
+
+## Workflow configuration
+
+### Path recognition
+
+A workflow is recognized only at `.gitfacet/ci.yaml` or `<dir>/.gitfacet/ci.yaml` where `<dir>` is
+outside `.org/`. The path is compared after Git's normalized path checks. A case or Unicode variant,
+symlink, submodule, file above 64 KiB, or `.org` descendant is refused. The existing `needs_text`
+and path collision checks are extended so workflow text is available to validation while remaining
+ordinary content on a side branch.
+
+A workflow is not part of `.permissions` and does not grant itself rights. On `main`, `check_push`
+checks the workflow folder admin before parsing. On a non-default branch, `check_branch_push` keeps
+its existing policy-file rule and the workflow remains inert until merged.
+
+### Strict document
+
+The document is YAML 1.2 with duplicate keys, anchors, aliases and tags refused. Unknown fields are
+refused. The shape is:
+
+```yaml
+version: 1
+jobs:
+  deploy:
+    on: [push:main, pull_request]
+    paths: [app/**]
+    as: agent-deploy
+    secrets_from: app/prod
+    run:
+      - ./scripts/deploy.sh
+    timeout_minutes: 20
+```
+
+`jobs` is a non-empty map with stable job ids. `on` accepts one or more of `push:main`,
+`push:branch` and `pull_request`. `paths`, when present, is a list of validated globs and every
+literal or pattern prefix remains below the workflow's containing folder. `as` must name an
+`agent-*` service identity in the `main` `.org/identities.yaml`. A person, undeclared identity or
+service account with a forbidden grant is rejected.
+
+`secrets_from` is optional and names at most one folder. The folder must exist in the `main`
+snapshot, be `inherit: false`, have a non-empty `secrets.ci`, and be authorized for the pusher by
+the `controle-push` ownership rule. The `as` identity must have effective `read+` on that folder.
+`run` is a non-empty list of shell command strings or a single multiline script represented by the
+same normalized command list. `timeout_minutes` defaults to 15 and accepts positive integers up to
+60. The normalized document is hashed for the job record, while command bytes are read again from
+`main` at claim time.
+
+The workflow parser is strict on `main` and never evaluates a branch or pull-request copy. A job
+change that alters `run`, `as`, `on`, `paths` or `secrets_from` is a workflow policy change even
+when the file remains at the same path. It requires a human admin on the workflow folder. A job
+with `secrets_from` also requires a human admin on the secret folder. The check is performed before
+any existence-specific error, and hidden or missing folders use generic `non-autorise`.
+
+## Runner repository lifecycle
+
+### Derivation and provisioning
+
+Canonicalize the secret folder as the path used by `permissions_dir`, without a leading or trailing
+slash. Compute UTF-8 bytes for:
+
+```text
+workspace_id + NUL + repo_id + NUL + canonical_secret_dir
+```
+
+Hash with SHA-256, lower-case the digest, and take its first 24 hexadecimal characters. Prefix it
+with `ci-`. The no-secret repository uses the exact same function with `__nosecrets__` as the
+canonical final component. The derivation is independent of tenant, workspace or repository
+handles.
+
+The CI App is installed only in `gitfacet-runners` by default. Its installation token is scoped to
+one derived repository for normal operations. Repository creation uses a short-lived administration
+permission and `private: true`, `auto_init: false`, with issues, projects and wiki disabled. The
+existing `InstallationMutationQueue` and `request` retry classification are reused, with a separate
+queue and credentials from managed storage. A 422 already-exists response is recovered only after
+reading the repository and checking its exact opaque name, private flag and default branch.
+
+Provisioning is idempotent. It creates the repository, writes the pinned bootstrapper workflow as
+the only commit, and verifies the commit tree contains no other file. A runner repository is never
+used as a source clone and never receives business code. The customer BYO runner organization uses
+the same derivation and bootstrapper policy after workspace settings select the organization.
+
+A folder rename changes the canonical input and therefore the repository. No automatic migration
+copies values from the old repository. The old repository remains subject to reconciliation and
+operator retention policy, with no name or path metadata added to it.
+
+### Secret deposit protocol
+
+The client first asks GitFacet for the current key id and GitHub repository public key. The request
+includes the canonical secret folder and name. GitFacet resolves the caller's human identity and
+checks `admin` at current `main`, verifies the runner repository and returns `{key_id, public_key}`.
+A service identity, a `write` user, a stale policy snapshot or an unprovisioned repository gets an
+opaque refusal.
+
+The browser or CLI applies `crypto_box_seal` to the UTF-8 secret locally. The only value sent back
+is `{name, key_id, encrypted_value}`. GitFacet validates the name against the current declaration,
+checks the quota, re-resolves the human admin at `main`, and passes ciphertext to the GitHub
+repository-secrets API. It never has a decryption key. If the name was absent, it writes a normal
+policy commit that adds only the name to `secrets.ci`, using the gateway's existing CAS and
+`check_push` path. If the commit loses its lease, the GitHub secret is retained as an orphan until
+reconciliation rather than being exposed or silently overwritten.
+
+`gfct secret list` returns declared names and a status derived from the repository secret metadata.
+It never returns values. `gfct secret rm` first performs the same human-admin check, removes the
+GitHub secret through the CI App and removes the name through a policy commit. A failed policy
+commit does not claim revocation until the declaration is absent from `main`.
+
+### Revocation and reconciliation
+
+The bootstrapper receives the current allowlist only at claim time. Before invoking user commands,
+it obtains the job's pinned `main` declaration digest, unsets every environment variable that is not
+in the allowlist and exports only allowlisted names from GitHub Actions secret interpolation. A
+name removed by a Git push is therefore blocked on the next job immediately, even when the GitHub
+secret still exists.
+
+A bounded sweep lists each derived repository's secret names, compares them with current `main`
+declarations and marks absent names with an orphan timestamp. After the documented grace period,
+the sweep removes the orphan by the normal GitHub delete-secret endpoint. A declaration restored
+before expiry clears the orphan mark. The sweep has a bounded page size, retry budget and per-run
+work limit. It does not claim a GitHub soft-delete operation.
+
+## Dispatch and execution
+
+### Job record and triggers
+
+A dispatch creates an opaque ULID `job_id` and a `ci_runs` row containing `repo_id`, triggering
+`ref`, exact `head_sha`, normalized `job_name`, workflow directory, `agent_identity`,
+`log_scope_folders`, status `queued`, empty conclusion, optional GitHub run id, timestamps and
+workspace CI-minute accounting fields. It contains no secret names, ciphertext, values, dispatch
+inputs or source paths that are hidden from the caller. The workflow path and source folders are
+stored only where needed for authorization and are returned only after the caller passes live
+rights checks.
+
+`push:main` runs use the merged `main` head. `push:branch` and `pull_request` jobs use the exact
+trigger head, but workflow commands and `as` identity always come from `main`. The dispatch request uses GitHub `workflow_dispatch` and contains exactly `{job_id}`. GitHub titles, paths, branch code, tokens and secret names
+are excluded from inputs.
+
+Before dispatching a branch or pull-request job, compute all non-secret source folders readable by
+`as` from the current `main` ACL. Use `readers` and `readers_subset` with the same identity universe
+as push validation. The trigger identity must read every resulting folder. If any comparison fails,
+mark the run skipped or refused with a fixed safe reason and omit the folder name. The same check
+runs for `push:main` when its trigger identity is not the service identity.
+
+A job with `secrets_from` dispatches to that folder's derived repository. A job without it uses the
+repository-level no-secret runner. No runner receives a GitFacet upstream GitHub token. The
+bootstrapper's GitHub token has only `id-token: write`.
+
+### Mutual OIDC claim
+
+The bootstrapper requests a native GitHub Actions OIDC JWT with the fixed audience configured for
+GitFacet. It calls `POST /api/internal/ci/claim` with only `job_id` and the JWT. The claim verifier
+fetches and caches GitHub JWKS under the same bounded network policy as other external calls. It
+requires:
+
+- `iss` exactly `https://token.actions.githubusercontent.com`
+- the configured exact audience
+- the exact derived runner repository
+- a `workflow_ref` that points to the pinned bootstrapper on the default branch
+- the expected GitHub `run_id`
+- a job row in `queued` state
+
+The state transition to `running` is atomic and single-use. A second claim, a different repository,
+wrong workflow reference, wrong audience or non-GitHub issuer returns the same closed refusal class
+without a token or command data.
+
+On success, the claim returns a single-use token valid for 15 minutes. The token acts as the
+`as` service identity and is limited to the exact `head_sha` and facet that identity can read. The
+bootstrapper clones through the GitFacet gateway, never directly from upstream GitHub. It receives
+normalized command bytes from the verified `main` workflow and the exact `secrets.ci` name allowlist
+from the same snapshot. The bootstrapper unsets non-allowlisted variables, runs within the bounded
+timeout and reports status and conclusion with a job-scoped callback token. The callback cannot
+claim another job or read logs.
+
+### Branch and pull-request anti-exfiltration
+
+The check is deliberately based on the source folders readable by the service identity, not only
+on folders named in `paths`. A branch can add a command that reads any path in the service facet,
+so the trigger must be authorized for the complete non-secret source set. Secret folders are never
+included in source content. If the service can read a hidden source folder, dispatch is skipped
+before the runner receives branch code. The record contains only a fixed redacted reason.
+
+## Storage, logs and quotas
+
+Postgres has one execution table for CI runs. Its columns are the opaque job id, repository and ref
+identifiers, exact head SHA, normalized job name, workflow directory, service identity, log-scope
+folder identifiers, lifecycle status, conclusion, GitHub run id, created, started and finished
+timestamps, and workspace CI-minute usage. Secret names and values are structurally absent. A
+migration must reject accidental secret columns in review and tests must inspect serialized rows.
+
+`GET /api/.../ci/runs?sha=...` returns statuses and conclusions suitable for Foundation 3. It does
+not expose dispatch inputs, callback tokens, GitHub repository names, secret names or hidden source
+folders to a caller who cannot read them.
+
+Log retrieval is a separate on-demand operation. Before calling the GitHub Actions API, resolve the
+caller against the fresh `main` ACL and require effective `read+` on every folder in
+`log_scope_folders`. A missing run, hidden run and failed scope check share an opaque 404 and the
+same bounded timing class. A caller who loses access after execution therefore cannot retain log
+access. GitHub log bytes are streamed or bounded in memory and are not written to Postgres.
+
+CI-minute usage is charged when a run reaches a terminal state, with an in-flight reservation to
+prevent concurrent bypass. The workspace quota response is generic and contains no secret or hidden
+folder information. Timeout and callback failures close the run with a safe conclusion and trigger
+reconciliation of any declaration changes.
+
+## Security and failure behavior
+
+- GitHub Actions OIDC keys, audience and workflow reference are checked on every claim. JWKS
+  rotation is handled by bounded refresh after a signature-key miss.
+- Runner provisioning fails closed. A name collision that does not match the exact expected opaque
+  repository is treated as a provisioning error and never reused.
+- A stale `main` snapshot, invalid `.permissions`, invalid identity directory or invalid workflow
+  prevents dispatch and secret deposit. The service never falls back to a previous policy.
+- A hidden folder is represented by the same generic refusal as a missing folder in push control,
+  workflow ownership and log authorization.
+- GitHub API errors are classified with the existing bounded retry behavior. A retry never repeats
+  a sealed-box deposit under a different key id or silently claims a second job.
+- Cache state is isolated by GitHub repository because each folder has a different repository. The
+  no-secret runner disables `actions/cache` in its bootstrapper.
+
+## Verification plan
+
+The change is complete only when tests cover:
+
+- v2 compatibility, strict names, quota, prefixes, `secrets.local`, root and inherited guardrails,
+  human-admin closure and declaration-only facet stability
+- workflow path, YAML, size, symlink, service identity, trigger, glob, timeout and ownership rules
+- deterministic derivation, opaque repository contents, idempotent provisioning, BYO organization,
+  folder copy and rename behavior
+- sealed-box deposit with no plaintext in requests, logs or database rows, stale key rejection,
+  explicit removal and grace-period reconciliation
+- no-secret and secret dispatch, opaque inputs, OIDC claim replay, repository and workflow binding,
+  exact head and service facet token scope, callback isolation and quotas
+- branch and pull-request cross-folder checks, hidden-folder redaction, live log authorization and
+  Foundation 3 run listing compatibility
+
+Run `npx -y @fission-ai/openspec validate add-ci-secrets-and-isolated-runners --strict` from the
+repository root before committing.
