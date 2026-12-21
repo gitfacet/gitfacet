@@ -543,6 +543,179 @@ async fn hmac_barrier_rejects_missing_invalid_stale_and_replayed_requests() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn facet_branches_endpoint_returns_scoped_statuses_and_enforces_hmac() {
+    let fixture = start_fixture(false).await;
+    let seed = fixture._root.path().join("seed");
+    let bare = fixture._root.path().join("upstream.git");
+    for (branch, path, content) in [
+        ("feature/eng", "eng/branch.md", "engineering branch\n"),
+        ("feature/secret-only", "secret/branch.md", "secret branch\n"),
+    ] {
+        let work = fixture._root.path().join(branch.replace('/', "-"));
+        git(
+            fixture._root.path(),
+            &[
+                "clone",
+                "-q",
+                seed.to_str().unwrap(),
+                work.to_str().unwrap(),
+            ],
+        );
+        git(&work, &["checkout", "-q", "-b", branch, &fixture.head]);
+        git(&work, &["rm", "-q", "-r", "--", "."]);
+        commit_files(&work, &[(path, content)], branch);
+        git(
+            &work,
+            &[
+                "push",
+                "-q",
+                bare.to_str().unwrap(),
+                &format!("HEAD:refs/heads/{branch}"),
+            ],
+        );
+    }
+    let orphan = fixture._root.path().join("orphan");
+    git(
+        fixture._root.path(),
+        &[
+            "clone",
+            "-q",
+            seed.to_str().unwrap(),
+            orphan.to_str().unwrap(),
+        ],
+    );
+    git(
+        &orphan,
+        &["checkout", "-q", "--orphan", "orphan/unanchored"],
+    );
+    git(&orphan, &["rm", "-q", "-r", "-f", "--", "."]);
+    commit_files(&orphan, &[("eng/orphan.md", "unanchored\n")], "orphan");
+    git(
+        &orphan,
+        &[
+            "push",
+            "-q",
+            bare.to_str().unwrap(),
+            "HEAD:refs/heads/orphan/unanchored",
+        ],
+    );
+    let path = "/internal/facet/branches";
+    let body = json!({
+        "repo_path": "org/repo",
+        "caller": caller("alice")
+    })
+    .to_string();
+    let now = now_secs();
+    let client = reqwest::Client::new();
+    let url = format!("http://{}{}", fixture.address, path);
+
+    let missing = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .header("x-gitfacet-timestamp", now.to_string())
+        .header("x-gitfacet-nonce", "branches-missing-01")
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+
+    let invalid = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .header("x-gitfacet-timestamp", now.to_string())
+        .header("x-gitfacet-nonce", "branches-invalid-01")
+        .header(
+            "x-gitfacet-signature",
+            format!("sha256={}", "00".repeat(32)),
+        )
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::UNAUTHORIZED);
+
+    let (status, alice) = post_signed(
+        fixture.address,
+        path,
+        json!({ "repo_path": "org/repo", "caller": caller("alice") }),
+        "branches-alice-01",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "alice={alice}");
+    assert_eq!(alice["status"], "ok");
+    assert_eq!(alice["default_branch"], "main");
+    let alice_branches = alice["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|branch| branch["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        alice_branches,
+        ["main", "feature/eng", "feature/secret-only"]
+    );
+    assert!(alice["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|branch| branch["facet_commit"]
+            .as_str()
+            .is_some_and(|oid| oid.len() == 40)));
+
+    let (status, bob) = post_signed(
+        fixture.address,
+        path,
+        json!({ "repo_path": "org/repo", "caller": caller("bob") }),
+        "branches-bob-0001",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "bob={bob}");
+    assert_eq!(bob["status"], "ok");
+    let bob_branches = bob["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|branch| branch["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(bob_branches, ["main", "feature/eng"]);
+
+    let (status, eve) = post_signed(
+        fixture.address,
+        path,
+        json!({ "repo_path": "org/repo", "caller": caller("eve") }),
+        "branches-eve-001",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "eve={eve}");
+    assert_eq!(eve["status"], "empty");
+    assert!(eve["branches"].as_array().unwrap().is_empty());
+
+    let (status, unlisted) = post_signed(
+        fixture.address,
+        path,
+        json!({ "repo_path": "org/repo", "caller": caller("mallory") }),
+        "branches-unlisted-1",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "unlisted={unlisted}");
+    assert_eq!(unlisted["status"], "unlisted");
+    assert!(unlisted["branches"].as_array().unwrap().is_empty());
+
+    let empty = start_fixture(true).await;
+    let (status, empty_repo) = post_signed(
+        empty.address,
+        path,
+        json!({ "repo_path": "org/repo", "caller": caller("alice") }),
+        "branches-empty-01",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "empty_repo={empty_repo}");
+    assert_eq!(empty_repo["status"], "empty_repo");
+    assert!(empty_repo["branches"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn all_personas_statuses_batches_and_revocation_fence_over_http() {
     let fixture = start_fixture(false).await;
     let addr = fixture.address;

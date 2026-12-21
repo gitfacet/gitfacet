@@ -1954,6 +1954,31 @@ where
         snapshot: &BranchSnapshot,
         policy: &MainPolicySnapshot,
     ) -> Result<Vec<BranchView>, Response<Body>> {
+        self.visible_branch_views_inner(s, identity, snapshot, policy, true)
+            .await
+    }
+
+    /// Resolve visible branches while allowing a listed caller to have no visible projection.
+    /// Internal facet metadata uses this to return an explicit `empty` status.
+    pub(crate) async fn visible_branch_views_allow_empty(
+        &self,
+        s: &RepoSession,
+        identity: &AuthenticatedIdentity,
+        snapshot: &BranchSnapshot,
+        policy: &MainPolicySnapshot,
+    ) -> Result<Vec<BranchView>, Response<Body>> {
+        self.visible_branch_views_inner(s, identity, snapshot, policy, false)
+            .await
+    }
+
+    async fn visible_branch_views_inner(
+        &self,
+        s: &RepoSession,
+        identity: &AuthenticatedIdentity,
+        snapshot: &BranchSnapshot,
+        policy: &MainPolicySnapshot,
+        reject_empty: bool,
+    ) -> Result<Vec<BranchView>, Response<Body>> {
         let mut views = Vec::new();
         let mut listed = 0usize;
         let mut branch_failure = false;
@@ -2013,7 +2038,7 @@ where
             views = anchored;
             branch_failure |= failed;
         }
-        if views.is_empty() {
+        if reject_empty && views.is_empty() {
             return Err(if listed == 0 {
                 text(StatusCode::FORBIDDEN, ACCESS_DENIED)
             } else {
