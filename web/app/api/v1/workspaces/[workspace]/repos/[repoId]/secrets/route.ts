@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { contextForSecret, declaredSecrets, declarationCommit, fail, noStore, OPAQUE, ciRunnerClient, visibleSecretFolders } from "@/lib/server/ci-secrets";
 import { checkOrigin } from "@/lib/org";
+import { recordCiRunnerRepo } from "@/lib/server/ci-runners";
 
 export const dynamic = "force-dynamic";
 type Ctx = { params: Promise<{ workspace: string; repoId: string }> };
@@ -41,6 +42,7 @@ export async function PUT(req: Request, ctx: Ctx) {
   try {
     const client = ciRunnerClient();
     await client.provisionRunner(c.target);
+    await recordCiRunnerRepo(c.repo.id, c.target);
     const key = await client.publicKey(c.target);
     if (key.key_id !== parsed.data.key_id) return fail(409, "stale_key", "The CI public key changed. Fetch it again and retry.");
     await client.putSecret(c.target, parsed.data.name, parsed.data.encrypted_value, parsed.data.key_id);

@@ -1,6 +1,8 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { blake2b } from "@noble/hashes/blake2.js";
 import nacl from "tweetnacl";
+import { createAppJwt, parsePrivateKey, type FetchLike } from "./github-app.ts";
+import { StorageAppRejectedError, StorageForbiddenError, StorageRateLimitError, StorageValidationError, type StorageTokenProvider } from "./github-storage.ts";
 
 /** The opaque repository name used for a folder's secret runner. */
 export function deriveSecretRunnerRepo(workspaceId: string, repoId: string, canonicalFolder: string): string {
@@ -17,6 +19,55 @@ export const deriveNosecretRunnerRepo = deriveNoSecretRunnerRepo;
 
 function deriveRunner(input: string): string {
   return `ci-${Array.from(sha256(new TextEncoder().encode(input)).slice(0, 12), (b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
+export function isCiRunnerRepoName(value: unknown): value is string {
+  return typeof value === "string" && /^ci-[0-9a-f]{24}$/.test(value);
+}
+
+type CiToken = { token: string; expires_at: string; expiresAt?: string };
+type CiTokenProviderInput = { appId: string; privateKey: string | (() => ReturnType<typeof parsePrivateKey>); apiUrl?: string; fetch?: FetchLike; now?: () => number; cacheMax?: number };
+
+export function createCiRunnerTokenProvider(input: CiTokenProviderInput): StorageTokenProvider {
+  const now = input.now ?? Date.now;
+  const key = typeof input.privateKey === "function" ? input.privateKey : () => parsePrivateKey(input.privateKey as string);
+  const fetcher = input.fetch ?? fetch;
+  const api = (input.apiUrl ?? "https://api.github.com").replace(/\/$/, "");
+  const cache = new Map<string, { token: CiToken; storedMs: number; expiresMs: number }>();
+  const inFlight = new Map<string, Promise<CiToken>>();
+  async function mint(installationId: number, body: { repositories?: string[]; permissions: Record<string, string> }): Promise<CiToken> {
+    const jwt = createAppJwt(input.appId, key(), Math.floor(now() / 1000)).jwt;
+    let response: Response;
+    try { response = await fetcher(`${api}/app/installations/${installationId}/access_tokens`, { method: "POST", headers: { Accept: "application/vnd.github+json", Authorization: `Bearer ${jwt}`, "Content-Type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(5000) }); }
+    catch { throw new Error("CI token service unavailable"); }
+    if (!response.ok) {
+      if (response.status === 401) throw new StorageAppRejectedError();
+      if (response.status === 403 || response.status === 404) throw new StorageForbiddenError();
+      if (response.status === 429) throw new StorageRateLimitError(1);
+      throw new StorageValidationError();
+    }
+    const parsed = await response.json() as CiToken;
+    if (!parsed.token || !(parsed.expires_at ?? parsed.expiresAt)) throw new StorageValidationError();
+    return { ...parsed, expires_at: parsed.expires_at ?? parsed.expiresAt!, expiresAt: parsed.expiresAt ?? parsed.expires_at };
+  }
+  async function get(kind: string, installationId: number, repoName: string, permissions: Record<string, string>): Promise<CiToken> {
+    if (!isCiRunnerRepoName(repoName)) throw new StorageValidationError();
+    const cacheKey = `${kind}:${installationId}:${repoName}`;
+    const current = now();
+    const existing = cache.get(cacheKey);
+    if (existing && current - existing.storedMs < 45 * 60_000 && existing.expiresMs - current > 5 * 60_000) return existing.token;
+    const active = inFlight.get(cacheKey);
+    if (active) return active;
+    const promise = mint(installationId, { repositories: [repoName], permissions }).then((token) => { inFlight.delete(cacheKey); cache.set(cacheKey, { token, storedMs: now(), expiresMs: new Date(token.expires_at).getTime() }); while (cache.size > (input.cacheMax ?? 2000)) cache.delete(cache.keys().next().value!); return token; }).catch((error) => { inFlight.delete(cacheKey); throw error; });
+    inFlight.set(cacheKey, promise);
+    return promise;
+  }
+  return {
+    repoReadToken: (target) => get("read", target.installationId, target.storageRepoName, { contents: "read", secrets: "read", actions: "read", variables: "read", metadata: "read" }),
+    repoWriteToken: (target) => get("write", target.installationId, target.storageRepoName, { contents: "write", workflows: "write", secrets: "write", actions: "write", variables: "write", metadata: "read" }),
+    repoAdminToken: (target) => get("write", target.installationId, target.storageRepoName, { contents: "write", workflows: "write", secrets: "write", actions: "write", variables: "write", metadata: "read" }),
+    adminProvisionToken: (installationId) => mint(installationId, { permissions: { administration: "write", metadata: "read" } }),
+  };
 }
 
 /** Libsodium-compatible crypto_box_seal. The caller supplies GitHub's base64 public key. */

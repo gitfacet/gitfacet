@@ -41,11 +41,10 @@ export async function reconcileRepositoryCiSecrets(workspaceSlug: string, repoId
   const orphanStore = createPostgresOrphanStore();
   const client = ciRunnerClient();
   let total = { inspected: 0, recorded: 0, deleted: 0, cleared: 0 };
-  for (const folder of Object.keys(head.model.perms)) {
-    const perm = head.model.perms[folder];
-    if (!folder || perm.folder.inherit || perm.folder.grants.some((grant) => grant.principal === "@all")) continue;
-    const declared = perm.folder.secrets_ci || [];
-    const runner = await runnerTarget(targetRepo.repo, folder);
+  const visited = new Set<string>();
+  const sweep = async (runner: RunnerTarget, declared: string[]) => {
+    if (visited.has(runner.repoName)) return;
+    visited.add(runner.repoName);
     const backend: ReconcileBackend = {
       ...orphanStore,
       async listSecrets(target: RunnerTarget) {
@@ -60,6 +59,22 @@ export async function reconcileRepositoryCiSecrets(workspaceSlug: string, repoId
       deleted: total.deleted + result.deleted,
       cleared: total.cleared + result.cleared,
     };
+  };
+  for (const folder of Object.keys(head.model.perms)) {
+    const perm = head.model.perms[folder];
+    if (!folder || perm.folder.inherit || perm.folder.grants.some((grant) => grant.principal === "@all")) continue;
+    const declared = perm.folder.secrets_ci || [];
+    const runner = await runnerTarget(targetRepo.repo, folder);
+    await sweep(runner, declared);
+  }
+  const { rows: oldRunners } = await query<{ runner_repo: string; runner_org: string; installation_id: string }>(
+    "SELECT runner_repo, runner_org, installation_id FROM ci_runner_repos WHERE repo_id = $1",
+    [targetRepo.repo.id],
+  );
+  for (const row of oldRunners) {
+    await sweep({ repoName: row.runner_repo, org: row.runner_org, installationId: Number(row.installation_id) }, []);
   }
   return total;
 }
+
+export const reconcileRepositorySecrets = reconcileRepositoryCiSecrets;

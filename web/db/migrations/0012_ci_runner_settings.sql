@@ -9,3 +9,12 @@ CREATE TABLE IF NOT EXISTS ci_runner_orphans (
   first_orphaned_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (runner_repo, name_digest)
 );
+
+CREATE TABLE IF NOT EXISTS ci_runner_repos (
+  repo_id text NOT NULL,
+  runner_repo text NOT NULL,
+  runner_org text NOT NULL,
+  installation_id text NOT NULL,
+  provisioned_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (repo_id, runner_repo)
+);

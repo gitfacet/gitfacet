@@ -4,6 +4,7 @@ import { getPool, query } from "@/lib/server/db";
 import { requireEnv } from "@/lib/server/env";
 import { issuerUrl } from "@/lib/server/auth";
 import { contextForSecretAs, declaredSecrets, declarationCommitAs, fail, noStore, OPAQUE, ciRunnerClient } from "@/lib/server/ci-secrets";
+import { recordCiRunnerRepo } from "@/lib/server/ci-runners";
 
 const requestSchema = z.union([
   z.strictObject({ action: z.literal("list"), folder: z.string() }),
@@ -47,7 +48,7 @@ export async function POST(req: Request) {
     }
   }
   if (request.action === "public_key") {
-    try { await client.provisionRunner(ctx.target); return noStore(await client.publicKey(ctx.target)); }
+    try { await client.provisionRunner(ctx.target); await recordCiRunnerRepo(ctx.repo.id, ctx.target); return noStore(await client.publicKey(ctx.target)); }
     catch { return fail(503, "unavailable", "CI secret service unavailable"); }
   }
   const names = declaredSecrets(ctx.model, ctx.folder);
@@ -56,6 +57,7 @@ export async function POST(req: Request) {
     if (!names.includes(request.name) && names.length >= 100) return fail(422, "quota", "A folder may declare at most 100 CI secrets.");
     try {
       await client.provisionRunner(ctx.target);
+      await recordCiRunnerRepo(ctx.repo.id, ctx.target);
       const key = await client.publicKey(ctx.target);
       if (key.key_id !== request.key_id) return fail(409, "stale_key", "The CI public key changed. Fetch it again and retry.");
       await client.putSecret(ctx.target, request.name, request.encrypted_value, request.key_id);

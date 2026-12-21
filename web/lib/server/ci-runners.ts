@@ -2,13 +2,19 @@ import "server-only";
 import { parsePrivateKey } from "@/lib/github-app";
 import { InstallationMutationQueue, request, StorageAlreadyExistsError, type StorageTokenProvider } from "@/lib/github-storage";
 import { parseCiRunnerConfig } from "@/lib/github-ci-config";
-import { ciBootstrapperWorkflow, type CiPublicKey, type CiRunnerRepo } from "@/lib/ci-runners";
+import { ciBootstrapperWorkflow, createCiRunnerTokenProvider, type CiPublicKey, type CiRunnerRepo } from "@/lib/ci-runners";
 import { githubApiUrl } from "./env";
-import { createStorageTokenProvider } from "@/lib/github-storage";
 import { appUrl } from "./auth";
 import { gatewayUrl } from "./env";
+import { query } from "./db";
 
 export type CiRunnerTarget = { org: string; installationId: number; repoName: string };
+export async function recordCiRunnerRepo(repoId: string, target: CiRunnerTarget): Promise<void> {
+  await query(
+    "INSERT INTO ci_runner_repos (repo_id, runner_repo, runner_org, installation_id) VALUES ($1, $2, $3, $4) ON CONFLICT (repo_id, runner_repo) DO UPDATE SET runner_org = EXCLUDED.runner_org, installation_id = EXCLUDED.installation_id",
+    [repoId, target.repoName, target.org, String(target.installationId)],
+  );
+}
 type Backend = ReturnType<typeof createMockCiRunnerBackend> | ReturnType<typeof createCiRunnerClient>;
 let cached: Backend | null = null;
 let tokenCache: StorageTokenProvider | null = null;
@@ -25,7 +31,7 @@ export function ciRunnerTokens(): StorageTokenProvider {
     tokenCache = mock.tokens;
     return tokenCache;
   }
-  tokenCache = createStorageTokenProvider({ appId: cfg.appId!, privateKey: () => parsePrivateKey(cfg.privateKey!), apiUrl: githubApiUrl(), fetch });
+  tokenCache = createCiRunnerTokenProvider({ appId: cfg.appId!, privateKey: () => parsePrivateKey(cfg.privateKey!), apiUrl: githubApiUrl(), fetch });
   return tokenCache;
 }
 
