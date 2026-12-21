@@ -724,16 +724,20 @@ ld_J1() {
 # ---------------------------------------------------------------------------------------------
 # P1 — Peak writer campaign. Fifty writers submit half to main and half to independent feature
 # branches. Main intentionally starts from one shared tip, while feature branches exercise the
-# branch write path. The gateway queue is deliberately bounded so HTTP 503 queue timeouts are
-# counted separately from stale-main refusals. This is the campaign counterpart to Dec 11's
-# 1/50 accepted peak and records accepted-push p50/p95/p99 latency separately from refusals.
+# branch write path. The gateway queue is deliberately bounded so HTTP 503 admission refusals
+# and side-band write-queue timeouts are counted separately from stale-main refusals. This is
+# the campaign counterpart to Dec 11's 1/50 accepted peak and records accepted-push p50/p95/p99
+# latency separately from refusals.
+p1_push() { GIT_TRACE_CURL=1 GIT_TRACE_CURL_NO_DATA=1 gx "$@"; }
+
 ld_P1() {
   setup_test aio GITACL_MAX_CONCURRENT_PUSHES="${LOAD_P1_MAX_CONCURRENT_PUSHES:-8}" \
     GITACL_PUSH_QUEUE_SECS="${LOAD_P1_QUEUE_SECS:-60}" \
     GITACL_PUSH_KEEPALIVE_SECS=1 || return
   local writers="${LOAD_PEAK_WRITERS:-50}" latency="${LOAD_P1_LATENCY_MS:-20}" \
     hold="${LOAD_P1_HOLD_SECONDS:-0}" i half user folder target dir result rc secs token
-  local accepted=0 main_total=0 main_accepted=0 feature_total=0 feature_accepted=0 queue503=0
+  local accepted=0 main_total=0 main_accepted=0 feature_total=0 feature_accepted=0
+  local http503=0 queue_ng=0
   local main_rate feature_rate accepted_times="" refusal_times="" accepted_ids="" base_main_count
   half=$((writers / 2))
   relay_config upstream "{\"latency_ms\":$latency,\"hold_receive_pack_s\":$hold,\"fault_count\":-1}"
@@ -757,7 +761,7 @@ ld_P1() {
       target="HEAD:refs/heads/load-p1-$i"; feature_total=$((feature_total + 1))
     fi
     result="$WORK/c/$SC/push-$i"
-    timed "$result" gx "$user" -C "$(D "$dir")" push -q origin "$target" &
+    timed "$result" p1_push "$user" -C "$(D "$dir")" push -q origin "$target" &
   done
   wait
   for i in $(seq 1 "$writers"); do
@@ -768,9 +772,8 @@ ld_P1() {
       if [ "$i" -le "$half" ]; then main_accepted=$((main_accepted + 1)); else feature_accepted=$((feature_accepted + 1)); fi
     else
       refusal_times="$refusal_times $secs"
-      if grep -Eqi '503|too many pushes queued|service unavailable' "$result.out"; then
-        queue503=$((queue503 + 1))
-      fi
+      grep -Eq 'HTTP/[0-9.]+ 503([[:space:]]|$)' "$result.out" && http503=$((http503 + 1)) || :
+      grep -Fq 'git-acl: too many pushes queued' "$result.out" && queue_ng=$((queue_ng + 1)) || :
     fi
   done
   measure peak_writers "$writers"
@@ -794,7 +797,8 @@ ld_P1() {
   else
     measure peak_refusal_latency_p50_ms 0 ms; measure peak_refusal_latency_p95_ms 0 ms
   fi
-  measure peak_push_queue_timeouts_503 "$queue503"
+  measure peak_push_http_503 "$http503"
+  measure peak_push_queue_timeout_ng "$queue_ng"
   main_delta=$(( $(up_count) - base_main_count ))
   measure peak_upstream_main_delta "$main_delta"
   for i in $accepted_ids; do
@@ -810,7 +814,7 @@ ld_P1() {
     || fail_reason upstream-main-delta-mismatch "main advanced by $main_delta commits for $main_accepted accepted main pushes"
   measure peak_upstream_commits "$(up_count)"
   [ "$accepted" -gt 0 ] || fail_reason peak-no-accepted-push "none of $writers concurrent pushes was accepted"
-  [ "$queue503" -gt 0 ] || note "no queue timeout observed at this runner speed"
+  [ "$http503" -gt 0 ] || [ "$queue_ng" -gt 0 ] || note "no queue timeout observed at this runner speed"
 }
 
 # ---------------------------------------------------------------------------------------------

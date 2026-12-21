@@ -30,6 +30,9 @@ concurrency:
   group: load-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  RUST_TOOLCHAIN: 1.99.0
+
 jobs:
   load:
     name: load (${{ inputs.profile }})
@@ -69,7 +72,7 @@ jobs:
         if: inputs.campaign
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: 1.99.0
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Build native facet benchmark driver
         if: inputs.campaign
         run: cargo build --locked --manifest-path server/Cargo.toml -p gitfacet-engine --example facet-bench-driver

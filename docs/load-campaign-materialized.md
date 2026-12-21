@@ -38,7 +38,7 @@ these targets.
 | --- | --- | --- |
 | Reads and clones | Distinct-facet reads complete with zero authorization leaks. Warm no-op p50 is at most 1 s. | `run-load.sh` B1, J1, N1 and the HTTP matrix in `bench.py`. |
 | Peak writes | P1 runs 50 concurrent writers. Acceptance is measured separately for `main` and feature branches, with a documented rate above the Dec 11 `1/50` baseline and no loss of an accepted commit. `main` attempts are expected to serialize and stale-main refusals are counted separately. Accepted-push p50 is at most 5 s, p95 at most 15 s, and p99 is reported separately from refusal latency in `peak_push_latency_*_ms` and `peak_refusal_latency_*_ms`. | P1 `measures.tsv`, upstream commit count, and per-writer `.out` files. |
-| Queue behavior | Every queue rejection is HTTP 503 with `Retry-After`, returned in under 1 s. No accepted push may be missing upstream. | P1 `peak_push_queue_timeouts_503`, gateway logs, and upstream token checks. |
+| Queue behavior | Fast admission refusals must be HTTP 503 with `Retry-After` in under 1 s and are measured as `peak_push_http_503`. A request that received HTTP 200 before the write queue expired reports the side-band `ng` message and is measured separately as `peak_push_queue_timeout_ng`. No accepted push may be missing upstream. | P1 `peak_push_http_503`, `peak_push_queue_timeout_ng`, gateway logs, and upstream token checks. |
 | Permission rebuild | K=1, 10, 100 and 500 grant/revoke events are measured. A 200,000-commit rebuild stays under the 300 s hard ceiling. | `bench.py --profile month` fan-out timings and `grant_timings_by_k` / `revoke_timings_by_k`. |
 | Pack stability | Zero lost accepted pushes, zero `slotmap`, corruption, or integrity errors. Pack count is reported for sizing. Native maintenance logs and deferred-reader counts are retained. | Endurance `container.log`, `fsck-*`, gateway snapshots, and benchmark pack metrics. |
 | Capacity | Combined `main.git` + `facets.git` remains below 60% of the 20 GiB baseline volume. | `bench.py` Go/No-Go report. |
@@ -82,7 +82,8 @@ Passing positional scenarios remains supported.
 Set `LOAD_PEAK_WRITERS=4` for a short smoke run of P1. The release gate uses the default 50 and
 production admission setting of eight concurrent pushes. Set `LOAD_P1_MAX_CONCURRENT_PUSHES=50`
 for an acceptance soak that lets every feature-branch request enter the repository queue. Set
-`LOAD_P1_HOLD_SECONDS=1` and `LOAD_P1_QUEUE_SECS=3` to force and measure queue 503 responses.
+`LOAD_P1_HOLD_SECONDS=1` and `LOAD_P1_QUEUE_SECS=3` to force and measure fast HTTP 503
+admission refusals and side-band `ng` write-queue timeouts separately.
 
 ## 500-facet engine benchmark
 

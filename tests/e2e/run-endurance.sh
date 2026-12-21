@@ -54,13 +54,18 @@ record_failure() {
 }
 
 facet_repositories() {
-  docker exec "$CONT" sh -c 'find /tmp/git-acl -type d -name facets.git -print' 2>/dev/null || true
+  docker exec "$CONT" sh -c 'find /tmp/git-acl -type d -name facets.git -print'
 }
 
 verify_facet_integrity() {
-  local repo failures=0
+  local repo failures=0 checked=0 repositories
+  repositories="$(facet_repositories)" || {
+    echo "endurance: could not discover facet repositories" >&2
+    return 1
+  }
   while IFS= read -r repo; do
     [ -n "$repo" ] || continue
+    checked=$((checked + 1))
     if ! docker exec "$CONT" git --git-dir="$repo" fsck --connectivity-only --no-progress \
         >"$WORK/fsck-$(basename "$(dirname "$repo")").log" 2>&1; then
       failures=$((failures + 1))
@@ -68,8 +73,13 @@ verify_facet_integrity() {
       cat "$WORK/fsck-$(basename "$(dirname "$repo")").log" >&2
     fi
   done <<EOF
-$(facet_repositories)
+$repositories
 EOF
+  echo "integrity repos   : $checked"
+  if [ "$checked" -eq 0 ]; then
+    echo "endurance: no facet repositories found for integrity check" >&2
+    return 1
+  fi
   return "$failures"
 }
 
