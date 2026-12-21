@@ -24,7 +24,7 @@ fn bad_request(message: &str) -> Response<Body> {
         .unwrap()
 }
 
-fn json_response(value: Value) -> Response<Body> {
+pub(crate) fn json_response(value: Value) -> Response<Body> {
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "application/json")
@@ -164,7 +164,7 @@ where
         Ok((session, identity, branch.to_string()))
     }
 
-    async fn facet_branches_session(
+    pub(crate) async fn facet_branches_session(
         &self,
         value: &Value,
     ) -> Result<(RepoSession, AuthenticatedIdentity), Response<Body>> {

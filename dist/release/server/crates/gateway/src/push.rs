@@ -21,6 +21,8 @@
 //! shutdown deadline) aborts the task before the upstream write starts, as a dropped handler
 //! was cancelled before; after that, the task runs to its outcome and logs it ([`PushTask`]).
 
+mod pulls;
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};

@@ -1280,3 +1280,282 @@ async fn non_default_branch_reads_enforce_main_policy_and_missing_hidden_equival
     assert_eq!(eve_miss_st, StatusCode::NOT_FOUND);
     assert_eq!(eve_feat_body, eve_miss_body);
 }
+
+async fn pr(f: &Fixture, who: &str, item: Value) -> Value {
+    let nonce = format!(
+        "pull-request-test-{:016}",
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let (status, result) = post_signed(
+        f.address,
+        "/internal/facet/pulls",
+        json!({"repo_path":"org/repo","caller":caller(who),"items":[item]}),
+        &nonce,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    result[0].clone()
+}
+
+#[tokio::test]
+async fn pull_visibility_uses_all_edges_and_retained_scope() {
+    let f = start_fixture(false).await;
+    let seed = f._root.path().join("seed");
+    let bare = f._root.path().join("upstream.git");
+    commit_files(&seed, &[("eng/doc.md", "public edit")], "first");
+    git(&seed, &["push", "-q", bare.to_str().unwrap(), "HEAD:topic"]);
+    let query = json!({"source":"topic","target":"main"});
+    let first = pr(&f, "bob", query.clone()).await;
+    assert_eq!(first["patch"][0]["path"], "eng/doc.md", "{first}");
+    commit_files(&seed, &[("secret/flag.txt", "classified")], "restricted");
+    git(&seed, &["push", "-q", bare.to_str().unwrap(), "HEAD:topic"]);
+    let mixed = pr(&f, "alice", query.clone()).await;
+    assert_eq!(mixed["patch"].as_array().unwrap().len(), 2);
+    assert!(pr(&f, "bob", query.clone()).await.is_null());
+    assert!(pr(&f, "bob", json!({"source":"absent","target":"main"}))
+        .await
+        .is_null());
+    commit_files(
+        &seed,
+        &[("secret/flag.txt", "top secret payload\n")],
+        "undo",
+    );
+    git(&seed, &["push", "-q", bare.to_str().unwrap(), "HEAD:topic"]);
+    assert!(pr(&f, "bob", query.clone()).await.is_null());
+    git(&bare, &["branch", "-D", "topic"]);
+    let frozen =
+        json!({"source":"topic","target":"main","history":[mixed["evidence"]],"frozen":true});
+    assert!(pr(&f, "bob", frozen.clone()).await.is_null());
+    assert!(pr(&f, "alice", frozen).await.is_object());
+}
+
+#[tokio::test]
+async fn server_pull_merge_preserves_hidden_files_and_checks_both_tips() {
+    for strategy in ["rebase", "squash", "merge"] {
+        let f = start_fixture(false).await;
+        let seed = f._root.path().join("seed");
+        let bare = f._root.path().join("upstream.git");
+        let source = commit_files(&seed, &[("eng/doc.md", "edited")], "feature");
+        git(&seed, &["push", "-q", bare.to_str().unwrap(), "HEAD:topic"]);
+        let mut item = json!({"source":"topic","target":"main"});
+        let current = pr(&f, "dave", item.clone()).await;
+        item["expected"] = current["evidence"].clone();
+        item["strategy"] = json!(strategy);
+        let prepared = pr(&f, "dave", item.clone()).await;
+        assert!(
+            prepared["intended"].is_string(),
+            "{strategy} {prepared} {current}"
+        );
+        assert_eq!(git(&bare, &["rev-parse", "main"]), f.head);
+        item["publish"] = prepared["intended"].clone();
+        assert_eq!(pr(&f, "dave", item.clone()).await["outcome"], "merged");
+        assert_eq!(git(&bare, &["rev-parse", "main"]), prepared["intended"]);
+        assert_eq!(git(&bare, &["rev-parse", "topic"]), source);
+        assert_eq!(
+            git(&bare, &["show", "main:secret/flag.txt"]),
+            "top secret payload"
+        );
+        let parents = git(&bare, &["show", "-s", "--format=%P", "main"]);
+        assert_eq!(
+            parents.split_whitespace().count(),
+            if strategy == "merge" { 2 } else { 1 }
+        );
+        assert_ne!(pr(&f, "dave", item).await["outcome"], "merged");
+    }
+}
+
+#[tokio::test]
+async fn pull_publication_refuses_a_moved_source_or_target() {
+    for branch in ["topic", "main"] {
+        let f = start_fixture(false).await;
+        let seed = f._root.path().join("seed");
+        let bare = f._root.path().join("upstream.git");
+        commit_files(&seed, &[("eng/doc.md", "one")], "first");
+        git(&seed, &["push", "-q", bare.to_str().unwrap(), "HEAD:topic"]);
+        let mut item = json!({"source":"topic","target":"main"});
+        item["expected"] = pr(&f, "dave", item.clone()).await["evidence"].clone();
+        item["strategy"] = json!("squash");
+        item["publish"] = pr(&f, "dave", item.clone()).await["intended"].clone();
+        assert!(item["publish"].is_string());
+        if branch == "main" {
+            git(&seed, &["reset", "--hard", &f.head]);
+        }
+        commit_files(&seed, &[("eng/another.md", "two")], "second");
+        git(
+            &seed,
+            &[
+                "push",
+                "-q",
+                bare.to_str().unwrap(),
+                &format!("HEAD:{branch}"),
+            ],
+        );
+        let before = git(&bare, &["show-ref"]);
+        assert_eq!(pr(&f, "dave", item).await["outcome"], "refused");
+        assert_eq!(git(&bare, &["show-ref"]), before);
+    }
+}
+
+#[tokio::test]
+async fn pull_move_and_deletion_require_the_old_image() {
+    let f = start_fixture(false).await;
+    let seed = f._root.path().join("seed");
+    let bare = f._root.path().join("upstream.git");
+    git(&seed, &["mv", "secret/flag.txt", "eng/moved.md"]);
+    commit_files(&seed, &[], "move");
+    git(&seed, &["push", "-q", bare.to_str().unwrap(), "HEAD:topic"]);
+    let query = json!({"source":"topic","target":"main"});
+    assert!(pr(&f, "bob", query.clone()).await.is_null());
+    let full = pr(&f, "alice", query).await;
+    assert_eq!(full["patch"].as_array().unwrap().len(), 2);
+    git(&bare, &["branch", "-D", "topic"]);
+    let broken = json!({"source":"topic","target":"main","frozen":true,"history":[]});
+    assert!(pr(&f, "alice", broken).await.is_null());
+}
+
+#[tokio::test]
+async fn frozen_pull_obeys_current_groups_and_lost_history() {
+    let f = start_fixture(false).await;
+    let seed = f._root.path().join("seed");
+    let bare = f._root.path().join("upstream.git");
+    commit_files(&seed, &[("eng/doc.md", "changed")], "edit");
+    git(&seed, &["push", "-q", bare.to_str().unwrap(), "HEAD:topic"]);
+    let query = json!({"source":"topic","target":"main"});
+    let first = pr(&f, "bob", query).await;
+    let frozen =
+        json!({"source":"topic","target":"main","frozen":true,"history":[first["evidence"]]});
+    assert!(pr(&f, "bob", frozen.clone()).await.is_object());
+    git(&bare, &["branch", "-D", "topic"]);
+    git(&seed, &["reset", "--hard", &f.head]);
+    commit_files(
+        &seed,
+        &[(".org/groups/eng.yaml", "version: 2\nmembers:\n  - dave\n")],
+        "remove reader",
+    );
+    git(&seed, &["push", "-q", bare.to_str().unwrap(), "HEAD:main"]);
+    assert!(pr(&f, "bob", frozen.clone()).await.is_null());
+    assert!(pr(&f, "dave", frozen.clone()).await.is_object());
+    commit_files(
+        &seed,
+        &[(
+            ".org/groups/eng.yaml",
+            "version: 2\nmembers:\n  - bob\n  - dave\n",
+        )],
+        "grant again",
+    );
+    git(&seed, &["push", "-q", bare.to_str().unwrap(), "HEAD:main"]);
+    assert!(pr(&f, "bob", frozen.clone()).await.is_null());
+    let mut missing = frozen.clone();
+    missing["history"][0]["images"] =
+        json!({"1234567890123456789012345678901234567890":["eng/doc.md"]});
+    assert!(pr(&f, "dave", missing).await.is_null());
+}
+
+#[tokio::test]
+async fn pull_conflicts_and_policy_edits_fail_before_publication() {
+    let f = start_fixture(false).await;
+    let seed = f._root.path().join("seed");
+    let bare = f._root.path().join("upstream.git");
+    commit_files(&seed, &[("eng/doc.md", "source")], "edit");
+    git(&seed, &["push", "-q", bare.to_str().unwrap(), "HEAD:topic"]);
+    git(&seed, &["reset", "--hard", &f.head]);
+    commit_files(&seed, &[("eng/doc.md", "target")], "other");
+    git(&seed, &["push", "-q", bare.to_str().unwrap(), "HEAD:main"]);
+    let mut query = json!({"source":"topic","target":"main"});
+    query["expected"] = pr(&f, "dave", query.clone()).await["evidence"].clone();
+    query["strategy"] = json!("merge");
+    let before = git(&bare, &["show-ref"]);
+    assert_eq!(pr(&f, "dave", query).await["outcome"], "refused");
+    assert_eq!(git(&bare, &["show-ref"]), before);
+    commit_files(
+        &seed,
+        &[(
+            "eng/.permissions",
+            "version: 2\ninherit: false\ngrants:\n  alice: admin\n  dave: admin\n  bob: admin\n",
+        )],
+        "side policy",
+    );
+    git(
+        &seed,
+        &["push", "-q", bare.to_str().unwrap(), "HEAD:policy"],
+    );
+    let mut policy = json!({"source":"policy","target":"main"});
+    policy["expected"] = pr(&f, "bob", policy.clone()).await["evidence"].clone();
+    policy["strategy"] = json!("squash");
+    assert!(pr(&f, "bob", policy).await["intended"].is_null());
+}
+
+#[tokio::test]
+async fn pull_binary_is_only_a_marker_and_target_only_edits_are_excluded() {
+    let f = start_fixture(false).await;
+    let seed = f._root.path().join("seed");
+    let bare = f._root.path().join("upstream.git");
+    commit_files(&seed, &[("eng/image", "\0binary-content")], "image");
+    git(&seed, &["push", "-q", bare.to_str().unwrap(), "HEAD:topic"]);
+    git(&seed, &["reset", "--hard", &f.head]);
+    commit_files(&seed, &[("secret/flag.txt", "target only")], "unrelated");
+    git(&seed, &["push", "-q", bare.to_str().unwrap(), "HEAD:main"]);
+    let snapshot = pr(&f, "bob", json!({"source":"topic","target":"main"})).await;
+    assert_eq!(snapshot["patch"][0]["path"], "eng/image");
+    assert!(!snapshot.to_string().contains("binary-content"));
+    assert!(!snapshot.to_string().contains("secret/"));
+}
+
+#[tokio::test]
+async fn pull_requires_a_unique_base_and_a_bounded_range() {
+    let f = start_fixture(false).await;
+    let seed = f._root.path().join("seed");
+    let bare = f._root.path().join("upstream.git");
+    let left = commit_files(&seed, &[("eng/doc.md", "left")], "left");
+    git(&seed, &["reset", "--hard", &f.head]);
+    let right = commit_files(&seed, &[("eng/doc.md", "right")], "right");
+    // Two independent merges with the same parents create two best bases.
+    let tree = git(&seed, &["rev-parse", "HEAD^{tree}"]);
+    let join = |a: &str, b: &str| {
+        git(
+            &seed,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "commit-tree",
+                &tree,
+                "-p",
+                a,
+                "-p",
+                b,
+                "-m",
+                "join",
+            ],
+        )
+    };
+    let a = join(&left, &right);
+    let b = join(&right, &left);
+    assert_eq!(
+        git(&seed, &["merge-base", "--all", &a, &b]).lines().count(),
+        2
+    );
+    git(
+        &seed,
+        &[
+            "push",
+            "-q",
+            bare.to_str().unwrap(),
+            &format!("{a}:refs/heads/alpha"),
+            &format!("{b}:refs/heads/beta"),
+        ],
+    );
+    let query = json!({"source":"alpha","target":"beta"});
+    assert!(pr(&f, "alice", query).await.is_null());
+
+    for i in 0..513 {
+        std::fs::write(seed.join(format!("eng/entry-{i}")), "content").unwrap();
+    }
+    git(&seed, &["add", "eng"]);
+    commit_files(&seed, &[], "large change");
+    git(&seed, &["push", "-q", bare.to_str().unwrap(), "HEAD:large"]);
+    assert!(pr(&f, "alice", json!({"source":"large","target":"main"}))
+        .await
+        .is_null());
+}
