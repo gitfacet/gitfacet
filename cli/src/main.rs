@@ -33,7 +33,7 @@ enum Command {
     },
     /// Validate permission files in a repository tree.
     Validate(validate::ValidateArgs),
-    /// Safely synchronize a tracked GitFacet branch and recover local work.
+    /// Safely synchronize GitFacet branches and recover local work.
     Sync(sync::SyncArgs),
 }
 

@@ -1,4 +1,6 @@
 //! Guarded synchronization and rewrite recovery for `gfct sync`.
+mod branches;
+mod output;
 mod state;
 
 use anyhow::{bail, Context, Result};
@@ -10,10 +12,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::store::{origin, Store};
+use branches::{Branch, Target};
+use output::{BranchReport, SyncOutput};
 use state::{Journal, Phase, Repo};
 
 #[derive(Args, Debug)]
 pub struct SyncArgs {
+    /// Sync all local branches, skipping branches in other worktrees.
+    #[arg(long)]
+    pub all: bool,
     /// Refuse interactive recovery and prompts.
     #[arg(long)]
     pub non_interactive: bool,
@@ -26,24 +33,11 @@ pub struct SyncArgs {
     pub purge_local: bool,
 }
 
-#[derive(Debug, Serialize)]
-struct SyncOutput {
-    version: u8,
-    status: &'static str,
-    exit: u8,
-    transition: Option<&'static str>,
-    old_remote: Option<String>,
-    new_remote: Option<String>,
-    replayed: u32,
-    quarantine_ref: Option<String>,
-    action: &'static str,
-    purge: &'static str,
-}
-
 #[derive(Debug, Clone, Copy)]
 enum Stop {
     Local,
     Unsupported,
+    Worktree,
     Dirty,
     Quarantined,
     Base,
@@ -58,6 +52,7 @@ impl Stop {
         match self {
             Self::Local => (1, "error", "inspect_local"),
             Self::Unsupported => (2, "unsupported", "check_setup"),
+            Self::Worktree => (2, "skipped_worktree", "sync_in_worktree"),
             Self::Dirty => (3, "dirty", "save_work"),
             Self::Quarantined => (4, "quarantined", "review_local"),
             Self::Base => (5, "base_unknown", "verify_base"),
@@ -83,46 +78,18 @@ impl From<std::io::Error> for Stop {
 type SyncResult<T> = Result<T, Stop>;
 
 pub fn run(args: SyncArgs) -> Result<std::process::ExitCode> {
-    let mut out = SyncOutput {
-        version: 1,
-        status: "unchanged",
-        exit: 0,
-        transition: None,
-        old_remote: None,
-        new_remote: None,
-        replayed: 0,
-        quarantine_ref: None,
-        action: "none",
-        purge: if args.purge_local {
-            "skipped"
-        } else {
-            "not_requested"
-        },
+    let mut branches = Vec::new();
+    let mut current = String::from("HEAD");
+    let mut purge = if args.purge_local {
+        "skipped"
+    } else {
+        "not_requested"
     };
     if args.purge_local && !args.json {
         eprintln!("Purge permanently expires all repository reflogs and prunes unreachable objects, including unrelated work. Other refs and backups may retain data.");
     }
-    if let Err(stop) = sync(&mut out, args.purge_local) {
-        (out.exit, out.status, out.action) = stop.report();
-    }
-    if args.json {
-        println!("{}", serde_json::to_string(&out)?);
-    } else {
-        println!("{}", out.status);
-        if out.exit != 0 {
-            eprintln!("gfct sync: {}", out.action);
-        }
-        if out.exit == 3 {
-            eprintln!("Commit or manually stash your changes, including untracked files.");
-        }
-        if let (Some(reference), Some(old)) = (&out.quarantine_ref, &out.old_remote) {
-            eprintln!("Inspect git log {old}..{reference} and git show <oid>. Recover with git branch private-review {reference}, then rebuild only reviewed changes on the new tip.");
-        }
-        if out.exit == 8 {
-            eprintln!("Inspect the sync journal and pinned histories in the common Git directory before resuming.");
-        }
-    }
-    Ok(std::process::ExitCode::from(out.exit))
+    let failure = sync(&args, &mut current, &mut branches, &mut purge).err();
+    Ok(output::print(&args, &current, &mut branches, purge, failure)?.into())
 }
 
 fn command(root: &Path) -> Command {
@@ -468,45 +435,23 @@ fn verified_candidate(
     Ok(candidate)
 }
 
-fn tracked_branch(root: &Path) -> SyncResult<(String, String, String)> {
-    let branch =
-        git(root, &["symbolic-ref", "--no-recurse", "HEAD"]).map_err(|_| Stop::Unsupported)?;
-    let name = branch
-        .strip_prefix("refs/heads/")
-        .ok_or(Stop::Unsupported)?;
-    // Reject ambiguous upstreams instead of silently choosing the last value.
-    let setting = |key: &str| {
-        let mut value = git(
-            root,
-            &["config", "-z", "--get-all", &format!("branch.{name}.{key}")],
-        )
-        .map_err(|_| Stop::Unsupported)?;
-        if value.pop() != Some('\0') || value.contains('\0') {
-            return Err(Stop::Unsupported);
-        }
-        Ok(value)
-    };
-    if setting("remote")? != "origin" {
-        return Err(Stop::Unsupported);
-    }
-    let merge_ref = setting("merge")?;
-    let remote_branch = merge_ref
-        .strip_prefix("refs/heads/")
-        .ok_or(Stop::Unsupported)?;
-    git(root, &["check-ref-format", &merge_ref]).map_err(|_| Stop::Unsupported)?;
-    let track = format!("refs/remotes/origin/{remote_branch}");
-    // A symbolic destination could redirect the fetch to an unrelated branch.
-    if git_test(root, &["symbolic-ref", "-q", &track]).map_err(|_| Stop::Unsupported)? {
-        return Err(Stop::Unsupported);
-    }
-    Ok((branch, merge_ref, track))
-}
-
-fn sync(out: &mut SyncOutput, purge: bool) -> SyncResult<()> {
+fn sync(
+    args: &SyncArgs,
+    current: &mut String,
+    reports: &mut Vec<BranchReport>,
+    purge: &mut &'static str,
+) -> SyncResult<()> {
     let repo = Repo::open()?;
     let root = &repo.root;
     let _lock = repo.lock()?;
-    let pending = repo.recover().map_err(|_| Stop::Recovery)?;
+    let head = git(root, &["symbolic-ref", "--no-recurse", "HEAD"]).ok();
+    let name = head
+        .as_deref()
+        .and_then(|reference| reference.strip_prefix("refs/heads/"));
+    if let Some(name) = name {
+        *current = name.to_owned();
+    }
+    let mut pending = repo.recover().map_err(|_| Stop::Recovery)?;
     for marker in [
         "MERGE_HEAD",
         "CHERRY_PICK_HEAD",
@@ -538,18 +483,78 @@ fn sync(out: &mut SyncOutput, purge: bool) -> SyncResult<()> {
     {
         return Err(Stop::Unsupported);
     }
-    let (branch, merge_ref, track) = tracked_branch(root)?;
+    let mut branches = branches::discover(root, name.ok_or(Stop::Unsupported)?, args.all)?;
+    // A previous interrupted operation owns the sole journal and pins.
+    // Reconcile it before starting any fresh operation.
+    let resumed = if let Some(j) = &pending {
+        let index = branches
+            .iter()
+            .position(|b| b.reference() == j.branch)
+            .ok_or(Stop::Recovery)?;
+        branches[..=index].rotate_right(1);
+        index
+    } else {
+        0
+    };
+    for branch in branches {
+        let mut report = branch.report();
+        let isolated = branch.name != *current;
+        let result = sync_branch(
+            &repo,
+            &branch,
+            isolated,
+            pending.take(),
+            &mut report.outcome,
+        );
+        if let Err(stop) = result {
+            report.outcome.fail(stop);
+        }
+        reports.push(report);
+        // Never start the next branch or purge over an unresolved journal.
+        if repo.journal().try_exists()? {
+            return result.and(Err(Stop::Recovery));
+        }
+    }
+    // Keep the public ordering stable even when resuming an interrupted branch.
+    reports[..=resumed].rotate_left(1);
+    if args.purge_local && reports.iter().all(|report| report.outcome.exit == 0) {
+        repo.purge(purge)?;
+    }
+    Ok(())
+}
+
+fn sync_branch(
+    repo: &Repo,
+    branch: &Branch,
+    isolated: bool,
+    pending: Option<Journal>,
+    out: &mut SyncOutput,
+) -> SyncResult<()> {
+    let root = &repo.root;
+    let reference = branch.reference();
+    if isolated {
+        branches::ensure_free(root, &reference)?;
+    } else if git(root, &["symbolic-ref", "--no-recurse", "HEAD"])? != reference {
+        return Err(Stop::Retry);
+    }
+    if git_test(root, &["symbolic-ref", "-q", &reference])? {
+        return Err(Stop::Unsupported);
+    }
+    let target = branch.target.as_ref().map_err(|stop| *stop)?;
+    let track = &target.track;
     let host =
         Binding::load(root, &Store::load().map_err(|_| Stop::Access)?).map_err(|_| Stop::Access)?;
-    let binding = state::digest(&[
-        &repo.common.to_string_lossy(),
-        &branch,
-        &track,
-        &serde_json::to_string(&host).map_err(|_| Stop::Local)?,
-    ]);
+    let identity = serde_json::to_string(&host).map_err(|_| Stop::Local)?;
+    let common = repo.common.to_string_lossy();
+    let lineage = state::digest(&[&common, track, &identity]);
+    let binding = if target.local {
+        state::digest(&["local", &reference, &lineage])
+    } else {
+        state::digest(&[&common, &reference, track, &identity])
+    };
     let resuming = pending.is_some();
     let mut j = if let Some(mut j) = pending {
-        if j.binding != binding || j.track != track {
+        if j.binding != binding || &j.track != track || j.isolated != isolated {
             return Err(Stop::Recovery);
         }
         j.phase = Phase::BeforeFetch;
@@ -559,11 +564,12 @@ fn sync(out: &mut SyncOutput, purge: bool) -> SyncResult<()> {
             version: 1,
             phase: Phase::BeforeFetch,
             binding,
-            branch,
-            head: oid(root, "HEAD")?,
-            tracking: oid(root, &track).map_err(|_| Stop::Base)?,
-            reflog: repo.tracking_history(&track)?,
-            track,
+            head: oid(root, &reference)?,
+            branch: reference,
+            isolated,
+            tracking: oid(root, track).map_err(|_| Stop::Base)?,
+            reflog: repo.tracking_history(track)?,
+            track: track.clone(),
             old: None,
             new: None,
             candidate: None,
@@ -576,7 +582,7 @@ fn sync(out: &mut SyncOutput, purge: bool) -> SyncResult<()> {
         return Err(Stop::Quarantined);
     }
     repo.save(&j)?;
-    let result = synchronize(&repo, &mut j, &merge_ref, &host, out);
+    let result = synchronize(repo, &mut j, target, &host, &lineage, out);
     // A failed fetch cannot replace evidence saved before an interruption.
     if resuming && j.phase == Phase::BeforeFetch && result.is_err() {
         return result;
@@ -589,11 +595,7 @@ fn sync(out: &mut SyncOutput, purge: bool) -> SyncResult<()> {
     if !matches!(result, Err(Stop::Recovery)) && j.phase != Phase::Published {
         repo.finish(&j)?;
     }
-    result?;
-    if purge {
-        repo.purge(out)?;
-    }
-    Ok(())
+    result
 }
 
 fn fetch_tracked(root: &Path, host: &Binding, merge_ref: &str, track: &str) -> SyncResult<()> {
@@ -650,16 +652,97 @@ fn fetch_stderr_indicates_access_unavailable(stderr: &str, merge_ref: &str) -> b
     })
 }
 
+fn detached(repo: &Repo, head: &str) -> SyncResult<PathBuf> {
+    let tmp = repo.tmp();
+    git(
+        &repo.root,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            tmp.to_str().ok_or(Stop::Local)?,
+            head,
+        ],
+    )?;
+    Ok(tmp)
+}
+
+/// HEAD's best common ancestor with the union of the default branch's
+/// verified lines is the last commit known to be remote. In particular a
+/// rewind must exclude the retired tail even when the new tip is an ancestor
+/// of HEAD. Multiple incomparable forks or a merge in the suffix are unsafe.
+fn local_fork(
+    repo: &Repo,
+    j: &Journal,
+    target: &Target,
+    lineage: &str,
+    new: &str,
+) -> SyncResult<String> {
+    if j.reflog.first().is_some_and(|tip| tip != &j.tracking) {
+        return Err(Stop::Base);
+    }
+    let mut tips = vec![new.to_owned(), j.tracking.clone()];
+    tips.extend(j.reflog.iter().skip(1).cloned());
+    repo.previous_tips(target, lineage, &mut tips)?;
+    tips.sort_unstable();
+    tips.dedup();
+
+    // Without --octopus Git compares the first argument with a hypothetical
+    // merge of the rest. Reduce in batches to stay below the OS argv limit.
+    let mut bases = Vec::<String>::new();
+    for batch in tips.chunks(256) {
+        let mut args = vec!["merge-base", "--all", &j.head];
+        args.extend(batch.iter().chain(&bases).map(String::as_str));
+        let out = command(&repo.root)
+            .args(args)
+            .output()
+            .map_err(|_| Stop::Base)?;
+        if out.status.code() == Some(1) {
+            continue;
+        }
+        if !out.status.success() {
+            return Err(Stop::Base);
+        }
+        bases = String::from_utf8(out.stdout)
+            .map_err(|_| Stop::Base)?
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        if bases.iter().any(|b| !valid_oid(b)) {
+            return Err(Stop::Base);
+        }
+    }
+    let [base] = bases.as_slice() else {
+        return Err(Stop::Base);
+    };
+    Ok(base.clone())
+}
+
 fn synchronize(
     repo: &Repo,
     j: &mut Journal,
-    merge_ref: &str,
+    target: &Target,
     host: &Binding,
+    lineage: &str,
     out: &mut SyncOutput,
 ) -> SyncResult<()> {
-    let root = &repo.root;
+    let worktree = if j.isolated {
+        Some(detached(repo, &j.head)?)
+    } else {
+        None
+    };
+    let root = worktree.as_deref().unwrap_or(&repo.root);
+    // A worktree-specific configuration must not redirect the authenticated fetch.
+    if j.isolated
+        && Binding::load(root, &Store::load().map_err(|_| Stop::Access)?)
+            .as_ref()
+            .ok()
+            != Some(host)
+    {
+        return Err(Stop::Access);
+    }
     out.old_remote = Some(j.tracking.clone());
-    fetch_tracked(root, host, merge_ref, &j.track)?;
+    fetch_tracked(root, host, &target.merge_ref, &j.track)?;
     let new = oid(root, &j.track).map_err(|_| Stop::Access)?;
     out.new_remote = Some(new.clone());
     if Binding::load(root, &Store::load().map_err(|_| Stop::Access)?)
@@ -669,7 +752,11 @@ fn synchronize(
     {
         return Err(Stop::Access);
     }
-    let old = old_line(repo, j, &new)?;
+    let old = if target.local {
+        local_fork(repo, j, target, lineage, &new)?
+    } else {
+        old_line(repo, j, &new)?
+    };
     out.old_remote = Some(old.clone());
     let rewrite = !ancestor(root, &old, &new)?;
     out.transition = Some(if old == new {
@@ -686,7 +773,9 @@ fn synchronize(
 
     let head = &j.head;
     let contained = ancestor(root, head, &new)?;
-    let originals = if contained || ancestor(root, head, &old)? {
+    let originals = if target.local {
+        commits(root, &old, head).map_err(|_| Stop::Base)?
+    } else if contained || ancestor(root, head, &old)? {
         vec![]
     } else {
         let base = command(root)
@@ -712,13 +801,16 @@ fn synchronize(
     };
     for (pos, c) in originals.iter().enumerate() {
         if single_parent(root, c).is_err() {
+            if target.local {
+                return Err(Stop::Base);
+            }
             return pause(pos, "unsupported_local_history", out);
         }
     }
 
     let ahead = !rewrite && !contained && ancestor(root, &new, head)?;
     let mut changes = Vec::new();
-    if !ahead {
+    if !ahead || target.local {
         for (pos, c) in originals.iter().enumerate() {
             if ancestor(root, c, &new)? {
                 return pause(pos, "already_published", out);
@@ -768,56 +860,55 @@ fn synchronize(
         {
             return pause(pos, "new_path", out);
         }
-        let tmp = repo.tmp();
-        git(
-            root,
-            &[
-                "worktree",
-                "add",
-                "--detach",
-                tmp.to_str().ok_or(Stop::Local)?,
-                head,
-            ],
-        )?;
-        if git(
-            &tmp,
-            &[
-                "rebase",
-                "--merge",
-                "--no-fork-point",
-                "--no-autostash",
-                "--no-update-refs",
-                "--no-autosquash",
-                "--reapply-cherry-picks",
-                "--keep-empty",
-                "--empty=keep",
-                "-Xno-renames",
-                "--onto",
-                &new,
-                &old,
-            ],
-        )
-        .is_err()
-        {
-            let blocked = oid(&tmp, "REBASE_HEAD")
-                .ok()
-                .and_then(|oid| originals.iter().position(|c| *c == oid))
-                .unwrap_or(0);
-            return pause(blocked, "replay_conflict", out);
+        if ahead {
+            // Already based on the fresh tip. Check local-only changes even
+            // here, without manufacturing replacement commits.
+            (head.clone(), "ahead")
+        } else {
+            let tmp = match worktree {
+                Some(ref tmp) => tmp.clone(),
+                None => detached(repo, head)?,
+            };
+            if git(
+                &tmp,
+                &[
+                    "rebase",
+                    "--merge",
+                    "--no-fork-point",
+                    "--no-autostash",
+                    "--no-update-refs",
+                    "--no-autosquash",
+                    "--reapply-cherry-picks",
+                    "--keep-empty",
+                    "--empty=keep",
+                    "-Xno-renames",
+                    "--onto",
+                    &new,
+                    &old,
+                ],
+            )
+            .is_err()
+            {
+                let blocked = oid(&tmp, "REBASE_HEAD")
+                    .ok()
+                    .and_then(|oid| originals.iter().position(|c| *c == oid))
+                    .unwrap_or(0);
+                return pause(blocked, "replay_conflict", out);
+            }
+            let Ok(candidate) = verified_candidate(&tmp, &new, &originals, &changes) else {
+                return pause(0, "unverified_replay", out);
+            };
+            // Verification and repeated eligibility checks run while the detached
+            // checkout still pins the candidate.
+            for (pos, diff) in changes.iter().enumerate() {
+                check(pos, &diff.paths, out)?;
+            }
+            (candidate, "rebased")
         }
-        let Ok(candidate) = verified_candidate(&tmp, &new, &originals, &changes) else {
-            return pause(0, "unverified_replay", out);
-        };
-        // Verification and repeated eligibility checks run while the detached
-        // checkout still pins the candidate.
-        for (pos, diff) in changes.iter().enumerate() {
-            check(pos, &diff.paths, out)?;
-        }
-        (candidate, "rebased")
     };
     if oid(root, &j.track).as_ref().ok() != Some(&new)
-        || oid(root, "HEAD").as_ref().ok() != Some(head)
-        || git(root, &["symbolic-ref", "HEAD"])? != j.branch
+        || oid(root, &j.branch).as_ref().ok() != Some(head)
+        || (!j.isolated && git(root, &["symbolic-ref", "HEAD"])? != j.branch)
     {
         return Err(Stop::Retry);
     }
@@ -825,10 +916,22 @@ fn synchronize(
         .as_ref()
         .ok()
         != Some(host)
-        || git(root, &["rev-parse", "--symbolic-full-name", "@{upstream}"])? != j.track
+        || Target::resolve(&repo.root, &j.branch["refs/heads/".len()..])
+            .as_ref()
+            .ok()
+            != Some(target)
+        || (!target.local
+            && git(root, &["for-each-ref", "--format=%(upstream)", &j.branch])? != j.track)
     {
         return Err(Stop::Access);
     }
+    // Record actual remote tips, never a local fork point as a remote tip.
+    repo.record(
+        target,
+        lineage,
+        if target.local { &j.tracking } else { &old },
+        &new,
+    )?;
     if candidate != *head {
         repo.install(j, &candidate)?;
     } else {
@@ -838,7 +941,9 @@ fn synchronize(
         repo.anchor(j)?;
     }
     out.status = status;
-    out.replayed = changes.len() as u32;
+    if !ahead {
+        out.replayed = changes.len() as u32;
+    }
     Ok(())
 }
 

@@ -415,6 +415,30 @@ fn login_and_logout_manage_domain_scoped_git_config_end_to_end() {
         get(&matching_repo, "rebase.autoStash").as_deref(),
         Some("true")
     );
+    assert_eq!(
+        get(&matching_repo, "alias.sync").as_deref(),
+        Some("!gfct sync")
+    );
+    let mut paths = vec![std::path::Path::new(env!("CARGO_BIN_EXE_gfct"))
+        .parent()
+        .unwrap()
+        .to_path_buf()];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let alias = Command::new("git")
+        .args(["sync", "--all", "--help"])
+        .current_dir(&matching_repo)
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .env("GIT_CONFIG_GLOBAL", &global_git)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(
+        alias.status.success(),
+        "{}",
+        String::from_utf8_lossy(&alias.stderr)
+    );
+    assert!(String::from_utf8_lossy(&alias.stdout).contains("gfct sync"));
+    assert_eq!(get(&other_repo, "alias.sync"), None);
     assert_eq!(get(&other_repo, "pull.rebase"), None);
     assert_eq!(get(&other_repo, "rebase.autoStash"), None);
 
@@ -425,6 +449,7 @@ fn login_and_logout_manage_domain_scoped_git_config_end_to_end() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(!managed_path.exists());
+    assert_eq!(get(&matching_repo, "alias.sync"), None);
     assert_eq!(get(&matching_repo, "pull.rebase"), None);
     assert_eq!(get(&matching_repo, "rebase.autoStash"), None);
 

@@ -29,31 +29,76 @@ gfct auth login --url https://git.acme.test
 git clone https://git.acme.test/acme/brain.git
 ```
 
-## `gfct sync [--non-interactive] [--json] [--purge-local]`
+## `gfct sync [--all] [--non-interactive] [--json] [--purge-local]`
 
-Use a clean, full clone on a branch tracking a branch at `origin`. The local
-and remote branch names can differ.
-Stop other Git writers while sync runs. It fetches the tracked ref, checks the
-current profile’s eligibility, and replays eligible local commits in a detached
-worktree. It never pushes. A successful replay can change commit IDs and drop
-signatures. The originals stay under `refs/gitfacet/backup/`.
+Use a clean, full GitFacet clone and stop other Git writers while sync runs.
+Commit or stash any changes, including untracked files. Sync never pushes,
+creates a remote branch or configures an upstream.
 
-With `--json`, read the single result object and its `action`. Only exit 7
-permits a bounded retry after backoff. On exit 4, the original branch stays
-intact. Inspect `git log <old_remote>..<quarantine_ref>` and `git show <oid>`,
-then create a private review branch from the quarantine ref. Rebuild reviewed
-changes on the new tip. Never push recovery refs or mirror the repository.
+```bash
+gfct sync              # Current branch
+gfct sync --all        # All local branches
+git sync --all --json  # Same command through the alias installed at login
+```
+
+With `gfct` on your PATH, `git sync` forwards all options to `gfct sync` in
+repositories with a remote on your signed-in gateway. Run `gfct auth login`
+again after upgrading to install the alias. Signing out of the last profile
+on that gateway removes the managed alias.
+
+**Tracked branches.** Sync fetches the configured branch at `origin`, even if
+the local name differs. It checks replay eligibility with the current profile
+and verifies the replay in a detached worktree. Commit IDs can change and
+signatures can be lost. Originals stay under `refs/gitfacet/backup/`.
+
+**Local-only branches.** With no upstream configured, sync fetches the default
+branch identified by `origin/HEAD` (falling back to `origin/main`). It finds
+the latest unique fork using the new tip, the tracking reflog and up to 200
+verified transitions in `gitfacet/rewrites.json` in the common Git directory.
+Only the linear series after that fork is eligible for replay. For example,
+after a rewrite of `main`, `gfct sync` on an unpublished `feat/local` can
+replay its edits on the new `origin/main` while keeping the branch local.
+An unrelated history, ambiguous fork or local merge stops with
+`base_unknown` (exit 5). Inspect the history before rebuilding manually.
+
+**All branches.** One repository lock covers the whole run. After resuming
+any interrupted sync, the default tracked branch goes first, then other
+tracked branches and finally local-only branches, alphabetically within
+each group. The current checkout stays on its branch. Sync uses temporary
+detached worktrees for other branches and updates each verified branch only
+if its original tip and fetched tracking ref still match. A branch checked out
+elsewhere reports `skipped_worktree` (exit 2). Use `git worktree list` and
+run `gfct sync` there. Other branches can still succeed. An unresolved
+recovery journal stops the run to protect the original commits.
+
+### Automation and recovery
+
+`--json` returns the single result object with its `action`. With
+`--all --json`, the result has `version` 1, `mode` "all", `status`, `exit`,
+`purge` and a `branches` array. Each branch reports its name in `branch`,
+its `kind` (`tracked`, `local_only` or `unsupported`), `status`, `exit`,
+`transition`, `old_remote`, `new_remote`, `replayed`, `quarantine_ref` and
+`action`. For a local-only branch, `old_remote` is the proven fork point.
+Exit 0 means all branches succeeded. Otherwise the highest numeric exit
+wins. Inspect each branch before retrying. Only exit 7 permits a bounded
+retry after backoff.
+
+On exit 4, the original branch stays intact. Inspect
+`git log <old_remote>..<quarantine_ref>` and `git show <oid>`, then run
+`git branch private-review <quarantine_ref>`. Rebuild reviewed changes on the
+new tip. Never push recovery refs or mirror the repository.
 On exit 6, check your sign-in and access. A deleted, hidden or suspended
 upstream leaves the checkout and tracking ref intact. Sync never recreates it.
 On exit 8, preserve the checkout and inspect `gfct-sync/journal.json` in the
 common Git directory along with `refs/gitfacet/sync/` before manual recovery.
 
-**Use `--purge-local` only with exclusive access.** It releases verified completed
-backups, irreversibly expires **all** repository reflogs, and prunes unreachable
-objects, including unrelated work. Linked worktrees, shared object stores and
-quarantines prevent cleanup. Exit 9 leaves the alignment in place. Even a
-completed purge cannot guarantee erasure from other refs, stashes, packs,
-clones, snapshots or backups.
+**Use `--purge-local` only with exclusive access.** In `--all` mode, any failed,
+skipped or quarantined branch skips cleanup for the whole run. Purge releases
+verified completed backups, irreversibly expires **all** repository reflogs,
+and prunes unreachable objects, including unrelated work. Linked worktrees,
+shared object stores and quarantines prevent cleanup. Exit 9 leaves the
+alignment in place. Even a completed purge cannot guarantee erasure from
+other refs, stashes, packs, clones, snapshots or backups.
 
 ## `gfct validate [PATH]`
 
@@ -74,7 +119,7 @@ Validate permission files before pushing. Use `--read-compat` for the gateway's 
    ```
    The first empty `helper =` line clears inherited helpers (keychain, etc.), just like `gh`. Tokens are never written to git config.
 
-   The managed file in `~/.config/gitfacet/git/<sanitized-origin>-<hash>.gitconfig` (mode `0600`, dir `0700`; honoring `$GF_CONFIG_DIR` or `$XDG_CONFIG_HOME`) enables `pull.rebase = true` and `rebase.autoStash = true` strictly for repositories whose remote URL starts with `<origin>/` (via Git's `hasconfig:remote.*.url` condition, Git 2.36+). Repositories on other hosts (such as GitHub) are unaffected.
+   The managed file in `~/.config/gitfacet/git/<sanitized-origin>-<hash>.gitconfig` (mode `0600`, dir `0700`; honoring `$GF_CONFIG_DIR` or `$XDG_CONFIG_HOME`) enables `pull.rebase = true`, `rebase.autoStash = true` and `alias.sync = !gfct sync` strictly for repositories whose remote URL starts with `<origin>/` (via Git's `hasconfig:remote.*.url` condition, Git 2.36+). Repositories on other hosts (such as GitHub) are unaffected.
 
 `--url` also accepts a bare hostname (`git.acme.test`, implicit HTTPS) or a repository URL (path ignored). Plain `http` is accepted only on loopback (`localhost`, `127.0.0.1`).
 
