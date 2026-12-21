@@ -57,6 +57,16 @@ pub trait TenantResolver: Send + Sync {
         async { Err(TenantError::Unknown) }
     }
 
+    /// Forward a bounded CI secret request to the control plane.
+    fn secret_request(
+        &self,
+        _tenant: &TenantContext,
+        _identity: &AuthenticatedIdentity,
+        _body: &[u8],
+    ) -> impl Future<Output = Result<(u16, Vec<u8>), TenantError>> + Send {
+        async { Err(TenantError::Unknown) }
+    }
+
     /// Evict control-plane membership and upstream-token state for one repository.
     fn purge_repo(
         &self,

@@ -44,10 +44,15 @@ export async function contextForSecret(req: Request, repoId: string, folder: unk
   const session = await currentSession();
   const caller = await currentIdentity();
   if (!session?.orgId || !caller) return null;
-  let target = await readableRepo(session.orgId, repoId).catch(() => null);
+  return contextForSecretAs(session.orgId, repoId, folder, caller);
+}
+
+export async function contextForSecretAs(orgId: string, repoId: string, folder: unknown, caller: { sub: string; emails: string[]; iss?: string }) {
+  if (typeof folder !== "string" || folder.length > 1024 || folder.includes("//") || folder.split("/").some((part) => !part || part === "." || part === "..")) return null;
+  let target = await readableRepo(orgId, repoId).catch(() => null);
   if ((!target || target instanceof Response) && /^[a-z0-9][a-z0-9_.-]{0,99}$/i.test(repoId)) {
-    const managed = await findOrgManagedRepo(session.orgId, repoId).catch(() => null);
-    if (managed) target = await readableRepo(session.orgId, managed.id).catch(() => null);
+    const managed = await findOrgManagedRepo(orgId, repoId).catch(() => null);
+    if (managed) target = await readableRepo(orgId, managed.id).catch(() => null);
   }
   if (!target || target instanceof Response) return null;
   const head = await target.deps.loadHead();
@@ -69,7 +74,12 @@ export async function visibleSecretFolders(repoId: string): Promise<string[] | n
 
 export async function declarationCommit(repoId: string, ctx: Awaited<ReturnType<typeof contextForSecret>>, next: string[]): Promise<string> {
   if (!ctx) throw new Error("not found");
-  const writable = await writableRepo((await currentSession())!.orgId!, ctx.repo.id, ctx.caller);
+  return declarationCommitAs((await currentSession())!.orgId!, ctx, next);
+}
+
+export async function declarationCommitAs(orgId: string, ctx: Awaited<ReturnType<typeof contextForSecretAs>>, next: string[]): Promise<string> {
+  if (!ctx) throw new Error("not found");
+  const writable = await writableRepo(orgId, ctx.repo.id, ctx.caller);
   if (writable instanceof Response) throw new Error("gateway unavailable");
   const path = ctx.folder ? `${ctx.folder}/.permissions` : ".permissions";
   const current = await writable.deps.readText(ctx.sha, path);

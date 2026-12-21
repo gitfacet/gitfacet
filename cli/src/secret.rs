@@ -38,36 +38,13 @@ enum Command {
     },
 }
 
-fn endpoint() -> Result<(String, String)> {
-    let (url, token) = crate::sync::pull_endpoint(std::path::Path::new("."))?;
-    let base = url.strip_suffix("/gitfacet/pulls").unwrap_or(&url);
-    let parsed = url::Url::parse(base).context("invalid GitFacet remote")?;
-    let mut parts = parsed.path().trim_matches('/').split('/');
-    let workspace = parts.next().context("remote has no workspace")?;
-    let repo = parts
-        .next()
-        .context("remote has no repository")?
-        .trim_end_matches(".git");
-    Ok((
-        format!(
-            "{}/api/v1/workspaces/{workspace}/repos/{repo}/secrets",
-            parsed.origin().ascii_serialization()
-        ),
-        token,
-    ))
-}
-
-fn request(method: &str, url: &str, token: &str, body: Option<Value>) -> Result<Value> {
+fn request(url: &str, token: &str, body: Value) -> Result<Value> {
     let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()?;
-    let mut req = client
-        .request(method.parse()?, url)
-        .basic_auth("gfct", Some(token));
-    if let Some(value) = body {
-        req = req.json(&value);
-    }
-    let response = req.send()?;
+    let response = client.post(url).basic_auth("gfct", Some(token));
+    let response = response.json(&body).send()?;
     let status = response.status();
     let value = response
         .json::<Value>()
@@ -104,15 +81,10 @@ fn seal(public_key: &str, value: &str) -> Result<String> {
 }
 
 pub fn run(args: Args) -> Result<std::process::ExitCode> {
-    let (base, token) = endpoint()?;
+    let (endpoint, token) = crate::sync::secret_endpoint(std::path::Path::new("."))?;
     match args.command {
         Command::List { dir, json: as_json } => {
-            let value = request(
-                "GET",
-                &format!("{base}?folder={}", urlencoding::encode(&dir)),
-                &token,
-                None,
-            )?;
+            let value = request(&endpoint, &token, json!({"action":"list","folder":dir}))?;
             if as_json {
                 println!("{value}");
             } else if let Some(items) = value["secrets"].as_array() {
@@ -136,10 +108,9 @@ pub fn run(args: Args) -> Result<std::process::ExitCode> {
         } => {
             let value = read_value(value_stdin)?;
             let key = request(
-                "GET",
-                &format!("{base}/public-key?folder={}", urlencoding::encode(&dir)),
+                &endpoint,
                 &token,
-                None,
+                json!({"action":"public_key","folder":dir}),
             )?;
             let encrypted = seal(
                 key["public_key"]
@@ -148,21 +119,17 @@ pub fn run(args: Args) -> Result<std::process::ExitCode> {
                 &value,
             )?;
             request(
-                "PUT",
-                &base,
+                &endpoint,
                 &token,
-                Some(
-                    json!({"folder":dir,"name":name,"key_id":key["key_id"],"encrypted_value":encrypted}),
-                ),
+                json!({"action":"set","folder":dir,"name":name,"key_id":key["key_id"],"encrypted_value":encrypted}),
             )?;
             eprintln!("Secret deposited.");
         }
         Command::Rm { dir, name } => {
             request(
-                "DELETE",
-                &base,
+                &endpoint,
                 &token,
-                Some(json!({"folder":dir,"name":name})),
+                json!({"action":"rm","folder":dir,"name":name}),
             )?;
             eprintln!("Secret removed.");
         }

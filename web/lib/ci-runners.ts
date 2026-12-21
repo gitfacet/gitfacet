@@ -80,8 +80,8 @@ const WORKFLOW_LINES = [
   "  id-token: write",
   "",
   "env:",
-  "  GITFACET_CI_URL: __GITFACET_CI_URL__",
-  "  GITFACET_GATEWAY_URL: __GITFACET_GATEWAY_URL__",
+  "  GITFACET_CI_URL: ${{ vars.GITFACET_CI_URL }}",
+  "  GITFACET_GATEWAY_URL: ${{ vars.GITFACET_GATEWAY_URL }}",
   "",
   "jobs:",
   "  run:",
@@ -143,9 +143,8 @@ const WORKFLOW_LINES = [
 ];
 
 export function ciBootstrapperWorkflow(input: { ciUrl?: string; gatewayUrl?: string; noSecret?: boolean } = {}): string {
-  let workflow = WORKFLOW_LINES.join("\n")
-    .replaceAll("__GITFACET_CI_URL__", input.ciUrl || "https://git.gitfacet.com")
-    .replaceAll("__GITFACET_GATEWAY_URL__", input.gatewayUrl || "https://git.gitfacet.com");
+  void input;
+  let workflow = WORKFLOW_LINES.join("\n");
   if (input.noSecret) {
     workflow = workflow.replace("name: GitFacet CI", "name: GitFacet CI\n# actions/cache is intentionally disabled for no-secret jobs");
     workflow = workflow.replace("    runs-on: ubuntu-latest", "    runs-on: ubuntu-latest\n    env:\n      ACTIONS_CACHE_URL: ''\n      ACTIONS_RUNTIME_URL: ''");

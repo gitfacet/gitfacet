@@ -20,7 +20,7 @@ test("bootstrapper is valid strict workflow YAML and emits structured outputs", 
   const workflow = ciBootstrapperWorkflow({ ciUrl: "https://ci.example.test", gatewayUrl: "https://git.example.test" });
   const parsed = parse(workflow) as Record<string, unknown>;
   assert.deepEqual(parsed.permissions, { "id-token": "write" });
-  assert.deepEqual(parsed.env, { GITFACET_CI_URL: "https://ci.example.test", GITFACET_GATEWAY_URL: "https://git.example.test" });
+  assert.deepEqual(parsed.env, { GITFACET_CI_URL: "${{ vars.GITFACET_CI_URL }}", GITFACET_GATEWAY_URL: "${{ vars.GITFACET_GATEWAY_URL }}" });
   assert.match(workflow, /jq -er '\.token'/);
   assert.match(workflow, />> "\$\{GITHUB_OUTPUT\}"/);
   const noSecret = ciBootstrapperWorkflow({ noSecret: true });
