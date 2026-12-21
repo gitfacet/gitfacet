@@ -9,14 +9,10 @@ import { MAX_PERMISSIONS_BYTES } from "@/lib/permissions-edit";
 import { deriveSecretRunnerRepo } from "@/lib/ci-runners";
 import { ciRunnerClient, ciRunnerConfig, type CiRunnerTarget } from "@/lib/server/ci-runners";
 import type { RepoRecord } from "@/lib/store";
+import { SECRET_NAME, SECRET_QUOTA, validSecretName } from "@/lib/ci-secret-policy";
 
-export const SECRET_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
-export const SECRET_QUOTA = 100;
 const OPAQUE = { error: "not_found", message: "Not found" };
-
-export function validSecretName(name: unknown): name is string {
-  return typeof name === "string" && SECRET_NAME.test(name) && !name.startsWith("GITHUB_") && !name.startsWith("GITFACET_");
-}
+export { SECRET_NAME, SECRET_QUOTA, validSecretName };
 
 export function declaredSecrets(model: RepoModel, folder: string): string[] {
   return [...(model.perms[folder]?.folder.secrets_ci || [])];
