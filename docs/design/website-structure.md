@@ -22,7 +22,8 @@ missing piece: read permissions per folder, history included, enforced at clone 
 
 | Path | Page | Goal | Status |
 |---|---|---|---|
-| `/home` | Home | Tell the whole story in one scroll, route each audience to its page | Built |
+| `/home` | Home | Product-first story for every team: knowledge, skills and artifacts shared with permissions, in any AI; routes developers to `/product/developers` | Built |
+| `/product/developers` | Solutions: developers | The technical pitch, formerly the home page: Git server, `.permissions`, MCP, filtered clones | Built |
 | `/manifesto` | Manifesto | Why GitFacet exists, in one statement, then the full comparison table | Built |
 | `/product/knowledge-base` | Product: knowledge base | Merge public and internal handbooks, publish a facet as the intranet | Built |
 | `/product/permissions` | Product: permissions | The `.permissions` model: roles, inheritance, groups, push checks | Built |
@@ -41,13 +42,13 @@ The header and mobile menu link to Manifesto, Product, Solutions, Pricing, Guide
 
 ## Home page, section by section
 
-1. **Hero.** "One Git repository. A facet for every person and every AI agent." Calls to action: create a workspace, read the source.
-2. **The facets.** Interactive viewer: pick an identity, see its clone.
-3. **How it works.** A `.permissions` file, then three steps.
-4. **Use cases.** Three cards linking to `/product/agents`, `/product/knowledge-base` and `/product/security`.
-5. **Security and audits.** Bounded blast radius, access review as a diff. Link to `/product/security`.
-6. **Compare.** Short table.
-7. **Guarantees and closing call to action.**
+The home page speaks to every team, technical or not. The developer pitch lives at `/product/developers`, which GitHub, the docs and the CLI should link to.
+
+1. **Hero.** "Share your team's knowledge, skills and artifacts. Control who uses what." Visual: an assistant answering within the reader's permissions. Calls to action: create your workspace, see how permissions work.
+2. **How teams use GitFacet.** Three cards: share the work your AI makes (`/product/agents`), keep it organised with folders and permissions (`/product/permissions`), review changes before they land (`/product/security`).
+3. **Story.** Share, with permissions, in any AI, with history: one chapter each.
+4. **Under the hood.** "It's just Git": a filtered clone, linking to `/product/developers`.
+5. **Closing call to action.**
 
 ## Claims we may and may not make
 
