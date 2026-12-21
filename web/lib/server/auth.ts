@@ -312,6 +312,9 @@ function plugins() {
     workspaceMembershipGuard(),
     mcpResourceRegistrar(),
     oauthProvider({
+      scopes: ["openid", "profile", "email", "offline_access", "pulls:write"],
+      clientRegistrationDefaultScopes: ["openid", "profile", "email", "offline_access"],
+      clientRegistrationAllowedScopes: ["pulls:write"],
       loginPage: "/sign-in",
       consentPage: "/oauth/consent",
       accessTokenExpiresIn: 3600,

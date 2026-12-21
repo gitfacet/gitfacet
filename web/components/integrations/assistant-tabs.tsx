@@ -85,7 +85,8 @@ export function AssistantTabs({ url, metadataUrl }: { url: string; metadataUrl: 
           <dt className="text-muted-foreground">Tools</dt>
           <dd>
             <code className="font-mono text-xs">search</code>, <code className="font-mono text-xs">fetch</code>, <code className="font-mono text-xs">list_repositories</code>,{" "}
-            <code className="font-mono text-xs">list_files</code>, all read-only
+            <code className="font-mono text-xs">list_files</code>, branch and pull request reads.
+            Grant <code className="font-mono text-xs">pulls:write</code> separately to allow PR creation, comments, reviews, closing and merging as you.
           </dd>
         </dl>
         <div className="space-y-2">

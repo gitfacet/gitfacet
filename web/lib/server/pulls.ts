@@ -1,0 +1,174 @@
+import "server-only";
+import { z } from "zod";
+import { comparePulls } from "@/lib/gateway-facet";
+import { PullError, pullStore } from "@/lib/pull-store";
+import { pullService, recordCheck } from "@/lib/pulls";
+import { checkInternalSecret, checkRequestSignature, claimInternalNonce, readLimited } from "@/lib/internal-api";
+import { repoPublicId } from "@/lib/workspace-paths";
+import { issuerUrl, appUrl } from "./auth";
+import { pgPool, query } from "./db";
+import { requireEnv } from "./env";
+import { rateLimits } from "./rate-limit";
+import { store } from "./store";
+import { workspaceMembership } from "./workspace";
+import { currentIdentity } from "./session";
+
+const headers = { "Cache-Control": "private, no-store", Vary: "Cookie, Authorization" };
+export async function pullResponse(run: () => Promise<unknown>) {
+  try {
+    return Response.json(await run(), { headers });
+  } catch (error) {
+    const failure = error instanceof PullError ? error : new PullError(503, "unavailable");
+    const retry = failure.status === 429 && failure.retryAfter;
+    return Response.json(
+      { error: failure.message },
+      {
+        status: failure.status,
+        headers: retry ? { ...headers, "Retry-After": String(retry) } : headers,
+      },
+    );
+  }
+}
+
+async function resolveActor(slug: string, sub: string) {
+  const workspace = await workspaceMembership(sub, slug);
+  if (!workspace) throw new PullError();
+  const { rows } = await query<{ email: string }>(`SELECT email FROM "user" WHERE id=$1 AND "emailVerified"`, [sub]);
+  if (!rows.length) throw new PullError();
+  return { workspace, actor: { iss: issuerUrl(), sub, emails: rows.map((r) => r.email) } };
+}
+
+export async function pullsFor(slug: string, repoKey: string, sub: string, byName = false) {
+  const { actor, workspace } = await resolveActor(slug, sub);
+  const repos = (await store.listWorkspaceRepos(workspace.id)).filter(
+    (r) =>
+      r.enabled &&
+      (!r.provisioningState || r.provisioningState === "ready") &&
+      (byName ? repoPublicId(workspace.slug, r) === repoKey : r.id === repoKey),
+  );
+  if (repos.length !== 1) throw new PullError();
+  const repo = repos[0];
+  const path =
+    repo.storageProvider === "managed_github"
+      ? `${workspace.slug}/${repo.repoSlug}`
+      : `${workspace.slug}/gh/${repo.githubRepo}`;
+  const run = pullService(pullStore(pgPool, workspace.id, repo.id), actor, repo.defaultBranch, (items) =>
+    comparePulls(path, actor, items),
+  );
+  return async (number: number | undefined, command: unknown) => {
+    const action = command && typeof command === "object" && "action" in command && command.action;
+    const isWrite = typeof action === "string" && ["create", "comment", "review", "close", "merge"].includes(action);
+    const key = isWrite ? `${workspace.id}:${repo.id}:${actor.sub}` : `${workspace.id}:${actor.sub}`;
+    const decision = await rateLimits().take(isWrite ? "pulls.write" : "pulls.read", key);
+    if (!decision.allowed) throw new PullError(429, "slow_down", decision.retryAfter);
+    return run(number, command);
+  };
+}
+
+async function readJson(req: Request, internal?: { current?: string; previous?: string }) {
+  if (internal && !checkInternalSecret(req.headers.get("authorization"), internal))
+    throw new PullError(401, "unauthorized");
+  const raw = await readLimited(req, internal ? 1024 * 1024 : 128 * 1024);
+  if (!raw) throw new PullError(413, "too_large");
+  if (internal) {
+    if (!checkRequestSignature(req, raw, internal)) throw new PullError(401, "unauthorized");
+    if (!(await claimInternalNonce(pgPool, requireEnv("BETTER_AUTH_SECRET"), req)))
+      throw new PullError(401, "unauthorized");
+  }
+  try {
+    return JSON.parse(new TextDecoder().decode(raw));
+  } catch {
+    throw new PullError(400, "invalid_request");
+  }
+}
+
+const methods: Record<string, string> = {
+  "": "create",
+  comments: "comment",
+  reviews: "review",
+  close: "close",
+  merge: "merge",
+};
+export async function pullHttp(req: Request, slug: string, repoId: string, parts: string[] = []) {
+  const identity = await currentIdentity();
+  if (!identity) throw new PullError(401, "unauthorized");
+  const write = req.method === "POST";
+  if (
+    write &&
+    (req.headers.get("origin") !== new URL(appUrl()).origin ||
+      req.headers.get("content-type")?.split(";")[0] !== "application/json")
+  )
+    throw new PullError(403, "forbidden");
+  const number = parts.length ? Number(parts[0]) : undefined;
+  const child = parts[1] ?? "";
+  if (parts.length > 2 || (parts.length && !/^[1-9]\d{0,9}$/.test(parts[0]))) throw new PullError();
+  const action = write ? methods[child] : child || (number ? "view" : "list");
+  if (
+    typeof action !== "string" ||
+    (write ? number && !child : !["view", "list", "diff", "comments", "reviews", "checks"].includes(action))
+  )
+    throw new PullError();
+  const input = write ? await readJson(req) : Object.fromEntries(new URL(req.url).searchParams);
+  if (!input || typeof input !== "object" || "action" in input) throw new PullError(400, "invalid_request");
+  return (await pullsFor(slug, repoId, identity.sub))(number, { ...input, action });
+}
+
+export async function forwardedPull(req: Request) {
+  const data = await readJson(req, {
+    current: process.env.INTERNAL_API_SECRET,
+    previous: process.env.INTERNAL_API_SECRET_PREVIOUS,
+  });
+  const parsed = z
+    .strictObject({
+      workspace: z.uuid(),
+      repo: z.string(),
+      sub: z.string(),
+      iss: z.string(),
+      request: z.strictObject({
+        number: z.number().int().positive().optional(),
+        command: z.record(z.string(), z.unknown()),
+      }),
+    })
+    .safeParse(data);
+  if (!parsed.success || parsed.data.iss !== issuerUrl()) throw new PullError();
+  const { workspace, repo, sub, request } = parsed.data;
+  const {
+    rows: [row],
+  } = await query(
+    `SELECT w.slug,r.id FROM workspace_repos r JOIN workspaces w ON w.id=r.workspace_id WHERE w.id=$1 AND r.github_repo=$2`,
+    [workspace, repo],
+  );
+  if (!row) throw new PullError();
+  return (await pullsFor(row.slug, row.id, sub))(request.number, request.command);
+}
+
+export async function producerCheck(req: Request, repoId: string) {
+  if (!z.uuid().safeParse(repoId).success) throw new PullError();
+  // Distinct per-repository producer key. The gateway secret cannot submit results.
+  const key = process.env["GITFACET_CHECK_KEY_" + repoId.replaceAll("-", "").toUpperCase()];
+  if (!key) throw new PullError();
+  const data = await readJson(req, { current: key });
+  const decision = await rateLimits().take("pulls.check", repoId);
+  if (!decision.allowed) throw new PullError(429, "slow_down", decision.retryAfter);
+  const parsed = z.strictObject({ number: z.number().int().positive(), run: z.unknown() }).safeParse(data);
+  if (!parsed.success) throw new PullError(400, "invalid_request");
+  const repo = await store.getRepo(repoId);
+  if (!repo?.enabled || (repo.provisioningState && repo.provisioningState !== "ready")) throw new PullError();
+  const {
+    rows: [ws],
+  } = await query("SELECT slug FROM workspaces WHERE id=$1", [repo.workspaceId]);
+  if (!ws) throw new PullError();
+  const path =
+    repo.storageProvider === "managed_github" ? `${ws.slug}/${repo.repoSlug}` : `${ws.slug}/gh/${repo.githubRepo}`;
+  return recordCheck(
+    pullStore(pgPool, repo.workspaceId, repo.id),
+    parsed.data.number,
+    "ci",
+    parsed.data.run,
+    async (p) => {
+      if (p.issuer !== issuerUrl()) throw new PullError();
+      const { actor } = await resolveActor(ws.slug, p.opener);
+      return (items) => comparePulls(path, actor, items);
+    },
+  );
+}

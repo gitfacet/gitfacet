@@ -132,6 +132,7 @@ export default async function ManagedRepoPage({
           <GitBranch className="size-3.5" />
           {record.defaultBranch}
         </p>
+        {record.enabled && <Link className="inline-flex items-center gap-1.5 text-sm font-medium hover:underline" href={`/${workspace.slug}/${record.repoSlug}/pulls`}>Pull requests</Link>}
         <Card id="connect">
           <CardHeader>
             <CardTitle>Connect with Git</CardTitle>

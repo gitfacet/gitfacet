@@ -72,6 +72,14 @@ where
     let connection_slots = Arc::new(Semaphore::new(max));
     let limited = axum::Router::new()
         .route(
+            "/internal/facet/pulls",
+            axum::routing::post(
+                |State(app): State<Arc<App<T, I, P, F>>>, req: Request<Body>| async move {
+                    app.internal_pulls(req).await
+                },
+            ),
+        )
+        .route(
             "/internal/cache-purge",
             axum::routing::post(
                 |State(app): State<Arc<App<T, I, P, F>>>, req: Request<Body>| async move {

@@ -10,6 +10,7 @@ mod client_credentials;
 mod clone;
 mod credential;
 mod login;
+mod pr;
 mod store;
 mod sync;
 mod validate;
@@ -28,6 +29,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Create, review and merge GitFacet pull requests.
+    Pr(pr::Args),
     /// Authenticate with a GitFacet gateway.
     Auth {
         #[command(subcommand)]
@@ -91,6 +94,7 @@ enum AuthCommand {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
+        Command::Pr(args) => pr::run(args),
         Command::Sync(args) => sync::run(args),
         Command::Validate(args) => validate::run(args),
         Command::Setup { force } => {

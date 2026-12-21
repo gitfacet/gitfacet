@@ -1673,6 +1673,19 @@ fn old_line(repo: &Repo, j: &Journal, new: &str) -> SyncResult<String> {
     Ok(j.tracking.clone())
 }
 
+/// Resolve a PR endpoint and token under the same profile binding as sync.
+pub(crate) fn pull_endpoint(root: &Path) -> Result<(String, String)> {
+    let binding = Binding::load(root, &Store::load()?)
+        .context("sign in to this repository's origin first")?;
+    if !binding.path.ends_with(".git") || binding.service {
+        bail!("a GitFacet repository and user profile are required");
+    }
+    Ok((
+        format!("{}{}/gitfacet/pulls", binding.origin, binding.path),
+        binding.token(root)?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::fetch_stderr_indicates_access_unavailable;

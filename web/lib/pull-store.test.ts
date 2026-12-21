@@ -1,0 +1,188 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import pg from "pg";
+import { readFile } from "node:fs/promises";
+import { claimInternalNonce } from "./internal-api.ts";
+import { pullService } from "./pulls.ts";
+import { pullStore } from "./pull-store.ts";
+
+test(
+  "repository allocation, foreign keys, revision races and recovery",
+  { skip: !process.env.PULL_TEST_DATABASE },
+  async (t) => {
+    const pool = new pg.Pool({ connectionString: process.env.PULL_TEST_DATABASE });
+    const schema = "pr_" + crypto.randomUUID().replaceAll("-", "");
+    await pool.query("CREATE SCHEMA " + schema);
+    const local = new pg.Pool({
+      connectionString: process.env.PULL_TEST_DATABASE,
+      options: "-c search_path=" + schema,
+    });
+    t.after(async () => {
+      await local.end();
+      await pool.query("DROP SCHEMA " + schema + " CASCADE");
+      await pool.end();
+    });
+    const workspace = crypto.randomUUID(),
+      a = crypto.randomUUID(),
+      b = crypto.randomUUID();
+    await local.query("CREATE TABLE workspace_repos(id uuid,workspace_id uuid,primary key(id,workspace_id))");
+    await local.query("INSERT INTO workspace_repos VALUES ($1,$3),($2,$3)", [a, b, workspace]);
+    await local.query(await readFile(new URL("../db/migrations/0010_web_rate_limits.sql", import.meta.url), "utf8"));
+    await local.query(await readFile(new URL("../db/migrations/0011_pull_requests.sql", import.meta.url), "utf8"));
+    const db = {
+      query: local.query.bind(local),
+      withTransaction: async (fn) => {
+        const c = await local.connect();
+        try {
+          await c.query("BEGIN");
+          const r = await fn(c);
+          await c.query("COMMIT");
+          return r;
+        } catch (e) {
+          await c.query("ROLLBACK");
+          throw e;
+        } finally {
+          c.release();
+        }
+      },
+    };
+    const one = pullStore(db, workspace, a),
+      two = pullStore(db, workspace, b);
+    const actor = { sub: "alice", iss: "issuer" },
+      data = { source: "topic", target: "main", title: "test", description: "", opener: "bob" };
+    const snap = {
+      evidence: { base: "a", head: "b", target: "c", images: { a: ["docs/a"] } },
+      patch: [],
+      writable: true,
+    };
+    await t.test("replicas atomically claim each endpoint nonce once", async () => {
+      const headers = {
+        "x-gitfacet-timestamp": String(Math.floor(Date.now() / 1000)),
+        "x-gitfacet-nonce": crypto.randomUUID(),
+      };
+      const claim = (path: string) =>
+        claimInternalNonce(db, "fixture", new Request("https://web.test" + path, { method: "POST", headers }));
+      const path = "/api/internal/pulls";
+      assert.equal(await claim(path), true);
+      assert.equal(await claim(path), false);
+      const concurrent = await Promise.all(Array.from({ length: 6 }, () => claim("/api/internal/check-runs/" + a)));
+      assert.equal(concurrent.filter(Boolean).length, 1);
+      const { rows } = await local.query("SELECT hits FROM web_rate_limits");
+      assert.deepEqual(rows, [{ hits: 2 }, { hits: 2 }]);
+      await local.query("UPDATE web_rate_limits SET expires_at = now()");
+      assert.equal(await claim(path), true);
+    });
+    await t.test("concurrent first creations respect the repository cap without consuming numbers", async () => {
+      const repo = crypto.randomUUID();
+      await local.query("INSERT INTO workspace_repos VALUES ($1,$2)", [repo, workspace]);
+      const capped = pullStore(db, workspace, repo, { maxPulls: 1 });
+      const limit = { status: 409, message: "limit_exceeded" };
+      const disabled = pullStore(db, workspace, repo, { maxPulls: 0 });
+      await assert.rejects(disabled.create(actor, data, snap), limit);
+      const results = await Promise.allSettled(Array.from({ length: 6 }, () => capped.create(actor, data, snap)));
+      assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+      for (const result of results) {
+        if (result.status === "rejected") {
+          assert.equal(result.reason.status, limit.status);
+          assert.equal(result.reason.message, limit.message);
+        }
+      }
+      await assert.rejects(capped.create(actor, data, snap), limit);
+      const { rows } = await local.query("SELECT last_number FROM pull_counters WHERE repo_id=$1", [repo]);
+      assert.deepEqual(rows, [{ last_number: 1 }]);
+      assert.equal((await capped.candidates()).length, 1);
+    });
+    await t.test("a revision cap hides only the PR that cannot advance", async () => {
+      const repo = crypto.randomUUID();
+      await local.query("INSERT INTO workspace_repos VALUES ($1,$2)", [repo, workspace]);
+      const capped = pullStore(db, workspace, repo, { maxRevisions: 2 });
+      const other = await capped.create(actor, data, snap);
+      const full = await capped.create(actor, { ...data, source: "full" }, snap);
+      const [p] = await capped.candidates();
+      const revision = await capped.advance(p, snap);
+      assert.ok(revision);
+      const changed = { ...snap, patch: [{ path: "docs/a", diff: "+new" }] };
+      const run = pullService(capped, { ...actor, emails: [] }, "main", async (items) => items.map(() => changed));
+      const page = await run(undefined, { action: "list" });
+      assert.equal(page.total, 1);
+      assert.equal(page.items[0].number, other.number);
+      assert.notEqual(page.items[0].revision, other.revision);
+      const [hidden, visible] = await capped.candidates();
+      assert.equal(hidden.number, full.number);
+      assert.equal(hidden.revision, revision);
+      assert.equal(hidden.history.length, 2);
+      assert.equal(visible.history.length, 2);
+    });
+    await assert.rejects(one.create(actor, { ...data, title: "" }, snap));
+    const created = await Promise.all(Array.from({ length: 6 }, () => one.create(actor, data, snap)));
+    assert.deepEqual(created.map((r) => r.number).sort(), [1, 2, 3, 4, 5, 6]);
+    assert.equal((await two.create(actor, data, snap)).number, 1);
+    const [p, q] = await one.candidates();
+    assert.equal(p.opener, "alice");
+    await assert.rejects(
+      two.record(p, { producer: "ci", key: "job", inputs: snap.evidence, name: "check", state: "queued" }),
+    );
+    await one.advance(q, snap);
+    await assert.rejects(one.feedback(q, "alice", { body: "late" }));
+    await one.feedback(p, "alice", { body: "test" });
+    assert.equal((await one.detail(p)).feedback.length, 1);
+    const claim = () => one.claim(p, "alice", crypto.randomUUID(), "merge", "tip");
+    const results = await Promise.allSettled([claim(), one.close(p), claim()]);
+    assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+    if ((await one.candidates())[0].state === "pending") await one.finish(p, "tip", "merged");
+    await assert.rejects(one.feedback(p, "alice", { body: "closed" }));
+    const run = {
+      producer: "ci",
+      key: "job",
+      inputs: snap.evidence,
+      name: "check",
+      state: "completed",
+      conclusion: "success",
+    };
+    await one.record(p, run);
+    await one.record(p, run);
+    await assert.rejects(one.record(p, { ...run, conclusion: "failure" }));
+    assert.equal((await one.runs(p)).length, 1);
+    await t.test("authorized pagination excludes hidden text and stale revisions", async () => {
+      await Promise.all(Array.from({ length: 31 }, () => one.create(actor, data, snap)));
+      const candidates = await one.candidates();
+      const page = await one.list(candidates.slice(0, 31), { q: "test" });
+      assert.equal(page.total, 31);
+      assert.equal(page.items.length, 30);
+      const older = await one.list(candidates.slice(0, 31), { q: "test", before: page.before });
+      assert.equal(older.items.length, 1);
+      assert.equal(older.before, null);
+      assert.equal(older.items[0].number, candidates[30].number);
+      assert.equal((await one.list([q], { q: "test" })).total, 0);
+      assert.equal((await one.list([], { q: "test" })).total, 0);
+    });
+    await t.test("a lost response blocks retries until reconciliation, including after a restart", async () => {
+      const [row] = await two.candidates();
+      let writes = 0,
+        confirmed = false;
+      const service = () =>
+        pullService(two, { ...actor, emails: [] }, "main", async (items) =>
+          items.map((item) => {
+            if (item.publish) {
+              writes++;
+              throw new Error("connection lost");
+            }
+            if (item.strategy) return { intended: "tip" };
+            if (item.frozen) return { merged: confirmed };
+            return snap;
+          }),
+        );
+      const merge = { action: "merge", revision: row.revision, strategy: "merge", operation: crypto.randomUUID() };
+      await assert.rejects(service()(1, merge), /merge_outcome_unknown/);
+      await assert.rejects(service()(1, merge), /revision_conflict/);
+      assert.equal((await service()(1, { action: "view" })).state, "pending");
+      confirmed = true;
+      assert.equal((await service()(1, { action: "view" })).state, "merged");
+      await assert.rejects(service()(1, { ...merge, operation: crypto.randomUUID() }), /revision_conflict/);
+      assert.equal(writes, 1);
+    });
+    await local.query("DELETE FROM workspace_repos WHERE id=$1", [a]);
+    assert.equal((await one.candidates()).length, 0);
+    assert.equal((await two.candidates()).length, 1);
+  },
+);
