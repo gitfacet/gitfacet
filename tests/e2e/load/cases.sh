@@ -726,7 +726,7 @@ ld_J1() {
 # branches. Main intentionally starts from one shared tip, while feature branches exercise the
 # branch write path. The gateway queue is deliberately bounded so HTTP 503 queue timeouts are
 # counted separately from stale-main refusals. This is the campaign counterpart to Dec 11's
-# 1/50 accepted peak and records p50/p95/p99 latency for every attempt.
+# 1/50 accepted peak and records accepted-push p50/p95/p99 latency separately from refusals.
 ld_P1() {
   setup_test aio GITACL_MAX_CONCURRENT_PUSHES="${LOAD_P1_MAX_CONCURRENT_PUSHES:-8}" \
     GITACL_PUSH_QUEUE_SECS="${LOAD_P1_QUEUE_SECS:-60}" \

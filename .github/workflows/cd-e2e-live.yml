@@ -190,7 +190,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         run: test "$(docker image inspect --format '{{.Architecture}}' git-acl-release:live)" = amd64
 
-      # 45 clones and 45 pushes, never more than 28 packfiles in gateway cache's internal repo (#16).
+      # 45 clones and 45 pushes with native integrity checks and pack-count reporting.
       # Moved from ci (pull requests): it gates deployments, not merges.
       - name: e2e endurance (gateway cache pack maintenance, release image)
         run: ENDURANCE_IMAGE=git-acl-release:live bash tests/e2e/run-endurance.sh
