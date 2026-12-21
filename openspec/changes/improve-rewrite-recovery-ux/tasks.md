@@ -1,40 +1,50 @@
 # Implementation tasks
 
-## 1. CLI synchronization modes and recovery
+## 1. Server push wording and test alignment (`controle-push`)
 
-- [ ] 1.1 Make no-mode `gfct sync` enumerate tracked and local-only branches, snapshot all tips,
-  sort them topologically and emit the all-mode Foundation 1 JSON envelope. Keep `--current` as the
-  single-branch mode and `--all` as a no-op compatibility alias.
-- [ ] 1.2 Implement active-operation detection for every listed Git marker, default verified
-  autostash, `--no-autostash`, exact stash-OID restoration and conflict recovery without dropping
-  an unverified stash.
-- [ ] 1.3 Implement stacked local-only branch parent selection, parent-first synchronization,
-  replay of only `P_old..B_old`, `replay-check` against the fresh remote tip and parent-failure
-  waiting results.
-- [ ] 1.4 Discover linked worktrees with the NUL-delimited porcelain format and synchronize only
-  clean, collision-free, operation-free targets in place.
+- [ ] 1.1 Update `Code::FastForward` and `MAIN_MOVED` in `server/crates/acl/src/push_policy.rs`
+  and `VIEW_DIFFERS` in `server/crates/gateway/src/push.rs` to the fixed `gfct sync` strings,
+  keeping `Code::Merge` unchanged and performing no write-lock DAG-cause walk.
+- [ ] 1.2 Update assertions in `server/crates/gateway/tests/push_native_tests.rs`,
+  `tests/e2e/core/scenarios.sh`, `tests/e2e/core/lib.sh`, `tests/e2e/SCENARIOS.md` and
+  `web/lib/server/repo-write.test.ts`, and verify P-14 equivalence across ordinary, rewritten,
+  concurrent and permissions-changed outcomes.
 
-## 2. Guardrails and operational commands
+## 2. Guardrails and operational CLI commands (`cli`)
 
-- [ ] 2.1 Add `gfct internal pre-rebase-guard`, including tracking-reflog and sync-anchor proof of
-  non-fast-forward transitions, with a pre-index/worktree block message.
-- [ ] 2.2 Add idempotent `gfct setup [--force]` hook installation that honors `core.hooksPath` and
-  never overwrites an unowned hook without force.
-- [ ] 2.3 Add `gfct clone` setup chaining, local-first `gfct status [--remote] [--json]`, and
-  zero-secret, zero-path JSON summaries.
-- [ ] 2.4 Add quarantine list/show/drop resolution, backward-compatible branch manifests and safe
-  removal of only verified quarantine refs and manifests.
+- [ ] 2.1 Add hidden `gfct internal pre-rebase-guard [upstream] [branch]` blocking unrelated-root
+  and partial-rewrite rebases (via `merge-base`, tracking reflog or sync anchor) before index or
+  worktree mutation, while allowing linear rebases, non-GitFacet origins and
+  `GITFACET_ALLOW_RAW_REBASE=1`.
+- [ ] 2.2 Add idempotent `gfct setup [--force]` (honoring `core.hooksPath` and refusing to
+  overwrite unowned hooks without `--force`) and `gfct clone <url> [directory] [-- <git-args>...]`.
+- [ ] 2.3 Add local-first `gfct status [--remote] [--json]` with read-only `git ls-remote --heads
+  origin` support and zero-secret, zero-path JSON output.
+- [ ] 2.4 Record optional `branch` in new quarantine manifests while preserving legacy-manifest
+  compatibility, and add `gfct quarantine list | show <target> [--patch] [--json] | drop <target>
+  [--all]`.
 
-## 3. Push wording and cleanup
+## 3. Multi-branch default sync, verified autostash, stacked branches and targeted purge (`cli`)
 
-- [ ] 3.1 Replace variable push explanations with the fixed FastForward, Merge, MAIN_MOVED and
-  VIEW_DIFFERS strings without a write-lock DAG walk or a rewrite-cause oracle.
-- [ ] 3.2 Implement targeted `--purge-local` refusal predicates and scoped reflog expiration,
-  preserving stash, quarantine and unrelated user refs.
+- [ ] 3.1 Flip unqualified `gfct sync` to multi-branch `all` mode by default, keep `--current` for
+  the Foundation 1 single-branch JSON contract and `--all` as a no-op alias, and enforce the
+  enumerated batch statuses (`ok`, `incomplete`, `skipped_worktree`, `skipped_parent`) and
+  `apply_stash` action.
+- [ ] 3.2 Implement active-operation detection with operation-specific abort guidance, default
+  verified `--autostash` (`--no-autostash` opt-out), exact stash-OID restoration and isolated
+  detached-worktree dry-run before mutating the checkout.
+- [ ] 3.3 Implement pre-sync tip snapshotting, topological stacked local-only branch replay
+  (`P_old..B_old` onto `P_new` with `replay-check` and `skipped_parent` on parent failure) and
+  in-place synchronization of clean, collision-free linked worktrees.
+- [ ] 3.4 Scope `--purge-local` reflog expiration to `HEAD`, synchronized local branch refs and
+  their `origin` tracking refs (`--expire-unreachable=now`, never `--all` or `refs/stash`) while
+  retaining the exclusive-clone (no additional worktrees), quarantine, journal, shared-store,
+  dirty-worktree and un-restored-stash guards.
 
-## 4. Validation
+## 4. Documentation and validation
 
-- [ ] 4.1 Add unit, integration and end-to-end coverage for every scenario in the CLI and
-  `controle-push` deltas, including JSON redaction and P-14 equivalence.
-- [ ] 4.2 Run `npx -y @fission-ai/openspec validate improve-rewrite-recovery-ux --strict` and
-  `git diff --check`.
+- [ ] 4.1 Update `cli/README.md`, `web/lib/docs/agent-skill.ts`, `web/lib/docs/llm-guide.ts` and
+  `web/lib/docs/agent-skill.test.ts` to document default multi-branch `gfct sync`, `--current --json`,
+  `gfct clone`, `gfct setup`, `gfct status`, `gfct quarantine` and the updated push refusal wording.
+- [ ] 4.2 Run Rust (`cargo test`, strict `clippy`, `fmt`), Web (`npm test`, `tsc`), E2E core,
+  `npx -y @fission-ai/openspec validate improve-rewrite-recovery-ux --strict` and `git diff --check`.
