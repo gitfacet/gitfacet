@@ -144,6 +144,9 @@ impl Repo {
     pub fn tmp(&self) -> PathBuf {
         self.dir().join("replay")
     }
+    pub fn autostash_tmp(&self) -> PathBuf {
+        self.dir().join("autostash-dry")
+    }
     pub(super) fn manifest(&self, id: &str) -> PathBuf {
         self.common
             .join("gitfacet/quarantine")
@@ -272,7 +275,10 @@ impl Repo {
     }
 
     pub fn remove_worktree(&self) -> Result<()> {
-        let tmp = self.tmp();
+        self.remove_worktree_at(&self.tmp())
+    }
+
+    pub fn remove_worktree_at(&self, tmp: &Path) -> Result<()> {
         let name = tmp.to_str().context("invalid worktree")?;
         if tmp.try_exists()?
             || git(&self.root, &["worktree", "list", "--porcelain"])?
@@ -669,7 +675,20 @@ impl Repo {
         let expire_args: Vec<_> = expire.iter().map(String::as_str).collect();
         git(root, &expire_args)
             .map(|_| ())
-            .and_then(|_| git(root, &["gc", "--prune=now"]).map(|_| ()))
+            .and_then(|_| {
+                git(
+                    root,
+                    &[
+                        "-c",
+                        "gc.reflogExpire=never",
+                        "-c",
+                        "gc.reflogExpireUnreachable=never",
+                        "gc",
+                        "--prune=now",
+                    ],
+                )
+                .map(|_| ())
+            })
             .map_err(|_| Stop::Purge)?;
         *purge = "completed";
         Ok(())

@@ -284,11 +284,15 @@ fn create_autostash(repo: &Repo, branch: &str) -> SyncResult<AutoStash> {
         return Err(Stop::Dirty);
     }
     if !clean(root).map_err(|_| Stop::Dirty)? {
-        let _ = stash_command(root)
+        let applied = stash_command(root)
             .args(["stash", "apply", "--index", &stash])
             .stdout(Stdio::null())
-            .status();
-        let _ = drop_exact_stash(root, &stash);
+            .status()
+            .map(|s| s.success() && clean_unmerged(root).unwrap_or(false))
+            .unwrap_or(false);
+        if applied {
+            let _ = drop_exact_stash(root, &stash);
+        }
         return Err(Stop::Dirty);
     }
     Ok(AutoStash {
@@ -353,7 +357,7 @@ fn restore_autostash(repo: &Repo, stash: &AutoStash) -> bool {
             .status();
         return false;
     }
-    let dry = detached(repo, &post_head).ok();
+    let dry = detached_at(repo, &repo.autostash_tmp(), &post_head).ok();
     let Some(tmp) = dry else { return false };
     let indexed = stash_command(&tmp)
         .args(["stash", "apply", "--index", &stash.oid])
@@ -380,7 +384,7 @@ fn restore_autostash(repo: &Repo, stash: &AutoStash) -> bool {
             .map(|s| s.success() && clean_unmerged(&tmp).unwrap_or(false))
             .unwrap_or(false)
     };
-    let _ = repo.remove_worktree();
+    let _ = repo.remove_worktree_at(&tmp);
     if !dry_ok {
         return false;
     }
@@ -1148,7 +1152,17 @@ fn sync(
     let mut stash_present = false;
     if let Some(stash) = stash {
         stash_present = true;
-        if !restore_autostash(&repo, &stash) {
+        // Never mutate the checkout or overwrite recovery_required if the
+        // current branch itself left an unresolved recovery journal behind.
+        let current_needs_recovery = reports
+            .iter()
+            .find(|report| report.branch == *current)
+            .is_some_and(|report| report.outcome.status == "recovery_required");
+        if current_needs_recovery {
+            if !args.json {
+                eprintln!("Preserved stashed local changes in git stash while recovery is pending (inspect with: git stash show -p).");
+            }
+        } else if !restore_autostash(&repo, &stash) {
             if let Some(report) = reports.iter_mut().find(|report| report.branch == *current) {
                 report.outcome.fail(Stop::Dirty);
                 report.outcome.action = "apply_stash";
@@ -1312,7 +1326,11 @@ fn fetch_stderr_indicates_access_unavailable(stderr: &str, merge_ref: &str) -> b
 }
 
 fn detached(repo: &Repo, head: &str) -> SyncResult<PathBuf> {
-    let tmp = repo.tmp();
+    detached_at(repo, &repo.tmp(), head)
+}
+
+fn detached_at(repo: &Repo, tmp: &Path, head: &str) -> SyncResult<PathBuf> {
+    let _ = repo.remove_worktree_at(tmp);
     git(
         &repo.root,
         &[
@@ -1323,7 +1341,7 @@ fn detached(repo: &Repo, head: &str) -> SyncResult<PathBuf> {
             head,
         ],
     )?;
-    Ok(tmp)
+    Ok(tmp.to_path_buf())
 }
 
 /// HEAD's best common ancestor with the union of the default branch's

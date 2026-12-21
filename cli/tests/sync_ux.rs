@@ -364,15 +364,39 @@ fn clean_linked_worktree_syncs_in_place_and_dirty_linked_worktree_skips_without_
 #[test]
 fn targeted_purge_preserves_user_stash_and_unrelated_reflogs_while_enforcing_safety_guards() {
     let f = Fixture::new();
-    // Create an unrelated user branch with its own reflog history.
+    // Create an unrelated user branch with an aged (>30d) unreachable reflog
+    // entry so `git gc --prune=now` would expire it if gc.reflogExpireUnreachable
+    // were not disabled.
     git(&f.client, &["switch", "-c", "user/notes"]);
     commit(&f.client, "file", "user note v1\n");
     let user_v1 = git(&f.client, &["rev-parse", "HEAD"]);
-    commit(&f.client, "file", "user note v2\n");
-    git(&f.client, &["reset", "--hard", &user_v1]);
+    let aged_env = [("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")];
+    let aged_commit = {
+        fs::write(f.client.join("file"), "user note aged v2\n").unwrap();
+        git(&f.client, &["add", "-A"]);
+        let out = Command::new("git")
+            .current_dir(&f.client)
+            .args(["commit", "-qm", "aged user note"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .envs(aged_env)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        git(&f.client, &["rev-parse", "HEAD"])
+    };
+    let out = Command::new("git")
+        .current_dir(&f.client)
+        .args(["reset", "--hard", &user_v1])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .envs(aged_env)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
     git(&f.client, &["switch", "main"]);
     let user_reflog_before = git(&f.client, &["reflog", "show", "refs/heads/user/notes"]);
-    assert!(user_reflog_before.lines().count() >= 2);
+    assert!(user_reflog_before.contains(&aged_commit[..7]));
 
     // Create an unrelated user stash entry.
     fs::write(f.client.join("second"), "user stashed draft\n").unwrap();
