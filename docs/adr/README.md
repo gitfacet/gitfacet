@@ -33,8 +33,10 @@ This index was audited against the repository at **December 13, 2026**. The cano
 | [ADR-021](ADR-021-materialized-facets-engine.md) | Native Rust `FacetEngine` with materialized Git facets on persistent local block storage | Accepted; clean-break replacement for runtime Josh; Josh is test-oracle only | December 16, 2026 |
 | [ADR-023](ADR-023-dag-merges-and-rewrite-recovery.md) | Deterministic projection of upstream merges and safe recovery of rewritten facets | Proposed | December 19, 2026 |
 | [ADR-024](ADR-024-main-governed-branches.md) | Main-governed multi-branch support | Proposed | December 20, 2026 |
+| [ADR-026](ADR-026-ci-secrets-and-isolated-runners.md) | Write-only CI secrets in `.permissions` and isolated GitHub runners | Proposed | December 21, 2026 |
 
 ADR-022 is reserved by [the external repository proposal](https://github.com/gitfacet/gitfacet/pull/274).
+ADR-025 is intentionally reserved for Foundation 3 Filtered Pull Requests, which is being authored in parallel.
 
 ### Runtime Josh notes
 

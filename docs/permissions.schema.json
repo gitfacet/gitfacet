@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://git-acl.dev/schemas/permissions.schema.json",
   "title": "git-acl .permissions",
-  "description": "Strict format of a .permissions file accepted at push time: folder granularity only (ADR-001). See openspec/specs/format-permissions/spec.md. The old format (files:, push_mode, history_on_grant) is in docs/archive/permissions-v2.schema.json.",
+  "description": "Strict format of a .permissions file accepted at push time: folder granularity only (ADR-001). Version 2 optionally declares write-only CI secret names in secrets.ci. secrets.local is reserved and refused in V1. See openspec/specs/format-permissions/spec.md.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -20,6 +20,22 @@
     },
     "grants": {
       "$ref": "#/$defs/grants"
+    },
+    "secrets": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional write-only CI secret declarations. V1 accepts ci only and refuses local.",
+      "properties": {
+        "ci": {
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 100,
+          "items": {
+            "$ref": "#/$defs/ciSecretName"
+          },
+          "description": "Names only. Values are deposited client-side into the isolated GitHub runner repository."
+        }
+      }
     }
   },
   "$defs": {
@@ -39,6 +55,11 @@
       "additionalProperties": {
         "$ref": "#/$defs/role"
       }
+    },
+    "ciSecretName": {
+      "type": "string",
+      "pattern": "^(?!GITHUB_)(?!GITFACET_)[A-Z][A-Z0-9_]{0,63}$",
+      "description": "V1 write-only CI secret name. GITHUB_ and GITFACET_ prefixes are reserved."
     }
   }
 }

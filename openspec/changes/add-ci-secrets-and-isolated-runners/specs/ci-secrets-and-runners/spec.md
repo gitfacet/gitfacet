@@ -1,0 +1,229 @@
+# ci-secrets-and-runners — specification delta
+
+## Purpose
+
+Define write-only CI secret custody, deterministic empty runner repositories, main-governed
+workflow configuration, isolated execution and caller-scoped CI run records for Foundation 4.
+
+## ADDED Requirements
+
+### Requirement: Opaque per-folder runner repositories
+
+Each secret folder SHALL get an empty private repository in `gitfacet-runners` through `gitfacet-ci`. Runner names MUST domain-separate SHA-256 inputs (`"secret\0" + ws + "\0" + repo + "\0" + folder` vs `"nosecret\0" + ws + "\0" + repo`) so no folder path collides with the no-secret runner, matching `^ci-[0-9a-f]{24}$`. Only the pinned bootstrapper is committed; names, source code and caches stay isolated on GitHub Free.
+
+#### Scenario: deterministic folder isolation
+
+- **GIVEN** workspace `w`, repository `r`, and canonical folder `app/prod`
+- **WHEN** GitFacet derives the runner repository twice
+- **THEN** both results are the same opaque `ci-` name matching `^ci-[0-9a-f]{24}$`
+
+#### Scenario: copied declaration cannot reuse a secret repository
+
+- **GIVEN** `app/prod` and `app/staging` declare the same secret name
+- **WHEN** GitFacet derives their repositories
+- **THEN** the names differ and the staging repository does not hold the production secret
+
+#### Scenario: folder rename disconnects old custody
+
+- **WHEN** an administrator renames `app/prod` with `git mv`
+- **THEN** the new canonical path derives a different repository and requires explicit redeposit or
+  migration by an administrator; the old repository is not silently adopted
+
+#### Scenario: no-secret job and domain separation
+
+- **WHEN** a job has no `secrets_from`, and a real closed folder is named `__nosecrets__`
+- **THEN** the no-secret job dispatches to the `"nosecret"`-prefixed repository (whose bootstrapper
+  has `actions/cache` disabled), and its derived name differs from the `"secret"`-prefixed
+  repository derived for folder `__nosecrets__`
+
+### Requirement: Sealed-box secret deposits
+
+Secret key fetch, listing, deposit and removal SHALL require effective human `admin` on the folder at `main`, returning an opaque refusal without calling GitHub for missing, hidden or unauthorized callers. Clients seal values locally with `crypto_box_seal` and send `{name, key_id, encrypted_value}`. GitFacet rechecks human `admin`, validates quota, forwards ciphertext and commits absent names on `main`. Plaintext never enters GitFacet; listing returns names and status only.
+
+#### Scenario: administrator deposits without plaintext custody
+
+- **GIVEN** Alice is a human `admin` on `app/prod` and `STRIPE_LIVE_KEY` is valid
+- **WHEN** her browser seals the value and submits the ciphertext
+- **THEN** GitFacet forwards ciphertext to the derived GitHub repository and records the name on
+  `main`, while no GitFacet request, log or database value contains plaintext
+
+#### Scenario: write-only user is refused
+
+- **GIVEN** Bob has `write` on `app/prod` but not human `admin`
+- **WHEN** he calls `gfct secret set`
+- **THEN** GitFacet returns generic unauthorized and does not request, decrypt or forward a value
+
+#### Scenario: unauthorized or hidden secret listing is opaque
+
+- **GIVEN** Bob lacks human `admin` on hidden folder `app/prod` (or queries a nonexistent folder)
+- **WHEN** he calls `gfct secret list` or the web secrets listing endpoint
+- **THEN** GitFacet returns the same opaque refusal without calling GitHub or disclosing whether the
+  folder or any secret exists
+
+#### Scenario: stale key cannot be replayed
+
+- **WHEN** a deposit uses a key id that is no longer current for the derived repository
+- **THEN** GitFacet refuses it before forwarding ciphertext
+
+### Requirement: Declaration-first revocation and reconciliation
+
+The bootstrapper SHALL export only names declared on current `main`. Removing a name therefore blocks exposure immediately. Explicit removal deletes the GitHub secret and declaration. A bounded grace-period sweep removes orphaned GitHub secrets. The protocol does not assume a soft-delete API.
+
+#### Scenario: push removal blocks immediately
+
+- **GIVEN** `RAILWAY_DEPLOY_TOKEN` is present in GitHub but absent from `main`'s declaration
+- **WHEN** a queued job starts before reconciliation
+- **THEN** the bootstrapper unsets the token and the command cannot receive it
+
+#### Scenario: explicit removal cleans both stores
+
+- **WHEN** an administrator runs `gfct secret rm RAILWAY_DEPLOY_TOKEN`
+- **THEN** the GitHub repository secret and the `.permissions` name are both removed
+
+#### Scenario: revert inside grace period
+
+- **GIVEN** a name was removed by Git and the orphan sweep grace period has not elapsed
+- **WHEN** an administrator reverts the declaration removal
+- **THEN** access is restored without losing the still-retained GitHub value
+
+#### Scenario: expired orphan is removed
+
+- **WHEN** a name remains absent after the grace period
+- **THEN** the reconciliation sweep removes the orphaned GitHub repository secret
+
+### Requirement: Strict main-governed CI workflow schema
+
+A recognized workflow SHALL be strict YAML 1.2 with `version: 1`, a `jobs` map and no unknown fields. Jobs declare allowed triggers, confined optional globs, a declared `agent-*` service identity, at most one valid `secrets_from`, non-empty commands and a timeout from 1 through 60 minutes with default 15. All workflow policy is read from `main`.
+
+#### Scenario: strict workflow accepted
+
+- **GIVEN** `app/.gitfacet/ci.yaml` declares version 1, an `agent-deploy` identity, `push:main`, a
+  confined path, a command and `timeout_minutes: 20`
+- **WHEN** the file is loaded from `main`
+- **THEN** it is accepted and commands are pinned to that main snapshot
+
+#### Scenario: unknown field or unsafe path refused
+
+- **WHEN** the file contains an unknown key, exceeds 64 KiB, uses a symlink, or has a `paths` glob
+  outside its containing folder
+- **THEN** it is refused with code `format`
+
+#### Scenario: invalid service source refused
+
+- **WHEN** `as` names a person, an undeclared identity, or a service identity without required
+  `read+` on `secrets_from`
+- **THEN** the workflow is refused with code `format` or generic unauthorized as appropriate
+
+### Requirement: Cross-folder dispatch authorization
+
+`trigger_identity` SHALL be the gateway-authenticated pusher (or explicit approver) of `head_sha`. Non-default branch pushes MUST fail closed if durable commit provenance (`ci_branch_pushers`) cannot be written. Before dispatch, `trigger_identity` — plus every unmerged branch commit's recorded pusher (failing closed if any commit lacks provenance) — MUST hold `read+` on every folder readable by `as` on `main`, including `secrets_from`. Unauthorized triggers skip safely.
+
+#### Scenario: branch job cannot exfiltrate a hidden source
+
+- **GIVEN** `agent-deploy` can read `app/` and hidden `finance/` on `main`, while the branch pusher
+  can read only `app/`
+- **WHEN** a `push:branch` job is considered
+- **THEN** dispatch is skipped with an opaque safe record and no hidden folder name is returned
+
+#### Scenario: writer without secret-folder rights cannot trigger secret job
+
+- **GIVEN** `agent-deploy-prod` has `read+` on `app/` and closed secret folder `app/prod/` (holding
+  `STRIPE_LIVE_KEY`), while Bob holds `write` on `app/` and no rights on `app/prod/`
+- **WHEN** Bob pushes a script change in `app/` on a branch, pull request, or `main`
+- **THEN** dispatch of the job with `secrets_from: app/prod` is skipped with an opaque safe record
+  and no runner receives `STRIPE_LIVE_KEY`
+
+#### Scenario: branch push fails closed when provenance cannot be recorded
+
+- **GIVEN** the provenance store (`ci_branch_pushers`) is unavailable during a non-default branch push
+- **WHEN** Bob pushes commits to `feat/shared`
+- **THEN** the gateway refuses the push without advancing the upstream ref
+
+#### Scenario: missing commit provenance or lower-privileged pusher blocks automatic dispatch
+
+- **GIVEN** an unmerged commit in `merge_base..head_sha` on `feat/shared` either lacks a
+  `ci_branch_pushers` record or was pushed by Bob (lacking `read+` on `app/envs/ci/`), and Alice
+  (holding `read+` on `app/` and `app/envs/ci/`) later pushes another commit
+- **WHEN** automatic `push:branch` or `pull_request` dispatch is evaluated without explicit approval
+  of exact `head_sha`
+- **THEN** dispatch is skipped until an authorized reviewer explicitly approves that exact
+  `head_sha` or merges it to `main`
+
+#### Scenario: authorized trigger dispatches write-only secret job
+
+- **GIVEN** Alice holds `read+` on `app/` and on `app/envs/ci/` (placing her inside `app/envs/ci/`'s
+  CI trust boundary for `STAGING_TOKEN`), and every unmerged commit on the branch has durable
+  provenance for Alice
+- **WHEN** Alice triggers a `pull_request` job with `secrets_from: app/envs/ci`
+- **THEN** the job dispatches with one opaque `job_id` while `STAGING_TOKEN` remains write-only via
+  API and CLI
+
+### Requirement: Mutual OIDC job claim
+
+Dispatch SHALL send only opaque `job_id` via `workflow_dispatch`, leaving `github_run_id` unset until claimed. At `/api/internal/ci/claim`, GitFacet MUST verify GitHub OIDC (`iss`, `aud`, runner repo, default-branch workflow ref, unused `run_id`), deadline, `queued` state, unchanged `as`/`secrets_from`/`workflow_digest` on fresh `main`, and fresh `main` rights for `trigger_identity`, `branch_pushers` and `as`. Valid claims record `github_run_id` and return token, SHA, commands and allowlist.
+
+#### Scenario: valid claim is single-use and binds run id
+
+- **GIVEN** an unexpired queued job with unset `github_run_id` in its expected runner repository,
+  matching native OIDC JWT with numeric `run_id`, matching fresh `main` job digest and `secrets_from`,
+  and valid fresh `main` rights
+- **WHEN** the bootstrapper claims it
+- **THEN** GitFacet atomically marks it running, records `github_run_id` on `ci_runs`, and returns
+  the scoped token, exact SHA, commands and allowlist
+
+#### Scenario: changed secrets_from or workflow digest aborts claim
+
+- **GIVEN** a queued job dispatched for `secrets_from: app/prod`, and `main` changes the job's
+  `secrets_from` to `app/staging` (or modifies `as` or `run`) before claim
+- **WHEN** the bootstrapper calls `/api/internal/ci/claim`
+- **THEN** GitFacet refuses the claim with the closed refusal class and closes the run without
+  returning a token, commands or allowlist
+
+#### Scenario: revoked trigger or service rights abort claim
+
+- **GIVEN** a queued job whose `trigger_identity`, snapshotted `branch_pushers` or `as` service
+  identity lost `read+` on a required folder on `main` after dispatch
+- **WHEN** the bootstrapper calls `/api/internal/ci/claim`
+- **THEN** GitFacet refuses the claim with the closed refusal class and closes the run without
+  issuing a token, commands or secret allowlist
+
+#### Scenario: replayed, expired, or mismatched claim refused
+
+- **WHEN** a second request reuses the job id or `run_id`, arrives after the claim deadline, changes
+  repository or workflow reference, uses the wrong audience, or presents a non-GitHub issuer
+- **THEN** the claim is refused without returning a token, command or secret name
+
+#### Scenario: bootstrapper cannot use a general token
+
+- **WHEN** the bootstrapper inspects its `GITHUB_TOKEN` permissions
+- **THEN** it has no `contents` or `actions` scope and can obtain only the scoped claim response
+
+### Requirement: Opaque CI execution records and scoped logs
+
+Postgres SHALL store only non-secret CI metadata in `ci_runs` (including `workflow_digest`, `secrets_from`, `trigger_identity`, `branch_pushers` and CI-minute usage) and `ci_branch_pushers` (durable commit pusher provenance), with no secret names or values. `GET /api/.../ci/runs?sha=...` MUST check live `main` `read+` on every `log_scope_folders` entry and the workflow folder, omitting unauthorized runs; single-run and log lookups return opaque 404.
+
+#### Scenario: authorized log reader
+
+- **GIVEN** Carole has `read+` on every recorded source folder and the workflow folder at current `main`
+- **WHEN** she requests a run's logs
+- **THEN** GitFacet fetches them on demand from GitHub using the recorded `github_run_id` and
+  returns no hidden metadata
+
+#### Scenario: scope revoked after execution
+
+- **GIVEN** Bob could read a source folder when a run completed but no longer can at `main`
+- **WHEN** he requests that run's logs or queries `GET /api/.../ci/runs/<job_id>`
+- **THEN** GitFacet returns opaque 404 and does not call GitHub for the log
+
+#### Scenario: hidden run omitted from listing
+
+- **GIVEN** a commit SHA has a CI run in hidden folder `rh/` and another in visible folder `app/`
+- **WHEN** Bob (who can read only `app/` at current `main`) calls `GET /api/.../ci/runs?sha=...`
+- **THEN** only the `app/` run is returned, and querying a SHA that has only `rh/` runs returns an
+  empty list with no job name, service identity or workflow directory leaked
+
+#### Scenario: run listing contains no secret material
+
+- **WHEN** an authorized caller queries visible runs by SHA
+- **THEN** the response contains execution metadata only and no secret names, values, dispatch tokens
+  or hidden source paths
