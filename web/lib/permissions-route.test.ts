@@ -9,7 +9,8 @@ test("permissions POST rejects missing and foreign origins before reading the bo
     function unexpected() { throw new Error("Reached a server dependency"); }
     export { unexpected as currentIdentity, unexpected as currentSession,
       unexpected as githubApiUrl, unexpected as githubWebUrl, unexpected as readTokenForRepo,
-      unexpected as findOrgRepoById, unexpected as store, unexpected as writableRepo };
+      unexpected as findOrgRepoById, unexpected as store, unexpected as writableRepo,
+      unexpected as readableRepo };
   `;
   const hooks = registerHooks({
     resolve(specifier, context, next) {

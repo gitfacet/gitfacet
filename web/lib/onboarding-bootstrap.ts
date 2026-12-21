@@ -710,7 +710,7 @@ export async function executeRepoBootstrap(deps: ExecuteRepoBootstrapDeps, req: 
 }
 
 export type BootstrapRouteRepo = { id: string; installationId: number | null; storageProvider?: "byo_github" | "managed_github"; githubRepo: string; defaultBranch: string; enabled: boolean };
-export type BootstrapRepoSource = { apiUrl: string; owner: string; name: string; branch: string; token: string };
+export type BootstrapRepoSource = { apiUrl: string; owner: string; name: string; branch: string; token: string; repoPath?: string; caller?: { iss?: string; sub: string; emails: string[] } };
 
 export type BootstrapRouteDeps<Repo extends BootstrapRouteRepo = BootstrapRouteRepo> = {
   appOrigin(req: Request): string;
@@ -720,6 +720,7 @@ export type BootstrapRouteDeps<Repo extends BootstrapRouteRepo = BootstrapRouteR
   /** The caller's own, recent proof of GitHub write access to this repository, if any. */
   verifiedAccess(req: Request, target: { userId: string; orgId: string; repoId: string; installationId: number | null }): { login: string } | null;
   findOrgRepoById(orgId: string, id: string): Promise<Repo | null>;
+  gatewayRepoPath?(orgId: string, repo: Repo): string | Promise<string>;
   readToken(repo: Repo): Promise<string>;
   repoToken(repo: Repo): Promise<{ token: string }>;
   /**
@@ -762,7 +763,8 @@ async function bootstrapContext<Repo extends BootstrapRouteRepo>(req: Request, i
   if (write && !verified) return "unverified";
   const token = write ? (await deps.repoToken(repo)).token : await deps.readToken(repo);
   const [owner, name] = repo.githubRepo.split("/");
-  return { orgId: session.orgId, identity, repo, src: { apiUrl: deps.githubApiUrl(), owner, name, branch: repo.defaultBranch, token }, verified };
+  const repoPath = deps.gatewayRepoPath ? await deps.gatewayRepoPath(session.orgId, repo) : `${owner}/${name}`;
+  return { orgId: session.orgId, identity, repo, src: { apiUrl: deps.githubApiUrl(), owner, name, branch: repo.defaultBranch, token, repoPath, caller: { sub: identity.sub, emails: identity.emails } }, verified };
 }
 
 async function inspectRouteBootstrap<Repo extends BootstrapRouteRepo>(ctx: BootstrapContext<Repo>, deps: BootstrapRouteDeps<Repo>, username?: string): Promise<BootstrapExecutionInspection> {

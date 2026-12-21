@@ -1,7 +1,7 @@
-//! End-to-end HTTP integration tests for the internal facet read API.
-//!
-//! Spins up a real in-process axum gateway, `FacetEngine`, and bare Git Smart HTTP upstream
-//! so every status, isolation invariant, and metadata contract is verified over real HTTP.
+// End-to-end HTTP integration tests for the internal facet read API.
+//
+// Spins up a real in-process axum gateway, `FacetEngine`, and bare Git Smart HTTP upstream
+// so every status, isolation invariant, and metadata contract is verified over real HTTP.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -266,8 +266,8 @@ async fn start_upstream_http(bare_repo: PathBuf) -> SocketAddr {
     addr
 }
 
-struct Fixture {
-    address: SocketAddr,
+pub struct Fixture {
+    pub address: SocketAddr,
     app: Arc<
         App<
             SingleTenant,
@@ -277,11 +277,11 @@ struct Fixture {
         >,
     >,
     facets: FacetEngine,
-    head: String,
+    pub head: String,
     _root: TempDir,
 }
 
-async fn start_fixture(empty: bool) -> Fixture {
+pub async fn start_fixture(empty: bool) -> Fixture {
     let root = TempDir::new(if empty { "empty" } else { "full" });
     let bare = root.path().join("upstream.git");
     let head = if empty {
@@ -302,7 +302,7 @@ async fn start_fixture(empty: bool) -> Fixture {
             &[
                 (
                     ".org/identities.yaml",
-                    "version: 3\nidentities:\n  alice:\n    type: user\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    sub: user_bob\n    email: bob@example.test\n  carol:\n    type: user\n    sub: user_carol\n    email: carol@example.test\n  dave:\n    type: user\n    sub: user_dave\n    email: dave@example.test\n  eve:\n    type: user\n    sub: user_eve\n    email: eve@example.test\n",
+                    "version: 3\nidentities:\n  alice:\n    type: user\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    sub: user_bob\n    email: bob@example.test\n  carol:\n    type: user\n    sub: user_carol\n    email: carol@example.test\n  dave:\n    type: user\n    sub: user_dave\n    email: dave@example.test\n  eve:\n    type: user\n    sub: user_eve\n    email: eve@example.test\n  agent-build:\n    type: service\n    sub: mch_build\n",
                 ),
                 (
                     ".org/groups/eng.yaml",
@@ -416,7 +416,7 @@ fn now_secs() -> i64 {
         .as_secs() as i64
 }
 
-async fn post_signed(
+pub async fn post_signed(
     address: SocketAddr,
     path: &str,
     payload: Value,
@@ -441,7 +441,7 @@ async fn post_signed(
     (status, value)
 }
 
-fn caller(name: &str) -> Value {
+pub fn caller(name: &str) -> Value {
     json!({ "sub": format!("user_{name}"), "emails": [format!("{name}@example.test")] })
 }
 

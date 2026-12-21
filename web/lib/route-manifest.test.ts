@@ -200,8 +200,6 @@ test("every mutating handler enforces the declared origin check or a reviewed ex
   }
 });
 
-const bootstrap = "app/api/org/repos/[id]/bootstrap/route.ts";
-
 test("SEC-29: app code cannot read raw repository content or bypass the server facet reader", () => {
   for (const [file, source] of sources) {
     const program = modules.get(file);
@@ -211,7 +209,6 @@ test("SEC-29: app code cannot read raw repository content or bypass the server f
         .concat(nodes(program, "TemplateElement").map((n) => n.value.cooked ?? n.value.raw));
       const names = new Set([...nodes(program, "Identifier").map((n) => n.name), ...literals]);
       for (const name of ["rawText", "rawBlobText", "fetchFacetBlob", "tryRawText"]) {
-        if (file === bootstrap && name === "tryRawText") continue;
         assert.ok(!names.has(name), file + " must not use " + name);
       }
       const github = names.has("githubApiUrl") || literals.some((s) => /api\.github\.com|\/repos\//.test(s));
@@ -224,12 +221,10 @@ test("SEC-29: app code cannot read raw repository content or bypass the server f
     }
     assert.doesNotMatch(source, /\/repos\/[^\s"'`]*?\/contents\b|\/git\/blobs\b/, file);
   }
-  // Before the gateway exists, bootstrap injects a policy reader into the onboarding
-  // library. The route may only import it by name and pass it through routeDeps.
-  const program = modules.get(bootstrap)!;
-  assert.ok(imports(program, "tryRawText", "@/lib/github"));
-  const deps = lookup(program, "routeDeps")!;
-  assert.ok(nodes(deps, "ObjectProperty").some((p) =>
-    p.shorthand && p.key.type === "Identifier" && p.key.name === "tryRawText"));
-  assert.equal(sources.get(bootstrap)!.match(/\btryRawText\b/g)?.length, 2);
+});
+
+test("SEC-29: web routes and repository writer contain no direct GitHub content or ACL calls", () => {
+  const forbidden = /(?:@\/lib\/github(?:["']|$)|loadRepo|rawText|headSha|createMultiFileCommit|seedEmptyRepoFiles|compareAndSwapBranch|readTokenForRepo|writeTokenForRepo)/;
+  for (const [file, source] of sources) assert.doesNotMatch(source, forbidden, file);
+  assert.doesNotMatch(read("lib/server/repo-write.ts"), forbidden, "lib/server/repo-write.ts");
 });

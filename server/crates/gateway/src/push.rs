@@ -1532,7 +1532,7 @@ async fn relate_read_back_tip_mode<P: PolicyStore + 'static>(
 }
 
 /// Session upstream access as a secret value (never passed in git CLI arguments).
-fn upstream_secret(s: &RepoSession) -> Option<Secret> {
+pub(crate) fn upstream_secret(s: &RepoSession) -> Option<Secret> {
     s.upstream.authorization.clone().map(Secret::new)
 }
 
@@ -2403,7 +2403,7 @@ fn lease_refusal(stdout: &str, branch: &str) -> bool {
     })
 }
 
-fn force_with_lease(branch: &str, head: &str) -> String {
+pub(crate) fn force_with_lease(branch: &str, head: &str) -> String {
     format!("--force-with-lease=refs/heads/{branch}:{head}")
 }
 
@@ -2665,7 +2665,7 @@ pub(crate) fn git_url(url: &str) -> String {
 static WORK_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Temporary bare repository for a push, removed on drop.
-struct Work {
+pub(crate) struct Work {
     dir: PathBuf,
     upstream_auth: Option<Secret>,
     reader_guard: Option<Arc<dyn Send + Sync>>,
@@ -2678,7 +2678,7 @@ impl Drop for Work {
 }
 
 impl Work {
-    async fn new(state_dir: &Path, upstream_auth: Option<Secret>) -> Result<Self> {
+    pub(crate) async fn new(state_dir: &Path, upstream_auth: Option<Secret>) -> Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
         let root = state_dir.join("pushes");
         private_dir(&root)?;
@@ -2715,8 +2715,20 @@ impl Work {
         gitcmd::git_command(&self.dir, self.upstream_auth.as_ref())
     }
 
-    async fn run(&self, args: &[&str]) -> Result<String> {
+    pub(crate) async fn run(&self, args: &[&str]) -> Result<String> {
         let out = gitcmd::run(self.git().args(args), Input::None).await?;
+        String::from_utf8(out).context("non-UTF-8 git output")
+    }
+
+    pub(crate) async fn commit_as(&self, args: &[&str], name: &str, email: &str) -> Result<String> {
+        let mut command = self.git();
+        command
+            .env("GIT_AUTHOR_NAME", name)
+            .env("GIT_AUTHOR_EMAIL", email)
+            .env("GIT_COMMITTER_NAME", name)
+            .env("GIT_COMMITTER_EMAIL", email)
+            .args(args);
+        let out = gitcmd::run(&mut command, Input::None).await?;
         String::from_utf8(out).context("non-UTF-8 git output")
     }
 
@@ -2731,7 +2743,7 @@ impl Work {
     }
 
     /// Like [`Self::run`], returning exit status and full stderr.
-    async fn output_with_auth(
+    pub(crate) async fn output_with_auth(
         &self,
         args: &[&str],
         auth: Option<Secret>,
@@ -2780,7 +2792,7 @@ impl Work {
         Ok(())
     }
 
-    async fn run_bytes(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+    pub(crate) async fn run_bytes(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
         gitcmd::run(self.git().args(args), Input::Bytes(input)).await
     }
 
@@ -2821,7 +2833,7 @@ impl Work {
     }
 
     /// `git` using the temporary replay index.
-    async fn run_index(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+    pub(crate) async fn run_index(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
         let mut cmd = self.git();
         cmd.env("GIT_INDEX_FILE", self.dir.join("index-replay"))
             .args(args);
@@ -3136,7 +3148,7 @@ impl Work {
     }
 
     /// Changes in `commit` relative to `parent` (or the empty tree).
-    async fn changes(&self, parent: Option<&str>, commit: &str) -> Result<Vec<Change>> {
+    pub(crate) async fn changes(&self, parent: Option<&str>, commit: &str) -> Result<Vec<Change>> {
         let mut args = vec![
             "diff-tree",
             "-r",

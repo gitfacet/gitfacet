@@ -27,6 +27,16 @@ export type FacetBranchesResponse = {
   default_branch: string;
   branches: FacetBranch[];
 };
+export type FacetPolicyResponse = {
+  status: "ok" | "unlisted" | "empty_repo";
+  upstream_head: string | null;
+  default_branch: string;
+  entries: FacetEntry[];
+  policy_files: Record<string, string>;
+};
+export type ServiceAccountResponse = { declared: boolean; upstream_head: string | null };
+export type GatewayCommitFile = { path: string; text: string | null };
+export type GatewayCaller = FacetCaller;
 
 function endpoint(path: string): string {
   const raw = process.env.GITACL_GATEWAY_INTERNAL_URL || process.env.GITACL_GATEWAY_URL || process.env.GITACL_PUBLIC_URL;
@@ -52,7 +62,12 @@ function signed(path: string, body: string): Record<string, string> {
 async function post<T>(path: string, payload: unknown, fetchImpl: typeof fetch = fetch): Promise<T> {
   const body = JSON.stringify(payload);
   const response = await fetchImpl(endpoint(path), { method: "POST", headers: signed(path, body), body, cache: "no-store" });
-  if (!response.ok) throw new Error(`facet gateway returned ${response.status}`);
+  if (!response.ok) {
+    const error = new Error(`facet gateway returned ${response.status}`) as Error & { status?: number; body?: unknown };
+    error.status = response.status;
+    error.body = await response.json().catch(() => undefined);
+    throw error;
+  }
   try { return await response.json() as T; } catch { throw new Error("facet gateway returned invalid JSON"); }
 }
 
@@ -106,4 +121,71 @@ export function fetchFacetBlobs(
 
 export function comparePulls(repoPath: string, caller: FacetCaller, items: unknown[]) {
   return post<unknown[]>("/internal/facet/pulls", { repo_path: repoPath, caller, items });
+}
+
+export function fetchFacetPolicy(
+  request: { repoPath: string; branch?: string; caller: FacetCaller },
+  fetchImpl: typeof fetch = fetch,
+): Promise<FacetPolicyResponse> {
+  return post("/internal/facet/policy", {
+    repo_path: request.repoPath,
+    ...(request.branch ? { branch: request.branch } : {}),
+    caller: request.caller,
+  }, fetchImpl);
+}
+
+export function checkServiceAccount(
+  request: { repoPath: string; branch?: string; machineId: string },
+  fetchImpl: typeof fetch = fetch,
+): Promise<ServiceAccountResponse> {
+  return post("/internal/facet/service-account", {
+    repo_path: request.repoPath,
+    ...(request.branch ? { branch: request.branch } : {}),
+    machine_id: request.machineId,
+  }, fetchImpl);
+}
+
+export function commitRepoViaGateway(
+  request: { repoPath: string; branch: string; caller: FacetCaller; expectedUpstreamHead: string; files: GatewayCommitFile[]; message: string; author?: { name: string; email: string } },
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ sha: string }> {
+  return post("/internal/repo/commit", {
+    repo_path: request.repoPath,
+    branch: request.branch,
+    caller: request.caller,
+    expected_upstream_head: request.expectedUpstreamHead,
+    files: request.files,
+    message: request.message,
+    ...(request.author ? { author: request.author } : {}),
+  }, fetchImpl);
+}
+
+export type BootstrapInspectResponse = {
+  head: string | null;
+  entries: FacetEntry[];
+  policy_files: Record<string, string>;
+  org_files: Record<string, string>;
+};
+
+export function bootstrapRepoInspect(
+  request: { repoPath: string; branch: string; caller?: GatewayCaller },
+  fetchImpl: typeof fetch = fetch,
+): Promise<BootstrapInspectResponse> {
+  return post("/internal/repo/bootstrap", { operation: "inspect", repo_path: request.repoPath, branch: request.branch, ...(request.caller ? { caller: request.caller } : {}) }, fetchImpl);
+}
+
+export function bootstrapRepoCommit(
+  request: { repoPath: string; branch: string; expectedUpstreamHead: string | null; files: GatewayCommitFile[]; message: string; author?: { name: string; email: string }; caller?: GatewayCaller },
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ sha: string }> {
+  return post("/internal/repo/bootstrap", {
+    operation: "commit",
+    repo_path: request.repoPath,
+    branch: request.branch,
+    expected_upstream_head: request.expectedUpstreamHead,
+    files: request.files,
+    message: request.message,
+    ...(request.author ? { author: request.author } : {}),
+    ...(request.caller ? { caller: request.caller } : {}),
+  }, fetchImpl);
 }

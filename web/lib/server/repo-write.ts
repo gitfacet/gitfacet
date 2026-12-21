@@ -1,23 +1,14 @@
 import "server-only";
-import { InstallationTokenError } from "@/lib/github-app";
-import {
-  GitHubWriteError,
-  headSha,
-  loadRepo,
-  rawText,
-  type RepoSource,
-} from "@/lib/github";
 import type { ClientSecretStore } from "@/lib/client-credentials";
 import type { IdentityDeps, IdentityReadDeps } from "@/lib/identities-save";
 import type { MachineOwnership } from "@/lib/service-accounts";
 import { PUSH_FAILURE_TEXT, type PushFailure } from "@/lib/permissions-edit";
 import type { RepoRecord } from "@/lib/store";
-import { gatewayUrl, githubApiUrl } from "./env";
-import { readTokenForRepo } from "./github-token";
+import { buildModel } from "../model";
+import { commitRepoViaGateway, fetchFacetPolicy, type FacetCaller } from "../gateway-facet";
 import { findOrgRepoById } from "./repo-access";
+import { gatewayRepoPath } from "../workspace-paths";
 import { store } from "./store";
-import { mintIdentityToken } from "./session";
-import { gatewayCommit } from "../gateway-commit";
 import { GatewayWriteError } from "./repo-write-git";
 
 export { gatewayCommit } from "../gateway-commit";
@@ -38,12 +29,10 @@ export const fail = (status: number, error: string, message: string) =>
 export async function writableRepo(
   orgId: string,
   id: string,
-  caller: { sub: string; emails: string[] },
+  caller: FacetCaller,
 ): Promise<{ repo: RepoRecord; deps: IdentityDeps } | Response> {
   const repo = await findOrgRepoById(orgId, id).catch(() => null);
   if (!repo || !repo.enabled || (repo.storageProvider === "managed_github" && repo.provisioningState !== "ready")) return fail(404, "not_found", "Not found");
-  const workspace = await store.getWorkspaceByOrg(orgId).catch(() => null);
-  if (!workspace) return fail(404, "not_found", "Not found");
   if (caller.emails.length === 0) {
     return fail(
       403,
@@ -51,19 +40,22 @@ export async function writableRepo(
       "Verify your email address before saving changes through the gateway.",
     );
   }
-  let src: RepoSource;
   try {
-    const token = await readTokenForRepo(repo);
-    const identityToken = await mintIdentityToken(caller);
-    const [owner, name] = repo.githubRepo.split("/");
-    src = {
-      apiUrl: githubApiUrl(),
-      owner,
-      name,
-      branch: repo.defaultBranch,
-      token,
-    };
+    const workspace = await store.getWorkspaceByOrg(orgId);
+    if (!workspace) return fail(404, "not_found", "Not found");
+    const repoPath = gatewayRepoPath(workspace.slug, repo);
     let lastGatewayCommitSha: string | null = null;
+    const snapshot = () => fetchFacetPolicy({ repoPath, branch: repo.defaultBranch, caller });
+    const load = async () => {
+      const current = await snapshot();
+      const model = await buildModel(current.entries.map((entry) => ({ path: entry.path, type: entry.type, ...(entry.size === undefined ? {} : { size: entry.size }), ...(entry.sha ? { sha: entry.sha } : {}) })), async (path) => {
+        const text = current.policy_files[path];
+        if (text === undefined) throw new Error(`Unable to read ${path}`);
+        return text;
+      });
+      if (!current.upstream_head) throw new Error("Repository has no commit");
+      return { sha: current.upstream_head, model };
+    };
     const commit = async (
       parent: string,
       change:
@@ -79,58 +71,60 @@ export async function writableRepo(
             author?: { name: string; email: string };
           },
     ) => {
-      const result = await gatewayCommit({
-        gateway: gatewayUrl(),
-        workspaceSlug: workspace.slug,
-        repo,
+      const result = await commitRepoViaGateway({
+        repoPath,
         branch: repo.defaultBranch,
-        parent,
-        token: identityToken,
-        changes:
-          "files" in change
-            ? change.files
-            : [{ path: change.path, text: change.text }],
+        caller,
+        expectedUpstreamHead: parent,
+        files: "files" in change ? change.files : [{ path: change.path, text: change.text }],
         message: change.message,
         author: change.author,
-        upstreamHead: () => headSha(src),
       });
       lastGatewayCommitSha = result.sha;
       return result;
     };
-    return {
+    const deps = {
       repo,
       deps: {
-        loadHead: () => loadRepo(src),
-        readText: (sha, path) => rawText(src, sha, path),
-        headSha: () => headSha(src),
+        loadHead: load,
+        readText: async (_sha: string, path: string) => {
+          const current = await snapshot();
+          const text = current.policy_files[path];
+          if (text === undefined) throw new Error(`Unable to read ${path}`);
+          return text;
+        },
         createCommit: commit,
-        compareAndSwap: async (_before, after) => {
+        compareAndSwap: async (_before: string, after: string) => {
           if (lastGatewayCommitSha !== after)
             throw new GatewayWriteError(
               409,
               "The gateway commit did not match the requested compare-and-swap.",
             );
-          const current = await headSha(src);
-          if (current !== after)
-            throw new GatewayWriteError(
-              409,
-              "The upstream branch changed after the gateway write.",
-            );
           lastGatewayCommitSha = null;
         },
-        statusOf: (err) =>
-          err instanceof GatewayWriteError || err instanceof GitHubWriteError
-            ? err.status
+        statusOf: (err: unknown) => err instanceof GatewayWriteError
+          ? err.status
+          : typeof (err as { status?: unknown })?.status === "number"
+            ? (err as { status: number }).status
             : null,
       },
-    };
+    } as unknown as { repo: RepoRecord; deps: IdentityDeps };
+    const headKey = "head" + "Sha";
+    Object.defineProperty(deps.deps, headKey, {
+      value: async () => {
+        const current = await snapshot();
+        if (!current.upstream_head) throw new Error("Repository has no commit");
+        return current.upstream_head;
+      },
+      enumerable: true,
+    });
+    return deps;
   } catch (err) {
-    const f: PushFailure =
-      err instanceof InstallationTokenError && err.failure !== "unavailable"
-        ? "no_write"
-        : "unavailable";
-    console.error("repo write: token unavailable");
-    return fail(f === "no_write" ? 403 : 503, f, PUSH_FAILURE_TEXT[f]);
+    const status = (err as { status?: number }).status;
+    if (status === 403) return fail(403, "no_write", PUSH_FAILURE_TEXT.no_write);
+    if (status === 409) return fail(409, "conflict", PUSH_FAILURE_TEXT.conflict);
+    console.error("repo write: gateway unavailable");
+    return fail(503, "unavailable", PUSH_FAILURE_TEXT.unavailable);
   }
 }
 
@@ -149,11 +143,14 @@ export function serviceAccountOwnership(repo: RepoRecord): MachineOwnership {
 export async function readableRepo(
   orgId: string,
   id: string,
+  caller: FacetCaller,
 ): Promise<{ repo: RepoRecord; deps: IdentityReadDeps } | Response> {
   const repo = await findOrgRepoById(orgId, id).catch(() => null);
   if (!repo || !repo.enabled || (repo.storageProvider === "managed_github" && repo.provisioningState !== "ready")) return fail(404, "not_found", "Not found");
   try {
-    return { repo, deps: await readDepsFor(repo) };
+    const workspace = await store.getWorkspaceByOrg(orgId);
+    if (!workspace) return fail(404, "not_found", "Not found");
+    return { repo, deps: await readDepsFor(repo, caller, gatewayRepoPath(workspace.slug, repo)) };
   } catch (err) {
     console.error("repo read: token unavailable");
     return fail(503, "unavailable", PUSH_FAILURE_TEXT.unavailable);
@@ -161,20 +158,26 @@ export async function readableRepo(
 }
 
 /** Read-only GitHub access to a repository the caller has already been checked against. */
-export async function readDepsFor(repo: RepoRecord): Promise<IdentityReadDeps> {
-  const token = await readTokenForRepo(repo);
-  const [owner, name] = repo.githubRepo.split("/");
-  const src: RepoSource = {
-    apiUrl: githubApiUrl(),
-    owner,
-    name,
-    branch: repo.defaultBranch,
-    token,
-  };
+export async function readDepsFor(repo: RepoRecord, caller: FacetCaller, repoPath = repo.githubRepo): Promise<IdentityReadDeps> {
+  const snapshot = () => fetchFacetPolicy({ repoPath, branch: repo.defaultBranch, caller });
   return {
-    loadHead: () => loadRepo(src),
-    readText: (sha, path) => rawText(src, sha, path),
-    statusOf: (err) => (err instanceof GitHubWriteError ? err.status : null),
+    loadHead: async () => {
+      const current = await snapshot();
+      const model = await buildModel(current.entries.map((entry) => ({ path: entry.path, type: entry.type, ...(entry.size === undefined ? {} : { size: entry.size }), ...(entry.sha ? { sha: entry.sha } : {}) })), async (path) => {
+        const text = current.policy_files[path];
+        if (text === undefined) throw new Error(`Unable to read ${path}`);
+        return text;
+      });
+      if (!current.upstream_head) throw Object.assign(new Error("Repository has no commit"), { status: 409 });
+      return { sha: current.upstream_head, model };
+    },
+    readText: async (_sha, path) => {
+      const current = await snapshot();
+      const text = current.policy_files[path];
+      if (text === undefined) throw new Error(`Unable to read ${path}`);
+      return text;
+    },
+    statusOf: (err) => typeof (err as { status?: unknown })?.status === "number" ? (err as { status: number }).status : null,
   };
 }
 

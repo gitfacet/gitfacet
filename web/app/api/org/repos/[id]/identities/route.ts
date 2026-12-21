@@ -53,7 +53,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   if (!preview && !digest) return fail(422, "invalid", "Review the changes before committing.");
 
   if (preview) {
-    const target = await readableRepo(session.orgId, id);
+    const target = await readableRepo(session.orgId, id, caller);
     if (target instanceof Response) return target;
     const { repo, deps } = target;
     try {

@@ -117,6 +117,11 @@ export function replicaName(slug: string, githubRepo: string): string {
   return `${slug}/gh/${githubRepo}`;
 }
 
+/** Canonical repository path accepted by the gateway tenant resolver. */
+export function gatewayRepoPath(slug: string, repo: Pick<RepoRecord, "storageProvider" | "repoSlug" | "githubRepo">): string {
+  return isManagedRepo(repo) ? managedRepoName(slug, repo.repoSlug ?? "workspace") : replicaName(slug, repo.githubRepo);
+}
+
 /** Page of the replica of GitHub repository `owner/name` in a workspace. */
 export function replicaPath(slug: string, githubRepo: string): string {
   const [owner = "", name = ""] = githubRepo.split("/");

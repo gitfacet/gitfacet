@@ -661,12 +661,13 @@ function makeStore(db: Queryable, inTx: boolean): Store {
 
     async findClientCredential(clientId) {
       const rows = await q(
-        `SELECT s.machine_id, ${repoCols
+        `SELECT s.machine_id, w.slug AS workspace_slug, ${repoCols
           .split(", ")
           .map((c) => `r.${c}`)
           .join(", ")}, c.id AS secret_id, c.secret_hash
            FROM workspace_service_accounts s
            JOIN workspace_repos r ON r.id = s.repo_id AND r.workspace_id = s.workspace_id
+           JOIN workspaces w ON w.id = r.workspace_id
            LEFT JOIN github_installations i ON i.installation_id = r.github_app_installation_id AND i.workspace_id = r.workspace_id
            LEFT JOIN workspace_service_account_secrets c ON c.machine_id = s.machine_id
           WHERE s.client_id = $1 AND r.enabled AND ((r.storage_provider = 'managed_github' AND r.provisioning_state = 'ready' AND r.storage_repo_id IS NOT NULL) OR (r.storage_provider = 'byo_github' AND r.github_repo_id IS NOT NULL AND i.status = 'active'))`,
@@ -675,6 +676,7 @@ function makeStore(db: Queryable, inTx: boolean): Store {
       if (!rows.length) return null;
       return {
         machineId: String(rows[0].machine_id),
+        workspaceSlug: String(rows[0].workspace_slug),
         repo: toRepo(rows[0]),
         secrets: rows
           .filter((r) => r.secret_id)
