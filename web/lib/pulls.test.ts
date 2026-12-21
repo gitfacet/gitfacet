@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import test from "node:test";
 import { checkRequestSignature, claimInternalNonce, resetInternalWarning } from "./internal-api.ts";
-import { type pullStore } from "./pull-store.ts";
-import { recordCheck } from "./pulls.ts";
+import { type Pull, type pullStore } from "./pull-store.ts";
+import { pullService, recordCheck } from "./pulls.ts";
 import { createRateLimiter } from "./rate-limit.ts";
 
 const oid = (index: number) => index.toString(16).padStart(40, "0");
@@ -132,4 +132,80 @@ test("PR reads, writes and check deliveries have separate 60-second quotas", asy
     for (let i = 0; i < max; i++) assert.equal((await limits.take(scope, "same-key")).allowed, true);
     assert.deepEqual(await limits.take(scope, "same-key"), { allowed: false, retryAfter: 60 });
   }
+});
+
+test("incomplete stored evidence hides only the affected pull request or check run", async () => {
+  const actor = { iss: "https://issuer.test", sub: "alice", emails: ["alice@example.test"] };
+  const validEvidence = { base: oid(0), head: oid(1), target: oid(2), images: { [oid(0)]: ["docs/a"] } };
+  const makePull = (number: number, history: Pull["history"]): Pull => ({
+    number,
+    source: `topic-${number}`,
+    target: "main",
+    opener: "alice",
+    issuer: actor.iss,
+    state: "open",
+    revision: randomUUID(),
+    evidence: validEvidence,
+    history,
+  });
+  const candidates = [
+    makePull(1, [validEvidence]),
+    makePull(2, [{ ...validEvidence, images: {} }]),
+    makePull(3, [{ ...validEvidence, images: { [oid(0)]: [] } }]),
+    makePull(4, []),
+    makePull(5, [validEvidence]),
+  ];
+  const storedRuns = [
+    { name: "broken", state: "completed", conclusion: "success", created_at: "2026-12-21T00:00:00Z", inputs: { ...validEvidence, images: {} } },
+    { name: "healthy", state: "completed", conclusion: "success", created_at: "2026-12-21T00:00:01Z", inputs: validEvidence },
+  ];
+  const compared: unknown[][] = [];
+  const store = {
+    async candidates() {
+      return candidates.map((p) => ({ ...p, history: [...p.history] }));
+    },
+    async list(allowed: Pull[]) {
+      return { items: allowed.map((p) => ({ number: p.number })), total: allowed.length, before: null };
+    },
+    async detail(p: Pull) {
+      return { number: p.number, title: `PR ${p.number}`, description: "", feedback: [] };
+    },
+    async runs() {
+      return storedRuns;
+    },
+  } as unknown as ReturnType<typeof pullStore>;
+  const service = pullService(store, actor, "main", async (items) => {
+    compared.push(items);
+    return items.map((item) => {
+      const req = item as { frozen?: boolean };
+      return req.frozen
+        ? { evidence: validEvidence, patch: [], writable: true, merged: false }
+        : { evidence: validEvidence, patch: [], writable: true };
+    });
+  });
+
+  const listed = (await service(undefined, { action: "list" })) as { items: { number: number }[]; total: number };
+  assert.equal(listed.total, 2);
+  assert.deepEqual(
+    listed.items.map((item) => item.number),
+    [1, 5],
+  );
+  assert.equal(compared[0].length, 2);
+  assert.deepEqual(
+    compared[0].map((item) => (item as { source: string }).source),
+    ["topic-1", "topic-5"],
+  );
+
+  for (const hidden of [2, 3, 4]) {
+    await assert.rejects(service(hidden, { action: "view" }), { status: 404, message: "not_found" });
+  }
+
+  compared.length = 0;
+  const viewed = (await service(1, { action: "view" })) as { number: number; checks: { name: string }[] };
+  assert.equal(viewed.number, 1);
+  assert.deepEqual(
+    viewed.checks.map((c) => c.name),
+    ["healthy"],
+  );
+  assert.equal(compared[1].length, 1);
 });

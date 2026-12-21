@@ -66,12 +66,15 @@ function anchor(patch: Patch, path: string, side: "old" | "new", line: number) {
 // The gateway authorizes retained images by (main frontier, path). Union
 // duplicates across revisions without ever dropping a unique requirement.
 function comparison(p: Pull, inputs?: Evidence) {
+  if (!Array.isArray(p.history) || !p.history.length) return null;
   const images = new Map<string, Set<string>>();
   const history = inputs ? [...p.history, inputs] : p.history;
   for (const old of history) {
-    if (!Object.keys(old.images).length) throw new Error("missing scope");
-    for (const [at, paths] of Object.entries(old.images)) {
-      if (!paths.length) throw new Error("missing scope");
+    if (!old?.images || typeof old.images !== "object" || Array.isArray(old.images)) return null;
+    const entries = Object.entries(old.images);
+    if (!entries.length) return null;
+    for (const [at, paths] of entries) {
+      if (!Array.isArray(paths) || !paths.length) return null;
       const merged = images.get(at) ?? new Set<string>();
       for (const path of paths) merged.add(path);
       images.set(at, merged);
@@ -88,25 +91,26 @@ function comparison(p: Pull, inputs?: Evidence) {
   };
 }
 async function batch(compare: Compare, items: unknown[]) {
-  const results: (Result | null)[] = [];
+  const results: (Result | null)[] = new Array(items.length).fill(null);
   let chunk: unknown[] = [],
+    indices: number[] = [],
     bytes = 0;
   async function flush() {
     const rows = await compare(chunk);
     if (!Array.isArray(rows) || rows.length !== chunk.length) throw new Error("comparison unavailable");
-    results.push(...(rows as (Result | null)[]));
+    for (const [i, row] of rows.entries()) results[indices[i]] = row as Result | null;
     chunk = [];
+    indices = [];
     bytes = 0;
   }
-  for (const item of items) {
+  for (const [index, item] of items.entries()) {
+    if (item === null) continue;
     // Leave room for the signed caller envelope under the 4 MiB gateway limit.
     const size = Buffer.byteLength(JSON.stringify(item));
+    if (size > 3 * 1024 * 1024) continue;
     if (chunk.length && (chunk.length >= 16 || bytes + size > 3 * 1024 * 1024)) await flush();
-    if (size > 3 * 1024 * 1024) {
-      results.push(null);
-      continue;
-    }
     chunk.push(item);
+    indices.push(index);
     bytes += size;
   }
   if (chunk.length) await flush();
@@ -146,7 +150,10 @@ export function pullService(store: Store, actor: Actor, defaultBranch: string, c
     const runs = await store.runs(p);
     const authorized = await batch(
       compare,
-      runs.map((run) => ({ ...comparison(p, run.inputs), frozen: true })),
+      runs.map((run) => {
+        const item = comparison(p, run.inputs);
+        return item ? { ...item, frozen: true } : null;
+      }),
     );
     return runs.flatMap(({ name, state, conclusion, created_at }, i) =>
       typeof authorized[i]?.merged === "boolean" ? [{ name, state, conclusion, created_at }] : [],
@@ -197,7 +204,9 @@ export function pullService(store: Store, actor: Actor, defaultBranch: string, c
         return store.close(p);
       case "merge": {
         if (!writable) throw new PullError(403, "forbidden");
-        const plan = { ...comparison(p), strategy: cmd.strategy };
+        const base = comparison(p);
+        if (!base) return missing();
+        const plan = { ...base, strategy: cmd.strategy };
         const [prepared] = await batch(compare, [plan]);
         if (prepared === null) return missing();
         if (!prepared?.intended) throw new PullError(409, "merge_refused");
@@ -294,7 +303,9 @@ export async function recordCheck(
     const inputs = new Set(run.inputs.images[at]);
     if (!paths.every((path) => inputs.has(path))) return invalid();
   }
-  const [proof] = await batch(compare, [{ ...comparison(p, run.inputs), frozen: completed }]);
+  const base = comparison(p, run.inputs);
+  if (!base) return missing();
+  const [proof] = await batch(compare, [{ ...base, frozen: completed }]);
   if (!proof || (completed ? typeof proof.merged !== "boolean" : !proof.evidence || proof.patch.length))
     return missing();
   await store.record({ ...p, revision: run.revision }, { ...run, producer });
