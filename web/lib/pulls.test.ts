@@ -264,9 +264,12 @@ test("the default protected path preset normalizes case and Unicode safely", () 
   ];
   for (const path of protectedPaths) assert.equal(matchesProtectedPath(path), true, path);
   assert.equal(matchesProtectedPath("./.GITHUB/x.yml"), true);
+  assert.equal(matchesProtectedPath(".github//workflows/ci.yml"), true);
+  assert.equal(matchesProtectedPath(".github/./workflows/ci.yml"), true);
   assert.equal(matchesProtectedPath("/apps/e\u0301/CLAUDE.md"), true);
   assert.equal(matchesProtectedPath("apps/é/CLAUDE.md"), true);
   assert.equal(matchesProtectedPath("docs/notes.md"), false);
+  assert.equal(matchesProtectedPath("docs/../secrets.txt"), true);
   assert.equal(matchesProtectedPath("bad\0path"), false);
   assert.ok(DEFAULT_PROTECTED_PATH_PATTERNS.includes(".github/**"));
 });
@@ -306,6 +309,7 @@ test("enabled protected-path merges enforce opaque approval and green-CI gates b
     ["missing CI", [{ author: "bob", opinion: "approve", revision: pull.revision }], [], "protected_path_ci_required"],
     ["pending CI", [{ author: "bob", opinion: "approve", revision: pull.revision }], [{ state: "running" }], "protected_path_ci_required"],
     ["failed CI", [{ author: "bob", opinion: "approve", revision: pull.revision }], [{ state: "completed", conclusion: "failure" }], "protected_path_ci_required"],
+    ["null CI conclusion", [{ author: "bob", opinion: "approve", revision: pull.revision }], [{ state: "completed", conclusion: "success" }, { state: "completed", conclusion: null }], "protected_path_ci_required"],
     ["skipped only", [{ author: "bob", opinion: "approve", revision: pull.revision }], [{ state: "completed", conclusion: "skipped" }], "protected_path_ci_required"],
     ["another reviewer requests changes", [{ author: "bob", opinion: "approve", revision: pull.revision }, { author: "carol", opinion: "request_changes", revision: pull.revision }], [run], "protected_path_approval_required"],
   ] as const) {
