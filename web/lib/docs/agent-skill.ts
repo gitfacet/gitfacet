@@ -142,10 +142,13 @@ Because commit SHAs are computed from each user's filtered tree, revoking access
   \`\`\`bash
   gfct sync
   git sync                       # equivalent Git integration, when installed
-  gfct sync --all                # synchronize multiple local branches, including local-only branches
+  gfct sync --all                # compatible alias for the default all-branch mode
+  gfct sync --current --json     # Foundation 1 single-branch JSON contract
+  gfct sync --no-autostash       # refuse dirty work instead of verified auto-stash
   \`\`\`
 - \`gfct sync\` preserves evidence before fetching, replays only proven visible work, and keeps uncertain local work in a quarantine ref. Inspect \`git log <old_remote>..<quarantine_ref>\`, review the commits, then create a private review branch from the quarantine ref before recovering them.
-- Use \`gfct sync --purge-local\` only after alignment is complete, no quarantine remains, and the clone is exclusively yours. It removes verified unreachable recovery objects; it is not a substitute for reviewing quarantined work.
+- Use \`gfct sync --purge-local\` only after alignment is complete, no quarantine remains, and the clone is exclusively yours. It releases completed backups, expires unreachable entries only on synchronized refs, runs \`git gc --prune=now\`, preserves \`refs/stash\` and unrelated reflogs, and remains cooperative and best effort for local erasure.
+- Use \`gfct clone\`, \`gfct setup\`, \`gfct status [--remote] [--json]\`, and \`gfct quarantine list|show|drop\` for guard installation, local-first diagnostics, and reviewed quarantine cleanup.
 - Raw \`git pull --rebase\` can still synchronize a routine unchanged history, but use \`gfct sync\` after a revocation or visible history rewrite. With \`gfct\`'s domain-scoped \`pull.rebase = true\` and \`rebase.autoStash = true\`, plain \`git pull\` runs the normal rebase automatically.
 
 ### Pitfalls to avoid
@@ -171,11 +174,7 @@ If a file you edited locally was moved into a private folder or hidden from your
 
 ### Optional local disk purge
 
-History rewrites cannot delete objects already downloaded to your local \`.git/objects\` (kept reachable by Git's reflog). To evict unreachable old objects immediately after realigning:
-
-\`\`\`bash
-git reflog expire --expire=now --all && git gc --prune=now
-\`\`\`
+Use \`gfct sync --purge-local\` only in an exclusive clean clone. It scopes unreachable reflog expiry to synchronized refs, preserves \`refs/stash\` and unrelated reflogs, and runs \`git gc --prune=now\`; local erasure is cooperative and best effort.
 
 Or start fresh with \`git clone --depth=1 https://git.gitfacet.com/<org>/<repo>.git\`.
 
@@ -187,7 +186,7 @@ Push refusals print lines of the form \`remote: git-acl: denied: <path>: <code>:
 | --- | --- | --- |
 | \`unauthorized\` | Missing \`write\` on the path (\`admin\` for \`.permissions\`, root \`admin\` for \`.org/\`), collision with a hidden path, or case/Unicode variant of an existing upstream path. | Verify active identity (\`gfct auth whoami\` / \`GF_PROFILE\`), remove or relocate unauthorized changes from local commits, and avoid case/Unicode path collisions. |
 | \`different-readers\` | A single commit modifies paths with different reader sets, edits a file during a cross-boundary move, or moves private → broader in one commit. | Split commits by folder/reader set (\`git reset --soft origin/main\`). For broader → private, run exact \`git mv\` alone in commit 1, then edit in commit 2. For private → broader, copy in commit 1, delete source in commit 2. |
-| \`fast-forward\` (\`fetch first\`) | Local \`main\` is behind \`origin/main\` (concurrent push or history rewrite) or a force push was attempted. | Run \`gfct sync\`, or \`git pull --rebase --depth=1\` in a shallow clone, resolve any conflicts, and push again. Never force-push. |
+| \`fast-forward\` (\`fetch first\`) | Local \`main\` is behind \`origin/main\` (concurrent push or history rewrite) or a force push was attempted. | Run \`gfct sync\` and push again (shallow clone: \`git pull --rebase\`), resolve any conflicts, and push again. Never force-push. |
 | \`merge\` | Push contains a merge commit (e.g. from \`git pull --no-rebase\` or \`git merge\`). | Linearize local work onto \`origin/main\` using \`git pull --rebase\` (or \`git rebase --fork-point origin/main\`) and push again. |
 | \`branch\` | Pushing a non-default branch, a tag, a branch deletion, or multiple refs. | Rebase your changes onto \`origin/main\` and push only \`main\` (\`git push origin HEAD:main\`). |
 | \`format\` | Invalid \`.permissions\` / \`.org/*.yaml\` (strict YAML 1.2, > 64 KiB, rejected key, missing \`admin\` on \`inherit: false\`, undeclared identity/group, deleting an in-use group), reserved/ambiguous filename (e.g. \`.Permissions\`, case/Unicode duplicate), disallowed file under \`.org/\`, or symlink/submodule (\`.gitmodules\`). | Fix the file reported in the refusal line, amend or rewrite the offending local commit (\`git rebase -i origin/main\`), and push again. |

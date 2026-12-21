@@ -46,13 +46,15 @@ test("AGENT_SKILL covers domain-scoped git config, shallow workflow, moves, rewr
   assert.match(AGENT_SKILL, /policy authority/);
   assert.match(AGENT_SKILL, /--force-with-lease/);
   assert.match(AGENT_SKILL, /gfct sync --all/);
+  assert.match(AGENT_SKILL, /gfct sync --current --json/);
+  assert.match(AGENT_SKILL, /--no-autostash/);
   assert.match(AGENT_SKILL, /quarantine/);
   assert.match(AGENT_SKILL, /--purge-local/);
   assert.doesNotMatch(AGENT_SKILL, /Non-default branches, tags, branch creation\/deletion, and force pushes are refused/);
   assert.match(AGENT_SKILL, /git pull --rebase/);
   assert.match(AGENT_SKILL, /--no-rebase/);
   assert.match(AGENT_SKILL, /--fork-point/);
-  assert.match(AGENT_SKILL, /git reflog expire --expire=now --all/);
+  assert.doesNotMatch(AGENT_SKILL, /git reflog expire --expire=now --all/);
   assert.match(AGENT_SKILL, /git gc --prune=now/);
   assert.match(AGENT_SKILL, /\bDU\b/);
   for (const code of [

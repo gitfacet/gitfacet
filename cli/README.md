@@ -29,16 +29,18 @@ gfct auth login --url https://git.acme.test
 git clone https://git.acme.test/acme/brain.git
 ```
 
-## `gfct sync [--all] [--non-interactive] [--json] [--purge-local]`
+## `gfct sync [--current|--all] [--autostash|--no-autostash] [--non-interactive] [--json] [--purge-local]`
 
 Use a clean, full GitFacet clone and stop other Git writers while sync runs.
-Commit or stash any changes, including untracked files. Sync never pushes,
-creates a remote branch or configures an upstream.
+Sync auto-stashes staged, unstaged and untracked changes by default and restores
+them after a verified run. Use `--no-autostash` to refuse dirty work. Sync never
+pushes, creates a remote branch or configures an upstream.
 
 ```bash
-gfct sync              # Current branch
-gfct sync --all        # All local branches
-git sync --all --json  # Same command through the alias installed at login
+gfct sync                    # All local branches (default)
+gfct sync --all              # Compatible alias for the default
+gfct sync --current          # Current branch only
+gfct sync --current --json   # Foundation 1 single-branch JSON contract
 ```
 
 With `gfct` on your PATH, `git sync` forwards all options to `gfct sync` in
@@ -66,15 +68,16 @@ any interrupted sync, the default tracked branch goes first, then other
 tracked branches and finally local-only branches, alphabetically within
 each group. The current checkout stays on its branch. Sync uses temporary
 detached worktrees for other branches and updates each verified branch only
-if its original tip and fetched tracking ref still match. A branch checked out
-elsewhere reports `skipped_worktree` (exit 2). Use `git worktree list` and
+if its original tip and fetched tracking ref still match. A clean linked worktree
+is updated in place. A missing, dirty or active linked checkout reports
+`skipped_worktree` (exit 2). Use `git worktree list` and
 run `gfct sync` there. Other branches can still succeed. An unresolved
 recovery journal stops the run to protect the original commits.
 
 ### Automation and recovery
 
-`--json` returns the single result object with its `action`. With
-`--all --json`, the result has `version` 1, `mode` "all", `status`, `exit`,
+`--current --json` returns the Foundation 1 single result object with its `action`.
+Default `--json` and `--all --json` return `version` 1, `mode` "all", `status`, `exit`,
 `purge` and a `branches` array. Each branch reports its name in `branch`,
 its `kind` (`tracked`, `local_only` or `unsupported`), `status`, `exit`,
 `transition`, `old_remote`, `new_remote`, `replayed`, `quarantine_ref` and
@@ -92,13 +95,25 @@ upstream leaves the checkout and tracking ref intact. Sync never recreates it.
 On exit 8, preserve the checkout and inspect `gfct-sync/journal.json` in the
 common Git directory along with `refs/gitfacet/sync/` before manual recovery.
 
-**Use `--purge-local` only with exclusive access.** In `--all` mode, any failed,
+**Use `--purge-local` only with exclusive access.** In all mode, any failed,
 skipped or quarantined branch skips cleanup for the whole run. Purge releases
-verified completed backups, irreversibly expires **all** repository reflogs,
-and prunes unreachable objects, including unrelated work. Linked worktrees,
+verified completed backups, expires unreachable reflog entries only on `HEAD`,
+synchronized local branches and their origin tracking refs, then runs
+`git gc --prune=now`. It preserves `refs/stash` and unrelated reflogs. Linked worktrees,
 shared object stores and quarantines prevent cleanup. Exit 9 leaves the
 alignment in place. Even a completed purge cannot guarantee erasure from
 other refs, stashes, packs, clones, snapshots or backups.
+
+When a purge is refused because quarantine records remain, use `gfct quarantine list`,
+review with `gfct quarantine show <id>`, then remove only a reviewed record with
+`gfct quarantine drop <id>`. Local erasure remains cooperative and best effort.
+
+## Operational commands
+
+- `gfct clone <url> [directory]` clones a repository and installs the pre-rebase guard.
+- `gfct setup [--force]` installs or repairs the managed pre-rebase guard.
+- `gfct status [--remote] [--json]` reports local state without network access unless `--remote` is given.
+- `gfct quarantine list|show <id>|drop <id>` reviews and removes quarantine metadata without deleting user branches.
 
 ## `gfct validate [PATH]`
 

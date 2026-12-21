@@ -4,14 +4,14 @@ use super::*;
 
 const ORIGIN: &str = "refs/remotes/origin/";
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Target {
     pub merge_ref: String,
     pub track: String,
     pub local: bool,
 }
 
-fn default_branch(root: &Path) -> SyncResult<String> {
+pub(super) fn default_branch(root: &Path) -> SyncResult<String> {
     let head = "refs/remotes/origin/HEAD";
     if !git_test(root, &["symbolic-ref", "-q", head])? {
         return Ok("main".into());
@@ -70,6 +70,7 @@ impl Target {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Branch {
     pub name: String,
     pub target: SyncResult<Target>,
@@ -91,6 +92,7 @@ impl Branch {
             kind,
             base: base.to_owned(),
             outcome: SyncOutput::new(),
+            worktree: None,
         }
     }
 }
@@ -139,4 +141,43 @@ pub(super) fn ensure_free(root: &Path, branch: &str) -> SyncResult<()> {
         return Err(Stop::Worktree);
     }
     Ok(())
+}
+
+/// Return linked worktrees keyed by their checked-out branch. The current
+/// checkout is excluded by canonical path so callers can handle it directly.
+pub(super) fn linked_worktrees(
+    root: &Path,
+) -> SyncResult<std::collections::BTreeMap<String, PathBuf>> {
+    let current = fs::canonicalize(root).map_err(|_| Stop::Unsupported)?;
+    let bytes = git_bytes(root, &["worktree", "list", "--porcelain", "-z"])?;
+    let mut path: Option<PathBuf> = None;
+    let mut branch: Option<String> = None;
+    let mut result = std::collections::BTreeMap::new();
+    for token in bytes.split(|byte| *byte == 0) {
+        if token.is_empty() {
+            if let (Some(path), Some(branch)) = (path.take(), branch.take()) {
+                if fs::canonicalize(&path).ok().as_ref() != Some(&current) {
+                    result.insert(branch, path);
+                }
+            }
+            continue;
+        }
+        if let Some(value) = token.strip_prefix(b"worktree ") {
+            path = Some(PathBuf::from(
+                std::str::from_utf8(value).map_err(|_| Stop::Unsupported)?,
+            ));
+        } else if let Some(value) = token.strip_prefix(b"branch ") {
+            branch = Some(
+                std::str::from_utf8(value)
+                    .map_err(|_| Stop::Unsupported)?
+                    .to_owned(),
+            );
+        }
+    }
+    if let (Some(path), Some(branch)) = (path, branch) {
+        if fs::canonicalize(&path).ok().as_ref() != Some(&current) {
+            result.insert(branch, path);
+        }
+    }
+    Ok(result)
 }

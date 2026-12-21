@@ -144,6 +144,9 @@ impl Repo {
     pub fn tmp(&self) -> PathBuf {
         self.dir().join("replay")
     }
+    pub fn autostash_tmp(&self) -> PathBuf {
+        self.dir().join("autostash-dry")
+    }
     pub(super) fn manifest(&self, id: &str) -> PathBuf {
         self.common
             .join("gitfacet/quarantine")
@@ -272,7 +275,10 @@ impl Repo {
     }
 
     pub fn remove_worktree(&self) -> Result<()> {
-        let tmp = self.tmp();
+        self.remove_worktree_at(&self.tmp())
+    }
+
+    pub fn remove_worktree_at(&self, tmp: &Path) -> Result<()> {
         let name = tmp.to_str().context("invalid worktree")?;
         if tmp.try_exists()?
             || git(&self.root, &["worktree", "list", "--porcelain"])?
@@ -286,6 +292,7 @@ impl Repo {
 
     pub fn finish(&self, j: &Journal) -> Result<()> {
         self.remove_worktree()?;
+        let _ = self.remove_worktree_at(&self.autostash_tmp());
         for (reference, value) in j.pins() {
             if oid(&self.root, &reference).is_ok() {
                 git(
@@ -318,8 +325,10 @@ impl Repo {
             &j.new,
         )?;
         if let Some(new) = &j.new {
-            let key = digest(&[&j.track]);
-            write(&self.dir().join(format!("track-anchor-{key}.json")), new)?;
+            if j.track.starts_with("refs/remotes/origin/") {
+                let key = digest(&[&j.track]);
+                write(&self.dir().join(format!("track-anchor-{key}.json")), new)?;
+            }
         }
         Ok(())
     }
@@ -617,12 +626,15 @@ impl Repo {
         Ok(())
     }
 
-    pub fn purge(&self, purge: &mut &'static str) -> SyncResult<()> {
+    pub fn purge(&self, purge: &mut &'static str, synchronized: &[String]) -> SyncResult<()> {
         let root = &self.root;
         let allowed = || -> Result<bool> {
             Ok(self.common == self.git_dir
                 && !self.journal().try_exists()?
-                && !self.common.join("gitfacet/quarantine").try_exists()?
+                && (!self.common.join("gitfacet/quarantine").try_exists()?
+                    || fs::read_dir(self.common.join("gitfacet/quarantine"))?
+                        .next()
+                        .is_none())
                 && !self.common.join("objects/info/alternates").try_exists()?
                 && !self.common.join("objects").is_symlink()
                 && std::env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES").is_none()
@@ -648,18 +660,37 @@ impl Repo {
             return Err(Stop::Purge);
         }
         *purge = "failed";
-        git(
-            root,
-            &[
-                "reflog",
-                "expire",
-                "--expire=now",
-                "--expire-unreachable=now",
-                "--all",
-            ],
-        )
-        .and_then(|_| git(root, &["gc", "--prune=now"]))
-        .map_err(|_| Stop::Purge)?;
+        let mut refs = std::collections::BTreeSet::from(["HEAD".to_owned()]);
+        for reference in synchronized {
+            if oid(root, reference).is_ok() {
+                refs.insert(reference.clone());
+            }
+        }
+        let mut expire = vec![
+            "reflog".to_owned(),
+            "expire".to_owned(),
+            "--expire-unreachable=now".to_owned(),
+            "--".to_owned(),
+        ];
+        expire.extend(refs);
+        let expire_args: Vec<_> = expire.iter().map(String::as_str).collect();
+        git(root, &expire_args)
+            .map(|_| ())
+            .and_then(|_| {
+                git(
+                    root,
+                    &[
+                        "-c",
+                        "gc.reflogExpire=never",
+                        "-c",
+                        "gc.reflogExpireUnreachable=never",
+                        "gc",
+                        "--prune=now",
+                    ],
+                )
+                .map(|_| ())
+            })
+            .map_err(|_| Stop::Purge)?;
         *purge = "completed";
         Ok(())
     }

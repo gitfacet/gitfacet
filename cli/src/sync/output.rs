@@ -47,13 +47,14 @@ impl SyncOutput {
         let advice = match self.status {
             "dirty" => "Finish any Git operation and commit or manually stash changes, including untracked files. Check for ignored files that would be overwritten.",
             "skipped_worktree" => "Use git worktree list, then run gfct sync in that worktree.",
+            "skipped_parent" => "Fix the parent branch, then run gfct sync again.",
             "access_unavailable" => "Check gfct auth whoami and confirm you still have access to the origin branch.",
             "base_unknown" => "Inspect git reflog and git log --graph --all. Verify the fork point and rebuild your local commits on a fresh branch if needed.",
             "retry_later" => "Wait for other Git operations to finish, check connectivity, then try again.",
             "recovery_required" => "Preserve your checkout. Inspect gfct-sync/journal.json and refs/gitfacet/sync/ in the common Git directory before resuming with the same sync command.",
             "unsupported" => "Use a full GitFacet clone on a local branch. Check git branch -vv, origin, and gateway support for replay checks.",
             "error" => "Check git status, repository permissions and available disk space.",
-            "purge_incomplete" => "Inspect backups, quarantines, linked worktrees and shared object stores before retrying cleanup.",
+            "purge_incomplete" => "Inspect backups, linked worktrees and shared object stores. For active quarantines run gfct quarantine list, then gfct quarantine drop <id> after review.",
             _ => return,
         };
         eprintln!("{name}: {advice}");
@@ -68,6 +69,8 @@ pub(super) struct BranchReport {
     pub outcome: SyncOutput,
     #[serde(skip)]
     pub base: String,
+    #[serde(skip)]
+    pub worktree: Option<std::path::PathBuf>,
 }
 
 impl BranchReport {
@@ -75,6 +78,10 @@ impl BranchReport {
         let out = &self.outcome;
         let (mark, label) = match out.status {
             "skipped_worktree" => ("⊘", "skipped (checked out in another worktree)".into()),
+            "skipped_parent" => (
+                "⊘",
+                format!("skipped (parent {} did not sync cleanly)", self.base),
+            ),
             "quarantined" => (
                 "!",
                 format!(
@@ -105,7 +112,8 @@ pub(super) fn print(
     failure: Option<Stop>,
 ) -> Result<u8> {
     let mut global = SyncOutput::new();
-    if !args.all {
+    let all_mode = !args.current;
+    if !all_mode {
         let out = branches
             .first_mut()
             .map(|b| &mut b.outcome)
@@ -174,9 +182,14 @@ pub(super) fn print(
         }
         for b in branches.iter() {
             b.outcome.guidance(&b.branch);
+            if b.outcome.status == "skipped_worktree" {
+                if let Some(path) = &b.worktree {
+                    eprintln!("  Run: cd {} && gfct sync", path.display());
+                }
+            }
         }
         if failure.is_some() {
-            eprintln!("gfct sync --all: {status}");
+            eprintln!("gfct sync: {status}");
             global.guidance("gfct sync");
         }
         if args.purge_local {
