@@ -30,6 +30,8 @@ pub(super) struct Journal {
     pub phase: Phase,
     pub binding: String,
     pub branch: String,
+    #[serde(default)]
+    pub isolated: bool,
     pub track: String,
     pub head: String,
     pub tracking: String,
@@ -63,6 +65,15 @@ impl Journal {
             value.map(|oid| (format!("refs/gitfacet/sync/{name}"), oid.as_str()))
         })
     }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Transition {
+    remote_branch: String,
+    old_remote: String,
+    new_remote: String,
+    binding: String,
+    timestamp: i64,
 }
 
 pub(super) struct Repo {
@@ -134,6 +145,79 @@ impl Repo {
         self.common
             .join("gitfacet/quarantine")
             .join(format!("{id}.json"))
+    }
+
+    fn ledger(&self) -> PathBuf {
+        self.common.join("gitfacet/rewrites.json")
+    }
+
+    fn transitions(&self) -> Result<Vec<Transition>> {
+        let path = self.ledger();
+        if !path.try_exists()? {
+            return Ok(Vec::new());
+        }
+        let entries: Vec<Transition> = serde_json::from_slice(&fs::read(path)?)?;
+        if entries.len() > 200
+            || entries
+                .iter()
+                .any(|e| !valid_oid(&e.old_remote) || !valid_oid(&e.new_remote))
+        {
+            bail!("invalid transition ledger");
+        }
+        Ok(entries)
+    }
+
+    pub fn record(&self, target: &Target, binding: &str, old: &str, new: &str) -> Result<()> {
+        if old == new {
+            return Ok(());
+        }
+        let mut entries = self.transitions().unwrap_or_default();
+        entries.push(Transition {
+            remote_branch: target.merge_ref.clone(),
+            old_remote: old.to_owned(),
+            new_remote: new.to_owned(),
+            binding: binding.to_owned(),
+            timestamp: crate::login::now(),
+        });
+        if entries.len() > 200 {
+            entries.remove(0);
+        }
+        write(&self.ledger(), &entries)
+    }
+
+    /// Follow verified transitions backwards from known tracking tips only.
+    /// A ledger entry from a different gateway, profile or remote branch is
+    /// never evidence of this branch's fork, even with overlapping objects.
+    pub fn previous_tips(
+        &self,
+        target: &Target,
+        binding: &str,
+        tips: &mut Vec<String>,
+    ) -> SyncResult<()> {
+        for entry in self
+            .transitions()
+            .map_err(|_| Stop::Base)?
+            .into_iter()
+            .rev()
+        {
+            if entry.remote_branch != target.merge_ref
+                || entry.binding != binding
+                || tips.contains(&entry.old_remote)
+                // Purge can remove retired objects. The ledger is evidence,
+                // never a reason to retain or re-fetch an unreachable commit.
+                || git(&self.root, &["cat-file", "-e", &entry.old_remote]).is_err()
+            {
+                continue;
+            }
+            // Manual fast-forwards can bridge two recorded transitions.
+            if tips.contains(&entry.new_remote)
+                || (git(&self.root, &["cat-file", "-e", &entry.new_remote]).is_ok()
+                    && ancestor(&self.root, &entry.new_remote, &tips[0])?)
+            {
+                tips.push(entry.old_remote);
+            }
+        }
+        Ok(())
     }
 
     /// `git reflog show` omits the old side of the first recorded fetch.
@@ -212,9 +296,9 @@ impl Repo {
     }
 
     fn complete(&self, j: &Journal) -> Result<()> {
-        if oid(&self.root, "HEAD")? != *j.candidate.as_ref().context("missing candidate")?
-            || git(&self.root, &["symbolic-ref", "HEAD"])? != j.branch
-            || !clean(&self.root)?
+        if oid(&self.root, &j.branch)? != *j.candidate.as_ref().context("missing candidate")?
+            || (!j.isolated
+                && (git(&self.root, &["symbolic-ref", "HEAD"])? != j.branch || !clean(&self.root)?))
         {
             bail!("installation incomplete");
         }
@@ -266,11 +350,14 @@ impl Repo {
             || !j.binding.bytes().all(|b| b.is_ascii_hexdigit())
             || !valid_oid(&j.head)
             || !valid_oid(&j.tracking)
-            || git(&self.root, &["symbolic-ref", "HEAD"])? != j.branch
+            || !j.branch.starts_with("refs/heads/")
+            || git(&self.root, &["check-ref-format", &j.branch]).is_err()
+            || git_test(&self.root, &["symbolic-ref", "-q", &j.branch])?
+            || (!j.isolated && git(&self.root, &["symbolic-ref", "HEAD"])? != j.branch)
         {
             bail!("unrecognized recovery state");
         }
-        let current = oid(&self.root, "HEAD")?;
+        let current = oid(&self.root, &j.branch)?;
         match j.phase {
             Phase::Prepared | Phase::FilesInstalled | Phase::Published => {
                 if Some(&current) == j.candidate.as_ref() {
@@ -278,7 +365,7 @@ impl Repo {
                     self.complete(&j)?;
                     return Ok(None);
                 }
-                if j.phase == Phase::Published || !clean(&self.root)? {
+                if j.phase == Phase::Published || (!j.isolated && !clean(&self.root)?) {
                     bail!("interrupted checkout");
                 }
             }
@@ -427,32 +514,41 @@ impl Repo {
         let new = j.new.as_deref().ok_or(Stop::Local)?;
         let root = &self.root;
         if oid(root, &j.track).as_deref().ok() != Some(new)
-            || oid(root, "HEAD").as_ref().ok() != Some(&j.head)
-            || git(root, &["symbolic-ref", "HEAD"])? != j.branch
+            || oid(root, &j.branch).as_ref().ok() != Some(&j.head)
+            || (!j.isolated && git(root, &["symbolic-ref", "HEAD"])? != j.branch)
         {
             return Err(Stop::Retry);
         }
-        if !clean(root)? || self.collides(&j.head, candidate)? {
+        if !j.isolated && (!clean(root)? || self.collides(&j.head, candidate)?) {
             return Err(Stop::Dirty);
         }
         j.phase = Phase::Prepared;
         j.candidate = Some(candidate.to_owned());
         self.save(j)?;
-        if git(root, &["read-tree", "-m", "-u", &j.head, candidate]).is_err() {
-            return Err(if clean(root)? {
-                Stop::Dirty
-            } else {
-                Stop::Recovery
-            });
+        if j.isolated {
+            // The detached replay tree never owns this branch. Recheck for a
+            // linked checkout immediately before the compare-and-swap.
+            branches::ensure_free(root, &j.branch)?;
+        } else {
+            if git(root, &["read-tree", "-m", "-u", &j.head, candidate]).is_err() {
+                return Err(if clean(root)? {
+                    Stop::Dirty
+                } else {
+                    Stop::Recovery
+                });
+            }
+            j.phase = Phase::FilesInstalled;
+            write(&self.journal(), j).map_err(|_| Stop::Recovery)?;
         }
-        j.phase = Phase::FilesInstalled;
-        write(&self.journal(), j).map_err(|_| Stop::Recovery)?;
         // Both compares and publication share a single reference transaction.
         let transaction = format!(
             "verify {} {new}\nupdate {} {candidate} {}\n",
             j.track, j.branch, j.head
         );
         if update_refs(root, &transaction).is_err() {
+            if j.isolated {
+                return Err(Stop::Retry);
+            }
             if oid(root, "HEAD")? != j.head
                 || git(root, &["symbolic-ref", "HEAD"])? != j.branch
                 || !git_test(root, &["diff", "--cached", "--quiet", candidate])?
@@ -504,7 +600,7 @@ impl Repo {
         Ok(())
     }
 
-    pub fn purge(&self, out: &mut SyncOutput) -> SyncResult<()> {
+    pub fn purge(&self, purge: &mut &'static str) -> SyncResult<()> {
         let root = &self.root;
         let allowed = || -> Result<bool> {
             Ok(self.common == self.git_dir
@@ -534,7 +630,7 @@ impl Repo {
         if !allowed().unwrap_or(false) || self.release_backups().is_err() {
             return Err(Stop::Purge);
         }
-        out.purge = "failed";
+        *purge = "failed";
         git(
             root,
             &[
@@ -547,7 +643,7 @@ impl Repo {
         )
         .and_then(|_| git(root, &["gc", "--prune=now"]))
         .map_err(|_| Stop::Purge)?;
-        out.purge = "completed";
+        *purge = "completed";
         Ok(())
     }
 }

@@ -9,7 +9,7 @@
 //!    `http://127.0.0.1:<port>/callback`, code exchange with the PKCE verifier.
 //! 3. ID token (and refresh token) stored for this gateway only;
 //!    git configured to call `gfct auth git-credential` and apply domain-scoped
-//!    `pull.rebase` / `rebase.autoStash` for this address only.
+//!    `pull.rebase`, `rebase.autoStash` and `alias.sync` for this address only.
 //!
 //! Guardrails: no HTTP redirects followed, https required outside loopback,
 //! issuer endpoints tied to its origin, first login to a gateway confirmed,
@@ -1076,6 +1076,7 @@ pub fn print_git_configured(origin: &str) {
     let origin = sanitize(origin);
     eprintln!("✓ git uses gfct for {origin} credentials");
     eprintln!("✓ git enables pull.rebase and rebase.autoStash for {origin} repositories");
+    eprintln!("✓ Run git sync or git sync --all in {origin} repositories");
 }
 
 fn git_config_path(path: &Path) -> Result<String> {
@@ -1092,12 +1093,12 @@ fn git_config_path(path: &Path) -> Result<String> {
 fn managed_gitconfig_contents(origin: &str) -> String {
     let safe_origin = origin.replace(['\r', '\n'], "");
     format!(
-        "# Managed by gfct for {safe_origin}\n[pull]\n\trebase = true\n[rebase]\n\tautoStash = true\n"
+        "# Managed by gfct for {safe_origin}\n[pull]\n\trebase = true\n[rebase]\n\tautoStash = true\n[alias]\n\tsync = !gfct sync\n"
     )
 }
 
 /// Like `gh auth setup-git`: for this address only, clears inherited helpers then registers
-/// `gfct`, and installs a domain-scoped gitconfig enabling `pull.rebase` and `rebase.autoStash`
+/// `gfct`, and installs a domain-scoped gitconfig enabling `git sync` and pull rebasing with auto-stash
 /// for repositories under `origin`. Tokens are never written into git configuration.
 pub fn configure_git(origin: &str) -> Result<()> {
     let exe = std::env::current_exe().context("gfct executable path not found")?;
@@ -1520,7 +1521,7 @@ mod tests {
         let contents = std::fs::read_to_string(&managed).unwrap();
         assert_eq!(
             contents,
-            "# Managed by gfct for https://git.acme.test\n[pull]\n\trebase = true\n[rebase]\n\tautoStash = true\n"
+            "# Managed by gfct for https://git.acme.test\n[pull]\n\trebase = true\n[rebase]\n\tautoStash = true\n[alias]\n\tsync = !gfct sync\n"
         );
 
         #[cfg(unix)]
@@ -1586,16 +1587,23 @@ mod tests {
             Some("true")
         );
 
+        assert_eq!(
+            git_config_get(&matching_repo, "alias.sync").as_deref(),
+            Some("!gfct sync")
+        );
+
         // Other origins (GitHub and prefix-spoofed domains) are untouched.
         let github_repo = root.join("repo-github");
         init_repo_with_origin(&github_repo, "https://github.com/acme/brain.git");
         assert_eq!(git_config_get(&github_repo, "pull.rebase"), None);
         assert_eq!(git_config_get(&github_repo, "rebase.autoStash"), None);
+        assert_eq!(git_config_get(&github_repo, "alias.sync"), None);
 
         let evil_repo = root.join("repo-evil");
         init_repo_with_origin(&evil_repo, "https://git.acme.test.evil.test/acme/brain.git");
         assert_eq!(git_config_get(&evil_repo, "pull.rebase"), None);
         assert_eq!(git_config_get(&evil_repo, "rebase.autoStash"), None);
+        assert_eq!(git_config_get(&evil_repo, "alias.sync"), None);
 
         // Re-running configure_git is idempotent (exactly one includeIf entry, no temp leftovers).
         configure_git(origin).unwrap();

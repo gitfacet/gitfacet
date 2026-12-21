@@ -598,6 +598,10 @@ mod tests {
         assert!(global_key_exists(&include_key));
         assert!(managed.exists());
         assert_eq!(
+            git_config_get(&repo, "alias.sync").as_deref(),
+            Some("!gfct sync")
+        );
+        assert_eq!(
             git_config_get(&repo, "pull.rebase").as_deref(),
             Some("true")
         );
@@ -612,6 +616,7 @@ mod tests {
         assert!(!managed.exists());
         assert_eq!(git_config_get(&repo, "pull.rebase"), None);
         assert_eq!(git_config_get(&repo, "rebase.autoStash"), None);
+        assert_eq!(git_config_get(&repo, "alias.sync"), None);
 
         // Calling twice is idempotent.
         unset_git_helper(origin).unwrap();
@@ -671,6 +676,10 @@ mod tests {
         assert!(global_key_exists(&include_key));
         assert!(managed.exists());
         assert_eq!(
+            git_config_get(&repo, "alias.sync").as_deref(),
+            Some("!gfct sync")
+        );
+        assert_eq!(
             git_config_get(&repo, "pull.rebase").as_deref(),
             Some("true")
         );
@@ -692,6 +701,7 @@ mod tests {
         assert!(!managed.exists());
         assert_eq!(git_config_get(&repo, "pull.rebase"), None);
         assert_eq!(git_config_get(&repo, "rebase.autoStash"), None);
+        assert_eq!(git_config_get(&repo, "alias.sync"), None);
 
         // Repeated logout remains idempotent.
         logout(LogoutArgs {
@@ -717,6 +727,10 @@ mod tests {
         assert!(global_key_exists(&cred_key));
         assert!(global_key_exists(&include_key));
         assert!(managed.exists());
+        assert_eq!(
+            git_config_get(&repo, "alias.sync").as_deref(),
+            Some("!gfct sync")
+        );
         assert_eq!(
             git_config_get(&repo, "pull.rebase").as_deref(),
             Some("true")
