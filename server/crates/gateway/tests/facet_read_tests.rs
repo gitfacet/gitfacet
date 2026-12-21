@@ -1429,7 +1429,7 @@ async fn frozen_pull_obeys_current_groups_and_lost_history() {
     git(&seed, &["reset", "--hard", &f.head]);
     commit_files(
         &seed,
-        &[(".org/groups/eng.yaml", "version: 2\nmembers:\n  - dave\n")],
+        &[(".org/groups/eng.yaml", "version: 1\nmembers:\n  - dave\n")],
         "remove reader",
     );
     git(&seed, &["push", "-q", bare.to_str().unwrap(), "HEAD:main"]);
@@ -1439,7 +1439,7 @@ async fn frozen_pull_obeys_current_groups_and_lost_history() {
         &seed,
         &[(
             ".org/groups/eng.yaml",
-            "version: 2\nmembers:\n  - bob\n  - dave\n",
+            "version: 1\nmembers:\n  - bob\n  - dave\n",
         )],
         "grant again",
     );
