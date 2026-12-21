@@ -119,6 +119,10 @@ impl std::fmt::Display for Code {
 /// Explanation for code `upstream` when `main` moved during the push.
 pub const MAIN_MOVED: &str = "main changed during the push: run git pull --rebase and push again";
 
+/// Explanation for a fast-forward refusal whose caller's facet history was rewritten.
+pub const REWRITTEN_HISTORY_HINT: &str =
+    "history diverged or permissions changed: run gfct sync and push again";
+
 /// Cause of an upstream write failure (#23). The code sent to the client remains `upstream`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpstreamFailure {

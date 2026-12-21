@@ -3002,7 +3002,11 @@ mod branch_writes {
         git(&a, &["push", "--force-with-lease", "origin", "HEAD:topic"]);
         assert_eq!(f.upstream("topic^"), f.upstream("main^"));
         let (_, msg) = send_raw_branch(f.addr, "alice", "topic", &[], &old, ZERO, &[]).await;
-        assert!(msg.contains("fetch first") && msg.contains(FF), "{msg}");
+        assert!(
+            msg.contains("fetch first")
+                && msg.contains("fast-forward: history diverged or permissions changed: run gfct sync and push again"),
+            "{msg}"
+        );
         git(&f.seed, &["fetch", "-q", f.bare.to_str().unwrap(), "topic"]);
         git(&f.seed, &["reset", "--hard", "FETCH_HEAD"]);
         let mixed = commit_files(

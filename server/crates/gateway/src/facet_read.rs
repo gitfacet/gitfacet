@@ -83,6 +83,37 @@ fn caller(value: &Value) -> Result<AuthenticatedIdentity, &'static str> {
     })
 }
 
+fn branches_caller(value: &Value) -> Result<AuthenticatedIdentity, &'static str> {
+    let c = value.get("caller").ok_or("invalid_caller")?;
+    let external_subject = c
+        .get("external_subject")
+        .and_then(Value::as_str)
+        .filter(|s| gitacl_core::is_external_subject(s))
+        .ok_or("invalid_caller")?;
+    let issuer = c
+        .get("issuer")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or("invalid_caller")?;
+    let email = c
+        .get("email")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .ok_or("invalid_caller")?;
+    let person =
+        gitacl_core::person_id_from_email_local(email.split('@').next().unwrap_or("member"));
+    Ok(AuthenticatedIdentity {
+        person,
+        external_subject: external_subject.to_string(),
+        issuer: Some(issuer),
+        email: Some(email),
+        machine: external_subject.starts_with("mch_"),
+        secret_id: None,
+    })
+}
+
 fn request_fields(value: &Value) -> Result<(&str, &str, AuthenticatedIdentity), &'static str> {
     let repo_path = value
         .get("repo_path")
@@ -162,6 +193,115 @@ where
             self.gw.cfg.upstream_url.clone(),
         );
         Ok((session, identity, branch.to_string()))
+    }
+
+    async fn facet_branches_session(
+        &self,
+        value: &Value,
+    ) -> Result<(RepoSession, AuthenticatedIdentity), Response<Body>> {
+        let repo_path = value
+            .get("repo_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad_request("invalid_repo_path"))?;
+        let identity = branches_caller(value).map_err(bad_request)?;
+        let repo = RepoPath::parse(repo_path).ok_or_else(|| bad_request("invalid_repo_path"))?;
+        let target = RequestTarget {
+            host: "internal",
+            repo_path: &repo,
+        };
+        let resolution = self
+            .gw
+            .tenants
+            .resolve(&target, &identity)
+            .await
+            .map_err(|error| match error {
+                TenantError::Unknown => not_found(),
+                TenantError::Unavailable(_) => text(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "git-acl: service unavailable",
+                ),
+            })?;
+        let session = RepoSession::native(
+            resolution.tenant,
+            resolution.upstream,
+            self.gw.cfg.upstream_url.clone(),
+        );
+        Ok((session, identity))
+    }
+
+    async fn facet_branches_response(&self, value: Value) -> Response<Body> {
+        let (session, identity) = match self.facet_branches_session(&value).await {
+            Ok(v) => v,
+            Err(response) => return response,
+        };
+        let default_branch = session.tenant.default_branch().to_string();
+        let snapshot = match self.gw.policy.branches(&session).await {
+            Ok(snapshot) => {
+                self.remember_branches(&session, snapshot.clone());
+                snapshot
+            }
+            Err(gitacl_core::RulesError::Unavailable(message))
+                if message.contains("default branch missing")
+                    || message.contains("default branch is missing") =>
+            {
+                return json_response(
+                    json!({"status":"empty_repo","default_branch":default_branch,"branches":[]}),
+                )
+            }
+            Err(gitacl_core::RulesError::UpstreamDenied(_)) => {
+                self.gw.tenants.upstream_denied(&session.tenant).await;
+                return bad_gateway();
+            }
+            Err(_) => {
+                return text(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "git-acl: access rules unavailable",
+                )
+            }
+        };
+        if !snapshot.heads.contains_key(&default_branch) {
+            return json_response(
+                json!({"status":"empty_repo","default_branch":default_branch,"branches":[]}),
+            );
+        }
+        let Some(policy) = (match self
+            .resolve_main_policy(&session, &identity, &snapshot)
+            .await
+        {
+            Ok(policy) => policy,
+            Err(response) => return response,
+        }) else {
+            return json_response(
+                json!({"status":"unlisted","default_branch":default_branch,"branches":[]}),
+            );
+        };
+        if !policy.acl.users.contains_key(&policy.person) {
+            return json_response(
+                json!({"status":"unlisted","default_branch":default_branch,"branches":[]}),
+            );
+        }
+        let views = match self
+            .visible_branch_views_allow_empty(&session, &identity, &snapshot, &policy)
+            .await
+        {
+            Ok(views) => views,
+            Err(response) => return response,
+        };
+        let mut branches = views
+            .into_iter()
+            .map(|view| json!({"name": view.branch, "facet_commit": view.tip}))
+            .collect::<Vec<_>>();
+        branches.sort_by(|left, right| {
+            let left_name = left["name"].as_str().unwrap_or_default();
+            let right_name = right["name"].as_str().unwrap_or_default();
+            (left_name != default_branch, left_name)
+                .cmp(&(right_name != default_branch, right_name))
+        });
+        json_response(json!({
+            "status": if branches.is_empty() { "empty" } else { "ok" },
+            "default_branch": default_branch,
+            "branches": branches,
+        }))
     }
 
     async fn facet_tree_response(&self, value: Value) -> Response<Body> {
@@ -593,6 +733,21 @@ where
             Err(_) => return bad_request("invalid_json"),
         };
         self.facet_tree_response(value).await
+    }
+
+    pub(crate) async fn internal_facet_branches(&self, request: Request<Body>) -> Response<Body> {
+        let body = match self
+            .verify_internal_request(request, "/internal/facet/branches", INTERNAL_FACET_TREE_MAX)
+            .await
+        {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let value = match serde_json::from_slice::<Value>(&body) {
+            Ok(value) => value,
+            Err(_) => return bad_request("invalid_json"),
+        };
+        self.facet_branches_response(value).await
     }
 
     pub(crate) async fn internal_facet_blob(&self, request: Request<Body>) -> Response<Body> {
