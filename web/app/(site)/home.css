@@ -1076,6 +1076,7 @@
 .gf-brand .gf-reader-page h3 { margin: 0; font-size: var(--text-xl); }
 .gf-reader-meta { margin: var(--space-2) 0 var(--space-6) !important; color: var(--color-muted); font-size: var(--text-xs); }
 .gf-brand .gf-reader-page h4 { margin: 0 0 var(--space-2); font-size: var(--text-base); font-weight: var(--weight-bold); }
+.gf-reader-points { display: grid; gap: var(--space-2); margin: 0 0 var(--space-5); padding-left: 1.1rem; list-style: disc; font-size: var(--text-sm); }
 .gf-reader-tasks { display: grid; gap: var(--space-2); margin: 0 0 var(--space-5); padding: 0; list-style: none; font-size: var(--text-sm); }
 .gf-reader-tasks li { display: flex; align-items: center; gap: var(--space-3); }
 .gf-reader-tasks li::before {
@@ -1131,3 +1132,199 @@
   /* A group heading spans every column: its text sticks instead, so it stays in view while scrolling. */
   .gf-pricing .gf-pricing-group th > span { display: inline-block; position: sticky; left: var(--space-3); }
 }
+
+/* ---------------------------------------------------------------------------------------------
+   Soft theme: the home page only (its content sits in .gf-soft). The page is light at all times,
+   with rounded corners, hairline borders, soft drop shadows instead of the hard offset shadows,
+   and light code blocks. The tokens are set on .gf-brand through :has() so the footer follows;
+   the selector outranks the dark-mode tokens. The dark header stays as on every page. Other
+   pages, /product/developers included, keep the default theme.
+   --------------------------------------------------------------------------------------------- */
+.gf-brand:has(.gf-soft) {
+  color-scheme: light;
+  --color-bg: #fbfaf7;
+  --color-surface: #ffffff;
+  --color-sunken: #f4f1ea;
+  --color-text: #1b1915;
+  --color-muted: #5a554c;
+  --color-line: #e8e2d7;
+  --color-line-strong: #ddd5c7;
+  --color-grid: rgb(27 25 21 / 0.04);
+  --color-on-ink: #ffffff;
+  --color-git: #c8431f;
+  --color-git-text: #9c2f10;
+  --color-skills: #c8431f;
+  --color-skills-text: #9c2f10;
+  --color-auth: #c8431f;
+  --color-auth-text: #9c2f10;
+  --color-success: #2c6a3c;
+  --color-success-bg: #e3ecdf;
+  --color-danger: #ad1f35;
+  --color-danger-bg: #f6e1df;
+  --color-warning: #8a4b00;
+  --color-warning-bg: #f3e6cf;
+  --color-code-bg: #f8f6f1;
+  --color-code-line: #ebe5da;
+  --color-code-text: #2a2722;
+  --color-code-muted: #857e72;
+  --color-code-key: #9c2f10;
+  --color-code-string: #2f5bb7;
+  --color-code-ok: #2c6a3c;
+  --color-code-accent: #c8431f;
+  --radius: 14px;
+  --border-strong: 1px;
+  --offset-shadow: 0px;
+  --soft-shadow: 0 1px 2px rgb(27 25 21 / 0.04), 0 10px 30px rgb(27 25 21 / 0.07);
+  background: var(--color-bg);
+}
+
+/* Header: the dark nav stays as on every other page, with its own corners and borders. */
+.gf-brand:has(.gf-soft) .gf-header {
+  --radius: 2px;
+  --border-strong: 1.5px;
+  --offset-shadow: 5px;
+}
+
+/* Cards, windows and code blocks: rounded, on a soft shadow. */
+.gf-brand .gf-soft :is(.gf-terminal, .gf-mcp-chat, .gf-reader, .gf-clone, .gf-cards > li),
+.gf-brand .gf-soft .gf-story-visual :is(.gf-terminal, .gf-mcp-chat, .gf-reader) {
+  overflow: hidden;
+  box-shadow: var(--soft-shadow);
+}
+.gf-brand .gf-soft .gf-clone-stage { overflow: visible; }
+
+/* Buttons: pills that lift on hover. */
+.gf-brand .gf-soft .gf-button { border-radius: 999px; }
+.gf-brand .gf-soft .gf-button:hover { transform: translateY(-1px); box-shadow: var(--soft-shadow); }
+
+/* Home hero: a handwritten note in the top right corner, level with the eyebrow, that sends
+   developers to /product/developers. On narrow screens it sits above the hero text. */
+.gf-dev-note {
+  justify-self: end;
+  font-size: 1.5rem;
+  line-height: 1.1;
+  transform: rotate(-2deg);
+  text-decoration: none;
+}
+@media (min-width: 62rem) {
+  /* Both columns start at the top, and the illustration leaves room for the note above it. */
+  .gf-soft .gf-hero-grid { position: relative; align-items: start; }
+  .gf-soft .gf-hero-grid > .gf-lens { margin-top: var(--space-12); }
+  .gf-dev-note { position: absolute; top: calc(var(--space-24) - 0.6rem); right: var(--gutter); }
+}
+/* The developer page has the same note, pointing back to the home page. */
+@media (min-width: 62rem) {
+  .gf-hero-grid-noted { position: relative; align-items: start; }
+  .gf-hero-grid-noted > :last-child { margin-top: 8.5rem; }
+}
+.gf-brand a.gf-dev-note { color: var(--color-git-text); }
+.gf-dev-note u { text-decoration-thickness: 1.5px; text-underline-offset: 0.18em; }
+.gf-brand .gf-dev-note:hover { text-decoration: none; color: var(--color-git); }
+.gf-dev-note:hover u { text-decoration-thickness: 2.5px; }
+
+/* Home hero illustration (library-lens.tsx): one library of folders, a person picker, and that
+   person's AI answering from the folders they may read. */
+.gf-lens {
+  margin: 0;
+  padding: var(--space-5);
+  border: var(--border-width) solid var(--color-line);
+  border-radius: var(--radius);
+  background: var(--color-surface);
+  box-shadow: var(--soft-shadow, none);
+  min-width: 0;
+}
+.gf-lens-people { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-bottom: var(--space-4); }
+.gf-lens-person {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0.3rem 0.8rem 0.3rem 0.3rem;
+  border: var(--border-width) solid var(--color-line);
+  border-radius: 999px;
+  background: var(--color-surface);
+  color: var(--color-text);
+  font: inherit;
+  font-size: var(--text-sm);
+  cursor: pointer;
+  transition: border-color var(--duration-fast) var(--ease-out), background var(--duration-fast) var(--ease-out);
+}
+.gf-lens-person:hover { border-color: var(--color-line-strong); }
+.gf-lens-person[aria-pressed="true"] { border-color: var(--color-git); background: color-mix(in srgb, var(--color-git) 8%, var(--color-surface)); }
+.gf-lens-avatar {
+  display: inline-grid;
+  place-items: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: 50%;
+  background: var(--color-sunken);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-bold);
+}
+.gf-lens-person[aria-pressed="true"] .gf-lens-avatar { background: var(--color-git); color: #fff; }
+.gf-lens-person[data-agent] .gf-lens-avatar { border-radius: 0.45rem; }
+.gf-lens-who { display: inline-flex; flex-direction: column; align-items: flex-start; line-height: 1.15; }
+.gf-lens-who span { color: var(--color-muted); font-size: var(--text-xs); }
+
+.gf-lens-tree { display: grid; gap: 2px; margin: 0; padding: var(--space-2); border: var(--border-width) solid var(--color-line); border-radius: calc(var(--radius) * 0.7); background: var(--color-sunken); list-style: none; font-family: var(--font-mono); font-size: 0.8125rem; }
+.gf-lens-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 1.9rem;
+  padding-right: var(--space-2);
+  border-radius: 0.5rem;
+  color: var(--color-muted);
+  transition: background var(--duration) var(--ease-out), color var(--duration) var(--ease-out), opacity var(--duration) var(--ease-out);
+}
+.gf-lens-row svg { flex: none; }
+.gf-lens-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gf-lens-row[data-state="none"] { opacity: 0.45; }
+.gf-lens-row[data-state="path"] { opacity: 0.7; }
+.gf-lens-row:is([data-state="read"], [data-state="write"]) { background: var(--color-surface); color: var(--color-text); }
+.gf-lens-row:is([data-state="read"], [data-state="write"]) svg { color: var(--color-git-text); }
+.gf-lens-badge {
+  flex: none;
+  padding: 0.05rem 0.5rem;
+  border-radius: 999px;
+  font-family: var(--font-sans);
+  font-size: 0.6875rem;
+  font-weight: var(--weight-semibold);
+  animation: gf-lens-in var(--duration) var(--ease-out);
+}
+.gf-lens-badge[data-kind="read"] { background: var(--color-success-bg); color: var(--color-success); }
+.gf-lens-badge[data-kind="write"] { background: color-mix(in srgb, var(--color-git) 14%, var(--color-surface)); color: var(--color-git-text); }
+.gf-lens-badge[data-kind="none"] { background: var(--color-line); color: var(--color-muted); }
+
+.gf-lens-chat { margin-top: var(--space-4); padding-top: var(--space-4); border-top: var(--border-width) solid var(--color-line); animation: gf-lens-in var(--duration-slow) var(--ease-out); }
+.gf-lens-chat p { margin: 0; }
+.gf-lens-chat-label { margin-bottom: var(--space-2) !important; color: var(--color-muted); font-size: var(--text-xs); font-weight: var(--weight-semibold); letter-spacing: var(--tracking-label); text-transform: uppercase; }
+.gf-lens-ask {
+  width: fit-content;
+  max-width: 85%;
+  margin-left: auto !important;
+  padding: var(--space-2) var(--space-3);
+  border-radius: 0.9rem 0.9rem 0.25rem 0.9rem;
+  background: var(--color-sunken);
+  font-size: var(--text-sm);
+}
+.gf-lens-answer { margin-top: var(--space-3) !important; font-size: var(--text-sm); line-height: 1.5; animation: gf-lens-in var(--duration-slow) var(--ease-out) 0.35s both; }
+.gf-lens-source {
+  display: block;
+  width: fit-content;
+  margin-top: var(--space-2);
+  padding: 0.1rem 0.55rem;
+  border-radius: 999px;
+  background: var(--color-success-bg);
+  color: var(--color-success);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+}
+@keyframes gf-lens-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .gf-lens-row, .gf-lens-person { transition: none; }
+  .gf-lens-chat, .gf-lens-answer, .gf-lens-badge { animation: none; }
+}
+
+/* Home use-case cards: the link sits at the bottom, so the four line up. */
+.gf-soft .gf-cards > li { display: flex; flex-direction: column; }
+.gf-soft .gf-cards > li > .gf-story-more { margin-top: auto; padding-top: var(--space-4); }

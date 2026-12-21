@@ -40,4 +40,9 @@ export const SOLUTION_PAGES: readonly NavPage[] = [
     title: "For Teams",
     text: "A folder per team, a personal space per person, one repository.",
   },
+  {
+    href: "/product/developers",
+    title: "For Developers",
+    text: "A Git server with permissions per folder: clone, pull and push with plain git.",
+  },
 ];
