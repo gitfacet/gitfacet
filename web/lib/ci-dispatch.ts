@@ -17,7 +17,7 @@ export type DispatchInput = {
   model: DispatchModel; job: CiJob; workflowDir: string; workspaceId: string; repoId: string; ref: string; headSha: string;
   triggerEvent: "push:main" | "push:branch" | "pull_request"; triggerIdentity: string; unmergedCommits?: string[]; unmergedCommitsTruncated?: boolean;
   branchPushers?: { commit_sha: string; pusher_identity: string }[]; explicitApproval?: boolean; runner: { repoName: string; org: string; installationId: number };
-  now?: Date; usedThisMonth?: number; inFlightReserved?: number; monthlyLimit?: number;
+  now?: Date; usedThisMonth?: number; inFlightReserved?: number; monthlyLimit?: number; pr_number?: number;
 };
 export type DispatchResult = { run: CiRun; dispatched: boolean };
 const id = () => {
@@ -37,7 +37,34 @@ const safeReason = new Set(["missing_provenance", "dispatch_unauthorized", "quot
 function roleRead(model: RepoModel, identity: string, folder: string) { return resolve(model, identity, folder, "dir").role !== "none"; }
 function makeRun(input: DispatchInput, status: CiRunStatus, reason?: string): CiRun {
   const now = input.now ?? new Date();
-  return { job_id: id(), workspace_id: input.workspaceId, repo_id: input.repoId, trigger_event: input.triggerEvent, ref: input.ref, head_sha: input.headSha, job_name: input.job.id ?? "job", workflow_dir: input.workflowDir, workflow_digest: workflowDigest(input.job), ...(input.job.secrets_from ? { secrets_from: input.job.secrets_from } : {}), trigger_identity: input.triggerIdentity, branch_pushers: (input.branchPushers ?? []).map((p) => p.pusher_identity), agent_identity: input.job.as, runner_repo: input.runner.repoName, runner_org: input.runner.org, runner_installation_id: input.runner.installationId, log_scope_folders: foldersReadableBy(input.model, input.job.as), status, ...(reason ? { reason } : {}), claim_deadline: new Date(now.getTime() + 10 * 60_000), timeout_minutes: input.job.timeout_minutes, ci_minutes_reserved: status === "queued" ? input.job.timeout_minutes : 0, ci_minutes_used: 0, created_at: now };
+  return {
+    job_id: id(),
+    workspace_id: input.workspaceId,
+    repo_id: input.repoId,
+    trigger_event: input.triggerEvent,
+    ref: input.ref,
+    head_sha: input.headSha,
+    job_name: input.job.id ?? "job",
+    workflow_dir: input.workflowDir,
+    workflow_digest: workflowDigest(input.job),
+    ...(input.job.secrets_from ? { secrets_from: input.job.secrets_from } : {}),
+    trigger_identity: input.triggerIdentity,
+    branch_pushers: [...new Set((input.branchPushers ?? []).map((p) => p.pusher_identity))],
+    agent_identity: input.job.as,
+    runner_repo: input.runner.repoName,
+    runner_org: input.runner.org,
+    runner_installation_id: input.runner.installationId,
+    log_scope_folders: foldersReadableBy(input.model, input.job.as),
+    status,
+    ...(status === "skipped" ? { conclusion: "skipped" } : {}),
+    ...(reason ? { reason } : {}),
+    claim_deadline: new Date(now.getTime() + 10 * 60_000),
+    timeout_minutes: input.job.timeout_minutes,
+    ci_minutes_reserved: status === "queued" ? input.job.timeout_minutes : 0,
+    ci_minutes_used: 0,
+    ...(input.pr_number !== undefined ? { pr_number: input.pr_number } : {}),
+    created_at: now,
+  };
 }
 export function authorizeDispatch(input: DispatchInput): DispatchResult {
   const scope = foldersReadableBy(input.model, input.job.as);

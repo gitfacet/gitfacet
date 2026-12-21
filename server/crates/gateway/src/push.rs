@@ -970,9 +970,7 @@ where
         let mut inserted_provenance = Vec::<String>::new();
         if !is_main && !cmd.is_delete() {
             let range = format!("{replay_parent}..{tip}");
-            let provenance = work
-                .output(&["rev-list", "--max-count=513", &range])
-                .await?;
+            let provenance = work.output(&["rev-list", &range]).await?;
             if !provenance.status.success() {
                 return Ok(Verdict::Http(unavailable()));
             }
@@ -982,10 +980,25 @@ where
                 .filter(|sha| is_commit_id(sha))
                 .map(str::to_string)
                 .collect();
-            unmerged_commits = commits.clone();
-            if commits.len() > 512 {
-                unmerged_commits.truncate(512);
-                unmerged_commits_truncated = true;
+            let unmerged_range = format!("{}..{tip}", policy.main_head);
+            let unmerged = work
+                .output(&["rev-list", "--max-count=513", &unmerged_range])
+                .await?;
+            if unmerged.status.success() {
+                let mut list: Vec<String> = String::from_utf8_lossy(&unmerged.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|sha| is_commit_id(sha))
+                    .map(str::to_string)
+                    .collect();
+                if list.len() > 512 {
+                    list.truncate(512);
+                    unmerged_commits_truncated = true;
+                }
+                unmerged_commits = list;
+            } else {
+                unmerged_commits = commits.iter().take(512).cloned().collect();
+                unmerged_commits_truncated = commits.len() > 512;
             }
             match app
                 .gw
@@ -1016,6 +1029,13 @@ where
         // whose response was dropped just before stops here, nothing written: its task is being
         // aborted, which takes effect at this await (nothing recorded, as for any cancellation).
         if !write_starting() {
+            if !inserted_provenance.is_empty() {
+                let _ = app
+                    .gw
+                    .tenants
+                    .rollback_branch_pushers(&s.tenant, identity, &inserted_provenance, branch_user)
+                    .await;
+            }
             tracing::info!(user_id = %log_id(user), "push cancelled before the upstream write: nothing written");
             return std::future::pending().await;
         }

@@ -31,6 +31,8 @@ test("bootstrapper is valid strict workflow YAML and emits structured outputs", 
   const noSecret = ciBootstrapperWorkflow({ noSecret: true });
   assert.doesNotThrow(() => parse(noSecret));
   assert.match(noSecret, /ACTIONS_CACHE_URL: ''/);
+  assert.doesNotMatch(noSecret, /ALL_SECRETS|allowed_secrets/);
+  assert.match(workflow, /set -euo pipefail/);
   assert.doesNotMatch(readFileSync(new URL("./ci-runners.ts", import.meta.url), "utf8"), /node:child_process/);
   for (const source of [workflow, noSecret]) {
     const scripts: string[] = [];
@@ -42,6 +44,8 @@ test("bootstrapper is valid strict workflow YAML and emits structured outputs", 
       i -= 1;
       scripts.push(body.join("\n"));
     }
+    assert.ok(scripts.length >= 3, `expected at least 3 run script blocks, got ${scripts.length}`);
+    assert.ok(scripts.some((script) => script.includes("set -euo pipefail")));
     for (const script of scripts) assert.equal(spawnSync("bash", ["-n"], { input: script }).status, 0);
   }
 });
