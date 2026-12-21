@@ -291,6 +291,7 @@ jobs:
       contents: read
     env:
       TASKS: ''
+      CARGO_INCREMENTAL: "0"
       FULL_RUN: ${{ inputs.full_run || false }}
       PROFILE_RUN: ${{ inputs.profile || false }}
       CI_IMAGE_STAMP: ${{ github.run_id }}-${{ github.run_attempt }}
@@ -300,6 +301,31 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+
+      - name: Clean runner disk before CI tasks
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Initial disk usage"
+          df -h . "${RUNNER_TEMP:-/tmp}" /tmp || true
+          rm -rf "${RUNNER_TEMP:-/tmp}/public-verify-target" .ci-out tests/e2e/.work
+          rm -rf server/target/debug/incremental cli/target/debug/incremental
+
+          available_kb=$(df -Pk . | awk 'NR == 2 {print $4}')
+          case "$available_kb" in
+            ''|*[!0-9]*) available_kb=0 ;;
+          esac
+          if [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] || [ "$available_kb" -lt $((12 * 1024 * 1024)) ]; then
+            docker image prune -f >/dev/null 2>&1 || true
+            docker image rm -f gitfacet-server-public:ci gitfacet-saas:e2e >/dev/null 2>&1 || true
+            available_kb=$(df -Pk . | awk 'NR == 2 {print $4}')
+            case "$available_kb" in
+              ''|*[!0-9]*) available_kb=0 ;;
+            esac
+          fi
+          if [ "$available_kb" -lt $((8 * 1024 * 1024)) ]; then
+            rm -rf server/target cli/target
+          fi
 
       - name: Detect local runner environment
         id: runner_env
@@ -512,6 +538,9 @@ jobs:
           set -euo pipefail
           {
             echo "## CI task summary"
+            echo
+            disk_summary=$(df -h . 2>/dev/null | awk 'NR == 2 {print}')
+            echo "Disk headroom: ${disk_summary:-unavailable}"
             echo
             echo "| Task | Status | Cache | Duration |"
             echo "| --- | --- | --- | --- |"
