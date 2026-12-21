@@ -66,4 +66,29 @@ test("injectable secret handlers keep missing runners and refusals opaque", asyn
   assert.equal(plaintext.status, 400);
   const badOrigin = await handleSecretsDelete(new Request("https://web.test/api", { method: "DELETE", headers: { "content-type": "application/json" }, body: JSON.stringify({ folder: "app/prod", name: "TOKEN" }) }), { ...deps, checkOrigin: () => false });
   assert.equal(badOrigin.status, 403);
+
+  const stalePreCheck = await handleSecretsPut(new Request("https://web.test/api", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ folder: "app/prod", name: "TOKEN", key_id: "old-key", encrypted_value: "cipher" }) }), deps);
+  assert.equal(stalePreCheck.status, 409);
+
+  const staleRace = await handleSecretsPut(new Request("https://web.test/api", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ folder: "app/prod", name: "TOKEN", key_id: "key-1", encrypted_value: "cipher" }) }), {
+    ...deps,
+    runner: { ...deps.runner, put: async () => { throw new Error("stale CI public key"); } },
+  });
+  assert.equal(staleRace.status, 409);
+
+  const fullNames = Array.from({ length: 100 }, (_, i) => `KEY_${i}`);
+  const quotaExceeded = await handleSecretsPut(new Request("https://web.test/api", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ folder: "app/prod", name: "KEY_100", key_id: "key-1", encrypted_value: "cipher" }) }), {
+    ...deps,
+    authorize: async () => ({ ...context, names: fullNames }),
+  });
+  assert.equal(quotaExceeded.status, 422);
+
+  let reconciled = 0;
+  const failedCommit = await handleSecretsPut(new Request("https://web.test/api", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ folder: "app/prod", name: "NEW_KEY", key_id: "key-1", encrypted_value: "cipher" }) }), {
+    ...deps,
+    commit: async () => { throw new Error("lease lost"); },
+    reconcile: async () => { reconciled += 1; },
+  });
+  assert.equal(failedCommit.status, 503);
+  assert.equal(reconciled, 1);
 });

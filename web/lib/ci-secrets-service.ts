@@ -71,7 +71,9 @@ export async function handleSecretsPut(request: Request, deps: SecretServiceDeps
     }
     return noStore({ ok: true });
   } catch (error) {
-    if (error instanceof Error && error.name === "RunnerRepoNotFoundError") return unavailable();
+    if (error instanceof Error && error.message.includes("stale CI public key")) {
+      return noStore({ error: "stale_key", message: "The CI public key changed. Fetch it again and retry." }, { status: 409 });
+    }
     return unavailable();
   }
 }
