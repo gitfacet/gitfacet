@@ -109,7 +109,7 @@ A recognized workflow SHALL be strict YAML 1.2 with `version: 1`, a `jobs` map a
 
 ### Requirement: Cross-folder dispatch authorization
 
-Before any job (`push:main`, `push:branch` or `pull_request`) dispatches, GitFacet SHALL verify the triggering identity holds `read+` on every folder readable by `as` on `main`, including `secrets_from`. Any missing folder right skips dispatch with a safe opaque record so trigger-head code can exfiltrate neither hidden files nor restricted secrets. Secret jobs use their folder runner; other jobs use the `"nosecret"` runner.
+`trigger_identity` SHALL be the gateway-authenticated pusher of `head_sha` (or an explicit approver of exact `head_sha` on `pull_request`). Before dispatch, `trigger_identity` — plus every recorded unapproved pusher on that branch since its `main` merge-base — MUST hold `read+` on every folder readable by `as` on `main`, including `secrets_from`. `read+` on `secrets_from` defines its CI trust boundary; unauthorized triggers skip safely.
 
 #### Scenario: branch job cannot exfiltrate a hidden source
 
@@ -126,25 +126,42 @@ Before any job (`push:main`, `push:branch` or `pull_request`) dispatches, GitFac
 - **THEN** dispatch of the job with `secrets_from: app/prod` is skipped with an opaque safe record
   and no runner receives `STRIPE_LIVE_KEY`
 
+#### Scenario: shared branch with lower-privileged pusher requires explicit approval
+
+- **GIVEN** Bob (lacking `read+` on `app/envs/ci/`) pushed an unmerged commit to `feat/shared`, and
+  Alice (holding `read+` on `app/` and `app/envs/ci/`) later pushes another commit to `feat/shared`
+- **WHEN** automatic `push:branch` or `pull_request` dispatch is evaluated without explicit approval
+  of exact `head_sha`
+- **THEN** dispatch is skipped until an authorized reviewer explicitly approves that exact
+  `head_sha` or merges it to `main`
+
 #### Scenario: authorized trigger dispatches write-only secret job
 
-- **GIVEN** Alice holds `read+` on `app/` and on `app/envs/ci/` (which declares write-only
-  `STAGING_TOKEN`), and `agent-ci-app` reads only those folders
+- **GIVEN** Alice holds `read+` on `app/` and on `app/envs/ci/` (placing her inside `app/envs/ci/`'s
+  CI trust boundary for `STAGING_TOKEN`), and she is the sole unmerged pusher on the branch
 - **WHEN** Alice triggers a `pull_request` job with `secrets_from: app/envs/ci`
-- **THEN** the job dispatches with one opaque `job_id` while `STAGING_TOKEN` remains write-only and
-  unreadable locally
+- **THEN** the job dispatches with one opaque `job_id` while `STAGING_TOKEN` remains write-only via
+  API and CLI
 
 ### Requirement: Mutual OIDC job claim
 
-Dispatch SHALL send only an opaque ULID `job_id` via `workflow_dispatch`, leaving `github_run_id` unset until claimed before its deadline. The `id-token: write` bootstrapper calls `/api/internal/ci/claim` with a GitHub OIDC JWT. GitFacet validates issuer, audience, runner repository, default-branch workflow ref, unused numeric `run_id`, deadline and `queued` state, atomically recording `github_run_id` and returning a 15-minute scoped Git token, SHA, main-pinned commands and secret allowlist.
+Dispatch SHALL send only opaque `job_id` via `workflow_dispatch`, leaving `github_run_id` unset until claimed. At `/api/internal/ci/claim`, GitFacet MUST verify GitHub OIDC (`iss`, `aud`, runner repo, default-branch workflow ref, unused numeric `run_id`), deadline, `queued` state, and fresh `main` rights for `trigger_identity`, unapproved pushers and `as`. Valid claims atomically record `github_run_id` and return a 15-min token, SHA, main commands and allowlist.
 
 #### Scenario: valid claim is single-use and binds run id
 
-- **GIVEN** an unexpired queued job with unset `github_run_id` in its expected runner repository and
-  a matching native OIDC JWT carrying numeric `run_id`
+- **GIVEN** an unexpired queued job with unset `github_run_id` in its expected runner repository,
+  matching native OIDC JWT with numeric `run_id`, and valid fresh `main` rights
 - **WHEN** the bootstrapper claims it
 - **THEN** GitFacet atomically marks it running, records `github_run_id` on `ci_runs`, and returns
   the scoped token, exact SHA, commands and allowlist
+
+#### Scenario: revoked trigger or service rights abort claim
+
+- **GIVEN** a queued job whose `trigger_identity` or `as` service identity lost `read+` on a
+  required folder on `main` after dispatch
+- **WHEN** the bootstrapper calls `/api/internal/ci/claim`
+- **THEN** GitFacet refuses the claim with the closed refusal class, closes the run without issuing
+  a token, commands or secret allowlist
 
 #### Scenario: replayed, expired, or mismatched claim refused
 

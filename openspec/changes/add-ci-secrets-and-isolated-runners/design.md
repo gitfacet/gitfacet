@@ -219,8 +219,10 @@ work limit. It does not claim a GitHub soft-delete operation.
 
 A dispatch creates an opaque ULID `job_id` and a `ci_runs` row containing `repo_id`, triggering
 `ref`, exact `head_sha`, normalized `job_name`, workflow directory, `trigger_identity`,
-`agent_identity`, `runner_repo`, `log_scope_folders`, status `queued`, empty conclusion, optional
-GitHub run id, claim deadline, timestamps and workspace CI-minute accounting fields. It contains no secret names, ciphertext, values, dispatch
+`branch_pushers` (snapshotted unapproved branch pushers since `main` merge-base, empty on
+`push:main` or explicit `head_sha` approval), `agent_identity`, `runner_repo`,
+`log_scope_folders`, status `queued`, empty conclusion, optional GitHub run id, claim deadline,
+timestamps and workspace CI-minute accounting fields. It contains no secret names, ciphertext, values, dispatch
 inputs or source paths that are hidden from the caller. The workflow path and source folders are
 stored only where needed for authorization and are returned only after the caller passes live
 rights checks.
@@ -229,22 +231,43 @@ rights checks.
 trigger head, but workflow commands and `as` identity always come from `main`. The dispatch request uses GitHub `workflow_dispatch` and contains exactly `{job_id}`. GitHub titles, paths, branch code, tokens and secret names
 are excluded from inputs.
 
-Before dispatching any job (`push:main`, `push:branch` or `pull_request`), compute **every** folder
-readable by `as` from the current `main` ACL — **including** the job's declared `secrets_from`
-folder (if any). Use `readers` and `readers_subset` with the same identity universe as push
-validation. The triggering identity (the pusher on `push:main` or `push:branch`, or the PR author /
-merging identity on `pull_request`) MUST hold effective `read+` on every resulting folder.
+### Trigger identity and dispatch authorization
 
-This enforces a single unified anti-exfiltration boundary across both code and secrets:
-- Because `secrets.ci` are write-only, granting a team (e.g. `@devs`) `read` on a CI-secret folder
-  (`app/envs/ci/`) authorizes them to trigger CI jobs that consume those secrets without ever
-  allowing local plaintext reads.
-- Conversely, a writer on `app/` who has no `read+` right on a restricted secret folder
-  (`app/prod/`) cannot trigger a job with `secrets_from: app/prod` on a branch, pull request or
-  direct push — eliminating secret exfiltration through modified repository scripts (such as
-  `./scripts/deploy.sh`) run inside the checkout.
+`trigger_identity` is defined unambiguously from gateway-authenticated actions (never from
+unauthenticated Git `Author:` or `Committer:` commit headers):
 
-If any comparison fails, mark the run skipped or refused with a fixed safe reason and omit the
+- **`push:main` and `push:branch`**: the authenticated gateway identity that performed the push
+  advancing the ref to `head_sha`.
+- **`pull_request`**: the authenticated gateway identity that pushed the current `head_sha`, or an
+  authenticated reviewer who explicitly approved/re-triggered that exact `head_sha` (any later push
+  produces a new `head_sha` with its own pusher identity).
+
+To prevent shared-branch privilege escalation (where a lower-privileged collaborator pushes commit
+C1 to a branch and a higher-privileged user pushes C2 without reviewing C1), the gateway records
+authenticated pushers per `(repo_id, ref, head_sha)` on non-default branches. Before dispatching
+any job (`push:main`, `push:branch` or `pull_request`), compute **every** folder readable by `as`
+from the current `main` ACL — **including** the job's declared `secrets_from` folder (if any). Use
+`readers` and `readers_subset` with the same identity universe as push validation:
+
+1. `trigger_identity` MUST hold effective `read+` on every resulting folder on current `main`.
+2. For automatic `push:branch` or `pull_request` dispatch (i.e. without an explicit approval bound
+   to exact `head_sha`), **every** recorded authenticated pusher of unmerged commits on that branch
+   since its `main` merge-base MUST ALSO hold effective `read+` on every resulting folder.
+
+Explicit trust boundary:
+- Because CI executes commands from `main` inside the trigger head checkout (e.g. `./scripts/deploy.sh`
+  or test suites), any user who holds **both** `write` on executed source code **and** `read+` on
+  `secrets_from` is explicitly inside the CI execution trust boundary of `secrets_from`: they
+  cannot read those values via GitFacet API/CLI (write-only), but code they run in that CI job
+  receives those secrets at runtime.
+- A writer who lacks `read+` on a secret folder (such as `app/prod/`) cannot trigger a job with
+  `secrets_from: app/prod` on any branch, pull request, or direct push, and cannot piggyback on a
+  collaborator's shared branch push.
+- Secrets that must never execute against unmerged branch code (such as production deployment keys)
+  MUST be placed in a closed folder whose workflows declare only `on: push:main` and whose `grants`
+  include only release administrators and the deploy service identity.
+
+If any rights check fails, mark the run skipped or refused with a fixed safe reason and omit the
 folder name.
 
 A job with `secrets_from` dispatches to that folder's derived repository. A job without it uses the
@@ -269,43 +292,49 @@ requires:
 - a `workflow_ref` that points to the pinned bootstrapper on the default branch
 - a valid, non-empty numeric `run_id` claim not already recorded for another run on the same runner repository
 - a job row in `queued` state with `github_run_id IS NULL` and an unexpired claim deadline
+- a fresh `main` policy re-check confirming that the workflow job still exists, `as` still holds
+  `read+` on `secrets_from` (when set), and `trigger_identity` (plus all recorded unapproved branch
+  pushers on automatic branch/PR runs) still holds `read+` on every folder readable by `as`
 
 The state transition `queued -> running` is atomic and single-use, and records
 `ci_runs.github_run_id = jwt.run_id` in the same database statement (enforced by a unique index on
 `(runner_repo, github_run_id)` where `github_run_id IS NOT NULL`). Subsequent callback verification
-and on-demand log fetches bind strictly to this recorded `github_run_id`. A second claim, an
-expired job, a reused `run_id`, a different repository, wrong workflow reference, wrong audience or
-non-GitHub issuer returns the same closed refusal class without a token or command data.
+and on-demand log fetches bind strictly to this recorded `github_run_id`. If the fresh `main`
+rights re-check fails (for example due to a revocation between dispatch and claim), GitFacet marks
+the run closed (`refused` / `cancelled`) and refuses the claim. A second claim, an expired job, a
+reused `run_id`, a different repository, wrong workflow reference, wrong audience, non-GitHub
+issuer, or failed rights re-check returns the same closed refusal class without a token, command
+data, or secret allowlist.
 
 On success, the claim returns a single-use token valid for 15 minutes. The token acts as the
-`as` service identity, is limited to the exact `head_sha`, and projects the facet `as` can read
-(every folder in that facet — including `secrets_from` — was already verified readable by the
-triggering identity at dispatch time, and is re-checked against fresh `main` at claim time so a
-revocation between dispatch and claim aborts execution). The bootstrapper clones through the
-GitFacet gateway, never directly from upstream GitHub. It receives normalized command bytes from
-the verified `main` workflow and the exact `secrets.ci` name allowlist from the same snapshot. The
-bootstrapper unsets non-allowlisted variables, runs within the bounded timeout and reports status
-and conclusion with a job-scoped callback token. The callback cannot claim another job or read logs.
+`as` service identity, is limited to the exact `head_sha`, and projects the facet `as` can read.
+The bootstrapper clones through the GitFacet gateway, never directly from upstream GitHub. It
+receives normalized command bytes from the verified `main` workflow and the exact `secrets.ci` name
+allowlist from the same snapshot. The bootstrapper unsets non-allowlisted variables, runs within
+the bounded timeout and reports status and conclusion with a job-scoped callback token. The
+callback cannot claim another job or read logs.
 
 ### Cross-folder and secret anti-exfiltration
 
 The check is deliberately based on **every** folder readable by the service identity (including
-`secrets_from`), not only on folders named in `paths`. Even when workflow commands come from `main`,
-those commands execute inside the trigger head checkout (for example running a script under `app/`).
-Requiring the triggering identity to hold `read+` on every folder readable by `as` — including
-`secrets_from` — ensures an unauthorized writer can exfiltrate neither hidden source files nor
-restricted secret values on a branch, pull request or push. If the service can read any folder
-hidden from the trigger, dispatch is skipped before the runner receives any code or secrets. The
-record contains only a fixed redacted reason.
+`secrets_from`), not only on folders named in `paths`, and covers every unapproved pusher on a
+shared branch. Requiring `read+` on every folder readable by `as` guarantees that a user cannot
+exfiltrate hidden source folders or secrets from any folder outside their granted `read+` boundary.
+If the service can read any folder hidden from the trigger or an unapproved branch pusher, dispatch
+is skipped before the runner receives any code or secrets. The record contains only a fixed
+redacted reason.
 
 ## Storage, logs and quotas
 
-Postgres has one execution table for CI runs. Its columns are the opaque job id, repository and ref
-identifiers, exact head SHA, normalized job name, workflow directory, `trigger_identity`, service
-identity, `runner_repo`, log-scope folder identifiers, lifecycle status, conclusion, recorded GitHub
-run id (nullable until claimed, unique per `runner_repo`), claim deadline, created, started and
-finished timestamps, and workspace CI-minute usage. Secret names and values are structurally absent. A
-migration must reject accidental secret columns in review and tests must inspect serialized rows.
+Postgres stores only non-secret CI execution metadata across two minimal tables: `ci_runs` and
+`ci_branch_pushers` (recording authenticated gateway pushers per `(repo_id, ref, head_sha)` on
+non-default branches for shared-branch dispatch provenance). `ci_runs` columns are the opaque job
+id, repository and ref identifiers, exact head SHA, normalized job name, workflow directory,
+`trigger_identity`, `branch_pushers`, service identity, `runner_repo`, log-scope folder
+identifiers, lifecycle status, conclusion, recorded GitHub run id (nullable until claimed, unique
+per `runner_repo`), claim deadline, created, started and finished timestamps, and workspace
+CI-minute usage. Secret names and values are structurally absent. A migration must reject
+accidental secret columns in review and tests must inspect serialized rows.
 
 `GET /api/.../ci/runs?sha=...` enforces live per-caller authorization against the fresh `main` ACL
 (SEC-29 / P-14) before serializing any row. A run is included in the response only when the caller

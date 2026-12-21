@@ -2,11 +2,12 @@
 
 ## Why
 
-GitFacet needs folder-scoped deployment jobs without storing secret plaintext or trusting code from
-a branch or pull request. A shared runner repository, a readable local-secret field, or workflow
-configuration read from the triggering ref would let an ordinary writer cross a closed-folder
-boundary. GitHub Environments also impose a private-repository paywall and do not provide the
-per-folder cache isolation required by Foundation 4.
+GitFacet needs folder-scoped CI and deployment jobs without storing secret plaintext, without
+trusting workflow definitions from a branch or pull request, and without exposing hidden folders or
+unauthorized secret folders to branch code. A shared runner repository, a readable local-secret
+field, or workflow configuration read from the triggering ref would let an ordinary writer cross a
+closed-folder boundary. GitHub Environments also impose a private-repository paywall and do not
+provide the per-folder cache isolation required by Foundation 4.
 
 ## What changes
 
