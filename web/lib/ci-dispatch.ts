@@ -49,7 +49,7 @@ function makeRun(input: DispatchInput, status: CiRunStatus, reason?: string): Ci
     workflow_digest: workflowDigest(input.job),
     ...(input.job.secrets_from ? { secrets_from: input.job.secrets_from } : {}),
     trigger_identity: input.triggerIdentity,
-    branch_pushers: [...new Set((input.branchPushers ?? []).map((p) => p.pusher_identity))],
+    branch_pushers: input.explicitApproval || input.triggerEvent === "push:main" ? [] : [...new Set((input.branchPushers ?? []).map((p) => p.pusher_identity))],
     agent_identity: input.job.as,
     runner_repo: input.runner.repoName,
     runner_org: input.runner.org,

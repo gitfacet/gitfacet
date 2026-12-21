@@ -232,7 +232,7 @@ export function pullService(store: Store, actor: Actor, defaultBranch: string, c
       case "review":
         {
           const feedback = await store.feedback(p, actor.sub, { ...cmd, body: cmd.body ?? "" });
-          if (dispatchCi && cmd.opinion === "approve") await dispatchCi({ prNumber: p.number, headSha: p.evidence.head, triggerIdentity: actor.sub, explicitApproval: true, changedPaths: (await store.patch(p)).map((file) => file.path), sourceBranch: p.source, unmergedCommits: [p.evidence.head] });
+          if (dispatchCi && cmd.opinion === "approve") await dispatchCi({ prNumber: p.number, headSha: p.evidence.head, triggerIdentity: actor.sub, explicitApproval: true, changedPaths: (await store.patch(p)).map((file) => file.path), sourceBranch: p.source, unmergedCommits: [] });
           return feedback;
         }
       case "close":

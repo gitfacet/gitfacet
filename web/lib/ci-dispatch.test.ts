@@ -219,6 +219,7 @@ test("shared-branch lower-privileged pusher, missing provenance and truncated pr
   });
   assert.equal(approved.dispatched, true);
   assert.equal(approved.run.status, "queued");
+  assert.deepEqual(approved.run.branch_pushers, []);
   assert.equal(approved.run.pr_number, 7);
   assert.equal(approved.run.ci_minutes_reserved, 10);
   assert.match(approved.run.job_id, /^[0-9A-HJKMNP-TV-Z]{26}$/);
