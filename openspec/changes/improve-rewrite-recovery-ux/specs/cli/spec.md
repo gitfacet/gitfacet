@@ -19,6 +19,11 @@ compatible no-op alias.
 - **WHEN** the user runs `gfct sync --current --json`
 - **THEN** only `feat/a` is synchronized and the output keeps the Foundation 1 single-branch JSON object (`version`, `status`, `exit`, `transition`, `old_remote`, `new_remote`, `replayed`, `quarantine_ref`, `action`, `purge`)
 
+#### Scenario: shallow clone gives targeted unsupported guidance
+- **GIVEN** the repository is a shallow clone (`--depth=1`)
+- **WHEN** the user runs `gfct sync`
+- **THEN** it exits 2 (`unsupported`) and human guidance suggests `git fetch --unshallow && gfct sync` (or `git pull --rebase --depth=1` when history was not rewritten)
+
 #### Scenario: all flag remains a compatible alias
 - **WHEN** the user runs `gfct sync --all --json`
 - **THEN** it behaves identically to `gfct sync --json`
@@ -118,6 +123,11 @@ without clobbering custom `core.hooksPath` or unowned hooks. `gfct clone` SHALL 
 - **GIVEN** a repository defines a custom `core.hooksPath` or has a non-gfct `.git/hooks/pre-rebase`
 - **WHEN** the user runs `gfct setup` without `--force`
 - **THEN** `gfct setup` leaves existing hooks untouched and prints the one-line `gfct internal pre-rebase-guard "$@"` snippet to integrate manually; otherwise it writes `# managed-by: gfct pre-rebase-guard` with Unix mode `0755`
+
+#### Scenario: installed hook works outside PATH and degrades safely if removed
+- **GIVEN** a user runs `gfct setup` and later triggers `git pull --rebase` from an IDE or GUI whose `PATH` does not contain `gfct`
+- **WHEN** Git executes `.git/hooks/pre-rebase`
+- **THEN** the hook invokes the embedded shell-quoted absolute `gfct` binary path (falling back to `command -v gfct` and exiting 0 if neither executable exists so an uninstalled binary never breaks ordinary rebases)
 
 #### Scenario: clone installs the guard automatically
 - **WHEN** the user runs `gfct clone <url> [directory] [-- <git-clone-args>...]`

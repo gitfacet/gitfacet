@@ -1,50 +1,28 @@
 # Spec Delta
 
-## MODIFIED Requirements
-
-### Requirement: Fast-forward only
-When a push does not start from the caller's current default-branch view tip at X, attempts a force
-update, or fails upstream because the head moved, the gateway MUST refuse at once with Git's
-"fetch first" status and `remote: git-acl: denied: refs/heads/<default_branch>: fast-forward: run gfct sync and push again`,
-without modifying upstream. Reconciled with `add-main-governed-branches`, the same uniform text
-applies to every targeted `<branch>` without revealing the refusal cause.
-
-#### Scenario: author's view behind before the upload
-- **GIVEN** u02's clone is behind its view because u01 wrote in `f-000/`, which u02 reads
-- **WHEN** u02 pushes
-- **THEN** git prints `! [rejected] main -> main (fetch first)` with its usual advice, before sending the pack
-
-#### Scenario: author's view moved while the push was queued
-- **GIVEN** u02's push waits behind u01's push on `f-000/`, which u02 reads
-- **WHEN** u01's push is accepted
-- **THEN** u02's `git push` fails with `! [remote rejected] main -> main (fetch first)` and `remote: git-acl: denied: refs/heads/main: fast-forward: run gfct sync and push again`, and nothing of it is written
-
-#### Scenario: refusal answered after the update of the copy
-- **GIVEN** GitHub refused bob's write because `main` moved to X'
-- **WHEN** bob's `git push` returns the refusal
-- **THEN** the served head is already X', and bob's immediate new push is checked at X'
-
-#### Scenario: invisible commit arrived in the meantime (04)
-- **GIVEN** carole pushed a change of `rh/direction/grille-salaires.md` after bob's last sync
-- **WHEN** bob pushes a commit on `dev/`
-- **THEN** the push is accepted, since the head of bob's view has not changed, and carole's commit is the parent of bob's commit in the upstream repository
-
 ## ADDED Requirements
 
 ### Requirement: Uniform sync refusal and warning wording
-Fixed refusal and warning text SHALL direct stale or rewritten checkouts to `gfct sync` without a
-write-lock DAG walk or P-14 cause leak. `Code::Merge` MUST stay `redo your work with git pull --rebase`
-because `gfct sync` quarantines local merge commits rather than replaying them.
+Fixed refusal and warning text SHALL direct stale or rewritten full-clone checkouts to `gfct sync`
+(noting shallow clones separately) without altering any branch, fast-forward or lease predicate in
+`Fast-forward only` or `add-main-governed-branches`, without a write-lock DAG walk, and without
+P-14 cause leakage. `Code::Merge` MUST stay `redo your work with git pull --rebase` because
+`gfct sync` quarantines local merge commits rather than replaying them.
 
 #### Scenario: ordinary stale update and rewrite refusal are indistinguishable
-- **GIVEN** one caller pushes from a normally stale tip and another pushes from a pre-revocation rewritten tip
+- **GIVEN** one caller pushes from a normally stale tip and another pushes from a pre-revocation rewritten tip (on the default branch or any non-default branch under `add-main-governed-branches`)
 - **WHEN** both pushes are refused with `Code::FastForward`
-- **THEN** both receive the exact fixed explanation `run gfct sync and push again` without any per-cause DAG walk or raw `git pull --rebase` suggestion
+- **THEN** both receive the exact fixed explanation `run gfct sync and push again (shallow clone: git pull --rebase)` without any write-lock DAG walk or cause distinction
+
+#### Scenario: shallow clone retains a valid recovery hint
+- **GIVEN** a caller pushing from a stale `--depth=1` shallow clone receives `Code::FastForward`
+- **WHEN** the caller reads the refusal line
+- **THEN** the fixed string names `shallow clone: git pull --rebase` so shallow-clone users are not sent exclusively to a command that rejects shallow repositories
 
 #### Scenario: concurrent head movement uses the uniform sync hint
 - **GIVEN** a conditional write observes that `main` moved during the push
 - **WHEN** the gateway emits `MAIN_MOVED`
-- **THEN** it uses the exact fixed explanation `main changed during the push: run gfct sync and push again`
+- **THEN** it uses the exact fixed explanation `main changed during the push: run gfct sync and push again (shallow clone: git pull --rebase)`
 
 #### Scenario: changed view warning directs to gfct sync
 - **GIVEN** a push is accepted upstream, but a permissions change makes the caller's filtered view of the written commit differ from the pushed tip

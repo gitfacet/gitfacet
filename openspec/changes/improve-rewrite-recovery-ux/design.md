@@ -100,12 +100,15 @@ from `old` and `old` is not an ancestor of `target`. On block it prints three ex
 rebases exit 0.
 
 `gfct setup [--force]` installs `<common>/hooks/pre-rebase` (marker
-`# managed-by: gfct pre-rebase-guard`, Unix mode `0755`, invoking
-`gfct internal pre-rebase-guard "$@"`). If `core.hooksPath` is configured to a custom directory, or
-if an unowned `pre-rebase` hook already exists without `--force`, `gfct setup` does not overwrite
-it and instead prints the exact one-line manual snippet to add. It never modifies Husky, pre-commit
-or other user hooks. `gfct clone <url> [directory] [-- <git-clone-args>...]` runs `git clone` and
-then runs `gfct setup` in the new checkout.
+`# managed-by: gfct pre-rebase-guard`, Unix mode `0755`). To avoid breaking IDEs, GUIs or cron
+environments where `gfct` is not on `PATH`, the hook embeds the shell-quoted absolute path of the
+running `gfct` binary (just like the credential helper), falls back to `command -v gfct` if the
+binary moved, and exits `0` if neither is executable so a missing binary never aborts ordinary Git
+rebases. If `core.hooksPath` is configured to a custom directory, or if an unowned `pre-rebase`
+hook already exists without `--force`, `gfct setup` does not overwrite it and instead prints the
+exact one-line manual snippet to add. It never modifies Husky, pre-commit or other user hooks.
+`gfct clone <url> [directory] [-- <git-clone-args>...]` runs `git clone` and then runs `gfct setup`
+in the new checkout.
 
 `gfct status [--remote] [--json]` is local-first and network-free by default. It reports active
 operation markers, dirty working-tree counts, guard status (`installed`, `missing` or
@@ -139,17 +142,19 @@ cooperative and best effort.
 
 ## Gateway wording and P-14
 
-The `controle-push` delta changes only fixed explanation constants without adding a write-lock
-DAG-cause walk or weakening P-14 opacity:
-- `Code::FastForward`: `run gfct sync and push again`
-- `MAIN_MOVED`: `main changed during the push: run gfct sync and push again`
+The `controle-push` delta adds `Uniform sync refusal and warning wording` without replacing
+`Fast-forward only` clauses from canonical specs or `add-main-governed-branches`, changing only
+fixed explanation constants without a write-lock DAG-cause walk or P-14 weakness:
+- `Code::FastForward`: `run gfct sync and push again (shallow clone: git pull --rebase)`
+- `MAIN_MOVED`: `main changed during the push: run gfct sync and push again (shallow clone: git pull --rebase)`
 - `VIEW_DIFFERS`: `git-acl: warning: push accepted, but your view of the written commit differs from the commit you pushed (for example after a permissions change): run gfct sync before your next push`
 
 `Code::Merge` intentionally stays `redo your work with git pull --rebase`: `gfct sync` quarantines
 local merge commits (`unsupported_local_history`), whereas `git pull --rebase` linearizes them when
 upstream was not rewritten and is safely intercepted by `pre-rebase-guard` if upstream was
-rewritten. Removing `(or git pull --rebase)` from `Code::FastForward` and `MAIN_MOVED` avoids
-sending rewritten checkouts into a rebase that `pre-rebase-guard` intentionally blocks.
+rewritten. Naming `(shallow clone: git pull --rebase)` keeps shallow-clone recovery usable (since
+`gfct sync` exits 2 `unsupported` on shallow clones and prints shallow-specific guidance) while
+never recommending raw `git pull --rebase` for full clones.
 
 ## Verification plan
 

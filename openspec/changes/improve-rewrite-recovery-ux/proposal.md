@@ -31,10 +31,7 @@ expiration) and updated `controle-push` wording into canonical specs without req
 - Scope `--purge-local` reflog expiration to synchronized refs and `HEAD` (never `--all` or
   `refs/stash`) while keeping the exclusive-clone (no additional worktrees) and quarantine safety
   guards.
-- Use fixed, caller-independent push refusal and warning text (`run gfct sync and push again` /
-  `run gfct sync before your next push`) that preserves P-14 and never points rewritten checkouts
-  back at a blocked `git pull --rebase`. Leave `Code::Merge` unchanged because `gfct sync`
-  quarantines local merge commits.
+- Use fixed, caller-independent push refusal and warning text (`run gfct sync and push again (shallow clone: git pull --rebase)` / `run gfct sync before your next push`) that preserves P-14, keeps shallow-clone recovery usable and never points full-clone rewritten checkouts back at a blocked `git pull --rebase`. Leave `Code::Merge` unchanged because `gfct sync` quarantines local merge commits.
 
 ## Capabilities
 
