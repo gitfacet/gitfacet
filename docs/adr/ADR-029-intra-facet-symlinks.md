@@ -25,8 +25,8 @@ following invariants before import and on every later ACL or path change:
   `.gitfacet/ci.yaml`, or `.github/workflows/**`
 - the target and every link in a chain are regular files or approved relative links, with bounded
   depth and cycle detection
-- the target's readers are at least as narrow as the link's readers, and ACL narrowing or a move
-  invalidates the link atomically rather than exposing a newly hidden target
+- the target's readers are at least as wide as the link's readers (`readers(link) ⊆ readers(target)`),
+  and ACL narrowing or a move invalidates the link atomically rather than exposing a newly hidden target
 - gateway import, `facet-engine` projection, replay, and read APIs use the same resolved target
   contract and preserve the original link mode on write-back
 
