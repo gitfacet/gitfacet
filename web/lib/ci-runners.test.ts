@@ -4,7 +4,8 @@ import { deriveNoSecretRunnerRepo, deriveSecretRunnerRepo, ciBootstrapperWorkflo
 import { parseCiRunnerConfig } from "./github-ci-config.ts";
 import { parse } from "yaml";
 import { generateKeyPairSync } from "node:crypto";
-import { createCiRunnerTokenProvider, isCiRunnerRepoName } from "./ci-runners.ts";
+import { createCiRunnerTokenProvider, isCiRunnerRepoName, RunnerRepoNotFoundError } from "./ci-runners.ts";
+import { StorageValidationError } from "./github-storage.ts";
 
 test("runner derivation matches the ACL byte encoding", () => {
   assert.equal(deriveSecretRunnerRepo("w", "r", "app/prod"), "ci-7e2b51637fdb0e6ce30f91d3");
@@ -49,4 +50,31 @@ test("CI token provider scopes ci runner names and permissions", async () => {
   await provider.repoAdminToken?.(target);
   assert.deepEqual(bodies[1], { repositories: [target.storageRepoName], permissions: { administration: "write", metadata: "read" } });
   await assert.rejects(() => provider.repoReadToken({ ...target, storageRepoName: "bad" }));
+});
+
+test("CI token 422 distinguishes missing runner repository from permission errors", async () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const target = { installationId: 7, storageRepoName: "ci-0123456789abcdef01234567" };
+
+  const missingProvider = createCiRunnerTokenProvider({
+    appId: "ci-app",
+    privateKey: () => privateKey,
+    fetch: async () =>
+      new Response(JSON.stringify({ message: "There is at least one repository that does not exist" }), {
+        status: 422,
+        headers: { "content-type": "application/json" },
+      }),
+  });
+  await assert.rejects(() => missingProvider.repoReadToken(target), RunnerRepoNotFoundError);
+
+  const permProvider = createCiRunnerTokenProvider({
+    appId: "ci-app",
+    privateKey: () => privateKey,
+    fetch: async () =>
+      new Response(JSON.stringify({ message: "The permissions requested are not granted to this installation." }), {
+        status: 422,
+        headers: { "content-type": "application/json" },
+      }),
+  });
+  await assert.rejects(() => permProvider.repoReadToken(target), StorageValidationError);
 });

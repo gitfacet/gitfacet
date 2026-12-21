@@ -309,11 +309,30 @@ export function createStorageTokenProvider(
       if (rate)
         throw new StorageRateLimitError(retryDelayMs(response, now) / 1000);
       if (response.status === 401) throw new StorageAppRejectedError();
-      if (response.status === 404)
-        throw input.missingRepoError?.() ?? new StorageForbiddenError();
+      if (response.status === 404) {
+        if (
+          input.missingRepoError &&
+          body.repositories?.length &&
+          /repository|repositories/i.test(text)
+        ) {
+          throw input.missingRepoError();
+        }
+        throw new StorageForbiddenError();
+      }
       if (response.status === 403)
         throw new StorageForbiddenError();
-      if (response.status === 422) throw input.missingRepoError?.() ?? new StorageValidationError();
+      if (response.status === 422) {
+        if (
+          input.missingRepoError &&
+          body.repositories?.length &&
+          /repository.*(does not exist|not found)|at least one repository.*not|repositories.*not/i.test(
+            text,
+          )
+        ) {
+          throw input.missingRepoError();
+        }
+        throw new StorageValidationError();
+      }
       if (response.status >= 500)
         throw statusError(
           new Error("storage token service unavailable"),
