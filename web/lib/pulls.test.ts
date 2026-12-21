@@ -270,7 +270,9 @@ test("the default protected path preset normalizes case and Unicode safely", () 
   assert.equal(matchesProtectedPath("apps/é/CLAUDE.md"), true);
   assert.equal(matchesProtectedPath("docs/notes.md"), false);
   assert.equal(matchesProtectedPath("docs/../secrets.txt"), true);
-  assert.equal(matchesProtectedPath("bad\0path"), false);
+  assert.equal(matchesProtectedPath("bad\0path"), true);
+  assert.equal(matchesProtectedPath(".github/" + "a/".repeat(2100) + "ci.yml"), true);
+  assert.equal(matchesProtectedPath(""), true);
   assert.ok(DEFAULT_PROTECTED_PATH_PATTERNS.includes(".github/**"));
 });
 
@@ -302,15 +304,20 @@ test("enabled protected-path merges enforce opaque approval and green-CI gates b
     return { service, claims: () => claims };
   };
   const merge = { action: "merge", revision: pull.revision, strategy: "merge", operation: randomUUID() } as const;
-  const run = { state: "completed", conclusion: "success" };
+  const run = { state: "completed", conclusion: "success", inputs: evidence };
+  const olderHeadEvidence = { ...evidence, head: oid(9) };
+  const missingPathEvidence = { ...evidence, images: { [oid(0)]: ["docs/other.md"] } };
   for (const [name, feedback, runs, code] of [
     ["self approval", [{ author: "alice", opinion: "approve", revision: pull.revision }], [run], "protected_path_approval_required"],
     ["outdated approval", [{ author: "bob", opinion: "approve", revision: randomUUID() }], [run], "protected_path_approval_required"],
     ["missing CI", [{ author: "bob", opinion: "approve", revision: pull.revision }], [], "protected_path_ci_required"],
-    ["pending CI", [{ author: "bob", opinion: "approve", revision: pull.revision }], [{ state: "running" }], "protected_path_ci_required"],
-    ["failed CI", [{ author: "bob", opinion: "approve", revision: pull.revision }], [{ state: "completed", conclusion: "failure" }], "protected_path_ci_required"],
-    ["null CI conclusion", [{ author: "bob", opinion: "approve", revision: pull.revision }], [{ state: "completed", conclusion: "success" }, { state: "completed", conclusion: null }], "protected_path_ci_required"],
-    ["skipped only", [{ author: "bob", opinion: "approve", revision: pull.revision }], [{ state: "completed", conclusion: "skipped" }], "protected_path_ci_required"],
+    ["pending CI", [{ author: "bob", opinion: "approve", revision: pull.revision }], [{ state: "running", inputs: evidence }], "protected_path_ci_required"],
+    ["failed CI", [{ author: "bob", opinion: "approve", revision: pull.revision }], [{ state: "completed", conclusion: "failure", inputs: evidence }], "protected_path_ci_required"],
+    ["null CI conclusion", [{ author: "bob", opinion: "approve", revision: pull.revision }], [run, { state: "completed", conclusion: null, inputs: evidence }], "protected_path_ci_required"],
+    ["skipped only", [{ author: "bob", opinion: "approve", revision: pull.revision }], [{ state: "completed", conclusion: "skipped", inputs: evidence }], "protected_path_ci_required"],
+    ["unattested legacy CI inputs", [{ author: "bob", opinion: "approve", revision: pull.revision }], [{ state: "completed", conclusion: "success", inputs: { job_id: "job-1", head_sha: evidence.head } }], "protected_path_ci_required"],
+    ["CI for older head", [{ author: "bob", opinion: "approve", revision: pull.revision }], [{ state: "completed", conclusion: "success", inputs: olderHeadEvidence }], "protected_path_ci_required"],
+    ["CI missing PR path", [{ author: "bob", opinion: "approve", revision: pull.revision }], [{ state: "completed", conclusion: "success", inputs: missingPathEvidence }], "protected_path_ci_required"],
     ["another reviewer requests changes", [{ author: "bob", opinion: "approve", revision: pull.revision }, { author: "carol", opinion: "request_changes", revision: pull.revision }], [run], "protected_path_approval_required"],
   ] as const) {
     await t.test(name, async () => {
@@ -319,20 +326,27 @@ test("enabled protected-path merges enforce opaque approval and green-CI gates b
       assert.equal(fixture.claims(), 0);
     });
   }
+  const oversized = makeService([], [], ".github/" + "a/".repeat(2100) + "ci.yml");
+  await assert.rejects(oversized.service(1, merge), { status: 409, message: "protected_path_approval_required" });
+  assert.equal(oversized.claims(), 0);
+
   const succeeds = makeService(
     [
       { author: "bob", opinion: "request_changes", revision: pull.revision },
       { author: "bob", opinion: "approve", revision: pull.revision },
       { author: "bob", opinion: "comment", revision: pull.revision },
     ],
-    [{ state: "completed", conclusion: "success" }, { state: "completed", conclusion: "skipped" }],
+    [
+      { state: "completed", conclusion: "success", inputs: evidence },
+      { state: "completed", conclusion: "skipped", inputs: evidence },
+    ],
   );
   assert.deepEqual(await succeeds.service(1, merge), { state: "merged" });
   assert.equal(succeeds.claims(), 1);
 
   const hiddenFailed = makeService(
     [{ author: "bob", opinion: "approve", revision: pull.revision }],
-    [{ state: "completed", conclusion: "failure", name: "hidden-private-check" }],
+    [{ state: "completed", conclusion: "failure", name: "hidden-private-check", inputs: evidence }],
   );
   await assert.rejects(hiddenFailed.service(1, merge), { status: 409, message: "protected_path_ci_required" });
   assert.equal(hiddenFailed.claims(), 0);

@@ -240,13 +240,26 @@ function protectedPathMatches(pattern: string, path: string) {
 
 export function matchesProtectedPath(path: string, patterns: readonly string[] = DEFAULT_PROTECTED_PATH_PATTERNS) {
   const normalizedPath = normalizeProtectedPath(path);
-  if (!normalizedPath || normalizedPath.length > MAX_PROTECTED_PATH_PATTERN_LENGTH * 4) return false;
+  // Any unclassifiable path (NUL, empty, oversized) fails closed as protected.
+  if (!normalizedPath || normalizedPath.length > MAX_PROTECTED_PATH_PATTERN_LENGTH * 4) return true;
   // An unnormalized traversal path is unsafe to classify as unprotected.
   if (normalizedPath.split("/").some((segment) => segment === "..")) return true;
   return patterns.slice(0, MAX_PROTECTED_PATH_PATTERNS).some((pattern) => {
     const normalizedPattern = normalizeProtectedPath(pattern);
     return normalizedPattern !== null && normalizedPattern.length <= MAX_PROTECTED_PATH_PATTERN_LENGTH && protectedPathMatches(normalizedPattern, normalizedPath);
   });
+}
+
+function runAttestsEvidence(runInputs: unknown, current: Evidence) {
+  const parsedInputs = storedEvidenceSchema.safeParse(runInputs);
+  if (!parsedInputs.success || !Object.keys(parsedInputs.data.images).length) return false;
+  const inputs = parsedInputs.data;
+  if (inputs.base !== current.base || inputs.head !== current.head || inputs.target !== current.target) return false;
+  for (const [at, paths] of Object.entries(current.images)) {
+    const attested = new Set(inputs.images[at]);
+    if (!paths.every((path) => attested.has(path))) return false;
+  }
+  return true;
 }
 
 async function enforceMergeProtection(store: Store, p: Pull, resolver: MergeProtectionResolver | undefined) {
@@ -271,8 +284,21 @@ async function enforceMergeProtection(store: Store, p: Pull, resolver: MergeProt
     if (!hasThirdPartyApproval || hasActiveChanges) throw new PullError(409, "protected_path_approval_required");
   }
   if (policy.requireGreenCi) {
+    const parsedEvidence = storedEvidenceSchema.safeParse(p.evidence);
+    if (!parsedEvidence.success || !Object.keys(parsedEvidence.data.images).length) {
+      throw new PullError(409, "protected_path_ci_required");
+    }
+    const current = parsedEvidence.data;
     const runs = await store.runs(p);
-    const green = runs.length > 0 && runs.every((run) => run.state === "completed" && (run.conclusion === "success" || run.conclusion === "skipped")) && runs.some((run) => run.conclusion === "success");
+    const green =
+      runs.length > 0 &&
+      runs.every(
+        (run) =>
+          run.state === "completed" &&
+          (run.conclusion === "success" || run.conclusion === "skipped") &&
+          runAttestsEvidence(run.inputs, current),
+      ) &&
+      runs.some((run) => run.conclusion === "success");
     if (!green) throw new PullError(409, "protected_path_ci_required");
   }
 }
