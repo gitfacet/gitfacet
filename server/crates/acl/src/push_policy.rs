@@ -734,7 +734,7 @@ fn check_push_mode(
             };
             let wf_variant = workflow_authority && is_workflow_variant(p);
             let collides = touches_hidden_now(p)
-                || file_tree_collision(p)
+                || (is_github_workflow_path(p) && file_tree_collision(p))
                 || prefixes(p)
                     .filter(|q| {
                         !(variant && *q == p) && !(wf_variant && (*q == p || *q == parent_dir(p)))
@@ -3067,6 +3067,24 @@ mod tests {
             &f,
             "bob",
             vec![commit(vec![add_text(".github/README.md", "readme",)])]
+        )
+        .is_empty());
+
+        // Non-workflow file-to-directory swaps remain allowed (deletions precede conflicts in replay).
+        let mut swap_paths = f.paths.clone();
+        swap_paths.push("dev/item".into());
+        let swap_fx = Fx {
+            rights: f.rights.clone(),
+            acl: f.acl.clone(),
+            paths: swap_paths,
+        };
+        assert!(check(
+            &swap_fx,
+            "bob",
+            vec![commit(vec![
+                del("dev/item", "old"),
+                add_text("dev/item/file.md", "new"),
+            ])]
         )
         .is_empty());
     }
