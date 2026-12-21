@@ -1,7 +1,8 @@
 import "server-only";
 import { clampReconcileDeletes, clampReconcileWork, reconcileRunnerSecrets, type OrphanRow, type ReconcileBackend, type RunnerTarget } from "@/lib/ci-reconcile";
-import { ciRunnerClient } from "@/lib/server/ci-runners";
-import { deriveNoSecretRunnerRepo, deriveSecretRunnerRepo, RunnerRepoNotFoundError } from "@/lib/ci-runners";
+import { runnerBackend } from "@/lib/server/ci-runners";
+import { runnerName, type RunnerTarget as ProviderTarget } from "../ci-provider";
+import { RunnerRepoNotFoundError } from "@/lib/ci-runners";
 import { runnerTarget } from "@/lib/server/ci-secrets";
 import { readableRepo } from "@/lib/server/repo-write";
 import { store } from "@/lib/server/store";
@@ -41,34 +42,34 @@ export async function reconcileRepositoryCiSecrets(workspaceSlug: string, repoId
   const head = await targetRepo.deps.loadHead();
   const orphanStore = createPostgresOrphanStore();
   const current = await runnerTarget(targetRepo.repo);
-  const client = ciRunnerClient();
   let total = { inspected: 0, recorded: 0, deleted: 0, cleared: 0 };
   const visited = new Set<string>();
   const configuredWork = clampReconcileWork(options.maxWork);
   const configuredDeletes = clampReconcileDeletes(options.maxDeletes, configuredWork);
   let remainingWork = configuredWork;
   let remainingDeletes = configuredDeletes;
-  const sweep = async (runner: RunnerTarget, declared: string[], historical = false) => {
+  const sweep = async (runner: ProviderTarget, declared: string[], historical = false) => {
     if (visited.has(runner.repoName) || remainingWork <= 0) return;
     visited.add(runner.repoName);
+    const client = runnerBackend(runner);
     let missingRunner = false;
     const backend: ReconcileBackend = {
       ...orphanStore,
-      async listSecrets(target: RunnerTarget) {
-        try { return await client.listSecrets(target); } catch (error) { if (error instanceof RunnerRepoNotFoundError || isMissingRunner(error)) { missingRunner = true; return []; } throw error; }
+      async listSecrets() {
+        try { return await client.list(); } catch (error) { if (error instanceof RunnerRepoNotFoundError || isMissingRunner(error)) { missingRunner = true; return []; } throw error; }
       },
-      async deleteSecret(target: RunnerTarget, name: string) { await client.deleteSecret(target, name); },
+      async deleteSecret(_target: RunnerTarget, name: string) { await client.remove(name); },
     };
     const result = await reconcileRunnerSecrets(backend, runner, declared, {
       ...options,
       maxWork: remainingWork,
       maxDeletes: remainingDeletes,
     });
-    if (!missingRunner) {
-      const noSecret = runner.repoName === deriveNoSecretRunnerRepo(workspace.id, targetRepo.repo.id);
-      await client.provisionRunner(runner, noSecret, declared);
+    if (!missingRunner && runner.provider === "github_byo") {
+      const noSecret = runner.repoName === current.repoName;
+      await client.provision(noSecret, declared);
     }
-    // A GitHub list operation consumes one unit even when the repository is empty.
+    // A provider list operation consumes one unit even when the repository is empty.
     // This keeps the aggregate budget bounded across historical runner rows.
     remainingWork = Math.max(0, remainingWork - Math.max(1, result.inspected));
     remainingDeletes = Math.max(0, remainingDeletes - result.deleted);
@@ -87,7 +88,7 @@ export async function reconcileRepositoryCiSecrets(workspaceSlug: string, repoId
     const perm = head.model.perms[folder];
     if (!folder || perm.folder.inherit || perm.folder.grants.some((grant) => grant.principal === "@all")) continue;
     const declared = perm.folder.secrets_ci || [];
-    const runner = { ...current, repoName: deriveSecretRunnerRepo(workspace.id, targetRepo.repo.id, folder) };
+    const runner = { ...current, repoName: runnerName(current.provider, workspace.id, targetRepo.repo.id, folder) };
     await sweep(runner, declared);
   }
   const { rows: oldRunners } = await query<{ runner_repo: string; runner_org: string; installation_id: string }>(

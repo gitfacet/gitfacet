@@ -1,12 +1,16 @@
+import { safeFlySecret } from "./fly-ci-runners.ts";
 import { z } from "zod";
 import { StaleCiPublicKeyError, validSecretName } from "./ci-secret-policy.ts";
 
 export const opaqueSecretResponse = () => Response.json({ error: "not_found", message: "Not found" }, { status: 404, headers: { "Cache-Control": "no-store" } });
 const folderSchema = z.string().min(1).max(1024).refine((value) => !value.split("/").some((part) => !part || part === "." || part === ".."));
-const putSchema = z.strictObject({ folder: folderSchema, name: z.string(), key_id: z.string().min(1), encrypted_value: z.string().min(1) });
+const putSchema = z.union([
+  z.strictObject({ folder: folderSchema, name: z.string(), key_id: z.string().min(1), encrypted_value: z.string().min(1) }),
+  z.strictObject({ folder: folderSchema, name: z.string(), value: z.string().min(1).refine(v => !v.includes("\0")) }),
+]);
 const deleteSchema = z.strictObject({ folder: folderSchema, name: z.string() });
 
-export type SecretContext = { folder: string; names: string[]; target: unknown; repoId: string; repo?: unknown };
+export type SecretContext = { mode?: "fly_vault" | "sealed_box"; folder: string; names: string[]; target: unknown; repoId: string; repo?: unknown };
 export type SecretServiceDeps = {
   authorize: (folder: string) => Promise<SecretContext | null>;
   folders?: () => Promise<string[] | null>;
@@ -14,6 +18,7 @@ export type SecretServiceDeps = {
     provision: (context: SecretContext) => Promise<void>;
     publicKey: (context: SecretContext) => Promise<{ key_id: string; public_key: string }>;
     list: (context: SecretContext) => Promise<string[]>;
+    putFly?: (context: SecretContext, name: string, value: string) => Promise<void>;
     put: (context: SecretContext, name: string, encryptedValue: string, keyId: string) => Promise<void>;
     remove: (context: SecretContext, name: string) => Promise<void>;
   };
@@ -48,7 +53,7 @@ export async function handleSecretsGet(request: Request, deps: SecretServiceDeps
 
 export async function handleSecretsPublicKey(_request: Request, context: SecretContext | null, deps: SecretServiceDeps): Promise<Response> {
   if (!context) return opaqueSecretResponse();
-  try { await deps.runner.provision(context); await deps.record?.(context); return noStore(await deps.runner.publicKey(context)); }
+  try { await deps.runner.provision(context); await deps.record?.(context); return noStore(context.mode === "fly_vault" ? { mode: "fly_vault" } : { mode: "sealed_box", ...await deps.runner.publicKey(context) }); }
   catch { return unavailable(); }
 }
 
@@ -59,12 +64,19 @@ export async function handleSecretsPut(request: Request, deps: SecretServiceDeps
   if (!parsed.success || !validSecretName(parsed.data?.name)) return invalid();
   const context = await deps.authorize(parsed.data.folder);
   if (!context) return opaqueSecretResponse();
+  if ((context.mode === "fly_vault") !== ("value" in parsed.data)) return invalid();
+  if ("value" in parsed.data && !safeFlySecret(parsed.data.name)) return invalid();
   if (!context.names.includes(parsed.data.name) && context.names.length >= 100) return noStore({ error: "quota", message: "A folder may declare at most 100 CI secrets." }, { status: 422 });
   try {
     await deps.runner.provision(context); await deps.record?.(context);
-    const key = await deps.runner.publicKey(context);
-    if (key.key_id !== parsed.data.key_id) return noStore({ error: "stale_key", message: "The CI public key changed. Fetch it again and retry." }, { status: 409 });
-    await deps.runner.put(context, parsed.data.name, parsed.data.encrypted_value, parsed.data.key_id);
+    if ("value" in parsed.data) {
+      if (!deps.runner.putFly) return unavailable();
+      await deps.runner.putFly(context, parsed.data.name, parsed.data.value);
+    } else {
+      const key = await deps.runner.publicKey(context);
+      if (key.key_id !== parsed.data.key_id) return noStore({ error: "stale_key", message: "The CI public key changed. Fetch it again and retry." }, { status: 409 });
+      await deps.runner.put(context, parsed.data.name, parsed.data.encrypted_value, parsed.data.key_id);
+    }
     if (!context.names.includes(parsed.data.name)) {
       const names = [...context.names, parsed.data.name];
       try { await deps.commit(context, names); }

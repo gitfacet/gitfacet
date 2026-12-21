@@ -1,4 +1,7 @@
 import "server-only";
+import { parseFlyCiConfig } from "../fly-ci-config";
+import { createFlyCiClient } from "../fly-ci-runners";
+import type { RunnerTarget } from "../ci-provider";
 import { parsePrivateKey } from "@/lib/github-app";
 import { InstallationMutationQueue, type StorageTokenProvider } from "@/lib/github-storage";
 import { parseCiRunnerConfig } from "@/lib/github-ci-config";
@@ -113,4 +116,49 @@ export async function readCiInstallation(orgId: string) {
   );
   if (!row) return undefined;
   return row.org && row.installation_id ? { org: row.org, installationId: Number(row.installation_id) } : null;
+}
+
+// Both adapters use the opaque target resolved from the workspace. A mock never
+// contacts Fly and retains only the names needed by the settings UI.
+const mockApps = new Map<string, Set<string>>();
+export function runnerBackend(target: RunnerTarget) {
+  if (target.provider === "github_byo") {
+    const github = ciRunnerClient();
+    return {
+      provision: (noSecret: boolean, names: string[]) => github.provisionRunner(target, noSecret, names),
+      list: () => github.listSecrets(target),
+      remove: (name: string) => github.deleteSecret(target, name),
+      async dispatch(jobId: string, _noSecret: boolean, _names: string[]) {
+        await github.dispatchWorkflow(target, jobId);
+        return null;
+      },
+    };
+  }
+  const config = parseFlyCiConfig();
+  if (target.provider !== config.mode || target.org !== config.org) throw new Error("Fly CI configuration changed");
+  const client = createFlyCiClient(config);
+  const app = target.repoName;
+  if (config.mode === "mock") {
+    return {
+      async provision() { if (!mockApps.has(app)) mockApps.set(app, new Set()); },
+      async list() { return [...(mockApps.get(app) ?? [])]; },
+      async remove(name: string) { mockApps.get(app)?.delete(name); },
+      async dispatch(jobId: string) { return { machineId: "mock-" + jobId }; },
+    };
+  }
+  return {
+    provision: () => client.ensureApp(app, target.org),
+    list: () => client.listSecrets(app),
+    remove: (name: string) => client.deleteSecret(app, name),
+    dispatch: (jobId: string, noSecret: boolean, allowlist: string[]) => client.launchMachine(app, {
+      jobId, noSecret, allowlist, audience: config.audience, ciUrl: appUrl(), image: config.image,
+    }),
+  };
+}
+
+export async function putFlySecret(target: RunnerTarget, name: string, value: string) {
+  const config = parseFlyCiConfig();
+  if (config.mode !== target.provider || config.org !== target.org) throw new Error("Fly CI configuration changed");
+  if (config.mode === "mock") mockApps.get(target.repoName)?.add(name);
+  else await createFlyCiClient(config).setSecret(target.repoName, name, value);
 }

@@ -1,4 +1,4 @@
-//! Write-only CI secret management. Values are sealed locally and never sent in plaintext.
+//! Write-only CI secret management. Fly uses TLS to the vault via GitFacet. GitHub uses local sealed boxes.
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use clap::Subcommand;
@@ -22,7 +22,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Seal and deposit a secret without placing its value in argv.
+    /// Deposit a secret without placing its value in argv.
     Set {
         #[arg(long)]
         dir: String,
@@ -30,7 +30,7 @@ enum Command {
         value_stdin: bool,
         name: String,
     },
-    /// Delete a secret declaration and its GitHub value.
+    /// Delete a secret declaration and its provider value.
     Rm {
         #[arg(long)]
         dir: String,
@@ -43,7 +43,10 @@ fn request(url: &str, token: &str, body: Value) -> Result<Value> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()?;
-    let response = client.post(url).basic_auth("gfct", Some(token));
+    let response = client
+        .post(url)
+        .header("Cache-Control", "no-store")
+        .basic_auth("gfct", Some(token));
     let response = response.json(&body).send()?;
     let status = response.status();
     let value = response
@@ -62,7 +65,7 @@ fn read_value(from_stdin: bool) -> Result<String> {
     if from_stdin {
         let mut value = String::new();
         io::stdin().read_to_string(&mut value)?;
-        return Ok(value.trim_end_matches(['\r', '\n']).to_owned());
+        return Ok(value);
     }
     Ok(rpassword::prompt_password("Secret value: ")?)
 }
@@ -78,6 +81,25 @@ fn seal(public_key: &str, value: &str) -> Result<String> {
         .seal(&mut OsRng, value.as_bytes())
         .map_err(|_| anyhow::anyhow!("unable to seal secret"))?;
     Ok(STANDARD.encode(encrypted))
+}
+
+fn deposit(key: &Value, dir: &str, name: &str, value: &str) -> Result<Value> {
+    match key["mode"].as_str() {
+        Some("fly_vault") => Ok(json!({"action":"set","folder":dir,"name":name,"value":value})),
+        Some("sealed_box") => {
+            let encrypted = seal(
+                key["public_key"]
+                    .as_str()
+                    .context("missing CI public key")?,
+                value,
+            )?;
+            let id = key["key_id"].as_str().context("missing CI key id")?;
+            Ok(
+                json!({"action":"set","folder":dir,"name":name,"key_id":id,"encrypted_value":encrypted}),
+            )
+        }
+        _ => bail!("unknown CI secret provider"),
+    }
 }
 
 pub fn run(args: Args) -> Result<std::process::ExitCode> {
@@ -112,17 +134,8 @@ pub fn run(args: Args) -> Result<std::process::ExitCode> {
                 &token,
                 json!({"action":"public_key","folder":dir}),
             )?;
-            let encrypted = seal(
-                key["public_key"]
-                    .as_str()
-                    .context("missing CI public key")?,
-                &value,
-            )?;
-            request(
-                &endpoint,
-                &token,
-                json!({"action":"set","folder":dir,"name":name,"key_id":key["key_id"],"encrypted_value":encrypted}),
-            )?;
+            let body = deposit(&key, &dir, &name, &value)?;
+            request(&endpoint, &token, body)?;
             eprintln!("Secret deposited.");
         }
         Command::Rm { dir, name } => {
@@ -141,6 +154,25 @@ pub fn run(args: Args) -> Result<std::process::ExitCode> {
 mod tests {
     use super::*;
     use crypto_box::SecretKey;
+
+    #[test]
+    fn deposit_is_strictly_provider_specific() {
+        let value = "first\nsecond\n";
+        let fly = deposit(&json!({"mode":"fly_vault"}), "app", "TOKEN", value).unwrap();
+        assert_eq!(fly["value"], value);
+        assert!(fly.get("encrypted_value").is_none());
+        let public = STANDARD.encode(SecretKey::from([7u8; 32]).public_key().as_bytes());
+        let byo = deposit(
+            &json!({"mode":"sealed_box","public_key":public,"key_id":"id"}),
+            "app",
+            "TOKEN",
+            value,
+        )
+        .unwrap();
+        assert!(byo.get("value").is_none());
+        assert!(byo["encrypted_value"].is_string());
+        assert!(deposit(&json!({}), "app", "TOKEN", value).is_err());
+    }
 
     #[test]
     fn sealed_value_round_trips_with_crypto_box_seal_open() {

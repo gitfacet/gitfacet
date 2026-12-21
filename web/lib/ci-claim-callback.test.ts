@@ -85,8 +85,9 @@ test("mutual GitHub OIDC claim verifies JWKS + rotation, binds run_id atomically
     trigger_identity: "alice",
     branch_pushers: ["alice"],
     agent_identity: "agent-prod",
+    runner_provider: "github_byo",
     runner_repo: runnerRepo,
-    runner_org: "gitfacet-runners",
+    runner_org: "customer-ci",
     runner_installation_id: 9,
     log_scope_folders: ["", "app/prod"],
     status: "queued",
@@ -103,8 +104,8 @@ test("mutual GitHub OIDC claim verifies JWKS + rotation, binds run_id atomically
     aud: "gitfacet-ci",
     exp: nowSec + 300,
     nbf: nowSec - 10,
-    repository: `gitfacet-runners/${runnerRepo}`,
-    workflow_ref: `gitfacet-runners/${runnerRepo}/.github/workflows/gitfacet-run.yml@refs/heads/main`,
+    repository: `customer-ci/${runnerRepo}`,
+    workflow_ref: `customer-ci/${runnerRepo}/.github/workflows/gitfacet-run.yml@refs/heads/main`,
     run_id: "987654321",
     ...overrides,
   });
@@ -196,8 +197,8 @@ test("mutual GitHub OIDC claim verifies JWKS + rotation, binds run_id atomically
   // 4. Wrong issuer, repository, workflow_ref or expired deadline refused
   for (const override of [
     { iss: "https://evil.example.com" },
-    { repository: "gitfacet-runners/ci-ffffffffffffffffffffffff" },
-    { workflow_ref: `gitfacet-runners/${runnerRepo}/.github/workflows/gitfacet-run.yml@refs/heads/evil` },
+    { repository: "customer-ci/ci-ffffffffffffffffffffffff" },
+    { workflow_ref: `customer-ci/${runnerRepo}/.github/workflows/gitfacet-run.yml@refs/heads/evil` },
     { exp: nowSec - 1 },
   ]) {
     storedRun = baseRun();
@@ -282,8 +283,9 @@ test("callback enforces single-use token hash, charges capped minutes, syncs che
     trigger_identity: "alice",
     branch_pushers: ["alice"],
     agent_identity: "agent-prod",
+    runner_provider: "github_byo",
     runner_repo: "ci-0123456789abcdef01234567",
-    runner_org: "gitfacet-runners",
+    runner_org: "customer-ci",
     runner_installation_id: 1,
     log_scope_folders: ["app"],
     status: "running",

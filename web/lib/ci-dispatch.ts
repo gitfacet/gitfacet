@@ -1,10 +1,12 @@
-import { randomBytes } from "node:crypto";
+import type { CiProvider, RunnerTarget } from "./ci-provider.ts";
+import { createHash, randomBytes } from "node:crypto";
 import { foldersReadableBy, type CiJob, workflowDigest } from "./ci-workflow.ts";
 import type { RepoModel } from "./acl.ts";
 import { resolve } from "./acl.ts";
 
 export type CiRunStatus = "queued" | "running" | "completed" | "skipped" | "refused" | "cancelled";
 export type CiRun = {
+  runner_provider: CiProvider; runner_machine_id?: string;
   job_id: string; workspace_id: string; repo_id: string; trigger_event: string; ref: string; head_sha: string;
   job_name: string; workflow_dir: string; workflow_digest: string; secrets_from?: string; trigger_identity: string;
   branch_pushers: string[]; agent_identity: string; runner_repo: string; runner_org: string; runner_installation_id: number;
@@ -16,7 +18,7 @@ export type DispatchModel = RepoModel & { workspaceId?: string; repoId?: string;
 export type DispatchInput = {
   model: DispatchModel; job: CiJob; workflowDir: string; workspaceId: string; repoId: string; ref: string; headSha: string;
   triggerEvent: "push:main" | "push:branch" | "pull_request"; triggerIdentity: string; unmergedCommits?: string[]; unmergedCommitsTruncated?: boolean;
-  branchPushers?: { commit_sha: string; pusher_identity: string }[]; explicitApproval?: boolean; runner: { repoName: string; org: string; installationId: number };
+  branchPushers?: { commit_sha: string; pusher_identity: string }[]; explicitApproval?: boolean; runner: RunnerTarget;
   now?: Date; usedThisMonth?: number; inFlightReserved?: number; monthlyLimit?: number; pr_number?: number;
 };
 export type DispatchResult = { run: CiRun; dispatched: boolean };
@@ -35,6 +37,15 @@ const id = () => {
 };
 const safeReason = new Set(["missing_provenance", "dispatch_unauthorized", "quota_exceeded", "paths_unmatched"]);
 function roleRead(model: RepoModel, identity: string, folder: string) { return resolve(model, identity, folder, "dir").role !== "none"; }
+// Fly injects before claim. Refuse an already booted machine if its bindings
+// drifted, even if the workflow YAML itself has not changed.
+export function dispatchDigest(job: CiJob, model: RepoModel, provider: CiProvider) {
+  const digest = workflowDigest(job);
+  if (!job.secrets_from || provider === "github_byo") return digest;
+  const names = [...(model.perms[job.secrets_from]?.folder.secrets_ci ?? [])].sort();
+  return createHash("sha256").update([digest, ...names].join("\0")).digest("hex");
+}
+
 function makeRun(input: DispatchInput, status: CiRunStatus, reason?: string): CiRun {
   const now = input.now ?? new Date();
   return {
@@ -46,11 +57,12 @@ function makeRun(input: DispatchInput, status: CiRunStatus, reason?: string): Ci
     head_sha: input.headSha,
     job_name: input.job.id ?? "job",
     workflow_dir: input.workflowDir,
-    workflow_digest: workflowDigest(input.job),
+    workflow_digest: dispatchDigest(input.job, input.model, input.runner.provider),
     ...(input.job.secrets_from ? { secrets_from: input.job.secrets_from } : {}),
     trigger_identity: input.triggerIdentity,
     branch_pushers: input.explicitApproval || input.triggerEvent === "push:main" ? [] : [...new Set((input.branchPushers ?? []).map((p) => p.pusher_identity))],
     agent_identity: input.job.as,
+    runner_provider: input.runner.provider,
     runner_repo: input.runner.repoName,
     runner_org: input.runner.org,
     runner_installation_id: input.runner.installationId,

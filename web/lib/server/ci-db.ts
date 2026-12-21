@@ -1,4 +1,5 @@
 import "server-only";
+import { purgeCiLogs } from "./ci-lifecycle";
 import { syncCiCheckRun } from "./ci-check-runs";
 import { query, withTransaction } from "./db";
 import type { CiRun } from "@/lib/ci-dispatch";
@@ -7,6 +8,7 @@ export async function listRuns(repoId: string, sha: string) { const result = awa
 export async function getRun(repoId: string, jobId: string) { const result = await query(`SELECT * FROM ci_runs WHERE repo_id=$1 AND job_id=$2`, [repoId, jobId]); return result.rows[0] ? dbRun(result.rows[0] as Record<string, unknown>) : null; }
 export async function expireTimedOutCiRuns(repoId: string): Promise<number> {
   return withTransaction(async (tx) => {
+    await purgeCiLogs(tx);
     const expiredQueued = await tx.query<CiRun>(
       `UPDATE ci_runs SET status='cancelled', conclusion='cancelled', reason='claim_expired', ci_minutes_used=0, ci_minutes_reserved=0, finished_at=now()
        WHERE repo_id=$1 AND status='queued' AND claim_deadline < now()

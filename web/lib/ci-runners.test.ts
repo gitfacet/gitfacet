@@ -110,7 +110,7 @@ test("real CI runner client maps 422 after key rotation to StaleCiPublicKeyError
     repoAdminToken: async () => token,
     adminProvisionToken: async () => token,
   };
-  const target = { org: "gitfacet-runners", installationId: 7, repoName: "ci-0123456789abcdef01234567" };
+  const target = { org: "customer-ci", installationId: 7, repoName: "ci-0123456789abcdef01234567" };
   let activeKeyId = "key-2";
   const client = createCiRunnerClient({
     tokens,

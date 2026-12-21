@@ -12,13 +12,13 @@ const errors: Record<string, string> = {
   unavailable: "Could not verify or save these settings. Try again.",
 };
 
-export function CiRunnerForm({ initial, installUrl, disabled, fallback, oauth, connectionFailed }: {
+export function CiRunnerForm({ initial, installUrl, disabled, managed, oauth, connectionFailed }: {
   initial: CiInstallation | null;
   installUrl?: string;
   oauth: boolean;
   connectionFailed: boolean;
   disabled: boolean;
-  fallback: boolean;
+  managed: boolean;
 }) {
   const [runner, setRunner] = useState(initial);
   const [org, setOrg] = useState(initial?.org ?? "");
@@ -46,9 +46,10 @@ export function CiRunnerForm({ initial, installUrl, disabled, fallback, oauth, c
 
   return (
     <form className="space-y-4 text-sm" onSubmit={(event) => { event.preventDefault(); void save(false); }}>
-      <p role="status">{disabled ? "CI is disabled on this server." : runner ?
-        `Configured for ${runner.org} (installation ${runner.installationId}).` :
-        fallback ? "Using the server’s single-tenant installation." : "Configure your GitHub organization to enable CI."}</p>
+      <p role="status">{runner ? `GitHub Actions for ${runner.org} (installation ${runner.installationId}).` :
+        managed ? "Managed Fly Machines (default)" : "Managed Fly Machines (default) is unavailable on this server."}</p>
+      <h3 className="font-medium">Bring Your Own GitHub Runner Organization (BYO)</h3>
+      {disabled && <p>GitHub Actions is unavailable on this server.</p>}
       {oauth ? (
         <a className={buttonVariants({ variant: "outline" })} href="/api/github/ci/install">
           Connect GitHub runner organization
@@ -68,11 +69,11 @@ export function CiRunnerForm({ initial, installUrl, disabled, fallback, oauth, c
             value={id} onChange={(e) => setId(e.target.value)} />
         </label>
       </div>
-      <p className="text-muted-foreground">Find the ID at the end of the App’s configuration URL in GitHub. Changing organizations leaves existing repositories and secrets in the previous organization.</p>
+      <p className="text-muted-foreground">Find the ID at the end of the App’s configuration URL in GitHub. Switching providers leaves existing secrets behind. Deposit them again on the new provider.</p>
       <div className="flex items-center gap-3">
         <Button type="submit" disabled={busy || disabled || (runner?.org === org && String(runner?.installationId) === id)}>Save runner</Button>
         {runner && <Button variant="outline" type="button" disabled={busy} onClick={() => void save(true)}>
-          {fallback ? "Use server installation" : "Clear runner"}
+          {managed ? "Use managed Fly Machines" : "Clear runner"}
         </Button>}
       </div>
       {error && <p role="alert" className="text-destructive">{error}</p>}
