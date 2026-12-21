@@ -92,6 +92,48 @@ test(
       assert.deepEqual(rows, [{ last_number: 1 }]);
       assert.equal((await capped.candidates()).length, 1);
     });
+    await t.test("the repository cap counts active pulls and releases closed or merged history", async () => {
+      const repo = crypto.randomUUID();
+      await local.query("INSERT INTO workspace_repos VALUES ($1,$2)", [repo, workspace]);
+      const capped = pullStore(db, workspace, repo, { maxPulls: 2 });
+      const limit = { status: 409, message: "limit_exceeded" };
+      const create = (source: string) => capped.create(actor, { ...data, source }, snap);
+
+      const first = await create("active-1");
+      const second = await create("active-2");
+      await assert.rejects(create("blocked-1"), limit);
+
+      await capped.close({ ...(await capped.candidates()).find((p) => p.number === first.number)! });
+      const third = await create("after-close");
+      assert.equal(third.number, 3);
+
+      const secondPull = (await capped.candidates()).find((p) => p.number === second.number)!;
+      await capped.claim(secondPull, actor.sub, crypto.randomUUID(), "merge", "merged-tip");
+      assert.equal((await capped.candidates()).find((p) => p.number === second.number)?.state, "pending");
+      await assert.rejects(create("blocked-pending"), limit);
+
+      await capped.finish(secondPull, "merged-tip", "merged");
+      const fourth = await create("after-merge");
+      assert.equal(fourth.number, 4);
+
+      const thirdPull = (await capped.candidates()).find((p) => p.number === third.number)!;
+      await capped.claim(thirdPull, actor.sub, crypto.randomUUID(), "merge", "refused-tip");
+      assert.equal((await capped.candidates()).find((p) => p.number === third.number)?.state, "pending");
+      await assert.rejects(create("blocked-pending-refusal"), limit);
+
+      await capped.finish(thirdPull, "refused-tip", "refused");
+      assert.equal((await capped.candidates()).find((p) => p.number === third.number)?.state, "open");
+      await assert.rejects(create("blocked-open-after-refusal"), limit);
+
+      await capped.close(thirdPull);
+      const fifth = await create("after-close-again");
+      assert.equal(fifth.number, 5);
+      const { rows } = await local.query(
+        "SELECT count(*)::int AS n, count(*) FILTER (WHERE state IN ('open','pending'))::int AS active FROM pull_requests WHERE workspace_id=$1 AND repo_id=$2",
+        [workspace, repo],
+      );
+      assert.deepEqual(rows, [{ n: 5, active: 2 }]);
+    });
     await t.test("a revision cap hides only the PR that cannot advance", async () => {
       const repo = crypto.randomUUID();
       await local.query("INSERT INTO workspace_repos VALUES ($1,$2)", [repo, workspace]);

@@ -69,7 +69,7 @@ export function pullStore(
           await tx.query(lockCounter, tenant);
         }
         const count = await tx.query(
-          "SELECT count(*)::int AS n FROM pull_requests WHERE workspace_id=$1 AND repo_id=$2",
+          "SELECT count(*)::int AS n FROM pull_requests WHERE workspace_id=$1 AND repo_id=$2 AND state IN ('open', 'pending')",
           tenant,
         );
         if (count.rows[0].n >= maxPulls) throw new PullError(409, "limit_exceeded");

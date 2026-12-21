@@ -55,11 +55,13 @@ reviewing, closing and merging count as writes. Signed check producers share a
 separate limit of 300 submissions per repository per 60 seconds. Web HTTP
 routes return 429 `slow_down` with the wait in seconds in `Retry-After`.
 
-A repository retains up to 500 pull requests, including closed and merged
-requests. Further creation returns 409 `limit_exceeded`. A PR retains up to
-100 revisions, including the initial one. If a change requires another
-revision beyond that limit, GitFacet hides that PR and continues to evaluate
-the other requests. It keeps earlier revisions for permission checks.
+A repository can have up to 500 active pull requests in `open` or `pending`
+state. Closed and merged requests remain in the historical record and do not
+consume this capacity. Further creation while all 500 slots are active returns
+409 `limit_exceeded`. A PR retains up to 100 revisions, including the initial
+one. If a change requires another revision beyond that limit, GitFacet hides
+that PR and continues to evaluate the other requests. It keeps earlier
+revisions for permission checks.
 
 ## MCP
 
