@@ -122,7 +122,7 @@ without clobbering custom `core.hooksPath` or unowned hooks. `gfct clone` SHALL 
 #### Scenario: custom hooksPath and unowned hooks are never silently clobbered
 - **GIVEN** a repository defines a custom `core.hooksPath` or has a non-gfct `.git/hooks/pre-rebase`
 - **WHEN** the user runs `gfct setup` without `--force`
-- **THEN** `gfct setup` leaves existing hooks untouched and prints the one-line `gfct internal pre-rebase-guard "$@"` snippet to integrate manually; otherwise it writes `# managed-by: gfct pre-rebase-guard` with Unix mode `0755`
+- **THEN** `gfct setup` leaves existing hooks untouched and prints the safe absolute-path + fallback manual snippet (`GFCT='<abs-path>'; if [ -x "$GFCT" ]; then "$GFCT" internal pre-rebase-guard "$@"; elif command -v gfct >/dev/null 2>&1; then gfct internal pre-rebase-guard "$@"; fi`); otherwise it writes `# managed-by: gfct pre-rebase-guard` with Unix mode `0755` using that same absolute-path + fallback invocation
 
 #### Scenario: installed hook works outside PATH and degrades safely if removed
 - **GIVEN** a user runs `gfct setup` and later triggers `git pull --rebase` from an IDE or GUI whose `PATH` does not contain `gfct`

@@ -16,8 +16,10 @@
   and partial-rewrite rebases (via `merge-base`, tracking reflog or sync anchor) before index or
   worktree mutation, while allowing linear rebases, non-GitFacet origins and
   `GITFACET_ALLOW_RAW_REBASE=1`.
-- [ ] 2.2 Add idempotent `gfct setup [--force]` (honoring `core.hooksPath` and refusing to
-  overwrite unowned hooks without `--force`) and `gfct clone <url> [directory] [-- <git-args>...]`.
+- [ ] 2.2 Add idempotent `gfct setup [--force]` (embedding the shell-quoted absolute `gfct` binary
+  path with `PATH` fallback and safe exit-0 degradation, honoring `core.hooksPath`, refusing to
+  overwrite unowned hooks without `--force` and printing the same safe absolute-path manual snippet)
+  and `gfct clone <url> [directory] [-- <git-args>...]`.
 - [ ] 2.3 Add local-first `gfct status [--remote] [--json]` with read-only `git ls-remote --heads
   origin` support and zero-secret, zero-path JSON output.
 - [ ] 2.4 Record optional `branch` in new quarantine manifests while preserving legacy-manifest
@@ -27,9 +29,10 @@
 ## 3. Multi-branch default sync, verified autostash, stacked branches and targeted purge (`cli`)
 
 - [ ] 3.1 Flip unqualified `gfct sync` to multi-branch `all` mode by default, keep `--current` for
-  the Foundation 1 single-branch JSON contract and `--all` as a no-op alias, and enforce the
+  the Foundation 1 single-branch JSON contract and `--all` as a no-op alias, enforce the
   enumerated batch statuses (`ok`, `incomplete`, `skipped_worktree`, `skipped_parent`) and
-  `apply_stash` action.
+  `apply_stash` action, and print shallow-clone-specific guidance on exit 2 (`unsupported`) in
+  shallow repositories.
 - [ ] 3.2 Implement active-operation detection with operation-specific abort guidance, default
   verified `--autostash` (`--no-autostash` opt-out), exact stash-OID restoration and isolated
   detached-worktree dry-run before mutating the checkout.
