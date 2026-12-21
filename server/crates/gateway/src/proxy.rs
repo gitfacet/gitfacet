@@ -1063,7 +1063,7 @@ where
             {
                 return text(StatusCode::FORBIDDEN, "git-acl: ci token refused");
             }
-            if matches!(route, Route::ReceivePack | Route::Pulls | Route::Secrets) {
+            if !matches!(route, Route::Advertise | Route::Upload) {
                 return text(StatusCode::FORBIDDEN, "git-acl: ci token is read-only");
             }
             let mut states = self.ci_tokens.lock().unwrap();

@@ -14,7 +14,7 @@ async function syncCheckRun(run: any, state: "queued" | "running" | "completed",
   if (!run.pr_number) return;
   const { rows: [pr] } = await query<{ revision: string }>("SELECT revision FROM pull_requests WHERE workspace_id=$1 AND repo_id=$2 AND number=$3", [run.workspace_id, run.repo_id, run.pr_number]);
   if (!pr) return;
-  const mapped = conclusion === "success" ? "success" : conclusion === "failure" ? "failure" : conclusion === "cancelled" || conclusion === "timed_out" ? "cancelled" : conclusion === "skipped" ? "skipped" : null;
+  const mapped = conclusion === "success" ? "success" : conclusion === "failure" ? "failure" : conclusion === "cancelled" || conclusion === "timed_out" || conclusion === "refused" ? "cancelled" : conclusion === "skipped" ? "skipped" : null;
   await query(
     `INSERT INTO check_runs(workspace_id,repo_id,number,revision,producer,run_key,name,inputs,state,conclusion)
      VALUES($1,$2,$3,$4,'gitfacet-ci',$5,$6,$7,$8,$9)

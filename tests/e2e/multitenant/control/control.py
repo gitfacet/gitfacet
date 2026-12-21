@@ -37,6 +37,7 @@ USER_RE = re.compile(r"^user_[A-Za-z0-9]+$")
 REPO_RE = re.compile(r"^[a-z0-9_.-]+/[a-z0-9_.-]+$")
 LOCK = threading.Lock()
 SEEN_NONCES = set()
+PROVENANCE = {}
 
 
 def load():
@@ -128,7 +129,17 @@ class Handler(BaseHTTPRequestHandler):
                     entry["commits"] = request.get("commits", [])
                     entry["pusher_identity"] = request.get("pusher_identity")
                     entry["action"] = request.get("action", "record")
-                    return 200, {"ok": True}
+                    key = (envelope.get("workspace"), envelope.get("repo"))
+                    if request.get("action", "record") == "rollback":
+                        for commit in request.get("commits", []):
+                            PROVENANCE.pop((key, commit), None)
+                        return 200, {"ok": True, "rolled_back": len(request.get("commits", []))}
+                    inserted = []
+                    for commit in request.get("commits", []):
+                        if (key, commit) not in PROVENANCE:
+                            PROVENANCE[(key, commit)] = request.get("pusher_identity")
+                            inserted.append(commit)
+                    return 200, {"ok": True, "inserted": inserted}
                 entry["trigger_event"] = request.get("trigger_event")
                 entry["head_sha"] = request.get("head_sha")
                 return 200, {"ok": True}

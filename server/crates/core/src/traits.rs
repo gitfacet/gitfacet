@@ -74,8 +74,8 @@ pub trait TenantResolver: Send + Sync {
         _identity: &AuthenticatedIdentity,
         _commits: &[String],
         _person: &str,
-    ) -> impl Future<Output = Result<(), TenantError>> + Send {
-        async { Ok(()) }
+    ) -> impl Future<Output = Result<Vec<String>, TenantError>> + Send {
+        async { Ok(Vec::new()) }
     }
 
     /// Best-effort removal of provenance inserted for a push that was explicitly refused.

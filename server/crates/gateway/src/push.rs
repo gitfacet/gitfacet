@@ -966,9 +966,13 @@ where
         let replay_ms = replay_started.elapsed().as_millis() as u64;
         // Branch provenance is durable and fail-closed. It must be recorded before any upstream write.
         let mut unmerged_commits = Vec::<String>::new();
+        let mut unmerged_commits_truncated = false;
+        let mut inserted_provenance = Vec::<String>::new();
         if !is_main && !cmd.is_delete() {
             let range = format!("{replay_parent}..{tip}");
-            let provenance = work.output(&["rev-list", &range]).await?;
+            let provenance = work
+                .output(&["rev-list", "--max-count=513", &range])
+                .await?;
             if !provenance.status.success() {
                 return Ok(Verdict::Http(unavailable()));
             }
@@ -979,18 +983,24 @@ where
                 .map(str::to_string)
                 .collect();
             unmerged_commits = commits.clone();
-            if app
+            if commits.len() > 512 {
+                unmerged_commits.truncate(512);
+                unmerged_commits_truncated = true;
+            }
+            match app
                 .gw
                 .tenants
                 .record_branch_pushers(&s.tenant, identity, &commits, branch_user)
                 .await
-                .is_err()
             {
-                tracing::warn!(
-                    error_kind = "ci_branch_provenance_unavailable",
-                    "branch push refused before upstream write"
-                );
-                return Ok(Verdict::Http(unavailable()));
+                Ok(inserted) => inserted_provenance = inserted,
+                Err(_) => {
+                    tracing::warn!(
+                        error_kind = "ci_branch_provenance_unavailable",
+                        "branch push refused before upstream write"
+                    );
+                    return Ok(Verdict::Http(unavailable()));
+                }
             }
         }
         let target = format!("{}:{}", if cmd.is_delete() { "" } else { &tip }, cmd.name);
@@ -1146,7 +1156,7 @@ where
                     .iter()
                     .flat_map(|c| c.changes.iter().map(|change| change.path.clone()))
                     .collect();
-                let notify = serde_json::to_vec(&json!({"trigger_event": if is_main { "push:main" } else { "push:branch" }, "repo_id": s.tenant.repo, "ref": target_branch, "head_sha": tip, "trigger_identity": identity.person, "changed_paths": changed_paths, "unmerged_commits": unmerged_commits, "permissions_changed": is_main && changed_paths.iter().any(|path| path == ".permissions" || path.ends_with("/.permissions"))})).unwrap_or_default();
+                let notify = serde_json::to_vec(&json!({"trigger_event": if is_main { "push:main" } else { "push:branch" }, "repo_id": s.tenant.repo, "ref": target_branch, "head_sha": tip, "trigger_identity": identity.person, "changed_paths": changed_paths, "unmerged_commits": unmerged_commits, "unmerged_commits_truncated": unmerged_commits_truncated, "permissions_changed": is_main && changed_paths.iter().any(|path| path == ".permissions" || path.ends_with("/.permissions"))})).unwrap_or_default();
                 if app
                     .gw
                     .tenants
@@ -1426,14 +1436,14 @@ where
             }
             PushOutcome::Unknown => Ok(Verdict::Unknown),
             PushOutcome::Refused { .. } => {
-                if !is_main && !unmerged_commits.is_empty() {
+                if !is_main && !inserted_provenance.is_empty() {
                     let _ = app
                         .gw
                         .tenants
                         .rollback_branch_pushers(
                             &s.tenant,
                             identity,
-                            &unmerged_commits,
+                            &inserted_provenance,
                             branch_user,
                         )
                         .await;

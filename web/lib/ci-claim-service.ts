@@ -22,7 +22,8 @@ export async function claimCiJob(deps: CiClaimDeps, input: { job_id: string; oid
   const jwt = typeof input.oidc_token === "string" ? input.oidc_token : input.oidc_token.value;
   let oidc: Awaited<ReturnType<typeof verifyCiOidcToken>>;
   try { oidc = await verifyCiOidcToken(jwt, { runner_org: run.runner_org, runner_repo: run.runner_repo, now: Math.floor(now.getTime() / 1000) }, deps.oidc); } catch { throw new CiClaimRefused(); }
-  const main = await deps.loadMain(run);
+  let main: Awaited<ReturnType<CiClaimDeps["loadMain"]>>;
+  try { main = await deps.loadMain(run); } catch { await deps.closeRefused(run); throw new CiClaimRefused(); }
   let job;
   try { job = parseCiWorkflow(main.workflowPath, main.workflowText, run.workflow_dir).jobs[run.job_name]; } catch { job = undefined; }
   const expectedRepo = run.secrets_from ? deriveSecretRunnerRepo(run.workspace_id, run.repo_id, run.secrets_from) : deriveNoSecretRunnerRepo(run.workspace_id, run.repo_id);

@@ -146,7 +146,7 @@ async function batch(compare: Compare, items: unknown[]) {
   return results;
 }
 
-export type PullCiDispatch = (input: { prNumber: number; headSha: string; triggerIdentity: string; explicitApproval: boolean }) => Promise<void>;
+export type PullCiDispatch = (input: { prNumber: number; headSha: string; triggerIdentity: string; explicitApproval: boolean; changedPaths: string[]; sourceBranch: string; unmergedCommits: string[] }) => Promise<void>;
 export function pullService(store: Store, actor: Actor, defaultBranch: string, compare: Compare, dispatchCi?: PullCiDispatch) {
   async function visible() {
     const candidates = await store.candidates();
@@ -199,7 +199,7 @@ export function pullService(store: Store, actor: Actor, defaultBranch: string, c
       const [snap] = await batch(compare, [{ source: cmd.source, target }]);
       if (!snap?.evidence || !snap.patch.length) return missing();
       const created = await store.create(actor, { ...cmd, target }, snap);
-      if (dispatchCi && created && typeof created === "object" && "number" in created) await dispatchCi({ prNumber: Number(created.number), headSha: snap.evidence.head, triggerIdentity: actor.sub, explicitApproval: false });
+      if (dispatchCi && created && typeof created === "object" && "number" in created) await dispatchCi({ prNumber: Number(created.number), headSha: snap.evidence.head, triggerIdentity: actor.sub, explicitApproval: false, changedPaths: snap.patch.map((file) => file.path), sourceBranch: cmd.source, unmergedCommits: [snap.evidence.head] });
       return created;
     }
     const allowed = await visible();
@@ -232,7 +232,7 @@ export function pullService(store: Store, actor: Actor, defaultBranch: string, c
       case "review":
         {
           const feedback = await store.feedback(p, actor.sub, { ...cmd, body: cmd.body ?? "" });
-          if (dispatchCi && cmd.opinion === "approve") await dispatchCi({ prNumber: p.number, headSha: p.evidence.head, triggerIdentity: actor.sub, explicitApproval: true });
+          if (dispatchCi && cmd.opinion === "approve") await dispatchCi({ prNumber: p.number, headSha: p.evidence.head, triggerIdentity: actor.sub, explicitApproval: true, changedPaths: (await store.patch(p)).map((file) => file.path), sourceBranch: p.source, unmergedCommits: [p.evidence.head] });
           return feedback;
         }
       case "close":

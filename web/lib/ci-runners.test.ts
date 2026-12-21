@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { deriveNoSecretRunnerRepo, deriveSecretRunnerRepo, ciBootstrapperWorkflow } from "./ci-runners.ts";
 import { parseCiRunnerConfig } from "./github-ci-config.ts";
 import { parse } from "yaml";
@@ -29,6 +31,19 @@ test("bootstrapper is valid strict workflow YAML and emits structured outputs", 
   const noSecret = ciBootstrapperWorkflow({ noSecret: true });
   assert.doesNotThrow(() => parse(noSecret));
   assert.match(noSecret, /ACTIONS_CACHE_URL: ''/);
+  assert.doesNotMatch(readFileSync(new URL("./ci-runners.ts", import.meta.url), "utf8"), /node:child_process/);
+  for (const source of [workflow, noSecret]) {
+    const scripts: string[] = [];
+    const lines = source.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      if (!/^\s+run:\s*\|\s*$/.test(lines[i])) continue;
+      const body: string[] = [];
+      for (i += 1; i < lines.length && /^\s{10}/.test(lines[i]); i++) body.push(lines[i].slice(10));
+      i -= 1;
+      scripts.push(body.join("\n"));
+    }
+    for (const script of scripts) assert.equal(spawnSync("bash", ["-n"], { input: script }).status, 0);
+  }
 });
 
 test("CI token provider scopes ci runner names and permissions", async () => {

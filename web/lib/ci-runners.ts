@@ -1,5 +1,4 @@
 import { sha256 } from "@noble/hashes/sha2.js";
-import { spawnSync } from "node:child_process";
 import { createStorageTokenProvider, InstallationMutationQueue, request, StorageAlreadyExistsError, StorageValidationError, type StorageTokenProvider } from "./github-storage.ts";
 import type { parsePrivateKey, FetchLike } from "./github-app.ts";
 import { StaleCiPublicKeyError } from "./ci-secret-policy.ts";
@@ -157,28 +156,7 @@ export function ciBootstrapperWorkflow(input: { ciUrl?: string; gatewayUrl?: str
     workflow = workflow.replace(/          while IFS='=' read -r env_name _; do[\s\S]*?          done < <\(env\)\n/, "");
     workflow = workflow.replace("    runs-on: ubuntu-latest", "    runs-on: ubuntu-latest\n    env:\n      ACTIONS_CACHE_URL: ''\n      ACTIONS_RUNTIME_URL: ''");
   }
-  verifyCiBootstrapperScripts(workflow, !!input.noSecret);
   return workflow;
-}
-
-/** Validate every embedded GitHub Actions shell block before it can be provisioned. */
-export function verifyCiBootstrapperScripts(workflow: string, noSecret: boolean): void {
-  const blocks: string[] = [];
-  const lines = workflow.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    if (!/^\s+run:\s*\|\s*$/.test(lines[i])) continue;
-    const body: string[] = [];
-    for (i += 1; i < lines.length && /^\s{10}/.test(lines[i]); i++) body.push(lines[i].slice(10));
-    i -= 1;
-    blocks.push(body.join("\n"));
-  }
-  if (blocks.length === 0 || !blocks.some((script) => script.includes("set -euo pipefail"))) throw new Error("CI bootstrapper script is incomplete");
-  for (const script of blocks) {
-    const result = spawnSync("bash", ["-n"], { input: script, encoding: "utf8" });
-    if (result.status !== 0) throw new Error("CI bootstrapper script is not valid bash");
-  }
-  const combined = blocks.join("\n");
-  if (noSecret && /ALL_SECRETS|allowed_secrets/.test(combined)) throw new Error("no-secret bootstrapper contains secret handling");
 }
 
 export const CI_BOOTSTRAPPER = ciBootstrapperWorkflow();

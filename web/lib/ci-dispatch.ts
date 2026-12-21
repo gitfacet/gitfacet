@@ -15,7 +15,7 @@ export type CiRun = {
 export type DispatchModel = RepoModel & { workspaceId?: string; repoId?: string; workspace?: { id: string; ci_monthly_minutes_limit?: number } };
 export type DispatchInput = {
   model: DispatchModel; job: CiJob; workflowDir: string; workspaceId: string; repoId: string; ref: string; headSha: string;
-  triggerEvent: "push:main" | "push:branch" | "pull_request"; triggerIdentity: string; unmergedCommits?: string[];
+  triggerEvent: "push:main" | "push:branch" | "pull_request"; triggerIdentity: string; unmergedCommits?: string[]; unmergedCommitsTruncated?: boolean;
   branchPushers?: { commit_sha: string; pusher_identity: string }[]; explicitApproval?: boolean; runner: { repoName: string; org: string; installationId: number };
   now?: Date; usedThisMonth?: number; inFlightReserved?: number; monthlyLimit?: number;
 };
@@ -45,7 +45,7 @@ export function authorizeDispatch(input: DispatchInput): DispatchResult {
   if (scope.some((folder) => !roleRead(input.model, input.triggerIdentity, folder))) return { run: makeRun(input, "skipped", "dispatch_unauthorized"), dispatched: false };
   if (!input.explicitApproval && (input.triggerEvent === "push:branch" || input.triggerEvent === "pull_request")) {
     const known = new Map((input.branchPushers ?? []).map((p) => [p.commit_sha, p.pusher_identity]));
-    if ((input.unmergedCommits ?? []).some((sha) => !known.has(sha))) return { run: makeRun(input, "skipped", "missing_provenance"), dispatched: false };
+    if (!(input.unmergedCommits?.length) || input.unmergedCommitsTruncated || (input.unmergedCommits ?? []).some((sha) => !known.has(sha))) return { run: makeRun(input, "skipped", "missing_provenance"), dispatched: false };
     if ([...known.values()].some((pusher) => scope.some((folder) => !roleRead(input.model, pusher, folder)))) return { run: makeRun(input, "skipped", "dispatch_unauthorized"), dispatched: false };
   }
   const limit = input.monthlyLimit ?? input.model.workspace?.ci_monthly_minutes_limit ?? 2000;

@@ -592,6 +592,7 @@ impl<
         let lease = force_with_lease(target, head);
         let dest = format!("{tip}:refs/heads/{target}");
         let args = ["push", "--porcelain", "--no-verify", &lease, &remote, &dest];
+        let mut inserted_provenance = Vec::new();
         if item.target != s.tenant.default_branch() {
             let range = format!("{head}..{tip}");
             let provenance = r.work.output(&["rev-list", &range]).await?;
@@ -604,14 +605,14 @@ impl<
                 .filter(|sha| is_commit_id(sha))
                 .map(str::to_string)
                 .collect();
-            if self
+            match self
                 .gw
                 .tenants
                 .record_branch_pushers(&s.tenant, r.actor, &commits, &r.actor.person)
                 .await
-                .is_err()
             {
-                return Ok(json!([{"outcome":"refused"}]));
+                Ok(inserted) => inserted_provenance = inserted,
+                Err(_) => return Ok(json!([{"outcome":"refused"}])),
             }
         }
         let write = match r.work.output_with_auth(&args, upstream_secret(s)).await {
@@ -661,7 +662,40 @@ impl<
                 if let Ok(snapshot) = self.gw.policy.branches_locked(s).await {
                     self.remember_branches(s, snapshot);
                 }
-                let body = serde_json::to_vec(&json!({"trigger_event": if item.target == s.tenant.default_branch() { "push:main" } else { "push:branch" }, "repo_id": s.tenant.repo, "ref": item.target, "head_sha": tip, "trigger_identity": r.actor.person, "permissions_changed": false})).unwrap_or_default();
+                let mut changed_paths = r
+                    .work
+                    .delta(head, tip)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|d| d.path)
+                    .collect::<Vec<_>>();
+                changed_paths.sort();
+                changed_paths.dedup();
+                let mut unmerged_commits = Vec::new();
+                let mut unmerged_commits_truncated = false;
+                if item.target != s.tenant.default_branch() {
+                    if let Ok(output) = r
+                        .work
+                        .output(&[
+                            "rev-list",
+                            "--max-count=513",
+                            &format!("{}..{}", r.policy.main_head, tip),
+                        ])
+                        .await
+                    {
+                        unmerged_commits = String::from_utf8_lossy(&output.stdout)
+                            .lines()
+                            .filter(|sha| is_commit_id(sha))
+                            .map(str::to_owned)
+                            .collect();
+                        if unmerged_commits.len() > 512 {
+                            unmerged_commits.truncate(512);
+                            unmerged_commits_truncated = true;
+                        }
+                    }
+                }
+                let body = serde_json::to_vec(&json!({"trigger_event": if item.target == s.tenant.default_branch() { "push:main" } else { "push:branch" }, "repo_id": s.tenant.repo, "ref": item.target, "head_sha": tip, "trigger_identity": r.actor.person, "changed_paths": changed_paths, "unmerged_commits": unmerged_commits, "unmerged_commits_truncated": unmerged_commits_truncated, "permissions_changed": item.target == s.tenant.default_branch() && changed_paths.iter().any(|path| path == ".permissions" || path.ends_with("/.permissions"))})).unwrap_or_default();
                 if self
                     .gw
                     .tenants
@@ -677,7 +711,21 @@ impl<
                 "merged"
             }
             PushOutcome::Unknown => "pending",
-            PushOutcome::Refused { .. } => "refused",
+            PushOutcome::Refused { .. } => {
+                if !inserted_provenance.is_empty() {
+                    let _ = self
+                        .gw
+                        .tenants
+                        .rollback_branch_pushers(
+                            &s.tenant,
+                            r.actor,
+                            &inserted_provenance,
+                            &r.actor.person,
+                        )
+                        .await;
+                }
+                "refused"
+            }
         };
         Ok(json!([{"outcome":outcome}]))
     }
