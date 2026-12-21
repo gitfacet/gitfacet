@@ -1,6 +1,20 @@
+import { directoryName, resolve, type RepoModel } from "./acl.ts";
+
 export const SECRET_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
 export const SECRET_QUOTA = 100;
 
 export function validSecretName(name: unknown): name is string {
   return typeof name === "string" && SECRET_NAME.test(name) && !name.startsWith("GITHUB_") && !name.startsWith("GITFACET_");
+}
+
+export function declaredSecrets(model: RepoModel, folder: string): string[] {
+  return [...(model.perms[folder]?.folder.secrets_ci || [])];
+}
+
+export function humanFolderAdmin(model: RepoModel, folder: string, caller: { sub: string; emails: string[]; iss?: string }): boolean {
+  if (!folder || folder === ".org" || folder.startsWith(".org/")) return false;
+  const perm = model.perms[folder];
+  if (!perm || perm.folder.inherit || perm.folder.grants.some((g) => g.principal === "@all")) return false;
+  const me = directoryName(model.org, caller.sub, caller.emails, caller.iss);
+  return !!me && (model.org.directory || []).some((entry) => entry.name === me && entry.type !== "service") && resolve(model, me, folder, "dir").role === "admin";
 }

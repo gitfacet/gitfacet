@@ -21,7 +21,7 @@ export function SecretsView({ workspace, repoId }: { workspace: string; repoId: 
     try {
       const keyResponse = await fetch(`/api/v1/workspaces/${encodeURIComponent(workspace)}/repos/${repoId}/secrets/public-key?folder=${encodeURIComponent(folder)}`);
       const key = await keyResponse.json();
-      const { sealSecret } = await import("@/lib/ci-runners");
+      const { sealSecret } = await import("@/lib/sealed-box");
       const encrypted = sealSecret(key.public_key, value);
       const response = await fetch(`/api/v1/workspaces/${encodeURIComponent(workspace)}/repos/${repoId}/secrets`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ folder, name, key_id: key.key_id, encrypted_value: encrypted }) });
       if (!response.ok) throw new Error("Secret deposit failed");

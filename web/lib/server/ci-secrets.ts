@@ -1,6 +1,5 @@
 import "server-only";
 import { isMap, parseDocument } from "yaml";
-import { directoryName, resolve, type RepoModel } from "@/lib/acl";
 import { currentIdentity, currentSession } from "@/lib/server/session";
 import { readableRepo, writableRepo, noStore, fail } from "@/lib/server/repo-write";
 import { findOrgManagedRepo } from "@/lib/server/repo-access";
@@ -9,22 +8,12 @@ import { MAX_PERMISSIONS_BYTES } from "@/lib/permissions-edit";
 import { deriveSecretRunnerRepo } from "@/lib/ci-runners";
 import { ciRunnerClient, ciRunnerConfig, type CiRunnerTarget } from "@/lib/server/ci-runners";
 import type { RepoRecord } from "@/lib/store";
-import { SECRET_NAME, SECRET_QUOTA, validSecretName } from "@/lib/ci-secret-policy";
+import { declaredSecrets, humanFolderAdmin, SECRET_NAME, SECRET_QUOTA, validSecretName } from "@/lib/ci-secret-policy";
 
 const OPAQUE = { error: "not_found", message: "Not found" };
 export { SECRET_NAME, SECRET_QUOTA, validSecretName };
 
-export function declaredSecrets(model: RepoModel, folder: string): string[] {
-  return [...(model.perms[folder]?.folder.secrets_ci || [])];
-}
-
-export function humanFolderAdmin(model: RepoModel, folder: string, caller: { sub: string; emails: string[]; iss?: string }): boolean {
-  if (!folder || folder === ".org" || folder.startsWith(".org/")) return false;
-  const perm = model.perms[folder];
-  if (!perm || perm.folder.inherit || perm.folder.grants.some((g) => g.principal === "@all")) return false;
-  const me = directoryName(model.org, caller.sub, caller.emails, caller.iss);
-  return !!me && (model.org.directory || []).some((entry) => entry.name === me && entry.type !== "service") && resolve(model, me, folder, "dir").role === "admin";
-}
+export { declaredSecrets, humanFolderAdmin };
 
 export async function runnerTarget(repo: RepoRecord, folder = ""): Promise<CiRunnerTarget> {
   const cfg = ciRunnerConfig();

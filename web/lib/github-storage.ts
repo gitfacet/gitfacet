@@ -205,6 +205,11 @@ type TokenProviderInput = {
   now?: () => number;
   cacheMax?: number;
   timeoutMs?: number;
+  validateRepoName?: (name: string) => boolean;
+  readPermissions?: Record<string, string>;
+  writePermissions?: Record<string, string>;
+  repoAdminPermissions?: Record<string, string>;
+  repoAdminRepositories?: boolean;
   client?: {
     createInstallationToken(
       jwt: string,
@@ -334,7 +339,7 @@ export function createStorageTokenProvider(
     permissions: Record<string, string>,
     opts: TokenRequestOptions = {},
   ): Promise<Token> {
-    if (!isOpaqueRepoName(storageRepoName)) throw new StorageValidationError();
+    if (!(input.validateRepoName ?? isOpaqueRepoName)(storageRepoName)) throw new StorageValidationError();
     const cacheKey = `${kind}:${installationId}:${storageRepoName}:${JSON.stringify(permissions)}`;
     if (opts.refresh) {
       cache.delete(cacheKey);
@@ -388,7 +393,7 @@ export function createStorageTokenProvider(
         "write",
         target.installationId,
         target.storageRepoName,
-        { contents: "write", metadata: "read" },
+        input.writePermissions ?? { contents: "write", metadata: "read" },
         opts,
       ),
     repoReadToken: (target, opts) =>
@@ -396,16 +401,17 @@ export function createStorageTokenProvider(
         "read",
         target.installationId,
         target.storageRepoName,
-        { contents: "read", metadata: "read" },
+        input.readPermissions ?? { contents: "read", metadata: "read" },
         opts,
       ),
-    repoAdminToken: (target) =>
-      get(
-        "admin",
-        target.installationId,
-        target.storageRepoName,
-        { administration: "write", metadata: "read" },
-      ),
+    repoAdminToken: (target) => input.repoAdminRepositories === false
+      ? mint(target.installationId, { permissions: input.repoAdminPermissions ?? { administration: "write", metadata: "read" } })
+      : get(
+          "admin",
+          target.installationId,
+          target.storageRepoName,
+          input.repoAdminPermissions ?? { administration: "write", metadata: "read" },
+        ),
     adminProvisionToken: (installationId) =>
       mint(installationId, {
         permissions: { administration: "write", metadata: "read" },

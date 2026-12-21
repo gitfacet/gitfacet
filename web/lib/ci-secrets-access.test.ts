@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { buildModel } from "./model.ts";
-import { validSecretName } from "./ci-secret-policy.ts";
+import { declaredSecrets, humanFolderAdmin, validSecretName } from "./ci-secret-policy.ts";
 
 async function fixture(folder = "app/prod", secrets = "") {
   const rootPermissions = "version: 2\ngrants:\n  alice: admin\n";
@@ -26,4 +26,16 @@ test("service identities and inherited or root folders are refused", async () =>
   assert.equal(validSecretName("TOKEN"), true);
   assert.equal(validSecretName("GITHUB_TOKEN"), false);
   assert.equal(validSecretName("plaintext"), false);
+});
+
+test("humanFolderAdmin requires a named human admin on a closed folder", async () => {
+  const model = await fixture("app/prod", "TOKEN");
+  const alice = { sub: "user_alice", emails: [], iss: "" };
+  const service = { sub: "mch_ci", emails: [], iss: "" };
+  assert.equal(humanFolderAdmin(model, "app/prod", alice), true);
+  assert.deepEqual(declaredSecrets(model, "app/prod"), ["TOKEN"]);
+  assert.equal(humanFolderAdmin(model, "app/prod", service), false);
+  assert.equal(humanFolderAdmin(model, "", alice), false);
+  assert.equal(humanFolderAdmin(model, "missing", alice), false);
+  assert.equal(humanFolderAdmin(model, "app/prod", { sub: "unknown", emails: [], iss: "" }), false);
 });

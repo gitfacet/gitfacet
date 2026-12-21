@@ -42,17 +42,33 @@ export async function reconcileRepositoryCiSecrets(workspaceSlug: string, repoId
   const client = ciRunnerClient();
   let total = { inspected: 0, recorded: 0, deleted: 0, cleared: 0 };
   const visited = new Set<string>();
-  const sweep = async (runner: RunnerTarget, declared: string[]) => {
-    if (visited.has(runner.repoName)) return;
+  const configuredWork = Math.max(1, Math.trunc(options.maxWork ?? 100));
+  const configuredDeletes = Math.max(0, Math.trunc(options.maxDeletes ?? configuredWork));
+  let remainingWork = configuredWork;
+  let remainingDeletes = configuredDeletes;
+  const sweep = async (runner: RunnerTarget, declared: string[], historical = false) => {
+    if (visited.has(runner.repoName) || remainingWork <= 0) return;
     visited.add(runner.repoName);
+    let missingRunner = false;
     const backend: ReconcileBackend = {
       ...orphanStore,
       async listSecrets(target: RunnerTarget) {
-        try { return await client.listSecrets(target); } catch (error) { if (isMissingRunner(error)) return []; throw error; }
+        try { return await client.listSecrets(target); } catch (error) { if (isMissingRunner(error)) { missingRunner = true; return []; } throw error; }
       },
       async deleteSecret(target: RunnerTarget, name: string) { await client.deleteSecret(target, name); },
     };
-    const result = await reconcileRunnerSecrets(backend, runner, declared, options);
+    const result = await reconcileRunnerSecrets(backend, runner, declared, {
+      ...options,
+      maxWork: remainingWork,
+      maxDeletes: remainingDeletes,
+    });
+    // A GitHub list operation consumes one unit even when the repository is empty.
+    // This keeps the aggregate budget bounded across historical runner rows.
+    remainingWork = Math.max(0, remainingWork - Math.max(1, result.inspected));
+    remainingDeletes = Math.max(0, remainingDeletes - result.deleted);
+    if (historical && (missingRunner || result.inspected === 0 || (declared.length === 0 && result.deleted === result.inspected))) {
+      await query("DELETE FROM ci_runner_repos WHERE repo_id = $1 AND runner_repo = $2", [targetRepo.repo.id, runner.repoName]);
+    }
     total = {
       inspected: total.inspected + result.inspected,
       recorded: total.recorded + result.recorded,
@@ -72,7 +88,7 @@ export async function reconcileRepositoryCiSecrets(workspaceSlug: string, repoId
     [targetRepo.repo.id],
   );
   for (const row of oldRunners) {
-    await sweep({ repoName: row.runner_repo, org: row.runner_org, installationId: Number(row.installation_id) }, []);
+    await sweep({ repoName: row.runner_repo, org: row.runner_org, installationId: Number(row.installation_id) }, [], true);
   }
   return total;
 }

@@ -5,6 +5,7 @@ import { requireEnv } from "@/lib/server/env";
 import { issuerUrl } from "@/lib/server/auth";
 import { contextForSecretAs, declaredSecrets, declarationCommitAs, fail, noStore, OPAQUE, ciRunnerClient } from "@/lib/server/ci-secrets";
 import { recordCiRunnerRepo } from "@/lib/server/ci-runners";
+import { validSecretName } from "@/lib/ci-secret-policy";
 
 const requestSchema = z.union([
   z.strictObject({ action: z.literal("list"), folder: z.string() }),
@@ -53,7 +54,7 @@ export async function POST(req: Request) {
   }
   const names = declaredSecrets(ctx.model, ctx.folder);
   if (request.action === "set") {
-    if (!/^[A-Z][A-Z0-9_]{0,63}$/.test(request.name) || request.name.startsWith("GITHUB_") || request.name.startsWith("GITFACET_")) return fail(400, "invalid_request", "Invalid secret request");
+    if (!validSecretName(request.name)) return fail(400, "invalid_request", "Invalid secret request");
     if (!names.includes(request.name) && names.length >= 100) return fail(422, "quota", "A folder may declare at most 100 CI secrets.");
     try {
       await client.provisionRunner(ctx.target);

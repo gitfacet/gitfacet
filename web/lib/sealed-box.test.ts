@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import nacl from "tweetnacl";
 import { blake2b } from "@noble/hashes/blake2.js";
-import { sealSecret } from "./ci-runners.ts";
+import { sealSecret } from "./sealed-box.ts";
 
 test("browser sealed boxes unseal with the NaCl crypto_box_seal construction", () => {
   const recipient = nacl.box.keyPair();

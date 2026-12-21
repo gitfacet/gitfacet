@@ -2,6 +2,7 @@ import { z } from "zod";
 import { contextForSecret, declaredSecrets, declarationCommit, fail, noStore, OPAQUE, ciRunnerClient, visibleSecretFolders } from "@/lib/server/ci-secrets";
 import { checkOrigin } from "@/lib/org";
 import { recordCiRunnerRepo } from "@/lib/server/ci-runners";
+import { validSecretName } from "@/lib/ci-secret-policy";
 
 export const dynamic = "force-dynamic";
 type Ctx = { params: Promise<{ workspace: string; repoId: string }> };
@@ -34,7 +35,7 @@ export async function PUT(req: Request, ctx: Ctx) {
   const { repoId } = await ctx.params;
   const body = await req.json().catch(() => null);
   const parsed = putSchema.safeParse(body);
-  if (!parsed.success || !/^[A-Z][A-Z0-9_]{0,63}$/.test(parsed.data?.name || "") || parsed.data?.name.startsWith("GITHUB_") || parsed.data?.name.startsWith("GITFACET_")) return fail(400, "invalid_request", "Invalid secret request");
+  if (!parsed.success || !validSecretName(parsed.data?.name)) return fail(400, "invalid_request", "Invalid secret request");
   const c = await contextForSecret(req, repoId, parsed.data.folder);
   if (!c) return noStore(OPAQUE, 404);
   const names = declaredSecrets(c.model, c.folder);
