@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { buildModel } from "./model.ts";
 import { declaredSecrets, humanFolderAdmin, validSecretName } from "./ci-secret-policy.ts";
+import { handleSecretsDelete, handleSecretsGet, handleSecretsPut, type SecretServiceDeps } from "./ci-secrets-service.ts";
 
 async function fixture(folder = "app/prod", secrets = "") {
   const rootPermissions = "version: 2\ngrants:\n  alice: admin\n";
@@ -38,4 +39,31 @@ test("humanFolderAdmin requires a named human admin on a closed folder", async (
   assert.equal(humanFolderAdmin(model, "", alice), false);
   assert.equal(humanFolderAdmin(model, "missing", alice), false);
   assert.equal(humanFolderAdmin(model, "app/prod", { sub: "unknown", emails: [], iss: "" }), false);
+});
+
+test("injectable secret handlers keep missing runners and refusals opaque", async () => {
+  let githubCalls = 0;
+  const context = { folder: "app/prod", names: ["TOKEN"], target: {}, repoId: "repo" };
+  const deps: SecretServiceDeps = {
+    authorize: async (folder) => folder === "app/prod" ? context : null,
+    runner: {
+      provision: async () => { githubCalls += 1; },
+      publicKey: async () => ({ key_id: "key-1", public_key: "key" }),
+      list: async () => { const error = new Error("missing"); error.name = "RunnerRepoNotFoundError"; throw error; },
+      put: async () => { githubCalls += 1; },
+      remove: async () => { githubCalls += 1; },
+    },
+    commit: async () => {},
+    checkOrigin: () => true,
+  };
+  const listed = await handleSecretsGet(new Request("https://web.test/api?folder=app%2Fprod"), deps);
+  assert.equal(listed.status, 200);
+  assert.deepEqual((await listed.json()).secrets, [{ name: "TOKEN", configured: false }]);
+  const denied = await handleSecretsGet(new Request("https://web.test/api?folder=hidden"), deps);
+  assert.equal(denied.status, 404);
+  assert.equal(githubCalls, 0);
+  const plaintext = await handleSecretsPut(new Request("https://web.test/api", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ folder: "app/prod", name: "TOKEN", key_id: "key-1", encrypted_value: "cipher", value: "plaintext" }) }), deps);
+  assert.equal(plaintext.status, 400);
+  const badOrigin = await handleSecretsDelete(new Request("https://web.test/api", { method: "DELETE", headers: { "content-type": "application/json" }, body: JSON.stringify({ folder: "app/prod", name: "TOKEN" }) }), { ...deps, checkOrigin: () => false });
+  assert.equal(badOrigin.status, 403);
 });
