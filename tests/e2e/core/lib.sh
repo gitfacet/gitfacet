@@ -281,7 +281,7 @@ legacy_fr() {
     -e 's/^different-readers$/lecteurs-differents/' \
     -e 's/: branch: only the main branch is accepted/ : branche : seule la branche main est acceptée/' \
     -e 's/: branch$/ : branche/' \
-    -e 's/: fast-forward: run git pull --rebase and push again/ : avance-rapide : faites git pull --rebase puis poussez à nouveau/' \
+    -e 's/: fast-forward: run gfct sync and push again \(shallow clone: git pull --rebase\)/ : avance-rapide : faites git pull --rebase puis poussez à nouveau/' \
     -e 's/: fast-forward$/ : avance-rapide/' \
     -e 's/^fast-forward$/avance-rapide/' \
     -e 's/: merge: redo your work with git pull --rebase/ : fusion : refaites votre travail avec git pull --rebase/' \

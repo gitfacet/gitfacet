@@ -200,8 +200,7 @@ git config rebase.autoStash true`}</Pre>
             </p>
             <ul className="list-disc space-y-2 pl-6">
               <li>
-                <strong>Always sync with <Code>git pull --rebase</Code></strong> (or <Code>git pull --rebase --depth=1</Code> in shallow
-                clones). With no local commits, <Code>git fetch &amp;&amp; git reset --hard origin/main</Code> also realigns cleanly.
+                <strong>Always sync with <Code>gfct sync</Code></strong> (or <Code>git pull --rebase --depth=1</Code> in shallow clones). With no local commits, <Code>git fetch &amp;&amp; git reset --hard origin/main</Code> also realigns cleanly.
               </li>
               <li>
                 <strong>Never run <Code>git pull --no-rebase</Code>:</strong> it creates a merge commit (or fails with unrelated histories),
@@ -269,7 +268,7 @@ git config rebase.autoStash true`}</Pre>
                       Local <Code>main</Code> is behind <Code>origin/main</Code> (concurrent push or rewrite) or force-push attempted.
                     </td>
                     <td className="px-3 py-2">
-                      Run <Code>git pull --rebase</Code> (or <Code>git pull --rebase --depth=1</Code>) and push again; never force-push.
+                      Run <Code>gfct sync</Code> (or <Code>git pull --rebase --depth=1</Code> in a shallow clone) and push again; never force-push.
                     </td>
                   </tr>
                   <tr>
@@ -317,7 +316,7 @@ git config rebase.autoStash true`}</Pre>
                       Push <strong>succeeded</strong>, but your view SHA changed (for example after editing <Code>.permissions</Code>).
                     </td>
                     <td className="px-3 py-2">
-                      Do not re-push; run <Code>git pull --rebase</Code> before your next push.
+                      Do not re-push; run <Code>gfct sync</Code> before your next push.
                     </td>
                   </tr>
                   <tr>
