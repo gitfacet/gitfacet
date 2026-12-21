@@ -106,8 +106,8 @@ export default function DocsPage() {
             private with <Code>inherit: false</Code>. Nobody has access unless a rule grants it.
           </p>
           <Note>
-            Rules are read from the latest commit on <Code>main</Code>. Change them with a push, or from the repository&apos;s page in
-            the app; the new rules apply on the next clone or fetch.
+            Rules are read from the latest commit on <Code>main</Code>, which is the policy authority for every visible branch. Change
+            them with a push, or from the repository&apos;s page in the app; the new rules apply on the next clone or fetch.
           </Note>
         </section>
 
@@ -144,9 +144,22 @@ git config rebase.autoStash true`}</Pre>
           <div className="space-y-2">
             <h3 className="font-medium">Shallow clones on main</h3>
             <p>
-              GitFacet repositories serve a single branch (<Code>main</Code>). Prefer shallow clones (<Code>git clone --depth=1</Code>) by
-              default for faster fetches and minimal local storage, especially on large repositories. Shallow clones support normal
-              fast-forward pushes and sync cleanly with <Code>git pull --rebase --depth=1</Code>.
+              Prefer shallow clones (<Code>git clone --depth=1</Code>) by default for faster fetches and minimal local storage, especially
+              on large repositories. The default branch (<Code>main</Code>) is the policy authority. Create non-default branches from
+              visible tips, update them with fast-forward pushes, use a constrained <Code>--force-with-lease</Code> only for safe rewrites,
+              and delete them with a fresh lease. Tags and multi-ref pushes are refused. Changes to <Code>.permissions</Code> and
+              <Code>.org/**</Code> are allowed on <Code>main</Code> only.
+            </p>
+          </div>
+
+          <div className="space-y-2">
+            <h3 className="font-medium">Sync after a permission revocation</h3>
+            <p>
+              Use <Code>gfct sync</Code> after a permission revocation or visible history rewrite. Use <Code>git sync</Code> when the Git
+              integration provides it, or <Code>gfct sync --all</Code> for multiple local branches, including local-only branches. The
+              command preserves evidence, replays only proven visible work, and places uncertain local commits in a quarantine ref for
+              review. After alignment is complete and no quarantine remains, <Code>gfct sync --purge-local</Code> can remove verified
+              unreachable recovery objects in an exclusive clone.
             </p>
           </div>
 
@@ -268,9 +281,9 @@ git config rebase.autoStash true`}</Pre>
                   </tr>
                   <tr>
                     <td className="px-3 py-2"><Code>branch</Code></td>
-                    <td className="px-3 py-2">Pushing a non-default branch, tag, deletion, or multiple refs.</td>
+                    <td className="px-3 py-2">A tag or multi-ref push, or a branch operation outside the main-governed workflow.</td>
                     <td className="px-3 py-2">
-                      Rebase onto <Code>origin/main</Code> and push only <Code>main</Code>.
+                      Push one visible branch from an allowed tip. Keep <Code>.permissions</Code> and <Code>.org/**</Code> changes on <Code>main</Code>.
                     </td>
                   </tr>
                   <tr>
@@ -537,7 +550,8 @@ identities:
               shows up from today on; a folder taken away disappears from their history.
             </li>
             <li>
-              Only the <Code>main</Code> branch is served.
+              The default branch, normally <Code>main</Code>, governs policies and permissions. Other branches are served only when their
+              tips are visible to the caller.
             </li>
           </ul>
           <Note>

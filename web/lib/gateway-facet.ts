@@ -21,6 +21,12 @@ export type FacetTreeResponse = {
   caller_groups?: string[];
 };
 export type FacetBlobResponse = { facet_commit: string; blob_sha: string; size: number; content_base64: string };
+export type FacetBranch = { name: string; facet_commit: string };
+export type FacetBranchesResponse = {
+  status: "ok" | "empty_repo" | "unlisted" | "empty";
+  default_branch: string;
+  branches: FacetBranch[];
+};
 
 function endpoint(path: string): string {
   const raw = process.env.GITACL_GATEWAY_INTERNAL_URL || process.env.GITACL_GATEWAY_URL || process.env.GITACL_PUBLIC_URL;
@@ -59,6 +65,16 @@ export function fetchFacetTree(
     branch: request.branch,
     caller: request.caller,
     ...(request.includePolicyTexts === undefined ? {} : { include_policy_texts: request.includePolicyTexts }),
+  }, fetchImpl);
+}
+
+export function fetchFacetBranches(
+  request: { repoPath: string; caller: FacetCaller },
+  fetchImpl: typeof fetch = fetch,
+): Promise<FacetBranchesResponse> {
+  return post<FacetBranchesResponse>("/internal/facet/branches", {
+    repo_path: request.repoPath,
+    caller: request.caller,
   }, fetchImpl);
 }
 

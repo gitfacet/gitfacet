@@ -16,7 +16,7 @@ description: ${AGENT_SKILL_DESCRIPTION}
 
 # GitFacet Agent Skill
 
-GitFacet gives every person and AI agent a filtered clone of a single Git repository: clones and history include only the folders allowed by the repository's rules on its default branch (\`main\`). Only the default branch is served and writable.
+GitFacet gives every person and AI agent a filtered clone of a single Git repository: clones and history include only the folders allowed by the repository's rules. The default branch (normally \`main\`) is the policy authority for every branch.
 
 > To install or update this skill on another machine: \`npx skills add https://gitfacet.com\` (also served directly at \`https://gitfacet.com/skill.md\` and \`https://gitfacet.com/.well-known/skills/gitfacet/SKILL.md\`).
 
@@ -93,9 +93,9 @@ git config pull.rebase true
 git config rebase.autoStash true
 \`\`\`
 
-## 3. Recommended Clone and Sync Workflow (\`--depth=1\` on \`main\`)
+## 3. Recommended Clone and Multi-Branch Workflow (\`--depth=1\` on \`main\`)
 
-GitFacet repositories operate on a single branch (\`main\`). Use **shallow clones by default** for faster clones and minimal local disk usage, especially on large repositories:
+Use **shallow clones by default** for faster clones and minimal local disk usage, especially on large repositories:
 
 \`\`\`bash
 git clone --depth=1 https://git.gitfacet.com/<org>/<repo>.git
@@ -104,8 +104,10 @@ git status
 git ls-remote origin HEAD
 \`\`\`
 
-- Shallow clones support fast-forward pushes and syncing with \`git pull --rebase --depth=1\`.
-- Always push linear commits directly to \`main\` (\`git push origin main\`). Non-default branches, tags, branch creation/deletion, and force pushes are refused.
+- The default branch is the single policy authority. Non-default branches are served only when their tips are visible to the caller, and their \`.permissions\` and \`.org/**\` files are governed by the default branch.
+- Create a branch only from a visible tip, update it with a fast-forward push, and delete it with a fresh lease when it is no longer needed. A non-default branch rewrite is accepted only with one constrained \`--force-with-lease\` that satisfies the safe rewrite checks.
+- The default branch remains fast-forward-only. Tags and multi-ref pushes are refused. Changes to \`.permissions\` or \`.org/**\` are allowed on \`main\` only.
+- Use \`git push origin main\` for policy changes and \`git push origin <branch>\` for an allowed non-default branch.
 
 Every push to \`main\` is validated server-side against \`.permissions\` and \`.org/\`:
 
@@ -136,12 +138,15 @@ Because commit SHAs are computed from each user's filtered tree, revoking access
 
 ### Safe realignment commands
 
-- **Normal sync (with or without local commits):**
+- **Normal sync (with or without local commits):** use the GitFacet recovery command after a permission revocation or a rewritten visible history:
   \`\`\`bash
-  git pull --rebase              # or: git pull --rebase --depth=1 (shallow clone)
+  gfct sync
+  git sync                       # equivalent Git integration, when installed
+  gfct sync --all                # synchronize multiple local branches, including local-only branches
   \`\`\`
-  With \`gfct\`'s domain-scoped \`pull.rebase = true\` and \`rebase.autoStash = true\`, plain \`git pull\` runs the same rebase automatically.
-- **No local commits:** \`git fetch && git reset --hard origin/main\` realigns immediately.
+- \`gfct sync\` preserves evidence before fetching, replays only proven visible work, and keeps uncertain local work in a quarantine ref. Inspect \`git log <old_remote>..<quarantine_ref>\`, review the commits, then create a private review branch from the quarantine ref before recovering them.
+- Use \`gfct sync --purge-local\` only after alignment is complete, no quarantine remains, and the clone is exclusively yours. It removes verified unreachable recovery objects; it is not a substitute for reviewing quarantined work.
+- Raw \`git pull --rebase\` can still synchronize a routine unchanged history, but use \`gfct sync\` after a revocation or visible history rewrite. With \`gfct\`'s domain-scoped \`pull.rebase = true\` and \`rebase.autoStash = true\`, plain \`git pull\` runs the normal rebase automatically.
 
 ### Pitfalls to avoid
 

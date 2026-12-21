@@ -69,7 +69,7 @@ import {
 // `readerBase`: read-only reader of the repository. File contents are only ever shown there, rendered
 // on the server after checking the signed-in person's own rights (never fetched from this client).
 // `permissionsUrl`: server route that saves a folder's access as a commit (absent: read-only).
-type RepoInfo = { owner: string; name: string; url?: string | null; readerBase?: string; permissionsUrl?: string };
+type RepoInfo = { owner: string; name: string; url?: string | null; readerBase?: string; permissionsUrl?: string; branch: string; defaultBranch: string; branches: { name: string; facet_commit: string }[] };
 type VisMap = ReturnType<typeof visibilityMap> | null;
 
 const ADMIN_VIEW = "__admin__";
@@ -165,6 +165,9 @@ export default function Explorer({
   initialPath,
   initialAs,
   initialView = "",
+  branch,
+  defaultBranch,
+  branches,
   currentUser = "",
 }: {
   model: RepoModel;
@@ -174,9 +177,13 @@ export default function Explorer({
   initialAs: string;
   /** "all": the admin view of the whole repository, when it isn't the default. */
   initialView?: string;
+  branch: string;
+  defaultBranch: string;
+  branches: { name: string; facet_commit: string }[];
   /** The signed-in person's name in the directory (.org/identities.yaml), or "" when they aren't in it. */
   currentUser?: string;
 }) {
+  const router = useRouter();
   const types = useMemo(() => new Map(model.entries.map((e) => [e.path, e.type])), [model]);
   const children = useMemo(() => {
     const map = new Map<string, Entry[]>();
@@ -196,6 +203,7 @@ export default function Explorer({
   // "" is the admin view. Default to the signed-in person, so the tree shows what they can open.
   const me = users.includes(currentUser) ? currentUser : "";
   const [viewAs, setViewAs] = useState(users.includes(initialAs) ? initialAs : initialView === "all" ? "" : me);
+  const selectedBranch = branch || defaultBranch;
   const [expanded, setExpanded] = useState<Set<string>>(() => {
     const s = new Set<string>([""]);
     let d = types.get(initialPath) === "dir" ? initialPath : parentDir(initialPath);
@@ -221,13 +229,21 @@ export default function Explorer({
     if (selected) q.set("path", selected);
     if (viewAs && viewAs !== me) q.set("as", viewAs);
     if (!viewAs && me) q.set("view", "all");
+    if (selectedBranch && selectedBranch !== defaultBranch) q.set("branch", selectedBranch);
     const qs = q.toString();
     window.history.replaceState(null, "", qs ? `?${qs}` : window.location.pathname);
-  }, [selected, viewAs, me]);
+  }, [selected, viewAs, me, selectedBranch, defaultBranch]);
 
   const select = (path: string) => {
     setSelected(path);
     if (types.get(path) === "dir") setExpanded((s) => new Set(s).add(path));
+  };
+  const changeBranch = (value: string | number | null) => {
+    if (!value) return;
+    const next = new URLSearchParams(window.location.search);
+    if (String(value) === defaultBranch) next.delete("branch");
+    else next.set("branch", String(value));
+    router.push(`${window.location.pathname}${next.toString() ? `?${next}` : ""}`);
   };
   const toggle = (path: string) =>
     setExpanded((s) => {
@@ -309,7 +325,7 @@ export default function Explorer({
           <span className="hidden text-sm text-muted-foreground sm:inline">Permissions explorer</span>
         </div>
         <Separator orientation="vertical" className="mx-1 h-5" />
-        {repo.url ? <a href={`${repo.url}/tree/${sha}`} target="_blank" rel="noreferrer" className="flex items-center gap-1.5 text-sm text-muted-foreground transition-colors hover:text-foreground">
+        {repo.url ? <a href={`${repo.url}/tree/${selectedBranch}`} target="_blank" rel="noreferrer" className="flex items-center gap-1.5 text-sm text-muted-foreground transition-colors hover:text-foreground">
           <GitBranch className="size-4" />
           {repo.owner}/{repo.name}
           <Badge variant="secondary" className="rounded-md font-mono text-[11px]">
@@ -317,6 +333,22 @@ export default function Explorer({
           </Badge>
         </a> : <span className="flex items-center gap-1.5 text-sm text-muted-foreground"><GitBranch className="size-4" />{repo.owner}/{repo.name}<Badge variant="secondary" className="rounded-md font-mono text-[11px]">{sha.slice(0, 7)}</Badge></span>}
         <div className="ml-auto flex items-center gap-2">
+          <GitBranch className="size-4 text-muted-foreground" />
+          <span className="hidden text-sm text-muted-foreground md:inline">Branch</span>
+          <Select items={branches.map((item) => ({ value: item.name, label: item.name }))} value={selectedBranch} onValueChange={changeBranch}>
+            <SelectTrigger className="min-w-40">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent alignItemWithTrigger={false} align="end" className="min-w-52">
+              {branches.map((item) => (
+                <SelectItem key={item.name} value={item.name}>
+                  <GitBranch className="size-4 text-muted-foreground" />
+                  {item.name}
+                  {item.name === defaultBranch && <Badge variant="secondary" className="ml-auto rounded-md text-[10px]">default</Badge>}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
           <Eye className="size-4 text-muted-foreground" />
           <span className="hidden text-sm text-muted-foreground md:inline">View as</span>
           <Select items={viewItems} value={viewAs || ADMIN_VIEW} onValueChange={(v) => setViewAs(!v || v === ADMIN_VIEW ? "" : String(v))}>
@@ -334,6 +366,13 @@ export default function Explorer({
           </Select>
         </div>
       </header>
+
+      {selectedBranch !== defaultBranch && (
+        <div role="status" className="flex shrink-0 items-center gap-2 border-b border-sky-200 bg-sky-50 px-4 py-2 text-sm text-sky-900 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-200">
+          <GitBranch className="size-4 shrink-0" />
+          <span>Policies &amp; permissions are governed by <span className="font-medium">{defaultBranch}</span>.</span>
+        </div>
+      )}
 
       <ViewBanner viewAs={viewAs} me={me} onReset={() => setViewAs(me)} />
 
@@ -961,6 +1000,7 @@ function editMode(
   onViewAs: (u: string) => void,
   onSelect: (p: string) => void,
 ): EditMode {
+  if (repo.branch !== repo.defaultBranch) return { kind: "off", hint: `Permission files can only be edited on ${repo.defaultBranch}.` };
   if (!self || path === ".org" || path.startsWith(".org/")) return { kind: "off" };
   const dir = type === "dir" ? path : parentDir(path);
   const isAdmin = resolve(model, self, dir, "dir").role === "admin";
@@ -1170,8 +1210,8 @@ function Details({
   onViewAs: (u: string) => void;
 }) {
   const blob = (file: string) => (line?: number) => repo.url
-    ? `${repo.url}/blob/${sha}/${file}${line ? `#L${line}` : ""}`
-    : `${repo.readerBase ?? "#"}/${file.split("/").map(encodeURIComponent).join("/")}${line ? `#L${line}` : ""}`;
+    ? `${repo.url}/blob/${repo.branch}/${file}${line ? `#L${line}` : ""}`
+    : `${repo.readerBase ?? "#"}/${file.split("/").map(encodeURIComponent).join("/")}${repo.branch !== repo.defaultBranch ? `?branch=${encodeURIComponent(repo.branch)}` : ""}${line ? `#L${line}` : ""}`;
   const chain = dirChain(path, type)
     .map((d) => model.perms[d])
     .filter((p): p is NonNullable<typeof p> => Boolean(p));
@@ -1394,7 +1434,7 @@ function Details({
 
       {type === "file" && repo.readerBase && (
         <a
-          href={`${repo.readerBase}/${path.split("/").map(encodeURIComponent).join("/")}`}
+          href={`${repo.readerBase}/${path.split("/").map(encodeURIComponent).join("/")}${repo.branch !== repo.defaultBranch ? `?branch=${encodeURIComponent(repo.branch)}` : ""}`}
           className="inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground hover:underline"
         >
           <BookOpen className="size-4" />

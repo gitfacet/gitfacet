@@ -17,5 +17,5 @@ export default async function LegacyRepoPage({
   const { orgId } = await requireSession();
   const ws = orgId ? await store.getWorkspaceByOrg(orgId) : null;
   if (!ws) notFound();
-  redirect(`${replicaPath(ws.slug, `${owner}/${repo}`.toLowerCase())}${keepQuery(sp, ["path", "as"])}`);
+  redirect(`${replicaPath(ws.slug, `${owner}/${repo}`.toLowerCase())}${keepQuery(sp, ["path", "as", "view", "branch"])}`);
 }

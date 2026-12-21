@@ -34,7 +34,7 @@ export default async function ManagedRepoPage({
   searchParams,
 }: {
   params: Promise<Params>;
-  searchParams: Promise<{ path?: string; as?: string; view?: string }>;
+  searchParams: Promise<{ path?: string; as?: string; view?: string; branch?: string }>;
 }) {
   const [{ workspace: slug, repo: repoSlug }, sp] = await Promise.all([params, searchParams]);
   if (RESERVED_WORKSPACE_SECTIONS.has(repoSlug.toLowerCase())) notFound();
@@ -87,7 +87,8 @@ export default async function ManagedRepoPage({
   let explorer: React.ReactNode = <p className="text-sm text-muted-foreground">Repository contents are temporarily unavailable.</p>;
   try {
     const identity = await currentIdentity();
-    const ctx = identity ? await readerContextCore(identity, workspace.slug, repoPublicId(workspace.slug, record), { workspace, record }) : { kind: "none" as const };
+    const ctx = identity ? await readerContextCore(identity, workspace.slug, repoPublicId(workspace.slug, record), { workspace, record }, sp.branch, { includeBranches: true }) : { kind: "none" as const };
+    if (sp.branch && sp.branch !== record.defaultBranch && ctx.kind === "none") throw new Error("invalid branch");
     if (ctx.kind === "empty") {
       explorer = <p className="text-sm text-muted-foreground">This repository is empty.</p>;
     } else if (ctx.kind !== "ok") {
@@ -102,14 +103,21 @@ export default async function ManagedRepoPage({
           url: null,
           readerBase: managedReaderPath(workspace.slug, record.repoSlug),
           permissionsUrl: `/api/org/repos/${record.id}/permissions`,
+            branch: ctx.branch,
+            defaultBranch: record.defaultBranch,
+            branches: ctx.branches ?? [{ name: record.defaultBranch, facet_commit: "" }],
         }}
         initialPath={sp.path ?? ""}
         initialAs={sp.as ?? ""}
         initialView={sp.view ?? ""}
+        branch={ctx.branch}
+        defaultBranch={record.defaultBranch}
+        branches={ctx.branches ?? [{ name: record.defaultBranch, facet_commit: "" }]}
         currentUser={ctx.me ?? ""}
       />
     );
-  } catch {
+  } catch (err) {
+    if ((err as Error).message === "invalid branch") notFound();
     console.error("managed explorer: unavailable");
   }
 

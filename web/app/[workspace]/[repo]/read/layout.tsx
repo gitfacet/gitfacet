@@ -77,6 +77,7 @@ export default async function ManagedReaderLayout({
         connectHref={`${managedRepoPath(ctx.workspace.slug, ctx.record.repoSlug ?? repoSlug)}#connect`}
         integrationsHref={`/${encodeURIComponent(ctx.workspace.slug)}/integrations`}
         me={ctx.me}
+        defaultBranch={ctx.record.defaultBranch}
       />
       <div className="h-full min-w-0 flex-1">{children}</div>
     </div>
