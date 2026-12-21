@@ -19,6 +19,7 @@ import {
 import { slugify } from "./github-install.ts";
 import { isManagedRepoSlug } from "./workspace-paths.ts";
 import { normalizeOrgHandle } from "./org-handle.ts";
+import { checkOrigin } from "./org.ts";
 
 export const DEFAULT_MANAGED_REPO_SLUG = "workspace";
 
@@ -192,7 +193,7 @@ export async function handleProvisionRepoRequest(
   deps: ProvisionRequestDeps,
 ): Promise<Response> {
   try {
-    if (deps.appUrl && req.headers.get("origin") !== deps.appUrl)
+    if (!checkOrigin(req.headers.get("origin"), deps.appUrl))
       return requestJson({ error: "forbidden" }, 403);
     const session = await deps.currentSession();
     if (

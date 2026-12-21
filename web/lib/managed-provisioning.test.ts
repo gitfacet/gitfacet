@@ -232,6 +232,37 @@ test("provision request enforces origin and administrator checks", async () => {
     base,
   );
   assert.equal(foreign.status, 403);
+  const missingOrigin = await handleProvisionRepoRequest(
+    new Request("https://app.example.test/api/org/repos/provision", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    }),
+    base,
+  );
+  assert.equal(missingOrigin.status, 403);
+  assert.equal(
+    (await handleProvisionRepoRequest(
+      new Request("https://app.example.test/api/org/repos/provision", {
+        method: "POST",
+        headers: { origin: "https://app.example.test", "content-type": "application/json" },
+        body: "{}",
+      }),
+      { ...base, appUrl: undefined },
+    )).status,
+    403,
+  );
+  assert.equal(
+    (await handleProvisionRepoRequest(
+      new Request("https://app.example.test/api/org/repos/provision", {
+        method: "POST",
+        headers: { origin: "https://app.example.test", "content-type": "application/json" },
+        body: "{}",
+      }),
+      { ...base, appUrl: "" },
+    )).status,
+    403,
+  );
   const ok = await handleProvisionRepoRequest(
     new Request("https://app.example.test/api/org/repos/provision", {
       method: "POST",
