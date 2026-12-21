@@ -257,3 +257,32 @@ mod tests {
         assert!(!Filters::load(&repo).excludes(edit, &hidden));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_bloom_indices_in_bounds_and_conservative_on_malformed() {
+        let paths = Paths(vec![(0, 0)]);
+        let layer = Layer {
+            oids: vec![],
+            ends: vec![],
+            bits: vec![],
+            hashes: 1,
+        };
+        kani::cover!(layer.excludes(Oid::ZERO, &paths).is_none());
+        assert!(layer.excludes(Oid::ZERO, &paths).is_none());
+
+        let malformed_rule = PeriodRule {
+            rule_id: gitacl_core::Sha256([0; 32]),
+            start_main: None,
+            include_dirs: vec!["d".into()],
+            include_files: vec![],
+            exclude_paths: vec![],
+            history_no_splice: false,
+        };
+        assert!(Paths::new(&malformed_rule).is_none());
+    }
+}

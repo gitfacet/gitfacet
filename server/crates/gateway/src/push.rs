@@ -979,6 +979,18 @@ where
             tracing::info!(user_id = %log_id(user), "push cancelled before the upstream write: nothing written");
             return std::future::pending().await;
         }
+        if !is_main {
+            // Git Smart HTTP cannot atomically assert an unchanged `main` refspec on hosted
+            // upstreams. Re-read it immediately before the write to narrow that conditional M4
+            // window. The lease below still protects the pushed branch itself.
+            let fresh_main = match app.gw.policy.branches_only(s).await {
+                Ok(snapshot) => snapshot,
+                Err(error) => return Ok(Verdict::Http(app.rules_failure(s, user, &error).await)),
+            };
+            if fresh_main.heads.get(default) != Some(&policy.main_head) {
+                return refuse(Code::FastForward);
+            }
+        }
         let write_started = Instant::now();
         let push_args = [
             "push",
@@ -2924,7 +2936,8 @@ impl Work {
         let listing = self.run_index(&["ls-files", "-z"], b"").await?;
         let mut tree = PathSet::default();
         for path in listing.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-            tree.insert(&String::from_utf8_lossy(path));
+            let path = std::str::from_utf8(path).context("replay: non-UTF-8 tree path")?;
+            tree.insert(path);
         }
         let mut parent = head.to_string();
         for c in pushed {

@@ -738,6 +738,53 @@
       ],
       "outputs": []
     },
+    "formal": {
+      "inputs": [
+        "formal/**",
+        "!formal/node_modules/**",
+        "!formal/node_modules",
+        "!formal/rust/target",
+        "!formal/lean/.lake",
+        "server/**",
+        "web/**",
+        "!formal/lean/.lake/**",
+        "!formal/rust/target/**",
+        "!**/target/**",
+        "!**/node_modules/**",
+        "!**/.lake/**",
+        "!**/.ci-out/**",
+        "!**/.turbo/**",
+        "!**/*.tsbuildinfo",
+        "!web/.next/**",
+        "!web/.next-*",
+        "!web/.next-*/**",
+        "!web/.vercel/**",
+        "!web/.clerk/**",
+        "!web/next-env.d.ts",
+        "!web/.dev-local",
+        "!web/.dev-local/**",
+        "!web/.env",
+        "!web/.env[!.]*",
+        "!web/.env.[!e]*",
+        "!**/.env.local",
+        "!**/*.local.env",
+        "!**/.work/**",
+        "!**/__pycache__/**",
+        "!**/*.pyc",
+        "!**/*.tfplan",
+        "!**/plan.bin",
+        "!**/*.tfstate",
+        "!**/*.tfstate.backup",
+        "!**/.terraform/**"
+      ],
+      "outputs": [],
+      "env": [
+        "LEAN_VERSION",
+        "LEAN_TOOLCHAIN",
+        "RUN_KANI",
+        "SKIP_KANI"
+      ]
+    },
     "idp": {
       "inputs": [
         "tests/idp/**",

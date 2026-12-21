@@ -84,6 +84,12 @@ impl NativePeriodRule {
         })
     }
 
+    fn dir_allows_fresh_child(&self, prefix: &str) -> bool {
+        // `_` is a legal real path and can itself be excluded. Use a reserved-looking synthetic
+        // name so an exact exclusion of one child cannot make the whole directory appear empty.
+        self.matches_parts(prefix, "/__gitfacet_fresh_child__")
+    }
+
     /// Returns whether a directory prefix (e.g. `"rh"` or `""` for root) can contain any
     /// visible descendant file or directory.
     pub fn may_have_visible_descendants(&self, dir_prefix: &str) -> bool {
@@ -95,11 +101,11 @@ impl NativePeriodRule {
             path.strip_prefix(prefix)
                 .is_some_and(|rest| rest.starts_with('/'))
         };
-        self.matches_parts(prefix, "/_")
+        self.dir_allows_fresh_child(prefix)
             || self
                 .include_dirs
                 .iter()
-                .any(|dir| below(dir) && self.matches_parts(dir, "_"))
+                .any(|dir| below(dir) && self.dir_allows_fresh_child(dir.trim_end_matches('/')))
             || self
                 .include_files
                 .iter()
@@ -976,9 +982,10 @@ mod tests {
                     !rule.include_dirs.is_empty() || !rule.include_files.is_empty()
                 } else {
                     let slash = format!("{prefix}/");
-                    rule.matches_path(&format!("{slash}_"))
+                    rule.dir_allows_fresh_child(prefix)
                         || rule.include_dirs.iter().any(|dir| {
-                            dir.starts_with(&slash) && rule.matches_path(&format!("{dir}_"))
+                            dir.starts_with(&slash)
+                                && rule.dir_allows_fresh_child(dir.trim_end_matches('/'))
                         })
                         || rule
                             .include_files
@@ -1105,5 +1112,40 @@ mod tests {
             ),
         );
         assert!(history.view_native("alice").unwrap().is_none());
+    }
+
+    #[test]
+    fn excluded_directory_probe_does_not_hide_fresh_visible_children() {
+        let rule = NativePeriodRule {
+            start_main: None,
+            include_dirs: vec!["docs/".into()],
+            include_files: vec![],
+            exclude_paths: vec!["docs/_".into()],
+            history_no_splice: false,
+        };
+        assert!(rule.may_have_visible_descendants("docs"));
+        assert!(rule.matches_path("docs/item"));
+        assert!(!rule.matches_path("docs/_/item"));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_native_rule_fresh_child_survives_exact_exclusion() {
+        let rule = NativePeriodRule {
+            start_main: None,
+            include_dirs: vec!["docs/".into()],
+            include_files: vec![],
+            exclude_paths: vec!["docs/_".into()],
+            history_no_splice: false,
+        };
+        kani::cover!(rule.may_have_visible_descendants("docs"));
+        assert!(rule.may_have_visible_descendants("docs"));
+        assert!(rule.matches_path("docs/item"));
+        assert!(!rule.matches_path("docs/_/item"));
     }
 }

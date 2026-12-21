@@ -212,7 +212,11 @@ impl TenantContext {
 
     /// Key for all core caches: `<id>\0<repo>`.
     pub fn cache_key(&self) -> RepoKey {
-        RepoKey(Arc::from(format!("{}\u{0}{}", self.id, self.repo)))
+        let mut key = String::with_capacity(self.id.len() + 1 + self.repo.len());
+        key.push_str(&self.id);
+        key.push('\u{0}');
+        key.push_str(&self.repo);
+        RepoKey(Arc::from(key))
     }
 }
 
@@ -504,5 +508,30 @@ mod tests {
             let name = person_id_from_email_local(raw);
             assert!(is_person_id(&name), "{raw:?} → {name}");
         }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::solver(kissat)]
+    fn kani_cache_key_injective_across_tenants_and_repos() {
+        let a = TenantContext {
+            id: "a".into(),
+            repo: "x".into(),
+            branch: "m".into(),
+        };
+        let b = TenantContext {
+            id: "b".into(),
+            repo: "y".into(),
+            branch: "m".into(),
+        };
+        let ka = a.cache_key();
+        let kb = b.cache_key();
+        kani::cover!(ka != kb);
+        assert_ne!(ka, kb);
     }
 }

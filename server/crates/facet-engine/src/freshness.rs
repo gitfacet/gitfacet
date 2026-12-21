@@ -14,6 +14,53 @@ pub struct FreshnessGate {
     branch_fences: Arc<RwLock<HashMap<(FacetKey, String), Oid>>>,
 }
 
+/// Pure fail-closed classification shared by the I/O-backed freshness check and Kani.
+/// Placeholder object IDs are replaced with the checked values by `FreshnessGate::check`.
+pub(crate) fn decide_freshness(
+    fenced: bool,
+    periods_match: bool,
+    metadata_valid: bool,
+    rules_compatible: bool,
+    head_matches: bool,
+    lag_allowed: bool,
+) -> FreshnessDecision {
+    if fenced {
+        return FreshnessDecision::NeverServe {
+            reason: NeverServeReason::FenceArmed,
+            requires_rebuild: false,
+        };
+    }
+    if !periods_match {
+        return FreshnessDecision::NeverServe {
+            reason: NeverServeReason::InvalidRules,
+            requires_rebuild: true,
+        };
+    }
+    if !metadata_valid {
+        return FreshnessDecision::NeverServe {
+            reason: NeverServeReason::CorruptMetadata,
+            requires_rebuild: true,
+        };
+    }
+    if !rules_compatible {
+        return FreshnessDecision::NeverServe {
+            reason: NeverServeReason::Revoked,
+            requires_rebuild: true,
+        };
+    }
+    if head_matches || lag_allowed {
+        FreshnessDecision::ServeNow {
+            facet_tip: None,
+            upstream_tip: Oid::ZERO,
+        }
+    } else {
+        FreshnessDecision::UpdateFirst {
+            previous_tip: None,
+            checkpoint: None,
+        }
+    }
+}
+
 impl std::fmt::Debug for FreshnessGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FreshnessGate")
@@ -212,16 +259,29 @@ impl FreshnessGate {
             periods_blob_oid: periods_id,
             periods_hash: stored.filter_hash,
         });
-        if upstream_tip == request.remote_head || request.allow_content_lag {
-            Ok(FreshnessDecision::ServeNow {
+        match decide_freshness(
+            false,
+            true,
+            true,
+            true,
+            upstream_tip == request.remote_head,
+            request.allow_content_lag,
+        ) {
+            FreshnessDecision::ServeNow { .. } => Ok(FreshnessDecision::ServeNow {
                 facet_tip: facet,
                 upstream_tip,
-            })
-        } else {
-            Ok(FreshnessDecision::UpdateFirst {
+            }),
+            FreshnessDecision::UpdateFirst { .. } => Ok(FreshnessDecision::UpdateFirst {
                 previous_tip: facet,
                 checkpoint,
-            })
+            }),
+            FreshnessDecision::NeverServe {
+                reason,
+                requires_rebuild,
+            } => Ok(FreshnessDecision::NeverServe {
+                reason,
+                requires_rebuild,
+            }),
         }
     }
 }
@@ -312,4 +372,38 @@ pub fn rules_semantically_equal(
 pub fn fresh_gate_for(repo: &FacetRepository) -> FreshnessGate {
     let _ = repo.path();
     FreshnessGate::new()
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_freshness_never_serves_when_fenced_or_mismatched() {
+        let fenced = kani::any::<bool>();
+        let periods_match = kani::any::<bool>();
+        let metadata_valid = kani::any::<bool>();
+        let rules_compatible = kani::any::<bool>();
+        let head_matches = kani::any::<bool>();
+        let lag_allowed = kani::any::<bool>();
+        let decision = decide_freshness(
+            fenced,
+            periods_match,
+            metadata_valid,
+            rules_compatible,
+            head_matches,
+            lag_allowed,
+        );
+        let can_serve = !fenced
+            && periods_match
+            && metadata_valid
+            && rules_compatible
+            && (head_matches || lag_allowed);
+        kani::cover!(can_serve);
+        assert_eq!(
+            matches!(decision, FreshnessDecision::ServeNow { .. }),
+            can_serve
+        );
+    }
 }

@@ -904,6 +904,89 @@ async fn concurrent_calls_share_one_request() {
 }
 
 #[tokio::test]
+async fn delayed_grant_started_before_purge_never_resurrects() {
+    let (fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
+    fake.inner.lock().unwrap().delay = Duration::from_millis(250);
+    let resolver = Arc::new(ControlPlaneResolver::new(cfg(&url)).unwrap());
+    let pending = {
+        let resolver = resolver.clone();
+        tokio::spawn(async move { resolve(&resolver, "acme/brain", "user_1").await })
+    };
+    while fake.calls.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    resolver.purge_tenant(WS).await.unwrap();
+    assert!(matches!(
+        pending.await.unwrap(),
+        Err(TenantError::Unavailable(_))
+    ));
+    assert_eq!(resolver.cache_sizes(), (0, 0));
+    fake.inner.lock().unwrap().delay = Duration::ZERO;
+    assert!(resolve(&resolver, "acme/brain", "user_1").await.is_ok());
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn delayed_denial_started_before_purge_does_not_poison_new_generation() {
+    let (fake, url) = start(403, serde_json::json!({"error":"forbidden"})).await;
+    fake.inner.lock().unwrap().delay = Duration::from_millis(250);
+    let resolver = Arc::new(ControlPlaneResolver::new(cfg(&url)).unwrap());
+    let pending = {
+        let resolver = resolver.clone();
+        tokio::spawn(async move { resolve(&resolver, "acme/brain", "user_1").await })
+    };
+    while fake.calls.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    resolver.purge_tenant(WS).await.unwrap();
+    assert!(matches!(
+        pending.await.unwrap(),
+        Err(TenantError::Unavailable(_))
+    ));
+    assert_eq!(resolver.cache_sizes(), (0, 0));
+    {
+        let mut state = fake.inner.lock().unwrap();
+        state.status = 200;
+        state.body = grant_body("acme/brain", &in_hours(1));
+        state.delay = Duration::ZERO;
+    }
+    assert!(resolve(&resolver, "acme/brain", "user_1").await.is_ok());
+    assert_eq!(resolver.cache_sizes(), (1, 1));
+}
+
+#[tokio::test]
+async fn waiters_before_and_after_purge_are_isolated_by_generation() {
+    let (fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
+    fake.inner.lock().unwrap().delay = Duration::from_millis(250);
+    let resolver = Arc::new(ControlPlaneResolver::new(cfg(&url)).unwrap());
+    let mut before = Vec::new();
+    for _ in 0..3 {
+        let resolver = resolver.clone();
+        before.push(tokio::spawn(async move {
+            resolve(&resolver, "acme/brain", "user_1").await
+        }));
+    }
+    while fake.calls.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    resolver.purge_tenant(WS).await.unwrap();
+    fake.inner.lock().unwrap().delay = Duration::ZERO;
+    let after = {
+        let resolver = resolver.clone();
+        tokio::spawn(async move { resolve(&resolver, "acme/brain", "user_1").await })
+    };
+    assert!(after.await.unwrap().is_ok());
+    for waiter in before {
+        assert!(matches!(
+            waiter.await.unwrap(),
+            Err(TenantError::Unavailable(_))
+        ));
+    }
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(resolver.cache_sizes(), (1, 1));
+}
+
+#[tokio::test]
 async fn token_never_cached_more_than_45_minutes() {
     // Far expiry: capped at 45 min.
     let (_f, url) = start(200, grant_body("acme/brain", &in_hours(10))).await;
@@ -1037,12 +1120,12 @@ async fn purge_tenant_evicts_slug_keyed_managed_and_byo_caches() {
         c.refresh.insert("ovrsea/gh/acme/repo".into());
         c.refresh.insert("other-org/other-repo".into());
     }
-    r.inflight
-        .lock()
-        .unwrap()
-        .insert(("user_1".into(), "ovrsea/workspace".into()), Arc::default());
     r.inflight.lock().unwrap().insert(
-        ("user_3".into(), "other/gh/other-org/other-repo".into()),
+        ("user_1".into(), "ovrsea/workspace".into(), 0),
+        Arc::default(),
+    );
+    r.inflight.lock().unwrap().insert(
+        ("user_3".into(), "other/gh/other-org/other-repo".into(), 0),
         Arc::default(),
     );
 
@@ -1073,6 +1156,6 @@ async fn purge_tenant_evicts_slug_keyed_managed_and_byo_caches() {
     drop(c);
 
     let inflight = r.inflight.lock().unwrap();
-    assert!(!inflight.contains_key(&("user_1".into(), "ovrsea/workspace".into())));
-    assert!(inflight.contains_key(&("user_3".into(), "other/gh/other-org/other-repo".into())));
+    assert!(!inflight.contains_key(&("user_1".into(), "ovrsea/workspace".into(), 0)));
+    assert!(inflight.contains_key(&("user_3".into(), "other/gh/other-org/other-repo".into(), 0)));
 }

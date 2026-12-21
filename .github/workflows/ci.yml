@@ -28,6 +28,11 @@ env:
   CI_CACHE_SALT: ${{ vars.CI_CACHE_SALT }}
   CI_HEAVY_RUNNER: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
   RUST_TOOLCHAIN: 1.99.0
+  LEAN_VERSION: v4.36.0
+  LEAN_TOOLCHAIN: leanprover/lean4:v4.36.0
+  ELAN_VERSION: v4.5.0
+  ELAN_SHA256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+  ELAN_SHA256_ARM64: bcbd317af7c5b6a14c55cbaa601045f4bd2513ec36ae38cc0764bd894e270695
   TRIVY_VERSION: 0.76.2
   TRIVY_SHA256: bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
   TRIVY_SHA256_ARM64: ab9d51f86e6a5fb936f605faff6b593ac51bc378fff4d3e8b9d58358b9c367c3
@@ -346,6 +351,35 @@ jobs:
       - name: Check machine prerequisites
         run: bash tests/ci/tasks.sh prereqs
 
+      - name: Install pinned Lean toolchain
+        env:
+          LEAN_TOOLCHAIN: ${{ env.LEAN_TOOLCHAIN }}
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64)
+              elan_archive="elan-x86_64-unknown-linux-gnu.tar.gz"
+              elan_sha="$ELAN_SHA256"
+              ;;
+            aarch64|arm64)
+              elan_archive="elan-aarch64-unknown-linux-gnu.tar.gz"
+              elan_sha="$ELAN_SHA256_ARM64"
+              ;;
+            *)
+              echo "::error::unsupported architecture: $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          curl -fsSL -o "$RUNNER_TEMP/elan.tgz" \
+            "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/$elan_archive"
+          printf '%s  %s\n' "$elan_sha" "$RUNNER_TEMP/elan.tgz" | sha256sum --strict -c -
+          tar -xzf "$RUNNER_TEMP/elan.tgz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/elan-init" -y --default-toolchain none --no-modify-path
+          echo "$HOME/.elan/bin" >>"$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$LEAN_TOOLCHAIN"
+          "$HOME/.elan/bin/elan" run "$LEAN_TOOLCHAIN" lean --version | grep -F 'version 4.36.0,'
+          docker pull "leanprover/lean4:${LEAN_VERSION}"
+
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         if: steps.runner_env.outputs.prebaked_rust != 'true'
         with:
@@ -368,7 +402,10 @@ jobs:
           workspaces: |
             server
             cli
-          shared-key: rust-server-cli
+            formal/rust
+          cache-directories: |
+            formal/rust/target
+          shared-key: rust-server-cli-formal
           save-if: false
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         if: steps.runner_env.outputs.prebaked_cargo_tools != 'true'

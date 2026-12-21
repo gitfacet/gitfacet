@@ -22,7 +22,7 @@ mkdir -p "$OUT/locks"
 
 # Every task of a full run (pull request); `sbom` is added on pushes to main.
 TASKS="server-rust cli-rust rust-deps e2e-phase0 e2e-core e2e-oidc e2e-multitenant dist-checks
-e2e-security-1 e2e-security-2 e2e-load-1 e2e-load-2 e2e-load-3 image-scan public-export public-sync workflow-lint web idp"
+e2e-security-1 e2e-security-2 e2e-load-1 e2e-load-2 e2e-load-3 image-scan public-export public-sync workflow-lint web formal idp"
 
 # Commands the tasks expect on the machine (GitHub's ubuntu-latest has them all). The workflow
 # installs the rest itself (Node, Rust, cargo tools, Trivy, actionlint, zizmor, buildx); `prereqs`
@@ -452,6 +452,11 @@ task_web_unlocked() {
   NEXT_TELEMETRY_DISABLED=1 compute 6 npm run build
 }
 task_web() { locked web-npm task_web_unlocked; }
+task_formal_unlocked() {
+  (cd web && web_npm_ci_unlocked)
+  bash formal/scripts/verify.sh
+}
+task_formal() { locked web-npm task_formal_unlocked; }
 task_idp() {
   (cd tests/idp && npm ci --prefer-offline --ignore-scripts --no-fund --no-audit && npm audit --omit=dev --audit-level=high && npm audit signatures)
   tests/idp/run.sh
@@ -469,6 +474,7 @@ needs() {
     sbom) echo rust cargo-tools buildx scanners node ;;
     public-export) echo rust buildx scanners ;;
     workflow-lint) echo scanners node ;;
+    formal) echo rust node lean ;;
     web | idp) echo node ;;
     *) echo "unknown task: $1" >&2; return 1 ;;
   esac

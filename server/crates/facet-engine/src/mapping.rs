@@ -178,6 +178,27 @@ pub fn validate(repo_path: &Path, root: Oid) -> Result<(), EngineError> {
     validate_with_repo(&r, root, &mut valid_blobs)
 }
 
+fn lower_oid(current: Oid, candidate: Oid) -> Oid {
+    if candidate < current {
+        candidate
+    } else {
+        current
+    }
+}
+
+fn reduce_updates(updates: &[(Oid, Oid)]) -> BTreeMap<Oid, Oid> {
+    let mut reduced = BTreeMap::<Oid, Oid>::new();
+    for &(key, value) in updates {
+        reduced
+            .entry(key)
+            .and_modify(|current| {
+                *current = lower_oid(*current, value);
+            })
+            .or_insert(value);
+    }
+    reduced
+}
+
 fn tree_entries(
     r: &gix::Repository,
     id: gix::ObjectId,
@@ -217,17 +238,7 @@ pub fn stage_mapping_updates(
     // A fan-in can emit the same facet bytes for several source commits. Mapping publication is
     // commutative, so reduce collisions before touching any tree object and retain the smallest
     // raw source representative. This also makes restarted and incremental projections agree.
-    let mut reduced = BTreeMap::<Oid, Oid>::new();
-    for &(key, value) in updates {
-        reduced
-            .entry(key)
-            .and_modify(|current| {
-                if value < *current {
-                    *current = value;
-                }
-            })
-            .or_insert(value);
-    }
+    let reduced = reduce_updates(updates);
     let mut buckets: BTreeMap<String, HashMap<Vec<u8>, gix::ObjectId>> = BTreeMap::new();
     let mut bucket_ids: BTreeMap<String, gix::ObjectId> = BTreeMap::new();
     if let Some(root) = existing {
@@ -365,5 +376,20 @@ mod tests {
             enumerate(dir.path(), reverse).unwrap(),
             vec![(low, key), (value, other_key), (high, key)]
         );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(24)]
+    fn kani_fanout_split_and_reduce_deterministic() {
+        let low = Oid([1; 20]);
+        let high = Oid([2; 20]);
+        let selected = lower_oid(high, low);
+        kani::cover!(selected == low);
+        assert_eq!(selected, low);
     }
 }

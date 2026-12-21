@@ -69,7 +69,15 @@ impl Acl {
 
     /// A service account reads and writes at most: `admin` would let it change its own rights.
     fn cap(&self, user: &str, role: Option<Role>) -> Option<Role> {
-        if self.is_service(user) {
+        let kind = self
+            .users
+            .get(user)
+            .map_or(IdentityKind::User, |entry| entry.kind);
+        Self::cap_role(kind, role)
+    }
+
+    fn cap_role(kind: IdentityKind, role: Option<Role>) -> Option<Role> {
+        if kind == IdentityKind::Service {
             role.map(|r| r.min(Role::Write))
         } else {
             role
@@ -143,6 +151,59 @@ mod tests {
         assert_eq!(
             dir_chain("a/b/c").collect::<Vec<_>>(),
             vec!["", "a", "a/b", "a/b/c"]
+        );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn role(value: u8) -> Role {
+        match value % 3 {
+            0 => Role::Read,
+            1 => Role::Write,
+            _ => Role::Admin,
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn kani_cap_never_allows_service_admin() {
+        let r = role(kani::any());
+        kani::cover!(r == Role::Admin);
+        assert_ne!(
+            Acl::cap_role(IdentityKind::Service, Some(r)),
+            Some(Role::Admin)
+        );
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn kani_apply_inherit_false_severs_previous_role() {
+        let acl = Acl::default();
+        let scope = Scope {
+            inherit: false,
+            push_mode: None,
+            history_on_grant: None,
+            grants: std::collections::BTreeMap::new(),
+        };
+        let a = kani::any::<u8>();
+        let b = kani::any::<u8>();
+        let acc_a = (a % 4).checked_sub(1).map(role);
+        let acc_b = (b % 4).checked_sub(1).map(role);
+        kani::cover!(acc_a != acc_b);
+        assert_eq!(acl.apply(&scope, "u", acc_a), acl.apply(&scope, "u", acc_b));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_service_never_in_scope_admins_or_dir_file_role() {
+        let r = role(kani::any());
+        kani::cover!(r == Role::Admin);
+        assert_ne!(
+            Acl::cap_role(IdentityKind::Service, Some(r)),
+            Some(Role::Admin)
         );
     }
 }

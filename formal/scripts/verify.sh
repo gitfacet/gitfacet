@@ -56,12 +56,18 @@ JS
 )
 
 section "Stateright, Lean conformance and differential properties"
-cargo test --manifest-path formal/rust/Cargo.toml
-cargo clippy --manifest-path formal/rust/Cargo.toml --all-targets -- -D warnings
+cargo test --locked --manifest-path formal/rust/Cargo.toml
+cargo clippy --locked --manifest-path formal/rust/Cargo.toml --all-targets -- -D warnings
 cargo fmt --manifest-path formal/rust/Cargo.toml --check
 
 section "Production ACL, core and facet engine"
-cargo test --manifest-path server/Cargo.toml -p acl -p gitacl-core -p gitfacet-engine
+cargo test --locked --manifest-path server/Cargo.toml -p acl -p gitacl-core -p gitfacet-engine -p git-acl-gateway --test route_manifest_tests
+cargo test --locked --manifest-path server/Cargo.toml -p acl -p gitacl-core -p gitfacet-engine
 
 section "Web conformance, route inventory and permissions origin checks"
-(cd web && node --test lib/acl.formal.test.ts lib/route-manifest.test.ts lib/permissions-route.test.ts)
+(cd web && node --test lib/acl.formal.test.ts lib/route-manifest.test.ts lib/permissions-route.test.ts lib/auth-redirect.test.ts)
+
+if [[ "${RUN_KANI:-0}" == 1 || ( "${SKIP_KANI:-0}" != 1 && -n "$(command -v cargo-kani || true)" ) ]]; then
+  section "Kani bounded harnesses"
+  bash formal/scripts/verify-kani.sh
+fi

@@ -43,11 +43,28 @@ pub(crate) struct Item {
 
 /// Reject rather than escape: a botched escape could widen the view.
 /// Public: push validation applies the same allowlist (SEC-14).
+fn safe_path_bytes(bytes: &[u8]) -> bool {
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+    {
+        return false;
+    }
+    let mut start = 0;
+    for i in 0..=bytes.len() {
+        if i == bytes.len() || bytes[i] == b'/' {
+            let segment = &bytes[start..i];
+            if segment == b"." || segment == b".." {
+                return false;
+            }
+            start = i.saturating_add(1);
+        }
+    }
+    true
+}
+
 pub fn check(path: &str) -> Result<(), CompileError> {
-    let ok = path
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'));
-    if ok && !path.split('/').any(|s| s == "." || s == "..") {
+    if safe_path_bytes(path.as_bytes()) {
         Ok(())
     } else {
         Err(CompileError::UnsafePath(path.to_string()))
@@ -237,5 +254,22 @@ pub(crate) fn render(items: &[Item]) -> Option<String> {
         0 => None,
         1 => parts.into_iter().next(),
         _ => Some(format!(":[{}]", parts.join(","))),
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn kani_compile_check_rejects_unsafe_chars_and_dot_segments() {
+        let selector = kani::any::<u8>();
+        kani::cover!(selector % 8 == 3);
+        assert!(safe_path_bytes(b"a/b-_.9"));
+        for path in ["a/./b", "a/../b", "a b", "a?b"] {
+            kani::cover!(path == "a/../b");
+            assert!(!safe_path_bytes(path.as_bytes()));
+        }
     }
 }

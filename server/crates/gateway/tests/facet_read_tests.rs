@@ -1024,6 +1024,52 @@ async fn all_personas_statuses_batches_and_revocation_fence_over_http() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn facet_blob_expected_commit_pins_are_atomic_and_hide_unauthorized_resources() {
+    let fixture = start_fixture(false).await;
+    let (tree_status, tree) = post_signed(
+        fixture.address,
+        "/internal/facet/tree",
+        json!({ "repo_path": "org/repo", "branch": "main", "caller": caller("alice") }),
+        "pin-tree-0000001",
+    )
+    .await;
+    assert_eq!(tree_status, StatusCode::OK);
+    let commit = tree["facet_commit"].as_str().unwrap();
+    let (matching, _) = post_signed(
+        fixture.address,
+        "/internal/facet/blob",
+        json!({ "repo_path": "org/repo", "branch": "main", "caller": caller("alice"), "path": "README.md", "expected_facet_commit": commit }),
+        "pin-match-0000001",
+    )
+    .await;
+    assert_eq!(matching, StatusCode::OK);
+    let (malformed, _) = post_signed(
+        fixture.address,
+        "/internal/facet/blob",
+        json!({ "repo_path": "org/repo", "branch": "main", "caller": caller("alice"), "path": "README.md", "expected_facet_commit": "not-an-oid" }),
+        "pin-bad-00000001",
+    )
+    .await;
+    assert_eq!(malformed, StatusCode::BAD_REQUEST);
+    let (stale, _) = post_signed(
+        fixture.address,
+        "/internal/facet/blobs",
+        json!({ "repo_path": "org/repo", "branch": "main", "caller": caller("alice"), "paths": ["README.md"], "expected_facet_commit": "0".repeat(40) }),
+        "pin-stale-0000001",
+    )
+    .await;
+    assert_eq!(stale, StatusCode::CONFLICT);
+    let (hidden, _) = post_signed(
+        fixture.address,
+        "/internal/facet/blob",
+        json!({ "repo_path": "org/repo", "branch": "main", "caller": caller("bob"), "path": "secret/flag.txt", "expected_facet_commit": "0".repeat(40) }),
+        "pin-hidden-0000001",
+    )
+    .await;
+    assert_eq!(hidden, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_upstream_repo_returns_empty_repo_status_and_404_blob() {
     let fixture = start_fixture(true).await;
     let (status, tree) = post_signed(

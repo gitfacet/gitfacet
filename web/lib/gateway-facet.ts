@@ -79,14 +79,20 @@ export function fetchFacetBranches(
 }
 
 export function fetchFacetBlob(
-  request: { repoPath: string; branch: string; caller: FacetCaller; path: string },
+  request: { repoPath: string; branch: string; caller: FacetCaller; path: string; expectedFacetCommit?: string },
   fetchImpl: typeof fetch = fetch,
 ): Promise<FacetBlobResponse> {
-  return post<FacetBlobResponse>("/internal/facet/blob", { repo_path: request.repoPath, branch: request.branch, caller: request.caller, path: request.path }, fetchImpl);
+  return post<FacetBlobResponse>("/internal/facet/blob", {
+    repo_path: request.repoPath,
+    branch: request.branch,
+    caller: request.caller,
+    path: request.path,
+    ...(request.expectedFacetCommit === undefined ? {} : { expected_facet_commit: request.expectedFacetCommit }),
+  }, fetchImpl);
 }
 
 export function fetchFacetBlobs(
-  request: { repoPath: string; branch: string; caller: FacetCaller; paths: string[] },
+  request: { repoPath: string; branch: string; caller: FacetCaller; paths: string[]; expectedFacetCommit?: string },
   fetchImpl: typeof fetch = fetch,
 ): Promise<{ facet_commit: string; blobs: Record<string, FacetBlobResponse | null> }> {
   return post("/internal/facet/blobs", {
@@ -94,6 +100,7 @@ export function fetchFacetBlobs(
     branch: request.branch,
     caller: request.caller,
     paths: request.paths,
+    ...(request.expectedFacetCommit === undefined ? {} : { expected_facet_commit: request.expectedFacetCommit }),
   }, fetchImpl);
 }
 

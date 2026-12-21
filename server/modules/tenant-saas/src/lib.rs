@@ -23,6 +23,7 @@
 //! `Debug` nor `Display`.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -484,7 +485,8 @@ pub struct ControlPlaneResolver {
     cfg: SaasConfig,
     http: reqwest::Client,
     caches: Mutex<Caches>,
-    inflight: Mutex<HashMap<(String, String), Flight>>,
+    purge_gen: AtomicU64,
+    inflight: Mutex<HashMap<(String, String, u64), Flight>>,
 }
 
 impl std::fmt::Debug for ControlPlaneResolver {
@@ -535,6 +537,7 @@ impl ControlPlaneResolver {
             cfg,
             http,
             caches: Mutex::new(Caches::default()),
+            purge_gen: AtomicU64::new(0),
             inflight: Mutex::new(HashMap::new()),
         })
     }
@@ -569,14 +572,22 @@ impl ControlPlaneResolver {
 
     /// Single network call at a time for the same key; concurrent callers share its result.
     async fn shared_call(&self, subject: &str, t: &SaasTarget) -> Outcome {
-        let key = (subject.to_string(), t.key());
-        let cell = self
-            .inflight
-            .lock()
-            .unwrap()
-            .entry(key.clone())
-            .or_default()
-            .clone();
+        // Take the generation and install the flight while holding `caches`. Purges take the
+        // same lock before removing old flights, so a caller cannot capture an old generation
+        // and then create a post-purge flight under that stale key.
+        let (started_gen, key, cell) = {
+            let _caches = self.caches.lock().unwrap();
+            let started_gen = self.purge_gen.load(Ordering::Acquire);
+            let key = (subject.to_string(), t.key(), started_gen);
+            let cell = self
+                .inflight
+                .lock()
+                .unwrap()
+                .entry(key.clone())
+                .or_default()
+                .clone();
+            (started_gen, key, cell)
+        };
         let out = cell
             .get_or_init(|| async {
                 // A concurrent call may have populated the caches in the meantime.
@@ -590,7 +601,7 @@ impl ControlPlaneResolver {
                         },
                     },
                     Some(Err(_)) => Outcome::Unknown,
-                    None => self.call(subject, t).await,
+                    None => self.call(subject, t, started_gen).await,
                 }
             })
             .await
@@ -603,7 +614,7 @@ impl ControlPlaneResolver {
     }
 
     /// `POST /api/internal/repo-token`, then update caches.
-    async fn call(&self, subject: &str, t: &SaasTarget) -> Outcome {
+    async fn call(&self, subject: &str, t: &SaasTarget, started_gen: u64) -> Outcome {
         let repo = t.repo.as_str();
         let key = t.key();
         let refresh = {
@@ -677,7 +688,13 @@ impl ControlPlaneResolver {
         match status {
             200 => {}
             403 => {
-                self.remember(subject, &key, None);
+                let mut c = self.caches.lock().unwrap();
+                if self.purge_gen.load(Ordering::Acquire) != started_gen {
+                    return Outcome::Unavailable(
+                        "control plane response superseded by purge".into(),
+                    );
+                }
+                self.remember_locked(&mut c, subject, &key, None);
                 return Outcome::Unknown;
             }
             400 => {
@@ -766,6 +783,9 @@ impl ControlPlaneResolver {
         {
             let now = Instant::now();
             let mut c = self.caches.lock().unwrap();
+            if self.purge_gen.load(Ordering::Acquire) != started_gen {
+                return Outcome::Unavailable("control plane response superseded by purge".into());
+            }
             if c.last_upstream.len() >= MAX_MEMBERSHIPS && !c.last_upstream.contains_key(&key) {
                 if let Some(path) = c.last_upstream.keys().next().cloned() {
                     c.last_upstream.remove(&path);
@@ -804,16 +824,17 @@ impl ControlPlaneResolver {
                     },
                 );
             }
+            self.remember_locked(
+                &mut c,
+                subject,
+                &key,
+                Some((
+                    parsed.workspace_id.clone(),
+                    upstream_repo.clone(),
+                    parsed.branch.clone(),
+                )),
+            );
         }
-        self.remember(
-            subject,
-            &key,
-            Some((
-                parsed.workspace_id.clone(),
-                upstream_repo.clone(),
-                parsed.branch.clone(),
-            )),
-        );
         Outcome::Granted {
             workspace_id: parsed.workspace_id,
             upstream_repo,
@@ -823,7 +844,19 @@ impl ControlPlaneResolver {
     }
 
     /// `key` is [`SaasTarget::key`].
+    #[cfg(test)]
     fn remember(&self, subject: &str, key: &str, grant: Option<(String, String, String)>) {
+        let mut c = self.caches.lock().unwrap();
+        self.remember_locked(&mut c, subject, key, grant);
+    }
+
+    fn remember_locked(
+        &self,
+        c: &mut Caches,
+        subject: &str,
+        key: &str,
+        grant: Option<(String, String, String)>,
+    ) {
         let now = Instant::now();
         let ttl = if grant.is_some() {
             self.cfg.membership_ttl
@@ -831,7 +864,6 @@ impl ControlPlaneResolver {
             self.cfg.negative_ttl()
         };
         let key = (subject.to_string(), key.to_string());
-        let mut c = self.caches.lock().unwrap();
         if c.memberships.len() >= MAX_MEMBERSHIPS && !c.memberships.contains_key(&key) {
             c.memberships.retain(|_, m| m.until > now);
             if c.memberships.len() >= MAX_MEMBERSHIPS {
@@ -1021,6 +1053,7 @@ impl TenantResolver for ControlPlaneResolver {
 
     async fn upstream_denied(&self, tenant: &TenantContext) {
         let mut c = self.caches.lock().unwrap();
+        self.bump_generation();
         c.tokens.remove(&(tenant.id.clone(), tenant.repo.clone()));
         if c.refresh.len() < MAX_TOKENS {
             c.refresh.insert(tenant.repo.clone());
@@ -1039,6 +1072,7 @@ impl TenantResolver for ControlPlaneResolver {
             .caches
             .lock()
             .map_err(|_| "tenant cache lock poisoned".to_string())?;
+        self.bump_generation();
         let requested = repository.to_ascii_lowercase();
         let mut target_keys = caches
             .last_upstream
@@ -1093,7 +1127,7 @@ impl TenantResolver for ControlPlaneResolver {
         self.inflight
             .lock()
             .map_err(|_| "tenant inflight lock poisoned".to_string())?
-            .retain(|(subject, target), _| {
+            .retain(|(subject, target, _generation), _| {
                 let _ = subject;
                 !target_keys.contains(target)
                     && !target.ends_with(&format!("/gh/{requested}"))
@@ -1110,6 +1144,7 @@ impl TenantResolver for ControlPlaneResolver {
             .caches
             .lock()
             .map_err(|_| "tenant cache lock poisoned".to_string())?;
+        self.bump_generation();
         let mut removed_targets = HashSet::new();
         let mut removed_upstreams = HashSet::new();
         let tenant_prefix = format!("{tenant_id}/");
@@ -1159,7 +1194,7 @@ impl TenantResolver for ControlPlaneResolver {
         self.inflight
             .lock()
             .map_err(|_| "tenant inflight lock poisoned".to_string())?
-            .retain(|(_, target), _| {
+            .retain(|(_, target, _generation), _| {
                 !removed_targets.contains(target) && !target.starts_with(&tenant_prefix)
             });
         Ok(())
@@ -1178,6 +1213,17 @@ impl TenantResolver for ControlPlaneResolver {
                 describe(&e)
             ))),
         }
+    }
+}
+
+impl ControlPlaneResolver {
+    /// Advance the purge generation without ever wrapping. Callers hold `caches` while doing so.
+    fn bump_generation(&self) {
+        self.purge_gen
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |generation| {
+                Some(generation.saturating_add(1))
+            })
+            .expect("saturating generation update always succeeds");
     }
 }
 

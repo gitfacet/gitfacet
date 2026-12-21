@@ -59,6 +59,32 @@ fn hex_decode(value: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// Record an authenticated internal nonce without evicting any live replay entry.
+/// `now` is injectable so capacity and expiry behavior can be tested without sleeping.
+fn record_nonce(
+    replays: &mut Bounded<String, Instant>,
+    nonce: String,
+    now: Instant,
+) -> Result<(), StatusCode> {
+    let stale = replays
+        .entries()
+        .into_iter()
+        .filter(|(_, seen)| now.saturating_duration_since(*seen) > INTERNAL_NONCE_RETENTION)
+        .map(|(key, _)| key)
+        .collect::<Vec<_>>();
+    for key in stale {
+        replays.remove(&key);
+    }
+    if replays.get(&nonce).is_some() {
+        return Err(StatusCode::CONFLICT);
+    }
+    if replays.len() >= INTERNAL_NONCE_CAPACITY {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    replays.insert(nonce, now);
+    Ok(())
+}
+
 /// Duration during which an advertisement made to an identity remains usable for the
 /// following object request (a clone or fetch: a few requests over a few seconds).
 /// This is not a rule TTL: the request is served at the advertised commit with that same
@@ -83,6 +109,8 @@ const ENVELOPE_ALERT_TTL: Duration = Duration::from_secs(60 * 60);
 const MAX_STAGING_BYTES: u64 = 50 << 20;
 const UPLOAD_STAGE_TOO_LARGE: &str =
     "git-acl: multi-want upload exceeds staging limit; fetch one branch at a time";
+const INTERNAL_NONCE_CAPACITY: usize = 2048;
+const INTERNAL_NONCE_RETENTION: Duration = Duration::from_secs(120);
 
 /// 404 response for an invalid path or unknown route (before authentication).
 pub const NOT_FOUND: &str = "git-acl: not found";
@@ -631,7 +659,7 @@ where
             last_head: Mutex::new(Bounded::new(HEADS_KEPT)),
             last_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
             visible_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
-            internal_replays: Mutex::new(Bounded::new(2048)),
+            internal_replays: Mutex::new(Bounded::new(INTERNAL_NONCE_CAPACITY)),
             readiness: Readiness::default(),
         }
     }
@@ -714,20 +742,13 @@ where
             return Err(text(StatusCode::UNAUTHORIZED, "git-acl: unauthorized"));
         }
         let mut replays = self.internal_replays.lock().unwrap();
-        let now = Instant::now();
-        let stale = replays
-            .entries()
-            .into_iter()
-            .filter(|(_, seen)| now.saturating_duration_since(*seen) > Duration::from_secs(120))
-            .map(|(key, _)| key)
-            .collect::<Vec<_>>();
-        for key in stale {
-            replays.remove(&key);
+        if let Err(status) = record_nonce(&mut replays, nonce, Instant::now()) {
+            return Err(if status == StatusCode::CONFLICT {
+                text(status, "git-acl: replayed request")
+            } else {
+                text(status, "git-acl: internal nonce capacity reached")
+            });
         }
-        if replays.get(&nonce).is_some() {
-            return Err(text(StatusCode::CONFLICT, "git-acl: replayed request"));
-        }
-        replays.insert(nonce, now);
         Ok(body.to_vec())
     }
 
@@ -1104,7 +1125,7 @@ where
 
     async fn status(&self, headers: HeaderMap) -> Response<Body> {
         let Some((basic_user, password)) = basic_credentials(&headers) else {
-            return text(StatusCode::NOT_FOUND, NOT_FOUND);
+            return unauthorized();
         };
         let identity = match self.gw.identity.identify(&basic_user, &password).await {
             Verdict::Person(identity) => identity,
@@ -3031,6 +3052,29 @@ fn available_memory_bytes() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn internal_nonce_capacity_is_fail_closed_and_expiry_reclaims_slots() {
+        let now = Instant::now();
+        let mut table = Bounded::new(INTERNAL_NONCE_CAPACITY);
+        for index in 0..INTERNAL_NONCE_CAPACITY {
+            assert!(record_nonce(&mut table, format!("nonce-{index}"), now).is_ok());
+        }
+        assert_eq!(table.len(), INTERNAL_NONCE_CAPACITY);
+        assert_eq!(
+            record_nonce(&mut table, "nonce-over-capacity".into(), now),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        for index in 0..INTERNAL_NONCE_CAPACITY {
+            assert_eq!(
+                record_nonce(&mut table, format!("nonce-{index}"), now),
+                Err(StatusCode::CONFLICT)
+            );
+        }
+        let later = now + INTERNAL_NONCE_RETENTION + Duration::from_secs(1);
+        assert!(record_nonce(&mut table, "nonce-after-expiry".into(), later).is_ok());
+        assert!(table.len() <= INTERNAL_NONCE_CAPACITY);
+    }
 
     #[derive(Clone, Default)]
     struct StdoutLogCapture(std::sync::Arc<std::sync::Mutex<String>>);

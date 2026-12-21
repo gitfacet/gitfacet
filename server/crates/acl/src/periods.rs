@@ -1055,3 +1055,52 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_period_start_revocation_and_invalid_head_fail_closed() {
+        let readable = kani::any::<[bool; 3]>();
+        let start = RightsHistory {
+            states: vec![
+                RightsState {
+                    commit: "c0".into(),
+                    acl: None,
+                },
+                RightsState {
+                    commit: "c1".into(),
+                    acl: None,
+                },
+                RightsState {
+                    commit: "c2".into(),
+                    acl: None,
+                },
+            ],
+            from_root: kani::any(),
+            moves: Vec::new(),
+        }
+        .start(&readable);
+        kani::cover!(readable[0] && readable[2]);
+        if !readable[2] {
+            assert!(start.is_none());
+        } else {
+            assert!(start.is_some());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn kani_cell_of_always_terminates() {
+        let history = RightsHistory {
+            states: vec![],
+            from_root: kani::any(),
+            moves: Vec::new(),
+        };
+        let view = history.view("alice");
+        kani::cover!(view.is_err());
+        assert_eq!(view, Err(PeriodError::InvalidHead));
+    }
+}

@@ -306,7 +306,8 @@ impl NativePolicyStore {
                 return Err("facet metadata enumeration failed".to_string());
             }
             Ok::<_, String>(
-                String::from_utf8_lossy(&output.stdout)
+                String::from_utf8(output.stdout)
+                    .map_err(|error| error.to_string())?
                     .lines()
                     .filter_map(|reference| {
                         reference
@@ -518,25 +519,20 @@ fn tree_has_visible_path(
         let old = prefix.len();
         prefix.extend_from_slice(entry.filename.as_bytes());
         if entry.mode.is_tree() {
-            let may_contain = {
-                let dir = String::from_utf8_lossy(prefix);
-                rule.may_have_visible_descendants(&dir)
-            };
-            if may_contain {
-                prefix.push(b'/');
-                let found = tree_has_visible_path(repo, entry.oid.to_owned(), prefix, rule)?;
-                prefix.truncate(old);
-                if found {
-                    return Ok(true);
+            if let Some(dir) = utf8_historical_path(prefix)? {
+                if rule.may_have_visible_descendants(&dir) {
+                    prefix.push(b'/');
+                    let found = tree_has_visible_path(repo, entry.oid.to_owned(), prefix, rule)?;
+                    prefix.truncate(old);
+                    if found {
+                        return Ok(true);
+                    }
                 }
-            } else {
-                prefix.truncate(old);
             }
+            prefix.truncate(old);
         } else {
-            let visible = {
-                let path = String::from_utf8_lossy(prefix);
-                rule.matches_path(&path)
-            };
+            let visible =
+                utf8_historical_path(prefix)?.is_some_and(|path| rule.matches_path(&path));
             prefix.truncate(old);
             if visible {
                 return Ok(true);
@@ -548,6 +544,19 @@ fn tree_has_visible_path(
 
 fn is_policy_path(path: &[u8]) -> bool {
     path == b".permissions" || path.ends_with(b"/.permissions") || path.starts_with(b".org/")
+}
+
+/// Historical ordinary filenames may contain arbitrary bytes. Interfaces that expose paths use
+/// UTF-8 strings, so skip only ordinary entries that cannot be represented without replacement
+/// characters. Policy paths remain strict and fail closed.
+fn utf8_historical_path(path: &[u8]) -> Result<Option<String>> {
+    match std::str::from_utf8(path) {
+        Ok(path) => Ok(Some(path.to_owned())),
+        Err(error) if is_policy_path(path) => Err(anyhow::Error::new(
+            gitacl_core::InvalidPolicyFile(format!("non-UTF-8 policy path: {error}")),
+        )),
+        Err(_) => Ok(None),
+    }
 }
 type TreeEntries = Vec<(String, Vec<u8>, gix::ObjectId)>;
 
@@ -566,10 +575,9 @@ fn walk_tree_paths(
             walk_tree_paths(repo, entry.oid.to_owned(), prefix, out)?;
             prefix.truncate(old);
         } else {
-            out.push((
-                String::from_utf8_lossy(prefix).into_owned(),
-                entry.oid.to_owned(),
-            ));
+            if let Some(path) = utf8_historical_path(prefix)? {
+                out.push((path, entry.oid.to_owned()));
+            }
             prefix.truncate(old);
         }
     }
@@ -591,7 +599,13 @@ fn walk_policy_tree(
             prefix.truncate(old);
         } else {
             if is_policy_path(prefix) {
-                let path = String::from_utf8_lossy(prefix).into_owned();
+                let path = std::str::from_utf8(prefix)
+                    .map_err(|error| {
+                        anyhow::Error::new(gitacl_core::InvalidPolicyFile(format!(
+                            "non-UTF-8 policy path: {error}"
+                        )))
+                    })?
+                    .to_owned();
                 if !acl::is_policy_file(&path) {
                     prefix.truncate(old);
                     continue;
@@ -642,10 +656,9 @@ fn collect_tree_blobs(
             prefix.push(b'/');
             collect_tree_blobs(repo, entry.oid.to_owned(), prefix, out)?;
         } else {
-            out.push((
-                String::from_utf8_lossy(prefix).into_owned(),
-                entry.oid.to_owned().to_hex().to_string(),
-            ));
+            if let Some(path) = utf8_historical_path(prefix)? {
+                out.push((path, entry.oid.to_owned().to_hex().to_string()));
+            }
         }
         prefix.truncate(old_len);
     }
@@ -820,10 +833,9 @@ fn collect_entry(
         prefix.push(b'/');
         collect_tree_blobs(repo, oid, prefix, out)?;
     } else {
-        out.push((
-            String::from_utf8_lossy(prefix).into_owned(),
-            oid.to_hex().to_string(),
-        ));
+        if let Some(path) = utf8_historical_path(prefix)? {
+            out.push((path, oid.to_hex().to_string()));
+        }
     }
     prefix.truncate(old_len);
     Ok(())
@@ -1445,7 +1457,7 @@ impl PolicyStore for NativePolicyStore {
 
 #[cfg(test)]
 mod tests {
-    use super::native_period_rule;
+    use super::{native_period_rule, utf8_historical_path};
     use gitacl_core::{PeriodRule, Sha256};
 
     #[test]
@@ -1462,5 +1474,16 @@ mod tests {
         assert!(rule.may_have_visible_descendants("a/secret"));
         assert!(rule.matches_path("a/secret/open/note.md"));
         assert!(!rule.matches_path("a/secret/private.md"));
+    }
+
+    #[test]
+    fn non_utf8_tree_paths_are_rejected_without_lossy_conversion() {
+        assert!(utf8_historical_path(b"a-\xfe.txt").unwrap().is_none());
+        assert!(utf8_historical_path(b"a-\xff.txt").unwrap().is_none());
+        let error = utf8_historical_path(b"dir-\xff/.permissions")
+            .expect_err("invalid policy path must fail");
+        assert!(error
+            .downcast_ref::<gitacl_core::InvalidPolicyFile>()
+            .is_some());
     }
 }

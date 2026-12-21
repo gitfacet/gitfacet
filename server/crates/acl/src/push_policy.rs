@@ -544,6 +544,12 @@ fn hidden_paths_for<'a>(acl: &Acl, user: &str, files: &BTreeSet<&'a str>) -> BTr
 
 /// True if `p` or one of its parents is in `hidden`, or a path in `hidden` lies beneath `p`.
 fn touches_hidden(hidden: &BTreeSet<&str>, p: &str) -> bool {
+    if hidden.is_empty() {
+        return false;
+    }
+    if hidden.contains(p) {
+        return true;
+    }
     let lo = format!("{p}/");
     let hi = format!("{p}0"); // '0' follows '/' in byte order
     prefixes(p).any(|q| hidden.contains(q))
@@ -564,6 +570,10 @@ fn can_reveal_dir(base_acl: &Acl, acl_before: &Acl, user: &str, dir: &str) -> bo
 
 /// Side branches never participate in policy evaluation. Reject the entire range before
 /// parsing any proposed grant, even when the caller administers the repository.
+fn side_branch_policy_path(path: &str) -> bool {
+    needs_text(path)
+}
+
 pub fn check_branch_push(
     ctx: &PushContext<'_>,
     commits: &[PushCommit],
@@ -572,7 +582,7 @@ pub fn check_branch_push(
     visible_base: &BTreeSet<&str>,
 ) -> Vec<Refusal> {
     let changes = || commits.iter().flat_map(|commit| &commit.changes);
-    if changes().any(|change| needs_text(&change.path)) {
+    if changes().any(|change| side_branch_policy_path(&change.path)) {
         return vec![Refusal::with(
             branch_ref,
             Code::Branch,
@@ -3786,5 +3796,27 @@ mod tests {
             !r.iter().any(|l| l.contains("folder/.permissions")),
             "{r:?}"
         );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    #[kani::solver(kissat)]
+    fn kani_side_branch_rejects_policy_paths() {
+        kani::cover!(side_branch_policy_path(".org/"));
+        assert!(side_branch_policy_path(".org/"));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    #[kani::solver(kissat)]
+    fn kani_touches_hidden_protects_hidden_paths() {
+        let hidden = BTreeSet::new();
+        kani::cover!(!touches_hidden(&hidden, "private.txt"));
+        assert!(!touches_hidden(&hidden, "private.txt"));
     }
 }

@@ -154,8 +154,7 @@ export async function readFile(
   sha: string,
   path: string,
 ): Promise<{ text: string; truncated: boolean }> {
-  void sha;
-  const blob = await fetchFacetBlob({ ...source, path });
+  const blob = await fetchFacetBlob({ ...source, path, expectedFacetCommit: sha || undefined });
   const text = Buffer.from(blob.content_base64, "base64").toString("utf8");
   return text.length > MAX_TEXT
     ? { text: text.slice(0, MAX_TEXT), truncated: true }
@@ -181,7 +180,11 @@ export async function readTeamDirectory(
   return resolveTeamDirectory(
     ctx,
     async (source, path) =>
-      fetchFacetBlob({ ...(source as Parameters<typeof fetchFacetBlob>[0]), path }),
+      fetchFacetBlob({
+        ...(source as Parameters<typeof fetchFacetBlob>[0]),
+        path,
+        expectedFacetCommit: ctx.kind === "ok" ? ctx.sha : undefined,
+      }),
     (key) => store.ownsServiceAccount(key),
   );
 }

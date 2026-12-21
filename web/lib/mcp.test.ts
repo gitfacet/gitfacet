@@ -499,6 +499,7 @@ test("HTTP connector route: auth, membership, workspace repo scoping, MCP SDK JS
   ].join("\n");
 
   const fetchedBlobs: string[] = [];
+  const expectedFacetCommits: string[] = [];
   const observedEmails: string[][] = [];
   let loadCount = 0;
 
@@ -518,6 +519,11 @@ test("HTTP connector route: auth, membership, workspace repo scoping, MCP SDK JS
             p === ".org/users.yaml" ? routeUsersYaml : fs.readFileSync(path.join(fixture, p), "utf8")),
         }),
       });
+    },
+    readBlob: async (_source, blobPath, expectedFacetCommit) => {
+      fetchedBlobs.push(blobPath);
+      expectedFacetCommits.push(expectedFacetCommit ?? "");
+      return fs.readFileSync(path.join(fixture, blobPath), "utf8");
     },
     rawBlobText: async (_source, sha) => {
       fetchedBlobs.push(sha);
@@ -664,6 +670,7 @@ test("HTTP connector route: auth, membership, workspace repo scoping, MCP SDK JS
   assert.equal(aliceSecret.result.isError, undefined);
   assert.match(json(aliceSecret.result).text as string, /secret/);
   assert.equal(json(aliceSecret.result).url, "https://app.gitfacet.test/acme/gh/Acme/Brain/read/visible/secret.md");
+  assert.ok(expectedFacetCommits.includes("c".repeat(40)), "MCP blob reads pin the loaded facet commit");
   const fetchesBeforeMallory = fetchedBlobs.length;
   const mallorySecret = await rpcCall("tok-mallory", "fetch", { id: "Acme/Brain:visible/secret.md" }, 7);
   assert.equal(mallorySecret.result.isError, true);

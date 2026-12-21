@@ -20,6 +20,7 @@ fn bad_request(message: &str) -> Response<Body> {
     Response::builder()
         .status(StatusCode::BAD_REQUEST)
         .header("content-type", "application/json")
+        .header("cache-control", "no-store, private")
         .body(Body::from(json!({"error": message}).to_string()))
         .unwrap()
 }
@@ -37,6 +38,7 @@ fn not_found() -> Response<Body> {
     Response::builder()
         .status(StatusCode::NOT_FOUND)
         .header("content-type", "application/json")
+        .header("cache-control", "no-store, private")
         .body(Body::from(r#"{"error":"not_found"}"#))
         .unwrap()
 }
@@ -108,6 +110,29 @@ fn valid_blob_path(path: &str) -> bool {
         && path
             .split('/')
             .all(|part| part != ".." && part != "." && !part.is_empty())
+}
+
+#[derive(serde::Deserialize)]
+struct FacetCommitPin {
+    #[serde(default)]
+    pub expected_facet_commit: Option<String>,
+}
+
+fn expected_facet_commit(value: &Value) -> Result<Option<gitacl_core::Oid>, Response<Body>> {
+    if value
+        .get("expected_facet_commit")
+        .is_some_and(|raw| !raw.is_string())
+    {
+        return Err(bad_request("invalid_expected_facet_commit"));
+    }
+    let pin: FacetCommitPin = serde_json::from_value(value.clone())
+        .map_err(|_| bad_request("invalid_expected_facet_commit"))?;
+    let Some(raw) = pin.expected_facet_commit else {
+        return Ok(None);
+    };
+    gitacl_core::Oid::from_hex(&raw)
+        .map(Some)
+        .map_err(|_| bad_request("invalid_expected_facet_commit"))
 }
 
 fn tree_json(tree: &gitacl_core::FacetTree) -> Vec<Value> {
@@ -530,6 +555,10 @@ where
     }
 
     async fn facet_blob_response(&self, value: Value, many: bool) -> Response<Body> {
+        let expected = match expected_facet_commit(&value) {
+            Ok(expected) => expected,
+            Err(response) => return response,
+        };
         let (session, identity, branch) = match self.facet_session(&value).await {
             Ok(v) => v,
             Err(response) => return response,
@@ -632,6 +661,18 @@ where
             } else {
                 not_found()
             };
+        }
+        // Resolve path authorization before comparing the pin. This preserves the existing
+        // existence-hiding response for callers who cannot see a requested resource.
+        if expected.is_some()
+            && paths
+                .iter()
+                .any(|path| policy.acl.file_role(&policy.person, path).is_none())
+        {
+            return not_found();
+        }
+        if expected.is_some_and(|expected| expected != tip) {
+            return text(StatusCode::CONFLICT, "git-acl: facet commit changed");
         }
         let _guard = match self
             .gw
