@@ -6,7 +6,7 @@ import { issuerUrl } from "@/lib/server/auth";
 import { contextForSecretAs, declaredSecrets, declarationCommitAs, fail, noStore, OPAQUE, ciRunnerClient } from "@/lib/server/ci-secrets";
 import { recordCiRunnerRepo } from "@/lib/server/ci-runners";
 import { reconcileRepositoryCiSecrets } from "@/lib/server/ci-reconcile";
-import { validSecretName } from "@/lib/ci-secret-policy";
+import { StaleCiPublicKeyError, validSecretName } from "@/lib/ci-secret-policy";
 import { RunnerRepoNotFoundError } from "@/lib/ci-runners";
 
 const requestSchema = z.union([
@@ -74,7 +74,7 @@ export async function POST(req: Request) {
       }
       return noStore({ ok: true });
     } catch (error) {
-      if (error instanceof Error && error.message.includes("stale CI public key")) {
+      if (error instanceof StaleCiPublicKeyError || (error instanceof Error && (error.name === "StaleCiPublicKeyError" || error.message.includes("stale CI public key")))) {
         return fail(409, "stale_key", "The CI public key changed. Fetch it again and retry.");
       }
       return fail(503, "unavailable", "CI secret service unavailable");

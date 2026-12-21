@@ -4,8 +4,8 @@ import { deriveNoSecretRunnerRepo, deriveSecretRunnerRepo, ciBootstrapperWorkflo
 import { parseCiRunnerConfig } from "./github-ci-config.ts";
 import { parse } from "yaml";
 import { generateKeyPairSync } from "node:crypto";
-import { createCiRunnerTokenProvider, isCiRunnerRepoName, RunnerRepoNotFoundError } from "./ci-runners.ts";
-import { StorageValidationError } from "./github-storage.ts";
+import { createCiRunnerClient, createCiRunnerTokenProvider, isCiRunnerRepoName, RunnerRepoNotFoundError, StaleCiPublicKeyError } from "./ci-runners.ts";
+import { InstallationMutationQueue, StorageValidationError } from "./github-storage.ts";
 
 test("runner derivation matches the ACL byte encoding", () => {
   assert.equal(deriveSecretRunnerRepo("w", "r", "app/prod"), "ci-7e2b51637fdb0e6ce30f91d3");
@@ -77,4 +77,36 @@ test("CI token 422 distinguishes missing runner repository from permission error
       }),
   });
   await assert.rejects(() => permProvider.repoReadToken(target), StorageValidationError);
+});
+
+test("real CI runner client maps 422 after key rotation to StaleCiPublicKeyError", async () => {
+  const token = { token: "ghs_test", expires_at: new Date(Date.now() + 3_600_000).toISOString(), expiresAt: new Date(Date.now() + 3_600_000).toISOString() };
+  const tokens = {
+    repoWriteToken: async () => token,
+    repoReadToken: async () => token,
+    repoAdminToken: async () => token,
+    adminProvisionToken: async () => token,
+  };
+  const target = { org: "gitfacet-runners", installationId: 7, repoName: "ci-0123456789abcdef01234567" };
+  let activeKeyId = "key-2";
+  const client = createCiRunnerClient({
+    tokens,
+    queue: new InstallationMutationQueue({ minIntervalMs: 0 }),
+    maxRetries: 0,
+    fetch: async (url, init) => {
+      const targetUrl = String(url);
+      if (init?.method === "PUT" && targetUrl.endsWith("/actions/secrets/API_KEY")) {
+        return new Response(JSON.stringify({ message: "Invalid key_id" }), { status: 422, headers: { "content-type": "application/json" } });
+      }
+      if (targetUrl.endsWith("/actions/secrets/public-key")) {
+        return Response.json({ key_id: activeKeyId, key: Buffer.from(new Uint8Array(32)).toString("base64") });
+      }
+      return new Response("unexpected", { status: 500 });
+    },
+  });
+
+  await assert.rejects(() => client.putSecret(target, "API_KEY", "cipher", "key-1"), StaleCiPublicKeyError);
+
+  activeKeyId = "key-1";
+  await assert.rejects(() => client.putSecret(target, "API_KEY", "cipher", "key-1"), StorageValidationError);
 });

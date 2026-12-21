@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { buildModel } from "./model.ts";
-import { declaredSecrets, humanFolderAdmin, validSecretName } from "./ci-secret-policy.ts";
-import { handleSecretsDelete, handleSecretsGet, handleSecretsPut, type SecretServiceDeps } from "./ci-secrets-service.ts";
+import { declaredSecrets, humanFolderAdmin, StaleCiPublicKeyError, validSecretName } from "./ci-secret-policy.ts";
+import { handleSecretsDelete, handleSecretsGet, handleSecretsPublicKey, handleSecretsPut, type SecretServiceDeps } from "./ci-secrets-service.ts";
 
 async function fixture(folder = "app/prod", secrets = "") {
   const rootPermissions = "version: 2\ngrants:\n  alice: admin\n";
@@ -72,9 +72,14 @@ test("injectable secret handlers keep missing runners and refusals opaque", asyn
 
   const staleRace = await handleSecretsPut(new Request("https://web.test/api", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ folder: "app/prod", name: "TOKEN", key_id: "key-1", encrypted_value: "cipher" }) }), {
     ...deps,
-    runner: { ...deps.runner, put: async () => { throw new Error("stale CI public key"); } },
+    runner: { ...deps.runner, put: async () => { throw new StaleCiPublicKeyError(); } },
   });
   assert.equal(staleRace.status, 409);
+
+  const beforeDeniedKey = githubCalls;
+  const deniedKey = await handleSecretsPublicKey(new Request("https://web.test/api/public-key?folder=hidden"), null, deps);
+  assert.equal(deniedKey.status, 404);
+  assert.equal(githubCalls, beforeDeniedKey);
 
   const fullNames = Array.from({ length: 100 }, (_, i) => `KEY_${i}`);
   const quotaExceeded = await handleSecretsPut(new Request("https://web.test/api", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ folder: "app/prod", name: "KEY_100", key_id: "key-1", encrypted_value: "cipher" }) }), {
@@ -91,4 +96,38 @@ test("injectable secret handlers keep missing runners and refusals opaque", asyn
   });
   assert.equal(failedCommit.status, 503);
   assert.equal(reconciled, 1);
+});
+
+test("humanFolderAdmin authorization blocks service accounts and non-admins across every secret handler with zero GitHub calls", async () => {
+  const model = await fixture("app/prod", "TOKEN");
+  for (const caller of [
+    { sub: "mch_ci", emails: [], iss: "" },
+    { sub: "unknown", emails: [], iss: "" },
+  ]) {
+    let githubCalls = 0;
+    const authorize = async (folder: string) => humanFolderAdmin(model, folder, caller)
+      ? { folder, names: declaredSecrets(model, folder), target: {}, repoId: "repo" }
+      : null;
+    const deps: SecretServiceDeps = {
+      authorize,
+      runner: {
+        provision: async () => { githubCalls += 1; },
+        publicKey: async () => { githubCalls += 1; return { key_id: "k", public_key: "p" }; },
+        list: async () => { githubCalls += 1; return ["TOKEN"]; },
+        put: async () => { githubCalls += 1; },
+        remove: async () => { githubCalls += 1; },
+      },
+      commit: async () => { githubCalls += 1; },
+      checkOrigin: () => true,
+    };
+    const getRes = await handleSecretsGet(new Request("https://web.test/api?folder=app%2Fprod"), deps);
+    const keyRes = await handleSecretsPublicKey(new Request("https://web.test/api/public-key?folder=app%2Fprod"), await authorize("app/prod"), deps);
+    const putRes = await handleSecretsPut(new Request("https://web.test/api", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ folder: "app/prod", name: "TOKEN", key_id: "k", encrypted_value: "cipher" }) }), deps);
+    const delRes = await handleSecretsDelete(new Request("https://web.test/api", { method: "DELETE", headers: { "content-type": "application/json" }, body: JSON.stringify({ folder: "app/prod", name: "TOKEN" }) }), deps);
+    assert.equal(getRes.status, 404);
+    assert.equal(keyRes.status, 404);
+    assert.equal(putRes.status, 404);
+    assert.equal(delRes.status, 404);
+    assert.equal(githubCalls, 0);
+  }
 });

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { orphanNameDigest, reconcileRunnerSecrets, type OrphanRow } from "./ci-reconcile.ts";
+import { clampReconcileDeletes, clampReconcileWork, MAX_RECONCILE_WORK, orphanNameDigest, reconcileRunnerSecrets, type OrphanRow } from "./ci-reconcile.ts";
 
 test("orphan reconciliation respects grace period and re-declaration", async () => {
   const rows = new Map<string, OrphanRow>();
@@ -32,4 +32,27 @@ test("bounded reconciliation reports truncation and keeps remaining secrets", as
   assert.equal(result.truncated, true);
   assert.equal(result.remaining, 2);
   assert.deepEqual(deleted, ["A"]);
+});
+
+test("reconciliation clamps work and delete limits to MAX_RECONCILE_WORK", async () => {
+  assert.equal(clampReconcileWork(100_000), MAX_RECONCILE_WORK);
+  assert.equal(clampReconcileWork(0), 1);
+  assert.equal(clampReconcileWork(Number.POSITIVE_INFINITY), 100);
+  assert.equal(clampReconcileDeletes(100_000, MAX_RECONCILE_WORK), MAX_RECONCILE_WORK);
+
+  const many = Array.from({ length: MAX_RECONCILE_WORK + 50 }, (_, i) => `SECRET_${i}`);
+  const deleted: string[] = [];
+  const backend = {
+    async listSecrets() { return many; },
+    async deleteSecret(_target: { repoName: string }, name: string) { deleted.push(name); },
+    async getOrphan() { return { runnerRepo: "ci-x", nameDigest: "d", firstOrphanedAt: 0 }; },
+    async recordOrphan() {},
+    async clearOrphan() {},
+  };
+  const result = await reconcileRunnerSecrets(backend, { org: "acme", installationId: 1, repoName: "ci-x" }, [], { now: 8 * 86400000, maxWork: 100_000, maxDeletes: 100_000 });
+  assert.equal(result.inspected, MAX_RECONCILE_WORK);
+  assert.equal(result.deleted, MAX_RECONCILE_WORK);
+  assert.equal(result.truncated, true);
+  assert.equal(result.remaining, 50);
+  assert.equal(deleted.length, MAX_RECONCILE_WORK);
 });

@@ -1,5 +1,5 @@
 import "server-only";
-import { reconcileRunnerSecrets, type OrphanRow, type ReconcileBackend, type RunnerTarget } from "@/lib/ci-reconcile";
+import { clampReconcileDeletes, clampReconcileWork, reconcileRunnerSecrets, type OrphanRow, type ReconcileBackend, type RunnerTarget } from "@/lib/ci-reconcile";
 import { ciRunnerClient } from "@/lib/server/ci-runners";
 import { RunnerRepoNotFoundError } from "@/lib/ci-runners";
 import { runnerTarget } from "@/lib/server/ci-secrets";
@@ -43,8 +43,8 @@ export async function reconcileRepositoryCiSecrets(workspaceSlug: string, repoId
   const client = ciRunnerClient();
   let total = { inspected: 0, recorded: 0, deleted: 0, cleared: 0 };
   const visited = new Set<string>();
-  const configuredWork = Math.max(1, Math.trunc(options.maxWork ?? 100));
-  const configuredDeletes = Math.max(0, Math.trunc(options.maxDeletes ?? configuredWork));
+  const configuredWork = clampReconcileWork(options.maxWork);
+  const configuredDeletes = clampReconcileDeletes(options.maxDeletes, configuredWork);
   let remainingWork = configuredWork;
   let remainingDeletes = configuredDeletes;
   const sweep = async (runner: RunnerTarget, declared: string[], historical = false) => {

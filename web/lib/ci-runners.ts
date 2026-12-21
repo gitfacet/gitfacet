@@ -1,6 +1,11 @@
 import { sha256 } from "@noble/hashes/sha2.js";
-import { createStorageTokenProvider, type StorageTokenProvider } from "./github-storage.ts";
+import { createStorageTokenProvider, InstallationMutationQueue, request, StorageAlreadyExistsError, StorageValidationError, type StorageTokenProvider } from "./github-storage.ts";
 import type { parsePrivateKey, FetchLike } from "./github-app.ts";
+import { StaleCiPublicKeyError } from "./ci-secret-policy.ts";
+
+export { StaleCiPublicKeyError };
+
+export type CiRunnerTarget = { org: string; installationId: number; repoName: string };
 
 export class RunnerRepoNotFoundError extends Error {
   constructor() {
@@ -146,3 +151,102 @@ export function ciBootstrapperWorkflow(input: { ciUrl?: string; gatewayUrl?: str
 
 export const CI_BOOTSTRAPPER = ciBootstrapperWorkflow();
 export const CI_NO_SECRET_BOOTSTRAPPER = ciBootstrapperWorkflow({ noSecret: true });
+
+export function verifyCiRunnerRepo(repo: CiRunnerRepo, target: CiRunnerTarget): CiRunnerRepo {
+  if (!repo.private || repo.full_name.toLowerCase() !== `${target.org}/${target.repoName}`.toLowerCase() || repo.name !== target.repoName || repo.default_branch !== "main") throw new Error("CI runner repository verification failed");
+  return repo;
+}
+
+export function createCiRunnerClient(input: { apiUrl?: string; fetch?: typeof fetch; tokens: StorageTokenProvider; queue?: InstallationMutationQueue; maxRetries?: number; appUrl?: () => string; gatewayUrl?: () => string }) {
+  const api = (input.apiUrl || "https://api.github.com").replace(/\/$/, "");
+  const fetcher = input.fetch || fetch;
+  const queue = input.queue || new InstallationMutationQueue();
+  const opts = { maxRetries: input.maxRetries ?? 4 };
+  const headers = (token: string) => ({ Accept: "application/vnd.github+json", Authorization: `token ${token}`, "Content-Type": "application/json", "X-GitHub-Api-Version": "2022-11-28" });
+  const path = (org: string, repo: string) => `${api}/repos/${encodeURIComponent(org)}/${encodeURIComponent(repo)}`;
+  async function getRepo(target: CiRunnerTarget): Promise<CiRunnerRepo> {
+    const token = await input.tokens.repoReadToken({ installationId: target.installationId, storageRepoName: target.repoName });
+    const response = await request(fetcher, path(target.org, target.repoName), { headers: headers(token.token) }, opts);
+    return verifyCiRunnerRepo(await response.json() as CiRunnerRepo, target);
+  }
+  async function createPrivateRepo(target: CiRunnerTarget): Promise<CiRunnerRepo & { recovered?: boolean }> {
+    const token = await input.tokens.adminProvisionToken(target.installationId);
+    try {
+      const response = await queue.run(target.installationId, () => request(fetcher, `${api}/orgs/${encodeURIComponent(target.org)}/repos`, { method: "POST", headers: headers(token.token), body: JSON.stringify({ name: target.repoName, private: true, auto_init: false, has_issues: false, has_projects: false, has_wiki: false }) }, opts));
+      return verifyCiRunnerRepo(await response.json() as CiRunnerRepo, target);
+    } catch (error) {
+      if (error instanceof StorageAlreadyExistsError) return { ...(await getRepo(target)), recovered: true };
+      throw error;
+    }
+  }
+  async function putWorkflow(target: CiRunnerTarget, noSecret = false): Promise<void> {
+    const token = await input.tokens.repoWriteToken({ installationId: target.installationId, storageRepoName: target.repoName });
+    const body = { message: "Initialize CI runner", content: Buffer.from(ciBootstrapperWorkflow({ noSecret })).toString("base64"), branch: "main" };
+    await queue.run(target.installationId, () => request(fetcher, `${path(target.org, target.repoName)}/contents/.github/workflows/gitfacet-run.yml`, { method: "PUT", headers: headers(token.token), body: JSON.stringify(body) }, opts));
+  }
+  async function putVariable(target: CiRunnerTarget, name: string, value: string): Promise<void> {
+    const token = await input.tokens.repoWriteToken({ installationId: target.installationId, storageRepoName: target.repoName });
+    try {
+      await queue.run(target.installationId, () => request(fetcher, `${path(target.org, target.repoName)}/actions/variables`, { method: "POST", headers: headers(token.token), body: JSON.stringify({ name, value }) }, opts));
+    } catch (error) {
+      const status = (error as { status?: unknown }).status;
+      if (!(error instanceof StorageAlreadyExistsError) && status !== 409) throw error;
+      await queue.run(target.installationId, () => request(fetcher, `${path(target.org, target.repoName)}/actions/variables/${encodeURIComponent(name)}`, { method: "PATCH", headers: headers(token.token), body: JSON.stringify({ name, value }) }, opts));
+    }
+  }
+  async function provisionRunner(target: CiRunnerTarget, noSecret = false): Promise<CiRunnerRepo> {
+    const repo = await createPrivateRepo(target);
+    const readToken = (await input.tokens.repoReadToken({ installationId: target.installationId, storageRepoName: target.repoName })).token;
+    const existing = await fetcher(`${path(target.org, target.repoName)}/contents/.github/workflows/gitfacet-run.yml?ref=main`, { headers: headers(readToken) });
+    if (existing.status === 404) await putWorkflow(target, noSecret);
+    else if (!existing.ok) throw new Error("CI runner workflow verification failed");
+    else {
+      const body = await existing.json() as { content?: string; encoding?: string };
+      const expected = ciBootstrapperWorkflow({ noSecret });
+      if (body.encoding !== "base64" || !body.content || Buffer.from(body.content.replace(/\s+/g, ""), "base64").toString("utf8") !== expected) throw new Error("CI runner workflow verification failed");
+      const tree = await request(fetcher, `${path(target.org, target.repoName)}/git/trees/main?recursive=1`, { headers: headers(readToken) }, opts);
+      const entries = ((await tree.json()) as { tree?: { path?: string; type?: string }[] }).tree || [];
+      if (entries.filter((entry) => entry.type === "blob").length !== 1 || entries.some((entry) => entry.type === "blob" && entry.path !== ".github/workflows/gitfacet-run.yml")) throw new Error("CI runner workflow tree verification failed");
+    }
+    if (input.appUrl) await putVariable(target, "GITFACET_CI_URL", input.appUrl());
+    if (input.gatewayUrl) await putVariable(target, "GITFACET_GATEWAY_URL", input.gatewayUrl());
+    return repo;
+  }
+  async function publicKey(target: CiRunnerTarget): Promise<CiPublicKey> {
+    const token = await input.tokens.repoWriteToken({ installationId: target.installationId, storageRepoName: target.repoName });
+    const response = await request(fetcher, `${path(target.org, target.repoName)}/actions/secrets/public-key`, { headers: headers(token.token) }, opts);
+    const key = await response.json() as CiPublicKey;
+    if (!key.key_id || !(key.public_key || key.key)) throw new Error("invalid CI public key response");
+    return { key_id: String(key.key_id), public_key: String(key.public_key || key.key) };
+  }
+  async function listSecrets(target: CiRunnerTarget): Promise<string[]> {
+    const token = await input.tokens.repoReadToken({ installationId: target.installationId, storageRepoName: target.repoName });
+    const names: string[] = [];
+    for (let page = 1; page <= 10; page++) {
+      let response: Response;
+      try { response = await request(fetcher, `${path(target.org, target.repoName)}/actions/secrets?per_page=100&page=${page}`, { headers: headers(token.token) }, opts); }
+      catch (error) { if ((error as { status?: unknown }).status === 404) throw new RunnerRepoNotFoundError(); throw error; }
+      const body = await response.json() as { secrets?: { name?: string }[]; total_count?: number };
+      for (const secret of body.secrets || []) if (typeof secret.name === "string") names.push(secret.name);
+      if ((body.secrets || []).length < 100) break;
+    }
+    return names;
+  }
+  async function putSecret(target: CiRunnerTarget, name: string, encryptedValue: string, keyId: string): Promise<void> {
+    const token = await input.tokens.repoWriteToken({ installationId: target.installationId, storageRepoName: target.repoName });
+    try {
+      await queue.run(target.installationId, () => request(fetcher, `${path(target.org, target.repoName)}/actions/secrets/${encodeURIComponent(name)}`, { method: "PUT", headers: headers(token.token), body: JSON.stringify({ encrypted_value: encryptedValue, key_id: keyId }) }, opts));
+    } catch (error) {
+      if (error instanceof StorageValidationError) {
+        const current = await publicKey(target).catch(() => null);
+        if (current && current.key_id !== keyId) throw new StaleCiPublicKeyError();
+      }
+      throw error;
+    }
+  }
+  async function deleteSecret(target: CiRunnerTarget, name: string): Promise<void> {
+    const token = await input.tokens.repoWriteToken({ installationId: target.installationId, storageRepoName: target.repoName });
+    await queue.run(target.installationId, () => request(fetcher, `${path(target.org, target.repoName)}/actions/secrets/${encodeURIComponent(name)}`, { method: "DELETE", headers: headers(token.token) }, opts));
+  }
+  return { createPrivateRepo, getRepo, provisionRunner, publicKey, getPublicKey: publicKey, listSecrets, listSecretNames: listSecrets, putSecret, setSecret: putSecret, deleteSecret, removeSecret: deleteSecret };
+}

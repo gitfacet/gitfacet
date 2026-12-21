@@ -22,6 +22,19 @@ export function orphanNameDigest(runnerRepo: string, secretName: string): string
   return Array.from(sha256(new TextEncoder().encode(`${runnerRepo}\0${secretName}`)), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+export const DEFAULT_RECONCILE_WORK = 100;
+export const MAX_RECONCILE_WORK = 500;
+
+export function clampReconcileWork(value: number | undefined): number {
+  const raw = typeof value === "number" && Number.isFinite(value) ? Math.trunc(value) : DEFAULT_RECONCILE_WORK;
+  return Math.min(MAX_RECONCILE_WORK, Math.max(1, raw));
+}
+
+export function clampReconcileDeletes(value: number | undefined, maxWork: number): number {
+  const raw = typeof value === "number" && Number.isFinite(value) ? Math.trunc(value) : maxWork;
+  return Math.min(maxWork, Math.max(0, raw));
+}
+
 /** Deletes only long-lived undeclared secrets, with a bounded amount of work per sweep. */
 export async function reconcileRunnerSecrets(
   backend: ReconcileBackend,
@@ -30,7 +43,8 @@ export async function reconcileRunnerSecrets(
   options: ReconcileOptions = {},
 ): Promise<{ inspected: number; recorded: number; deleted: number; cleared: number; remaining: number; truncated: boolean }> {
   const pageSize = Math.min(100, Math.max(1, Math.trunc(options.pageSize ?? 100)));
-  const maxWork = Math.max(1, Math.trunc(options.maxWork ?? 100));
+  const maxWork = clampReconcileWork(options.maxWork);
+  const maxDeletes = clampReconcileDeletes(options.maxDeletes, maxWork);
   const grace = Math.max(0, options.gracePeriodMs ?? 7 * 24 * 60 * 60 * 1000);
   const now = options.now ?? Date.now();
   const declared = new Set(declaredNames);
@@ -56,7 +70,7 @@ export async function reconcileRunnerSecrets(
       recorded += 1;
       continue;
     }
-    if (now - existing.firstOrphanedAt >= grace && deleted < (options.maxDeletes ?? maxWork)) {
+    if (now - existing.firstOrphanedAt >= grace && deleted < maxDeletes) {
       await backend.deleteSecret(target, name);
       await backend.clearOrphan(runnerRepo, digest);
       deleted += 1;

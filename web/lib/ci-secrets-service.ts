@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { validSecretName } from "./ci-secret-policy.ts";
+import { StaleCiPublicKeyError, validSecretName } from "./ci-secret-policy.ts";
 
 export const opaqueSecretResponse = () => Response.json({ error: "not_found", message: "Not found" }, { status: 404, headers: { "Cache-Control": "no-store" } });
 const folderSchema = z.string().min(1).max(1024).refine((value) => !value.split("/").some((part) => !part || part === "." || part === ".."));
@@ -71,7 +71,7 @@ export async function handleSecretsPut(request: Request, deps: SecretServiceDeps
     }
     return noStore({ ok: true });
   } catch (error) {
-    if (error instanceof Error && error.message.includes("stale CI public key")) {
+    if (error instanceof StaleCiPublicKeyError || (error instanceof Error && (error.name === "StaleCiPublicKeyError" || error.message.includes("stale CI public key")))) {
       return noStore({ error: "stale_key", message: "The CI public key changed. Fetch it again and retry." }, { status: 409 });
     }
     return unavailable();
