@@ -62,6 +62,7 @@ export default async function ReaderLayout({
         connectHref={`${replicaPath(ctx.workspace.slug, ctx.record.githubRepo)}#connect`}
         integrationsHref={workspaceIntegrationsPath(ctx.workspace.slug)}
         me={ctx.me}
+        defaultBranch={ctx.record.defaultBranch}
       />
       <div className="h-full min-w-0 flex-1">{children}</div>
     </div>

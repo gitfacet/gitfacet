@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
 import { BookOpen, Check, ChevronRight, ChevronsUpDown, FileCode, FileText, Folder, Lock, PlugZap, Terminal } from "lucide-react";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import type { ReaderNode } from "@/lib/reader";
@@ -154,8 +154,10 @@ export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, con
   defaultBranch?: string;
 }) {
   const pathname = usePathname();
+  const searchParams = useSearchParams();
   const current = currentPath(pathname, base);
-  const query = branch && defaultBranch && branch !== defaultBranch ? `?branch=${encodeURIComponent(branch)}` : "";
+  const activeBranch = branch || searchParams.get("branch") || defaultBranch;
+  const query = activeBranch && defaultBranch && activeBranch !== defaultBranch ? `?branch=${encodeURIComponent(activeBranch)}` : "";
   const [open, setOpen] = useState<Set<string>>(() => new Set(current ? ancestors(current) : []));
 
   // Opening a page from a link in the content unfolds the way to it.

@@ -108,22 +108,26 @@ export async function readerContextCore(
   repoFullName: string,
   verified: { workspace: { slug: string; name: string }; record: RepoRecord },
   branch?: string,
+  options?: { includeBranches?: boolean },
 ): Promise<ReaderCoreContext<FacetSource>> {
   const caller = { ...identity, iss: identity.iss ?? issuerUrl() };
   const defaultBranch = verified.record.defaultBranch;
-  let branches: FacetBranch[] = [{ name: defaultBranch, facet_commit: "" }];
-  try {
-    const source = await buildSource(verified.record, caller, slug, defaultBranch);
-    const response = await fetchFacetBranches({ repoPath: source.repoPath, caller: source.caller });
-    const visible = Array.isArray(response.branches)
-      ? response.branches.filter((item): item is FacetBranch => typeof item?.name === "string" && typeof item?.facet_commit === "string")
-      : [];
-    if (response.status === "ok" && visible.some((item) => item.name === defaultBranch)) branches = visible;
-    else if (response.status === "ok" && visible.length) branches = [{ name: defaultBranch, facet_commit: "" }, ...visible];
-  } catch {
-    // Older gateways do not have the branches endpoint yet. The default branch remains usable.
-  }
   const selectedBranch = branch || defaultBranch;
+  const needBranches = Boolean(options?.includeBranches) || selectedBranch !== defaultBranch;
+  let branches: FacetBranch[] = [{ name: defaultBranch, facet_commit: "" }];
+  if (needBranches) {
+    try {
+      const source = await buildSource(verified.record, caller, slug, defaultBranch);
+      const response = await fetchFacetBranches({ repoPath: source.repoPath, caller: source.caller });
+      const visible = Array.isArray(response.branches)
+        ? response.branches.filter((item): item is FacetBranch => typeof item?.name === "string" && typeof item?.facet_commit === "string")
+        : [];
+      if (response.status === "ok" && visible.some((item) => item.name === defaultBranch)) branches = visible;
+      else if (response.status === "ok" && visible.length) branches = [{ name: defaultBranch, facet_commit: "" }, ...visible];
+    } catch {
+      // Older gateways do not have the branches endpoint yet. The default branch remains usable.
+    }
+  }
   if (selectedBranch !== defaultBranch && !branches.some((item) => item.name === selectedBranch)) return { kind: "none" };
   const ctx = await resolveReaderCore({ ...identity, iss: identity.iss ?? issuerUrl() }, slug, repoFullName, verified, {
     buildSource: (record, selected) => buildSource(record, caller, slug, selected ?? selectedBranch),

@@ -203,7 +203,7 @@ export default function Explorer({
   // "" is the admin view. Default to the signed-in person, so the tree shows what they can open.
   const me = users.includes(currentUser) ? currentUser : "";
   const [viewAs, setViewAs] = useState(users.includes(initialAs) ? initialAs : initialView === "all" ? "" : me);
-  const [selectedBranch, setSelectedBranch] = useState(branch || defaultBranch);
+  const selectedBranch = branch || defaultBranch;
   const [expanded, setExpanded] = useState<Set<string>>(() => {
     const s = new Set<string>([""]);
     let d = types.get(initialPath) === "dir" ? initialPath : parentDir(initialPath);

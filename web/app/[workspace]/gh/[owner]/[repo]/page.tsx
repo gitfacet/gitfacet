@@ -84,7 +84,7 @@ export default async function ReplicaPage({
     const admin = (await currentSession())?.orgRole === "org:admin";
     try {
       const identity = await currentIdentity();
-      const ctx = identity ? await readerContextCore(identity, workspace.slug, fullName, { workspace, record }, sp.branch) : { kind: "none" as const };
+      const ctx = identity ? await readerContextCore(identity, workspace.slug, fullName, { workspace, record }, sp.branch, { includeBranches: true }) : { kind: "none" as const };
       if (sp.branch && sp.branch !== record.defaultBranch && ctx.kind === "none") throw new Error("invalid branch");
       if (ctx.kind === "empty") {
         offerSetup = admin;

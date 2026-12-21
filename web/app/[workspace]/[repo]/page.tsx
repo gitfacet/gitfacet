@@ -87,7 +87,7 @@ export default async function ManagedRepoPage({
   let explorer: React.ReactNode = <p className="text-sm text-muted-foreground">Repository contents are temporarily unavailable.</p>;
   try {
     const identity = await currentIdentity();
-    const ctx = identity ? await readerContextCore(identity, workspace.slug, repoPublicId(workspace.slug, record), { workspace, record }, sp.branch) : { kind: "none" as const };
+    const ctx = identity ? await readerContextCore(identity, workspace.slug, repoPublicId(workspace.slug, record), { workspace, record }, sp.branch, { includeBranches: true }) : { kind: "none" as const };
     if (sp.branch && sp.branch !== record.defaultBranch && ctx.kind === "none") throw new Error("invalid branch");
     if (ctx.kind === "empty") {
       explorer = <p className="text-sm text-muted-foreground">This repository is empty.</p>;
