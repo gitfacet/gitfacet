@@ -946,6 +946,8 @@ fn sync(
     let repo = Repo::open()?;
     let root = &repo.root;
     let _lock = repo.lock()?;
+    // Clean up any scratch autostash dry-run worktree left behind by a killed run.
+    let _ = repo.remove_worktree_at(&repo.autostash_tmp());
     let head = git(root, &["symbolic-ref", "--no-recurse", "HEAD"]).ok();
     let name = head
         .as_deref()
@@ -1160,7 +1162,7 @@ fn sync(
             .is_some_and(|report| report.outcome.status == "recovery_required");
         if current_needs_recovery {
             if !args.json {
-                eprintln!("Preserved stashed local changes in git stash while recovery is pending (inspect with: git stash show -p).");
+                eprintln!("Preserved stashed local changes in git stash while recovery is pending (inspect with: git stash show -p; restore after recovery with: git stash pop).");
             }
         } else if !restore_autostash(&repo, &stash) {
             if let Some(report) = reports.iter_mut().find(|report| report.branch == *current) {

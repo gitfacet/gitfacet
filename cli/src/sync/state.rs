@@ -292,6 +292,7 @@ impl Repo {
 
     pub fn finish(&self, j: &Journal) -> Result<()> {
         self.remove_worktree()?;
+        let _ = self.remove_worktree_at(&self.autostash_tmp());
         for (reference, value) in j.pins() {
             if oid(&self.root, &reference).is_ok() {
                 git(
