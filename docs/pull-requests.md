@@ -58,13 +58,14 @@ routes return 429 `slow_down` with the wait in seconds in `Retry-After`.
 A repository can have up to 500 active pull requests in `open` or `pending`
 state. Further creation while all 500 active slots are in use returns 409
 `limit_exceeded`. Closed and merged requests do not consume active capacity;
-GitFacet retains up to 500 of the most recent closed or merged pull requests
-per repository and automatically prunes older historical records (along with
-their revisions, feedback and checks) while pull request numbers remain
-monotonic. A PR retains up to 100 revisions, including the initial
-one. If a change requires another revision beyond that limit, GitFacet hides
-that PR and continues to evaluate the other requests. It keeps earlier
-revisions for permission checks.
+GitFacet retains up to 500 of the highest-numbered closed or merged pull
+requests per repository (keeping a request intact through its own close or
+merge response) and automatically prunes lower-numbered historical records in
+bounded batches — including their revisions, feedback, merge attempts and
+checks — while pull request numbers remain monotonic. A PR retains up to 100
+revisions, including the initial one. If a change requires another revision
+beyond that limit, GitFacet hides that PR and continues to evaluate the other
+requests. It keeps earlier revisions for permission checks.
 
 ## MCP
 

@@ -3,6 +3,7 @@ import type { Queryable } from "./server/db.ts";
 export const MAX_REPO_PULLS = 500;
 export const MAX_CLOSED_PULLS = 500;
 export const MAX_PULL_REVISIONS = 100;
+const PRUNE_CLOSED_BATCH = 64;
 
 export type PullDb = Queryable & { withTransaction<T>(fn: (tx: Queryable) => Promise<T>): Promise<T> };
 export type Evidence = { base: string; head: string; target: string; images: Record<string, string[]> };
@@ -49,15 +50,17 @@ export function pullStore(
   const tenant = [workspace, repo];
   const args = (n: number) => [...tenant, n];
   const closedRetention = Math.max(0, Math.trunc(maxClosedPulls));
-  async function pruneClosed(tx: Queryable) {
+  async function pruneClosed(tx: Queryable, keepNumber?: number) {
+    const offset = keepNumber === undefined ? closedRetention : Math.max(0, closedRetention - 1);
     await tx.query(
       `DELETE FROM pull_requests
        WHERE workspace_id=$1 AND repo_id=$2 AND number IN (
          SELECT number FROM pull_requests
          WHERE workspace_id=$1 AND repo_id=$2 AND state IN ('closed','merged')
-         ORDER BY number DESC OFFSET $3 FOR UPDATE SKIP LOCKED
+           AND ($4::int IS NULL OR number <> $4)
+         ORDER BY number DESC OFFSET $3 LIMIT $5 FOR UPDATE SKIP LOCKED
        )`,
-      [...tenant, closedRetention],
+      [...tenant, offset, keepNumber ?? null, PRUNE_CLOSED_BATCH],
     );
   }
   async function save(tx: Queryable, n: number, revision: string, snap: Snapshot) {
@@ -226,7 +229,7 @@ export function pullStore(
         const row = (
           await tx.query(`UPDATE pull_requests SET state='closed' WHERE ${key} RETURNING state`, args(p.number))
         ).rows[0];
-        await pruneClosed(tx);
+        await pruneClosed(tx, p.number);
         return row;
       });
     },
@@ -253,7 +256,7 @@ export function pullStore(
           ...args(p.number),
           outcome === "merged" ? "merged" : "open",
         ]);
-        if (outcome === "merged") await pruneClosed(tx);
+        if (outcome === "merged") await pruneClosed(tx, p.number);
       });
     },
     async runs(p: Pull) {

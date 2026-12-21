@@ -266,10 +266,15 @@ test("pullStore enforces active-only cap and prunes closed history FIFO", async 
       if (row) row.state = params[3] as "merged" | "open";
       return { rows: [], rowCount: row ? 1 : 0 };
     }
-    if (normalized.startsWith("DELETE FROM pull_requests") && normalized.includes("OFFSET $3")) {
+    if (normalized.startsWith("DELETE FROM pull_requests") && normalized.includes("OFFSET $3 LIMIT $5")) {
       const offset = Number(params[2]);
-      const closed = rows.filter((r) => r.state === "closed" || r.state === "merged").sort((a, b) => b.number - a.number);
-      const doomed = new Set(closed.slice(offset).map((r) => r.number));
+      const keep = params[3] as number | null;
+      const limit = Number(params[4]);
+      assert.ok(limit > 0 && limit <= 64);
+      const closed = rows
+        .filter((r) => (r.state === "closed" || r.state === "merged") && (keep === null || r.number !== keep))
+        .sort((a, b) => b.number - a.number);
+      const doomed = new Set(closed.slice(offset, offset + limit).map((r) => r.number));
       for (let i = rows.length - 1; i >= 0; i--) if (doomed.has(rows[i].number)) rows.splice(i, 1);
       return { rows: [], rowCount: doomed.size };
     }
@@ -285,26 +290,37 @@ test("pullStore enforces active-only cap and prunes closed history FIFO", async 
   const p2 = await store.create(actor, data, snap);
   await assert.rejects(store.create(actor, data, snap), { status: 409, message: "limit_exceeded" });
 
-  await store.close({ number: p1.number, revision: p1.revision } as never);
+  // Keep PR #1 open while higher-numbered PRs #2 and #3 close/merge.
+  await store.close({ number: p2.number, revision: p2.revision } as never);
   const p3 = await store.create(actor, data, snap);
   assert.equal(p3.number, 3);
 
-  rows.find((r) => r.number === p2.number)!.state = "pending";
+  rows.find((r) => r.number === p3.number)!.state = "pending";
   await assert.rejects(store.create(actor, data, snap), { status: 409, message: "limit_exceeded" });
-  await store.finish({ number: p2.number, revision: p2.revision } as never, "tip", "merged");
+  await store.finish({ number: p3.number, revision: p3.revision } as never, "tip", "merged");
   const p4 = await store.create(actor, data, snap);
   assert.equal(p4.number, 4);
 
-  await store.close({ number: p3.number, revision: p3.revision } as never);
+  // Merging long-lived PR #1 must keep PR #1 visible instead of pruning it immediately.
+  rows.find((r) => r.number === p1.number)!.state = "pending";
+  await store.finish({ number: p1.number, revision: p1.revision } as never, "tip", "merged");
   assert.deepEqual(
     rows.map((r) => `${r.number}:${r.state}`),
-    ["2:merged", "3:closed", "4:open"],
+    ["1:merged", "3:merged", "4:open"],
   );
+
+  // Closing PR #4 keeps PR #4 intact and retains at most 2 closed/merged rows.
+  await store.close({ number: p4.number, revision: p4.revision } as never);
+  assert.deepEqual(
+    rows.map((r) => `${r.number}:${r.state}`),
+    ["3:merged", "4:closed"],
+  );
+
   const p5 = await store.create(actor, data, snap);
   assert.equal(p5.number, 5);
   assert.equal(lastNumber, 5);
   assert.deepEqual(
     rows.map((r) => `${r.number}:${r.state}`),
-    ["2:merged", "3:closed", "4:open", "5:open"],
+    ["3:merged", "4:closed", "5:open"],
   );
 });
