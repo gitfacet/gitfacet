@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { deriveNoSecretRunnerRepo, deriveSecretRunnerRepo, ciBootstrapperWorkflow } from "./ci-runners.ts";
 import { parseCiRunnerConfig } from "./github-ci-config.ts";
 import { parse } from "yaml";
@@ -29,6 +31,25 @@ test("bootstrapper is valid strict workflow YAML and emits structured outputs", 
   const noSecret = ciBootstrapperWorkflow({ noSecret: true });
   assert.doesNotThrow(() => parse(noSecret));
   assert.match(noSecret, /ACTIONS_CACHE_URL: ''/);
+  assert.doesNotMatch(noSecret, /ALL_SECRETS|allowed_secrets|GITHUB_ENV/);
+  const [, execStep = ""] = workflow.split("- name: Execute pinned commands");
+  assert.doesNotMatch(execStep, /ALL_SECRETS|toJSON\(secrets\)/);
+  assert.match(workflow, /set -euo pipefail/);
+  assert.doesNotMatch(readFileSync(new URL("./ci-runners.ts", import.meta.url), "utf8"), /node:child_process/);
+  for (const source of [workflow, noSecret]) {
+    const scripts: string[] = [];
+    const lines = source.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      if (!/^\s+run:\s*\|\s*$/.test(lines[i])) continue;
+      const body: string[] = [];
+      for (i += 1; i < lines.length && /^\s{10}/.test(lines[i]); i++) body.push(lines[i].slice(10));
+      i -= 1;
+      scripts.push(body.join("\n"));
+    }
+    assert.ok(scripts.length >= 3, `expected at least 3 run script blocks, got ${scripts.length}`);
+    assert.ok(scripts.some((script) => script.includes("set -euo pipefail")));
+    for (const script of scripts) assert.equal(spawnSync("bash", ["-n"], { input: script }).status, 0);
+  }
 });
 
 test("CI token provider scopes ci runner names and permissions", async () => {
@@ -109,4 +130,14 @@ test("real CI runner client maps 422 after key rotation to StaleCiPublicKeyError
 
   activeKeyId = "key-1";
   await assert.rejects(() => client.putSecret(target, "API_KEY", "cipher", "key-1"), StorageValidationError);
+});
+
+test("runner dispatch uses only main ref and job_id input, and logs enforce byte caps", async () => {
+  const requests: Request[] = [];
+  const tokens = { async repoWriteToken() { return { token: "token", expires_at: new Date(Date.now() + 60_000).toISOString() }; }, async repoReadToken() { return { token: "token", expires_at: new Date(Date.now() + 60_000).toISOString() }; } } as any;
+  const client = createCiRunnerClient({ tokens, fetch: async (url, init) => { requests.push(new Request(url, init)); if (String(url).includes("logs")) return new Response(new Uint8Array([1, 2, 3])); return new Response(null, { status: 204 }); } });
+  const target = { org: "acme", repoName: "ci-0123456789abcdef01234567", installationId: 1 };
+  await client.dispatchWorkflow(target, "01AR3NDEKTSV4RRFFQ69G5FAVX");
+  assert.deepEqual(await requests[0].json(), { ref: "main", inputs: { job_id: "01AR3NDEKTSV4RRFFQ69G5FAVX" } });
+  await assert.rejects(() => client.fetchRunLogs(target, 1, 2), /too large/);
 });

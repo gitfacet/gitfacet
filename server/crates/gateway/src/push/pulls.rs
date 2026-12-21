@@ -34,6 +34,7 @@ struct Review<'a> {
     work: &'a Work,
     policy: &'a MainPolicySnapshot,
     views: &'a [BranchView],
+    actor: &'a AuthenticatedIdentity,
 }
 
 impl Work {
@@ -266,7 +267,30 @@ impl Review<'_> {
         } else {
             self.work.patch(&e).await?
         };
-        Ok(json!({"evidence":e,"writable":writable,"patch":patch}))
+        let mut commits = Vec::new();
+        let mut commits_truncated = false;
+        let range = format!("{}..{head}", self.policy.main_head);
+        if let Ok(out) = self
+            .work
+            .output(&["rev-list", "--max-count=513", &range])
+            .await
+        {
+            if out.status.success() {
+                commits = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|sha| is_commit_id(sha))
+                    .map(str::to_owned)
+                    .collect();
+                if commits.len() > 512 {
+                    commits.truncate(512);
+                    commits_truncated = true;
+                }
+            }
+        }
+        Ok(
+            json!({"evidence":e,"writable":writable,"patch":patch,"commits":commits,"commits_truncated":commits_truncated}),
+        )
     }
 }
 
@@ -364,6 +388,7 @@ impl<
             work: &work,
             policy: &policy,
             views: &views,
+            actor,
         };
         let mut out = Vec::new();
         for item in items {
@@ -590,6 +615,29 @@ impl<
         let lease = force_with_lease(target, head);
         let dest = format!("{tip}:refs/heads/{target}");
         let args = ["push", "--porcelain", "--no-verify", &lease, &remote, &dest];
+        let mut inserted_provenance = Vec::new();
+        if item.target != s.tenant.default_branch() {
+            let range = format!("{head}..{tip}");
+            let provenance = r.work.output(&["rev-list", &range]).await?;
+            if !provenance.status.success() {
+                return Ok(json!([{"outcome":"refused"}]));
+            }
+            let commits: Vec<String> = String::from_utf8_lossy(&provenance.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|sha| is_commit_id(sha))
+                .map(str::to_string)
+                .collect();
+            match self
+                .gw
+                .tenants
+                .record_branch_pushers(&s.tenant, r.actor, &commits, &r.actor.person)
+                .await
+            {
+                Ok(inserted) => inserted_provenance = inserted,
+                Err(_) => return Ok(json!([{"outcome":"refused"}])),
+            }
+        }
         let write = match r.work.output_with_auth(&args, upstream_secret(s)).await {
             Ok(o) => WriteCall::new(
                 direct.is_some(),
@@ -637,10 +685,70 @@ impl<
                 if let Ok(snapshot) = self.gw.policy.branches_locked(s).await {
                     self.remember_branches(s, snapshot);
                 }
+                let mut changed_paths = r
+                    .work
+                    .delta(head, tip)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|d| d.path)
+                    .collect::<Vec<_>>();
+                changed_paths.sort();
+                changed_paths.dedup();
+                let mut unmerged_commits = Vec::new();
+                let mut unmerged_commits_truncated = false;
+                if item.target != s.tenant.default_branch() {
+                    if let Ok(output) = r
+                        .work
+                        .output(&[
+                            "rev-list",
+                            "--max-count=513",
+                            &format!("{}..{}", r.policy.main_head, tip),
+                        ])
+                        .await
+                    {
+                        unmerged_commits = String::from_utf8_lossy(&output.stdout)
+                            .lines()
+                            .filter(|sha| is_commit_id(sha))
+                            .map(str::to_owned)
+                            .collect();
+                        if unmerged_commits.len() > 512 {
+                            unmerged_commits.truncate(512);
+                            unmerged_commits_truncated = true;
+                        }
+                    }
+                }
+                let body = serde_json::to_vec(&json!({"trigger_event": if item.target == s.tenant.default_branch() { "push:main" } else { "push:branch" }, "repo_id": s.tenant.repo, "ref": item.target, "head_sha": tip, "trigger_identity": r.actor.person, "changed_paths": changed_paths, "unmerged_commits": unmerged_commits, "unmerged_commits_truncated": unmerged_commits_truncated, "permissions_changed": item.target == s.tenant.default_branch() && changed_paths.iter().any(|path| path == ".permissions" || path.ends_with("/.permissions"))})).unwrap_or_default();
+                if self
+                    .gw
+                    .tenants
+                    .notify_ci_push(&s.tenant, r.actor, &body)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(
+                        error_kind = "ci_dispatch_unavailable",
+                        "CI notification unavailable after merged pull"
+                    );
+                }
                 "merged"
             }
             PushOutcome::Unknown => "pending",
-            PushOutcome::Refused { .. } => "refused",
+            PushOutcome::Refused { .. } => {
+                if !inserted_provenance.is_empty() {
+                    let _ = self
+                        .gw
+                        .tenants
+                        .rollback_branch_pushers(
+                            &s.tenant,
+                            r.actor,
+                            &inserted_provenance,
+                            &r.actor.person,
+                        )
+                        .await;
+                }
+                "refused"
+            }
         };
         Ok(json!([{"outcome":outcome}]))
     }

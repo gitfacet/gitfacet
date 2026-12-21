@@ -89,16 +89,19 @@ const WORKFLOW_LINES = [
   "        shell: bash",
   "        env:",
   "          JOB_ID: ${{ inputs.job_id }}",
+  "          ALL_SECRETS: ${{ toJSON(secrets) }}",
   "        run: |",
   "          set -euo pipefail",
   "          claim_json=$(curl --fail-with-body --silent --show-error -H \"Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}\" \"${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=gitfacet-ci\")",
-  "          response=$(curl --fail-with-body --silent --show-error -X POST -H \"Content-Type: application/json\" -d \"{\\\"job_id\\\":\\\"${JOB_ID}\\\",\\\"oidc_token\\\":${claim_json}}\" \"${GITFACET_CI_URL}/api/internal/ci/claim\")",
+  "          oidc_token=$(jq -er '.value' <<<\"${claim_json}\")",
+  "          response=$(curl --fail-with-body --silent --show-error -X POST -H \"Content-Type: application/json\" -d \"$(jq -nc --arg job_id \"${JOB_ID}\" --arg oidc_token \"${oidc_token}\" '{job_id:$job_id,oidc_token:$oidc_token}')\" \"${GITFACET_CI_URL}/api/internal/ci/claim\")",
   "          token=$(jq -er '.token' <<<\"${response}\")",
   "          callback_token=$(jq -er '.callback_token' <<<\"${response}\")",
   "          head_sha=$(jq -er '.head_sha' <<<\"${response}\")",
   "          timeout_minutes=$(jq -er '.timeout_minutes' <<<\"${response}\")",
   "          commands_b64=$(jq -er '.commands_b64' <<<\"${response}\")",
   "          allowlist_json=$(jq -ec '.allowlist_json // []' <<<\"${response}\")",
+  "          clone_url=$(jq -er '.clone_url' <<<\"${response}\")",
   "          echo \"::add-mask::${token}\"",
   "          echo \"::add-mask::${callback_token}\"",
   "          {",
@@ -108,42 +111,52 @@ const WORKFLOW_LINES = [
   "            echo \"callback_token=${callback_token}\"",
   "            echo \"commands_b64=${commands_b64}\"",
   "            echo \"allowlist_json=${allowlist_json}\"",
+  "            echo \"clone_url=${clone_url}\"",
   "          } >> \"${GITHUB_OUTPUT}\"",
+  "          delim=\"GITFACET_EOF_$(openssl rand -hex 16)\"",
   "          while IFS= read -r name; do",
-  "            value=$(jq -er --arg name \"${name}\" '.secrets[$name] // empty' <<<\"${response}\")",
-  "            printf -v \"${name}\" '%s' \"${value}\"",
-  "            export \"${name}\"",
-  "            { echo \"${name}<<GITFACET_SECRET_EOF\"; echo \"${value}\"; echo GITFACET_SECRET_EOF; } >> \"${GITHUB_ENV}\"",
-  "          done < <(jq -er '.[]' <<<\"${allowlist_json}\")",
+  "            value=$(jq -r --arg name \"${name}\" '.[$name] // empty' <<<\"${ALL_SECRETS}\")",
+  "            if [[ -n \"${value}\" ]]; then echo \"::add-mask::${value}\"; fi",
+  "            { echo \"${name}<<${delim}\"; printf '%s\\n' \"${value}\"; echo \"${delim}\"; } >> \"${GITHUB_ENV}\"",
+  "          done < <(jq -r '.[]' <<<\"${allowlist_json}\")",
+  "          unset ALL_SECRETS value delim",
   "      - name: Execute pinned commands",
   "        shell: bash",
   "        env:",
   "          GITFACET_TOKEN: ${{ steps.claim.outputs.token }}",
+  "          CLONE_URL: ${{ steps.claim.outputs.clone_url }}",
   "          GITFACET_ALLOWLIST: ${{ steps.claim.outputs.allowlist_json }}",
   "        run: |",
   "          set -euo pipefail",
+  "          auth=$(printf 'gfct:%s' \"${GITFACET_TOKEN}\" | base64 -w0)",
+  "          echo \"::add-mask::${auth}\"",
+  "          git init source && cd source && git -c http.extraHeader=\"Authorization: Basic ${auth}\" fetch --depth=1 \"${CLONE_URL}\" HEAD && git checkout --detach FETCH_HEAD",
   "          declare -A allowed_secrets=()",
-  "          while IFS= read -r name; do allowed_secrets[\"${name}\"]=1; done < <(jq -er '.[]' <<<\"${GITFACET_ALLOWLIST}\")",
+  "          while IFS= read -r name; do allowed_secrets[\"${name}\"]=1; done < <(jq -r '.[]' <<<\"${GITFACET_ALLOWLIST}\")",
+  "          unset GITFACET_TOKEN auth",
   "          while IFS='=' read -r env_name _; do",
-  "            case \"${env_name}\" in GITHUB_*|RUNNER_*|CI|HOME|PATH|PWD|OLDPWD|SHLVL|GITFACET_TOKEN|GITFACET_ALLOWLIST|GITFACET_CI_URL|GITFACET_GATEWAY_URL) ;; *) if [[ -z \"${allowed_secrets[${env_name}]+x}\" ]]; then unset \"${env_name}\"; fi ;; esac",
+  "            case \"${env_name}\" in HOME|PATH|PWD|OLDPWD|SHLVL|CI) ;; *) if [[ -z \"${allowed_secrets[${env_name}]+x}\" ]]; then unset \"${env_name}\"; fi ;; esac",
   "          done < <(env)",
-  "          git clone --no-checkout \"${GITFACET_GATEWAY_URL}\" source",
-  "          cd source",
-  "          git checkout --detach \"${{ steps.claim.outputs.head_sha }}\"",
   "          commands=$(printf '%s' \"${{ steps.claim.outputs.commands_b64 }}\" | base64 --decode)",
   "          timeout \"${{ steps.claim.outputs.timeout_minutes }}m\" bash -c \"${commands}\"",
   "      - name: Report completion",
   "        if: always()",
   "        shell: bash",
+  "        env:",
+  "          JOB_STATUS: ${{ job.status }}",
+  "          CALLBACK_TOKEN: ${{ steps.claim.outputs.callback_token }}",
   "        run: |",
-  "          curl --fail-with-body --silent --show-error -X POST -H \"Authorization: Bearer ${{ steps.claim.outputs.callback_token }}\" -H 'Content-Type: application/json' -d '{\"conclusion\":\"${{ job.status }}\"}' \"${GITFACET_CI_URL}/api/internal/ci/callback\"",
+  "          curl --fail-with-body --silent --show-error -X POST -H \"Authorization: Bearer ${CALLBACK_TOKEN}\" -H 'Content-Type: application/json' -d \"$(jq -nc --arg c \"${JOB_STATUS}\" '{conclusion:$c}')\" \"${GITFACET_CI_URL}/api/internal/ci/callback\"",
 ];
 
 export function ciBootstrapperWorkflow(input: { ciUrl?: string; gatewayUrl?: string; noSecret?: boolean } = {}): string {
-  void input;
   let workflow = WORKFLOW_LINES.join("\n");
   if (input.noSecret) {
     workflow = workflow.replace("name: GitFacet CI", "name: GitFacet CI\n# actions/cache is intentionally disabled for no-secret jobs");
+    workflow = workflow.replace("          ALL_SECRETS: ${{ toJSON(secrets) }}\n", "");
+    workflow = workflow.replace(/          delim="GITFACET_EOF_[\s\S]*?          unset ALL_SECRETS value delim\n/, "");
+    workflow = workflow.replace(/          declare -A allowed_secrets=\(\)\n          while IFS= read -r name; do allowed_secrets\["\$\{name\}"\]=1; done < <\(jq -r '\.\[\]' <<<"\$\{GITFACET_ALLOWLIST\}"\)\n/, "");
+    workflow = workflow.replace(/          while IFS='=' read -r env_name _; do[\s\S]*?          done < <\(env\)\n/, "");
     workflow = workflow.replace("    runs-on: ubuntu-latest", "    runs-on: ubuntu-latest\n    env:\n      ACTIONS_CACHE_URL: ''\n      ACTIONS_RUNTIME_URL: ''");
   }
   return workflow;
@@ -183,6 +196,22 @@ export function createCiRunnerClient(input: { apiUrl?: string; fetch?: typeof fe
     const token = await input.tokens.repoWriteToken({ installationId: target.installationId, storageRepoName: target.repoName });
     const body = { message: "Initialize CI runner", content: Buffer.from(ciBootstrapperWorkflow({ noSecret })).toString("base64"), branch: "main" };
     await queue.run(target.installationId, () => request(fetcher, `${path(target.org, target.repoName)}/contents/.github/workflows/gitfacet-run.yml`, { method: "PUT", headers: headers(token.token), body: JSON.stringify(body) }, opts));
+  }
+  async function dispatchWorkflow(target: CiRunnerTarget, jobId: string): Promise<void> {
+    if (!/^[0-9A-HJKMNP-TV-Z]{26}$/.test(jobId)) throw new Error("invalid CI job id");
+    const token = await input.tokens.repoWriteToken({ installationId: target.installationId, storageRepoName: target.repoName });
+    const response = await request(fetcher, `${path(target.org, target.repoName)}/actions/workflows/gitfacet-run.yml/dispatches`, { method: "POST", headers: headers(token.token), body: JSON.stringify({ ref: "main", inputs: { job_id: jobId } }) }, opts);
+    if (response.status !== 204) throw new Error("CI workflow dispatch failed");
+  }
+  async function fetchRunLogs(target: CiRunnerTarget, githubRunId: number, maxBytes = 16 * 1024 * 1024): Promise<Uint8Array> {
+    if (!Number.isSafeInteger(githubRunId) || githubRunId <= 0) throw new Error("invalid GitHub run id");
+    const token = await input.tokens.repoReadToken({ installationId: target.installationId, storageRepoName: target.repoName });
+    const response = await request(fetcher, `${path(target.org, target.repoName)}/actions/runs/${githubRunId}/logs`, { headers: headers(token.token) }, opts);
+    const reader = response.body?.getReader();
+    if (!reader) { const data = new Uint8Array(await response.arrayBuffer()); if (data.length > maxBytes) throw new Error("CI logs too large"); return data; }
+    const chunks: Uint8Array[] = []; let total = 0;
+    while (true) { const next = await reader.read(); if (next.done) break; total += next.value.byteLength; if (total > maxBytes) { await reader.cancel(); throw new Error("CI logs too large"); } chunks.push(next.value); }
+    const out = new Uint8Array(total); let offset = 0; for (const chunk of chunks) { out.set(chunk, offset); offset += chunk.byteLength; } return out;
   }
   async function putVariable(target: CiRunnerTarget, name: string, value: string): Promise<void> {
     const token = await input.tokens.repoWriteToken({ installationId: target.installationId, storageRepoName: target.repoName });
@@ -248,5 +277,5 @@ export function createCiRunnerClient(input: { apiUrl?: string; fetch?: typeof fe
     const token = await input.tokens.repoWriteToken({ installationId: target.installationId, storageRepoName: target.repoName });
     await queue.run(target.installationId, () => request(fetcher, `${path(target.org, target.repoName)}/actions/secrets/${encodeURIComponent(name)}`, { method: "DELETE", headers: headers(token.token) }, opts));
   }
-  return { createPrivateRepo, getRepo, provisionRunner, publicKey, getPublicKey: publicKey, listSecrets, listSecretNames: listSecrets, putSecret, setSecret: putSecret, deleteSecret, removeSecret: deleteSecret };
+  return { createPrivateRepo, getRepo, provisionRunner, dispatchWorkflow, fetchRunLogs, publicKey, getPublicKey: publicKey, listSecrets, listSecretNames: listSecrets, putSecret, setSecret: putSecret, deleteSecret, removeSecret: deleteSecret };
 }

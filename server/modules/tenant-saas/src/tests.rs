@@ -159,6 +159,7 @@ fn identity_with(subject: &str, machine: bool) -> AuthenticatedIdentity {
         email: None,
         machine,
         secret_id: None,
+        ci_scope: None,
     }
 }
 
@@ -1075,4 +1076,84 @@ async fn purge_tenant_evicts_slug_keyed_managed_and_byo_caches() {
     let inflight = r.inflight.lock().unwrap();
     assert!(!inflight.contains_key(&("user_1".into(), "ovrsea/workspace".into())));
     assert!(inflight.contains_key(&("user_3".into(), "other/gh/other-org/other-repo".into())));
+}
+
+#[tokio::test]
+async fn record_branch_pushers_chunks_and_rolls_back_partial_batch_failures() {
+    type BatchLog = Arc<Mutex<Vec<(Option<String>, usize)>>>;
+    let calls: BatchLog = Arc::new(Mutex::new(Vec::new()));
+    let calls_ref = calls.clone();
+    let app = axum::Router::new().route(
+        "/api/internal/ci/branch-pushers",
+        post(move |Json(body): Json<serde_json::Value>| {
+            let calls_ref = calls_ref.clone();
+            async move {
+                let action = body["request"]["action"].as_str().map(str::to_owned);
+                let commits: Vec<String> = body["request"]["commits"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                let mut guard = calls_ref.lock().unwrap();
+                let idx = guard.len();
+                guard.push((action.clone(), commits.len()));
+                drop(guard);
+                if action.as_deref() == Some("rollback") {
+                    return (
+                        StatusCode::OK,
+                        Json(serde_json::json!({ "ok": true, "rolled_back": commits.len() })),
+                    );
+                }
+                if idx == 1 {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(serde_json::json!({ "error": "unavailable" })),
+                    );
+                }
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "ok": true, "inserted": commits })),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let resolver = ControlPlaneResolver::new(SaasConfig {
+        control_url: format!("http://{addr}"),
+        secret: Secret::new(SECRET),
+        membership_ttl: DEFAULT_MEMBERSHIP_TTL,
+        token_ttl: DEFAULT_TOKEN_TTL,
+        timeout: DEFAULT_TIMEOUT,
+        signing_required: true,
+    })
+    .unwrap();
+    let tenant = TenantContext {
+        id: WS.into(),
+        repo: STORAGE_REPO.into(),
+        branch: "main".into(),
+    };
+    let identity = AuthenticatedIdentity {
+        person: "alice".into(),
+        external_subject: "user_alice".into(),
+        issuer: Some("https://web.test/api/auth".into()),
+        email: Some("alice@example.test".into()),
+        machine: false,
+        secret_id: None,
+        ci_scope: None,
+    };
+    let commits: Vec<String> = (0..520).map(|i| format!("{i:040x}")).collect();
+    let err = resolver
+        .record_branch_pushers(&tenant, &identity, &commits, "alice")
+        .await;
+    assert!(err.is_err());
+    let recorded = calls.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![(None, 500), (None, 20), (Some("rollback".into()), 500),]
+    );
 }

@@ -108,6 +108,7 @@ impl IdentityProvider for TestIdentity {
             email: None,
             machine: false,
             secret_id: None,
+            ci_scope: None,
         })
     }
 

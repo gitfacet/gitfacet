@@ -109,6 +109,16 @@ pub struct RequestTarget<'a> {
 
 /// Identity proven by the identity provider.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CiTokenScope {
+    pub job_id: String,
+    pub head_sha: String,
+    pub workspace_id: String,
+    pub repo: String,
+    pub jti: String,
+    pub single_use: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthenticatedIdentity {
     /// Identifier used in permission files. `^[a-z0-9][a-z0-9._-]*$`, without `agent-` prefix.
     pub person: String,
@@ -124,6 +134,8 @@ pub struct AuthenticatedIdentity {
     pub machine: bool,
     /// Database secret record ID that minted this machine token, when applicable.
     pub secret_id: Option<String>,
+    /// Optional single-use scope issued for an isolated CI job.
+    pub ci_scope: Option<CiTokenScope>,
 }
 
 /// Person identifier conforming to permission files.
@@ -182,6 +194,7 @@ pub fn is_external_subject(s: &str) -> bool {
     !s.is_empty() && s.len() <= 255 && !s.chars().any(char::is_control)
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict {
     Person(AuthenticatedIdentity),

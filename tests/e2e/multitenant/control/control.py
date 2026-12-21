@@ -19,12 +19,15 @@ clears `cached_token`.
 """
 
 import datetime
+import hashlib
 import hmac
 import json
 import os
 import re
 import sys
 import threading
+import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 STATE_FILE = os.environ.get("STATE_FILE", "/state/state.json")
@@ -33,6 +36,8 @@ SECRET = os.environ.get("INTERNAL_API_SECRET", "")
 USER_RE = re.compile(r"^user_[A-Za-z0-9]+$")
 REPO_RE = re.compile(r"^[a-z0-9_.-]+/[a-z0-9_.-]+$")
 LOCK = threading.Lock()
+SEEN_NONCES = set()
+PROVENANCE = {}
 
 
 def load():
@@ -75,7 +80,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200 if healthy else 503, {"ok": True} if healthy else {"error": "unavailable"})
 
     def do_POST(self):
-        if self.path != "/api/internal/repo-token":
+        if self.path not in ("/api/internal/repo-token", "/api/internal/ci/branch-pushers", "/api/internal/ci/dispatch"):
             self.reply(404, {"error": "not_found"})
             return
         length = int(self.headers.get("Content-Length") or 0)
@@ -92,8 +97,52 @@ class Handler(BaseHTTPRequestHandler):
         expected = "Bearer " + SECRET
         if not SECRET or not hmac.compare_digest(auth.encode(), expected.encode()):
             return 401, {"error": "unauthorized"}
+        if self.path != "/api/internal/repo-token":
+            timestamp = self.headers.get("X-GitFacet-Timestamp")
+            nonce = self.headers.get("X-GitFacet-Nonce")
+            signature = self.headers.get("X-GitFacet-Signature")
+            if not timestamp or not nonce or not signature:
+                return 401, {"error": "unauthorized"}
+            try:
+                ts = int(timestamp)
+            except ValueError:
+                return 401, {"error": "unauthorized"}
+            if abs(int(time.time()) - ts) > 60 or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", nonce):
+                return 401, {"error": "unauthorized"}
+            parsed = urllib.parse.urlsplit(self.path)
+            canonical = f"POST\n{parsed.path}{('?' + parsed.query) if parsed.query else ''}\n{timestamp}\n{nonce}\n{hashlib.sha256(raw).hexdigest()}"
+            want = "sha256=" + hmac.new(SECRET.encode(), canonical.encode(), hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(signature, want) or nonce in SEEN_NONCES:
+                return 401, {"error": "unauthorized"}
+            SEEN_NONCES.add(nonce)
         try:
             req = json.loads(raw)
+            if self.path != "/api/internal/repo-token":
+                envelope = req
+                request = envelope.get("request", envelope)
+                if not isinstance(envelope, dict) or not isinstance(request, dict):
+                    return 400, {"error": "invalid_request"}
+                if envelope.get("iss") and envelope.get("iss") != state_issuer(load()):
+                    return 404, {"error": "not_found"}
+                entry.update({"path": self.path, "workspace": envelope.get("workspace"), "repo": envelope.get("repo")})
+                if self.path.endswith("/branch-pushers"):
+                    entry["commits"] = request.get("commits", [])
+                    entry["pusher_identity"] = request.get("pusher_identity")
+                    entry["action"] = request.get("action", "record")
+                    key = (envelope.get("workspace"), envelope.get("repo"))
+                    if request.get("action", "record") == "rollback":
+                        for commit in request.get("commits", []):
+                            PROVENANCE.pop((key, commit), None)
+                        return 200, {"ok": True, "rolled_back": len(request.get("commits", []))}
+                    inserted = []
+                    for commit in request.get("commits", []):
+                        if (key, commit) not in PROVENANCE:
+                            PROVENANCE[(key, commit)] = request.get("pusher_identity")
+                            inserted.append(commit)
+                    return 200, {"ok": True, "inserted": inserted}
+                entry["trigger_event"] = request.get("trigger_event")
+                entry["head_sha"] = request.get("head_sha")
+                return 200, {"ok": True}
             user, repo = req["user_id"], req["repo"]
             refresh = req.get("refresh", False)
         except (ValueError, KeyError, TypeError):
@@ -127,6 +176,10 @@ class Handler(BaseHTTPRequestHandler):
             "token": token,
             "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
+
+
+def state_issuer(state):
+    return state.get("issuer")
 
 
 def main():

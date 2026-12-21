@@ -39,26 +39,26 @@
 
 ## 4. Dispatch, claim and execution
 
-- [ ] 4.1 Persist non-secret `ci_runs` (with `workflow_digest`, `secrets_from`, `trigger_identity`,
+- [x] 4.1 Persist non-secret `ci_runs` (with `workflow_digest`, `secrets_from`, `trigger_identity`,
   `branch_pushers`, and CI-minute usage) and `ci_branch_pushers` provenance only, failing branch
   pushes closed when provenance cannot be recorded. Refuse any secret name or value column.
-- [ ] 4.2 Dispatch only `{job_id}` to the derived runner repository. Enforce the unified
+- [x] 4.2 Dispatch only `{job_id}` to the derived runner repository. Enforce the unified
   anti-exfiltration check across every folder readable by `as` (including `secrets_from`) and every
   unmerged commit's provenance on `push:main`, `push:branch` and `pull_request`, failing closed on
   missing provenance and recording skipped jobs without hidden names.
-- [ ] 4.3 Pin and verify bootstrapper OIDC claims (issuer, audience, repository, workflow ref,
+- [x] 4.3 Pin and verify bootstrapper OIDC claims (issuer, audience, repository, workflow ref,
   unused numeric `run_id`, claim deadline), re-verify unchanged `as`/`secrets_from`/`workflow_digest`
   and fresh `main` rights on claim, atomically consume `queued` jobs recording `github_run_id`, and
   issue a single-use 15-minute scoped token, command list and `main` allowlist.
-- [ ] 4.4 Unset undeclared secrets, execute commands, report status with a job-scoped callback token
+- [x] 4.4 Unset undeclared secrets, execute commands, report status with a job-scoped callback token
   and enforce timeout and CI-minute quotas.
-- [ ] 4.5 Enforce live `main` `read+` authorization on `GET /api/.../ci/runs?sha=...` (omitting
+- [x] 4.5 Enforce live `main` `read+` authorization on `GET /api/.../ci/runs?sha=...` (omitting
   hidden runs), single-run lookup (opaque 404), and on-demand log proxying (opaque 404).
 
 ## 5. Verification and handoff
 
-- [ ] 5.1 Add end-to-end tests for `push:main`, `push:branch`, no-secret jobs, secret jobs,
+- [x] 5.1 Add end-to-end tests for `push:main`, `push:branch`, no-secret jobs, secret jobs,
   revocation, folder rename, cache isolation and GitHub Free repository-secret behavior.
-- [ ] 5.2 Verify no requirement title in this change collides with any active canonical spec or
+- [x] 5.2 Verify no requirement title in this change collides with any active canonical spec or
   unarchived change.
-- [ ] 5.3 Run the strict OpenSpec validator and document the result.
+- [x] 5.3 Run the strict OpenSpec validator and document the result.

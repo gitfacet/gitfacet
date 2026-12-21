@@ -90,6 +90,8 @@ export function createMockCiRunnerBackend() {
       stored.variables.set("GITFACET_GATEWAY_URL", gatewayUrl());
       return repo;
     },
+    async dispatchWorkflow(target: CiRunnerTarget, jobId: string) { if (!/^[0-9A-HJKMNP-TV-Z]{26}$/.test(jobId)) throw new Error("invalid CI job id"); const repo = get(target); repo.variables.set(`dispatch:${jobId}`, "main"); },
+    async fetchRunLogs(_target: CiRunnerTarget, githubRunId: number, maxBytes = 16 * 1024 * 1024) { const body = Buffer.from(`CI run ${githubRunId} logs`); if (body.length > maxBytes) throw new Error("CI logs too large"); return new Uint8Array(body); },
     async publicKey(target: CiRunnerTarget) { return get(target).key; },
     async getPublicKey(target: CiRunnerTarget) { return get(target).key; },
     async rotatePublicKey(target: CiRunnerTarget) { const repo = get(target); const n = Number(repo.key.key_id.replace("key-", "")) + 1; repo.key = { key_id: `key-${n}`, public_key: Buffer.from(Array.from({ length: 32 }, (_, i) => (n + i) % 256)).toString("base64") }; return repo.key; },
