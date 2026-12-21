@@ -200,6 +200,16 @@
     "contentExposure": "filtered-facet-only"
   },
   {
+    "file": "app/[workspace]/[repo]/pulls/[[...parts]]/page.tsx",
+    "kind": "page",
+    "surface": "repo-acl",
+    "auth": "currentIdentity",
+    "tenantGuard": "workspaceMembership + findOrgManagedRepo",
+    "aclGuard": "pullsFor + comparePulls and fetchFacetBranches with caller identity",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "filtered-facet-only"
+  },
+  {
     "file": "app/[workspace]/[repo]/read/[[...path]]/page.tsx",
     "kind": "page",
     "surface": "repo-acl",
@@ -226,6 +236,16 @@
     "auth": "requireSession + currentIdentity",
     "tenantGuard": "workspaceAccess + findOrgRepo",
     "aclGuard": "readerContextCore with caller facet tree and branches",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "filtered-facet-only"
+  },
+  {
+    "file": "app/[workspace]/gh/[owner]/[repo]/pulls/[[...parts]]/page.tsx",
+    "kind": "page",
+    "surface": "repo-acl",
+    "auth": "currentIdentity",
+    "tenantGuard": "workspaceMembership + findOrgRepo",
+    "aclGuard": "pullsFor + comparePulls and fetchFacetBranches with caller identity",
     "originGuard": "exempt-read-only",
     "contentExposure": "filtered-facet-only"
   },
@@ -398,6 +418,26 @@
     "aclGuard": "n/a",
     "originGuard": "exempt-read-only",
     "contentExposure": "none"
+  },
+  {
+    "file": "app/api/internal/check-runs/[repoId]/route.ts",
+    "kind": "api-route",
+    "surface": "internal-hmac",
+    "auth": "checkInternalSecret + checkRequestSignature + claimInternalNonce",
+    "tenantGuard": "repository producer key + enabled ready repo and workspace lookup",
+    "aclGuard": "recordCheck re-authorizes the opener through comparePulls",
+    "originGuard": "exempt-hmac",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/internal/pulls/route.ts",
+    "kind": "api-route",
+    "surface": "internal-hmac",
+    "auth": "checkInternalSecret + checkRequestSignature + claimInternalNonce",
+    "tenantGuard": "signed workspace UUID and GitHub repo lookup + workspaceMembership",
+    "aclGuard": "pullsFor + comparePulls with the signed caller identity",
+    "originGuard": "exempt-hmac",
+    "contentExposure": "filtered-facet-only"
   },
   {
     "file": "app/api/internal/repo-token/route.ts",
@@ -596,6 +636,16 @@
     "contentExposure": "metadata-only",
     "originGuardFile": "lib/workspace-settings.ts",
     "originGuardSymbol": "updateWorkspaceSettings"
+  },
+  {
+    "file": "app/api/v1/workspaces/[workspace]/repos/[repoId]/pulls/[[...parts]]/route.ts",
+    "kind": "api-route",
+    "surface": "repo-acl",
+    "auth": "currentIdentity",
+    "tenantGuard": "workspaceMembership + enabled ready repository lookup in workspace",
+    "aclGuard": "pullsFor + comparePulls with the session caller identity",
+    "originGuard": "checkOrigin",
+    "contentExposure": "filtered-facet-only"
   },
   {
     "file": "app/connect/choose/page.tsx",

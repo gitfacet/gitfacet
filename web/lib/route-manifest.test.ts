@@ -81,6 +81,8 @@ const exemptions = new Map([
   ["app/api/auth/[...all]/route.ts", "exempt-better-auth"],
   ["app/api/forms/route.ts", "exempt-public-form"],
   ["app/api/internal/repo-token/route.ts", "exempt-hmac"],
+  ["app/api/internal/pulls/route.ts", "exempt-hmac"],
+  ["app/api/internal/check-runs/[repoId]/route.ts", "exempt-hmac"],
   ["app/api/github/webhook/route.ts", "exempt-webhook-hmac"],
 ]);
 

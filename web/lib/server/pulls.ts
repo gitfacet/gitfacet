@@ -12,6 +12,7 @@ import { rateLimits } from "./rate-limit";
 import { store } from "./store";
 import { workspaceMembership } from "./workspace";
 import { currentIdentity } from "./session";
+import { checkOrigin } from "@/lib/org";
 
 const headers = { "Cache-Control": "private, no-store", Vary: "Cookie, Authorization" };
 export async function pullResponse(run: () => Promise<unknown>) {
@@ -93,11 +94,7 @@ export async function pullHttp(req: Request, slug: string, repoId: string, parts
   const identity = await currentIdentity();
   if (!identity) throw new PullError(401, "unauthorized");
   const write = req.method === "POST";
-  if (
-    write &&
-    (req.headers.get("origin") !== new URL(appUrl()).origin ||
-      req.headers.get("content-type")?.split(";")[0] !== "application/json")
-  )
+  if (write && (!checkOrigin(req.headers.get("origin"), appUrl()) || req.headers.get("content-type")?.split(";")[0] !== "application/json"))
     throw new PullError(403, "forbidden");
   const number = parts.length ? Number(parts[0]) : undefined;
   const child = parts[1] ?? "";
