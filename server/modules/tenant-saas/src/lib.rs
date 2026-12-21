@@ -1,10 +1,9 @@
 //! Module `tenant-saas`: SaaS workspace resolution via the `web` control plane (plan §3.1).
 //! Implements [`TenantResolver`] under the name `saas`.
 //!
-//! For each already-authenticated request, the gateway asks `web`
-//! (`POST {GITFACET_CONTROL_URL}/api/internal/repo-token`, interface I4) whether the
-//! subject (`user_…` or machine `mch_…`) has access to `owner/repo`, and receives the workspace ID, served branch,
-//! and a GitHub installation token scoped to that repository.
+//! The gateway checks each authenticated subject's access with the web control plane.
+//! With GitHub App credentials, it requests only metadata from `/api/internal/repo-access`
+//! and mints locally. During rollout, `/api/internal/repo-token` remains the legacy path.
 //!
 //! Managed clone URLs use `<workspace>/<repo>.git`. The control plane supplies the GitHub
 //! storage path in `upstream_repo`. Existing GitHub clones use `<workspace>/gh/<owner>/<repo>.git`
@@ -21,6 +20,10 @@
 //! never grants access to someone whose membership was not re-verified.
 //! No token is ever written to disk or logged; the internal token type implements neither
 //! `Debug` nor `Display`.
+
+mod github_app;
+pub use github_app::GitHubAppMinter;
+use github_app::{MintError, Provider, Scope};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,7 +47,7 @@ pub const DEFAULT_MEMBERSHIP_TTL: Duration = Duration::from_secs(60);
 pub const NEGATIVE_TTL: Duration = Duration::from_secs(10);
 /// Default maximum TTL of a cached token (`GITFACET_TOKEN_TTL_SECS`, 45 min).
 pub const DEFAULT_TOKEN_TTL: Duration = Duration::from_secs(2700);
-/// Safety margin before the expiry reported by `web` (`expires_at`).
+/// Safety margin before the reported expiry (`expires_at`).
 pub const TOKEN_MARGIN: Duration = Duration::from_secs(300);
 /// Default timeout for a call to `web` (`GITFACET_CONTROL_TIMEOUT_MS`).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(3000);
@@ -327,7 +330,7 @@ pub fn is_machine_subject(s: &str) -> bool {
             .is_some_and(|r| !r.is_empty() && r.bytes().all(|c| c.is_ascii_alphanumeric()))
 }
 
-/// Token received from `web`: printable ASCII without whitespace, at most 4096 bytes.
+/// Installation token: printable ASCII without whitespace, at most 4096 bytes.
 fn valid_token(t: &str) -> bool {
     !t.is_empty() && t.len() <= 4096 && t.bytes().all(|c| c.is_ascii_graphic())
 }
@@ -433,11 +436,12 @@ fn unix_now() -> i64 {
 #[derive(Clone)]
 struct UpstreamToken {
     /// Complete value of the `Authorization` header (`Basic …`).
-    authorization: Option<String>,
+    authorization: Option<Secret>,
 }
 
 #[derive(Clone)]
 struct Membership {
+    scope: Option<Scope>,
     /// A grant holds (workspace ID, upstream repository, branch). `None` means denied.
     grant: Option<(String, String, String)>,
     until: Instant,
@@ -445,6 +449,8 @@ struct Membership {
 }
 
 struct TokenEntry {
+    scope: Option<Scope>,
+    generation: u64,
     token: UpstreamToken,
     until: Instant,
     at: Instant,
@@ -459,6 +465,8 @@ struct LastUpstream {
 struct Caches {
     memberships: HashMap<(String, String), Membership>,
     tokens: HashMap<(String, String), TokenEntry>,
+    // Serialize mints for the same upstream across independently authorized subjects.
+    mint_locks: HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>,
     /// Keep the workspace and last upstream per target path so refresh and tenant purges survive membership expiry.
     last_upstream: HashMap<String, LastUpstream>,
     /// Repositories whose next call will send `"refresh": true` (after `upstream_denied`).
@@ -483,6 +491,7 @@ type Flight = Arc<OnceCell<Outcome>>;
 /// SaaS tenant resolver: one request per `(subject, repo)` to `web`, cached.
 pub struct ControlPlaneResolver {
     cfg: SaasConfig,
+    github_app: Option<GitHubAppMinter>,
     http: reqwest::Client,
     caches: Mutex<Caches>,
     purge_gen: AtomicU64,
@@ -522,12 +531,99 @@ struct RepoTokenResponse {
     expires_at: Option<String>,
 }
 
+const ACCESS_PATH: &str = "/api/internal/repo-access";
+const TOKEN_PATH: &str = "/api/internal/repo-token";
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepoAccessResponse {
+    workspace_id: String,
+    workspace_slug: String,
+    repo: String,
+    upstream_repo: String,
+    default_branch: String,
+    storage_provider: Provider,
+    installation_id: u64,
+    github_repo_id: u64,
+}
+
+impl RepoAccessResponse {
+    fn validate(&self, t: &SaasTarget) -> Result<Scope, Outcome> {
+        let scope = Scope {
+            provider: self.storage_provider,
+            installation_id: self.installation_id,
+            github_repo_id: self.github_repo_id,
+        };
+        let bound = match scope.provider {
+            Provider::ByoGithub => self.upstream_repo == t.repo,
+            Provider::ManagedGithub => {
+                self.repo
+                    .split_once('/')
+                    .is_some_and(|(slug, _)| slug == self.workspace_slug)
+                    && self
+                        .upstream_repo
+                        .split_once("/r-")
+                        .is_some_and(|(_, name)| {
+                            name.len() == 26
+                                && name
+                                    .bytes()
+                                    .all(|c| b"0123456789abcdefghjkmnpqrstvwxyz".contains(&c))
+                        })
+            }
+        };
+        if !scope.valid()
+            || !bound
+            || self.repo != t.repo
+            || !valid_tenant_id(&self.workspace_id)
+            || !is_workspace_slug(&self.workspace_slug)
+            || t.workspace
+                .as_ref()
+                .is_some_and(|ws| *ws != self.workspace_slug)
+            || !valid_upstream_repo(&self.upstream_repo)
+            || !valid_branch(&self.default_branch)
+        {
+            return Err(Outcome::Unavailable(
+                "control plane: invalid repository binding".into(),
+            ));
+        }
+        Ok(scope)
+    }
+}
+
+struct Grant {
+    workspace_id: String,
+    upstream_repo: String,
+    branch: String,
+    token: UpstreamToken,
+    until: Option<Instant>,
+    scope: Option<Scope>,
+    mint_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+async fn read_bounded(mut response: reqwest::Response) -> Result<Vec<u8>, &'static str> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "unreadable response")? {
+        if bytes.len() + chunk.len() > 64 * 1024 {
+            return Err("response too large");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 impl ControlPlaneResolver {
     pub fn from_env() -> Result<Self> {
-        Self::new(SaasConfig::from_env()?)
+        Self::with_github_app(
+            SaasConfig::from_env()?,
+            GitHubAppMinter::from_lookup(|k| std::env::var(k).ok())?,
+        )
     }
 
     pub fn new(cfg: SaasConfig) -> Result<Self> {
+        Self::with_github_app(cfg, None)
+    }
+
+    pub fn with_github_app(cfg: SaasConfig, github_app: Option<GitHubAppMinter>) -> Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(cfg.timeout)
             .connect_timeout(cfg.timeout)
@@ -535,6 +631,7 @@ impl ControlPlaneResolver {
             .build()?;
         Ok(ControlPlaneResolver {
             cfg,
+            github_app,
             http,
             caches: Mutex::new(Caches::default()),
             purge_gen: AtomicU64::new(0),
@@ -564,7 +661,10 @@ impl ControlPlaneResolver {
         }
         let key = (ws.clone(), upstream_repo.clone());
         let t = c.tokens.get(&key)?;
-        if t.until <= now {
+        if t.until <= now
+            || t.scope != m.scope
+            || t.generation != self.purge_gen.load(Ordering::Acquire)
+        {
             return None;
         }
         Some(Ok(resolution(ws, upstream_repo, branch, &t.token)))
@@ -597,7 +697,7 @@ impl ControlPlaneResolver {
                         upstream_repo: r.tenant.repo,
                         branch: r.tenant.branch,
                         token: UpstreamToken {
-                            authorization: r.upstream.authorization,
+                            authorization: r.upstream.authorization.map(Secret::new),
                         },
                     },
                     Some(Err(_)) => Outcome::Unknown,
@@ -610,10 +710,13 @@ impl ControlPlaneResolver {
         if inflight.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
             inflight.remove(&key);
         }
+        if self.purge_gen.load(Ordering::Acquire) != started_gen {
+            return Outcome::Unavailable("control plane response superseded by purge".into());
+        }
         out
     }
 
-    /// `POST /api/internal/repo-token`, then update caches.
+    /// Keep the per-upstream mint lock until admission under the generation check.
     async fn call(&self, subject: &str, t: &SaasTarget, started_gen: u64) -> Outcome {
         let repo = t.repo.as_str();
         let key = t.key();
@@ -624,30 +727,199 @@ impl ControlPlaneResolver {
                     .get(&key)
                     .is_some_and(|entry| c.refresh.contains(&entry.upstream_repo))
         };
-        let url = format!("{}/api/internal/repo-token", self.cfg.control_url);
         let body = RepoTokenRequest {
             user_id: subject,
             workspace: t.workspace.as_deref(),
             repo,
             refresh,
         };
+        let result = match &self.github_app {
+            Some(app) => self.local_grant(app, &body, t, started_gen).await,
+            None => self.legacy_grant(&body, t, started_gen).await,
+        };
+        let Grant {
+            workspace_id,
+            upstream_repo,
+            branch,
+            token,
+            until,
+            scope,
+            mint_guard: _mint_guard,
+        } = match result {
+            Ok(grant) => grant,
+            Err(outcome) => return outcome,
+        };
+        {
+            let now = Instant::now();
+            let mut c = self.caches.lock().unwrap();
+            if self.purge_gen.load(Ordering::Acquire) != started_gen {
+                return Outcome::Unavailable("control plane response superseded by purge".into());
+            }
+            if scope.is_some() && until.is_none_or(|deadline| deadline <= now) {
+                return Outcome::Unavailable("GitHub token expired before admission".into());
+            }
+            if c.last_upstream.len() >= MAX_MEMBERSHIPS && !c.last_upstream.contains_key(&key) {
+                if let Some(path) = c.last_upstream.keys().next().cloned() {
+                    c.last_upstream.remove(&path);
+                }
+            }
+            let previous_upstream = c.last_upstream.insert(
+                key.clone(),
+                LastUpstream {
+                    workspace_id: workspace_id.clone(),
+                    upstream_repo: upstream_repo.clone(),
+                },
+            );
+            if refresh {
+                c.refresh.remove(repo);
+                c.refresh.remove(&upstream_repo);
+                if let Some(previous) = previous_upstream {
+                    c.refresh.remove(&previous.upstream_repo);
+                }
+            }
+            let token_key = (workspace_id.clone(), upstream_repo.clone());
+            if let Some(until) = until {
+                if c.tokens.len() >= MAX_TOKENS && !c.tokens.contains_key(&token_key) {
+                    c.tokens.retain(|_, t| t.until > now);
+                    if c.tokens.len() >= MAX_TOKENS {
+                        evict_oldest(&mut c.tokens, |t| t.at);
+                    }
+                }
+                c.tokens.insert(
+                    token_key,
+                    TokenEntry {
+                        token: token.clone(),
+                        until,
+                        generation: started_gen,
+                        scope,
+                        at: now,
+                    },
+                );
+            } else {
+                c.tokens.remove(&token_key);
+            }
+            self.remember_locked(
+                &mut c,
+                subject,
+                &key,
+                Some((workspace_id.clone(), upstream_repo.clone(), branch.clone())),
+                scope,
+            );
+        }
+        Outcome::Granted {
+            workspace_id,
+            upstream_repo,
+            branch,
+            token,
+        }
+    }
+
+    async fn local_grant(
+        &self,
+        app: &GitHubAppMinter,
+        body: &RepoTokenRequest<'_>,
+        t: &SaasTarget,
+        started_gen: u64,
+    ) -> Result<Grant, Outcome> {
+        let access: RepoAccessResponse = self.request(ACCESS_PATH, body, t, started_gen).await?;
+        let scope = access.validate(t)?;
+        if self.purge_gen.load(Ordering::Acquire) != started_gen {
+            return Err(Outcome::Unavailable(
+                "control plane response superseded by purge".into(),
+            ));
+        }
+        if app.needs_web_fallback(scope.provider) {
+            // Only the absence of storage credentials permits this temporary downgrade.
+            let grant = self.legacy_grant(body, t, started_gen).await?;
+            if grant.workspace_id != access.workspace_id
+                || grant.upstream_repo != access.upstream_repo
+                || grant.branch != access.default_branch
+                || grant.token.authorization.is_none()
+            {
+                return Err(Outcome::Unavailable(
+                    "control plane: inconsistent storage binding".into(),
+                ));
+            }
+            return Ok(grant);
+        }
+        let key = (access.workspace_id.clone(), access.upstream_repo.clone());
+        let lock = {
+            let mut c = self.caches.lock().unwrap();
+            if c.mint_locks.len() >= MAX_TOKENS && !c.mint_locks.contains_key(&key) {
+                c.mint_locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+                if c.mint_locks.len() >= MAX_TOKENS {
+                    return Err(Outcome::Unavailable("too many pending GitHub mints".into()));
+                }
+            }
+            c.mint_locks.entry(key.clone()).or_default().clone()
+        };
+        let mint_guard = lock.lock_owned().await;
+        let hit = {
+            let c = self.caches.lock().unwrap();
+            if self.purge_gen.load(Ordering::Acquire) != started_gen {
+                return Err(Outcome::Unavailable(
+                    "control plane response superseded by purge".into(),
+                ));
+            }
+            c.tokens
+                .get(&key)
+                .filter(|e| {
+                    e.generation == started_gen
+                        && e.scope == Some(scope)
+                        && e.until > Instant::now()
+                })
+                .map(|e| (e.token.clone(), e.until))
+        };
+        let (token, until) = match hit {
+            Some(hit) => hit,
+            None => {
+                let (token, until) =
+                    app.mint(scope, self.cfg.token_ttl)
+                        .await
+                        .map_err(|error| match error {
+                            MintError::Denied => Outcome::Unknown,
+                            MintError::Unavailable => {
+                                Outcome::Unavailable("GitHub token mint unavailable".into())
+                            }
+                        })?;
+                (
+                    UpstreamToken {
+                        authorization: Some(Secret::new(basic_token(token.expose()))),
+                    },
+                    until,
+                )
+            }
+        };
+        Ok(Grant {
+            workspace_id: access.workspace_id,
+            upstream_repo: access.upstream_repo,
+            branch: access.default_branch,
+            token,
+            until: Some(until),
+            scope: Some(scope),
+            mint_guard: Some(mint_guard),
+        })
+    }
+
+    async fn request<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &RepoTokenRequest<'_>,
+        t: &SaasTarget,
+        started_gen: u64,
+    ) -> Result<T, Outcome> {
+        let url = format!("{}{path}", self.cfg.control_url);
+        let body_bytes = serde_json::to_vec(body)
+            .map_err(|_| Outcome::Unavailable("control plane: cannot encode request".into()))?;
         let mut attempt = 0;
         let resp = loop {
             attempt += 1;
-            let body_bytes = match serde_json::to_vec(&body) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    return Outcome::Unavailable(format!(
-                        "control plane: cannot encode request: {err}"
-                    ))
-                }
-            };
             let timestamp = unix_now().to_string();
             let nonce = format!("{:032x}", random::<u128>());
             let signature = request_signature(
                 self.cfg.secret.expose(),
                 "POST",
-                "/api/internal/repo-token",
+                path,
                 &timestamp,
                 &nonce,
                 &body_bytes,
@@ -655,13 +927,10 @@ impl ControlPlaneResolver {
             let mut request = self
                 .http
                 .post(&url)
-                .header(
-                    reqwest::header::AUTHORIZATION,
-                    format!("Bearer {}", self.cfg.secret.expose()),
-                )
+                .bearer_auth(self.cfg.secret.expose())
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body_bytes);
-            if self.cfg.signing_required {
+                .body(body_bytes.clone());
+            if self.cfg.signing_required || path == ACCESS_PATH {
                 request = request
                     .header("x-gitfacet-timestamp", timestamp)
                     .header("x-gitfacet-nonce", nonce)
@@ -677,10 +946,10 @@ impl ControlPlaneResolver {
                     );
                 }
                 Err(e) => {
-                    return Outcome::Unavailable(format!(
+                    return Err(Outcome::Unavailable(format!(
                         "control plane unreachable: {}",
                         describe(&e)
-                    ))
+                    )))
                 }
             }
         };
@@ -690,76 +959,86 @@ impl ControlPlaneResolver {
             403 => {
                 let mut c = self.caches.lock().unwrap();
                 if self.purge_gen.load(Ordering::Acquire) != started_gen {
-                    return Outcome::Unavailable(
+                    return Err(Outcome::Unavailable(
                         "control plane response superseded by purge".into(),
-                    );
+                    ));
                 }
-                self.remember_locked(&mut c, subject, &key, None);
-                return Outcome::Unknown;
+                self.remember_locked(&mut c, body.user_id, &t.key(), None, None);
+                return Err(Outcome::Unknown);
             }
             400 => {
                 tracing::error!("control plane rejected request as malformed (400): gateway bug");
-                return Outcome::Unknown;
+                return Err(Outcome::Unknown);
             }
             401 => {
                 tracing::error!(
                     "ALERT configuration: control plane rejected the internal API request (401); \
                      check INTERNAL_API_SECRET, request signature, clock skew, or nonce replay"
                 );
-                return Outcome::Unavailable(
+                return Err(Outcome::Unavailable(
                     "control plane: internal API request rejected (401)".into(),
-                );
+                ));
             }
             other => {
-                return Outcome::Unavailable(format!("control plane: response {other}"));
+                return Err(Outcome::Unavailable(format!(
+                    "control plane: response {other}"
+                )));
             }
         }
-        let parsed: RepoTokenResponse = match resp.bytes().await {
-            Ok(b) if b.len() <= 64 * 1024 => match serde_json::from_slice(&b) {
-                Ok(p) => p,
-                Err(_) => {
-                    return Outcome::Unavailable("control plane: unreadable 200 response".into())
-                }
-            },
-            Ok(_) => return Outcome::Unavailable("control plane: 200 response too large".into()),
-            Err(e) => {
-                return Outcome::Unavailable(format!(
-                    "control plane: reading response: {}",
-                    describe(&e)
-                ))
-            }
-        };
+        let bytes = read_bounded(resp)
+            .await
+            .map_err(|why| Outcome::Unavailable(format!("control plane: {why}")))?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| Outcome::Unavailable("control plane: unreadable 200 response".into()))
+    }
+
+    async fn legacy_grant(
+        &self,
+        body: &RepoTokenRequest<'_>,
+        t: &SaasTarget,
+        started_gen: u64,
+    ) -> Result<Grant, Outcome> {
+        let parsed: RepoTokenResponse = self.request(TOKEN_PATH, body, t, started_gen).await?;
+        let repo = t.repo.as_str();
         if !valid_tenant_id(&parsed.workspace_id) {
-            return Outcome::Unavailable("control plane: invalid workspace_id".into());
+            return Err(Outcome::Unavailable(
+                "control plane: invalid workspace_id".into(),
+            ));
         }
         if parsed.repo != repo {
-            return Outcome::Unavailable(
+            return Err(Outcome::Unavailable(
                 "control plane: returned repository differs from requested repository".into(),
-            );
+            ));
         }
         let upstream_repo = match parsed.upstream_repo {
             Some(raw) if valid_upstream_repo(&raw) => raw,
-            Some(_) => return Outcome::Unavailable("control plane: invalid upstream_repo".into()),
+            Some(_) => {
+                return Err(Outcome::Unavailable(
+                    "control plane: invalid upstream_repo".into(),
+                ))
+            }
             None => repo.to_string(),
         };
         if let Some(ws) = &t.workspace {
             if parsed.workspace_slug.as_deref() != Some(ws.as_str()) {
-                return Outcome::Unavailable(
+                return Err(Outcome::Unavailable(
                     "control plane: returned workspace differs from the requested one".into(),
-                );
+                ));
             }
         }
         if !valid_branch(&parsed.branch) {
-            return Outcome::Unavailable("control plane: invalid branch".into());
+            return Err(Outcome::Unavailable("control plane: invalid branch".into()));
         }
         let now_unix = unix_now();
         let (token, token_life) = match (&parsed.token, &parsed.expires_at) {
             (Some(t), Some(exp)) => {
                 if !valid_token(t) {
-                    return Outcome::Unavailable("control plane: invalid token".into());
+                    return Err(Outcome::Unavailable("control plane: invalid token".into()));
                 }
                 let Some(exp) = parse_rfc3339(exp) else {
-                    return Outcome::Unavailable("control plane: unreadable expires_at".into());
+                    return Err(Outcome::Unavailable(
+                        "control plane: unreadable expires_at".into(),
+                    ));
                 };
                 let left = exp - TOKEN_MARGIN.as_secs() as i64 - now_unix;
                 let life = if left <= 0 {
@@ -771,83 +1050,31 @@ impl ControlPlaneResolver {
             }
             (Some(t), None) => {
                 if !valid_token(t) {
-                    return Outcome::Unavailable("control plane: invalid token".into());
+                    return Err(Outcome::Unavailable("control plane: invalid token".into()));
                 }
                 (Some(basic_token(t)), Duration::ZERO)
             }
             (None, _) => (None, Duration::ZERO),
         };
         let token = UpstreamToken {
-            authorization: token,
+            authorization: token.map(Secret::new),
         };
-        {
-            let now = Instant::now();
-            let mut c = self.caches.lock().unwrap();
-            if self.purge_gen.load(Ordering::Acquire) != started_gen {
-                return Outcome::Unavailable("control plane response superseded by purge".into());
-            }
-            if c.last_upstream.len() >= MAX_MEMBERSHIPS && !c.last_upstream.contains_key(&key) {
-                if let Some(path) = c.last_upstream.keys().next().cloned() {
-                    c.last_upstream.remove(&path);
-                }
-            }
-            let previous_upstream = c.last_upstream.insert(
-                key.clone(),
-                LastUpstream {
-                    workspace_id: parsed.workspace_id.clone(),
-                    upstream_repo: upstream_repo.clone(),
-                },
-            );
-            if refresh {
-                c.refresh.remove(repo);
-                c.refresh.remove(&upstream_repo);
-                if let Some(previous) = previous_upstream {
-                    c.refresh.remove(&previous.upstream_repo);
-                }
-            }
-            let token_key = (parsed.workspace_id.clone(), upstream_repo.clone());
-            if token_life.is_zero() {
-                c.tokens.remove(&token_key);
-            } else {
-                if c.tokens.len() >= MAX_TOKENS && !c.tokens.contains_key(&token_key) {
-                    c.tokens.retain(|_, t| t.until > now);
-                    if c.tokens.len() >= MAX_TOKENS {
-                        evict_oldest(&mut c.tokens, |t| t.at);
-                    }
-                }
-                c.tokens.insert(
-                    token_key,
-                    TokenEntry {
-                        token: token.clone(),
-                        until: now + token_life,
-                        at: now,
-                    },
-                );
-            }
-            self.remember_locked(
-                &mut c,
-                subject,
-                &key,
-                Some((
-                    parsed.workspace_id.clone(),
-                    upstream_repo.clone(),
-                    parsed.branch.clone(),
-                )),
-            );
-        }
-        Outcome::Granted {
+        Ok(Grant {
             workspace_id: parsed.workspace_id,
             upstream_repo,
             branch: parsed.branch,
             token,
-        }
+            until: (!token_life.is_zero()).then(|| Instant::now() + token_life),
+            scope: None,
+            mint_guard: None,
+        })
     }
 
     /// `key` is [`SaasTarget::key`].
     #[cfg(test)]
     fn remember(&self, subject: &str, key: &str, grant: Option<(String, String, String)>) {
         let mut c = self.caches.lock().unwrap();
-        self.remember_locked(&mut c, subject, key, grant);
+        self.remember_locked(&mut c, subject, key, grant, None);
     }
 
     fn remember_locked(
@@ -856,6 +1083,7 @@ impl ControlPlaneResolver {
         subject: &str,
         key: &str,
         grant: Option<(String, String, String)>,
+        scope: Option<Scope>,
     ) {
         let now = Instant::now();
         let ttl = if grant.is_some() {
@@ -873,6 +1101,7 @@ impl ControlPlaneResolver {
         c.memberships.insert(
             key,
             Membership {
+                scope,
                 grant,
                 until: now + ttl,
                 at: now,
@@ -921,7 +1150,10 @@ fn resolution(ws: &str, repo: &str, branch: &str, token: &UpstreamToken) -> Reso
             branch: branch.to_string(),
         },
         upstream: UpstreamAccess {
-            authorization: token.authorization.clone(),
+            authorization: token
+                .authorization
+                .as_ref()
+                .map(|value| value.expose().to_owned()),
         },
     }
 }
@@ -1053,7 +1285,7 @@ impl TenantResolver for ControlPlaneResolver {
 
     async fn upstream_denied(&self, tenant: &TenantContext) {
         let mut c = self.caches.lock().unwrap();
-        self.bump_generation();
+        self.bump_generation(&mut c);
         c.tokens.remove(&(tenant.id.clone(), tenant.repo.clone()));
         if c.refresh.len() < MAX_TOKENS {
             c.refresh.insert(tenant.repo.clone());
@@ -1072,7 +1304,7 @@ impl TenantResolver for ControlPlaneResolver {
             .caches
             .lock()
             .map_err(|_| "tenant cache lock poisoned".to_string())?;
-        self.bump_generation();
+        self.bump_generation(&mut caches);
         let requested = repository.to_ascii_lowercase();
         let mut target_keys = caches
             .last_upstream
@@ -1144,7 +1376,7 @@ impl TenantResolver for ControlPlaneResolver {
             .caches
             .lock()
             .map_err(|_| "tenant cache lock poisoned".to_string())?;
-        self.bump_generation();
+        self.bump_generation(&mut caches);
         let mut removed_targets = HashSet::new();
         let mut removed_upstreams = HashSet::new();
         let tenant_prefix = format!("{tenant_id}/");
@@ -1218,7 +1450,9 @@ impl TenantResolver for ControlPlaneResolver {
 
 impl ControlPlaneResolver {
     /// Advance the purge generation without ever wrapping. Callers hold `caches` while doing so.
-    fn bump_generation(&self) {
+    fn bump_generation(&self, caches: &mut Caches) {
+        // New callers must never wait for a mint from the superseded generation.
+        caches.mint_locks.clear();
         self.purge_gen
             .try_update(Ordering::AcqRel, Ordering::Acquire, |generation| {
                 Some(generation.saturating_add(1))

@@ -440,6 +440,16 @@
     "contentExposure": "filtered-facet-only"
   },
   {
+    "file": "app/api/internal/repo-access/route.ts",
+    "kind": "api-route",
+    "surface": "internal-hmac",
+    "auth": "checkInternalSecret + mandatory checkRequestSignature",
+    "tenantGuard": "resolveRepoAccess scopes to user organizations or machine repository",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-hmac",
+    "contentExposure": "metadata-only"
+  },
+  {
     "file": "app/api/internal/repo-token/route.ts",
     "kind": "api-route",
     "surface": "internal-hmac",

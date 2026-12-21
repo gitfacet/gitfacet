@@ -3,7 +3,7 @@
 use anyhow::{bail, Result};
 use gitacl_core::{AclStore, IdentityProvider, ProtectedResourceMetadata, Secret, Verdict};
 use gitacl_gateway::{serve, Gateway, GatewayConfig, Telemetry};
-use gitacl_tenant_saas::ControlPlaneResolver;
+use gitacl_tenant_saas::{ControlPlaneResolver, GitHubAppMinter, SaasConfig};
 use gitfacet_engine::{sync::SyncOptions, EngineConfig, FacetEngine};
 use std::time::Duration;
 
@@ -101,7 +101,8 @@ async fn main() -> Result<()> {
         .init();
     let provider = check_startup(var)?;
     let mut cfg = GatewayConfig::from_env()?;
-    let tenants = ControlPlaneResolver::from_env()?;
+    let github_app = GitHubAppMinter::from_lookup(var)?;
+    let tenants = ControlPlaneResolver::with_github_app(SaasConfig::from_env()?, github_app)?;
     let identity = identity_from_env(provider, &mut cfg).await?;
     let facets = FacetEngine::new(EngineConfig {
         cache_root: cfg.cache_dir.clone(),

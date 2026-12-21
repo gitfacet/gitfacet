@@ -1,4 +1,4 @@
-// Internal interface I4: "user + GitHub repository -> repo-scoped installation token".
+// Shared repository authorization for the metadata endpoint and the legacy I4 token endpoint.
 // Called only by the SaaS gateway (gitacl-tenant-saas), never by a browser.
 // Dependencies are injected so logic can be tested without the auth store, Postgres, or GitHub.
 import { ForbiddenError } from "./errors.ts";
@@ -19,7 +19,7 @@ export type RepoRow = {
 
 export type RepoToken = { token: string; expiresAt: string };
 
-export type RepoTokenDeps = {
+export type RepoAccessDeps = {
   /** Organizations the user belongs to (called on every valid request). */
   listUserOrgIds(userId: string): Promise<string[]>;
   /**
@@ -29,6 +29,9 @@ export type RepoTokenDeps = {
   findRepoForOrgs(repo: string, orgIds: string[], workspace: string | null): Promise<RepoRow | null>;
   /** Single SQL query for a machine bound to one workspace repository. */
   findRepoForMachine(machineId: string, repo: string, workspace: string | null): Promise<RepoRow | null>;
+};
+
+export type RepoTokenDeps = RepoAccessDeps & {
   /** Repo-scoped installation token. Throws `ForbiddenError` (-> 403) or another error (-> 503). */
   getRepoToken(row: RepoRow, opts: { refresh: boolean }): Promise<RepoToken>;
 };
@@ -43,11 +46,26 @@ export type RepoTokenOk = {
   upstream_repo?: string;
 };
 
-export type RepoTokenResult =
-  | { status: 200; body: RepoTokenOk }
+type Denial =
   | { status: 400; body: { error: "invalid_request"; detail: string } }
   | { status: 403; body: { error: "forbidden" } }
   | { status: 503; body: { error: "unavailable" } };
+
+export type RepoTokenResult = { status: 200; body: RepoTokenOk } | Denial;
+
+type RepoAccessOk = {
+  workspace_id: string;
+  workspace_slug: string;
+  repo: string;
+  upstream_repo: string;
+  default_branch: string;
+  storage_provider: StorageProvider;
+  installation_id: number;
+  github_repo_id: number;
+};
+
+type Input = { user_id?: unknown; workspace?: unknown; repo?: unknown; refresh?: unknown };
+type Log = (msg: string, err?: unknown) => void;
 
 const REPO_RE = /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/;
 const USER_RE = /^user_[A-Za-z0-9]+$/;
@@ -83,11 +101,11 @@ export function isValidMachineId(s: unknown): s is string {
 const FORBIDDEN = { status: 403, body: { error: "forbidden" } } as const;
 const UNAVAILABLE = { status: 503, body: { error: "unavailable" } } as const;
 
-export async function resolveRepoToken(
-  input: { user_id?: unknown; workspace?: unknown; repo?: unknown; refresh?: unknown },
-  deps: RepoTokenDeps,
-  log: (msg: string, err?: unknown) => void = (m, e) => console.error(m, e instanceof Error ? e.message : ""),
-): Promise<RepoTokenResult> {
+async function authorizeRepo(
+  input: Input,
+  deps: RepoAccessDeps,
+  log: Log,
+): Promise<{ status: 200; row: RepoRow; repo: string; refresh: boolean } | Denial> {
   const { user_id: userId, workspace: rawWorkspace = null, repo: rawRepo, refresh = false } = input;
   if (!isValidUserId(userId) && !isValidMachineId(userId)) {
     return { status: 400, body: { error: "invalid_request", detail: "user_id must be a user or machine id" } };
@@ -112,13 +130,49 @@ export async function resolveRepoToken(
       const orgIds = await deps.listUserOrgIds(userId);
       row = await deps.findRepoForOrgs(repo, orgIds, workspace);
     }
-  } catch (err) {
-    log("repo-token: auth/postgres unavailable", err);
+  } catch {
+    log("repository authorization unavailable");
     return UNAVAILABLE;
   }
-  if (!row) return FORBIDDEN;
+  if (!row || row.githubRepo !== repo || (workspace !== null && row.workspaceSlug !== workspace)) return FORBIDDEN;
+  if (![row.githubRepoId, row.installationId].every((id) => Number.isSafeInteger(id) && id > 0)) return FORBIDDEN;
 
   if (row.storageProvider === "managed_github" && (!row.upstreamRepo || !isValidRepo(row.upstreamRepo) || !isOpaqueRepoName(row.upstreamRepo.split("/")[1]))) return UNAVAILABLE;
+  return { status: 200, row, repo, refresh };
+}
+
+/** Explicit projection keeps credentials and raw database rows out of the response. */
+export async function resolveRepoAccess(
+  input: Input,
+  deps: RepoAccessDeps,
+  log: Log = (msg) => console.error(msg),
+): Promise<{ status: 200; body: RepoAccessOk } | Denial> {
+  const grant = await authorizeRepo(input, deps, log);
+  if (grant.status !== 200) return grant;
+  const { row, repo } = grant;
+  return {
+    status: 200,
+    body: {
+      workspace_id: row.workspaceId,
+      workspace_slug: row.workspaceSlug,
+      repo,
+      upstream_repo: row.storageProvider === "managed_github" ? row.upstreamRepo! : repo,
+      default_branch: row.defaultBranch,
+      storage_provider: row.storageProvider ?? "byo_github",
+      installation_id: row.installationId,
+      github_repo_id: row.githubRepoId,
+    },
+  };
+}
+
+export async function resolveRepoToken(
+  input: Input,
+  deps: RepoTokenDeps,
+  log: Log = (m, e) => console.error(m, e instanceof Error ? e.message : ""),
+): Promise<RepoTokenResult> {
+  const grant = await authorizeRepo(input, deps, log);
+  if (grant.status !== 200) return grant;
+  const { row, repo, refresh } = grant;
   try {
     const t = await deps.getRepoToken(row, { refresh });
     return {

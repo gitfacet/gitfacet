@@ -1050,8 +1050,10 @@ async fn purge_tenant_evicts_slug_keyed_managed_and_byo_caches() {
         c.tokens.insert(
             (WS.into(), STORAGE_REPO.into()),
             TokenEntry {
+                scope: None,
+                generation: 0,
                 token: UpstreamToken {
-                    authorization: Some("Basic tok1".into()),
+                    authorization: Some(Secret::new("Basic tok1")),
                 },
                 until: Instant::now() + Duration::from_secs(600),
                 at: Instant::now(),
@@ -1060,8 +1062,10 @@ async fn purge_tenant_evicts_slug_keyed_managed_and_byo_caches() {
         c.tokens.insert(
             (other_ws.into(), "other-org/other-repo".into()),
             TokenEntry {
+                scope: None,
+                generation: 0,
                 token: UpstreamToken {
-                    authorization: Some("Basic tok2".into()),
+                    authorization: Some(Secret::new("Basic tok2")),
                 },
                 until: Instant::now() + Duration::from_secs(600),
                 at: Instant::now(),
@@ -1070,6 +1074,7 @@ async fn purge_tenant_evicts_slug_keyed_managed_and_byo_caches() {
         c.memberships.insert(
             ("user_1".into(), "ovrsea/workspace".into()),
             Membership {
+                scope: None,
                 grant: Some((WS.into(), STORAGE_REPO.into(), "main".into())),
                 until: Instant::now() + Duration::from_secs(60),
                 at: Instant::now(),
@@ -1078,6 +1083,7 @@ async fn purge_tenant_evicts_slug_keyed_managed_and_byo_caches() {
         c.memberships.insert(
             ("user_2".into(), "ovrsea/gh/acme/repo".into()),
             Membership {
+                scope: None,
                 grant: None,
                 until: Instant::now() + Duration::from_secs(60),
                 at: Instant::now(),
@@ -1086,6 +1092,7 @@ async fn purge_tenant_evicts_slug_keyed_managed_and_byo_caches() {
         c.memberships.insert(
             ("user_3".into(), "other/gh/other-org/other-repo".into()),
             Membership {
+                scope: None,
                 grant: Some((
                     other_ws.into(),
                     "other-org/other-repo".into(),
@@ -1158,4 +1165,387 @@ async fn purge_tenant_evicts_slug_keyed_managed_and_byo_caches() {
     let inflight = r.inflight.lock().unwrap();
     assert!(!inflight.contains_key(&("user_1".into(), "ovrsea/workspace".into(), 0)));
     assert!(inflight.contains_key(&("user_3".into(), "other/gh/other-org/other-repo".into(), 0)));
+}
+
+// Generate ephemeral test credentials once. No production secrets or private fixtures on disk.
+struct TestKeys {
+    pkcs8: String,
+    pkcs1: String,
+    public: String,
+}
+
+fn keys() -> &'static TestKeys {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    static KEYS: std::sync::OnceLock<TestKeys> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        let openssl = |args: &[&str], input: &str| {
+            let mut child = Command::new("openssl")
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let pkcs8 = openssl(
+            &[
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+            ],
+            "",
+        );
+        let pkcs1 = openssl(&["rsa", "-traditional"], &pkcs8);
+        let public = openssl(&["rsa", "-pubout"], &pkcs8);
+        assert!(pkcs8.starts_with("-----BEGIN PRIVATE KEY-----"));
+        assert!(pkcs1.starts_with("-----BEGIN RSA PRIVATE KEY-----"));
+        TestKeys {
+            pkcs8,
+            pkcs1,
+            public,
+        }
+    })
+}
+
+fn local_app(api: &str, storage: bool, strict: bool) -> GitHubAppMinter {
+    let escaped = keys().pkcs1.replace('\n', "\\n");
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&keys().pkcs8);
+    let mut vars = vec![
+        ("GITHUB_APP_ID", "123"),
+        ("GITHUB_APP_PRIVATE_KEY", escaped.as_str()),
+        ("GITHUB_API_URL", api),
+        ("REQUIRE_LOCAL_GITHUB_TOKEN", if strict { "1" } else { "0" }),
+    ];
+    if storage {
+        vars.extend([
+            ("GITHUB_STORAGE_APP_ID", "456"),
+            ("GITHUB_STORAGE_APP_PRIVATE_KEY", encoded.as_str()),
+        ]);
+    }
+    GitHubAppMinter::from_lookup(lookup(&vars))
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn github_app_configuration_never_downgrades_bad_keys_or_strict_mode() {
+    assert!(
+        GitHubAppMinter::from_lookup(lookup(&[("GITHUB_APP_ID", "123")]))
+            .unwrap()
+            .is_none()
+    );
+    assert!(GitHubAppMinter::from_lookup(lookup(&[("REQUIRE_LOCAL_GITHUB_TOKEN", "1")])).is_err());
+    let bad = "private-key-sentinel";
+    for (name, value) in [
+        ("GITHUB_API_URL", "http://example.test"),
+        ("GITHUB_API_URL", "https://user:pass@github.test"),
+        ("GITHUB_API_URL", "https://github.test?query"),
+        ("GITHUB_APP_ID", "0"),
+        ("GITHUB_APP_PRIVATE_KEY", bad),
+        ("GITHUB_STORAGE_APP_ID", "42"),
+        ("REQUIRE_LOCAL_GITHUB_TOKEN", "yes"),
+    ] {
+        let vars = [
+            (name, value),
+            ("GITHUB_APP_ID", "123"),
+            ("GITHUB_APP_PRIVATE_KEY", keys().pkcs8.as_str()),
+        ];
+        let error = GitHubAppMinter::from_lookup(lookup(&vars)).unwrap_err();
+        let printed = format!("{error:?} {error}");
+        assert!(
+            !printed.contains(bad) && !printed.contains("BEGIN") && !printed.contains("user:pass")
+        );
+    }
+    let app = local_app("https://example.test/api/v3", true, true);
+    let debug = format!("{app:?}");
+    assert!(
+        !debug.contains("PRIVATE KEY") && !debug.contains(keys().pkcs8.lines().nth(1).unwrap())
+    );
+}
+
+const OPAQUE: &str = "gitfacet-repos/r-0123456789abcdefghjkmnpqrs";
+
+#[derive(Clone)]
+struct MockApp {
+    metadata: Arc<Mutex<serde_json::Value>>,
+    reply: Arc<Mutex<(StatusCode, String)>>,
+    access: Arc<AtomicUsize>,
+    legacy: Arc<AtomicUsize>,
+    mints: Arc<AtomicUsize>,
+    started: Arc<tokio::sync::Notify>,
+    resume: Arc<tokio::sync::Notify>,
+}
+
+impl MockApp {
+    async fn start(managed: bool, pause: bool) -> (Self, String) {
+        let state = Self {
+            metadata: Arc::new(Mutex::new(serde_json::json!({
+                "workspace_id": WS, "workspace_slug": "acme", "repo": MANAGED_PATH,
+                "upstream_repo": if managed { OPAQUE } else { MANAGED_PATH },
+                "default_branch": "main",
+                "storage_provider": if managed { "managed_github" } else { "byo_github" },
+                "installation_id": 7, "github_repo_id": 42
+            }))),
+            reply: Arc::new(Mutex::new((
+                StatusCode::CREATED,
+                serde_json::json!({
+                    "token": TOKEN, "expires_at": rfc3339(unix_now() + 1200)
+                })
+                .to_string(),
+            ))),
+            access: Arc::default(),
+            legacy: Arc::default(),
+            mints: Arc::default(),
+            started: Arc::default(),
+            resume: Arc::default(),
+        };
+        let app = axum::Router::new()
+            .route(ACCESS_PATH, post(|State(s): State<Self>, headers: HeaderMap, bytes: axum::body::Bytes| async move {
+                s.access.fetch_add(1, Ordering::SeqCst);
+                assert!(headers["authorization"] == format!("Bearer {SECRET}"));
+                let ts = headers["x-gitfacet-timestamp"].to_str().unwrap();
+                let nonce = headers["x-gitfacet-nonce"].to_str().unwrap();
+                assert!(headers["x-gitfacet-signature"] == request_signature(SECRET, "POST", ACCESS_PATH, ts, nonce, &bytes));
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["repo"], MANAGED_PATH);
+                assert!(!body.to_string().contains(TOKEN));
+                Json(s.metadata.lock().unwrap().clone())
+            }))
+            .route(TOKEN_PATH, post(|State(s): State<Self>| async move {
+                s.legacy.fetch_add(1, Ordering::SeqCst);
+                let mut grant = grant_body(MANAGED_PATH, &in_hours(1));
+                grant["upstream_repo"] = s.metadata.lock().unwrap()["upstream_repo"].clone();
+                Json(grant)
+            }))
+            .route("/app/installations/7/access_tokens", post(move |State(s): State<Self>, headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
+                let jwt = headers["authorization"].to_str().unwrap().strip_prefix("Bearer ").unwrap();
+                let key = DecodingKey::from_rsa_pem(keys().public.as_bytes()).unwrap();
+                let claims = decode::<serde_json::Value>(jwt, &key, &Validation::new(Algorithm::RS256)).unwrap().claims;
+                assert_eq!(claims["iss"], if managed { "456" } else { "123" });
+                let iat = claims["iat"].as_i64().unwrap();
+                assert!((unix_now() - iat - 60).abs() <= 5);
+                assert_eq!(claims["exp"], iat + 600);
+                assert_eq!(body, serde_json::json!({
+                    "repository_ids": [42],
+                    "permissions": {"contents": "write", "metadata": "read"}
+                }));
+                let (status, reply) = s.reply.lock().unwrap().clone();
+                if s.mints.fetch_add(1, Ordering::SeqCst) == 0 && pause {
+                    s.started.notify_one();
+                    s.resume.notified().await;
+                }
+                (status, [("location", TOKEN_PATH)], reply)
+            }))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (state, format!("http://{addr}"))
+    }
+
+    fn assert_calls(&self, access: usize, legacy: usize, mints: usize) {
+        assert_eq!(self.access.load(Ordering::SeqCst), access);
+        assert_eq!(self.legacy.load(Ordering::SeqCst), legacy);
+        assert_eq!(self.mints.load(Ordering::SeqCst), mints);
+    }
+}
+
+fn local_resolver(url: &str, storage: bool, strict: bool) -> ControlPlaneResolver {
+    let mut config = cfg(url);
+    config.signing_required = false; // The new route must always be signed.
+    ControlPlaneResolver::with_github_app(config, Some(local_app(url, storage, strict))).unwrap()
+}
+
+#[tokio::test]
+async fn metadata_only_mints_once_across_authorized_members_and_machines() {
+    for managed in [false, true] {
+        let (mock, url) = MockApp::start(managed, false).await;
+        let r = local_resolver(&url, true, true);
+        let (human, machine) = tokio::join!(
+            resolve(&r, MANAGED_PATH, "user_1"),
+            resolve_machine(&r, MANAGED_PATH, "mch_robot")
+        );
+        let upstream = if managed { OPAQUE } else { MANAGED_PATH };
+        for result in [human, machine, resolve(&r, MANAGED_PATH, "user_1").await] {
+            let access = result.unwrap();
+            assert_eq!(access.tenant.repo, upstream);
+            assert!(access.upstream.authorization == Some(basic_token(TOKEN)));
+            let debug = format!("{r:?} {:?}", access.upstream);
+            assert!(!debug.contains(TOKEN) && !debug.contains(&basic_token(TOKEN)));
+        }
+        let life = r.token_life(WS, upstream).unwrap();
+        assert!(life > Duration::from_secs(880) && life <= Duration::from_secs(900));
+        mock.assert_calls(2, 0, 1);
+        let grant = resolve(&r, MANAGED_PATH, "user_1").await.unwrap();
+        r.upstream_denied(&grant.tenant).await;
+        resolve(&r, MANAGED_PATH, "user_1").await.unwrap();
+        mock.assert_calls(3, 0, 2);
+    }
+}
+
+#[tokio::test]
+async fn local_mint_interrupted_by_either_purge_is_never_admitted() {
+    for tenant in [true, false] {
+        let (mock, url) = MockApp::start(false, true).await;
+        let r = Arc::new(local_resolver(&url, false, false));
+        let pending = {
+            let r = r.clone();
+            tokio::spawn(async move { resolve(&r, MANAGED_PATH, "user_1").await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), mock.started.notified())
+            .await
+            .unwrap();
+        if tenant {
+            r.purge_tenant(WS).await.unwrap();
+        } else {
+            r.purge_repo(WS, MANAGED_PATH).await.unwrap();
+        }
+        mock.resume.notify_one();
+        assert!(matches!(
+            pending.await.unwrap(),
+            Err(TenantError::Unavailable(_))
+        ));
+        assert_eq!(r.cache_sizes(), (0, 0));
+        resolve(&r, MANAGED_PATH, "user_1").await.unwrap();
+        mock.assert_calls(2, 0, 2);
+    }
+}
+
+#[tokio::test]
+async fn legacy_only_without_primary_or_for_missing_storage_in_dual_mode() {
+    let (mock, url) = MockApp::start(true, false).await;
+    let no_key = GitHubAppMinter::from_lookup(lookup(&[("GITHUB_APP_ID", "123")])).unwrap();
+    let legacy = ControlPlaneResolver::with_github_app(cfg(&url), no_key).unwrap();
+    resolve(&legacy, MANAGED_PATH, "user_1").await.unwrap();
+    mock.assert_calls(0, 1, 0);
+    let dual = local_resolver(&url, false, false);
+    resolve(&dual, MANAGED_PATH, "user_1").await.unwrap();
+    mock.assert_calls(1, 2, 0);
+    let strict = local_resolver(&url, false, true);
+    assert!(matches!(
+        resolve(&strict, MANAGED_PATH, "user_1").await,
+        Err(TenantError::Unavailable(_))
+    ));
+    assert_eq!(strict.cache_sizes(), (0, 0));
+    mock.assert_calls(2, 2, 0);
+}
+
+#[tokio::test]
+async fn metadata_rejects_bad_bindings_and_all_credential_fields_before_mint() {
+    let (mock, url) = MockApp::start(false, false).await;
+    let r = local_resolver(&url, false, false);
+    let base = mock.metadata.lock().unwrap().clone();
+    let cases = [
+        ("workspace_id", "../bad".into()),
+        ("workspace_slug", "other".into()),
+        ("repo", "acme/other".into()),
+        ("upstream_repo", "other/repo".into()),
+        ("default_branch", "..".into()),
+        ("storage_provider", "unknown".into()),
+        ("storage_provider", "managed_github".into()),
+        ("installation_id", 0.into()),
+        ("github_repo_id", (-1).into()),
+        ("github_repo_id", 9_007_199_254_740_992_u64.into()),
+        ("token", TOKEN.into()),
+        ("github_token", TOKEN.into()),
+        ("expires_at", in_hours(1).into()),
+    ];
+    let count = cases.len();
+    for (field, value) in cases {
+        let mut metadata = base.clone();
+        metadata[field] = value;
+        *mock.metadata.lock().unwrap() = metadata;
+        assert!(
+            matches!(resolve(&r, "acme/gh/acme/workspace", "user_1").await,
+            Err(TenantError::Unavailable(why)) if !why.contains(TOKEN)),
+            "{field}"
+        );
+    }
+    mock.assert_calls(count, 0, 0);
+    assert_eq!(r.cache_sizes(), (0, 0));
+}
+
+#[tokio::test]
+async fn github_errors_and_expiry_fail_closed_without_leaking_or_downgrading() {
+    let (mock, url) = MockApp::start(false, false).await;
+    let r = local_resolver(&url, false, false);
+    let reply = |token: &str, expiry: &str| {
+        serde_json::json!({"token":token, "expires_at":expiry}).to_string()
+    };
+    let cases = [
+        (201, reply("", &in_hours(1))),
+        (201, reply("bad token", &in_hours(1))),
+        (201, reply(TOKEN, "not a timestamp")),
+        (201, reply(TOKEN, &rfc3339(unix_now() + 300))),
+        (201, reply(TOKEN, &in_hours(-1))),
+        (201, " ".repeat(65536) + &reply(TOKEN, &in_hours(1))),
+        (201, TOKEN.into()),
+        (307, TOKEN.into()),
+        (401, TOKEN.into()),
+        (500, TOKEN.into()),
+    ];
+    let count = cases.len();
+    for (code, body) in cases {
+        *mock.reply.lock().unwrap() = (StatusCode::from_u16(code).unwrap(), body);
+        let response = resolve(&r, MANAGED_PATH, "user_1").await;
+        assert!(
+            matches!(response, Err(TenantError::Unavailable(why)) if !why.contains(TOKEN) && !why.contains("PRIVATE KEY"))
+        );
+        assert_eq!(r.cache_sizes(), (0, 0));
+    }
+    *mock.reply.lock().unwrap() = (StatusCode::FORBIDDEN, TOKEN.into());
+    assert!(matches!(
+        resolve(&r, MANAGED_PATH, "user_1").await,
+        Err(TenantError::Unknown)
+    ));
+    mock.assert_calls(count + 1, 0, count + 1);
+}
+
+#[tokio::test]
+async fn old_mint_cannot_block_or_overwrite_a_post_purge_token() {
+    let (mock, url) = MockApp::start(false, true).await;
+    let r = Arc::new(local_resolver(&url, false, false));
+    let pending = {
+        let r = r.clone();
+        tokio::spawn(async move { resolve(&r, MANAGED_PATH, "user_1").await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), mock.started.notified())
+        .await
+        .unwrap();
+    r.purge_repo(WS, MANAGED_PATH).await.unwrap();
+    mock.reply.lock().unwrap().1 =
+        serde_json::json!({"token":"fresh","expires_at":in_hours(1)}).to_string();
+    let fresh = tokio::time::timeout(Duration::from_secs(2), resolve(&r, MANAGED_PATH, "user_1"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(fresh.upstream.authorization == Some(basic_token("fresh")));
+    mock.resume.notify_one();
+    assert!(matches!(
+        pending.await.unwrap(),
+        Err(TenantError::Unavailable(_))
+    ));
+    let cached = resolve(&r, MANAGED_PATH, "user_1").await.unwrap();
+    assert!(cached.upstream.authorization == fresh.upstream.authorization);
+    let caches = r.caches.lock().unwrap();
+    let header = caches.tokens[&(WS.to_string(), MANAGED_PATH.to_string())]
+        .token
+        .authorization
+        .as_ref()
+        .unwrap();
+    assert_eq!(format!("{header} {header:?}"), "*** ***");
+    mock.assert_calls(2, 0, 2);
 }

@@ -1,10 +1,13 @@
 // node --test lib/repo-token.test.ts
+import { createHash, createHmac, randomUUID } from "node:crypto";
+import { handleRepoAccessRequest } from "./internal-api.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   isValidMachineId,
   isValidRepo,
   normalizeRepo,
+  resolveRepoAccess,
   resolveRepoToken,
   type RepoRow,
   type RepoTokenDeps,
@@ -341,4 +344,119 @@ test("byo GitHub responses omit upstream_repo", async () => {
   );
   assert.equal(result.status, 200);
   assert.equal("upstream_repo" in result.body, false);
+});
+
+const internalSecret = "test-internal-secret-0123456789abcdef";
+function accessRequest(user: string, timestamp = Math.floor(Date.now() / 1000)) {
+  const path = "/api/internal/repo-access";
+  const nonce = randomUUID();
+  const body = JSON.stringify({ user_id: user, workspace: "acme", repo: "acme/docs" });
+  const digest = createHash("sha256").update(body).digest("hex");
+  const mac = createHmac("sha256", internalSecret)
+    .update(["POST", path, timestamp, nonce, digest].join("\n")).digest("hex");
+  return new Request("https://web.test" + path, {
+    method: "POST",
+    body,
+    headers: {
+      authorization: "Bearer " + internalSecret,
+      "content-type": "application/json",
+      "x-gitfacet-timestamp": String(timestamp),
+      "x-gitfacet-nonce": nonce,
+      "x-gitfacet-signature": "sha256=" + mac,
+    },
+  });
+}
+
+test("repo-access returns only the authorized member or machine binding and rejects replay", async () => {
+  const upstream = "gitfacet-repos/r-0123456789abcdefghjkmnpqrs";
+  let mints = 0;
+  const d = deps({
+    findRepoForMachine: async (id, repo, workspace) =>
+      id === "mch_agent" && repo === ROW.githubRepo && workspace === "acme"
+        ? { ...ROW, storageProvider: "managed_github", upstreamRepo: upstream }
+        : null,
+    getRepoToken: async () => { mints++; throw new Error("unexpected mint"); },
+  });
+  const env = { current: internalSecret };
+  for (const user of ["user_alice", "mch_agent"]) {
+    const req = accessRequest(user);
+    const res = await handleRepoAccessRequest(req.clone(), d, env);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    const text = await res.text();
+    assert.doesNotMatch(text, /token|expires_at|ghs_|PRIVATE KEY|eyJ/);
+    assert.deepEqual(JSON.parse(text), {
+      workspace_id: ROW.workspaceId,
+      workspace_slug: "acme",
+      repo: "acme/docs",
+      upstream_repo: user === "mch_agent" ? upstream : "acme/docs",
+      default_branch: "main",
+      storage_provider: user === "mch_agent" ? "managed_github" : "byo_github",
+      installation_id: 7,
+      github_repo_id: 42,
+    });
+    assert.equal((await handleRepoAccessRequest(req, d, env)).status, 401);
+  }
+  assert.equal(mints, 0);
+});
+
+test("repo-access requires a fresh signature bound to the exact route before any lookup", async () => {
+  const unsigned = accessRequest("user_alice");
+  for (const key of ["timestamp", "nonce", "signature"]) unsigned.headers.delete("x-gitfacet-" + key);
+  const wrongPath = accessRequest("user_alice");
+  const requests = [
+    unsigned,
+    accessRequest("user_alice", 1),
+    new Request("https://web.test/api/internal/repo-token", wrongPath),
+  ];
+  let lookups = 0;
+  const d = deps({ listUserOrgIds: async () => { lookups++; return []; } });
+  for (const req of requests) {
+    const response = await handleRepoAccessRequest(req, d, { current: internalSecret, signingRequired: false });
+    assert.equal(response.status, 401);
+  }
+  assert.equal(lookups, 0);
+});
+
+test("repo-access and repo-token have identical opaque authorization denials", async () => {
+  for (const [reason, user, d] of [
+    ["unknown", "user_alice", deps({ findRepoForOrgs: async () => null })],
+    ["disabled", "user_alice", deps({ findRepoForOrgs: async () => null })],
+    ["suspended", "user_alice", deps({ findRepoForOrgs: async () => null })],
+    ["unprovisioned", "user_alice", deps({ findRepoForOrgs: async () => null })],
+    ["missing id", "user_alice", deps({ findRepoForOrgs: async () => ({ ...ROW, installationId: 0 }) })],
+    ["wrong tenant", "user_alice", deps({ findRepoForOrgs: async () => ({ ...ROW, workspaceSlug: "other" }) })],
+    ["non-member", "user_mallory", deps()],
+    ["unauthorized machine", "mch_other", deps()],
+  ] as const) {
+    const input = { user_id: user, workspace: "acme", repo: "acme/docs" };
+    const result = await resolveRepoAccess(input, d);
+    assert.deepEqual(result, { status: 403, body: { error: "forbidden" } }, reason);
+    assert.deepEqual(result, await resolveRepoToken(input, d), reason);
+  }
+});
+
+test("repo-access keeps untrusted credentials out of database arguments, errors and logs", async () => {
+  const credential = "ghs_sentinel_do_not_log";
+  const input = {
+    user_id: "user_alice", repo: "acme/docs", workspace: "acme",
+    token: credential, github_token: credential, private_key: credential,
+  };
+  const queries: unknown[][] = [];
+  const logs: unknown[][] = [];
+  const d = deps({
+    findRepoForOrgs: async (...args) => {
+      queries.push(args);
+      throw new Error(credential);
+    },
+  });
+  const result = await resolveRepoAccess(input, d, (...args) => logs.push(args));
+  assert.deepEqual(queries, [["acme/docs", ["org_acme"], "acme"]]);
+  assert.deepEqual(result, { status: 503, body: { error: "unavailable" } });
+  assert.deepEqual(logs, [["repository authorization unavailable"]]);
+  const success = await resolveRepoAccess(input, deps({
+    findRepoForOrgs: async () => ({ ...ROW, token: credential, private_key: credential }),
+  }));
+  assert.equal(success.status, 200);
+  assert.ok(!JSON.stringify(success).includes(credential));
 });
