@@ -176,7 +176,7 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
       <section className="gf-hero">
         <div className="gf-container gf-hero-grid">
             <Link className={`gf-dev-note ${hand.className}`} href="/product/developers">
-              Tech person? <u>Read the version for developers</u> →
+              Tech person? <u>Read for developers</u> →
             </Link>
           <div>
             <p className="gf-label">The company knowledge base for people and AI</p>

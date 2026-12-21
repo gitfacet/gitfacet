@@ -140,7 +140,7 @@ export default function DevelopersPage() {
       <section className="gf-hero">
         <div className="gf-container gf-hero-grid gf-hero-grid-noted">
           <Link className={`gf-dev-note ${hand.className}`} href="/home">
-            Allergic to terminals? <u>Read the version with zero git commands</u> →
+            Allergic to terminals? <u>Read with zero git commands</u> →
           </Link>
           <div>
             <ul className="gf-terms" aria-label="The three requirements GitFacet brings together">
