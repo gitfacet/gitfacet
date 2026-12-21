@@ -52,13 +52,16 @@ provide the policy, write boundary and GitHub API integration on which a narrowe
    folder its own `actions/cache` namespace. A customer may select a BYO runner organization in
    workspace settings.
 
-4. **Deposits are client-side sealed boxes.** Web and CLI clients fetch `{key_id, public_key}`
-   only after GitFacet verifies a human `admin` on the folder at current `main` and has provisioned
-   the derived repository. The client encrypts locally with `crypto_box_seal` and sends only
-   `{name, key_id, encrypted_value}`. GitFacet checks the human admin again, rejects service
-   identities and `write` rights, validates the declaration and quota, forwards ciphertext to
-   GitHub, and commits the name to the folder's `.permissions` on `main` when absent. Plaintext
-   never enters GitFacet memory, logs, servers or Postgres.
+4. **Deposits and secret management are client-side sealed boxes gated on human `admin`.** Web and
+   CLI clients fetch `{key_id, public_key}`, list secret status (`gfct secret list`), deposit
+   (`gfct secret set`), or delete (`gfct secret rm`) only after GitFacet verifies an effective
+   human `admin` on the folder at current `main` (returning an opaque refusal without calling
+   GitHub for missing, hidden, or unauthorized folders, and rejecting service identities and
+   `write`/`read` callers). For deposits, the client encrypts locally with `crypto_box_seal` and
+   sends only `{name, key_id, encrypted_value}`. GitFacet checks the human admin again, validates
+   the declaration and quota, forwards ciphertext to GitHub, and commits the name to the folder's
+   `.permissions` on `main` when absent. Plaintext never enters GitFacet memory, logs, servers or
+   Postgres.
 
 5. **Revocation is declaration-first and cleanup is honest.** Removing a name from the folder's
    `.permissions` on `main` immediately prevents the bootstrapper from exporting it, even if the

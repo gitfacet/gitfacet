@@ -194,10 +194,15 @@ policy commit that adds only the name to `secrets.ci`, using the gateway's exist
 `check_push` path. If the commit loses its lease, the GitHub secret is retained as an orphan until
 reconciliation rather than being exposed or silently overwritten.
 
-`gfct secret list` returns declared names and a status derived from the repository secret metadata.
-It never returns values. `gfct secret rm` first performs the same human-admin check, removes the
-GitHub secret through the CI App and removes the name through a policy commit. A failed policy
-commit does not claim revocation until the declaration is absent from `main`.
+`gfct secret list` (and the equivalent web secrets endpoint) performs the same live `main` human
+`admin` check before touching GitHub: any missing, hidden, or unauthorized folder (including `read`,
+`write`, or `type: service` callers) receives an opaque 404 / generic unauthorized refusal without
+calling the GitHub API or disclosing whether the folder or runner repository exists. For an
+authorized human `admin`, listing returns only declared names and a boolean configured status
+derived from GitHub repository secret metadata — never values. `gfct secret rm` first performs the
+same human-admin check, removes the GitHub secret through the CI App and removes the name through a
+policy commit. A failed policy commit does not claim revocation until the declaration is absent from
+`main`.
 
 ### Revocation and reconciliation
 

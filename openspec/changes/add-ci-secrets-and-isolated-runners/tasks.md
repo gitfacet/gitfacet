@@ -31,8 +31,9 @@
   verify that names, commits and source content contain no tenant, repository or folder metadata.
 - [ ] 3.3 Add web and `gfct secret set|list|rm` flows for key retrieval, local `crypto_box_seal`
   encryption, ciphertext forwarding and declaration commits by a human folder admin.
-- [ ] 3.4 Add tests proving service accounts, write-only users, stale key ids and invalid quotas
-  cannot deposit or remove secrets, and that plaintext is absent from logs and database writes.
+- [ ] 3.4 Add tests proving service accounts, non-admin callers, stale key ids and invalid quotas
+  cannot list, deposit or remove secrets (with opaque refusals and no GitHub call on hidden or
+  missing folders), and that plaintext is absent from logs and database writes.
 - [ ] 3.5 Implement declaration-first revocation and a bounded orphan reconciliation sweep with a
   documented grace period. Test a revert inside and outside that window.
 

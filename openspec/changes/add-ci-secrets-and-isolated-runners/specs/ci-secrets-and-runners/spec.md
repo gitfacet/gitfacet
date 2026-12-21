@@ -38,7 +38,7 @@ Each secret folder SHALL get an empty private repository in `gitfacet-runners` t
 
 ### Requirement: Sealed-box secret deposits
 
-Clients SHALL fetch a repository public key only after a human folder-admin check, seal values locally with `crypto_box_seal`, and send `{name, key_id, encrypted_value}`. GitFacet rechecks the human admin, validates the declaration and quota, forwards ciphertext to GitHub and commits the name on `main` when absent. Plaintext never enters GitFacet or Postgres. Listing returns names only.
+Secret key fetch, listing, deposit and removal SHALL require effective human `admin` on the folder at `main`, returning an opaque refusal without calling GitHub for missing, hidden or unauthorized callers. Clients seal values locally with `crypto_box_seal` and send `{name, key_id, encrypted_value}`. GitFacet rechecks human `admin`, validates quota, forwards ciphertext and commits absent names on `main`. Plaintext never enters GitFacet; listing returns names and status only.
 
 #### Scenario: administrator deposits without plaintext custody
 
@@ -52,6 +52,13 @@ Clients SHALL fetch a repository public key only after a human folder-admin chec
 - **GIVEN** Bob has `write` on `app/prod` but not human `admin`
 - **WHEN** he calls `gfct secret set`
 - **THEN** GitFacet returns generic unauthorized and does not request, decrypt or forward a value
+
+#### Scenario: unauthorized or hidden secret listing is opaque
+
+- **GIVEN** Bob lacks human `admin` on hidden folder `app/prod` (or queries a nonexistent folder)
+- **WHEN** he calls `gfct secret list` or the web secrets listing endpoint
+- **THEN** GitFacet returns the same opaque refusal without calling GitHub or disclosing whether the
+  folder or any secret exists
 
 #### Scenario: stale key cannot be replayed
 
