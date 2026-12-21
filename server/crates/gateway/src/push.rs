@@ -53,6 +53,22 @@ use crate::pktline;
 use crate::proxy::{bad_gateway, no_store, text, unavailable, App, ACCESS_DENIED};
 use crate::telemetry::{self, Phase, PhaseOutcome};
 
+/// Fixed name of the push step that failed, attached to an error so that it can be logged
+/// without its text (paths, `git` output).
+#[derive(Debug, Clone, Copy)]
+struct PushStep(&'static str);
+
+impl std::fmt::Display for PushStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+/// Step recorded on `e`, or `other`.
+fn failed_step(e: &anyhow::Error) -> &'static str {
+    e.downcast_ref::<PushStep>().map_or("other", |step| step.0)
+}
+
 /// Declared length of Git's pre-flight request (body `0000`).
 const PREFLIGHT_LEN: u64 = 4;
 const ZERO_ID: &str = "0000000000000000000000000000000000000000";
@@ -277,13 +293,16 @@ where
         let work = match Work::new(&app.gw.cfg.state_dir, upstream_secret(s)).await {
             Ok(w) => w,
             Err(_e) => {
-                tracing::error!(user_id = %log_id(user), error_kind = "push_unavailable", "push failed");
+                tracing::error!(user_id = %log_id(user), error_kind = "push_setup_failed", "push failed");
                 return bad_gateway();
             }
         };
         let facet_reader_guard = match app.gw.facets.acquire_reader_guard(&s.cache_key()).await {
             Ok(guard) => guard,
-            Err(_) => return bad_gateway(),
+            Err(_) => {
+                tracing::error!(user_id = %log_id(user), error_kind = "push_reader_guard_failed", "push failed");
+                return bad_gateway();
+            }
         };
         let mut work = work;
         work.set_reader_guard(facet_reader_guard);
@@ -538,8 +557,9 @@ where
                 finished
             }
             Ok(Verdict::Http(resp)) => Finished::http(resp).await,
-            Err(_e) => {
-                tracing::error!(user_id = %log_id(user), error_kind = "push_unavailable", "push failed");
+            Err(e) => {
+                // Only the fixed step name: the error text may carry paths or upstream output.
+                tracing::error!(user_id = %log_id(user), error_kind = "push_failed", step = failed_step(&e), "push failed");
                 Finished::http(bad_gateway()).await
             }
         }
@@ -683,10 +703,15 @@ where
             .facets
             .facets_repo_path(&s.cache_key())
             .await
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            .map_err(|e| anyhow::anyhow!(e.to_string()))
+            .context(PushStep("facets_path"))?;
         // Never install this alternate in the incoming pack repository (SEC-03).
-        let replay = Work::new(&app.gw.cfg.state_dir, upstream_secret(s)).await?;
-        replay.borrow_objects_from_path(&facets_path.join("objects"))?;
+        let replay = Work::new(&app.gw.cfg.state_dir, upstream_secret(s))
+            .await
+            .context(PushStep("replay_setup"))?;
+        replay
+            .borrow_objects_from_path(&facets_path.join("objects"))
+            .context(PushStep("replay_setup"))?;
         if cmd.is_delete() {
             if !shallow_oids.is_empty() || pack.len != 0 || is_main {
                 return refuse(Code::Branch);
@@ -710,7 +735,9 @@ where
                 .iter()
                 .map(|v| v.tip.as_str())
                 .collect::<std::collections::BTreeSet<_>>();
-            work.import_facet_commits(&facets_path, &tips).await?;
+            work.import_facet_commits(&facets_path, &tips)
+                .await
+                .context(PushStep("import_view"))?;
             let invalid_range = || {
                 if creating {
                     create_refusal(&cmd.name)
@@ -930,7 +957,8 @@ where
                     }
                 },
             )
-            .await?
+            .await
+            .context(PushStep("replay"))?
         };
         let replay_ms = replay_started.elapsed().as_millis() as u64;
         let target = format!("{}:{}", if cmd.is_delete() { "" } else { &tip }, cmd.name);
@@ -2751,6 +2779,13 @@ impl Work {
     ) -> Result<()> {
         // Let Git write the pack and its index directly into the isolated repository.
         // Buffering all advertised histories in memory would scale with repository size.
+        // The command runs in the isolated repository: `pack-objects` creates its temporary
+        // files in its own object directory, then renames them to the destination. Run from the
+        // facets repository, that rename fails with EXDEV when the cache is a separate volume.
+        // The facets objects are an alternate of this one process only, never written to
+        // `objects/info/alternates` (SEC-03).
+        let facets_objects = std::env::join_paths([facets_repo.join("objects")])
+            .context("facets path not usable as an alternate")?;
         let mut revisions = String::new();
         for tip in tips {
             if !is_commit_id(tip) {
@@ -2760,7 +2795,8 @@ impl Work {
             revisions.push('\n');
         }
         gitcmd::run(
-            gitcmd::git_command(facets_repo, None)
+            gitcmd::git_command(&self.dir, None)
+                .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", facets_objects)
                 .args(["pack-objects", "--revs", "-q"])
                 .arg(self.dir.join("objects/pack/pack")),
             Input::Bytes(revisions.as_bytes()),
@@ -4641,6 +4677,114 @@ Done\n";
         }
         let long = format!("refs/heads/{}", "a".repeat(MAX_BRANCH_NAME_BYTES + 1));
         assert!(command_branch(&long).is_none());
+    }
+
+    /// Imports a view from a facets repository under `facets_root`, laid out as in production
+    /// (its blobs are in the sibling `main.git`, a relative alternate), then checks that the push
+    /// repository holds the objects itself.
+    async fn import_view_from(facets_root: &Path, state: &Path, read_only: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let main = facets_root.join("main.git");
+        let facets = facets_root.join("facets.git");
+        for dir in [&main, &facets] {
+            std::fs::create_dir_all(dir).unwrap();
+            gitcmd::run(
+                gitcmd::git_command(dir, None).args(["init", "--bare", "--quiet"]),
+                Input::None,
+            )
+            .await
+            .unwrap();
+        }
+        std::fs::write(
+            facets.join("objects/info/alternates"),
+            "../../main.git/objects\n",
+        )
+        .unwrap();
+        let git = |dir: PathBuf, args: Vec<String>, input: String| async move {
+            let out = gitcmd::run(
+                gitcmd::git_command(&dir, None).args(args),
+                Input::Bytes(input.as_bytes()),
+            )
+            .await
+            .unwrap();
+            String::from_utf8(out).unwrap().trim().to_string()
+        };
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let blob = git(
+            main.clone(),
+            args(&["hash-object", "-w", "--stdin"]),
+            "hello\n".into(),
+        )
+        .await;
+        let tree = git(
+            facets.clone(),
+            args(&["mktree"]),
+            format!("100644 blob {blob}\tf\n"),
+        )
+        .await;
+        let tip = git(
+            facets.clone(),
+            args(&["hash-object", "-t", "commit", "-w", "--stdin"]),
+            format!("tree {tree}\nauthor A <a@x> 1 +0000\ncommitter A <a@x> 1 +0000\n\nm\n"),
+        )
+        .await;
+        let pack_dir = facets.join("objects/pack");
+        let mode = |m| std::fs::set_permissions(&pack_dir, PermissionsExt::from_mode(m)).unwrap();
+        if read_only {
+            mode(0o500);
+        }
+
+        let work = Work::new(state, None).await.unwrap();
+        let tips = std::collections::BTreeSet::from([tip.as_str()]);
+        let imported = work.import_facet_commits(&facets, &tips).await;
+        if read_only {
+            mode(0o700);
+        }
+        imported.unwrap();
+        assert!(!work.dir.join("objects/info/alternates").exists());
+        assert!(work.all_present(&[&tip, &tree, &blob]).await.unwrap());
+    }
+
+    /// The import writes nothing in the facets repository: its temporary files are created next
+    /// to their destination, so that the final rename never crosses a volume boundary.
+    #[tokio::test]
+    async fn view_import_writes_only_in_the_push_repository() {
+        let root = std::env::temp_dir().join(format!("git-acl-import-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        import_view_from(&root.join("cache"), &root.join("state"), true).await;
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Production layout: the cache is a mounted volume, the push state is not. Uses `/dev/shm`
+    /// on Linux, or the directory named by `GITACL_TEST_OTHER_VOLUME`.
+    #[tokio::test]
+    async fn view_import_crosses_volumes() {
+        use std::os::unix::fs::MetadataExt;
+        let other = std::env::var_os("GITACL_TEST_OTHER_VOLUME")
+            .map_or_else(|| PathBuf::from("/dev/shm"), PathBuf::from);
+        let device = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
+        let temp = std::env::temp_dir();
+        if device(&other).is_none() || device(&other) == device(&temp) {
+            eprintln!("skipped: no second volume");
+            return;
+        }
+        let name = format!("git-acl-import-volume-{}", std::process::id());
+        let (cache, state) = (other.join(&name), temp.join(&name));
+        for dir in [&cache, &state] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        import_view_from(&cache, &state, false).await;
+        for dir in [&cache, &state] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_step_names_the_step_only() {
+        let failure: Result<()> = Err(anyhow::anyhow!("/private/path: upstream said no"));
+        let e = failure.context(PushStep("import_view")).unwrap_err();
+        assert_eq!(failed_step(&e), "import_view");
+        assert_eq!(failed_step(&anyhow::anyhow!("/private/path")), "other");
     }
 
     #[tokio::test]
