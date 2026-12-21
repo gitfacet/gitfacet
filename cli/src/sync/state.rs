@@ -171,7 +171,7 @@ impl Repo {
         if old == new {
             return Ok(());
         }
-        let mut entries = self.transitions()?;
+        let mut entries = self.transitions().unwrap_or_default();
         entries.push(Transition {
             remote_branch: target.merge_ref.clone(),
             old_remote: old.to_owned(),

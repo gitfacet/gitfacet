@@ -584,7 +584,10 @@ fn sync_branch(
     repo.save(&j)?;
     let result = synchronize(repo, &mut j, target, &host, &lineage, out);
     // A failed fetch cannot replace evidence saved before an interruption.
-    if resuming && j.phase == Phase::BeforeFetch && result.is_err() {
+    if resuming
+        && j.phase == Phase::BeforeFetch
+        && matches!(result, Err(Stop::Retry | Stop::Access))
+    {
         return result;
     }
     // Retain every pin when the state of the main checkout is uncertain.
@@ -926,12 +929,14 @@ fn synchronize(
         return Err(Stop::Access);
     }
     // Record actual remote tips, never a local fork point as a remote tip.
-    repo.record(
+    // The ledger is best-effort fork evidence for local-only branches and must
+    // never abort a verified sync right before installing the candidate tip.
+    let _ = repo.record(
         target,
         lineage,
         if target.local { &j.tracking } else { &old },
         &new,
-    )?;
+    );
     if candidate != *head {
         repo.install(j, &candidate)?;
     } else {
