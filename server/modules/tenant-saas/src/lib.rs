@@ -924,6 +924,65 @@ fn describe(e: &reqwest::Error) -> String {
 }
 
 impl TenantResolver for ControlPlaneResolver {
+    async fn pull_request(
+        &self,
+        tenant: &TenantContext,
+        identity: &AuthenticatedIdentity,
+        body: &[u8],
+    ) -> Result<(u16, Vec<u8>), TenantError> {
+        if identity.machine || !is_user_subject(&identity.external_subject) {
+            return Err(TenantError::Unknown);
+        }
+        let request: serde_json::Value =
+            serde_json::from_slice(body).map_err(|_| TenantError::Unknown)?;
+        let unavailable = || TenantError::Unavailable("review service unavailable".into());
+        let bytes=serde_json::to_vec(&serde_json::json!({
+            "workspace":tenant.id,"repo":tenant.repo,"sub":identity.external_subject,"iss":identity.issuer,"request":request
+        })).map_err(|_|unavailable())?;
+        let path = "/api/internal/pulls";
+        let timestamp = unix_now().to_string();
+        let nonce = format!("{:032x}", random::<u128>());
+        let signature = request_signature(
+            self.cfg.secret.expose(),
+            "POST",
+            path,
+            &timestamp,
+            &nonce,
+            &bytes,
+        );
+        let mut response = self
+            .http
+            .post(format!("{}{path}", self.cfg.control_url))
+            .timeout(Duration::from_secs(150))
+            .bearer_auth(self.cfg.secret.expose())
+            .header("content-type", "application/json")
+            .header("x-gitfacet-timestamp", timestamp)
+            .header("x-gitfacet-nonce", nonce)
+            .header("x-gitfacet-signature", signature)
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|_| unavailable())?;
+        let status = response.status();
+        if status.is_redirection()
+            || response
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .is_none_or(|s| !s.starts_with("application/json"))
+        {
+            return Err(unavailable());
+        }
+        let mut result = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
+            if result.len() + chunk.len() > 8 * 1024 * 1024 {
+                return Err(unavailable());
+            }
+            result.extend_from_slice(&chunk);
+        }
+        Ok((status.as_u16(), result))
+    }
+
     fn name(&self) -> &'static str {
         "saas"
     }

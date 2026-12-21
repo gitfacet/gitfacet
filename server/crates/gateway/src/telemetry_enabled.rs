@@ -102,6 +102,7 @@ pub enum Operation {
     ReceivePack,
     /// `POST …/gitfacet/replay-check` (read-only local replay eligibility).
     ReplayCheck,
+    Pulls,
     /// `/` and `/ready` (`/healthz` is a separate route that never reaches telemetry).
     Probe,
     /// OAuth protected-resource discovery document.
@@ -129,6 +130,7 @@ impl Operation {
             Some(Route::ReceiveAdvertise) => Operation::ReceiveAdvertise,
             Some(Route::ReceivePack) => Operation::ReceivePack,
             Some(Route::ReplayCheck) => Operation::ReplayCheck,
+            Some(Route::Pulls) => Operation::Pulls,
             Some(Route::NotFound) | None => Operation::NotFound,
         }
     }
@@ -140,6 +142,7 @@ impl Operation {
             Operation::ReceiveAdvertise => "receive_advertise",
             Operation::ReceivePack => "receive_pack",
             Operation::ReplayCheck => "replay_check",
+            Operation::Pulls => "pulls",
             Operation::Probe => "probe",
             Operation::Discovery => "discovery",
             Operation::NotFound => "not_found",

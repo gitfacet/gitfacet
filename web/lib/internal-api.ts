@@ -1,6 +1,8 @@
-// Protection for POST /api/internal/repo-token (SEC-07, batches E1 and E2).
+// Authentication and replay protection for signed internal routes.
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { pruneRateLimits } from "./rate-limit.ts";
 import { resolveRepoToken, type RepoTokenDeps } from "./repo-token.ts";
+import type { Queryable } from "./server/db.ts";
 
 export const MIN_SECRET_LENGTH = 32;
 export const MAX_BODY_BYTES = 4096;
@@ -8,6 +10,9 @@ export const SIGNATURE_WINDOW_SECONDS = 60;
 const REPLAY_CACHE_LIMIT = 10_000;
 
 const seenRequests = new Map<string, number>();
+const timestampFormat = /^[0-9]{1,12}$/;
+const nonceFormat = /^[A-Za-z0-9_-]{1,128}$/;
+let nonceClaims = 0;
 
 const sha = (s: string | Uint8Array) => createHash("sha256").update(s).digest();
 
@@ -23,7 +28,7 @@ function macMatches(secret: string, canonical: string, signature: string): boole
   return got.length === want.length && timingSafeEqual(got, want);
 }
 
-function checkRequestSignature(req: Request, body: Uint8Array, env: InternalApiEnv): boolean {
+export function checkRequestSignature(req: Request, body: Uint8Array, env: InternalApiEnv): boolean {
   const timestamp = req.headers.get("x-gitfacet-timestamp");
   const nonce = req.headers.get("x-gitfacet-nonce");
   const signature = req.headers.get("x-gitfacet-signature");
@@ -32,8 +37,8 @@ function checkRequestSignature(req: Request, body: Uint8Array, env: InternalApiE
     !timestamp ||
     !nonce ||
     !signature ||
-    !/^[0-9]{1,12}$/.test(timestamp) ||
-    !/^[A-Za-z0-9_-]{1,128}$/.test(nonce)
+    !timestampFormat.test(timestamp) ||
+    !nonceFormat.test(nonce)
   ) return false;
   const ts = Number(timestamp);
   const now = Math.floor(Date.now() / 1000);
@@ -42,7 +47,8 @@ function checkRequestSignature(req: Request, body: Uint8Array, env: InternalApiE
   const secrets = [env.current, env.previous].filter((s): s is string => !!s && s.length >= MIN_SECRET_LENGTH);
   const valid = secrets.some((secret) => macMatches(secret, canonical, signature));
   if (!valid) return false;
-  const replayKey = `${timestamp}:${nonce}`;
+  const url = new URL(req.url);
+  const replayKey = `${req.method.toUpperCase()}:${url.pathname}${url.search}:${timestamp}:${nonce}`;
   const cutoff = now - SIGNATURE_WINDOW_SECONDS;
   for (const [key, seenAt] of seenRequests) if (seenAt < cutoff) seenRequests.delete(key);
   if (seenRequests.has(replayKey)) return false;
@@ -52,6 +58,29 @@ function checkRequestSignature(req: Request, body: Uint8Array, env: InternalApiE
   }
   seenRequests.set(replayKey, ts);
   return true;
+}
+
+/** Claim a verified request across replicas. A database error must fail the request. */
+export async function claimInternalNonce(db: Queryable, secret: string, req: Request): Promise<boolean> {
+  const timestamp = req.headers.get("x-gitfacet-timestamp");
+  const nonce = req.headers.get("x-gitfacet-nonce");
+  if (!timestamp || !nonce || !timestampFormat.test(timestamp) || !nonceFormat.test(nonce)) return false;
+  const url = new URL(req.url);
+  const bucket = createHmac("sha256", secret)
+    .update(`gitfacet:internal-nonce:v1:${req.method.toUpperCase()}\0${url.pathname}${url.search}\0${timestamp}\0${nonce}`)
+    .digest();
+  // A timestamp can be one full window in the future when first accepted.
+  const { rows: [row] } = await db.query<{ fresh: boolean }>(
+    `INSERT INTO web_rate_limits AS r (bucket, hits, expires_at)
+     VALUES ($1, 1, statement_timestamp() + ($2 * interval '1 second'))
+     ON CONFLICT (bucket) DO UPDATE SET
+       hits = CASE WHEN r.expires_at <= statement_timestamp() THEN 1 ELSE 2 END,
+       expires_at = CASE WHEN r.expires_at <= statement_timestamp() THEN EXCLUDED.expires_at ELSE r.expires_at END
+     RETURNING hits = 1 AS fresh`,
+    [bucket, SIGNATURE_WINDOW_SECONDS * 2],
+  );
+  if (++nonceClaims % 64 === 0) void pruneRateLimits(db).catch(() => {});
+  return Boolean(row?.fresh);
 }
 
 export type InternalApiEnv = { current?: string; previous?: string; signingRequired?: boolean };

@@ -8,6 +8,7 @@ import { authClient } from "@/lib/auth-client";
 import { authMessage } from "@/lib/auth-redirect";
 
 const SCOPE_TEXT: Record<string, string> = {
+  "pulls:write": "Create, comment on, review, close and merge pull requests with your permissions",
   openid: "Know who you are",
   email: "See your email address",
   profile: "See your name and picture",

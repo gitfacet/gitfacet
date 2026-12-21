@@ -160,6 +160,7 @@ export default async function ReplicaPage({
             </a>
           </p>
         </div>
+        {record.enabled && <Link className="inline-flex items-center gap-1.5 text-sm font-medium hover:underline" href={`${replicaPath(workspace.slug, record.githubRepo)}/pulls`}>Pull requests</Link>}
         {offerSetup && (
           <div className="rounded-lg border bg-muted/30 px-4 py-3 text-sm">
             <AddYourself

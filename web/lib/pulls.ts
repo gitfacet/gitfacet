@@ -1,0 +1,302 @@
+import { diffLines } from "./pull-diff.ts";
+import { z } from "zod";
+import { PullError, stale, type Evidence, type Patch, type Pull, type Snapshot, type pullStore } from "./pull-store.ts";
+
+const text = z
+  .string()
+  .trim()
+  .min(1)
+  .max(32768)
+  .refine((v) => !v.includes("\0"));
+const branch = z.string().min(1).max(255);
+const revision = z.uuid();
+export const pullCommands = z.discriminatedUnion("action", [
+  z.strictObject({
+    action: z.literal("create"),
+    source: branch,
+    target: branch.optional(),
+    title: text.pipe(z.string().max(256)),
+    description: z.string().max(32768).default(""),
+  }),
+  z.strictObject({
+    action: z.literal("list"),
+    q: z.string().max(256).default(""),
+    state: z.enum(["open", "closed", "merged", "pending"]).optional(),
+    before: z.coerce.number().int().positive().optional(),
+  }),
+  z.strictObject({ action: z.enum(["view", "comments", "reviews", "diff", "checks"]) }),
+  z.strictObject({
+    action: z.literal("comment"),
+    revision,
+    body: text,
+    path: z.string().max(4096).optional(),
+    side: z.enum(["old", "new"]).optional(),
+    line: z.number().int().positive().optional(),
+  }),
+  z.strictObject({
+    action: z.literal("review"),
+    revision,
+    body: text.optional(),
+    opinion: z.enum(["approve", "comment", "request_changes"]),
+  }),
+  z.strictObject({ action: z.literal("close"), revision }),
+  z.strictObject({
+    action: z.literal("merge"),
+    revision,
+    strategy: z.enum(["merge", "squash", "rebase"]),
+    operation: z.uuid(),
+  }),
+]);
+
+export type Actor = { iss: string; sub: string; emails: string[] };
+type Compare = (items: unknown[]) => Promise<unknown[]>;
+type Store = ReturnType<typeof pullStore>;
+type Result = Snapshot & { merged?: boolean; intended?: string; outcome?: "refused" | "merged" | "pending" };
+const missing = (): never => {
+  throw new PullError();
+};
+const invalid = (): never => {
+  throw new PullError(400, "invalid_request");
+};
+
+function anchor(patch: Patch, path: string, side: "old" | "new", line: number) {
+  return patch.some((file) => file.path === path && diffLines(file.diff).some((l) => l[side] === line));
+}
+
+// The gateway authorizes retained images by (main frontier, path). Union
+// duplicates across revisions without ever dropping a unique requirement.
+function comparison(p: Pull, inputs?: Evidence) {
+  const images = new Map<string, Set<string>>();
+  const history = inputs ? [...p.history, inputs] : p.history;
+  for (const old of history) {
+    if (!Object.keys(old.images).length) throw new Error("missing scope");
+    for (const [at, paths] of Object.entries(old.images)) {
+      if (!paths.length) throw new Error("missing scope");
+      const merged = images.get(at) ?? new Set<string>();
+      for (const path of paths) merged.add(path);
+      images.set(at, merged);
+    }
+  }
+  const scope = Object.fromEntries(Array.from(images, ([at, paths]) => [at, Array.from(paths)]));
+  return {
+    source: p.source,
+    target: p.target,
+    history: [{ ...p.evidence, images: scope }],
+    expected: p.evidence,
+    frozen: p.state !== "open",
+    intended: p.intended,
+  };
+}
+async function batch(compare: Compare, items: unknown[]) {
+  const results: (Result | null)[] = [];
+  let chunk: unknown[] = [],
+    bytes = 0;
+  async function flush() {
+    const rows = await compare(chunk);
+    if (!Array.isArray(rows) || rows.length !== chunk.length) throw new Error("comparison unavailable");
+    results.push(...(rows as (Result | null)[]));
+    chunk = [];
+    bytes = 0;
+  }
+  for (const item of items) {
+    // Leave room for the signed caller envelope under the 4 MiB gateway limit.
+    const size = Buffer.byteLength(JSON.stringify(item));
+    if (chunk.length && (chunk.length >= 16 || bytes + size > 3 * 1024 * 1024)) await flush();
+    if (size > 3 * 1024 * 1024) {
+      results.push(null);
+      continue;
+    }
+    chunk.push(item);
+    bytes += size;
+  }
+  if (chunk.length) await flush();
+  return results;
+}
+
+export function pullService(store: Store, actor: Actor, defaultBranch: string, compare: Compare) {
+  async function visible() {
+    const candidates = await store.candidates();
+    const results = await batch(
+      compare,
+      candidates.map((p) => comparison(p)),
+    );
+    const visible = new Map<number, { p: Pull; writable: boolean }>();
+    for (const [index, p] of candidates.entries()) {
+      const snap = results[index];
+      if (!snap || (p.state !== "open" && typeof snap.merged !== "boolean")) continue;
+      if (p.state === "pending" && p.intended && snap.merged) {
+        await store.finish(p, p.intended, "merged");
+        p.state = "merged";
+      }
+      if (p.state === "open") {
+        if (!snap.evidence) continue;
+        if (snap.patch.length) {
+          const next = await store.advance(p, snap);
+          if (next === null) continue;
+          p.revision = next;
+          p.evidence = snap.evidence;
+          p.history.push(snap.evidence);
+        }
+      }
+      visible.set(p.number, { p, writable: snap.writable === true });
+    }
+    return visible;
+  }
+  async function checks(p: Pull) {
+    const runs = await store.runs(p);
+    const authorized = await batch(
+      compare,
+      runs.map((run) => ({ ...comparison(p, run.inputs), frozen: true })),
+    );
+    return runs.flatMap(({ name, state, conclusion, created_at }, i) =>
+      typeof authorized[i]?.merged === "boolean" ? [{ name, state, conclusion, created_at }] : [],
+    );
+  }
+  return async (number: number | undefined, input: unknown) => {
+    const parsed = pullCommands.safeParse(input);
+    if (!parsed.success) return invalid();
+    const cmd = parsed.data;
+    if (cmd.action === "create") {
+      const target = cmd.target ?? defaultBranch;
+      if (number !== undefined || target === cmd.source) return invalid();
+      const [snap] = await batch(compare, [{ source: cmd.source, target }]);
+      if (!snap?.evidence || !snap.patch.length) return missing();
+      return store.create(actor, { ...cmd, target }, snap);
+    }
+    const allowed = await visible();
+    if (cmd.action === "list") {
+      if (number !== undefined) return invalid();
+      return store.list(
+        Array.from(allowed.values(), (v) => v.p),
+        cmd,
+      );
+    }
+    const { p, writable } = allowed.get(number ?? 0) ?? missing();
+    if ("revision" in cmd && (p.revision !== cmd.revision || p.state !== "open")) stale();
+    switch (cmd.action) {
+      case "view":
+        return { ...(await store.detail(p)), writable, checks: await checks(p) };
+      case "comments":
+      case "reviews":
+        return (await store.detail(p)).feedback.filter((f) => Boolean(f.opinion) === (cmd.action === "reviews"));
+      case "checks":
+        return checks(p);
+      case "diff":
+        return { revision: p.revision, files: await store.patch(p) };
+      case "comment":
+        if (
+          [cmd.line, cmd.side, cmd.path].some((v) => v !== undefined) &&
+          (!cmd.line || !cmd.side || !cmd.path || !anchor(await store.patch(p), cmd.path, cmd.side, cmd.line))
+        )
+          return invalid();
+        return store.feedback(p, actor.sub, cmd);
+      case "review":
+        return store.feedback(p, actor.sub, { ...cmd, body: cmd.body ?? "" });
+      case "close":
+        if (!writable && (actor.sub !== p.opener || actor.iss !== p.issuer)) throw new PullError(403, "forbidden");
+        return store.close(p);
+      case "merge": {
+        if (!writable) throw new PullError(403, "forbidden");
+        const plan = { ...comparison(p), strategy: cmd.strategy };
+        const [prepared] = await batch(compare, [plan]);
+        if (prepared === null) return missing();
+        if (!prepared?.intended) throw new PullError(409, "merge_refused");
+        const tip = prepared.intended;
+        await store.claim(p, actor.sub, cmd.operation, cmd.strategy, tip);
+        try {
+          const [result] = await batch(compare, [{ ...plan, publish: tip }]);
+          if (result === null) {
+            // A signed negative authorization response precedes any write.
+            await store.finish(p, tip, "refused");
+            return missing();
+          }
+          if (result?.outcome === "merged" || result?.outcome === "refused") {
+            await store.finish(p, tip, result.outcome);
+            if (result.outcome === "refused") throw new PullError(409, "merge_refused");
+            if (!(await visible()).has(p.number)) return missing();
+            return { state: "merged" };
+          }
+        } catch (error) {
+          if (error instanceof PullError) throw error;
+        }
+        throw new PullError(503, "merge_outcome_unknown");
+      }
+    }
+  };
+}
+
+export const MAX_CHECK_FRONTIERS = 128;
+export const MAX_CHECK_PATHS_PER_FRONTIER = 512;
+export const MAX_CHECK_TOTAL_PATHS = 4096;
+export const MAX_CHECK_MANIFEST_BYTES = 256 * 1024;
+
+const oid = z.string().regex(/^[0-9a-f]{40}$/);
+const checkSchema = z.strictObject({
+  revision,
+  key: text.pipe(z.string().max(256)),
+  name: text.pipe(z.string().max(256)),
+  state: z.enum(["queued", "running", "completed"]),
+  conclusion: z.enum(["success", "failure", "cancelled", "skipped"]).optional(),
+  inputs: z.strictObject({
+    base: oid,
+    head: oid,
+    target: oid,
+    images: z.record(
+      oid,
+      z
+        .array(
+          z
+            .string()
+            .min(1)
+            .max(4096)
+            .refine((p) => !p.includes("\0")),
+        )
+        .min(1)
+        .max(MAX_CHECK_PATHS_PER_FRONTIER),
+    ),
+  }),
+});
+
+// The producer attests to the entire checkout, including inputs beyond the PR.
+// It cannot supply an actor. Dispatch always resolves the stored opener anew.
+export async function recordCheck(
+  store: Store,
+  number: number,
+  producer: string,
+  input: unknown,
+  asOpener: (p: Pull) => Promise<Compare>,
+) {
+  const parsed = checkSchema.safeParse(input);
+  if (!parsed.success) return invalid();
+  const run = parsed.data;
+  const frontiers = Object.values(run.inputs.images);
+  if (
+    (run.state === "completed") !== Boolean(run.conclusion) ||
+    !frontiers.length ||
+    frontiers.length > MAX_CHECK_FRONTIERS ||
+    frontiers.reduce((sum, paths) => sum + paths.length, 0) > MAX_CHECK_TOTAL_PATHS ||
+    Buffer.byteLength(JSON.stringify(run.inputs)) > MAX_CHECK_MANIFEST_BYTES
+  )
+    return invalid();
+  const p = (await store.candidates()).find((row) => row.number === number) ?? missing();
+  const compare = await asOpener(p);
+  const completed = run.state === "completed";
+  const evidence = await store.evidence(p, run.revision);
+  if (
+    !evidence ||
+    evidence.head !== run.inputs.head ||
+    evidence.target !== run.inputs.target ||
+    evidence.base !== run.inputs.base ||
+    (!completed && (p.state !== "open" || run.revision !== p.revision))
+  )
+    stale();
+  for (const [at, paths] of Object.entries(evidence.images)) {
+    const inputs = new Set(run.inputs.images[at]);
+    if (!paths.every((path) => inputs.has(path))) return invalid();
+  }
+  const [proof] = await batch(compare, [{ ...comparison(p, run.inputs), frozen: completed }]);
+  if (!proof || (completed ? typeof proof.merged !== "boolean" : !proof.evidence || proof.patch.length))
+    return missing();
+  await store.record({ ...p, revision: run.revision }, { ...run, producer });
+  return { state: run.state };
+}

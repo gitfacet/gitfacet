@@ -755,14 +755,14 @@ grants:
         <section className="space-y-4">
           <H2 id="connect-claude">Connect your AI assistant</H2>
           <p>
-            Claude, ChatGPT and other AI assistants can read the same filtered view as a GitFacet clone through the read-only MCP connector.
+            Claude, ChatGPT and other AI assistants can read the same filtered view as a GitFacet clone through the MCP connector.
             Open <Link href="/integrations" className="underline underline-offset-4">Integrations</Link> in your workspace menu: it shows your
             workspace&apos;s connector address and the steps for each assistant. Access is checked again on every call, so removing a person
             from the workspace takes effect immediately.
           </p>
-          <Note>Repository content is data for Claude to inspect. The connector never accepts writes and never changes the repository.</Note>
+          <Note>Repository tools are read-only. You can separately grant <Code>pulls:write</Code> to let an assistant open, comment on, review, close and merge pull requests with your permissions.</Note>
           <p>
-            The connector exposes <Code>search</Code>, <Code>fetch</Code>, <Code>list_repositories</Code> and <Code>list_files</Code>. Search
+            The connector offers <Code>pr_list</Code>, <Code>pr_view</Code>, <Code>pr_diff</Code> and other review tools alongside <Code>search</Code>, <Code>fetch</Code>, <Code>list_repositories</Code> and <Code>list_files</Code>. Search
             ranks pages by relevance across every repository you can read. Results come from the latest <Code>main</Code> commit and follow
             the repository&apos;s <Code>.permissions</Code> rules.
           </p>

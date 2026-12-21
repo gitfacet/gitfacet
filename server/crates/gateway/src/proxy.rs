@@ -246,6 +246,7 @@ pub enum Route {
     ReceivePack,
     /// `POST …/gitfacet/replay-check`.
     ReplayCheck,
+    Pulls,
     NotFound,
 }
 
@@ -267,6 +268,7 @@ pub fn route(method: &Method, suffix: &str, query: Option<&str>) -> Route {
         (&Method::POST, "/git-upload-pack", _) => Route::Upload,
         (&Method::GET, "/info/refs", Some("git-receive-pack")) => Route::ReceiveAdvertise,
         (&Method::POST, "/git-receive-pack", _) => Route::ReceivePack,
+        (&Method::POST, "/gitfacet/pulls", None) if query.is_none() => Route::Pulls,
         (&Method::POST, "/gitfacet/replay-check", None) => Route::ReplayCheck,
         _ => Route::NotFound,
     }
@@ -1052,6 +1054,32 @@ where
         match route {
             Route::Advertise => self.advertise(&session, &identity).await,
             Route::Upload => self.upload(session, &identity, req).await,
+            Route::Pulls => {
+                let Ok(Ok(bytes)) = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    axum::body::to_bytes(req.into_body(), 128 * 1024),
+                )
+                .await
+                else {
+                    return text(StatusCode::BAD_REQUEST, "invalid request");
+                };
+                match self
+                    .gw
+                    .tenants
+                    .pull_request(&session.tenant, &identity, &bytes)
+                    .await
+                {
+                    Ok((status, body)) => no_store(
+                        Response::builder()
+                            .status(status)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    ),
+                    Err(TenantError::Unknown) => text(StatusCode::NOT_FOUND, NOT_FOUND),
+                    Err(_) => unavailable(),
+                }
+            }
             Route::ReplayCheck => self.replay_check(session, &identity, req).await,
             Route::ReceiveAdvertise => {
                 if let Err(response) =

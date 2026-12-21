@@ -96,3 +96,7 @@ export function fetchFacetBlobs(
     paths: request.paths,
   }, fetchImpl);
 }
+
+export function comparePulls(repoPath: string, caller: FacetCaller, items: unknown[]) {
+  return post<unknown[]>("/internal/facet/pulls", { repo_path: repoPath, caller, items });
+}
