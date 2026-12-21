@@ -63,18 +63,47 @@ function anchor(patch: Patch, path: string, side: "old" | "new", line: number) {
   return patch.some((file) => file.path === path && diffLines(file.diff).some((l) => l[side] === line));
 }
 
+const storedEvidenceSchema = z.object({
+  base: z.string().min(1),
+  head: z.string().min(1),
+  target: z.string().min(1),
+  images: z.record(
+    z.string().min(1),
+    z
+      .array(
+        z
+          .string()
+          .min(1)
+          .refine((p) => !p.includes("\0")),
+      )
+      .min(1),
+  ),
+});
+
 // The gateway authorizes retained images by (main frontier, path). Union
 // duplicates across revisions without ever dropping a unique requirement.
 function comparison(p: Pull, inputs?: Evidence) {
-  if (!Array.isArray(p.history) || !p.history.length) return null;
+  if (
+    typeof p.source !== "string" ||
+    !p.source.length ||
+    typeof p.target !== "string" ||
+    !p.target.length ||
+    (p.intended !== undefined && p.intended !== null && typeof p.intended !== "string") ||
+    !Array.isArray(p.history) ||
+    !p.history.length
+  )
+    return null;
+  const parsedCurrent = storedEvidenceSchema.safeParse(p.evidence);
+  if (!parsedCurrent.success || !Object.keys(parsedCurrent.data.images).length) return null;
+  const current = parsedCurrent.data;
   const images = new Map<string, Set<string>>();
   const history = inputs ? [...p.history, inputs] : p.history;
   for (const old of history) {
-    if (!old?.images || typeof old.images !== "object" || Array.isArray(old.images)) return null;
-    const entries = Object.entries(old.images);
+    const parsedOld = storedEvidenceSchema.safeParse(old);
+    if (!parsedOld.success) return null;
+    const entries = Object.entries(parsedOld.data.images);
     if (!entries.length) return null;
     for (const [at, paths] of entries) {
-      if (!Array.isArray(paths) || !paths.length) return null;
       const merged = images.get(at) ?? new Set<string>();
       for (const path of paths) merged.add(path);
       images.set(at, merged);
@@ -84,10 +113,10 @@ function comparison(p: Pull, inputs?: Evidence) {
   return {
     source: p.source,
     target: p.target,
-    history: [{ ...p.evidence, images: scope }],
-    expected: p.evidence,
+    history: [{ base: current.base, head: current.head, target: current.target, images: scope }],
+    expected: { base: current.base, head: current.head, target: current.target, images: current.images },
     frozen: p.state !== "open",
-    intended: p.intended,
+    intended: p.intended ?? undefined,
   };
 }
 async function batch(compare: Compare, items: unknown[]) {
@@ -290,7 +319,9 @@ export async function recordCheck(
   const p = (await store.candidates()).find((row) => row.number === number) ?? missing();
   const compare = await asOpener(p);
   const completed = run.state === "completed";
-  const evidence = await store.evidence(p, run.revision);
+  const parsedEvidence = storedEvidenceSchema.safeParse(await store.evidence(p, run.revision));
+  const evidence =
+    parsedEvidence.success && Object.keys(parsedEvidence.data.images).length ? parsedEvidence.data : undefined;
   if (
     !evidence ||
     evidence.head !== run.inputs.head ||

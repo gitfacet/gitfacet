@@ -154,6 +154,13 @@ test("incomplete stored evidence hides only the affected pull request or check r
     makePull(3, [{ ...validEvidence, images: { [oid(0)]: [] } }]),
     makePull(4, []),
     makePull(5, [validEvidence]),
+    {
+      ...makePull(6, [validEvidence]),
+      evidence: { ...validEvidence, base: undefined } as unknown as Pull["evidence"],
+    },
+    makePull(7, [{ ...validEvidence, images: { [oid(0)]: [123 as unknown as string] } }]),
+    makePull(8, [{ ...validEvidence, images: { [oid(0)]: ["docs/a\0b"] } }]),
+    makePull(9, [{ ...validEvidence, images: { [oid(0)]: [""] } }]),
   ];
   const storedRuns = [
     { name: "broken", state: "completed", conclusion: "success", created_at: "2026-12-21T00:00:00Z", inputs: { ...validEvidence, images: {} } },
@@ -196,7 +203,7 @@ test("incomplete stored evidence hides only the affected pull request or check r
     ["topic-1", "topic-5"],
   );
 
-  for (const hidden of [2, 3, 4]) {
+  for (const hidden of [2, 3, 4, 6, 7, 8, 9]) {
     await assert.rejects(service(hidden, { action: "view" }), { status: 404, message: "not_found" });
   }
 
@@ -208,4 +215,35 @@ test("incomplete stored evidence hides only the affected pull request or check r
     ["healthy"],
   );
   assert.equal(compared[1].length, 1);
+
+  for (const corrupt of [
+    { base: oid(0), head: oid(1), target: oid(2) },
+    { head: oid(1), target: oid(2), images: { [oid(0)]: ["docs/a"] } },
+  ]) {
+    const rev = randomUUID();
+    const corruptStore = {
+      async candidates() {
+        return [{ ...makePull(1, [validEvidence]), revision: rev }];
+      },
+      async evidence() {
+        return corrupt;
+      },
+    } as unknown as ReturnType<typeof pullStore>;
+    await assert.rejects(
+      recordCheck(
+        corruptStore,
+        1,
+        "ci",
+        {
+          revision: rev,
+          key: "build-1",
+          name: "Build",
+          state: "running",
+          inputs: validEvidence,
+        },
+        async () => async () => assert.fail(),
+      ),
+      { status: 409, message: "revision_conflict" },
+    );
+  }
 });
