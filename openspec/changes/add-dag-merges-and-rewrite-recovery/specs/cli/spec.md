@@ -56,9 +56,15 @@ even with a merge base. Git errors MUST NOT mean negative ancestry.
 
 Sync SHALL fast-forward a contained head or keep a proven normally ahead branch. Otherwise
 enumerate only `old_remote..HEAD` in parent-first order, verify a single local chain, and
-align an empty range to N. Check both sides of path changes against N and require affirmative
-fresh replay eligibility for tracked ordinary edits and deletions. Missing checks never
-grant permission.
+align an empty range to N. Check the first operation on each path against N and require
+affirmative fresh replay eligibility for every commit, including ordinary additions,
+edits and deletions. Check both sides of a rename together. Missing checks never grant
+permission.
+
+#### Scenario: divergent creation and rename
+- **WHEN** a local commit adds an ordinary file or renames a visible file into an absent destination, including in a new subdirectory
+- **THEN** a clean, eligible, verified replay extends N, preserving the exact operations and content
+- **AND** later commits may edit a file added earlier in the series
 
 #### Scenario: no local commits
 - **WHEN** L is on the retired remote line and O..L is empty
@@ -94,11 +100,17 @@ Restart MUST complete a proven transition once or preserve both histories and pa
 
 ### Requirement: Durable quarantine without partial replay
 
-A forbidden, absent, new or unsupported path, local merge, conflict, empty result or
+A forbidden or unsupported path, missing source, local merge, conflict, empty result or
 uncertain replay MUST pause the series without changing the branch or worktree. Pin L at
 a verified create-only `refs/gitfacet/quarantine/<id>` keyed by repository binding, tracked
 ref, O, L and N. Keep O and a private manifest of original commits, blocked positions and
 local review steps. Sync MUST NOT skip, split or publish commits.
+
+#### Scenario: honest quarantine reasons
+- **WHEN** the replay base already contains a proposed addition
+- **THEN** the CLI quarantines it as `replay_conflict` even if both files are identical
+- **AND** a negative replay check for an absent destination gives `replay_not_eligible`, including on older v1 gateways
+- **AND** `unavailable_path` applies only to a missing or unavailable edit or deletion source
 
 #### Scenario: safe commit followed by a lost path
 - **GIVEN** one permitted local edit and another commit touching both a visible and a vanished path

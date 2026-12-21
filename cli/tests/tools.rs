@@ -634,7 +634,7 @@ fn quarantine_review_and_drop_releases_only_verified_pins_and_matching_pauses() 
     assert_eq!(row["blocked_positions"], json!([1]));
     assert_eq!(
         row["reason_summary"],
-        "commit touched a path without write access"
+        "commit is not eligible for automatic replay"
     );
     assert!(
         cli(&f, &["quarantine", "list"]).contains(&format!("Next: gfct quarantine show {short}"))

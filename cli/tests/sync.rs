@@ -794,7 +794,8 @@ fn human_summaries_and_quarantine_commands_are_actionable() {
     git(&f.client, &["switch", "-c", "feat/local"]);
     // Touch a file that disappears on the rewritten remote tip so default
     // all-mode sync aligns main and quarantines feat/local with actionable guidance.
-    commit(&f.client, "vanished", "local work on soon-removed file");
+    f.local();
+    git(&f.seed, &["rm", "file"]);
     f.rewrite();
     let (summary, advice) = run(&[]);
     assert!(summary.contains("✓ main"), "summary={summary}");

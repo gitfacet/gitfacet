@@ -122,6 +122,7 @@ impl Gateway {
             );
             let input: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(input["version"], 1);
+            let freshness_only = input["paths"].as_array().unwrap().is_empty();
             let count = {
                 let mut requests = self.checks.lock().unwrap();
                 requests.push(input);
@@ -140,7 +141,7 @@ impl Gateway {
             }
             let status = self.status.load(SeqCst).max(200);
             let text = if status == 200 {
-                json!({"eligible":!self.deny.load(SeqCst)}).to_string()
+                json!({"eligible":freshness_only || !self.deny.load(SeqCst)}).to_string()
             } else {
                 "sensitive diagnostic".into()
             };
