@@ -2,25 +2,25 @@
 
 ## 1. Permission format and policy authority
 
-- [ ] 1.1 Extend the `.permissions` parser and schema with optional `secrets.ci`, rejecting
+- [x] 1.1 Extend the `.permissions` parser and schema with optional `secrets.ci`, rejecting
   `secrets.local`, duplicate names, invalid names, reserved prefixes and more than 100 entries.
-- [ ] 1.2 Enforce the root, `inherit: false`, no-`@all` and effective-human-admin guardrails with
+- [x] 1.2 Enforce the root, `inherit: false`, no-`@all` and effective-human-admin guardrails with
   generic `format` refusals. Keep legacy files without `secrets` valid.
-- [ ] 1.3 Add tests proving that a declaration-only edit does not create a visibility period or
+- [x] 1.3 Add tests proving that a declaration-only edit does not create a visibility period or
   facet history rewrite, while a visibility edit still follows existing period semantics.
-- [ ] 1.4 Treat policy declarations on non-default branches as ordinary content until merge to
+- [x] 1.4 Treat policy declarations on non-default branches as ordinary content until merge to
   `main`, consistent with ADR-024.
 
 ## 2. Workflow format and push control
 
-- [ ] 2.1 Validate root and folder `.gitfacet/ci.yaml` paths, strict YAML 1.2, size, symlink,
+- [x] 2.1 Validate root and folder `.gitfacet/ci.yaml` paths, strict YAML 1.2, size, symlink,
   case-variant and `.org/` exclusions.
-- [ ] 2.2 Validate `version: 1`, `jobs`, triggers, confined paths, service identity, one
+- [x] 2.2 Validate `version: 1`, `jobs`, triggers, confined paths, service identity, one
   `secrets_from`, bounded timeout and non-empty command list against `main`.
-- [ ] 2.3 Require a human `admin` on the workflow folder for create, edit and delete. Require a
+- [x] 2.3 Require a human `admin` on the workflow folder for create, edit and delete. Require a
   human `admin` on every referenced secret folder for the relevant job changes, with opaque
   `non-autorise` responses for hidden folders.
-- [ ] 2.4 Add P-14 regression tests for an `app/` administrator attempting to point a job at a
+- [x] 2.4 Add P-14 regression tests for an `app/` administrator attempting to point a job at a
   hidden `app/prod` folder.
 
 ## 3. Runner provisioning and sealed-box deposits

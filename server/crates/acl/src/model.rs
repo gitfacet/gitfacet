@@ -33,6 +33,8 @@ pub enum HistoryOnGrant {
 /// A scope: the whole folder, or a `files.<name>` entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {
+    /// Write-only CI secret names declared for this scope.
+    pub secrets_ci: BTreeSet<String>,
     pub inherit: bool,
     pub push_mode: Option<PushMode>,
     pub history_on_grant: Option<HistoryOnGrant>,
@@ -64,6 +66,28 @@ pub struct Acl {
     pub users: BTreeMap<String, UserEntry>,
     /// Path of the directory this state was read from (`""` when there is none).
     pub directory_path: &'static str,
+}
+
+impl Acl {
+    /// Whether two ACLs differ in any visibility or authorization rule. CI declaration names are
+    /// deliberately excluded so a names-only edit cannot create a facet visibility period.
+    pub fn visibility_eq(&self, other: &Self) -> bool {
+        let mut left = self.clone();
+        let mut right = other.clone();
+        for p in left.perms.values_mut() {
+            p.folder.secrets_ci.clear();
+            for scope in p.files.values_mut() {
+                scope.secrets_ci.clear();
+            }
+        }
+        for p in right.perms.values_mut() {
+            p.folder.secrets_ci.clear();
+            for scope in p.files.values_mut() {
+                scope.secrets_ci.clear();
+            }
+        }
+        left == right
+    }
 }
 
 /// Kind of directory entry.
