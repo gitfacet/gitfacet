@@ -46,6 +46,17 @@ pub trait TenantResolver: Send + Sync {
     /// repo, the tenant source responds (SaaS).
     fn probe(&self) -> impl Future<Output = Result<Option<Resolution>, TenantError>> + Send;
 
+    /// Forward a bounded request to an optional native review service. Single-tenant
+    /// gateways without a control plane do not expose this capability.
+    fn pull_request(
+        &self,
+        _tenant: &TenantContext,
+        _identity: &AuthenticatedIdentity,
+        _body: &[u8],
+    ) -> impl Future<Output = Result<(u16, Vec<u8>), TenantError>> + Send {
+        async { Err(TenantError::Unknown) }
+    }
+
     /// Evict control-plane membership and upstream-token state for one repository.
     fn purge_repo(
         &self,

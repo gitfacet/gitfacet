@@ -1,4 +1,7 @@
 import "server-only";
+import { pullsFor } from "./pulls";
+import { PullError } from "@/lib/pull-store";
+import type { McpIdentity, McpWorkspace, ToolResult } from "@/lib/mcp";
 import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
 import { authenticateMcpRequest, createServerMcpCaller, type McpTokenBackend } from "@/lib/mcp";
 import { fetchFacetBlob, fetchFacetBranches } from "@/lib/gateway-facet";
@@ -17,7 +20,7 @@ const tokenBackend = async (): Promise<McpTokenBackend> => {
     async verifyAccessToken(token, resource) {
       try {
         const { payload } = await jwtVerify(token, keys, { issuer: issuerUrl(), audience: resource, algorithms: ["RS256"] });
-        return typeof payload.sub === "string" && /^user_[A-Za-z0-9]+$/.test(payload.sub) ? { userId: payload.sub } : null;
+        return typeof payload.sub === "string" && /^user_[A-Za-z0-9]+$/.test(payload.sub) ? { userId: payload.sub, pullWrite: typeof payload.scope === "string" && payload.scope.split(" ").includes("pulls:write") } : null;
       } catch {
         return null;
       }
@@ -57,3 +60,13 @@ export const callTool = createServerMcpCaller<FacetSource>({
     }
   },
 });
+
+export async function pull(repo: string, number: number | undefined, command: Record<string, unknown>, workspace: McpWorkspace, identity: McpIdentity): Promise<ToolResult> {
+  try {
+    if (!identity.pullWrite && !["list", "view", "diff", "comments", "reviews", "checks"].includes(String(command.action))) throw new PullError();
+    const run = await pullsFor(workspace.slug, repo, identity.userId, true);
+    return { content: [{ type: "text", text: JSON.stringify(await run(number, command)) }] };
+  } catch (error) {
+    return { isError: true, content: [{ type: "text", text: error instanceof PullError ? error.message : "unavailable" }] };
+  }
+}

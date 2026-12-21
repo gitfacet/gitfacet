@@ -29,6 +29,35 @@ gfct auth login --url https://git.acme.test
 git clone https://git.acme.test/acme/brain.git
 ```
 
+## `gfct pr`
+
+Run these commands from a GitFacet clone with a signed-in user profile. The
+CLI uses the repository origin and leaves the working tree unchanged. Publish
+the source branch first. The default target is the repository's default branch.
+
+```bash
+gfct pr create --source docs --title "Update handbook"
+gfct pr list --search handbook --state open
+gfct pr view 1
+gfct pr diff 1
+gfct pr checks 1
+# Copy the revision UUID from the view or diff you reviewed.
+gfct pr comment 1 --revision "$REV" --body "Looks good"
+gfct pr comment 1 --revision "$REV" --body "Clarify this" --path guide.md --side new --line 8
+gfct pr review 1 --revision "$REV" --opinion approve
+gfct pr merge 1 --revision "$REV" --strategy rebase
+# To close a different request without merging it
+gfct pr close 2 --revision "$OTHER_REV"
+```
+
+Use `--json` on any command for the API result or an `error` object with
+a nonzero exit status. Use `--before` with the list cursor to continue.
+Other review opinions are `comment` and `request_changes`. Merge strategies
+are `squash`, `rebase` and `merge`. A PR can span different readers while a
+single combined commit may be refused. After an interrupted merge, check
+`gfct pr view` before any further action. A pending attempt blocks retries.
+See [native pull requests](../docs/pull-requests.md) for visibility and recovery.
+
 ## `gfct sync [--current|--all] [--autostash|--no-autostash] [--non-interactive] [--json] [--purge-local]`
 
 Use a clean, full GitFacet clone and stop other Git writers while sync runs.
