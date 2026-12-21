@@ -190,12 +190,13 @@ build_image() {
 }
 build_image_unlocked() {
   local tag=$1 ctx=$2 scope=$3 prio=$4 stamp="${CI_IMAGE_STAMP:-}"
+  shift 4
   if [ -n "$stamp" ] && [ -f "$OUT/image-$tag.$stamp" ] && docker image inspect "$tag" >/dev/null 2>&1; then
     echo "image $tag already built in this run"
     return 0
   fi
   echo "Building image $tag from $ctx"
-  docker_build "$prio" "$scope" -t "$tag" -f "$ctx/Dockerfile" "$ctx"
+  docker_build "$prio" "$scope" "$@" -t "$tag" -f "$ctx/Dockerfile" "$ctx"
   if [ -n "$stamp" ]; then : >"$OUT/image-$tag.$stamp"; fi
 }
 
@@ -292,7 +293,7 @@ task_e2e-multitenant() {
   trap cleanup_multitenant_image EXIT
   trap 'exit 143' INT TERM HUP
   docker_build 3 gitfacet-saas-e2e -f dist/Dockerfile.saas --build-arg CARGO_FEATURES=identity-dev \
-    -t "$multitenant_img" .
+    --label gitfacet.ci.transient=1 -t "$multitenant_img" .
   MULTITENANT_IMAGE="$multitenant_img" bash tests/e2e/run-multitenant-e2e.sh
 }
 
@@ -463,7 +464,7 @@ task_public-export() {
   shellcheck tests/ci/verify-public-export.sh tests/ci/verify-public-sync.sh tests/ci/test-public-sync.sh
   rm -rf "$exp" "$boot"
   ./dist/assemble-public.sh "$exp"
-  build_image "$public_img" "$exp" gitfacet-server-public 5
+  build_image "$public_img" "$exp" gitfacet-server-public 5 --label gitfacet.ci.transient=1
   # Mostly Rust compilation of the export (fmt, clippy, tests in a separate target directory).
   compute 5 public_verify "$exp" "${RUNNER_TEMP:-$OUT}/public-verify-target"
   # Governance files (initial commit of the public repository).
