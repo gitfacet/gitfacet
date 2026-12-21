@@ -1,4 +1,5 @@
 import "server-only";
+import { resolveCiInstallation, CiRunnerNotConfiguredError } from "@/lib/github-ci-config";
 import { isMap, parseDocument } from "yaml";
 import { currentIdentity, currentSession } from "@/lib/server/session";
 import { readableRepo, writableRepo, noStore, fail } from "@/lib/server/repo-write";
@@ -18,9 +19,7 @@ export { declaredSecrets, humanFolderAdmin };
 export async function runnerTarget(repo: RepoRecord, folder = ""): Promise<CiRunnerTarget> {
   const cfg = ciRunnerConfig();
   const { rows } = await query<{ org: string | null; installation_id: number | null }>("SELECT ci_runner_org AS org, ci_runner_installation_id AS installation_id FROM workspaces WHERE id = $1", [repo.workspaceId]);
-  const org = rows[0]?.org || cfg.org;
-  const installationId = rows[0]?.installation_id == null ? (cfg.installationId ?? (cfg.mode === "mock" ? 1 : undefined)) : Number(rows[0].installation_id);
-  if (!installationId) throw new Error("CI runner installation is not configured");
+  const { org, installationId } = resolveCiInstallation(cfg, rows[0]);
   return { org, installationId, repoName: deriveSecretRunnerRepo(repo.workspaceId, repo.id, folder) };
 }
 
@@ -82,3 +81,8 @@ export async function declarationCommitAs(orgId: string, ctx: Awaited<ReturnType
 }
 
 export { OPAQUE, noStore, fail, ciRunnerClient };
+
+export function runnerErrorResponse(error: unknown): Response {
+  if (error instanceof CiRunnerNotConfiguredError) return fail(409, "ci_runner_not_configured", error.message);
+  throw error;
+}

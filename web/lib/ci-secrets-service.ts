@@ -66,8 +66,10 @@ export async function handleSecretsPut(request: Request, deps: SecretServiceDeps
     if (key.key_id !== parsed.data.key_id) return noStore({ error: "stale_key", message: "The CI public key changed. Fetch it again and retry." }, { status: 409 });
     await deps.runner.put(context, parsed.data.name, parsed.data.encrypted_value, parsed.data.key_id);
     if (!context.names.includes(parsed.data.name)) {
-      try { await deps.commit(context, [...context.names, parsed.data.name]); }
+      const names = [...context.names, parsed.data.name];
+      try { await deps.commit(context, names); }
       catch { void deps.reconcile?.(context).catch(() => undefined); return noStore({ error: "retryable", message: "The secret was uploaded but its declaration could not be committed. Retry the operation." }, { status: 503 }); }
+      await deps.runner.provision({ ...context, names });
     }
     return noStore({ ok: true });
   } catch (error) {
@@ -87,7 +89,10 @@ export async function handleSecretsDelete(request: Request, deps: SecretServiceD
   if (!context || !context.names.includes(parsed.data.name)) return opaqueSecretResponse();
   try {
     await deps.runner.remove(context, parsed.data.name);
-    await deps.commit(context, context.names.filter((name) => name !== parsed.data.name));
+    const names = context.names.filter((name) => name !== parsed.data.name);
+    await deps.commit(context, names);
+    try { await deps.runner.provision({ ...context, names }); }
+    catch { return unavailable(); }
     return noStore({ ok: true });
   } catch { return noStore({ error: "retryable", message: "The declaration could not be committed. Retry the operation." }, { status: 503 }); }
 }

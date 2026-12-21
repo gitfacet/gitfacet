@@ -5,7 +5,9 @@ import { notFound } from "next/navigation";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { GeneralSettingsForm } from "@/components/settings/general-form";
-import { gatewayUrl } from "@/lib/server/env";
+import { CiRunnerForm } from "@/components/settings/ci-runner-form";
+import { ciRunnerConfig, readCiInstallation } from "@/lib/server/ci-runners";
+import { gatewayUrl, githubWebUrl } from "@/lib/server/env";
 import { store } from "@/lib/server/store";
 import { workspaceAccess } from "@/lib/server/workspace";
 
@@ -19,6 +21,9 @@ export default async function GeneralSettingsPage({ params }: { params: Promise<
 
   const { workspace, orgRole } = access;
   const admin = orgRole === "org:admin";
+  const ci = admin ? ciRunnerConfig() : null;
+  const runner = admin ? await readCiInstallation(workspace.orgId) : null;
+  const ciSlug = process.env.GITHUB_CI_APP_SLUG;
   const host = process.env.APP_URL ? new URL(process.env.APP_URL).host : ((await headers()).get("host") ?? "");
   const installations = admin ? (await store.listInstallations(workspace.id)).filter((installation) => installation.status !== "deleted") : [];
   const backups = admin ? (await query<{
@@ -69,6 +74,21 @@ export default async function GeneralSettingsPage({ params }: { params: Promise<
           <GeneralSettingsForm name={workspace.name} slug={workspace.slug} admin={admin} host={host} gateway={gatewayUrl()} />
         </CardContent>
       </Card>
+      {admin && ci && (
+        <Card>
+          <CardHeader>
+            <CardTitle>CI runners</CardTitle>
+            <CardDescription>
+              Use a dedicated GitHub organization you control. GitHub bills Actions usage to this organization.
+              Its administrators can access runner workflows and logs.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <CiRunnerForm initial={runner ?? null} disabled={ci.mode === "disabled"} fallback={Boolean(ci.org && ci.installationId)}
+              installUrl={ciSlug ? `${githubWebUrl()}/apps/${encodeURIComponent(ciSlug)}/installations/new` : undefined} />
+          </CardContent>
+        </Card>
+      )}
       {admin && (
         <Card>
           <CardHeader>

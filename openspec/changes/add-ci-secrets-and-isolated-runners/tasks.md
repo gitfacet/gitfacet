@@ -62,3 +62,6 @@
 - [x] 5.2 Verify no requirement title in this change collides with any active canonical spec or
   unarchived change.
 - [x] 5.3 Run the strict OpenSpec validator and document the result.
+- [x] 5.4 Verify customer-owned installation selection, strict Bash execution, per-name secret
+  bindings, idempotent upgrades, real shallow Git negotiation and revision-scoped PR checks.
+- [x] 5.5 Document the customer installation and four live smoke tests in the BYO guide.

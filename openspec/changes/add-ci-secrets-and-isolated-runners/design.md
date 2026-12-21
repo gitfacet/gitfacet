@@ -162,17 +162,22 @@ characters. Prefix it with `ci-`. The derivation is independent of tenant, works
 handles and guarantees disjoint namespaces between any secret folder (even one named
 `__nosecrets__`) and the shared no-secret runner.
 
-The CI App is installed only in `gitfacet-runners` by default. Its installation token is scoped to
+The customer installs the CI App in its dedicated GitHub organization. Its installation token is scoped to
 one derived repository for normal operations. Repository creation uses a short-lived administration
 permission and `private: true`, `auto_init: false`, with issues, projects and wiki disabled. The
 existing `InstallationMutationQueue` and `request` retry classification are reused, with a separate
 queue and credentials from managed storage. A 422 already-exists response is recovered only after
 reading the repository and checking its exact opaque name, private flag and default branch.
 
-Provisioning is idempotent. It creates the repository, writes the pinned bootstrapper workflow as
-the only commit, and verifies the commit tree contains no other file. A runner repository is never
-used as a source clone and never receives business code. The customer BYO runner organization uses
-the same derivation and bootstrapper policy after workspace settings select the organization.
+Workspace Settings restricts configuration to active organization admins. The CI App verifies
+the installation ID and organization login. Only an explicit single-tenant pair can serve as
+a fallback. GitHub charges the customer for hosted runner usage. The setup and live smoke tests
+are documented in [the BYO guide](../../../docs/ci-byo-runners.md).
+
+Provisioning creates a private repository and writes a versioned bootstrapper as the sole file.
+An existing repository must have a complete tree containing just that workflow. Update its blob
+by SHA only when the expected bytes differ. Retry transient dispatch indexing failures briefly.
+The runner repository never receives source code.
 
 A folder rename changes the canonical input and therefore the repository. No automatic migration
 copies values from the old repository. The old repository remains subject to reconciliation and
@@ -206,9 +211,10 @@ policy commit. A failed policy commit does not claim revocation until the declar
 
 ### Revocation and reconciliation
 
-The bootstrapper receives the current allowlist only at claim time. Before invoking user commands,
-it obtains the job's pinned `main` declaration digest, unsets every environment variable that is not
-in the allowlist and exports only allowlisted names from GitHub Actions secret interpolation. A
+Provisioning binds sorted `main` declarations individually to the claim step. Secret mutations
+and reconciliation resync those bindings. The fresh claim narrows them again. Bash masks each
+nonempty line, preserves multiline values with random delimiters and strips exported variable
+names via `compgen -e` before executing `bash -euo pipefail`. A
 name removed by a Git push is therefore blocked on the next job immediately, even when the GitHub
 secret still exists.
 

@@ -3,7 +3,7 @@ import { checkInternalSecret, checkRequestSignature, claimInternalNonce, parseSi
 import { getPool, query } from "@/lib/server/db";
 import { requireEnv } from "@/lib/server/env";
 import { issuerUrl } from "@/lib/server/auth";
-import { contextForSecretAs, declaredSecrets, declarationCommitAs, fail, noStore, OPAQUE, ciRunnerClient } from "@/lib/server/ci-secrets";
+import { runnerErrorResponse, contextForSecretAs, declaredSecrets, declarationCommitAs, fail, noStore, OPAQUE, ciRunnerClient } from "@/lib/server/ci-secrets";
 import { recordCiRunnerRepo } from "@/lib/server/ci-runners";
 import { reconcileRepositoryCiSecrets } from "@/lib/server/ci-reconcile";
 import { StaleCiPublicKeyError, validSecretName } from "@/lib/ci-secret-policy";
@@ -37,7 +37,8 @@ export async function POST(req: Request) {
   );
   const { rows: [user] } = await query<{ email: string }>('SELECT email FROM "user" WHERE id = $1 AND "emailVerified"', [sub]);
   if (!repoRow || !user) return noStore(OPAQUE, 404);
-  const ctx = await contextForSecretAs(repoRow.org_id, repoRow.repo_id, request.folder, { sub, emails: [user.email], iss: parsed.data.iss });
+  const ctx = await contextForSecretAs(repoRow.org_id, repoRow.repo_id, request.folder, { sub, emails: [user.email], iss: parsed.data.iss }).catch(runnerErrorResponse);
+  if (ctx instanceof Response) return ctx;
   if (!ctx) return noStore(OPAQUE, 404);
   const client = ciRunnerClient();
   if (request.action === "list") {
@@ -51,7 +52,7 @@ export async function POST(req: Request) {
     }
   }
   if (request.action === "public_key") {
-    try { await client.provisionRunner(ctx.target); await recordCiRunnerRepo(ctx.repo.id, ctx.target); return noStore(await client.publicKey(ctx.target)); }
+    try { await client.provisionRunner(ctx.target, false, declaredSecrets(ctx.model, ctx.folder)); await recordCiRunnerRepo(ctx.repo.id, ctx.target); return noStore(await client.publicKey(ctx.target)); }
     catch { return fail(503, "unavailable", "CI secret service unavailable"); }
   }
   const names = declaredSecrets(ctx.model, ctx.folder);
@@ -59,7 +60,7 @@ export async function POST(req: Request) {
     if (!validSecretName(request.name)) return fail(400, "invalid_request", "Invalid secret request");
     if (!names.includes(request.name) && names.length >= 100) return fail(422, "quota", "A folder may declare at most 100 CI secrets.");
     try {
-      await client.provisionRunner(ctx.target);
+      await client.provisionRunner(ctx.target, false, declaredSecrets(ctx.model, ctx.folder));
       await recordCiRunnerRepo(ctx.repo.id, ctx.target);
       const key = await client.publicKey(ctx.target);
       if (key.key_id !== request.key_id) return fail(409, "stale_key", "The CI public key changed. Fetch it again and retry.");
@@ -71,6 +72,7 @@ export async function POST(req: Request) {
           void reconcileRepositoryCiSecrets(repoRow.workspace_slug, ctx.repo.id).catch(() => undefined);
           return fail(503, "retryable", "The secret was uploaded but its declaration could not be committed. Retry the operation.");
         }
+        await client.provisionRunner(ctx.target, false, [...names, request.name]);
       }
       return noStore({ ok: true });
     } catch (error) {
@@ -83,7 +85,10 @@ export async function POST(req: Request) {
   if (!names.includes(request.name)) return noStore(OPAQUE, 404);
   try {
     await client.deleteSecret(ctx.target, request.name);
-    await declarationCommitAs(repoRow.org_id, ctx, names.filter((name) => name !== request.name));
+    const next = names.filter((name) => name !== request.name);
+    await declarationCommitAs(repoRow.org_id, ctx, next);
+    try { await client.provisionRunner(ctx.target, false, next); }
+    catch { return fail(503, "unavailable", "CI runner synchronization failed"); }
     return noStore({ ok: true });
   } catch { return fail(503, "retryable", "The declaration could not be committed. Retry the operation."); }
 }

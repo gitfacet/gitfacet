@@ -131,3 +131,23 @@ test("humanFolderAdmin authorization blocks service accounts and non-admins acro
     assert.equal(githubCalls, 0);
   }
 });
+
+test("set and removal resync the workflow only with committed declarations", async () => {
+  let names = ["OLD"];
+  const calls: string[][] = [];
+  const deps: SecretServiceDeps = {
+    authorize: async () => ({ folder: "app/prod", names, target: {}, repoId: "repo" }),
+    runner: {
+      provision: async context => { assert.deepEqual(context.names, names); calls.push(context.names); },
+      publicKey: async () => ({ key_id: "one", public_key: "key" }),
+      list: async () => [], put: async () => {}, remove: async () => {},
+    },
+    commit: async (_, next) => { names = next; },
+  };
+  const make = (method: string, extra: object) => new Request("https://web.test", {
+    method, headers: { "content-type": "application/json" }, body: JSON.stringify({ folder: "app/prod", ...extra }),
+  });
+  assert.equal((await handleSecretsPut(make("PUT", { name: "NEW", key_id: "one", encrypted_value: "sealed" }), deps)).status, 200);
+  assert.equal((await handleSecretsDelete(make("DELETE", { name: "OLD" }), deps)).status, 200);
+  assert.deepEqual(calls, [["OLD"], ["OLD", "NEW"], ["NEW"]]);
+});

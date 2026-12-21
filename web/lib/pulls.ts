@@ -302,6 +302,13 @@ const checkSchema = z.strictObject({
   }),
 });
 
+export const checkEvidenceSchema = checkSchema.shape.inputs.refine((inputs) => {
+  const frontiers = Object.values(inputs.images);
+  return frontiers.length > 0 && frontiers.length <= MAX_CHECK_FRONTIERS &&
+    frontiers.reduce((sum, paths) => sum + paths.length, 0) <= MAX_CHECK_TOTAL_PATHS &&
+    Buffer.byteLength(JSON.stringify(inputs)) <= MAX_CHECK_MANIFEST_BYTES;
+});
+
 // The producer attests to the entire checkout, including inputs beyond the PR.
 // It cannot supply an actor. Dispatch always resolves the stored opener anew.
 export async function recordCheck(
@@ -314,14 +321,7 @@ export async function recordCheck(
   const parsed = checkSchema.safeParse(input);
   if (!parsed.success) return invalid();
   const run = parsed.data;
-  const frontiers = Object.values(run.inputs.images);
-  if (
-    (run.state === "completed") !== Boolean(run.conclusion) ||
-    !frontiers.length ||
-    frontiers.length > MAX_CHECK_FRONTIERS ||
-    frontiers.reduce((sum, paths) => sum + paths.length, 0) > MAX_CHECK_TOTAL_PATHS ||
-    Buffer.byteLength(JSON.stringify(run.inputs)) > MAX_CHECK_MANIFEST_BYTES
-  )
+  if ((run.state === "completed") !== Boolean(run.conclusion) || !checkEvidenceSchema.safeParse(run.inputs).success)
     return invalid();
   const p = (await store.candidates()).find((row) => row.number === number) ?? missing();
   const compare = await asOpener(p);
