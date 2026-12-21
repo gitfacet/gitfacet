@@ -84,13 +84,19 @@ impl NativePeriodRule {
         })
     }
 
-    /// Returns whether a fresh child below `prefix` can be visible.
+    /// Returns whether a fresh child below directory `prefix` (i.e. `"{prefix}/<fresh>"`) can be
+    /// visible, without allocating or probing a reserved filename.
     fn dir_allows_fresh_child(&self, prefix: &str) -> bool {
-        let prefix_slash = format!("{prefix}/");
         let Some(inc_len) = self
             .include_dirs
             .iter()
-            .filter(|dir| dir.is_empty() || prefix_slash.starts_with(dir.as_str()))
+            .filter(|dir| {
+                dir.is_empty()
+                    || (dir.len() <= prefix.len() && prefix.starts_with(dir.as_str()))
+                    || (dir.len() == prefix.len() + 1
+                        && dir.as_bytes()[prefix.len()] == b'/'
+                        && dir.starts_with(prefix))
+            })
             .map(String::len)
             .max()
         else {
@@ -104,6 +110,34 @@ impl NativePeriodRule {
                 && n + 1 >= inc_len
                 && (ex == prefix
                     || (n < prefix.len() && prefix.starts_with(ex) && prefix.as_bytes()[n] == b'/'))
+        })
+    }
+
+    /// Returns whether a fresh continuation of an `include_dirs` entry `dir` (`"{dir}<fresh>"`)
+    /// can be visible. Entries ending with `'/'` require a child under that directory; raw
+    /// prefixes without a trailing `'/'` continue within the same path segment, so an exclusion
+    /// matching `dir` itself only blocks paths with `'/'` at `dir.len()`.
+    fn include_dir_allows_fresh_path(&self, dir: &str) -> bool {
+        if let Some(trimmed) = dir.strip_suffix('/') {
+            return self.dir_allows_fresh_child(trimmed);
+        }
+        let Some(inc_len) = self
+            .include_dirs
+            .iter()
+            .filter(|candidate| dir.starts_with(candidate.as_str()))
+            .map(String::len)
+            .max()
+        else {
+            return false;
+        };
+        !self.exclude_paths.iter().any(|excluded| {
+            let ex = excluded.trim_end_matches('/');
+            let n = ex.len();
+            !ex.is_empty()
+                && n + 1 >= inc_len
+                && n < dir.len()
+                && dir.starts_with(ex)
+                && dir.as_bytes()[n] == b'/'
         })
     }
 
@@ -122,7 +156,7 @@ impl NativePeriodRule {
             || self
                 .include_dirs
                 .iter()
-                .any(|dir| below(dir) && self.dir_allows_fresh_child(dir.trim_end_matches('/')))
+                .any(|dir| below(dir) && self.include_dir_allows_fresh_path(dir))
             || self
                 .include_files
                 .iter()
@@ -968,11 +1002,11 @@ mod tests {
 
     #[test]
     fn descendant_visibility_matches_exhaustive_path_probes() {
-        let dirs = ["", "a/", "a/b/c/", "foobar/", "é/"];
+        let dirs = ["", "a/", "a/f", "a/b/c/", "foobar/", "é/"];
         let files = ["a/b/exact", "foo/file", "a/b/_"];
-        let excludes = ["a/", "a/b", "a/b/c/", "a/b/exact", "a/b/_/"];
+        let excludes = ["a/", "a/f", "a/b", "a/b/c/", "a/b/exact", "a/b/_/"];
         let prefixes = [
-            "", "a", "a/b", "a/b/c", "a/b/c/d", "a/bb", "foo", "foobar", "é", "other",
+            "", "a", "a/f", "a/b", "a/b/c", "a/b/c/d", "a/bb", "foo", "foobar", "é", "other",
         ];
         // Enumerate all subsets, including ties, exact file overrides and a literal "_" file.
         for mask in 0..1usize << (dirs.len() + files.len() + excludes.len()) {
@@ -1094,6 +1128,20 @@ mod tests {
         };
         assert!(file_override.matches_path("docs/item"));
         assert!(file_override.may_have_visible_descendants("docs"));
+
+        // Raw (non-trailing-slash) include prefixes match fresh continuations in the same segment
+        // even when an exclusion shares the exact prefix name.
+        let raw_prefix = NativePeriodRule {
+            start_main: None,
+            include_dirs: vec!["a/f".into()],
+            include_files: vec![],
+            exclude_paths: vec!["a/f".into()],
+            history_no_splice: false,
+        };
+        assert!(raw_prefix.matches_path("a/fresh"));
+        assert!(!raw_prefix.matches_path("a/f/child"));
+        assert!(raw_prefix.may_have_visible_descendants("a"));
+        assert!(!raw_prefix.may_have_visible_descendants("a/f"));
     }
 
     #[test]
