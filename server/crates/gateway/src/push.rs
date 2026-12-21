@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use acl::push_policy::{
     check_branch_push, check_push, classify_upstream_failure, needs_text, render_refusals, Change,
     Code, Entry, PushCommit, PushContext, Refusal, UpstreamFailure, MAX_RIGHTS_FILE_BYTES,
-    MODE_GITLINK, REWRITTEN_HISTORY_HINT,
+    MODE_GITLINK,
 };
 use anyhow::{bail, Context, Result};
 use axum::body::Body;
@@ -74,7 +74,7 @@ fn outcome_unknown(branch: &str) -> String {
     )
 }
 /// Warning sent with an accepted push whose view of the written commit is not the client's commit.
-const VIEW_DIFFERS: &str = "git-acl: warning: push accepted, but your view of the written commit differs from the commit you pushed (for example after a permissions change): run gfct sync (or git pull --rebase) before your next push";
+const VIEW_DIFFERS: &str = "git-acl: warning: push accepted, but your view of the written commit differs from the commit you pushed (for example after a permissions change): run git pull --rebase before your next push";
 /// Total time spent reading the upstream tip back after a write attempt (#83).
 const READ_BACK_BUDGET: Duration = Duration::from_secs(10);
 const READ_BACK_FIRST_DELAY: Duration = Duration::from_millis(250);
@@ -667,12 +667,6 @@ where
         };
         let main = views.iter().find(|view| view.branch == default);
         let current = views.iter().find(|view| view.branch == target_branch);
-        let facets_path = app
-            .gw
-            .facets
-            .facets_repo_path(&s.cache_key())
-            .await
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         let head = if creating {
             ZERO_ID.to_string()
         } else {
@@ -680,32 +674,16 @@ where
                 return refuse(Code::Unauthorized);
             };
             if cmd.old != view.tip {
-                let old_is_ancestor = if cmd.old == ZERO_ID {
-                    true
-                } else {
-                    match (Oid::from_hex(&cmd.old).ok(), Oid::from_hex(&view.tip).ok()) {
-                        (Some(old), Some(current_tip)) => {
-                            let facets_path = facets_path.clone();
-                            tokio::task::spawn_blocking(move || {
-                                gitfacet_engine::read::is_ancestor(&facets_path, old, current_tip)
-                            })
-                            .await
-                            .unwrap_or(false)
-                        }
-                        _ => false,
-                    }
-                };
-                if old_is_ancestor {
-                    return refuse(Code::FastForward);
-                }
-                return Ok(Verdict::Refused(vec![Refusal::with(
-                    &branch_ref,
-                    Code::FastForward,
-                    REWRITTEN_HISTORY_HINT,
-                )]));
+                return refuse(Code::FastForward);
             }
             view.head.clone()
         };
+        let facets_path = app
+            .gw
+            .facets
+            .facets_repo_path(&s.cache_key())
+            .await
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         // Never install this alternate in the incoming pack repository (SEC-03).
         let replay = Work::new(&app.gw.cfg.state_dir, upstream_secret(s)).await?;
         replay.borrow_objects_from_path(&facets_path.join("objects"))?;

@@ -83,37 +83,6 @@ fn caller(value: &Value) -> Result<AuthenticatedIdentity, &'static str> {
     })
 }
 
-fn branches_caller(value: &Value) -> Result<AuthenticatedIdentity, &'static str> {
-    let c = value.get("caller").ok_or("invalid_caller")?;
-    let external_subject = c
-        .get("external_subject")
-        .and_then(Value::as_str)
-        .filter(|s| gitacl_core::is_external_subject(s))
-        .ok_or("invalid_caller")?;
-    let issuer = c
-        .get("issuer")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .ok_or("invalid_caller")?;
-    let email = c
-        .get("email")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_lowercase)
-        .ok_or("invalid_caller")?;
-    let person =
-        gitacl_core::person_id_from_email_local(email.split('@').next().unwrap_or("member"));
-    Ok(AuthenticatedIdentity {
-        person,
-        external_subject: external_subject.to_string(),
-        issuer: Some(issuer),
-        email: Some(email),
-        machine: external_subject.starts_with("mch_"),
-        secret_id: None,
-    })
-}
-
 fn request_fields(value: &Value) -> Result<(&str, &str, AuthenticatedIdentity), &'static str> {
     let repo_path = value
         .get("repo_path")
@@ -203,7 +172,7 @@ where
             .get("repo_path")
             .and_then(Value::as_str)
             .ok_or_else(|| bad_request("invalid_repo_path"))?;
-        let identity = branches_caller(value).map_err(bad_request)?;
+        let identity = caller(value).map_err(bad_request)?;
         let repo = RepoPath::parse(repo_path).ok_or_else(|| bad_request("invalid_repo_path"))?;
         let target = RequestTarget {
             host: "internal",

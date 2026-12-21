@@ -21,17 +21,6 @@ fn object_id(oid: Oid) -> gix::ObjectId {
     gix::ObjectId::from_bytes_or_panic(oid.as_bytes())
 }
 
-/// Return whether `ancestor` is reachable from `descendant` in the facet repository.
-///
-/// This deliberately reads only the caller's materialized facet DAG. A missing object,
-/// malformed history, or an unavailable repository is treated as an absent ancestry proof.
-pub fn is_ancestor(path: &Path, ancestor: Oid, descendant: Oid) -> bool {
-    let Ok(repo) = gix::open(path) else {
-        return false;
-    };
-    crate::project::is_ancestor(&repo, ancestor, descendant)
-}
-
 /// A shared upstream root can disappear from both projections. Only a common
 /// projected vertex proves that the caller can still anchor this branch to main.
 pub fn share_visible_ancestor(path: &Path, left: Oid, right: Oid) -> Result<bool, EngineError> {

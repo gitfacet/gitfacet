@@ -445,14 +445,6 @@ fn caller(name: &str) -> Value {
     json!({ "sub": format!("user_{name}"), "emails": [format!("{name}@example.test")] })
 }
 
-fn branches_caller(name: &str) -> Value {
-    json!({
-        "issuer": "https://issuer.example.test",
-        "external_subject": format!("user_{name}"),
-        "email": format!("{name}@example.test")
-    })
-}
-
 fn has_entry(tree: &Value, path: &str) -> bool {
     tree["entries"]
         .as_array()
@@ -610,7 +602,7 @@ async fn facet_branches_endpoint_returns_scoped_statuses_and_enforces_hmac() {
     let path = "/internal/facet/branches";
     let body = json!({
         "repo_path": "org/repo",
-        "caller": branches_caller("alice")
+        "caller": caller("alice")
     })
     .to_string();
     let now = now_secs();
@@ -646,7 +638,7 @@ async fn facet_branches_endpoint_returns_scoped_statuses_and_enforces_hmac() {
     let (status, alice) = post_signed(
         fixture.address,
         path,
-        json!({ "repo_path": "org/repo", "caller": branches_caller("alice") }),
+        json!({ "repo_path": "org/repo", "caller": caller("alice") }),
         "branches-alice-01",
     )
     .await;
@@ -674,7 +666,7 @@ async fn facet_branches_endpoint_returns_scoped_statuses_and_enforces_hmac() {
     let (status, bob) = post_signed(
         fixture.address,
         path,
-        json!({ "repo_path": "org/repo", "caller": branches_caller("bob") }),
+        json!({ "repo_path": "org/repo", "caller": caller("bob") }),
         "branches-bob-0001",
     )
     .await;
@@ -691,7 +683,7 @@ async fn facet_branches_endpoint_returns_scoped_statuses_and_enforces_hmac() {
     let (status, eve) = post_signed(
         fixture.address,
         path,
-        json!({ "repo_path": "org/repo", "caller": branches_caller("eve") }),
+        json!({ "repo_path": "org/repo", "caller": caller("eve") }),
         "branches-eve-001",
     )
     .await;
@@ -702,7 +694,7 @@ async fn facet_branches_endpoint_returns_scoped_statuses_and_enforces_hmac() {
     let (status, unlisted) = post_signed(
         fixture.address,
         path,
-        json!({ "repo_path": "org/repo", "caller": branches_caller("mallory") }),
+        json!({ "repo_path": "org/repo", "caller": caller("mallory") }),
         "branches-unlisted-1",
     )
     .await;
@@ -714,7 +706,7 @@ async fn facet_branches_endpoint_returns_scoped_statuses_and_enforces_hmac() {
     let (status, empty_repo) = post_signed(
         empty.address,
         path,
-        json!({ "repo_path": "org/repo", "caller": branches_caller("alice") }),
+        json!({ "repo_path": "org/repo", "caller": caller("alice") }),
         "branches-empty-01",
     )
     .await;
