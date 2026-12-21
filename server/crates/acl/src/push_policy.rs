@@ -611,7 +611,10 @@ pub fn check_branch_push(
             .map(String::as_str)
             .filter(|path| !visible_base.contains(path)),
     );
-    if changes().any(|change| touches_hidden(&hidden, &change.path)) {
+    if changes().any(|change| {
+        touches_hidden(&hidden, &change.path)
+            || (is_github_workflow_path(&change.path) && !ctx.base.is_admin(ctx.user))
+    }) {
         return vec![Refusal::new(branch_ref, Code::Unauthorized)];
     }
     check_push_mode(ctx, commits, false)
@@ -3087,6 +3090,38 @@ mod tests {
             ])]
         )
         .is_empty());
+
+        // On side branches, non-admins receive the exact same ref-level refusal whether a workflow
+        // path is hidden or absent, preventing an existence oracle.
+        let hidden_ctx = PushContext {
+            user: "bob",
+            base: &f.acl,
+            base_rights: &f.rights,
+            upstream_paths: &f.paths,
+            max_file_bytes: 1024,
+        };
+        let visible_without_workflow: BTreeSet<&str> = f
+            .paths
+            .iter()
+            .map(String::as_str)
+            .filter(|p| !p.starts_with(".github/workflows/"))
+            .collect();
+        let hidden_res = check_branch_push(
+            &hidden_ctx,
+            &[commit(vec![add_text(".github/workflows/ci.yml", "wf")])],
+            "refs/heads/topic",
+            &f.paths,
+            &visible_without_workflow,
+        );
+        let missing_res = check_branch_push(
+            &hidden_ctx,
+            &[commit(vec![add_text(".github/workflows/new.yml", "wf")])],
+            "refs/heads/topic",
+            &f.paths,
+            &visible_without_workflow,
+        );
+        assert_eq!(hidden_res, vec![Refusal::new("refs/heads/topic", Unauthorized)]);
+        assert_eq!(missing_res, hidden_res);
     }
 
     #[test]
