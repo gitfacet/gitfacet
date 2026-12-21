@@ -365,6 +365,13 @@ pub(crate) fn fold(s: &str) -> String {
     s.nfc().flat_map(char::to_lowercase).nfc().collect()
 }
 
+/// GitHub workflow files are repository-governed regardless of the GitHub App permission set.
+/// The folder entry itself is included so a file cannot shadow the governed directory.
+pub(crate) fn is_github_workflow_path(path: &str) -> bool {
+    let path = fold(path);
+    path == ".github/workflows" || path.starts_with(".github/workflows/")
+}
+
 /// The path and each of its parent folders: `a`, `a/b`, `a/b/c`.
 pub(crate) fn prefixes(path: &str) -> impl Iterator<Item = &str> {
     path.match_indices('/')
@@ -660,6 +667,10 @@ fn check_push_mode(
             .get(&fold(p))
             .is_some_and(|s| s.iter().any(|u| *u != p))
     };
+    let file_tree_collision = |p: &str| {
+        prefixes(p).any(|q| q != p && base_files.contains(q))
+            || base_files.iter().any(|q| q.starts_with(&format!("{p}/")))
+    };
 
     // Pushed paths present after their commit: mutually ambiguous names.
     let mut pushed_prefixes: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
@@ -674,7 +685,7 @@ fn check_push_mode(
     // Sequential per-commit validation starting from base commit H.
     const UNSUPPORTED: &str = "unsupported folder name";
     let mut current_acl = base_acl.clone();
-    let mut current_files = base_files;
+    let mut current_files = base_files.clone();
     let mut current_rights: BTreeMap<String, RightsText> = ctx
         .base_rights
         .iter()
@@ -708,7 +719,9 @@ fn check_push_mode(
                         .or_else(|| workflow_variant_dir(p))
                 })
                 .flatten();
-            let allowed = if let Some(dir) = workflow_dir_for_auth.as_deref() {
+            let allowed = if is_github_workflow_path(p) {
+                current_acl.is_admin(user)
+            } else if let Some(dir) = workflow_dir_for_auth.as_deref() {
                 current_acl.dir_role(user, dir) == Some(Role::Admin)
             } else if p.starts_with(".org/") {
                 current_acl.is_admin(user)
@@ -721,6 +734,7 @@ fn check_push_mode(
             };
             let wf_variant = workflow_authority && is_workflow_variant(p);
             let collides = touches_hidden_now(p)
+                || file_tree_collision(p)
                 || prefixes(p)
                     .filter(|q| {
                         !(variant && *q == p) && !(wf_variant && (*q == p || *q == parent_dir(p)))
@@ -2942,6 +2956,119 @@ mod tests {
             check(&f, "bob", vec![commit(vec![hidden_big])]),
             one("rh/direction/demo.mp4", Unauthorized)
         );
+    }
+
+    #[test]
+    fn github_workflows_require_repository_admin_for_all_changes() {
+        let mut rights = rights();
+        rights.insert(
+            ".github/.permissions".into(),
+            "version: 2\ngrants:\n  bob: write\n  alice: admin\n".into(),
+        );
+        let acl = Acl::from_files(rights.iter().map(|(p, t)| (p.as_str(), t.as_str()))).unwrap();
+        let mut paths: Vec<String> = rights.keys().cloned().collect();
+        paths.extend([".github/README.md", ".github/workflows/ci.yml"].map(String::from));
+        let f = Fx { rights, acl, paths };
+
+        for change in [
+            add_text(".github/workflows/ci.yml", "workflow"),
+            modify(".github/workflows/ci.yml"),
+            del(".github/workflows/ci.yml", "old"),
+        ] {
+            assert_eq!(
+                check(&f, "bob", vec![commit(vec![change])]),
+                one(".github/workflows/ci.yml", Unauthorized)
+            );
+        }
+        // Both sides of a rename are checked, whether it enters or leaves the governed tree.
+        assert_eq!(
+            check(
+                &f,
+                "bob",
+                vec![commit(vec![
+                    del(".github/README.md", "old"),
+                    add_text(".github/workflows/ci.yml", "workflow"),
+                ])]
+            ),
+            one(".github/workflows/ci.yml", Unauthorized)
+        );
+        assert_eq!(
+            check(
+                &f,
+                "bob",
+                vec![commit(vec![
+                    del(".github/workflows/ci.yml", "old"),
+                    add_text(".github/README.md", "readme"),
+                ])]
+            ),
+            one(".github/workflows/ci.yml", Unauthorized)
+        );
+
+        // A folder administrator is still not a repository super-admin.
+        assert_eq!(
+            check(
+                &f,
+                "alice",
+                vec![commit(vec![add_text(
+                    ".github/workflows/ci.yml",
+                    "workflow",
+                )])]
+            ),
+            one(".github/workflows/ci.yml", Unauthorized)
+        );
+        for path in [
+            ".GITHUB/Workflows/ci.yml",
+            ".github/workflows",
+            ".github/workflows/ci.yml",
+        ] {
+            assert_eq!(
+                check(&f, "bob", vec![commit(vec![add_text(path, "workflow")])]),
+                one(path, Unauthorized)
+            );
+        }
+
+        // Repository admins pass this authorization gate, while ordinary format checks remain.
+        assert!(check(
+            &f,
+            "antoine",
+            vec![commit(vec![add_text(
+                ".github/workflows/ci.yml",
+                "workflow",
+            )])]
+        )
+        .is_empty());
+        let mut symlink = add_text(".github/workflows/ci.yml", "workflow");
+        symlink.new.as_mut().unwrap().mode = MODE_SYMLINK;
+        assert_eq!(
+            check(&f, "antoine", vec![commit(vec![symlink])]),
+            one(".github/workflows/ci.yml", Format)
+        );
+        let mut shadowed = f.paths.clone();
+        shadowed.push(".github/workflows".into());
+        let shadowed = Fx {
+            rights: f.rights.clone(),
+            acl: f.acl.clone(),
+            paths: shadowed,
+        };
+        assert_eq!(
+            check(
+                &shadowed,
+                "antoine",
+                vec![commit(vec![add_text(
+                    ".github/workflows/new.yml",
+                    "workflow",
+                )])]
+            ),
+            one(".github/workflows/new.yml", Unauthorized)
+        );
+
+        // A neighboring path retains its ordinary folder ACL.
+        assert!(check(
+            &f,
+            "bob",
+            vec![commit(vec![add_text(".github/README.md", "readme",)])]
+        )
+        .is_empty());
     }
 
     #[test]

@@ -940,7 +940,13 @@ CREATE INDEX IF NOT EXISTS github_webhook_deliveries_received_idx
 
 A GitHub App has only one webhook address. Preproduction therefore uses a second application, `GitFacet Staging`, with `https://staging.gitfacet.com/…`.
 
-Known limit: without the `Workflows` permission, GitHub refuses a push that modifies `.github/workflows/`. This refusal is classified `Rejected` (§2.8).
+The Rust gateway explicitly governs `.github/workflows` and every descendant. Creating, modifying,
+deleting, or renaming one of these paths requires a repository super-admin, and unauthorized
+callers receive the same generic refusal regardless of whether the path exists, is hidden, or is
+new. This policy remains enforced even if the GitHub App has no `Workflows` permission. Blocking
+`.github/workflows/**` alone does **not** close RIS-35 when a non-admin writer can modify a script,
+configuration, or manifest executed by an existing workflow. That residual risk is mitigated
+separately through opt-in path-based merge protections and isolated runners under ADR-026.
 
 #### 4.3.2 Routes
 
