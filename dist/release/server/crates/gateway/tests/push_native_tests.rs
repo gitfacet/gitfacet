@@ -558,6 +558,18 @@ fn basic_auth(user: &str, password: &str) -> String {
     format!("Basic {encoded}")
 }
 
+fn assert_exact_fast_forward_line(text: &str, branch: &str) {
+    let expected = format!(
+        "git-acl: denied: refs/heads/{branch}: fast-forward: run gfct sync and push again (shallow clone: git pull --rebase)"
+    );
+    assert!(
+        text.lines()
+            .map(|line| { line.strip_prefix("remote: ").unwrap_or(line).trim_end() })
+            .any(|line| line == expected),
+        "expected exact fast-forward refusal for {branch}, got: {text}"
+    );
+}
+
 fn upload_want_body(oid: &str) -> Vec<u8> {
     let mut body = Vec::new();
     pktline::push_data(&mut body, format!("want {oid} no-progress\n").as_bytes());
@@ -832,11 +844,18 @@ async fn native_push_ff_invisible_advance_hidden_subtree_and_revocation_fence() 
         &[("public/readme.txt", Some("stale overwrite\n"))],
         "stale push",
     );
-    let stale_out = git_cmd(&alice_stale, &["push", "origin", "HEAD:refs/heads/main"]);
+    // Force only bypasses Git's client-side stale-advertisement preflight so this test reaches
+    // the gateway's fixed Code::FastForward refusal.
+    let stale_out = git_cmd(
+        &alice_stale,
+        &["push", "--force", "origin", "HEAD:refs/heads/main"],
+    );
+    let stale_text = String::from_utf8_lossy(&stale_out.stderr);
     assert!(
         !stale_out.status.success(),
         "stale cmd.old push must be rejected"
     );
+    assert_exact_fast_forward_line(&stale_text, "main");
 
     // 3. Invisible advance directly on upstream touching only secret/flag.txt: alice pushes
     // without pulling, and upstream keeps the invisible commit's change.
@@ -990,6 +1009,30 @@ async fn native_push_ff_invisible_advance_hidden_subtree_and_revocation_fence() 
         "alice must regain main immediately after re-grant"
     );
     assert!(!regranted_body.contains("refs/heads/dev"));
+
+    // A rewritten push from the pre-revocation checkout receives the same opaque refusal after
+    // access is restored. The caller must sync before attempting another push.
+    git(
+        &alice_stale,
+        &[
+            "-c",
+            "user.name=Test User",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--amend",
+            "-q",
+            "-m",
+            "post-revocation rewrite",
+        ],
+    );
+    let post_revocation = git_cmd(
+        &alice_stale,
+        &["push", "--force", "origin", "HEAD:refs/heads/main"],
+    );
+    let post_revocation_text = String::from_utf8_lossy(&post_revocation.stderr);
+    assert!(!post_revocation.status.success());
+    assert_exact_fast_forward_line(&post_revocation_text, "main");
 
     // Revoke alice again on main so alice has no remaining access.
     commit_files(
@@ -2386,7 +2429,8 @@ mod branch_writes {
 
     const ZERO: &str = "0000000000000000000000000000000000000000";
     const CREATE: &str = "branch: cannot create branch from the supplied source";
-    const FF: &str = "fast-forward: run git pull --rebase and push again";
+    const FF: &str =
+        "fast-forward: run gfct sync and push again (shallow clone: git pull --rebase)";
 
     struct Fixture {
         root: TempDir,
@@ -3018,6 +3062,7 @@ mod branch_writes {
             &["push", "--force-with-lease", "origin", "HEAD:topic"],
             FF,
         );
+        assert_exact_fast_forward_line(&text, "topic");
         assert!(!text.contains(&mixed) && !text.contains("secret/"));
         assert_eq!(f.upstream("topic"), mixed);
         assert_eq!(f.upstream("main"), f.main);

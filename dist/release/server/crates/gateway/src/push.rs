@@ -74,7 +74,7 @@ fn outcome_unknown(branch: &str) -> String {
     )
 }
 /// Warning sent with an accepted push whose view of the written commit is not the client's commit.
-const VIEW_DIFFERS: &str = "git-acl: warning: push accepted, but your view of the written commit differs from the commit you pushed (for example after a permissions change): run git pull --rebase before your next push";
+const VIEW_DIFFERS: &str = "git-acl: warning: push accepted, but your view of the written commit differs from the commit you pushed (for example after a permissions change): run gfct sync before your next push";
 /// Total time spent reading the upstream tip back after a write attempt (#83).
 const READ_BACK_BUDGET: Duration = Duration::from_secs(10);
 const READ_BACK_FIRST_DELAY: Duration = Duration::from_millis(250);
@@ -4914,6 +4914,14 @@ Done\n";
         assert_eq!(resp.status(), StatusCode::OK);
         let accepted = o.reply(&[VIEW_DIFFERS.to_string()], Ok(()));
         assert_eq!(accepted.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn view_differs_warning_directs_callers_to_sync() {
+        assert_eq!(
+            VIEW_DIFFERS,
+            "git-acl: warning: push accepted, but your view of the written commit differs from the commit you pushed (for example after a permissions change): run gfct sync before your next push"
+        );
     }
 
     #[test]

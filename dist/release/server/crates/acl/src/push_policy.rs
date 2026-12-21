@@ -78,7 +78,7 @@ impl Code {
     pub fn explanation(self) -> &'static str {
         match self {
             Code::Branch => "only a single valid refs/heads/<branch> command is accepted",
-            Code::FastForward => "run git pull --rebase and push again",
+            Code::FastForward => "run gfct sync and push again (shallow clone: git pull --rebase)",
             Code::Merge => "redo your work with git pull --rebase",
             Code::Unauthorized => "write not allowed on this path",
             Code::Format => "",
@@ -117,7 +117,8 @@ impl std::fmt::Display for Code {
 }
 
 /// Explanation for code `upstream` when `main` moved during the push.
-pub const MAIN_MOVED: &str = "main changed during the push: run git pull --rebase and push again";
+pub const MAIN_MOVED: &str =
+    "main changed during the push: run gfct sync and push again (shallow clone: git pull --rebase)";
 
 /// Cause of an upstream write failure (#23). The code sent to the client remains `upstream`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3047,6 +3048,18 @@ mod tests {
     #[test]
     fn upstream_failure_texts() {
         use UpstreamFailure::*;
+        assert_eq!(
+            Code::FastForward.explanation(),
+            "run gfct sync and push again (shallow clone: git pull --rebase)"
+        );
+        assert_eq!(
+            Code::Merge.explanation(),
+            "redo your work with git pull --rebase"
+        );
+        assert_eq!(
+            MAIN_MOVED,
+            "main changed during the push: run gfct sync and push again (shallow clone: git pull --rebase)"
+        );
         assert_eq!(Conflict.explanation(), MAIN_MOVED);
         assert_eq!(Denied.explanation(), UPSTREAM_DENIED);
         assert_eq!(Rejected.explanation(), UPSTREAM_REJECTED);
