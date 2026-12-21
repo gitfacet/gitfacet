@@ -14,7 +14,10 @@ import { workspaceAccess } from "@/lib/server/workspace";
 export const dynamic = "force-dynamic";
 
 /** /<workspace>/settings: the workspace's name and URL. */
-export default async function GeneralSettingsPage({ params }: { params: Promise<{ workspace: string }> }) {
+export default async function GeneralSettingsPage({ params, searchParams }: {
+  params: Promise<{ workspace: string }>;
+  searchParams: Promise<{ ci_error?: string }>;
+}) {
   const { workspace: slug } = await params;
   const access = await workspaceAccess(slug);
   if (access.kind !== "active") notFound();
@@ -24,6 +27,8 @@ export default async function GeneralSettingsPage({ params }: { params: Promise<
   const ci = admin ? ciRunnerConfig() : null;
   const runner = admin ? await readCiInstallation(workspace.orgId) : null;
   const ciSlug = process.env.GITHUB_CI_APP_SLUG;
+  const ciOAuth = ci?.mode === "github" && Boolean(ciSlug && process.env.GITHUB_CI_APP_CLIENT_ID &&
+    process.env.GITHUB_CI_APP_CLIENT_SECRET && process.env.GITHUB_STATE_SECRET);
   const host = process.env.APP_URL ? new URL(process.env.APP_URL).host : ((await headers()).get("host") ?? "");
   const installations = admin ? (await store.listInstallations(workspace.id)).filter((installation) => installation.status !== "deleted") : [];
   const backups = admin ? (await query<{
@@ -85,6 +90,7 @@ export default async function GeneralSettingsPage({ params }: { params: Promise<
           </CardHeader>
           <CardContent>
             <CiRunnerForm initial={runner ?? null} disabled={ci.mode === "disabled"} fallback={Boolean(ci.org && ci.installationId)}
+              oauth={ciOAuth} connectionFailed={(await searchParams).ci_error === "connection_failed"}
               installUrl={ciSlug ? `${githubWebUrl()}/apps/${encodeURIComponent(ciSlug)}/installations/new` : undefined} />
           </CardContent>
         </Card>

@@ -13,29 +13,48 @@ and your agreement before enabling a workload. Ownership alone does not guarante
 1. Register a separate GitHub App for CI. Grant repository **Administration**, **Actions**,
    **Contents**, **Secrets**, **Variables** and **Workflows** read/write and **Metadata** read.
    Keep the storage App separate. Set `GITHUB_CI_MODE=github`, `GITHUB_CI_APP_ID` and
-   `GITHUB_CI_APP_PRIVATE_KEY` in the web service’s secret manager. Set `GITHUB_CI_APP_SLUG`
-   to display the installation link. Configure the normal public application and gateway URLs.
+   `GITHUB_CI_APP_PRIVATE_KEY` in the web service’s secret manager. Configure the public
+   application and gateway URLs. Apply migration `0014_ci_runner_installation_owner` before
+   enabling connections. Each CI installation can belong to one workspace. Resolve duplicate
+   assignments before migration if the server already has runner settings.
 2. Keep `GITHUB_CI_ORG` and `GITHUB_CI_INSTALLATION_ID` unset for multi-tenant deployments.
    A single-tenant operator may explicitly set both as a fallback. Workspace settings take
    precedence as a pair. With neither pair, CI requests return `ci_runner_not_configured`.
 3. The OIDC audience defaults to `gitfacet-ci`. Set `GITHUB_CI_OIDC_AUDIENCE` to override it.
-   The legacy `GITFACET_CI_OIDC_AUDIENCE` applies only when the preferred variable is absent.
+   Blank values are ignored. The legacy `GITFACET_CI_OIDC_AUDIENCE` applies when the preferred
+   variable is absent or blank.
    Route all Git requests for a CI token to the same gateway process during its 15-minute
    lifetime. Replay protection uses process-local state.
+
+## Enable OAuth for dedicated runner organizations
+
+Grant the CI App organization **Members** read access. Set its callback URL to
+`https://<your-app-host>/api/github/ci/callback` and enable **Request user authorization
+(OAuth) during installation**. Set `GITHUB_CI_APP_SLUG`, `GITHUB_CI_APP_CLIENT_ID` and
+`GITHUB_CI_APP_CLIENT_SECRET` for this CI App. Configure `GITHUB_STATE_SECRET` with at least
+32 bytes. Keep the existing state secret if already configured. With only the slug configured,
+the install link supports manual entry for previously connected organizations.
 
 ## Connect a workspace
 
 1. Create a dedicated organization you control with `main` as its default branch. Enable Actions
    and GitHub-hosted Linux runners for private repositories. Limit access to trusted administrators.
    They can modify workflows and see logs. Avoid organization-wide secrets in this organization.
-2. In **Workspace Settings → CI runners**, install the CI App for **All repositories** in that
-   dedicated organization so it can create and access new repositories. Open GitHub’s installed
-   App configuration and copy the numeric ID at the end of `/settings/installations/<id>`.
-3. As a GitFacet workspace admin, enter the organization login and installation ID, then select
-   **Save runner**. The server verifies the active installation against GitHub with the CI App.
-   Confirm the saved organization and ID. **Clear runner** disables new jobs unless an explicit
-   server fallback exists. Changing organizations does not migrate or delete existing secrets.
-   Revoke old installations and remove old runner repositories when no longer needed.
+2. As a workspace admin, open **Workspace Settings → CI runners**. For a dedicated organization,
+   select **Connect GitHub runner organization**. Sign in as a GitHub organization owner and
+   install the CI App for **All repositories** so it can access new runner repositories.
+   Complete authorization in the same browser and workspace within ten minutes. GitFacet checks
+   the signed state, cookie, user installation list, active owner role and current CI App account
+   before saving. It revokes the temporary OAuth token and leaves source integrations unchanged.
+
+   **Manual entry** is available only for an organization that already has an active, verified
+   GitHub organization installation in this workspace. Install the CI App on that organization,
+   then enter its login and the CI App’s numeric installation ID from the end of
+   `/settings/installations/<id>`. Select **Save runner**. GitFacet checks local ownership before calling
+   GitHub and verifies the stable account ID as well as the login.
+3. Confirm the saved organization and installation ID. **Clear runner** disables new jobs unless
+   an explicit server fallback exists. Changing organizations does not migrate or delete existing
+   secrets. Revoke old installations and remove old runner repositories when no longer needed.
 4. Configure a service identity and grant it read access only to the workflow inputs. A secret
    folder must be closed, non-root, have a human admin and exclude `@all`. Deposit test values
    with `gfct secret set --dir app/prod --value-stdin NAME`. Only names are committed to

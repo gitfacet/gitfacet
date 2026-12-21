@@ -345,6 +345,11 @@ test("OIDC audience prefers the CI App setting and accepts the legacy fallback",
   await verifyCiOidcToken(jwt("preferred"), expected, oidc);
   await assert.rejects(verifyCiOidcToken(jwt("legacy"), expected, oidc));
   await verifyCiOidcToken(jwt("override"), { ...expected, audience: "override" }, oidc);
-  delete process.env.GITHUB_CI_OIDC_AUDIENCE;
-  await verifyCiOidcToken(jwt("legacy"), expected, oidc);
+  for (const blank of ["", "  "]) {
+    process.env.GITHUB_CI_OIDC_AUDIENCE = blank;
+    process.env.GITFACET_CI_OIDC_AUDIENCE = " legacy ";
+    await verifyCiOidcToken(jwt("legacy"), { ...expected, audience: " " }, oidc);
+    process.env.GITFACET_CI_OIDC_AUDIENCE = blank;
+    await verifyCiOidcToken(jwt("gitfacet-ci"), expected, oidc);
+  }
 });

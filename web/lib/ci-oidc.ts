@@ -28,7 +28,7 @@ export async function verifyCiOidcToken(token: string, expected: CiOidcExpected,
   const valid = verifySignature("sha256", Buffer.from(`${pieces[0]}.${pieces[1]}`), header.alg === "ES256" ? { key: publicKey, dsaEncoding: "ieee-p1363" } : publicKey, Buffer.from(pieces[2], "base64url"));
   if (!valid) throw new Error("invalid OIDC signature");
   const now = expected.now ?? Math.floor((opts.now?.() ?? Date.now()) / 1000);
-  const audience = expected.audience ?? process.env.GITHUB_CI_OIDC_AUDIENCE ?? process.env.GITFACET_CI_OIDC_AUDIENCE ?? "gitfacet-ci";
+  const audience = expected.audience?.trim() || process.env.GITHUB_CI_OIDC_AUDIENCE?.trim() || process.env.GITFACET_CI_OIDC_AUDIENCE?.trim() || "gitfacet-ci";
   if (claims.iss !== ISSUER || claims.aud !== audience || typeof claims.exp !== "number" || claims.exp <= now || (claims.nbf !== undefined && (typeof claims.nbf !== "number" || claims.nbf > now))) throw new Error("invalid OIDC claims");
   const repo = `${expected.runner_org}/${expected.runner_repo}`;
   if (typeof claims.repository !== "string" || claims.repository.toLowerCase() !== repo.toLowerCase() || claims.workflow_ref !== `${claims.repository}/.github/workflows/gitfacet-run.yml@refs/heads/main`) throw new Error("invalid OIDC repository or workflow");

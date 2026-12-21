@@ -251,3 +251,12 @@ test("workflow create, v1 upgrade, declaration changes, foreign trees and indexi
   await assert.rejects(client.provisionRunner(target), /tree verification/);
   assert.equal(writes.length, 3);
 });
+
+test("blank OIDC audience settings fall back to the trimmed legacy audience or default", () => {
+  for (const blank of ["", "  "]) {
+    const env = { GITHUB_CI_OIDC_AUDIENCE: blank, GITFACET_CI_OIDC_AUDIENCE: " legacy " };
+    assert.equal(parseCiRunnerConfig(env).audience, "legacy");
+    assert.equal(parseCiRunnerConfig({ ...env, GITFACET_CI_OIDC_AUDIENCE: blank }).audience, "gitfacet-ci");
+  }
+  assert.equal(parseCiRunnerConfig({ GITHUB_CI_OIDC_AUDIENCE: " current " }).audience, "current");
+});

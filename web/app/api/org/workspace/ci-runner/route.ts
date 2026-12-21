@@ -1,3 +1,4 @@
+import { ciRunnerBindings } from "@/lib/server/ci-runner-bindings";
 import { ciRunnerSettings, verifyCiInstallation } from "@/lib/ci-runner-settings";
 import { ciRunnerConfig, readCiInstallation } from "@/lib/server/ci-runners";
 import { query } from "@/lib/server/db";
@@ -9,18 +10,14 @@ export const dynamic = "force-dynamic";
 
 async function handle(req: Request) {
   try {
+    const config = ciRunnerConfig();
     const result = await ciRunnerSettings(req, {
       session: await currentSession(),
       appUrl: process.env.APP_URL,
       read: readCiInstallation,
-      verify: (value) => verifyCiInstallation(value, ciRunnerConfig(), { apiUrl: githubApiUrl(), webUrl: githubWebUrl(), fetch }),
-      async save(orgId, runner) {
-        const result = await query(
-          "UPDATE workspaces SET ci_runner_org=$2, ci_runner_installation_id=$3 WHERE org_id=$1",
-          [orgId, runner?.org ?? null, runner?.installationId ?? null],
-        );
-        return result.rowCount === 1;
-      },
+      ...ciRunnerBindings({ query }),
+      mock: config.mode === "mock",
+      verify: (value, accountId) => verifyCiInstallation(value, config, { apiUrl: githubApiUrl(), webUrl: githubWebUrl(), fetch }, accountId),
     });
     return jsonNoStore(result.body, result.status);
   } catch {

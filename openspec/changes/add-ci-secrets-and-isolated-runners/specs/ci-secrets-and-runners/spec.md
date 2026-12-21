@@ -234,6 +234,22 @@ Workspace Settings SHALL restrict runner access to organization admins, enforce 
 writes and verify the active CI App installation ID and organization login on GitHub.
 The workspace pair MUST take precedence over a complete, explicit single-tenant fallback.
 
+#### Scenario: manual connection requires prior ownership
+
+- **WHEN** a workspace admin enters an organization without an active GitHub organization installation in that workspace
+- **THEN** the request is refused before querying GitHub for the installation ID
+
+#### Scenario: dedicated runner organization
+
+- **WHEN** an admin connects a dedicated organization through the CI App
+- **THEN** GitFacet verifies signed state, session and cookie, user access to the exact installation,
+  active GitHub organization administration and the live CI App account before saving
+
+#### Scenario: installation already in use
+
+- **WHEN** another workspace already owns that installation
+- **THEN** both connection paths refuse the assignment and preserve the original owner
+
 #### Scenario: unconfigured workspace
 
 - **WHEN** neither a workspace pair nor an explicit fallback exists

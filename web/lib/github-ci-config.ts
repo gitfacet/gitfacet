@@ -37,7 +37,7 @@ export function parseCiRunnerConfig(env: Record<string, string | undefined> = pr
     privateKey: env["GITHUB_CI_APP_PRIVATE_KEY"] || undefined,
     org,
     installationId,
-    audience: env.GITHUB_CI_OIDC_AUDIENCE ?? env.GITFACET_CI_OIDC_AUDIENCE ?? "gitfacet-ci",
+    audience: env.GITHUB_CI_OIDC_AUDIENCE?.trim() || env.GITFACET_CI_OIDC_AUDIENCE?.trim() || "gitfacet-ci",
     mutationConcurrency: bounded(env, "GITHUB_CI_MUTATION_CONCURRENCY", 1, 1, 4),
     mutationMinIntervalMs: bounded(env, "GITHUB_CI_MUTATION_MIN_INTERVAL_MS", 1000, 0, 60000),
     maxRetries: bounded(env, "GITHUB_CI_MAX_RETRIES", 4, 0, 8),

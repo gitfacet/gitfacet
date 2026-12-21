@@ -50,7 +50,10 @@ provide the policy, write boundary and GitHub API integration on which a narrowe
    repositories contain no tenant, repository or folder names, no source code and only a pinned
    `.github/workflows/gitfacet-run.yml` bootstrapper. This works on GitHub Free and gives every
    folder its own `actions/cache` namespace. Workspace admins configure the organization and
-   installation ID in Workspace Settings. The CI App verifies the installation and account.
+   installation ID in Workspace Settings. Manual binding requires a matching active GitHub
+   organization already connected to the workspace. A dedicated organization uses a signed
+   OAuth callback and proof of GitHub organization administration. Both paths verify the
+   active CI App installation and stable account ID and enforce one workspace per installation.
    Only single-tenant operators may explicitly configure a fallback pair. Customer ownership
    keeps Actions billing and policy under the customer’s control and avoids pooling hosted minutes
    across third parties. See the [setup and live tests](../ci-byo-runners.md).

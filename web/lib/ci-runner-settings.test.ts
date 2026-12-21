@@ -33,7 +33,9 @@ test("workspace CI settings enforce active admin, same origin, strict inputs, ve
       method, headers: { "content-type": "application/json", origin }, body: JSON.stringify(value),
     }), {
       session: { userId: "user", orgId: "org", orgRole: role }, appUrl,
-      async verify(value) { verified++; return value.org === "acme"; },
+      mock: false,
+      async ownedAccountId(orgId, login) { return orgId === "org" && login === "acme" ? 42 : null; },
+      async verify(value, accountId) { verified++; return value.org === "acme" && accountId === 42; },
       async read(orgId) { reads++; assert.equal(orgId, "org"); return stored; },
       async save(orgId, value) { assert.equal(orgId, "org"); stored = value; return true; },
     });
@@ -49,6 +51,7 @@ test("workspace CI settings enforce active admin, same origin, strict inputs, ve
   assert.equal(verified + reads, 0);
   assert.equal((await request("PUT", { ...target, org: "wrong" })).status, 422);
   assert.equal(stored, null);
+  assert.equal(verified, 0, "an unowned organization must never trigger an App lookup");
   assert.equal((await request("PUT", { ...target, org: "Acme" })).status, 200);
   assert.deepEqual((await request("GET")).body, { runner: target });
   assert.equal((await request("DELETE")).status, 200);
@@ -58,8 +61,9 @@ test("workspace CI settings enforce active admin, same origin, strict inputs, ve
 test("GitHub mode verifies installation ID, active organization and login using the CI App JWT", async () => {
   const key = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ format: "pem", type: "pkcs8" }).toString();
   const cfg = parseCiRunnerConfig({ ...env, GITHUB_CI_APP_PRIVATE_KEY: key });
-  const app = { id: 7, account: { login: "Acme", type: "Organization" }, suspended_at: null };
+  const app = { id: 7, account: { id: 42, login: "Acme", type: "Organization" }, suspended_at: null };
   for (const response of [app, null, { ...app, id: 8 }, { ...app, suspended_at: "today" },
+    { ...app, account: { ...app.account, id: 43 } },
     { ...app, account: { ...app.account, login: "other" } }, { ...app, account: { ...app.account, type: "User" } }]) {
     const ok = await verifyCiInstallation(target, cfg, {
       apiUrl: "https://api.test", webUrl: "https://web.test",
@@ -68,7 +72,7 @@ test("GitHub mode verifies installation ID, active organization and login using 
         assert.match(new Headers(init?.headers).get("authorization")!, /^Bearer ey/);
         return response ? Response.json(response) : new Response(null, { status: 404 });
       },
-    });
+    }, 42);
     assert.equal(ok, response === app);
   }
 });
