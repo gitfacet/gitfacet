@@ -356,6 +356,10 @@ jobs:
           LEAN_TOOLCHAIN: ${{ env.LEAN_TOOLCHAIN }}
         run: |
           set -euo pipefail
+          if [ -x "$HOME/.elan/bin/elan" ] && "$HOME/.elan/bin/elan" run "$LEAN_TOOLCHAIN" lean --version 2>/dev/null | grep -qF "version ${LEAN_VERSION#v},"; then
+            echo "$HOME/.elan/bin" >>"$GITHUB_PATH"
+            exit 0
+          fi
           case "$(uname -m)" in
             x86_64)
               elan_archive="elan-x86_64-unknown-linux-gnu.tar.gz"
@@ -377,8 +381,7 @@ jobs:
           "$RUNNER_TEMP/elan-init" -y --default-toolchain none --no-modify-path
           echo "$HOME/.elan/bin" >>"$GITHUB_PATH"
           "$HOME/.elan/bin/elan" toolchain install "$LEAN_TOOLCHAIN"
-          "$HOME/.elan/bin/elan" run "$LEAN_TOOLCHAIN" lean --version | grep -F 'version 4.36.0,'
-          docker pull "leanprover/lean4:${LEAN_VERSION}"
+          "$HOME/.elan/bin/elan" run "$LEAN_TOOLCHAIN" lean --version | grep -F "version ${LEAN_VERSION#v},"
 
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         if: steps.runner_env.outputs.prebaked_rust != 'true'
