@@ -35,7 +35,10 @@ else
   SCENARIOS="$SMALL"
 fi
 if [ "${LOAD_CAMPAIGN:-0}" = 1 ]; then
-  SCENARIOS="${SCENARIOS} ${CAMPAIGN_SCENARIOS}"
+  case " $SCENARIOS " in
+    *" $CAMPAIGN_SCENARIOS "*) ;;
+    *) SCENARIOS="${SCENARIOS} ${CAMPAIGN_SCENARIOS}" ;;
+  esac
 fi
 KNOWN="$LOAD_DIR/known-failures.tsv"
 

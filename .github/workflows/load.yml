@@ -75,9 +75,11 @@ jobs:
         run: cargo build --locked --manifest-path server/Cargo.toml -p gitfacet-engine --example facet-bench-driver
       - name: Native 500-facet benchmark
         if: inputs.campaign
+        env:
+          LOAD_BENCH_PROFILE: ${{ inputs.profile }}
         run: |
           profile=quick
-          if [ "${{ inputs.profile }}" = large ]; then profile=month; fi
+          if [ "$LOAD_BENCH_PROFILE" = large ]; then profile=month; fi
           mkdir -p tests/e2e/.work/facet-benchmark
           tests/facet-engine/run.sh \
             --profile "$profile" \
