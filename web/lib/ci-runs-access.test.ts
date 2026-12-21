@@ -1,0 +1,6 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { canReadCiRun, listCiRuns, CiRunNotFound } from "./ci-runs-service.ts";
+const model: any = { perms: { "": { folder: { inherit: true, grants: [{ principal: "alice", role: "read" }] } }, app: { folder: { inherit: false, grants: [{ principal: "alice", role: "read" }] } }, rh: { folder: { inherit: false, grants: [] } } }, org: {} };
+const run: any = { job_id: "01AR3NDEKTSV4RRFFQ69G5FAVX", workflow_dir: "app", log_scope_folders: ["app"], status: "completed", trigger_event: "push:main", ref: "main", head_sha: "a".repeat(40), job_name: "build", workflow_digest: "a".repeat(64), timeout_minutes: 1, ci_minutes_used: 1, created_at: new Date() };
+test("CI access is based on live ACL and opaque missing runs", async () => { assert.equal(canReadCiRun(model, "alice", run), true); const listed = await listCiRuns({ loadMain: async () => model, list: async () => [run], get: async () => null, logs: async () => new Uint8Array() }, "alice", run.head_sha); assert.equal(listed[0].job_id, run.job_id); assert.equal(listed[0].status, "completed"); await assert.rejects(() => import("./ci-runs-service.ts").then(({ getCiRun }) => getCiRun({ loadMain: async () => model, list: async () => [], get: async () => null, logs: async () => new Uint8Array() }, "alice", run.job_id)), CiRunNotFound); });

@@ -407,6 +407,7 @@ fn ci_scope(c: &Claims) -> Result<Option<gitacl_core::CiTokenScope>, String> {
         return Ok(None);
     };
     let head_sha = get("ci_head_sha").ok_or("ci_head_sha missing")?;
+    let workspace_id = get("ci_workspace_id").ok_or("ci_workspace_id missing")?;
     let repo = get("ci_repo").ok_or("ci_repo missing")?;
     let jti = get("jti").ok_or("jti missing")?;
     let single_use = c
@@ -417,6 +418,7 @@ fn ci_scope(c: &Claims) -> Result<Option<gitacl_core::CiTokenScope>, String> {
     if !single_use
         || !is_external_subject(job_id)
         || !is_external_subject(head_sha)
+        || !is_external_subject(workspace_id)
         || !is_external_subject(repo)
         || !is_external_subject(jti)
     {
@@ -425,6 +427,7 @@ fn ci_scope(c: &Claims) -> Result<Option<gitacl_core::CiTokenScope>, String> {
     Ok(Some(gitacl_core::CiTokenScope {
         job_id: job_id.into(),
         head_sha: head_sha.into(),
+        workspace_id: workspace_id.into(),
         repo: repo.into(),
         jti: jti.into(),
         single_use,

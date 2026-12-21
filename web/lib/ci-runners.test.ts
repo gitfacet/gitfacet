@@ -110,3 +110,13 @@ test("real CI runner client maps 422 after key rotation to StaleCiPublicKeyError
   activeKeyId = "key-1";
   await assert.rejects(() => client.putSecret(target, "API_KEY", "cipher", "key-1"), StorageValidationError);
 });
+
+test("runner dispatch uses only main ref and job_id input, and logs enforce byte caps", async () => {
+  const requests: Request[] = [];
+  const tokens = { async repoWriteToken() { return { token: "token", expires_at: new Date(Date.now() + 60_000).toISOString() }; }, async repoReadToken() { return { token: "token", expires_at: new Date(Date.now() + 60_000).toISOString() }; } } as any;
+  const client = createCiRunnerClient({ tokens, fetch: async (url, init) => { requests.push(new Request(url, init)); if (String(url).includes("logs")) return new Response(new Uint8Array([1, 2, 3])); return new Response(null, { status: 204 }); } });
+  const target = { org: "acme", repoName: "ci-0123456789abcdef01234567", installationId: 1 };
+  await client.dispatchWorkflow(target, "01AR3NDEKTSV4RRFFQ69G5FAVX");
+  assert.deepEqual(await requests[0].json(), { ref: "main", inputs: { job_id: "01AR3NDEKTSV4RRFFQ69G5FAVX" } });
+  await assert.rejects(() => client.fetchRunLogs(target, 1, 2), /too large/);
+});

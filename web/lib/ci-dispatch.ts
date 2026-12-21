@@ -20,7 +20,19 @@ export type DispatchInput = {
   now?: Date; usedThisMonth?: number; inFlightReserved?: number; monthlyLimit?: number;
 };
 export type DispatchResult = { run: CiRun; dispatched: boolean };
-const id = () => { const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"; const b = randomBytes(16); let out = ""; for (let i = 0; i < 26; i++) out += alphabet[b[i % b.length] % alphabet.length]; return out; };
+const id = () => {
+  const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+  const timestamp = BigInt(Date.now()) & ((1n << 48n) - 1n);
+  const random = randomBytes(10);
+  let value = timestamp << 80n;
+  for (const byte of random) value = (value << 8n) | BigInt(byte);
+  let out = "";
+  for (let i = 0; i < 26; i++) {
+    const shift = BigInt((25 - i) * 5);
+    out += alphabet[Number((value >> shift) & 31n)];
+  }
+  return out;
+};
 const safeReason = new Set(["missing_provenance", "dispatch_unauthorized", "quota_exceeded", "paths_unmatched"]);
 function roleRead(model: RepoModel, identity: string, folder: string) { return resolve(model, identity, folder, "dir").role !== "none"; }
 function makeRun(input: DispatchInput, status: CiRunStatus, reason?: string): CiRun {

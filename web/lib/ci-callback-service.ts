@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { CiRun } from "./ci-dispatch.ts";
-export type CiConclusion = "success" | "failure" | "cancelled";
+export type CiConclusion = "success" | "failure" | "cancelled" | "timed_out";
 export type CiCallbackDeps = {
   loadRunningByHash(hash: string): Promise<CiRun | null>;
   complete(run: CiRun, conclusion: CiConclusion, used: number, now: Date): Promise<boolean>;

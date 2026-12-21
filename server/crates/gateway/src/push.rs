@@ -965,6 +965,7 @@ where
         };
         let replay_ms = replay_started.elapsed().as_millis() as u64;
         // Branch provenance is durable and fail-closed. It must be recorded before any upstream write.
+        let mut unmerged_commits = Vec::<String>::new();
         if !is_main && !cmd.is_delete() {
             let range = format!("{replay_parent}..{tip}");
             let provenance = work.output(&["rev-list", &range]).await?;
@@ -977,6 +978,7 @@ where
                 .filter(|sha| is_commit_id(sha))
                 .map(str::to_string)
                 .collect();
+            unmerged_commits = commits.clone();
             if app
                 .gw
                 .tenants
@@ -1144,7 +1146,7 @@ where
                     .iter()
                     .flat_map(|c| c.changes.iter().map(|change| change.path.clone()))
                     .collect();
-                let notify = serde_json::to_vec(&json!({"trigger_event": if is_main { "push:main" } else { "push:branch" }, "repo_id": s.tenant.repo, "ref": target_branch, "head_sha": tip, "trigger_identity": identity.person, "changed_paths": changed_paths, "unmerged_commits": if is_main { Vec::<String>::new() } else { vec![tip.clone()] }, "permissions_changed": is_main && changed_paths.iter().any(|path| path == ".permissions" || path.ends_with("/.permissions"))})).unwrap_or_default();
+                let notify = serde_json::to_vec(&json!({"trigger_event": if is_main { "push:main" } else { "push:branch" }, "repo_id": s.tenant.repo, "ref": target_branch, "head_sha": tip, "trigger_identity": identity.person, "changed_paths": changed_paths, "unmerged_commits": unmerged_commits, "permissions_changed": is_main && changed_paths.iter().any(|path| path == ".permissions" || path.ends_with("/.permissions"))})).unwrap_or_default();
                 if app
                     .gw
                     .tenants
@@ -1424,6 +1426,18 @@ where
             }
             PushOutcome::Unknown => Ok(Verdict::Unknown),
             PushOutcome::Refused { .. } => {
+                if !is_main && !unmerged_commits.is_empty() {
+                    let _ = app
+                        .gw
+                        .tenants
+                        .rollback_branch_pushers(
+                            &s.tenant,
+                            identity,
+                            &unmerged_commits,
+                            branch_user,
+                        )
+                        .await;
+                }
                 if done.failure == UpstreamFailure::Conflict {
                     if let Ok(snapshot) = app.gw.policy.branches_locked(s).await {
                         app.remember_branches(s, snapshot);

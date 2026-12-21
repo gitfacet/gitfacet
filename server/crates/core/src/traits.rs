@@ -78,6 +78,17 @@ pub trait TenantResolver: Send + Sync {
         async { Ok(()) }
     }
 
+    /// Best-effort removal of provenance inserted for a push that was explicitly refused.
+    fn rollback_branch_pushers(
+        &self,
+        _tenant: &TenantContext,
+        _identity: &AuthenticatedIdentity,
+        _commits: &[String],
+        _person: &str,
+    ) -> impl Future<Output = Result<(), TenantError>> + Send {
+        async { Ok(()) }
+    }
+
     /// Notify the control plane after a committed push.
     fn notify_ci_push(
         &self,

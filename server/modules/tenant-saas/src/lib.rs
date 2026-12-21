@@ -1031,6 +1031,24 @@ impl TenantResolver for ControlPlaneResolver {
         }
     }
 
+    async fn rollback_branch_pushers(
+        &self,
+        tenant: &TenantContext,
+        identity: &AuthenticatedIdentity,
+        commits: &[String],
+        person: &str,
+    ) -> Result<(), TenantError> {
+        let body = serde_json::to_vec(&serde_json::json!({"repo_id": tenant.repo, "commits": commits, "pusher_identity": person, "pusher_sub": identity.external_subject, "pusher_iss": identity.issuer, "action": "rollback"})).map_err(|_| TenantError::Unavailable("control plane unavailable".into()))?;
+        let (status, _) = self
+            .forward_control("/api/internal/ci/branch-pushers", tenant, identity, &body)
+            .await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(TenantError::Unavailable("control plane unavailable".into()))
+        }
+    }
+
     async fn notify_ci_push(
         &self,
         tenant: &TenantContext,

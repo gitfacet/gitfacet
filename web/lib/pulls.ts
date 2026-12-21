@@ -146,7 +146,8 @@ async function batch(compare: Compare, items: unknown[]) {
   return results;
 }
 
-export function pullService(store: Store, actor: Actor, defaultBranch: string, compare: Compare) {
+export type PullCiDispatch = (input: { prNumber: number; headSha: string; triggerIdentity: string; explicitApproval: boolean }) => Promise<void>;
+export function pullService(store: Store, actor: Actor, defaultBranch: string, compare: Compare, dispatchCi?: PullCiDispatch) {
   async function visible() {
     const candidates = await store.candidates();
     const results = await batch(
@@ -197,7 +198,9 @@ export function pullService(store: Store, actor: Actor, defaultBranch: string, c
       if (number !== undefined || target === cmd.source) return invalid();
       const [snap] = await batch(compare, [{ source: cmd.source, target }]);
       if (!snap?.evidence || !snap.patch.length) return missing();
-      return store.create(actor, { ...cmd, target }, snap);
+      const created = await store.create(actor, { ...cmd, target }, snap);
+      if (dispatchCi && created && typeof created === "object" && "number" in created) await dispatchCi({ prNumber: Number(created.number), headSha: snap.evidence.head, triggerIdentity: actor.sub, explicitApproval: false });
+      return created;
     }
     const allowed = await visible();
     if (cmd.action === "list") {
@@ -227,7 +230,11 @@ export function pullService(store: Store, actor: Actor, defaultBranch: string, c
           return invalid();
         return store.feedback(p, actor.sub, cmd);
       case "review":
-        return store.feedback(p, actor.sub, { ...cmd, body: cmd.body ?? "" });
+        {
+          const feedback = await store.feedback(p, actor.sub, { ...cmd, body: cmd.body ?? "" });
+          if (dispatchCi && cmd.opinion === "approve") await dispatchCi({ prNumber: p.number, headSha: p.evidence.head, triggerIdentity: actor.sub, explicitApproval: true });
+          return feedback;
+        }
       case "close":
         if (!writable && (actor.sub !== p.opener || actor.iss !== p.issuer)) throw new PullError(403, "forbidden");
         return store.close(p);

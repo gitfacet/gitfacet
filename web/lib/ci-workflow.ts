@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { parseDocument, type YAMLMap, type YAMLSeq } from "yaml";
+import { isAlias, isCollection, isScalar, parseDocument, visit } from "yaml";
 import type { RepoModel } from "./acl.ts";
 import { resolve } from "./acl.ts";
 
@@ -20,7 +20,16 @@ const triggers = new Set<CiTrigger>(["push:main", "push:branch", "pull_request"]
 const scalar = (v: unknown): v is string | number | boolean => ["string", "number", "boolean"].includes(typeof v);
 function plain(doc: ReturnType<typeof parseDocument>) {
   if (doc.errors.length) throw new CiWorkflowError(`invalid YAML: ${doc.errors[0].message}`);
-  const unsafe = doc.contents && JSON.stringify(doc.contents).match(/"type":"(ALIAS|YAMLMap|YAMLSeq)"/);
+  let unsafe = false;
+  if (doc.contents) {
+    visit(doc, (_key, node) => {
+      if (isAlias(node) || isCollection(node) && !!node.anchor || isScalar(node) && (node.tag !== undefined || node.value === null)) {
+        unsafe = true;
+        return visit.BREAK;
+      }
+      return undefined;
+    });
+  }
   if (unsafe) throw new CiWorkflowError("YAML anchors, aliases, tags, and null values are not allowed");
   const value = doc.toJS({ mapAsMap: false });
   if (value === null || value === undefined) throw new CiWorkflowError("null values are not allowed");
@@ -95,7 +104,7 @@ export function foldersReadableBy(model: RepoModel, identity: string): string[] 
   return [...dirs].filter((dir) => resolve(model, identity, dir, "dir").role !== "none").sort();
 }
 export function matchesJobPaths(workflowDirName: string, paths: string[], changedPaths: string[]): boolean {
-  if (!paths.length) return true;
+  if (!paths.length) return workflowDirName === "" || changedPaths.some((path) => path === workflowDirName || path.startsWith(`${workflowDirName}/`));
   const escape = (s: string) => s.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*/g, "@@DOUBLE@@").replace(/\*/g, "[^/]*").replace(/@@DOUBLE@@/g, ".*").replace(/\?/g, "[^/]");
   return changedPaths.some((path) => paths.some((glob) => new RegExp(`^${escape(glob)}$`).test(path)) || (workflowDirName && new RegExp(`^${escape(workflowDirName)}/.*$`).test(path) && paths.includes(`${workflowDirName}/**`)));
 }

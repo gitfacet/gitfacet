@@ -7,7 +7,7 @@ import type { CiRun } from "./ci-dispatch.ts";
 export class CiClaimRefused extends Error { constructor() { super("claim_refused"); this.name = "CiClaimRefused"; } }
 export type CiClaimDeps = {
   loadRun(jobId: string): Promise<CiRun | null>;
-  loadMain(run: CiRun): Promise<{ model: RepoModel; workflowText: string; workflowPath: string; cloneUrl: string; machineId: string }>;
+  loadMain(run: CiRun): Promise<{ model: RepoModel; workflowText: string; workflowPath: string; cloneUrl: string; upstreamRepo: string; machineId: string }>;
   closeRefused(run: CiRun): Promise<void>;
   consume(run: CiRun, githubRunId: number, callbackHash: string, jti: string, now: Date): Promise<boolean>;
   mintJwt(machineId: string, seconds: number, claims: Record<string, unknown>): Promise<{ token: string }>;
@@ -34,7 +34,7 @@ export async function claimCiJob(deps: CiClaimDeps, input: { job_id: string; oid
   let consumed = false;
   try { consumed = await deps.consume(run, oidc.run_id, sha256(callback_token), jti, now); } catch (error) { if ((error as { code?: string }).code !== "23505") throw error; }
   if (!consumed) throw new CiClaimRefused();
-  const { token } = await deps.mintJwt(main.machineId, 900, { ci_job_id: run.job_id, ci_head_sha: run.head_sha, ci_repo: run.repo_id, jti, ci_single_use: true });
+  const { token } = await deps.mintJwt(main.machineId, 900, { ci_job_id: run.job_id, ci_head_sha: run.head_sha, ci_workspace_id: run.workspace_id, ci_repo: main.upstreamRepo, jti, ci_single_use: true });
   const allowlist_json = job!.secrets_from ? main.model.perms[job!.secrets_from]?.folder.secrets_ci ?? [] : [];
   return { token, clone_url: main.cloneUrl, head_sha: run.head_sha, timeout_minutes: job!.timeout_minutes, commands_b64: Buffer.from(job!.run.join("\n"), "utf8").toString("base64"), allowlist_json, callback_token };
 }

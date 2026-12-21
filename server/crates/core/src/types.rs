@@ -112,6 +112,7 @@ pub struct RequestTarget<'a> {
 pub struct CiTokenScope {
     pub job_id: String,
     pub head_sha: String,
+    pub workspace_id: String,
     pub repo: String,
     pub jti: String,
     pub single_use: bool,

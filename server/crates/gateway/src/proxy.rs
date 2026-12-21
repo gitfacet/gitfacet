@@ -2,7 +2,7 @@
 //! tenant, native facet freshness, permissions, then an advertisement at the materialized tip
 //! and object requests restricted to that tip.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -231,7 +231,7 @@ pub struct App<T, I, P, F> {
     /// Recently accepted purge nonces, bounded to the authentication window.
     internal_replays: Mutex<Bounded<String, Instant>>,
     /// Single-use CI clone handshakes keyed by scoped token JTI.
-    ci_tokens: Mutex<HashMap<String, u8>>,
+    ci_tokens: Mutex<Bounded<String, (u8, Instant)>>,
     /// `/ready` state: last background refresh (`readiness` module).
     readiness: Readiness,
 }
@@ -636,7 +636,7 @@ where
             last_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
             visible_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
             internal_replays: Mutex::new(Bounded::new(2048)),
-            ci_tokens: Mutex::new(HashMap::new()),
+            ci_tokens: Mutex::new(Bounded::new(2048)),
             readiness: Readiness::default(),
         }
     }
@@ -1057,25 +1057,34 @@ where
 
         // CI clone tokens are read-only, repository-bound and consumed after one clone pair.
         if let Some(scope) = &identity.ci_scope {
-            if !scope.single_use || !scope.repo.eq_ignore_ascii_case(&session.tenant.repo) {
+            if !scope.single_use
+                || !scope.workspace_id.eq_ignore_ascii_case(&session.tenant.id)
+                || !scope.repo.eq_ignore_ascii_case(&session.tenant.repo)
+            {
                 return text(StatusCode::FORBIDDEN, "git-acl: ci token refused");
             }
             if matches!(route, Route::ReceivePack | Route::Pulls | Route::Secrets) {
                 return text(StatusCode::FORBIDDEN, "git-acl: ci token is read-only");
             }
             let mut states = self.ci_tokens.lock().unwrap();
+            let now = Instant::now();
+            if let Some((_, seen)) = states.get(&scope.jti) {
+                if now.duration_since(seen) > Duration::from_secs(900) {
+                    states.remove(&scope.jti);
+                }
+            }
             match route {
                 Route::Advertise => {
                     if states.get(&scope.jti).is_some() {
                         return text(StatusCode::FORBIDDEN, "git-acl: ci token already used");
                     }
-                    states.insert(scope.jti.clone(), 1);
+                    states.insert(scope.jti.clone(), (1, now));
                 }
                 Route::Upload => {
-                    if states.get(&scope.jti) != Some(&1) {
+                    if states.get(&scope.jti).map(|s| s.0) != Some(1) {
                         return text(StatusCode::FORBIDDEN, "git-acl: ci token already used");
                     }
-                    states.insert(scope.jti.clone(), 2);
+                    states.insert(scope.jti.clone(), (2, now));
                 }
                 _ => {}
             }
@@ -1991,12 +2000,30 @@ where
             Ok(None) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
             Err(response) => return response,
         };
-        let views = match self
-            .visible_branch_views(s, identity, &snapshot, &policy)
-            .await
-        {
-            Ok(views) => views,
-            Err(response) => return response,
+        let views = if let Some(scope) = &identity.ci_scope {
+            match self
+                .ensure_facet_view_with_policy(
+                    s,
+                    identity,
+                    s.tenant.default_branch(),
+                    &scope.head_sha,
+                    &policy,
+                )
+                .await
+            {
+                Ok(BranchState::Visible(view)) => vec![view],
+                Ok(BranchState::Empty) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
+                Ok(BranchState::Hidden) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
+                Err(response) => return response,
+            }
+        } else {
+            match self
+                .visible_branch_views(s, identity, &snapshot, &policy)
+                .await
+            {
+                Ok(views) => views,
+                Err(response) => return response,
+            }
         };
         let caps = match self.native_capabilities(s, &views[0].filter).await {
             Ok(caps) => caps,
@@ -2603,12 +2630,36 @@ where
             Ok(None) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
             Err(response) => return response,
         };
-        let branch_views = match self
-            .visible_branch_views(&s, identity, &snapshot, &policy)
-            .await
-        {
-            Ok(views) => views,
-            Err(response) => return response,
+        let branch_views = if let Some(scope) = &identity.ci_scope {
+            let pinned = match self
+                .ensure_facet_view_with_policy(
+                    &s,
+                    identity,
+                    s.tenant.default_branch(),
+                    &scope.head_sha,
+                    &policy,
+                )
+                .await
+            {
+                Ok(BranchState::Visible(view)) => view,
+                Ok(_) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
+                Err(response) => return response,
+            };
+            if wants.iter().any(|want| want != &pinned.tip) {
+                return text(
+                    StatusCode::FORBIDDEN,
+                    "git-acl: ci token requested an unadvertised object",
+                );
+            }
+            vec![pinned]
+        } else {
+            match self
+                .visible_branch_views(&s, identity, &snapshot, &policy)
+                .await
+            {
+                Ok(views) => views,
+                Err(response) => return response,
+            }
         };
         let mut pairs = Vec::<(String, String, String, String, bool)>::new();
         for want in &wants {
