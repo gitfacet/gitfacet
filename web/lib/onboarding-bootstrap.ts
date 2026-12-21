@@ -3,6 +3,7 @@ import { applyChange, FALLBACK_NAME, IDENTITIES_PATH, IDENTITIES_VERSION, Identi
 import { grantRootAdmin } from "./identities-save.ts";
 import { blockedReason, classifyPushFailure, EditError, PUSH_FAILURE_TEXT, renderPermissions as editPermissions, type DesiredGrant, type PushFailure } from "./permissions-edit.ts";
 import { lineDiff, ownLinesDiff, type FileDiff } from "./line-diff.ts";
+import { checkOrigin } from "./org.ts";
 
 const REPO_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 const ACL_PRINCIPAL_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -830,7 +831,7 @@ export async function handleBootstrapGet<Repo extends BootstrapRouteRepo>(req: R
  * reserved-name validation in this module. Every post-bootstrap mutation uses the gateway.
  */
 export async function handleBootstrapPost<Repo extends BootstrapRouteRepo>(req: Request, id: string, deps: BootstrapRouteDeps<Repo>): Promise<Response> {
-  if (req.headers.get("origin") !== deps.appOrigin(req)) return bootstrapFail(403, "bad_origin");
+  if (!checkOrigin(req.headers.get("origin"), deps.appOrigin(req))) return bootstrapFail(403, "bad_origin");
   const body = (await req.json().catch(() => null)) as { confirm?: unknown; username?: unknown; join?: unknown; digest?: unknown } | null;
   if (!body || body.confirm !== true || (body.username !== undefined && typeof body.username !== "string")) {
     return bootstrapFail(400, "invalid_request");

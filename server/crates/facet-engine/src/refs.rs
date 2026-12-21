@@ -1,6 +1,6 @@
 //! Protected facet references and validation.
 use crate::{mapping, periods_codec, EngineError};
-use gitacl_core::{Oid, Sha256};
+use gitacl_core::{fsutil::valid_head_name, Oid, Sha256};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
@@ -15,15 +15,39 @@ fn hardened_git(repo: &Path) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0");
     command
 }
+// The namespace is a fixed-width hex Sha256. Only short head names can follow it.
+fn valid_facet_branch(branch: &str) -> bool {
+    valid_head_name(branch)
+        && !branch.starts_with("refs/")
+        && !branch.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Invalid input yields an empty (unresolvable) ref for existing string-based readers.
 pub fn branch_ref(hash: &Sha256, branch: &str) -> String {
+    if !valid_facet_branch(branch) {
+        return String::new();
+    }
     format!(
         "refs/namespaces/facets/refs/namespaces/{}/refs/heads/{branch}",
         hash
     )
 }
 pub fn upstream_ref(hash: &Sha256, branch: &str) -> String {
+    if !valid_facet_branch(branch) {
+        return String::new();
+    }
     format!("refs/facets-meta/{}/upstream/{branch}", hash)
 }
+
+fn transaction_refs(hash: &Sha256, branch: &str) -> Result<(String, String), EngineError> {
+    let head = branch_ref(hash, branch);
+    let upstream = upstream_ref(hash, branch);
+    if head.is_empty() || upstream.is_empty() {
+        return Err(EngineError::InvalidRules);
+    }
+    Ok((head, upstream))
+}
+
 pub fn periods_ref(hash: &Sha256) -> String {
     format!("refs/facets-meta/{hash}/periods")
 }
@@ -43,16 +67,24 @@ pub fn delete_namespace(facets_repo: &Path, hash: &Sha256) -> Result<usize, Engi
     if !out.status.success() {
         return Err(EngineError::Internal);
     }
-    let refs: BTreeSet<String> = String::from_utf8_lossy(&out.stdout)
+    let refs: BTreeSet<&str> = std::str::from_utf8(&out.stdout)
+        .map_err(|_| EngineError::CorruptMetadata)?
         .lines()
         .filter(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
         .collect();
     if refs.is_empty() {
         return Ok(0);
     }
     let mut input = String::from("start\n");
     for name in &refs {
+        if !valid_head_name(name)
+            || ![&prefix_a, &prefix_b].iter().any(|prefix| {
+                name.strip_prefix(prefix.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+        {
+            return Err(EngineError::CorruptMetadata);
+        }
         input.push_str("delete ");
         input.push_str(name);
         input.push('\n');
@@ -85,8 +117,7 @@ pub fn prune_facet_branch(
     hash: &Sha256,
     branch: &str,
 ) -> Result<(), EngineError> {
-    let branch_name = branch_ref(hash, branch);
-    let upstream_name = upstream_ref(hash, branch);
+    let (branch_name, upstream_name) = transaction_refs(hash, branch)?;
     let mut input = String::from("start\n");
     input.push_str(&format!("delete {branch_name}\n"));
     input.push_str(&format!("delete {upstream_name}\nprepare\ncommit\n"));
@@ -125,6 +156,9 @@ fn sync_ref_dirs(facets_repo: &Path, hash: &Sha256) {
     }
 }
 pub fn ref_oid(repo: &Path, name: &str) -> Result<Option<Oid>, EngineError> {
+    if !name.starts_with("refs/") || !valid_head_name(name) {
+        return Err(EngineError::InvalidRules);
+    }
     let out = crate::git_command()
         .arg("--git-dir")
         .arg(repo)
@@ -156,6 +190,7 @@ pub fn commit_facet_transaction(
     old_f2m: Option<Oid>,
     old_m2f: Option<Oid>,
 ) -> Result<(), EngineError> {
+    let (br, up) = transaction_refs(hash, branch)?;
     let upstream_hex = upstream.to_hex();
     let check = hardened_git(main_repo)
         .args(["cat-file", "-e", &format!("{upstream_hex}^{{commit}}")])
@@ -164,8 +199,6 @@ pub fn commit_facet_transaction(
     if !check.success() {
         return Err(EngineError::CorruptMetadata);
     }
-    let br = branch_ref(hash, branch);
-    let up = upstream_ref(hash, branch);
     let p = periods_ref(hash);
     let f = f2m_ref(hash);
     let m = m2f_ref(hash);
@@ -260,12 +293,11 @@ pub fn scan_and_validate_namespaces(
     let mut namespace_refs = Vec::new();
     let mut bad = std::collections::BTreeSet::new();
 
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let mut fields = line.split_whitespace();
-        let Some(name) = fields.next() else { continue };
-        let Some(oid_hex) = fields.next() else {
-            return Err(EngineError::CorruptMetadata);
-        };
+    for line in std::str::from_utf8(&out.stdout)
+        .map_err(|_| EngineError::CorruptMetadata)?
+        .lines()
+    {
+        let (name, oid_hex) = line.split_once(' ').ok_or(EngineError::CorruptMetadata)?;
         let oid = Oid::from_hex(oid_hex).map_err(|_| EngineError::CorruptMetadata)?;
         if let Some(hash) = name
             .strip_prefix("refs/facets-meta/")
@@ -313,8 +345,12 @@ pub fn scan_and_validate_namespaces(
         }
         let prefix = format!("refs/facets-meta/{hash}/upstream/");
         for (rname, &oid) in ref_map.range(prefix.clone()..) {
-            if !rname.starts_with(&prefix) {
+            let Some(branch) = rname.strip_prefix(&prefix) else {
                 break;
+            };
+            if !valid_facet_branch(branch) {
+                bad.insert(hash.clone());
+                continue;
             }
             if !valid_main_commits.contains(&oid) {
                 let ok = main_gix
@@ -360,4 +396,64 @@ pub fn scan_and_validate_namespaces(
         }
     }
     Ok(bad)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_branches_never_enter_a_ref_transaction() {
+        let hash = Sha256([0xab; 32]);
+        let repo = Path::new("not-a-repository");
+        let oid = Oid([0; 20]);
+        for branch in [
+            "",
+            "a\nb",
+            "a\rb",
+            "a\0b",
+            "a\tb",
+            "a b",
+            "a\u{a0}b",
+            "a..b",
+            "a@{b",
+            "/main",
+            "main/",
+            "a//b",
+            "a/.hidden",
+            "a.lock/b",
+            "main.",
+            "refs/facets-meta/other/f2m",
+            "refs/heads/main",
+            "refs/namespaces/other",
+        ] {
+            assert!(branch_ref(&hash, branch).is_empty(), "{branch:?}");
+            assert!(upstream_ref(&hash, branch).is_empty(), "{branch:?}");
+            assert_eq!(
+                prune_facet_branch(repo, &hash, branch),
+                Err(EngineError::InvalidRules)
+            );
+            assert_eq!(
+                commit_facet_transaction(
+                    repo, repo, &hash, branch, None, oid, oid, oid, oid, None, None, None, None,
+                    None,
+                ),
+                Err(EngineError::InvalidRules)
+            );
+        }
+    }
+
+    #[test]
+    fn nested_heads_stay_in_their_typed_namespace() {
+        let hash = Sha256([0xab; 32]);
+        let (head, upstream) = transaction_refs(&hash, "feature/café-v1.2").unwrap();
+        assert_eq!(
+            head,
+            format!("refs/namespaces/facets/refs/namespaces/{hash}/refs/heads/feature/café-v1.2")
+        );
+        assert_eq!(
+            upstream,
+            format!("refs/facets-meta/{hash}/upstream/feature/café-v1.2")
+        );
+    }
 }

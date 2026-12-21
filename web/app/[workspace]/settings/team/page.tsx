@@ -29,11 +29,9 @@ import type { RepoRecord } from "@/lib/store";
 import { teamTab, type TeamTab } from "@/lib/team";
 import { repoCloneUrl } from "@/lib/commands";
 import { repoPublicId, workspaceSettingsPath } from "@/lib/workspace-paths";
-import { currentIdentity, teamClient } from "@/lib/server/session";
+import { teamClient } from "@/lib/server/session";
 import { gatewayUrl } from "@/lib/server/env";
-import { readerContextCore } from "@/lib/server/reader";
-import { fetchFacetBlob } from "@/lib/gateway-facet";
-import { resolveTeamDirectory } from "@/lib/team-directory";
+import { readTeamDirectory } from "@/lib/server/reader";
 import { store } from "@/lib/server/store";
 import { workspaceAccess } from "@/lib/server/workspace";
 
@@ -45,14 +43,7 @@ export const dynamic = "force-dynamic";
  */
 async function directoryFor(repo: RepoRecord, workspaceSlug: string): Promise<Directory> {
   try {
-    const caller = await currentIdentity();
-    if (!caller) return { kind: "hidden" };
-    const ctx = await readerContextCore(caller, workspaceSlug, repoPublicId(workspaceSlug, repo), { workspace: { slug: workspaceSlug, name: workspaceSlug }, record: repo });
-    return resolveTeamDirectory(
-      ctx,
-      async (source, path) => fetchFacetBlob({ ...(source as Parameters<typeof fetchFacetBlob>[0]), path }),
-      (key) => store.ownsServiceAccount(key),
-    );
+    return await readTeamDirectory(repo, workspaceSlug);
   } catch (error) {
     console.error("team: directory:", (error as Error).message);
     return { kind: "error" };

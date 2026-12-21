@@ -7,6 +7,7 @@
 import { GitHubWriteError, loadRepo, type RepoSource } from "@/lib/github";
 import { InstallationTokenError } from "@/lib/github-app";
 import { reviewedDigest } from "@/lib/commit-preview";
+import { checkOrigin } from "@/lib/org";
 import { PUSH_FAILURE_TEXT, type PushFailure } from "@/lib/permissions-edit";
 import { previewFolderAccess, saveFolderAccess } from "@/lib/permissions-save";
 import { currentIdentity, currentSession } from "@/lib/server/session";
@@ -41,6 +42,7 @@ export async function POST(
   req: Request,
   ctx: { params: Promise<{ id: string }> },
 ) {
+  if (!checkOrigin(req.headers.get("origin"), process.env.APP_URL)) return fail(403, "bad_origin", "Request refused (unexpected origin).");
   const { id } = await ctx.params;
   const body = (await req.json().catch(() => null)) as {
     dir?: unknown;

@@ -1,0 +1,10 @@
+name = "gitfacet"
+version = "0.1.0"
+defaultTargets = ["GitFacet", "export-vectors"]
+
+[[lean_lib]]
+name = "GitFacet"
+
+[[lean_exe]]
+name = "export-vectors"
+root = "ExportVectors"

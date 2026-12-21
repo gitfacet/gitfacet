@@ -145,6 +145,8 @@ check "dist/Dockerfile" dist/Dockerfile "dist-checks e2e-security-1 e2e-security
 check "SaaS image" dist/Dockerfile.saas "e2e-multitenant dist-checks workflow-lint" "web idp"
 check "load suite" tests/e2e/load/cases.sh "$LOAD_TASKS server-rust" "web idp e2e-phase0 image-scan"
 check "web" web/package.json "web sbom" "$RUST_TASKS e2e-phase0 idp workflow-lint"
+check "Lean conformance vectors" formal/vectors/acl_conformance.json "web" "$RUST_TASKS idp e2e-phase0"
+check "web route inventory" web/security/route-manifest.json "web" "$RUST_TASKS idp e2e-phase0"
 # Name rule shared by the gateway and the web app (issue #187): the web tests read these vectors.
 check "shared person-id vectors" server/crates/core/src/person_id_vectors.json "server-rust web" "idp e2e-phase0 workflow-lint"
 # Gateway default file/push size limits are checked against the public docs and agent skill.

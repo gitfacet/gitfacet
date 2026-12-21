@@ -94,7 +94,9 @@ function issuerMatches(entry: DirectoryEntry, issuer: string | undefined): boole
   return !!actual && actual === wanted;
 }
 
-export function directoryName(org: Org, sub: string, verifiedEmails: string[], issuer?: string): string | null {
+export function directoryName(org: Org, sub: string, verifiedEmails: string[], issuer?: string, machine = false): string | null {
+  // Machine credentials must never bind a human, including by pending email.
+  if (machine || sub.startsWith("mch_")) return null;
   const dir = (org.directory ?? []).filter((e) => e.type !== "service");
   const bySub = dir.find((e) => e.sub === sub && issuerMatches(e, issuer));
   if (bySub) return bySub.name;
