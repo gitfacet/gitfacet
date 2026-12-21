@@ -3154,7 +3154,9 @@ impl Work {
         let sizes = self.sizes(&oids).await?;
         let mut changes = Vec::with_capacity(raw.len());
         for d in raw {
-            let old = self.entry(d.old_mode, &d.old_oid, &sizes, None).await?;
+            let old = self
+                .entry(d.old_mode, &d.old_oid, &sizes, Some(&d.path))
+                .await?;
             let new = self
                 .entry(d.new_mode, &d.new_oid, &sizes, Some(&d.path))
                 .await?;

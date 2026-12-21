@@ -205,6 +205,7 @@ pub fn validate_tree(files: &[TreeFile], opts: &ValidateOptions) -> ValidationRe
                             issue(&mut issues, &f.path, e);
                         }
                     }
+                    Some(crate::push_policy::RightsKind::Workflow) => {}
                     Some(crate::push_policy::RightsKind::Directory) => {
                         if let Err(e) = validate_directory(&f.path, &map) {
                             strict_failed.insert(f.path.clone());

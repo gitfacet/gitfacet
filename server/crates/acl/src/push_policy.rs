@@ -27,6 +27,10 @@ use crate::compile::check as filter_path_ok;
 use crate::model::{Acl, Role, ALL_GROUP};
 use crate::parse::{group_name, is_directory_path, permissions_dir, IDENTITIES_PATH, USERS_PATH};
 use crate::resolve::{base_name, parent_dir};
+use crate::workflow::{
+    is_workflow_path, parse_workflow, workflow_dir_or_root, workflow_secret_jobs,
+    workflow_variant_dir,
+};
 
 pub use crate::parse::MAX_RIGHTS_FILE_BYTES;
 /// Maximum number of refusal lines displayed; beyond this, `… and N more`.
@@ -315,7 +319,10 @@ pub struct PushContext<'a> {
 /// True if the gateway must provide this path's text ([`Entry::text`]): permission files
 /// and every file under `.org/`.
 pub fn needs_text(path: &str) -> bool {
-    path.starts_with(".org/") || base_name(path) == ".permissions"
+    path.starts_with(".org/")
+        || base_name(path) == ".permissions"
+        || is_workflow_path(path)
+        || workflow_variant_dir(path).is_some()
 }
 
 /// Recognized permission file in the MVP ("Recognized permission files").
@@ -339,7 +346,10 @@ pub(crate) fn rights_kind(path: &str) -> Option<RightsKind> {
             }
         };
     }
-    (base_name(path) == ".permissions").then_some(RightsKind::Permissions)
+    if base_name(path) == ".permissions" {
+        return Some(RightsKind::Permissions);
+    }
+    is_workflow_path(path).then_some(RightsKind::Workflow)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -347,6 +357,7 @@ pub(crate) enum RightsKind {
     Directory,
     Group(String),
     Permissions,
+    Workflow,
 }
 
 /// Comparison key: ignores case and Unicode normalization form.
@@ -678,7 +689,15 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
             let name = base_name(p);
             let variant = is_permissions_variant(name);
             // Write permission, evaluated against `current_acl` and `current_files` before this commit.
-            let allowed = if p.starts_with(".org/") {
+            let workflow_dir_for_auth = workflow_dir_or_root(p)
+                .map(str::to_string)
+                .or_else(|| workflow_variant_dir(p));
+            let allowed = if let Some(dir) = workflow_dir_for_auth.as_deref() {
+                current_acl
+                    .perms
+                    .get(dir)
+                    .is_some_and(|perm| current_acl.scope_admins(&perm.folder).contains(user))
+            } else if p.starts_with(".org/") {
                 current_acl.is_admin(user)
             } else if name == ".permissions" || variant {
                 current_acl.dir_role(user, parent_dir(p)) == Some(Role::Admin)
@@ -691,7 +710,34 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
                 || prefixes(p)
                     .filter(|q| !(variant && *q == p))
                     .any(&differs_from_upstream);
-            if !allowed || collides {
+            let mut workflow_secret_unauthorized = false;
+            if allowed && workflow_dir_or_root(p).is_some() {
+                let old_jobs = c
+                    .old
+                    .as_ref()
+                    .and_then(|e| e.text.as_deref())
+                    .map(workflow_secret_jobs)
+                    .unwrap_or_default();
+                let new_jobs = c
+                    .new
+                    .as_ref()
+                    .and_then(|e| e.text.as_deref())
+                    .map(workflow_secret_jobs)
+                    .unwrap_or_default();
+                let ids: BTreeSet<String> =
+                    old_jobs.keys().chain(new_jobs.keys()).cloned().collect();
+                workflow_secret_unauthorized = ids
+                    .into_iter()
+                    .filter(|id| old_jobs.get(id) != new_jobs.get(id))
+                    .flat_map(|id| [old_jobs.get(&id), new_jobs.get(&id)])
+                    .flatten()
+                    .any(|dir| {
+                        current_acl.perms.get(dir).is_none_or(|perm| {
+                            !current_acl.scope_admins(&perm.folder).contains(user)
+                        })
+                    });
+            }
+            if !allowed || collides || workflow_secret_unauthorized {
                 commit_unauthorized = true;
                 unauthorized_paths.insert(p);
                 reasons.add(Some(&commit.id), Refusal::new(p, Code::Unauthorized));
@@ -1186,6 +1232,14 @@ fn validate_change(
         // Names, subjects, emails and owners are checked with the whole state (declared names)
         // by `Acl::from_files`; here the shape and the repository admins.
         RightsKind::Directory => validate_directory(path, &map),
+        RightsKind::Workflow => {
+            let dir =
+                workflow_dir_or_root(path).ok_or_else(|| "invalid workflow path".to_string())?;
+            let acl = acl_before;
+            parse_workflow(path, text, dir, acl)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
     }
 }
 
@@ -1237,7 +1291,7 @@ pub(crate) fn yaml_map(text: &str) -> Result<Map, String> {
 
 /// Coarse detector for YAML anchors (`&x`), aliases (`*x`), and tags (`!x`) in value position,
 /// outside comments and quoted strings.
-fn has_anchor_or_alias(text: &str) -> bool {
+pub(crate) fn has_anchor_or_alias(text: &str) -> bool {
     for line in text.lines() {
         let mut in_single = false;
         let mut in_double = false;
@@ -1323,7 +1377,7 @@ pub(crate) fn validate_permissions(
     groups: &BTreeSet<String>,
     root: bool,
 ) -> Result<(), String> {
-    check_keys(map, &["version", "inherit", "grants"])?;
+    check_keys(map, &["version", "inherit", "grants", "secrets"])?;
     check_version(map, 2)?;
     match get(map, "inherit") {
         None | Some(Value::Bool(_)) => {}
@@ -1371,6 +1425,63 @@ pub(crate) fn validate_permissions(
                     yaml_scalar(v)
                 ))
             }
+        }
+    }
+    if let Some(secrets) = get(map, "secrets") {
+        let Value::Mapping(secret_map) = secrets else {
+            return Err("secrets must be a mapping".into());
+        };
+        let mut ci: Option<&Value> = None;
+        for (k, v) in secret_map {
+            let key = k
+                .as_str()
+                .ok_or_else(|| "secrets keys must be strings".to_string())?;
+            match key { "ci" => ci = Some(v), "local" => return Err("secrets.local is not supported in V1: only write-only secrets.ci is supported; secrets.local is reserved for a future OIDC-vault-backed local feature".into()), _ => return Err(format!("unknown key \"{key}\" under secrets")) }
+        }
+        if let Some(Value::Sequence(names)) = ci {
+            if names.len() > 100 {
+                return Err("secrets.ci allows at most 100 entries".into());
+            }
+            let mut seen = BTreeSet::new();
+            for name in names {
+                let name = name
+                    .as_str()
+                    .ok_or_else(|| "secrets.ci entries must be strings".to_string())?;
+                if !seen.insert(name) {
+                    return Err(format!("duplicate secrets.ci name \"{name}\""));
+                }
+                if name.is_empty()
+                    || name.len() > 64
+                    || !name.as_bytes()[0].is_ascii_uppercase()
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                {
+                    return Err(format!(
+                        "invalid secrets.ci name \"{name}\" (expected ^[A-Z][A-Z0-9_]{{0,63}}$)"
+                    ));
+                }
+                for prefix in ["GITHUB_", "GITFACET_"] {
+                    if name.starts_with(prefix) {
+                        return Err(format!(
+                            "secrets.ci name \"{name}\" uses reserved prefix {prefix}"
+                        ));
+                    }
+                }
+            }
+            if !names.is_empty() {
+                if root {
+                    return Err("non-empty secrets.ci is forbidden on the root .permissions".into());
+                }
+                if !closed {
+                    return Err("non-empty secrets.ci requires explicit inherit: false".into());
+                }
+                if grants.contains_key("@all") {
+                    return Err("non-empty secrets.ci cannot be used with grants @all".into());
+                }
+            }
+        } else if ci.is_some() {
+            return Err("secrets.ci must be a list of strings".into());
         }
     }
     if closed && !grants.values().any(|v| v.as_str() == Some("admin")) {

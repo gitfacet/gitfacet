@@ -10,6 +10,7 @@ mod periods;
 pub mod push_policy;
 mod resolve;
 pub mod validate;
+pub mod workflow;
 
 pub use compile::{check as check_filter_path, CompileError, ACL_FILTER, ALL};
 pub use directory::{Claimed, DirectoryError, Person};
@@ -25,3 +26,9 @@ pub use parse::{
 pub use periods::{Move, PeriodError, RightsHistory, RightsState, View, MAX_FILTER_LEN};
 pub use resolve::{base_name, parent_dir};
 pub use validate::{validate_tree, TreeFile, ValidateOptions, ValidationIssue, ValidationReport};
+pub use workflow::{
+    caller_can_view_run, can_identities_dispatch_job, derive_nosecret_runner_repo,
+    derive_secret_runner_repo, is_workflow_path, job_log_scope_folders, parse_workflow,
+    parse_workflow_text, workflow_digest, workflow_dir, workflow_dir_or_root, workflow_secret_dirs,
+    workflow_secret_jobs, workflow_variant_dir, JobSpec, Workflow, WorkflowError,
+};

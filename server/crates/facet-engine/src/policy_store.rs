@@ -1363,9 +1363,27 @@ impl PolicyStore for NativePolicyStore {
                 s,
                 &["diff-tree", "--no-commit-id", "--name-only", "-r", &a, &b],
             )?;
-            Ok(String::from_utf8(out)?
+            let paths: Vec<String> = String::from_utf8(out)?
                 .lines()
-                .any(|p| is_policy_path(p.as_bytes())))
+                .map(str::to_string)
+                .collect();
+            if !paths.iter().any(|p| is_policy_path(p.as_bytes())) {
+                return Ok(false);
+            }
+            if paths.iter().any(|p| {
+                p.starts_with(".org/") || !p.ends_with("/.permissions") && p != ".permissions"
+            }) {
+                return Ok(true);
+            }
+            let before_acl = me.rules_files(s, &a).await.ok().and_then(|(_, files)| {
+                acl::Acl::from_files(files.iter().map(|(p, t)| (p.as_str(), t.as_str()))).ok()
+            });
+            let after_acl = me.rules_files(s, &b).await.ok().and_then(|(_, files)| {
+                acl::Acl::from_files(files.iter().map(|(p, t)| (p.as_str(), t.as_str()))).ok()
+            });
+            Ok(
+                !matches!((before_acl, after_acl), (Some(left), Some(right)) if left.visibility_eq(&right)),
+            )
         }
     }
     fn push_lock(&self, s: &RepoSession) -> Arc<tokio::sync::Mutex<()>> {
