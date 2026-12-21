@@ -24,12 +24,18 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 
 SMALL="A1 B1 C1 D1 E1 E2 E3 E4 E5 R2 R-RIGHTS Q1 Q2 F1 F2 G1 H1 J1 K1 L1 M1 N1 V1"
 LARGE="$SMALL I1"
+CAMPAIGN_SCENARIOS="P1"
 if [ "$#" -gt 0 ]; then
   SCENARIOS="$*"
+elif [ -n "${LOAD_SCENARIOS:-}" ]; then
+  SCENARIOS="$LOAD_SCENARIOS"
 elif [ "$PROFILE" = large ]; then
   SCENARIOS="$LARGE"
 else
   SCENARIOS="$SMALL"
+fi
+if [ "${LOAD_CAMPAIGN:-0}" = 1 ]; then
+  SCENARIOS="${SCENARIOS} ${CAMPAIGN_SCENARIOS}"
 fi
 KNOWN="$LOAD_DIR/known-failures.tsv"
 

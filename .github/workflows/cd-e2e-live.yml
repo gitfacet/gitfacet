@@ -212,7 +212,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cd-e2e-live-logs
-          path: tests/e2e/.work/cd-live/*.log
+          path: |
+            tests/e2e/.work/cd-live/*.log
+            tests/e2e/.work/endurance/**
           if-no-files-found: ignore
           retention-days: 7
 

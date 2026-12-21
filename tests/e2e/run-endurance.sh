@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
-# Endurance harness (#16): the all-in-one image (dist/) survives a long series of writes without
-#
-# small with 32 entries"); each clone adds one, each push adds two. The gateway repacks them
-# itself (GITACL_FACET_DIR set by entrypoint.sh, thresholds 20 and 28): no manual repacking is
-# performed by this harness.
+# Endurance harness: the all-in-one image survives a long series of writes without
+# corrupting the native materialized facet repositories. The native maintenance API owns
+# reader/writer coordination when invoked. This harness deliberately never runs `git repack` inside
+# the live container, because that would bypass the engine lock and race an active reader.
 #
 # Flow: hardened container (same options as the security gate) in front of a local Git upstream;
 # N rounds (default 45) of fresh clone then push by an authorized identity.
-# Verifies: all clones and pushes succeed, upstream receives N commits, never more than 28 packs
-# observed, at least one "facet-engine pack repack" line in the log, zero "slotmap" lines.
+# Verifies: all clones and pushes succeed, upstream receives N commits, native facet objects pass
+# `git fsck`, and no slotmap or corruption errors are logged. Pack count is reported for sizing.
 #
 # Usage: tests/e2e/run-endurance.sh
 #   ENDURANCE_ROUNDS=45     number of rounds
@@ -23,9 +22,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/core/lib.sh"
 
 ROUNDS="${ENDURANCE_ROUNDS:-45}"
-HARD=28
+RUNNER_ARCH="$(uname -m)"
 CONT=gitacl-endurance
-FACET_DIR=/tmp/facet-engine-data
 LOG="$WORK/container.log"
 
 endurance_down() {
@@ -38,6 +36,42 @@ endurance_down() {
 trap endurance_down EXIT
 
 fail() { echo "endurance: $*" >&2; exit 1; }
+
+# Keep the complete client output and a gateway snapshot for every failed round. Git often
+# reports only "unexpected disconnect" while the useful HTTP or engine error is in the gateway.
+record_failure() {
+  local kind="$1" round="$2" output="$3" gateway_log="$WORK/gateway-${kind}-${round}.log"
+  printf '%s\n' "$output" >"$WORK/git-${kind}-${round}.stderr"
+  docker logs "$CONT" >"$gateway_log" 2>&1 || true
+  {
+    echo "endurance: $kind failed in round $round"
+    echo "--- complete git output ---"
+    printf '%s\n' "$output"
+    echo "--- relevant gateway lines ---"
+    grep -Ei 'error|warn|slotmap|corrupt|maintenance|repack|reader|push|clone|503|timeout' "$gateway_log" || true
+    echo "--- gateway log file: $gateway_log ---"
+  } >&2
+}
+
+facet_repositories() {
+  docker exec "$CONT" sh -c 'find /tmp/git-acl -type d -name facets.git -print' 2>/dev/null || true
+}
+
+verify_facet_integrity() {
+  local repo failures=0
+  while IFS= read -r repo; do
+    [ -n "$repo" ] || continue
+    if ! docker exec "$CONT" git --git-dir="$repo" fsck --connectivity-only --no-progress \
+        >"$WORK/fsck-$(basename "$(dirname "$repo")").log" 2>&1; then
+      failures=$((failures + 1))
+      echo "endurance: facet integrity check failed for $repo" >&2
+      cat "$WORK/fsck-$(basename "$(dirname "$repo")").log" >&2
+    fi
+  done <<EOF
+$(facet_repositories)
+EOF
+  return "$failures"
+}
 
 # --- Image ---
 IMAGE="${ENDURANCE_IMAGE:-}"
@@ -91,34 +125,53 @@ done
 [ "$(curl -s -o /dev/null -m 2 -w '%{http_code}' "$GW/ready")" = 200 ] \
   || { docker logs "$CONT" 2>&1 | tail -20 >&2; fail "container not ready"; }
 
-# Native FacetEngine maintenance is exercised after each write. ReaderGuard permits a concurrent
-# `repack -Adl` without a pack-count ceiling.
+# The harness observes native maintenance logs and never mutates the repository outside the
+# engine's ReaderGuard and writer lock.
 SC=endurance
 clones=0; pushes=0; failures=0
 for i in $(seq 1 "$ROUNDS"); do
-  if clone alice "r$i"; then clones=$((clones + 1)); else failures=$((failures + 1)); fi
+  if clone alice "r$i"; then
+    clones=$((clones + 1))
+  else
+    failures=$((failures + 1))
+    record_failure clone "$i" "$OUT"
+  fi
   if [ -d "$(D "r$i")/.git" ]; then
     put "r$i" dev/endurance.md "round $i"
     commit "r$i" "endurance: round $i"
-    if push alice "r$i"; then pushes=$((pushes + 1)); else failures=$((failures + 1)); fi
+    if push alice "r$i"; then
+      pushes=$((pushes + 1))
+    else
+      failures=$((failures + 1))
+      record_failure push "$i" "$OUT"
+    fi
     rm -rf "$(D "r$i")"
   fi
-  # The gateway's native facets repository is compacted by its maintenance worker.
-  docker exec "$CONT" sh -c 'find /tmp/git-acl -type d -name facets.git -exec git -C {} repack -Adl \; 2>/dev/null || true' >/dev/null 2>&1
+  # Do not run git maintenance here. FacetEngine must coordinate repack with ReaderGuard and
+  # the repository writer lock. The final fsck below checks the result without mutating it.
  done
 added=$(( $(up_count) - BASE_COUNT ))
 docker logs "$CONT" >"$LOG" 2>&1
 reader_guards="$(grep -ci 'ReaderGuard' "$LOG" || true)"
 repack_lines="$(grep -ciE 'repack|maintenance' "$LOG" || true)"
+packfiles="$(docker exec "$CONT" sh -c 'find /tmp/git-acl -type f -name "*.pack" | wc -l' 2>/dev/null | tr -d '[:space:]')"
+[ -n "$packfiles" ] || packfiles=0
+integrity_failures=0
+verify_facet_integrity || integrity_failures=$?
 
+echo "runner architecture: $RUNNER_ARCH"
+[ "$RUNNER_ARCH" = x86_64 ] || echo "WARNING: release image is linux/amd64 on $RUNNER_ARCH; emulation can cause timeouts" >&2
 echo "successful clones : $clones/$ROUNDS"
 echo "successful pushes : $pushes/$ROUNDS"
 echo "commits upstream  : $added"
 echo "ReaderGuard lines : $reader_guards"
 echo "maintenance lines: $repack_lines"
+echo "facet packfiles  : $packfiles"
+echo "integrity errors : $integrity_failures"
 ok=1
 [ "$clones" -eq "$ROUNDS" ] && [ "$pushes" -eq "$ROUNDS" ] && [ "$failures" -eq 0 ] || ok=0
 [ "$added" -eq "$ROUNDS" ] || ok=0
 [ "$(grep -ci 'slotmap' "$LOG" || true)" -eq 0 ] || ok=0
+[ "$integrity_failures" -eq 0 ] || ok=0
 [ "$ok" -eq 1 ] && echo "endurance: OK"
 [ "$ok" -eq 1 ]

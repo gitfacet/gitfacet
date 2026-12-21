@@ -722,6 +722,70 @@ ld_J1() {
 }
 
 # ---------------------------------------------------------------------------------------------
+# P1 — Peak writer campaign. Fifty writers submit half to main and half to independent feature
+# branches. Main intentionally starts from one shared tip, while feature branches exercise the
+# branch write path. The gateway queue is deliberately bounded so HTTP 503 queue timeouts are
+# counted separately from stale-main refusals. This is the campaign counterpart to Dec 11's
+# 1/50 accepted peak and records p50/p95/p99 latency for every attempt.
+ld_P1() {
+  setup_test aio GITACL_MAX_CONCURRENT_PUSHES="${LOAD_P1_MAX_CONCURRENT_PUSHES:-8}" \
+    GITACL_PUSH_QUEUE_SECS="${LOAD_P1_QUEUE_SECS:-60}" \
+    GITACL_PUSH_KEEPALIVE_SECS=1 || return
+  local writers="${LOAD_PEAK_WRITERS:-50}" latency="${LOAD_P1_LATENCY_MS:-20}" \
+    hold="${LOAD_P1_HOLD_SECONDS:-0}" i half user folder target dir result rc secs
+  local accepted=0 main_total=0 main_accepted=0 feature_total=0 feature_accepted=0 queue503=0
+  local main_rate feature_rate times=""
+  half=$((writers / 2))
+  relay_config upstream "{\"latency_ms\":$latency,\"hold_receive_pack_s\":$hold,\"fault_count\":-1}"
+  for i in $(seq 1 "$writers"); do
+    user="u$(printf '%02d' $(( (i - 1) % 20 + 1 )))"
+    dir="p1-$i"
+    work_clone "$user" "$dir" || { fail_reason setup "writer $i clone failed"; return; }
+    folder="$(first_owned "$user")"
+    small_commit "$dir" "$folder" "p1-$i-$$" 256 || {
+      fail_reason setup "writer $i commit failed"; return;
+    }
+  done
+  for i in $(seq 1 "$writers"); do
+    user="u$(printf '%02d' $(( (i - 1) % 20 + 1 )))"
+    dir="p1-$i"
+    if [ "$i" -le "$half" ]; then
+      target="HEAD:main"; main_total=$((main_total + 1))
+    else
+      target="HEAD:refs/heads/load-p1-$i"; feature_total=$((feature_total + 1))
+    fi
+    result="$WORK/c/$SC/push-$i"
+    timed "$result" gx "$user" -C "$(D "$dir")" push -q origin "$target" &
+  done
+  wait
+  for i in $(seq 1 "$writers"); do
+    result="$WORK/c/$SC/push-$i"
+    rc="$(res_rc "$result")"; secs="$(res_secs "$result")"; times="$times $secs"
+    if [ "$rc" = 0 ]; then
+      accepted=$((accepted + 1))
+      if [ "$i" -le "$half" ]; then main_accepted=$((main_accepted + 1)); else feature_accepted=$((feature_accepted + 1)); fi
+    elif grep -Eqi '503|too many pushes queued|service unavailable' "$result.out"; then
+      queue503=$((queue503 + 1))
+    fi
+  done
+  measure peak_writers "$writers"
+  measure peak_push_attempts "$writers"
+  measure peak_push_accepted "$accepted"
+  main_rate=0; [ "$main_total" -eq 0 ] || main_rate="$(calc "100 * $main_accepted / $main_total")"
+  feature_rate=0; [ "$feature_total" -eq 0 ] || feature_rate="$(calc "100 * $feature_accepted / $feature_total")"
+  measure peak_push_acceptance_rate "$(calc "100 * $accepted / $writers")" percent
+  measure peak_main_acceptance_rate "$main_rate" percent
+  measure peak_feature_acceptance_rate "$feature_rate" percent
+  measure peak_push_latency_p50 "$(stat_of p50 $times)" s
+  measure peak_push_latency_p95 "$(stat_of p95 $times)" s
+  measure peak_push_latency_p99 "$(stat_of p99 $times)" s
+  measure peak_push_queue_timeouts_503 "$queue503"
+  measure peak_upstream_commits "$(up_count)"
+  [ "$accepted" -gt 0 ] || fail_reason peak-no-accepted-push "none of $writers concurrent pushes was accepted"
+  [ "$queue503" -gt 0 ] || note "no queue timeout observed at this runner speed"
+}
+
+# ---------------------------------------------------------------------------------------------
 # K1 — Propagation of an accepted commit (non-regression: held on Dec 11).
 # Dec 11: after an accepted push, another reader of the folder received it 3.3-6.0 s later.
 # Requirement "Propagation": an accepted commit is received by another reader of the folder on
