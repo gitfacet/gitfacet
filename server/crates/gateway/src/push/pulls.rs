@@ -301,7 +301,7 @@ impl<
         F: FacetStore + 'static,
     > App<T, I, P, F>
 {
-    pub(crate) async fn internal_pulls(&self, request: Request<Body>) -> Response<Body> {
+    pub(crate) async fn internal_pulls(self: &Arc<Self>, request: Request<Body>) -> Response<Body> {
         let bytes = match self
             .verify_internal_request(request, "/internal/facet/pulls", 4 * 1024 * 1024)
             .await
@@ -331,7 +331,7 @@ impl<
     }
 
     async fn pull_batch(
-        &self,
+        self: &Arc<Self>,
         s: &RepoSession,
         actor: &AuthenticatedIdentity,
         items: &[Comparison],
@@ -354,11 +354,13 @@ impl<
             None
         };
         let lock = self.gw.policy.push_lock(s);
-        let _guard = tokio::time::timeout(
-            Duration::from_secs(self.gw.cfg.limits.push_queue_secs),
-            lock.lock_owned(),
-        )
-        .await?;
+        let mut write_guard = Some(
+            tokio::time::timeout(
+                Duration::from_secs(self.gw.cfg.limits.push_queue_secs),
+                lock.lock_owned(),
+            )
+            .await?,
+        );
         let snapshot = self
             .gw
             .policy
@@ -394,7 +396,9 @@ impl<
         for item in items {
             let value = review.inspect(item).await.unwrap_or(Value::Null);
             if merging && !value.is_null() {
-                return self.merge_pull(s, &review, item, &value).await;
+                return self
+                    .merge_pull(s, &review, item, &value, &mut write_guard)
+                    .await;
             }
             out.push(value);
         }
@@ -583,11 +587,12 @@ impl<
     }
 
     async fn merge_pull(
-        &self,
+        self: &Arc<Self>,
         s: &RepoSession,
         r: &Review<'_>,
         item: &Comparison,
         value: &Value,
+        write_guard: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<Value> {
         let Ok(tip) = self.prepare_pull(s, r, item, value).await else {
             return Ok(json!([{"outcome":"refused"}]));
@@ -719,17 +724,9 @@ impl<
                     }
                 }
                 let body = serde_json::to_vec(&json!({"trigger_event": if item.target == s.tenant.default_branch() { "push:main" } else { "push:branch" }, "repo_id": s.tenant.repo, "ref": item.target, "head_sha": tip, "trigger_identity": r.actor.person, "changed_paths": changed_paths, "unmerged_commits": unmerged_commits, "unmerged_commits_truncated": unmerged_commits_truncated, "permissions_changed": item.target == s.tenant.default_branch() && changed_paths.iter().any(|path| path == ".permissions" || path.ends_with("/.permissions"))})).unwrap_or_default();
-                if self
-                    .gw
-                    .tenants
-                    .notify_ci_push(&s.tenant, r.actor, &body)
-                    .await
-                    .is_err()
-                {
-                    tracing::warn!(
-                        error_kind = "ci_dispatch_unavailable",
-                        "CI notification unavailable after merged pull"
-                    );
+                if let Some(write_guard) = write_guard.take() {
+                    self.release_write_guard_and_notify_ci(write_guard, &s.tenant, r.actor, body)
+                        .await;
                 }
                 "merged"
             }

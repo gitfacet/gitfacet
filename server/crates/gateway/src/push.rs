@@ -109,6 +109,35 @@ const ANCESTRY_MAX_COMMITS: usize = 100;
 /// and its children (`RLIMIT_FSIZE`), objects kept in a single pack (`fetch.unpackLimit=1`),
 /// so the limit bounds the whole download. Beyond it, git is stopped and the outcome is unknown.
 const ANCESTRY_MAX_BYTES: u64 = 50 << 20;
+impl<T, I, P, F> App<T, I, P, F>
+where
+    T: TenantResolver + 'static,
+    I: IdentityProvider + 'static,
+    P: PolicyStore + 'static,
+    F: FacetStore + 'static,
+{
+    async fn release_write_guard_and_notify_ci(
+        &self,
+        write_guard: tokio::sync::OwnedMutexGuard<()>,
+        tenant: &TenantContext,
+        identity: &AuthenticatedIdentity,
+        body: Vec<u8>,
+    ) {
+        drop(write_guard);
+        if self
+            .gw
+            .tenants
+            .notify_ci_push(tenant, identity, &body)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                error_kind = "ci_dispatch_unavailable",
+                "CI notification unavailable after accepted push"
+            );
+        }
+    }
+}
 
 impl<T, I, P, F> App<T, I, P, F>
 where
@@ -490,7 +519,7 @@ where
     /// packets.
     #[allow(clippy::too_many_arguments)]
     async fn process(
-        &self,
+        self: &Arc<Self>,
         s: &RepoSession,
         user: &str,
         identity: &AuthenticatedIdentity,
@@ -601,7 +630,7 @@ where
 
     #[allow(clippy::too_many_arguments)]
     async fn run_push(
-        &self,
+        self: &Arc<Self>,
         s: &RepoSession,
         user: &str,
         identity: &AuthenticatedIdentity,
@@ -1177,18 +1206,6 @@ where
                     .flat_map(|c| c.changes.iter().map(|change| change.path.clone()))
                     .collect();
                 let notify = serde_json::to_vec(&json!({"trigger_event": if is_main { "push:main" } else { "push:branch" }, "repo_id": s.tenant.repo, "ref": target_branch, "head_sha": tip, "trigger_identity": identity.person, "changed_paths": changed_paths, "unmerged_commits": unmerged_commits, "unmerged_commits_truncated": unmerged_commits_truncated, "permissions_changed": is_main && changed_paths.iter().any(|path| path == ".permissions" || path.ends_with("/.permissions"))})).unwrap_or_default();
-                if app
-                    .gw
-                    .tenants
-                    .notify_ci_push(&s.tenant, identity, &notify)
-                    .await
-                    .is_err()
-                {
-                    tracing::warn!(
-                        error_kind = "ci_dispatch_unavailable",
-                        "CI notification unavailable after accepted push"
-                    );
-                }
                 let refreshed = match app.gw.policy.branches_locked(s).await {
                     Ok(snapshot) => {
                         app.remember_branches(s, snapshot.clone());
@@ -1229,6 +1246,13 @@ where
                             }
                         }
                     }
+                    app.release_write_guard_and_notify_ci(
+                        _write_guard,
+                        &s.tenant,
+                        identity,
+                        notify,
+                    )
+                    .await;
                     return Ok(Verdict::Accepted {
                         head,
                         new: cmd.new.clone(),
@@ -1327,7 +1351,13 @@ where
                                     .await;
                             }
                         }
-                        drop(_write_guard);
+                        app.release_write_guard_and_notify_ci(
+                            _write_guard,
+                            &s.tenant,
+                            identity,
+                            notify,
+                        )
+                        .await;
                         let author_ms = publication.elapsed().as_millis();
                         let mut obsolete = Vec::new();
                         if perms_changed {
@@ -1425,10 +1455,22 @@ where
                             "push publication"
                         );
                     } else {
-                        drop(_write_guard);
+                        app.release_write_guard_and_notify_ci(
+                            _write_guard,
+                            &s.tenant,
+                            identity,
+                            notify,
+                        )
+                        .await;
                     }
                 } else {
-                    drop(_write_guard);
+                    app.release_write_guard_and_notify_ci(
+                        _write_guard,
+                        &s.tenant,
+                        identity,
+                        notify,
+                    )
+                    .await;
                 }
                 let rights_changed = app
                     .gw

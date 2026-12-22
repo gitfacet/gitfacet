@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::State;
@@ -22,6 +23,7 @@ use gitacl_core::{
 use gitacl_gateway::pktline::{self, Pkt};
 use gitacl_gateway::{http_client, router, App, Gateway, GatewayConfig, Telemetry};
 use gitfacet_engine::{periods_codec, sync::SyncOptions, EngineConfig, FacetEngine};
+use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -78,6 +80,63 @@ impl TenantResolver for TiplessTenants {
 struct SingleTestTenant {
     repo: &'static str,
     branch: &'static str,
+}
+
+#[derive(Clone)]
+struct BlockingTestTenant {
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    calls: Arc<AtomicUsize>,
+    payloads: Arc<Mutex<Vec<Value>>>,
+}
+
+impl TenantResolver for BlockingTestTenant {
+    fn name(&self) -> &'static str {
+        "test-blocking"
+    }
+
+    async fn resolve(
+        &self,
+        target: &RequestTarget<'_>,
+        _identity: &AuthenticatedIdentity,
+    ) -> Result<Resolution, TenantError> {
+        if target.repo_path.as_str() == "org/repo" {
+            Ok(Resolution {
+                tenant: TenantContext {
+                    id: "default".into(),
+                    repo: "org/repo".into(),
+                    branch: "main".into(),
+                },
+                upstream: UpstreamAccess::default(),
+            })
+        } else {
+            Err(TenantError::Unknown)
+        }
+    }
+
+    async fn upstream_denied(&self, _tenant: &TenantContext) {}
+
+    async fn probe(&self) -> Result<Option<Resolution>, TenantError> {
+        Ok(None)
+    }
+
+    async fn notify_ci_push(
+        &self,
+        _tenant: &TenantContext,
+        _identity: &AuthenticatedIdentity,
+        body: &[u8],
+    ) -> Result<(), TenantError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.payloads
+            .lock()
+            .unwrap()
+            .push(serde_json::from_slice(body).unwrap());
+        if self.calls.load(Ordering::SeqCst) == 1 {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
+        Ok(())
+    }
 }
 
 impl TenantResolver for SingleTestTenant {
@@ -437,6 +496,159 @@ async fn start_gateway_with_config(
     let app_serving = app.clone();
     tokio::spawn(async move { axum::serve(listener, router(app_serving)).await.unwrap() });
     (addr, app, facets)
+}
+
+async fn start_blocking_gateway(
+    cfg: GatewayConfig,
+    tenants: BlockingTestTenant,
+) -> (
+    SocketAddr,
+    Arc<
+        App<
+            BlockingTestTenant,
+            TestIdentity,
+            gitfacet_engine::policy_store::NativePolicyStore,
+            FacetEngine,
+        >,
+    >,
+    FacetEngine,
+) {
+    cfg.prepare_state_dir().unwrap();
+    let upstream_url = cfg.upstream_url.clone();
+    let facets = FacetEngine::new(EngineConfig {
+        cache_root: cfg.cache_dir.clone(),
+        ..Default::default()
+    });
+    let policy = facets
+        .policy_store(Some(upstream_url), SyncOptions::default())
+        .with_max_branches(cfg.max_branches);
+    let app = Arc::new(App::new(Gateway {
+        cfg: cfg.clone(),
+        tenants,
+        identity: TestIdentity,
+        policy: AclStore::with_source(policy),
+        facets: facets.clone(),
+        http: http_client(&cfg).unwrap(),
+        telemetry: Telemetry::disabled(),
+        internal_api_secret: Some(gitacl_core::Secret::new("facet-test-secret")),
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app_serving = app.clone();
+    tokio::spawn(async move { axum::serve(listener, router(app_serving)).await.unwrap() });
+    (addr, app, facets)
+}
+
+/// The real gateway push path must release its repository lock before CI dispatch blocks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_push_releases_real_repository_lock_before_blocked_ci_dispatch() {
+    let root = TempDir::new("push-ci-lock");
+    let (_seed, bare, _, _) = seed_fixture_upstream(root.path());
+    let upstream_addr = start_upstream_http(bare).await;
+    let upstream_url = format!("http://{upstream_addr}");
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let payloads = Arc::new(Mutex::new(Vec::new()));
+    let tenants = BlockingTestTenant {
+        started: started.clone(),
+        release: release.clone(),
+        calls: calls.clone(),
+        payloads: payloads.clone(),
+    };
+    let (gw_addr, _app, _facets) =
+        start_blocking_gateway(gateway_config(root.path(), &upstream_url), tenants).await;
+    let first_work = root.path().join("first-work");
+    let second_work = root.path().join("second-work");
+    let gateway_url = format!("http://alice:pw@{gw_addr}/org/repo.git");
+    git(
+        root.path(),
+        &["clone", "-q", &gateway_url, first_work.to_str().unwrap()],
+    );
+    git(
+        root.path(),
+        &["clone", "-q", &gateway_url, second_work.to_str().unwrap()],
+    );
+    commit_files(
+        &first_work,
+        &[(
+            "public/first.txt",
+            Some(
+                "first
+",
+            ),
+        )],
+        "first push",
+    );
+    commit_files(
+        &second_work,
+        &[(
+            "public/second.txt",
+            Some(
+                "second
+",
+            ),
+        )],
+        "second push",
+    );
+
+    let first_url = gateway_url.clone();
+    let first = tokio::task::spawn_blocking(move || {
+        git_cmd(
+            &first_work,
+            &["push", "-q", &first_url, "HEAD:refs/heads/main"],
+        )
+    });
+    tokio::time::timeout(Duration::from_secs(10), started.notified())
+        .await
+        .expect("first push must reach the blocking CI notification");
+
+    // Rebase the second commit onto the first upstream write while its CI dispatch is blocked.
+    git(&second_work, &["fetch", "-q", &gateway_url, "main"]);
+    git(
+        &second_work,
+        &[
+            "-c",
+            "user.name=Test User",
+            "-c",
+            "user.email=test@example.invalid",
+            "rebase",
+            "-q",
+            "FETCH_HEAD",
+        ],
+    );
+    let second_url = gateway_url.clone();
+    let second = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || {
+            git_cmd(
+                &second_work,
+                &["push", "-q", &second_url, "HEAD:refs/heads/main"],
+            )
+        }),
+    )
+    .await
+    .expect("second push must not queue behind CI")
+    .unwrap();
+    assert!(second.status.success(), "second push failed: {second:?}");
+
+    release.notify_one();
+    let first = first.await.unwrap();
+    assert!(first.status.success(), "first push failed: {first:?}");
+    assert!(calls.load(Ordering::SeqCst) >= 2);
+    let payloads = payloads.lock().unwrap();
+    assert!(payloads.iter().any(|payload| {
+        payload["trigger_event"] == "push:main"
+            && payload["ref"] == "main"
+            && payload["head_sha"]
+                .as_str()
+                .is_some_and(|sha| sha.len() == 40)
+            && payload["changed_paths"]
+                .as_array()
+                .is_some_and(|paths| paths.iter().any(|path| path == "public/first.txt"))
+            && payload["unmerged_commits"].as_array().is_some()
+            && payload["permissions_changed"] == false
+    }));
 }
 
 /// Shared real-upstream fixture for the facet read integration tests.
