@@ -82,6 +82,7 @@ fn caller(value: &Value) -> Result<AuthenticatedIdentity, &'static str> {
         email: emails.first().cloned(),
         machine: sub.starts_with("mch_"),
         secret_id: None,
+        ci_scope: None,
     })
 }
 

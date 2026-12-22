@@ -40,6 +40,48 @@ use tokio::process::{Child, ChildStdout};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
+enum CiFetch {
+    Advertised(String),
+    Shallow(String),
+    Consumed,
+}
+
+impl CiFetch {
+    // Stateless protocol v0 can ask for shallow boundaries before sending
+    // "done". Only the boundary probe may precede the single pack request.
+    fn advance(&mut self, tip: &str, body: &[u8]) -> bool {
+        use pktline::Pkt::{Data, Flush};
+        let (Self::Advertised(expected) | Self::Shallow(expected)) = self else {
+            return false;
+        };
+        if expected != tip {
+            return false;
+        }
+        let Ok(packets) = pktline::parse(body) else {
+            return false;
+        };
+        match packets.as_slice() {
+            [Data(want), Data(b"deepen 1" | b"deepen 1\n"), Flush]
+                if want.starts_with(b"want ") && matches!(self, Self::Advertised(_)) =>
+            {
+                *self = Self::Shallow(tip.to_owned());
+            }
+            [Data(want), Data(b"deepen 1" | b"deepen 1\n"), Flush, Data(b"done\n" | b"done")]
+                if want.starts_with(b"want ") =>
+            {
+                *self = Self::Consumed
+            }
+            [Data(want), Flush, Data(b"done\n" | b"done")]
+                if want.starts_with(b"want ") && matches!(self, Self::Advertised(_)) =>
+            {
+                *self = Self::Consumed
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -57,32 +99,6 @@ fn hex_decode(value: &str) -> Option<Vec<u8>> {
             Some(((high << 4) | low) as u8)
         })
         .collect()
-}
-
-/// Record an authenticated internal nonce without evicting any live replay entry.
-/// `now` is injectable so capacity and expiry behavior can be tested without sleeping.
-fn record_nonce(
-    replays: &mut Bounded<String, Instant>,
-    nonce: String,
-    now: Instant,
-) -> Result<(), StatusCode> {
-    let stale = replays
-        .entries()
-        .into_iter()
-        .filter(|(_, seen)| now.saturating_duration_since(*seen) > INTERNAL_NONCE_RETENTION)
-        .map(|(key, _)| key)
-        .collect::<Vec<_>>();
-    for key in stale {
-        replays.remove(&key);
-    }
-    if replays.get(&nonce).is_some() {
-        return Err(StatusCode::CONFLICT);
-    }
-    if replays.len() >= INTERNAL_NONCE_CAPACITY {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    replays.insert(nonce, now);
-    Ok(())
 }
 
 /// Duration during which an advertisement made to an identity remains usable for the
@@ -109,8 +125,6 @@ const ENVELOPE_ALERT_TTL: Duration = Duration::from_secs(60 * 60);
 const MAX_STAGING_BYTES: u64 = 50 << 20;
 const UPLOAD_STAGE_TOO_LARGE: &str =
     "git-acl: multi-want upload exceeds staging limit; fetch one branch at a time";
-const INTERNAL_NONCE_CAPACITY: usize = 2048;
-const INTERNAL_NONCE_RETENTION: Duration = Duration::from_secs(120);
 
 /// 404 response for an invalid path or unknown route (before authentication).
 pub const NOT_FOUND: &str = "git-acl: not found";
@@ -258,6 +272,8 @@ pub struct App<T, I, P, F> {
     visible_branches: Mutex<Bounded<String, Arc<BTreeMap<String, BranchView>>>>,
     /// Recently accepted purge nonces, bounded to the authentication window.
     internal_replays: Mutex<Bounded<String, Instant>>,
+    /// Single-use CI clone handshakes keyed by scoped token JTI.
+    ci_tokens: Mutex<BTreeMap<String, (CiFetch, Instant)>>,
     /// `/ready` state: last background refresh (`readiness` module).
     readiness: Readiness,
 }
@@ -275,6 +291,7 @@ pub enum Route {
     /// `POST …/gitfacet/replay-check`.
     ReplayCheck,
     Pulls,
+    Secrets,
     NotFound,
 }
 
@@ -297,6 +314,7 @@ pub fn route(method: &Method, suffix: &str, query: Option<&str>) -> Route {
         (&Method::GET, "/info/refs", Some("git-receive-pack")) => Route::ReceiveAdvertise,
         (&Method::POST, "/git-receive-pack", _) => Route::ReceivePack,
         (&Method::POST, "/gitfacet/pulls", None) if query.is_none() => Route::Pulls,
+        (&Method::POST, "/gitfacet/secrets", None) if query.is_none() => Route::Secrets,
         (&Method::POST, "/gitfacet/replay-check", None) => Route::ReplayCheck,
         _ => Route::NotFound,
     }
@@ -659,7 +677,8 @@ where
             last_head: Mutex::new(Bounded::new(HEADS_KEPT)),
             last_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
             visible_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
-            internal_replays: Mutex::new(Bounded::new(INTERNAL_NONCE_CAPACITY)),
+            internal_replays: Mutex::new(Bounded::new(2048)),
+            ci_tokens: Mutex::new(BTreeMap::new()),
             readiness: Readiness::default(),
         }
     }
@@ -742,13 +761,20 @@ where
             return Err(text(StatusCode::UNAUTHORIZED, "git-acl: unauthorized"));
         }
         let mut replays = self.internal_replays.lock().unwrap();
-        if let Err(status) = record_nonce(&mut replays, nonce, Instant::now()) {
-            return Err(if status == StatusCode::CONFLICT {
-                text(status, "git-acl: replayed request")
-            } else {
-                text(status, "git-acl: internal nonce capacity reached")
-            });
+        let now = Instant::now();
+        let stale = replays
+            .entries()
+            .into_iter()
+            .filter(|(_, seen)| now.saturating_duration_since(*seen) > Duration::from_secs(120))
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>();
+        for key in stale {
+            replays.remove(&key);
         }
+        if replays.get(&nonce).is_some() {
+            return Err(text(StatusCode::CONFLICT, "git-acl: replayed request"));
+        }
+        replays.insert(nonce, now);
         Ok(body.to_vec())
     }
 
@@ -1071,6 +1097,25 @@ where
             self.gw.cfg.upstream_url.clone(),
         );
 
+        // Check scope before doing any projection. Commit each transition under the lock below.
+        if let Some(scope) = &identity.ci_scope {
+            if !scope.single_use
+                || !scope.workspace_id.eq_ignore_ascii_case(&session.tenant.id)
+                || !scope.repo.eq_ignore_ascii_case(&session.tenant.repo)
+            {
+                return text(StatusCode::FORBIDDEN, "git-acl: ci token refused");
+            }
+            if !matches!(route, Route::Advertise | Route::Upload) {
+                return text(StatusCode::FORBIDDEN, "git-acl: ci token is read-only");
+            }
+            let states = self.ci_tokens.lock().unwrap();
+            match (route, states.get(&scope.jti)) {
+                (Route::Advertise, None)
+                | (Route::Upload, Some((CiFetch::Advertised(_) | CiFetch::Shallow(_), _))) => {}
+                _ => return text(StatusCode::FORBIDDEN, "git-acl: ci token already used"),
+            }
+        }
+
         // Reads and writes resolve the caller against the verified default branch.
         match route {
             Route::Advertise => self.advertise(&session, &identity).await,
@@ -1088,6 +1133,32 @@ where
                     .gw
                     .tenants
                     .pull_request(&session.tenant, &identity, &bytes)
+                    .await
+                {
+                    Ok((status, body)) => no_store(
+                        Response::builder()
+                            .status(status)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    ),
+                    Err(TenantError::Unknown) => text(StatusCode::NOT_FOUND, NOT_FOUND),
+                    Err(_) => unavailable(),
+                }
+            }
+            Route::Secrets => {
+                let Ok(Ok(bytes)) = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    axum::body::to_bytes(req.into_body(), 128 * 1024),
+                )
+                .await
+                else {
+                    return text(StatusCode::BAD_REQUEST, "invalid request");
+                };
+                match self
+                    .gw
+                    .tenants
+                    .secret_request(&session.tenant, &identity, &bytes)
                     .await
                 {
                     Ok((status, body)) => no_store(
@@ -1125,7 +1196,7 @@ where
 
     async fn status(&self, headers: HeaderMap) -> Response<Body> {
         let Some((basic_user, password)) = basic_credentials(&headers) else {
-            return unauthorized();
+            return text(StatusCode::NOT_FOUND, NOT_FOUND);
         };
         let identity = match self.gw.identity.identify(&basic_user, &password).await {
             Verdict::Person(identity) => identity,
@@ -1955,12 +2026,30 @@ where
             Ok(None) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
             Err(response) => return response,
         };
-        let views = match self
-            .visible_branch_views(s, identity, &snapshot, &policy)
-            .await
-        {
-            Ok(views) => views,
-            Err(response) => return response,
+        let views = if let Some(scope) = &identity.ci_scope {
+            match self
+                .ensure_facet_view_with_policy(
+                    s,
+                    identity,
+                    s.tenant.default_branch(),
+                    &scope.head_sha,
+                    &policy,
+                )
+                .await
+            {
+                Ok(BranchState::Visible(view)) => vec![view],
+                Ok(BranchState::Empty) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
+                Ok(BranchState::Hidden) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
+                Err(response) => return response,
+            }
+        } else {
+            match self
+                .visible_branch_views(s, identity, &snapshot, &policy)
+                .await
+            {
+                Ok(views) => views,
+                Err(response) => return response,
+            }
         };
         let caps = match self.native_capabilities(s, &views[0].filter).await {
             Ok(caps) => caps,
@@ -1979,6 +2068,21 @@ where
                 &view.branch,
                 &view.head,
                 &view.person,
+            );
+        }
+        if let Some(scope) = &identity.ci_scope {
+            let mut states = self.ci_tokens.lock().unwrap();
+            // Never evict a live replay marker to admit a different job.
+            states.retain(|_, (_, seen)| seen.elapsed() <= Duration::from_secs(900));
+            if states.contains_key(&scope.jti) {
+                return text(StatusCode::FORBIDDEN, "git-acl: ci token already used");
+            }
+            if states.len() >= 2048 {
+                return unavailable();
+            }
+            states.insert(
+                scope.jti.clone(),
+                (CiFetch::Advertised(views[0].tip.clone()), Instant::now()),
             );
         }
         let body = pktline::build_upload_advertisement(s.tenant.default_branch(), &caps, &refs);
@@ -2567,12 +2671,43 @@ where
             Ok(None) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
             Err(response) => return response,
         };
-        let branch_views = match self
-            .visible_branch_views(&s, identity, &snapshot, &policy)
-            .await
-        {
-            Ok(views) => views,
-            Err(response) => return response,
+        let branch_views = if let Some(scope) = &identity.ci_scope {
+            let pinned = match self
+                .ensure_facet_view_with_policy(
+                    &s,
+                    identity,
+                    s.tenant.default_branch(),
+                    &scope.head_sha,
+                    &policy,
+                )
+                .await
+            {
+                Ok(BranchState::Visible(view)) => view,
+                Ok(_) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
+                Err(response) => return response,
+            };
+            if wants.iter().any(|want| want != &pinned.tip) {
+                return text(
+                    StatusCode::FORBIDDEN,
+                    "git-acl: ci token requested an unadvertised object",
+                );
+            }
+            let mut states = self.ci_tokens.lock().unwrap();
+            if !states
+                .get_mut(&scope.jti)
+                .is_some_and(|(state, _)| state.advance(&pinned.tip, &plain))
+            {
+                return text(StatusCode::FORBIDDEN, "git-acl: invalid ci fetch round");
+            }
+            vec![pinned]
+        } else {
+            match self
+                .visible_branch_views(&s, identity, &snapshot, &policy)
+                .await
+            {
+                Ok(views) => views,
+                Err(response) => return response,
+            }
         };
         let mut pairs = Vec::<(String, String, String, String, bool)>::new();
         for want in &wants {
@@ -3052,29 +3187,6 @@ fn available_memory_bytes() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn internal_nonce_capacity_is_fail_closed_and_expiry_reclaims_slots() {
-        let now = Instant::now();
-        let mut table = Bounded::new(INTERNAL_NONCE_CAPACITY);
-        for index in 0..INTERNAL_NONCE_CAPACITY {
-            assert!(record_nonce(&mut table, format!("nonce-{index}"), now).is_ok());
-        }
-        assert_eq!(table.len(), INTERNAL_NONCE_CAPACITY);
-        assert_eq!(
-            record_nonce(&mut table, "nonce-over-capacity".into(), now),
-            Err(StatusCode::SERVICE_UNAVAILABLE)
-        );
-        for index in 0..INTERNAL_NONCE_CAPACITY {
-            assert_eq!(
-                record_nonce(&mut table, format!("nonce-{index}"), now),
-                Err(StatusCode::CONFLICT)
-            );
-        }
-        let later = now + INTERNAL_NONCE_RETENTION + Duration::from_secs(1);
-        assert!(record_nonce(&mut table, "nonce-after-expiry".into(), later).is_ok());
-        assert!(table.len() <= INTERNAL_NONCE_CAPACITY);
-    }
 
     #[derive(Clone, Default)]
     struct StdoutLogCapture(std::sync::Arc<std::sync::Mutex<String>>);

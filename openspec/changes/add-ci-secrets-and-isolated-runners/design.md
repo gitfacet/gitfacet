@@ -2,25 +2,25 @@
 
 ## Scope and invariants
 
-Foundation 4 adds write-only CI secrets and isolated GitHub Actions execution on top of ADR-024's
+Foundation 4 adds write-only CI secrets and isolated Fly Machines or GitHub BYO execution on top of ADR-024's
 single `main` policy authority. An environment is an isolated folder whose `.permissions` has
 `inherit: false` and identities with access. The design has no `dev`, `ci` or `prod` environment
 names and introduces no Postgres secret table.
 
 The implementation keeps these invariants.
 
-1. A secret value is encrypted before it leaves the browser or CLI. GitFacet forwards ciphertext
-   and never decrypts, logs or persists plaintext.
+1. Fly deposits transit memory over TLS. GitHub BYO deposits use local sealed boxes.
+   GitFacet never logs or persists deposit bodies.
 2. A non-empty `secrets.ci` declaration is a closed, non-root folder with no `@all` grant and an
    effective declared human administrator. `secrets.local` is rejected in V1.
 3. `main` is the only authority for secret declarations, workflow configuration, identity
    resolution, service rights and command bytes. A side branch cannot grant CI authority.
-4. A secret folder maps to exactly one opaque private runner repository. The repository name is
+4. A secret folder maps to exactly one opaque Fly App or BYO repository. Its name is
    derived from the workspace, repository and canonical folder, not from customer names.
-5. A job receives only a single opaque dispatch id. A bootstrapper must prove its GitHub OIDC
+5. A job receives only a single opaque dispatch id. A bootstrapper must prove its provider OIDC
    identity and consume a queued job exactly once before it receives commands or a scoped Git token.
 6. A job can expose only the names declared on current `main`. Removing a declaration blocks
-   exposure before GitHub secret cleanup completes.
+   exposure before provider secret cleanup completes.
 7. Run listings, single-run lookups and on-demand logs are authorized from current `main` rights
    for every recorded source folder and the workflow's containing folder.
 
@@ -40,7 +40,7 @@ second ACL or facet implementation.
 | Branch authority | `server/crates/acl/src/push_policy.rs`: `check_branch_push`; ADR-024 main snapshot | Treat side-branch `.permissions` and `.gitfacet/ci.yaml` as ordinary content with no authority until merge to `main`. |
 | GitHub storage | `web/lib/github-storage.ts`: `generateOpaqueRepoName`, `isOpaqueRepoName`, `InstallationMutationQueue`, `createStorageTokenProvider`, `createStorageClient`, `request`, `createMockStorageBackend` | Reuse the bounded GitHub request, queue and token patterns with the separate CI App and runner organization. CI names have a separate derivation and must not use storage names. |
 | Web storage facade | `web/lib/server/github-storage.ts`: `storageConfig`, `storageTokens`, `storageClient` | Keep CI App credentials and organization selection in a separate configuration boundary from managed storage. |
-| Gateway routing | `server/crates/gateway/src/proxy.rs`: `Route`, `route`, `App` | Keep Git Smart HTTP and the internal claim boundary separate. The claim endpoint is authenticated by validated GitHub OIDC, not by a repository clone token. |
+| Gateway routing | `server/crates/gateway/src/proxy.rs`: `Route`, `route`, `App` | Keep Git Smart HTTP and the internal claim boundary separate. The claim endpoint is authenticated by validated provider OIDC, not by a repository clone token. |
 
 The implementation must not claim that a new symbol already exists in these files. New CI service
 code can be introduced beside the existing boundaries, with tests that exercise the boundary
@@ -144,7 +144,7 @@ when the file remains at the same path. It requires a human admin on the workflo
 with `secrets_from` also requires a human admin on the secret folder. The check is performed before
 any existence-specific error, and hidden or missing folders use generic `non-autorise`.
 
-## Runner repository lifecycle
+## Managed Fly Machines and customer-owned GitHub runners
 
 ### Derivation and provisioning
 
@@ -158,21 +158,43 @@ No-secret runner: "nosecret" + NUL + workspace_id + NUL + repo_id
 ```
 
 Hash the UTF-8 bytes with SHA-256, lower-case the digest, and take its first 24 hexadecimal
-characters. Prefix it with `ci-`. The derivation is independent of tenant, workspace or repository
+characters. Prefix with `gfct-ci-` for Fly or `ci-` for GitHub BYO. The derivation is independent of tenant, workspace or repository
 handles and guarantees disjoint namespaces between any secret folder (even one named
 `__nosecrets__`) and the shared no-secret runner.
 
-The CI App is installed only in `gitfacet-runners` by default. Its installation token is scoped to
+Resolve a verified workspace organization and installation as `github_byo` first. Otherwise
+use configured Fly Machines, failing closed when unavailable. Shared multi-tenant GitHub-hosted
+`gitfacet-runners` repositories on `ubuntu-latest` are permanently excluded under the GitHub
+Actions terms. Never pool customer minutes in a server default.
+
+### Managed Fly Apps
+
+Create with `POST /v1/apps` and verify `organization.slug` by GET on 409 or 422. For each job,
+`POST /v1/apps/{app}/machines` with `auto_destroy: true`, `restart: {policy:"no"}` and a
+versioned `FLY_CI_RUNNER_IMAGE`, preferably a digest. There is no workflow file or frozen
+bootstrapper hash. Fly starts a new Firecracker microVM. Set `skip_secrets: true` and no
+bindings without secrets. For a secret job use `config.processes[0]` named `ci` with
+`ignore_app_secrets: true` and only `{env_var:name,name}` bindings from the dispatch allowlist.
+Names already orphaned or revoked at dispatch cannot enter the VM. Block environment names
+that can change the loader, shell or transport before the trusted entrypoint starts.
+
+### GitHub BYO
+
+The customer installs the CI App in its dedicated GitHub organization. Its installation token is scoped to
 one derived repository for normal operations. Repository creation uses a short-lived administration
 permission and `private: true`, `auto_init: false`, with issues, projects and wiki disabled. The
 existing `InstallationMutationQueue` and `request` retry classification are reused, with a separate
 queue and credentials from managed storage. A 422 already-exists response is recovered only after
 reading the repository and checking its exact opaque name, private flag and default branch.
 
-Provisioning is idempotent. It creates the repository, writes the pinned bootstrapper workflow as
-the only commit, and verifies the commit tree contains no other file. A runner repository is never
-used as a source clone and never receives business code. The customer BYO runner organization uses
-the same derivation and bootstrapper policy after workspace settings select the organization.
+Workspace Settings restricts configuration to active organization admins. The CI App verifies
+the installation ID and organization login. Dedicated organizations use the OAuth flow at `/api/github/ci/install`. GitHub charges the customer for hosted runner usage. The setup and live smoke tests
+are documented in [the BYO guide](../../../docs/ci-byo-runners.md).
+
+Provisioning creates a private repository and writes a versioned bootstrapper as the sole file.
+An existing repository must have a complete tree containing just that workflow. Update its blob
+by SHA only when the expected bytes differ. Retry transient dispatch indexing failures briefly.
+The runner repository never receives source code.
 
 A folder rename changes the canonical input and therefore the repository. No automatic migration
 copies values from the old repository. The old repository remains subject to reconciliation and
@@ -180,41 +202,34 @@ operator retention policy, with no name or path metadata added to it.
 
 ### Secret deposit protocol
 
-The client first asks GitFacet for the current key id and GitHub repository public key. The request
-includes the canonical secret folder and name. GitFacet resolves the caller's human identity and
-checks `admin` at current `main`, verifies the runner repository and returns `{key_id, public_key}`.
-A service identity, a `write` user, a stale policy snapshot or an unprovisioned repository gets an
-opaque refusal.
+The browser and CLI ask for the deposit mode for the canonical folder. All operations require
+live human `admin` rights on `main` before provider access. A hidden or missing folder, service
+identity or weaker role gets an opaque refusal. The server validates the current mode, exact
+request shape, name and quota on every mutation. Never include request bodies in logs or traces.
 
-The browser or CLI applies `crypto_box_seal` to the UTF-8 secret locally. The only value sent back
-is `{name, key_id, encrypted_value}`. GitFacet validates the name against the current declaration,
-checks the quota, re-resolves the human admin at `main`, and passes ciphertext to the GitHub
-repository-secrets API. It never has a decryption key. If the name was absent, it writes a normal
-policy commit that adds only the name to `secrets.ci`, using the gateway's existing CAS and
-`check_push` path. If the commit loses its lease, the GitHub secret is retained as an orphan until
-reconciliation rather than being exposed or silently overwritten.
+- `{mode:"sealed_box",key_id,public_key}` selects client-side NaCl `crypto_box_seal`. Forward
+  `{name,key_id,encrypted_value}` only after checking the current GitHub repository key.
+- `{mode:"fly_vault"}` selects `{name,value}`. Fly KMS does not support asymmetric `nacl_box`
+  in flyctl. Forward through memory over TLS to `POST /v1/apps/{app}/secrets/{name}`, with
+  `Cache-Control: no-store` and no database storage. `GET /v1/apps/{app}/secrets` omits
+  `show_secrets` entirely. Only declared names and configured status leave GitFacet.
 
-`gfct secret list` (and the equivalent web secrets endpoint) performs the same live `main` human
-`admin` check before touching GitHub: any missing, hidden, or unauthorized folder (including `read`,
-`write`, or `type: service` callers) receives an opaque 404 / generic unauthorized refusal without
-calling the GitHub API or disclosing whether the folder or runner repository exists. For an
-authorized human `admin`, listing returns only declared names and a boolean configured status
-derived from GitHub repository secret metadata — never values. `gfct secret rm` first performs the
-same human-admin check, removes the GitHub secret through the CI App and removes the name through a
-policy commit. A failed policy commit does not claim revocation until the declaration is absent from
-`main`.
+Commit new declarations by CAS on `main` after provider success. A lost lease leaves an orphan
+for reconciliation. Explicit deletion removes the provider value and declaration. Renames and
+provider changes require redeposit and leave the previous vault or repository separate.
 
 ### Revocation and reconciliation
 
-The bootstrapper receives the current allowlist only at claim time. Before invoking user commands,
-it obtains the job's pinned `main` declaration digest, unsets every environment variable that is not
-in the allowlist and exports only allowlisted names from GitHub Actions secret interpolation. A
+GitHub BYO provisioning binds sorted `main` declarations individually to the claim step. Secret mutations
+and reconciliation resync those bindings. The fresh claim narrows them again. Bash masks each
+nonempty line, preserves multiline values with random delimiters and strips exported variable
+names via `compgen -e` before executing `bash -euo pipefail`. A
 name removed by a Git push is therefore blocked on the next job immediately, even when the GitHub
 secret still exists.
 
-A bounded sweep lists each derived repository's secret names, compares them with current `main`
+A bounded sweep lists each app or repository's secret names, compares them with current `main`
 declarations and marks absent names with an orphan timestamp. After the documented grace period,
-the sweep removes the orphan by the normal GitHub delete-secret endpoint. A declaration restored
+the sweep removes the orphan by the provider delete-secret endpoint. A declaration restored
 before expiry clears the orphan mark. The sweep has a bounded page size, retry budget and per-run
 work limit. It does not claim a GitHub soft-delete operation.
 
@@ -233,7 +248,7 @@ stored only where needed for authorization and are returned only after the calle
 rights checks.
 
 `push:main` runs use the merged `main` head. `push:branch` and `pull_request` jobs use the exact
-trigger head, but workflow commands and `as` identity always come from `main`. The dispatch request uses GitHub `workflow_dispatch` and contains exactly `{job_id}`. GitHub titles, paths, branch code, tokens and secret names
+trigger head, but workflow commands and `as` identity always come from `main`. The BYO dispatch request uses GitHub `workflow_dispatch` and contains exactly `{job_id}`. GitHub titles, paths, branch code, tokens and secret names
 are excluded from inputs.
 
 ### Trigger identity and dispatch authorization
@@ -282,13 +297,25 @@ Explicit trust boundary:
 If any rights check fails, mark the run skipped or refused with a fixed safe reason and omit the
 folder name.
 
-A job with `secrets_from` dispatches to that folder's derived repository. A job without it uses the
+A job with `secrets_from` dispatches to that folder's derived app or repository. A job without it uses the
 repository-level no-secret runner. No runner receives a GitFacet upstream GitHub token. The
 bootstrapper's GitHub token has only `id-token: write`.
 
 ### Mutual OIDC claim
 
-GitHub's `POST /repos/{owner}/{repo}/actions/workflows/{workflow_id}/dispatches` endpoint returns
+Fly returns a machine ID synchronously. Store it on the queued run before accepting the claim.
+The runner posts `{aud}` to `http://localhost/v1/tokens/oidc` on `/.fly/api` and sends the JWT
+and opaque job ID to `/api/internal/ci/claim`. Validate the org slug before fetching
+`https://oidc.fly.io/{org}/.well-known/jwks.json` with a five-second timeout, five-minute
+issuer-specific cache and refresh on unknown key ID. Require RS256 or ES256, issuer
+`https://oidc.fly.io/{org}`, exact audience, valid time window and exact `app_name` and
+`machine_id`. Reject unbound runs. Both providers recheck the active target, workflow digest,
+identity and ACL on fresh `main`. Consume the queued run atomically. Fly matches the recorded
+machine and keeps `github_run_id` null. For Fly secret jobs `workflow_digest` also binds
+the sorted declaration set. If a declaration changes between injection and claim, the VM
+receives no Git token or commands.
+
+For BYO, GitHub's `POST /repos/{owner}/{repo}/actions/workflows/{workflow_id}/dispatches` endpoint returns
 HTTP 204 No Content and does not return a `run_id`. Accordingly, `ci_runs.github_run_id` is `NULL`
 at dispatch time, and the row carries a bounded claim expiration (default 10 minutes) while in
 `queued` state.
@@ -313,7 +340,7 @@ requires:
   3. `trigger_identity` (plus all snapshotted `branch_pushers` on automatic branch/PR runs) still
      holds `read+` on every folder readable by `as`
 
-The state transition `queued -> running` is atomic and single-use, and records
+For GitHub the state transition `queued -> running` is atomic and single-use, and records
 `ci_runs.github_run_id = jwt.run_id` in the same database statement (enforced by a unique index on
 `(runner_repo, github_run_id)` where `github_run_id IS NOT NULL`). Subsequent callback verification
 and on-demand log fetches bind strictly to this recorded `github_run_id`. If the fresh `main`
@@ -343,12 +370,12 @@ redacted reason.
 
 ## Storage, logs and quotas
 
-Postgres stores only non-secret CI execution metadata across two minimal tables: `ci_runs` and
+Postgres stores non-secret CI execution metadata in `ci_runs` and
 `ci_branch_pushers` (durably recording authenticated gateway pushers per `(repo_id, commit_sha)`
 for every commit pushed to non-default branches, enforced fail-closed). `ci_runs` columns are the
 opaque job id, repository and ref identifiers, exact head SHA, normalized job name, workflow
 directory, `workflow_digest`, `secrets_from`, `trigger_identity`, `branch_pushers`, service
-identity, `runner_repo`, log-scope folder identifiers, lifecycle status, conclusion, recorded GitHub
+identity, `runner_repo`, `runner_provider`, `runner_machine_id`, log-scope folder identifiers, lifecycle status, conclusion, recorded GitHub
 run id (nullable until claimed, unique per `runner_repo`), claim deadline, created, started and
 finished timestamps, and workspace CI-minute usage. Secret names and values are structurally absent. A migration must reject
 accidental secret columns in review and tests must inspect serialized rows.
@@ -361,7 +388,13 @@ runs are visible for the SHA). Single-run lookup (`GET /api/.../ci/runs/<job_id>
 return an opaque 404 when the run is missing or unauthorized. Responses never expose dispatch
 inputs, callback tokens, GitHub repository names, secret names or hidden source folders.
 
-Log retrieval is a separate on-demand operation. Before calling the GitHub Actions API, resolve the
+The trusted Fly image runs strict Bash with a timeout, masks each nonempty secret line and
+credentials, and calls back on success, failure and timeout. Masking covers literal strings,
+not deliberate transformations by trusted job code. The callback transaction completes the run,
+updates the matching PR revision and writes at most 1 MiB of scrubbed bytes to `ci_run_logs`.
+Expired rows are invisible after seven days and removed in bounded sweeps. `ci_runs` stays log-free.
+
+Before reading log bytes from Postgres or calling the GitHub Actions API, resolve the
 caller against the fresh `main` ACL and require effective `read+` on every folder in
 `log_scope_folders` **and on the workflow's containing folder** (identical to run listing and
 single-run lookup). A missing run, hidden run and failed scope check share an opaque 404 and the
@@ -375,7 +408,7 @@ reconciliation of any declaration changes.
 
 ## Security and failure behavior
 
-- GitHub Actions OIDC keys, audience and workflow reference are checked on every claim. JWKS
+- Provider OIDC keys, audience and execution identity are checked on every claim. JWKS
   rotation is handled by bounded refresh after a signature-key miss.
 - Runner provisioning fails closed. A name collision that does not match the exact expected opaque
   repository is treated as a provisioning error and never reused.
@@ -385,7 +418,7 @@ reconciliation of any declaration changes.
   workflow ownership and log authorization.
 - GitHub API errors are classified with the existing bounded retry behavior. A retry never repeats
   a sealed-box deposit under a different key id or silently claims a second job.
-- Cache state is isolated by GitHub repository because each folder has a different repository. The
+- BYO cache state is isolated by GitHub repository because each folder has a different repository. The
   no-secret runner disables `actions/cache` in its bootstrapper.
 
 ## Verification plan

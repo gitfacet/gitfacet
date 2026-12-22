@@ -21,6 +21,8 @@ export interface Scope {
   pushMode?: PushMode;
   historyOnGrant?: HistoryOnGrant;
   grants: GrantRule[];
+  /** Write-only CI secret declarations. Values never appear in the model. */
+  secrets_ci?: string[];
   line?: number; // line of the files["..."] key for a file scope
 }
 

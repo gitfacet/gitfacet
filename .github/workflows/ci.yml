@@ -28,9 +28,7 @@ env:
   CI_CACHE_SALT: ${{ vars.CI_CACHE_SALT }}
   CI_HEAVY_RUNNER: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
   RUST_TOOLCHAIN: 1.99.0
-  LEAN_VERSION: v4.36.0
-  LEAN_TOOLCHAIN: leanprover/lean4:v4.36.0
-  ELAN_VERSION: v4.5.0
+  ELAN_VERSION: 4.5.0
   ELAN_SHA256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
   ELAN_SHA256_ARM64: bcbd317af7c5b6a14c55cbaa601045f4bd2513ec36ae38cc0764bd894e270695
   TRIVY_VERSION: 0.76.2
@@ -296,6 +294,7 @@ jobs:
       contents: read
     env:
       TASKS: ''
+      CARGO_INCREMENTAL: "0"
       FULL_RUN: ${{ inputs.full_run || false }}
       PROFILE_RUN: ${{ inputs.profile || false }}
       CI_IMAGE_STAMP: ${{ github.run_id }}-${{ github.run_attempt }}
@@ -314,12 +313,20 @@ jobs:
           local_cache=false
           prebaked_node=false
           prebaked_rust=false
+          prebaked_lean=false
           prebaked_cargo_tools=false
           prebaked_cyclonedx=false
           prebaked_scanners=false
           prebaked_sccache=false
           [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && local_cache=true
           command -v node >/dev/null 2>&1 && node -v | grep -Eq '^v24\.' && prebaked_node=true
+          if [ -d "$HOME/.elan/bin" ]; then
+            export PATH="$HOME/.elan/bin:$PATH"
+            echo "$HOME/.elan/bin" >>"$GITHUB_PATH"
+          fi
+          if command -v elan >/dev/null 2>&1 && elan run leanprover/lean4:v4.36.0 lean --version 2>/dev/null | grep -F 'version 4.36.0,' >/dev/null; then
+            prebaked_lean=true
+          fi
           if command -v rustc >/dev/null 2>&1 && rustc --version | grep -qF "$RUST_TOOLCHAIN" && cargo fmt --version >/dev/null 2>&1 && cargo clippy --version >/dev/null 2>&1; then prebaked_rust=true; fi
           if command -v cargo >/dev/null 2>&1 && cargo audit --version 2>/dev/null | grep -qF '0.23.0' && cargo deny --version 2>/dev/null | grep -qF '0.22.1' && cargo cyclonedx --version 2>/dev/null | grep -qF '0.5.10'; then prebaked_cargo_tools=true; fi
           command -v cargo-cyclonedx >/dev/null 2>&1 && cargo-cyclonedx --version 2>/dev/null | grep -qF '0.5.10' && prebaked_cyclonedx=true
@@ -329,6 +336,7 @@ jobs:
             echo "local_cache=$local_cache"
             echo "prebaked_node=$prebaked_node"
             echo "prebaked_rust=$prebaked_rust"
+            echo "prebaked_lean=$prebaked_lean"
             echo "prebaked_cargo_tools=$prebaked_cargo_tools"
             echo "prebaked_cyclonedx=$prebaked_cyclonedx"
             echo "prebaked_scanners=$prebaked_scanners"
@@ -350,38 +358,6 @@ jobs:
         run: npm ci --prefer-offline --ignore-scripts --no-fund --no-audit
       - name: Check machine prerequisites
         run: bash tests/ci/tasks.sh prereqs
-
-      - name: Install pinned Lean toolchain
-        env:
-          LEAN_TOOLCHAIN: ${{ env.LEAN_TOOLCHAIN }}
-        run: |
-          set -euo pipefail
-          if [ -x "$HOME/.elan/bin/elan" ] && "$HOME/.elan/bin/elan" run "$LEAN_TOOLCHAIN" lean --version 2>/dev/null | grep -qF "version ${LEAN_VERSION#v},"; then
-            echo "$HOME/.elan/bin" >>"$GITHUB_PATH"
-            exit 0
-          fi
-          case "$(uname -m)" in
-            x86_64)
-              elan_archive="elan-x86_64-unknown-linux-gnu.tar.gz"
-              elan_sha="$ELAN_SHA256"
-              ;;
-            aarch64|arm64)
-              elan_archive="elan-aarch64-unknown-linux-gnu.tar.gz"
-              elan_sha="$ELAN_SHA256_ARM64"
-              ;;
-            *)
-              echo "::error::unsupported architecture: $(uname -m)" >&2
-              exit 1
-              ;;
-          esac
-          curl -fsSL -o "$RUNNER_TEMP/elan.tgz" \
-            "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/$elan_archive"
-          printf '%s  %s\n' "$elan_sha" "$RUNNER_TEMP/elan.tgz" | sha256sum --strict -c -
-          tar -xzf "$RUNNER_TEMP/elan.tgz" -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP/elan-init" -y --default-toolchain none --no-modify-path
-          echo "$HOME/.elan/bin" >>"$GITHUB_PATH"
-          "$HOME/.elan/bin/elan" toolchain install "$LEAN_TOOLCHAIN"
-          "$HOME/.elan/bin/elan" run "$LEAN_TOOLCHAIN" lean --version | grep -F "version ${LEAN_VERSION#v},"
 
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         if: steps.runner_env.outputs.prebaked_rust != 'true'
@@ -405,15 +381,36 @@ jobs:
           workspaces: |
             server
             cli
-            formal/rust
-          cache-directories: |
-            formal/rust/target
-          shared-key: rust-server-cli-formal
+          shared-key: rust-server-cli
           save-if: false
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         if: steps.runner_env.outputs.prebaked_cargo_tools != 'true'
         with:
           tool: cargo-audit@0.23.0,cargo-deny@0.22.1,cargo-cyclonedx@0.5.10
+
+      - name: Install Lean 4.36.0 with pinned Elan
+        if: steps.runner_env.outputs.prebaked_lean != 'true'
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64)
+              elan_archive=elan-x86_64-unknown-linux-gnu.tar.gz
+              elan_sha="$ELAN_SHA256"
+              ;;
+            aarch64|arm64)
+              elan_archive=elan-aarch64-unknown-linux-gnu.tar.gz
+              elan_sha="$ELAN_SHA256_ARM64"
+              ;;
+            *)
+              echo "::error::unsupported architecture: $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          curl -fsSL -o "$RUNNER_TEMP/elan.tgz" "https://github.com/leanprover/elan/releases/download/v${ELAN_VERSION}/$elan_archive"
+          printf '%s  %s\n' "$elan_sha" "$RUNNER_TEMP/elan.tgz" | sha256sum --strict -c -
+          tar -xzf "$RUNNER_TEMP/elan.tgz" -C "$RUNNER_TEMP" elan-init
+          "$RUNNER_TEMP/elan-init" -y --no-modify-path --default-toolchain leanprover/lean4:v4.36.0
+          echo "$HOME/.elan/bin" >>"$GITHUB_PATH"
 
       - name: Install pinned scanners
         if: steps.runner_env.outputs.prebaked_scanners != 'true'
@@ -475,6 +472,35 @@ jobs:
           key: turbo-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             turbo-v2-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Clean runner disk before CI tasks
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Pre-task disk usage (after cache restore)"
+          df -h . "${RUNNER_TEMP:-/tmp}" /tmp || true
+          du -sh /ci-cache/* 2>/dev/null || true
+          docker system df 2>/dev/null || true
+          rm -rf "${RUNNER_TEMP:-/tmp}/public-verify-target" .ci-out
+          sudo rm -rf tests/e2e/.work >/dev/null 2>&1 || rm -rf tests/e2e/.work || true
+          rm -rf server/target/debug/incremental cli/target/debug/incremental
+
+          available_kb=$(df -Pk . | awk 'NR == 2 {print $4}')
+          case "$available_kb" in
+            ''|*[!0-9]*) available_kb=0 ;;
+          esac
+          if [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] || [ "$available_kb" -lt $((12 * 1024 * 1024)) ]; then
+            docker image prune -f >/dev/null 2>&1 || true
+            docker image prune -a -f --filter 'label=gitfacet.ci.transient=1' --filter 'until=2h' >/dev/null 2>&1 || true
+            docker volume prune -f >/dev/null 2>&1 || true
+            available_kb=$(df -Pk . | awk 'NR == 2 {print $4}')
+            case "$available_kb" in
+              ''|*[!0-9]*) available_kb=0 ;;
+            esac
+          fi
+          if [ "$available_kb" -lt $((4 * 1024 * 1024)) ]; then
+            rm -rf server/target cli/target
+          fi
 
       - name: Configure remote BuildKit
         id: remote_buildkit
@@ -552,6 +578,9 @@ jobs:
           set -euo pipefail
           {
             echo "## CI task summary"
+            echo
+            disk_summary=$(df -h . 2>/dev/null | awk 'NR == 2 {print}')
+            echo "Disk headroom: ${disk_summary:-unavailable}"
             echo
             echo "| Task | Status | Cache | Duration |"
             echo "| --- | --- | --- | --- |"

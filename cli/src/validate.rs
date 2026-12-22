@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
+use crate::gitcmd;
 use acl::push_policy::needs_text;
 use acl::{TreeFile, ValidateOptions};
 use anyhow::{bail, Context, Result};
@@ -90,7 +90,7 @@ pub fn run(args: ValidateArgs) -> Result<std::process::ExitCode> {
 }
 
 fn collect_files(root: &Path) -> Result<Vec<TreeFile>> {
-    let git_root = Command::new("git")
+    let git_root = gitcmd::command()
         .arg("-C")
         .arg(root)
         .args(["rev-parse", "--show-toplevel"])
@@ -102,7 +102,7 @@ fn collect_files(root: &Path) -> Result<Vec<TreeFile>> {
         .and_then(|p| p.canonicalize().ok())
         .filter(|p| p == root);
     let paths = if git_root.is_some() {
-        let output = Command::new("git")
+        let output = gitcmd::command()
             .arg("-C")
             .arg(root)
             .args([
@@ -129,7 +129,7 @@ fn collect_files(root: &Path) -> Result<Vec<TreeFile>> {
         out
     };
     let submodules = if git_root.is_some() {
-        let output = Command::new("git")
+        let output = gitcmd::command()
             .arg("-C")
             .arg(root)
             .args(["ls-files", "-z", "--stage"])

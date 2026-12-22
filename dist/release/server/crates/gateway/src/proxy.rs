@@ -230,6 +230,8 @@ pub struct App<T, I, P, F> {
     visible_branches: Mutex<Bounded<String, Arc<BTreeMap<String, BranchView>>>>,
     /// Recently accepted purge nonces, bounded to the authentication window.
     internal_replays: Mutex<Bounded<String, Instant>>,
+    /// Single-use CI clone handshakes keyed by scoped token JTI.
+    ci_tokens: Mutex<Bounded<String, (u8, Instant)>>,
     /// `/ready` state: last background refresh (`readiness` module).
     readiness: Readiness,
 }
@@ -246,6 +248,8 @@ pub enum Route {
     ReceivePack,
     /// `POST …/gitfacet/replay-check`.
     ReplayCheck,
+    Pulls,
+    Secrets,
     NotFound,
 }
 
@@ -267,6 +271,8 @@ pub fn route(method: &Method, suffix: &str, query: Option<&str>) -> Route {
         (&Method::POST, "/git-upload-pack", _) => Route::Upload,
         (&Method::GET, "/info/refs", Some("git-receive-pack")) => Route::ReceiveAdvertise,
         (&Method::POST, "/git-receive-pack", _) => Route::ReceivePack,
+        (&Method::POST, "/gitfacet/pulls", None) if query.is_none() => Route::Pulls,
+        (&Method::POST, "/gitfacet/secrets", None) if query.is_none() => Route::Secrets,
         (&Method::POST, "/gitfacet/replay-check", None) => Route::ReplayCheck,
         _ => Route::NotFound,
     }
@@ -630,6 +636,7 @@ where
             last_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
             visible_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
             internal_replays: Mutex::new(Bounded::new(2048)),
+            ci_tokens: Mutex::new(Bounded::new(2048)),
             readiness: Readiness::default(),
         }
     }
@@ -1048,10 +1055,97 @@ where
             self.gw.cfg.upstream_url.clone(),
         );
 
+        // CI clone tokens are read-only, repository-bound and consumed after one clone pair.
+        if let Some(scope) = &identity.ci_scope {
+            if !scope.single_use
+                || !scope.workspace_id.eq_ignore_ascii_case(&session.tenant.id)
+                || !scope.repo.eq_ignore_ascii_case(&session.tenant.repo)
+            {
+                return text(StatusCode::FORBIDDEN, "git-acl: ci token refused");
+            }
+            if !matches!(route, Route::Advertise | Route::Upload) {
+                return text(StatusCode::FORBIDDEN, "git-acl: ci token is read-only");
+            }
+            let mut states = self.ci_tokens.lock().unwrap();
+            let now = Instant::now();
+            if let Some((_, seen)) = states.get(&scope.jti) {
+                if now.duration_since(seen) > Duration::from_secs(900) {
+                    states.remove(&scope.jti);
+                }
+            }
+            match route {
+                Route::Advertise => {
+                    if states.get(&scope.jti).is_some() {
+                        return text(StatusCode::FORBIDDEN, "git-acl: ci token already used");
+                    }
+                    states.insert(scope.jti.clone(), (1, now));
+                }
+                Route::Upload => {
+                    if states.get(&scope.jti).map(|s| s.0) != Some(1) {
+                        return text(StatusCode::FORBIDDEN, "git-acl: ci token already used");
+                    }
+                    states.insert(scope.jti.clone(), (2, now));
+                }
+                _ => {}
+            }
+        }
+
         // Reads and writes resolve the caller against the verified default branch.
         match route {
             Route::Advertise => self.advertise(&session, &identity).await,
             Route::Upload => self.upload(session, &identity, req).await,
+            Route::Pulls => {
+                let Ok(Ok(bytes)) = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    axum::body::to_bytes(req.into_body(), 128 * 1024),
+                )
+                .await
+                else {
+                    return text(StatusCode::BAD_REQUEST, "invalid request");
+                };
+                match self
+                    .gw
+                    .tenants
+                    .pull_request(&session.tenant, &identity, &bytes)
+                    .await
+                {
+                    Ok((status, body)) => no_store(
+                        Response::builder()
+                            .status(status)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    ),
+                    Err(TenantError::Unknown) => text(StatusCode::NOT_FOUND, NOT_FOUND),
+                    Err(_) => unavailable(),
+                }
+            }
+            Route::Secrets => {
+                let Ok(Ok(bytes)) = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    axum::body::to_bytes(req.into_body(), 128 * 1024),
+                )
+                .await
+                else {
+                    return text(StatusCode::BAD_REQUEST, "invalid request");
+                };
+                match self
+                    .gw
+                    .tenants
+                    .secret_request(&session.tenant, &identity, &bytes)
+                    .await
+                {
+                    Ok((status, body)) => no_store(
+                        Response::builder()
+                            .status(status)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    ),
+                    Err(TenantError::Unknown) => text(StatusCode::NOT_FOUND, NOT_FOUND),
+                    Err(_) => unavailable(),
+                }
+            }
             Route::ReplayCheck => self.replay_check(session, &identity, req).await,
             Route::ReceiveAdvertise => {
                 if let Err(response) =
@@ -1906,12 +2000,30 @@ where
             Ok(None) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
             Err(response) => return response,
         };
-        let views = match self
-            .visible_branch_views(s, identity, &snapshot, &policy)
-            .await
-        {
-            Ok(views) => views,
-            Err(response) => return response,
+        let views = if let Some(scope) = &identity.ci_scope {
+            match self
+                .ensure_facet_view_with_policy(
+                    s,
+                    identity,
+                    s.tenant.default_branch(),
+                    &scope.head_sha,
+                    &policy,
+                )
+                .await
+            {
+                Ok(BranchState::Visible(view)) => vec![view],
+                Ok(BranchState::Empty) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
+                Ok(BranchState::Hidden) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
+                Err(response) => return response,
+            }
+        } else {
+            match self
+                .visible_branch_views(s, identity, &snapshot, &policy)
+                .await
+            {
+                Ok(views) => views,
+                Err(response) => return response,
+            }
         };
         let caps = match self.native_capabilities(s, &views[0].filter).await {
             Ok(caps) => caps,
@@ -2518,12 +2630,36 @@ where
             Ok(None) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
             Err(response) => return response,
         };
-        let branch_views = match self
-            .visible_branch_views(&s, identity, &snapshot, &policy)
-            .await
-        {
-            Ok(views) => views,
-            Err(response) => return response,
+        let branch_views = if let Some(scope) = &identity.ci_scope {
+            let pinned = match self
+                .ensure_facet_view_with_policy(
+                    &s,
+                    identity,
+                    s.tenant.default_branch(),
+                    &scope.head_sha,
+                    &policy,
+                )
+                .await
+            {
+                Ok(BranchState::Visible(view)) => view,
+                Ok(_) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
+                Err(response) => return response,
+            };
+            if wants.iter().any(|want| want != &pinned.tip) {
+                return text(
+                    StatusCode::FORBIDDEN,
+                    "git-acl: ci token requested an unadvertised object",
+                );
+            }
+            vec![pinned]
+        } else {
+            match self
+                .visible_branch_views(&s, identity, &snapshot, &policy)
+                .await
+            {
+                Ok(views) => views,
+                Err(response) => return response,
+            }
         };
         let mut pairs = Vec::<(String, String, String, String, bool)>::new();
         for want in &wants {

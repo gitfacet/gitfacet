@@ -26,8 +26,31 @@ cargo install --path cli        # installs the `gfct` binary
 
 ```bash
 gfct auth login --url https://git.acme.test
-git clone https://git.acme.test/acme/brain.git
+gfct clone https://git.acme.test/acme/brain.git
 ```
+
+## Git safety during clone and sync
+
+Use the gateway URL directly. By default, `gfct clone` and `gfct sync` disable
+Git hooks, fsmonitor, HTTP redirects and the `ext` and `file` transports.
+An explicit local path or `file://` clone uses Git's `user` policy, so a
+recursive clone still refuses file submodules. The defaults apply only to
+Git commands run by `gfct`. After checkout, `gfct setup` can still install
+the pre-rebase guard for ordinary Git use.
+
+For a trusted exception, put `-c key=value` pairs first after `--` in
+`gfct clone`. Git also saves these options in the new repository. Sync
+reapplies its own defaults.
+
+```bash
+gfct clone https://git.acme.test/acme/brain.git -- -c http.followRedirects=initial
+```
+
+Clone disables external clean, smudge and process filters visible in Git
+configuration before cloning. LFS files may remain pointers. Git still applies
+built-in attributes such as `eol=lf`. Clone runs no external diff and leaves
+`diff.external` unchanged. Credential helpers, configuration activated only
+in the new checkout, and filters used by later syncs remain trusted.
 
 ## `gfct pr`
 
@@ -81,6 +104,14 @@ on that gateway removes the managed alias.
 the local name differs. It checks replay eligibility with the current profile
 and verifies the replay in a detached worktree. Commit IDs can change and
 signatures can be lost. Originals stay under `refs/gitfacet/backup/`.
+
+**New files and renames.** Sync can replay ordinary additions, including new
+subdirectories, and checks both sides of a rename together. The gateway uses
+the nearest visible directory for a new path. A successful replay is local.
+Push still checks the full policy and any upstream collisions. A missing
+source, an occupied destination, or a declined replay check (including on
+older gateways) preserves the whole series for review. Run
+`gfct quarantine list` to see why.
 
 **Local-only branches.** With no upstream configured, sync fetches the default
 branch identified by `origin/HEAD` (falling back to `origin/main`). It finds
@@ -256,3 +287,16 @@ gfct auth logout --url https://git.acme.test --profile personal
 gfct auth logout --url https://git.acme.test --all
 gfct auth logout --all
 ```
+# `gfct secret`
+
+CI secret values are sealed locally with a GitHub Actions sealed box. GitFacet receives only the
+ciphertext. A human administrator can list declarations, deposit a value, or remove a value.
+
+```text
+gfct secret list --dir app/prod [--json]
+gfct secret set --dir app/prod DEPLOY_TOKEN --value-stdin
+gfct secret rm --dir app/prod DEPLOY_TOKEN
+```
+
+Without `--value-stdin`, `secret set` reads an interactive non-echoing prompt. Secret values are
+never command-line arguments or log output.
