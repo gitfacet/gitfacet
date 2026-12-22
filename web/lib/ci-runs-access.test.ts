@@ -118,3 +118,13 @@ test("migration 0013_ci_runs.sql stores zero secret names, secret values, cipher
   assert.match(code, /ci_runs_runner_github_run_uidx/i);
   assert.doesNotMatch(code, /\b(secret_name|secret_names|secret_value|secret_values|encrypted_value|ciphertext|plaintext|allowlist|log_body|log_text)\b/i);
 });
+
+test("a missing scope in a filtered gateway tree cannot inherit root access to CI logs", async () => {
+  const files = {
+    ".permissions": "version: 2\ngrants:\n  alice: admin\n  bob: read\n",
+    ".org/identities.yaml": "version: 3\nidentities:\n  bob:\n    type: user\n    sub: user_bob\n  alice:\n    type: user\n    sub: user_alice\n",
+  };
+  const model = await buildModel(Object.keys(files).map(path => ({ path, type: "file" as const })),
+    async path => files[path as keyof typeof files]);
+  assert.equal(canReadCiRun(model, "bob", makeRun({ workflow_dir: "", log_scope_folders: ["hidden"] })), false);
+});

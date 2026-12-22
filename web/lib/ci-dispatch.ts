@@ -1,3 +1,4 @@
+import type { CiJobGrant } from "./gateway-facet.ts";
 import type { CiProvider, RunnerTarget } from "./ci-provider.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { foldersReadableBy, type CiJob, workflowDigest } from "./ci-workflow.ts";
@@ -16,6 +17,7 @@ export type CiRun = {
 };
 export type DispatchModel = RepoModel & { workspaceId?: string; repoId?: string; workspace?: { id: string; ci_monthly_minutes_limit?: number } };
 export type DispatchInput = {
+  grant?: CiJobGrant;
   model: DispatchModel; job: CiJob; workflowDir: string; workspaceId: string; repoId: string; ref: string; upstreamHead: string;
   triggerEvent: "push:main" | "push:branch" | "pull_request"; triggerIdentity: string; unmergedCommits?: string[]; unmergedCommitsTruncated?: boolean;
   branchPushers?: { commit_sha: string; pusher_identity: string }[]; explicitApproval?: boolean; runner: RunnerTarget;
@@ -66,7 +68,7 @@ function makeRun(input: DispatchInput, status: CiRunStatus, reason?: string): Ci
     runner_repo: input.runner.repoName,
     runner_org: input.runner.org,
     runner_installation_id: input.runner.installationId,
-    log_scope_folders: foldersReadableBy(input.model, input.job.as),
+    log_scope_folders: input.grant?.scope ?? foldersReadableBy(input.model, input.job.as),
     status,
     ...(status === "skipped" ? { conclusion: "skipped" } : {}),
     ...(reason ? { reason } : {}),
@@ -80,13 +82,18 @@ function makeRun(input: DispatchInput, status: CiRunStatus, reason?: string): Ci
 }
 
 export function authorizeDispatch(input: DispatchInput): DispatchResult {
-  const scope = foldersReadableBy(input.model, input.job.as);
+  const grant = input.grant;
+  const scope = grant?.scope ?? foldersReadableBy(input.model, input.job.as);
+  if (grant && (grant.trigger !== input.triggerIdentity || grant.agent !== input.job.as ||
+      grant.digest !== workflowDigest(input.job) || !scope.includes(input.workflowDir))) {
+    return { run: makeRun(input, "skipped", "dispatch_unauthorized"), dispatched: false };
+  }
   if (input.job.secrets_from && !scope.includes(input.job.secrets_from)) return { run: makeRun(input, "skipped", "dispatch_unauthorized"), dispatched: false };
-  if (scope.some((folder) => !roleRead(input.model, input.triggerIdentity, folder))) return { run: makeRun(input, "skipped", "dispatch_unauthorized"), dispatched: false };
+  if (!grant && scope.some((folder) => !roleRead(input.model, input.triggerIdentity, folder))) return { run: makeRun(input, "skipped", "dispatch_unauthorized"), dispatched: false };
   if (!input.explicitApproval && (input.triggerEvent === "push:branch" || input.triggerEvent === "pull_request")) {
     const known = new Map((input.branchPushers ?? []).map((p) => [p.commit_sha, p.pusher_identity]));
     if (!(input.unmergedCommits?.length) || input.unmergedCommitsTruncated || (input.unmergedCommits ?? []).some((sha) => !known.has(sha))) return { run: makeRun(input, "skipped", "missing_provenance"), dispatched: false };
-    if ([...known.values()].some((pusher) => scope.some((folder) => !roleRead(input.model, pusher, folder)))) return { run: makeRun(input, "skipped", "dispatch_unauthorized"), dispatched: false };
+    if ([...known.values()].some((pusher) => grant ? !grant.pushers.includes(pusher) : scope.some((folder) => !roleRead(input.model, pusher, folder)))) return { run: makeRun(input, "skipped", "dispatch_unauthorized"), dispatched: false };
   }
   const limit = input.monthlyLimit ?? input.model.workspace?.ci_monthly_minutes_limit ?? 2000;
   if ((input.usedThisMonth ?? 0) + (input.inFlightReserved ?? 0) + input.job.timeout_minutes > limit) return { run: makeRun(input, "skipped", "quota_exceeded"), dispatched: false };

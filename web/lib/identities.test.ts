@@ -209,14 +209,12 @@ function fakeRepo(files: Record<string, string>, opts: { failCommit?: boolean } 
   const deps: IdentityDeps = {
     loadHead: async () => ({ sha: "h1", model: await model(files) }),
     readText: async (_sha, p) => files[p],
-    headSha: async () => "h1",
-    async createCommit(parent, change) {
+    gatewayHead: async () => "h1",
+    async commitAtHead(parent, change) {
       if (opts.failCommit) throw Object.assign(new Error("protected"), { status: 403 });
       log.push(`commit on ${parent}: ${change.files.map((f) => `${f.path}${f.text === null ? " (deleted)" : ""}`).join(", ")}`);
+      log.push(`swap ${parent} -> c1`);
       return { sha: "c1" };
-    },
-    async compareAndSwap(before, after) {
-      log.push(`swap ${before} -> ${after}`);
     },
     statusOf: (e) => ((e as { status?: number }).status ?? null),
   };
@@ -443,7 +441,7 @@ test("a service account is reviewed before its machine exists, then committed wi
   assert.match(JSON.stringify(seen.preview.files), /sub: mch_assigned-on-commit/);
   const { deps, log } = fakeRepo(files);
   const written: string[] = [];
-  const spy = { ...deps, createCommit: (p: string, c: Parameters<typeof deps.createCommit>[1]) => (written.push(c.files[0].text!), deps.createCommit(p, c)) };
+  const spy = { ...deps, commitAtHead: (p: string, c: Parameters<typeof deps.commitAtHead>[1]) => (written.push(c.files[0].text!), deps.commitAtHead(p, c)) };
   const out = await createServiceAccount(spy, fakeMachines().machines, fakeOwnership().ownership, { ...req, caller: etienne, label: "x", digest: seen.preview.digest });
   assert.equal(out.ok, true);
   assert.match(written[0], /sub: mch_new/);
@@ -487,7 +485,7 @@ test("invited people get an access level on the root; a legacy `admin: true` mea
 function committedFiles(files: Record<string, string>) {
   const repo = fakeRepo(files);
   const written: { path: string; text: string | null }[] = [];
-  const deps: IdentityDeps = { ...repo.deps, createCommit: (p, c) => (written.push(...c.files), repo.deps.createCommit(p, c)) };
+  const deps: IdentityDeps = { ...repo.deps, commitAtHead: (p, c) => (written.push(...c.files), repo.deps.commitAtHead(p, c)) };
   return { deps, log: repo.log, written };
 }
 

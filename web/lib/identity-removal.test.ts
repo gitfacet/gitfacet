@@ -93,9 +93,8 @@ function repo(files: Record<string, string>) {
   const deps: IdentityDeps = {
     loadHead: async () => ({ sha: "h1", model: await modelOf(files) }),
     readText: async (_sha, p) => files[p],
-    headSha: async () => "h1",
-    createCommit: async (_parent, change) => (commits.push(change.files), { sha: "c1" }),
-    compareAndSwap: async () => {},
+    gatewayHead: async () => "h1",
+    commitAtHead: async (_parent, change) => (commits.push(change.files), { sha: "c1" }),
     statusOf: (e) => ((e as { status?: number }).status ?? null),
   };
   return { deps, commits };

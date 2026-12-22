@@ -72,8 +72,7 @@ export async function declarationCommitAs(orgId: string, ctx: Awaited<ReturnType
   doc.setIn(["secrets", "ci"], next);
   const text = doc.toString({ lineWidth: 0 });
   if (new TextEncoder().encode(text).length > MAX_PERMISSIONS_BYTES) throw new Error("permissions file exceeds 65536 bytes");
-  const commit = await writable.deps.createCommit(ctx.sha, { files: [{ path, text }], message: "Update CI secret declarations" });
-  await writable.deps.compareAndSwap(ctx.sha, commit.sha);
+  const commit = await writable.deps.commitAtHead(ctx.sha, { files: [{ path, text }], message: "Update CI secret declarations" });
   return commit.sha;
 }
 

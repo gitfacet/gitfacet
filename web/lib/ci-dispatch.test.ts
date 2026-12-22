@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { authorizeDispatch, serializeCiRun } from "./ci-dispatch.ts";
 import { buildModel } from "./model.ts";
-import type { CiJob } from "./ci-workflow.ts";
+import { workflowDigest, type CiJob } from "./ci-workflow.ts";
 
 async function fixtureModel() {
   const files: Record<string, string> = {
@@ -264,4 +264,23 @@ test("workspace CI-minute quota reserves in-flight minutes and prevents concurre
   assert.equal(blocked.dispatched, false);
   assert.equal(blocked.run.reason, "quota_exceeded");
   assert.equal(blocked.run.ci_minutes_reserved, 0);
+});
+
+test("gateway grants bind partial CI dispatch to the actual job, pushers and workflow scope", async () => {
+  const model = await buildModel([], async () => { throw new Error("no directory in this facet"); });
+  const job: CiJob = { id: "test", as: "agent-ci", on: ["push:branch"], paths: [], run: ["echo ok"], timeout_minutes: 15 };
+  const grant = { trigger: "bob", agent: job.as, machine_id: "mch_ci", scope: ["eng"], digest: workflowDigest(job), pushers: ["bob"] };
+  const input = {
+    grant, model, job, workflowDir: "eng", workspaceId: "w", repoId: "r", ref: "topic",
+    upstreamHead: sha1, triggerEvent: "push:branch" as const, triggerIdentity: "bob", runner,
+    branchPushers: [{ commit_sha: sha1, pusher_identity: "bob" }], unmergedCommits: [sha1],
+  };
+  const allowed = authorizeDispatch(input);
+  assert.equal(allowed.dispatched, true);
+  assert.deepEqual(allowed.run.log_scope_folders, ["eng"]);
+  for (const change of [{ digest: "bad" }, { pushers: [] }, { trigger: "alice" }, { scope: ["other"] }, { agent: "agent-prod" }]) {
+    assert.equal(authorizeDispatch({ ...input, grant: { ...grant, ...change } }).dispatched, false);
+  }
+  assert.equal(authorizeDispatch({ ...input, unmergedCommits: [sha2] }).dispatched, false);
+  assert.equal(authorizeDispatch({ ...input, monthlyLimit: 0 }).dispatched, false);
 });

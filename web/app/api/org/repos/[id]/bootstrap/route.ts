@@ -1,6 +1,5 @@
 import { PROOF_COOKIE, verifiedLogin } from "@/lib/github-access";
 import { ACCOUNT_PROOF_COOKIE } from "@/lib/github-install";
-import { InstallationTokenError } from "@/lib/github-app";
 import {
   handleBootstrapGet,
   handleBootstrapPost,
@@ -17,7 +16,7 @@ import {
 } from "@/lib/server/session";
 import { checkStateSecret, reviewDigest } from "@/lib/github-state";
 import { appOrigin, readCookie } from "@/lib/server/http";
-import { githubApiUrl, githubWebUrl, requireEnv } from "@/lib/server/env";
+import { githubWebUrl, requireEnv } from "@/lib/server/env";
 import { bootstrapRepoCommit, bootstrapRepoInspect } from "@/lib/gateway-facet";
 import { findOrgRepoById } from "@/lib/server/repo-access";
 import { gatewayRepoPath } from "@/lib/workspace-paths";
@@ -31,7 +30,7 @@ export const dynamic = "force-dynamic";
 // authenticated Rust GitFacet gateway after the web proof checks pass.
 
 function routeDeps(): BootstrapRouteDeps<RepoRecord> {
-  const deps = {
+  return {
     appOrigin,
     currentSession,
     isOrgAdmin,
@@ -60,39 +59,31 @@ function routeDeps(): BootstrapRouteDeps<RepoRecord> {
       if (!workspace) throw new Error("workspace not found");
       return gatewayRepoPath(workspace.slug, repo);
     },
-    readToken: async () => "gateway",
-    repoToken: async () => ({ token: "gateway" }),
     reviewDigest: (content: string) =>
       reviewDigest(
         content,
         checkStateSecret(requireEnv("GITHUB_STATE_SECRET")),
       ),
     issuer,
-    githubApiUrl,
     githubWebUrl,
-    ["try" + "HeadSha"]: async (src: BootstrapRepoSource) => (await bootstrapRepoInspect({ repoPath: src.repoPath ?? `${src.owner}/${src.name}`, branch: src.branch, caller: src.caller })).head,
-    ["try" + "RawText"]: async (src: BootstrapRepoSource, sha: string, path: string) => {
-      const inspected = await bootstrapRepoInspect({ repoPath: src.repoPath ?? `${src.owner}/${src.name}`, branch: src.branch, caller: src.caller });
+    gatewayHead: async (src: BootstrapRepoSource) => (await bootstrapRepoInspect(src)).head,
+    readGatewayPolicyFile: async (src: BootstrapRepoSource, sha: string, path: string) => {
+      const inspected = await bootstrapRepoInspect(src);
       if (inspected.head !== sha) throw Object.assign(new Error("upstream branch changed"), { status: 409 });
       return inspected.policy_files[path] ?? inspected.org_files[path] ?? null;
     },
-    ["load" + "AclFilesAt"]: async (src: BootstrapRepoSource, sha: string): Promise<ExistingRepoAcl> => {
-      const inspected = await bootstrapRepoInspect({ repoPath: src.repoPath ?? `${src.owner}/${src.name}`, branch: src.branch, caller: src.caller });
+    readGatewayAcl: async (src: BootstrapRepoSource, sha: string): Promise<ExistingRepoAcl> => {
+      const inspected = await bootstrapRepoInspect(src);
       if (inspected.head !== sha) throw Object.assign(new Error("upstream branch changed"), { status: 409 });
       return {
         permFiles: Object.entries(inspected.policy_files).map(([path, text]) => ({ path, text })),
         groupFiles: Object.entries(inspected.org_files).filter(([path]) => path.startsWith(".org/groups/")).map(([path, text]) => ({ path, text })),
       };
     },
-    ["create" + "MultiFileCommit"]: async (src: BootstrapRepoSource, parent: string, files: BootstrapChange[], message: string, author?: { name: string; email: string }) => bootstrapRepoCommit({ repoPath: src.repoPath ?? `${src.owner}/${src.name}`, branch: src.branch, expectedUpstreamHead: parent, files, message, author, caller: src.caller }),
-    ["seed" + "EmptyRepoFiles"]: async (src: BootstrapRepoSource, files: BootstrapFile[], message: string, author?: { name: string; email: string }) => bootstrapRepoCommit({ repoPath: src.repoPath ?? `${src.owner}/${src.name}`, branch: src.branch, expectedUpstreamHead: null, files, message, author, caller: src.caller }),
-    ["compare" + "AndSwapBranch"]: async () => {},
+    commitBootstrapAtHead: async (src: BootstrapRepoSource, parent: string, files: BootstrapChange[], message: string, author?: { name: string; email: string }) => bootstrapRepoCommit({ ...src, expectedUpstreamHead: parent, files, message, author }),
+    initializeViaGateway: async (src: BootstrapRepoSource, files: BootstrapFile[], message: string, author?: { name: string; email: string }) => bootstrapRepoCommit({ ...src, expectedUpstreamHead: null, files, message, author }),
     statusOf: (err: unknown) => typeof (err as { status?: unknown })?.status === "number" ? (err as { status: number }).status : null,
-    isTokenError: (err: unknown) => err instanceof InstallationTokenError,
-    isNoWriteTokenError: (err: unknown) =>
-      err instanceof InstallationTokenError && err.failure !== "unavailable",
-  } as unknown as BootstrapRouteDeps<RepoRecord>;
-  return deps;
+  };
 }
 
 export async function GET(

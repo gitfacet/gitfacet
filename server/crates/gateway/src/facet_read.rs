@@ -109,6 +109,60 @@ fn policy_path(path: &str) -> bool {
     path == ".permissions" || path.ends_with("/.permissions") || path.starts_with(".org/")
 }
 
+// A partial reader cannot check an agent's whole scope from the visible policy
+// files. Validate visible jobs against the full ACL, without returning hidden rules.
+fn ci_grants(
+    acl: &acl::Acl,
+    trigger: &str,
+    pushers: &[String],
+    files: &BTreeMap<String, String>,
+) -> Value {
+    use acl::workflow::{
+        can_identities_dispatch_job, job_log_scope_folders, parse_workflow, workflow_digest,
+        workflow_dir_or_root,
+    };
+    let mut identities = pushers.to_vec();
+    identities.push(trigger.to_owned());
+    let mut grants = json!({});
+    if identities.iter().any(|name| !acl.users.contains_key(name)) {
+        return grants;
+    }
+    for (path, text) in files {
+        let Some(dir) = workflow_dir_or_root(path) else {
+            continue;
+        };
+        let Ok(workflow) = parse_workflow(path, text, dir, acl) else {
+            continue;
+        };
+        for (name, job) in workflow.jobs {
+            if !can_identities_dispatch_job(acl, dir, &job, &identities) {
+                continue;
+            }
+            let Some(machine) = acl
+                .users
+                .get(&job.as_identity)
+                .and_then(|u| u.sub.as_deref())
+            else {
+                continue;
+            };
+            let scope = job_log_scope_folders(acl, dir, &job);
+            // A secret declaration itself must also be in the caller's facet.
+            if job
+                .secrets_from
+                .as_ref()
+                .is_some_and(|folder| !files.contains_key(&format!("{folder}/.permissions")))
+            {
+                continue;
+            }
+            grants[path][name] = json!({
+                "trigger":trigger, "agent":job.as_identity, "machine_id":machine,
+                "digest":workflow_digest(&job), "scope":scope, "pushers":pushers,
+            });
+        }
+    }
+    grants
+}
+
 fn valid_blob_path(path: &str) -> bool {
     path.len() <= 4096
         && path
@@ -445,12 +499,8 @@ where
             }
             let empty = matches!(state, BranchState::Empty);
             if policy_only {
-                if !empty {
-                    return empty_policy("unlisted");
-                }
-                return json_response(
-                    json!({"status":"ok","default_branch":branch,"upstream_head":policy.main_head,"entries":[],"policy_files":{}}),
-                );
+                // A listed member with no grants must not even learn the upstream tip.
+                return empty_policy("unlisted");
             }
             let caller_groups = if empty {
                 acl.groups
@@ -497,8 +547,15 @@ where
                 )
             }
         };
-        // CI needs all declarations to check the agent scope and identify obsolete runners.
+        // Only the orphan sweep needs all declarations to identify obsolete runners.
         // Never expand a partial facet to satisfy that requirement.
+        let ci_pushers = match value.get("ci_pushers") {
+            Some(v) if policy_only => match serde_json::from_value::<Vec<String>>(v.clone()) {
+                Ok(names) if names.len() <= 512 => Some(names),
+                _ => return bad_request("invalid_ci_pushers"),
+            },
+            _ => None,
+        };
         let complete = policy_only && value["require_complete_policy"] == true;
         if complete {
             let Ok(rights) = self
@@ -527,9 +584,7 @@ where
             branch == session.tenant.default_branch()
                 && !entry.is_dir
                 && (policy_path(&entry.path)
-                    || (complete
-                        && (entry.path == ".gitfacet/ci.yaml"
-                            || entry.path.ends_with("/.gitfacet/ci.yaml"))))
+                    || (ci_pushers.is_some() && acl::workflow::is_workflow_path(&entry.path)))
         }) {
             let Some(blob) = self
                 .gw
@@ -568,10 +623,14 @@ where
             policy_files.insert(entry.path.clone(), text_value);
         }
         if policy_only {
-            return json_response(json!({
+            let mut response = json!({
                 "status":"ok","default_branch":branch,"upstream_head":policy.main_head,
                 "entries":tree_json(&tree),"policy_files":policy_files
-            }));
+            });
+            if let Some(pushers) = ci_pushers {
+                response["ci_jobs"] = ci_grants(&acl, &me, &pushers, &policy_files);
+            }
+            return json_response(response);
         }
         let is_repo_admin = acl.is_admin(&me);
         let caller_groups = acl

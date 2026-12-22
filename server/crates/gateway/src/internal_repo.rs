@@ -2,14 +2,14 @@
 //! The web application verifies organization administration and repository write proof
 //! before invoking bootstrap. The tenant resolver still checks the session subject.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use acl::push_policy::{
     check_push, render_refusals, Code, PushCommit, PushContext, MAX_RIGHTS_FILE_BYTES,
 };
 use axum::body::Body;
 use axum::http::{Request, Response, StatusCode};
-use gitacl_core::{AuthenticatedIdentity, Oid, RepoSession};
+use gitacl_core::{AuthenticatedIdentity, FanoutRequest, FanoutTarget, Oid, RepoSession};
 use serde_json::{json, Value};
 
 use crate::facet_read::{caller, json_response};
@@ -190,6 +190,20 @@ where
         }
         if let Some(h) = expected {
             fetch_base(&work, &url, branch, h).await?;
+            if bootstrap {
+                // Check names, including non-regular entries, on the immutable leased tree.
+                // Neither a preceding inspection nor the proposed replacement files are proof.
+                let paths = work
+                    .run(&["ls-tree", "-r", "-t", "--name-only", "-z", h])
+                    .await
+                    .map_err(|_| unavailable())?;
+                if paths.split_terminator('\0').any(acl::is_policy_file) {
+                    return Err(text(
+                        StatusCode::FORBIDDEN,
+                        "git-acl: repository already configured",
+                    ));
+                }
+            }
         }
         let tree = stage(&work, expected, &files)
             .await
@@ -301,17 +315,18 @@ where
         let branch = session.tenant.default_branch();
         let head = Oid::from_hex(sha).map_err(|_| unavailable())?;
         let facets = &self.gw.facets;
-        for (key, name) in facets
+        let registered: Vec<_> = facets
             .registered_facets(&session.cache_key())
             .await
             .map_err(|_| unavailable())?
-        {
-            if name == branch {
-                facets
-                    .arm_branch_revocation_fence(&key, branch, head)
-                    .await
-                    .map_err(|_| unavailable())?;
-            }
+            .into_iter()
+            .filter(|(_, name)| name == branch)
+            .collect();
+        for (key, _) in &registered {
+            facets
+                .arm_branch_revocation_fence(key, branch, head)
+                .await
+                .map_err(|_| unavailable())?;
         }
         let snapshot = self
             .gw
@@ -323,6 +338,70 @@ where
             return Err(conflict());
         }
         self.remember_branches(session, snapshot);
+        if registered.is_empty() {
+            return Ok(());
+        }
+
+        // Recompute access at the published head. Replaying a revoked filter would
+        // republish its old contents. New filters are materialized on first read.
+        let acl = self
+            .gw
+            .policy
+            .rules_at(session, sha)
+            .await
+            .map_err(|_| unavailable())?;
+        let mut active = HashMap::new();
+        for person in acl.users.keys() {
+            if let Some(view) = self
+                .gw
+                .policy
+                .view_native_at(session, sha, person)
+                .await
+                .map_err(|_| unavailable())?
+            {
+                let periods =
+                    gitfacet_engine::periods_codec::from_native_view_checked(&view, |commit| {
+                        Oid::from_hex(commit).ok()
+                    })
+                    .map_err(|_| unavailable())?;
+                if !periods.rules.is_empty() {
+                    active.insert(periods.filter_hash, periods);
+                }
+            }
+        }
+        let mut targets = Vec::new();
+        let mut obsolete = Vec::new();
+        for (key, branch) in registered {
+            if let Some(periods) = active.remove(&key.filter_hash) {
+                targets.push(FanoutTarget {
+                    key,
+                    branch,
+                    periods: Some(periods),
+                });
+            } else {
+                obsolete.push((key, branch));
+            }
+        }
+        // The engine clears each fence only after projecting this exact upstream tip.
+        let count = targets.len();
+        if count > 0 {
+            let outcome = facets
+                .publish_push_and_fanout(FanoutRequest {
+                    upstream_head: head,
+                    targets,
+                })
+                .await
+                .map_err(|_| unavailable())?;
+            if !outcome.failed.is_empty() || outcome.updated != count {
+                return Err(unavailable());
+            }
+        }
+        for (key, branch) in obsolete {
+            facets
+                .prune_facet_branch(&key, &branch)
+                .await
+                .map_err(|_| unavailable())?;
+        }
         Ok(())
     }
 }

@@ -1,13 +1,14 @@
+import type { CiJobGrant } from "./gateway-facet.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { verifyFlyCiOidcToken, verifyCiOidcToken, type CiOidcOptions } from "./ci-oidc.ts";
-import { foldersReadableBy, parseCiWorkflow } from "./ci-workflow.ts";
+import { foldersReadableBy, parseCiWorkflow, workflowDigest } from "./ci-workflow.ts";
 import { resolve, type RepoModel } from "./acl.ts";
 import { runnerName } from "./ci-provider.ts";
 import { dispatchDigest, type CiRun } from "./ci-dispatch.ts";
 export class CiClaimRefused extends Error { constructor() { super("claim_refused"); this.name = "CiClaimRefused"; } }
 export type CiClaimDeps = {
   loadRun(jobId: string): Promise<CiRun | null>;
-  loadMain(run: CiRun): Promise<{ model: RepoModel; workflowText: string; workflowPath: string; cloneUrl: string; upstreamRepo: string; machineId: string }>;
+  loadMain(run: CiRun): Promise<{ grant?: CiJobGrant; model: RepoModel; workflowText: string; workflowPath: string; cloneUrl: string; upstreamRepo: string; machineId: string }>;
   closeRefused(run: CiRun): Promise<void>;
   consume(run: CiRun, githubRunId: number | null, callbackHash: string, jti: string, now: Date): Promise<boolean>;
   mintJwt(machineId: string, seconds: number, claims: Record<string, unknown>): Promise<{ token: string }>;
@@ -41,9 +42,18 @@ export async function claimCiJob(deps: CiClaimDeps, input: { job_id: string; oid
   try { job = parseCiWorkflow(main.workflowPath, main.workflowText, run.workflow_dir).jobs[run.job_name]; } catch { job = undefined; }
   const expectedRepo = runnerName(run.runner_provider, run.workspace_id, run.repo_id, run.secrets_from);
   const recordedScope = new Set(run.log_scope_folders);
-  const invalid = !job || job.as !== run.agent_identity || (job.secrets_from ?? undefined) !== (run.secrets_from ?? undefined) || dispatchDigest(job, main.model, run.runner_provider) !== run.workflow_digest || run.runner_repo !== expectedRepo ||
-    (job.secrets_from && resolve(main.model, job.as, job.secrets_from, "dir").role === "none") ||
-    foldersReadableBy(main.model, job?.as ?? "").some((folder) => !recordedScope.has(folder) || [run.trigger_identity, ...(run.branch_pushers ?? [])].some((identity) => resolve(main.model, identity, folder, "dir").role === "none"));
+  const grant = main.grant;
+  const scopeInvalid = grant
+    ? !job || grant.trigger !== run.trigger_identity || grant.agent !== run.agent_identity ||
+      grant.machine_id !== main.machineId || grant.digest !== workflowDigest(job) ||
+      !grant.scope.includes(run.workflow_dir) || grant.scope.some(folder => !recordedScope.has(folder)) ||
+      (run.branch_pushers ?? []).some(pusher => !grant.pushers.includes(pusher)) ||
+      (job.secrets_from && !grant.scope.includes(job.secrets_from))
+    : (job?.secrets_from && resolve(main.model, job.as, job.secrets_from, "dir").role === "none") ||
+      foldersReadableBy(main.model, job?.as ?? "").some((folder) => !recordedScope.has(folder) ||
+        [run.trigger_identity, ...(run.branch_pushers ?? [])].some((identity) => resolve(main.model, identity, folder, "dir").role === "none"));
+  const invalid = !job || job.as !== run.agent_identity || (job.secrets_from ?? undefined) !== (run.secrets_from ?? undefined) ||
+    dispatchDigest(job, main.model, run.runner_provider) !== run.workflow_digest || run.runner_repo !== expectedRepo || scopeInvalid;
   if (invalid) { await deps.closeRefused(run); throw new CiClaimRefused(); }
   const callback_token = randomBytes(32).toString("base64url"); const jti = randomBytes(16).toString("hex");
   const { token } = await deps.mintJwt(main.machineId, 900, { ci_job_id: run.job_id, ci_head_sha: run.head_sha, ci_workspace_id: run.workspace_id, ci_repo: main.upstreamRepo, jti, ci_single_use: true });

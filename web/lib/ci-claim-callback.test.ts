@@ -253,6 +253,26 @@ test("mutual GitHub OIDC claim verifies JWKS + rotation, binds run_id atomically
   await assert.rejects(() => claimCiJob(makeDeps(), { job_id: storedRun.job_id, oidc_token: rotatedJwt }), CiClaimRefused);
   assert.equal(storedRun.status, "refused");
 
+  // The gateway rechecks the full ACL, including folders absent from the trigger's facet.
+  const grant = {
+    trigger: "alice", agent: "agent-prod", machine_id: "mch_prod",
+    digest: workflowDigest(parsedJob), pushers: ["alice"], scope: ["app", "app/prod"],
+  };
+  const withGrant = (current: typeof grant) => makeDeps({
+    loadMain: async run => ({ ...await makeDeps().loadMain(run), grant: current }),
+  });
+  const scopedRun = () => ({ ...baseRun(), log_scope_folders: [...grant.scope] });
+  for (const change of [{ scope: [...grant.scope, "new"] }, { pushers: [] }, { machine_id: "mch_other" }, { digest: "stale" }]) {
+    storedRun = scopedRun();
+    await assert.rejects(() => claimCiJob(withGrant({ ...grant, ...change }), {
+      job_id: storedRun.job_id, oidc_token: rotatedJwt,
+    }), CiClaimRefused);
+    assert.equal(storedRun.status, "refused");
+  }
+  storedRun = scopedRun();
+  const authorized = await claimCiJob(withGrant(grant), { job_id: storedRun.job_id, oidc_token: rotatedJwt });
+  assert.equal(authorized.token, "jwt_scoped_15m");
+
   // 7. Failing JWT mint never consumes the queued run
   storedRun = baseRun();
   let consumeCalled = 0;

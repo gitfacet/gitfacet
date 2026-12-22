@@ -638,10 +638,9 @@ export type ExecuteRepoBootstrapRequest = {
 
 export type ExecuteRepoBootstrapDeps = {
   inspect(username?: string): Promise<BootstrapExecutionInspection>;
-  tryHeadSha(): Promise<string | null>;
-  createMultiFileCommit(parent: string, files: BootstrapChange[], message: string, author?: { name: string; email: string }): Promise<{ sha: string }>;
-  seedEmptyRepoFiles(files: BootstrapFile[], message: string, author?: { name: string; email: string }): Promise<{ sha: string }>;
-  compareAndSwapBranch(before: string, after: string): Promise<void>;
+  gatewayHead(): Promise<string | null>;
+  commitBootstrapAtHead(parent: string, files: BootstrapChange[], message: string, author?: { name: string; email: string }): Promise<{ sha: string }>;
+  initializeViaGateway(files: BootstrapFile[], message: string, author?: { name: string; email: string }): Promise<{ sha: string }>;
   statusOf?(error: unknown): number | null;
   /** Digest of what would be committed: checked against the reviewed one on every attempt. */
   digestOf?(inspection: BootstrapExecutionInspection): string;
@@ -658,7 +657,7 @@ function bootstrapFailure(failure: PushFailure): ExecuteRepoBootstrapOutcome {
   return { ok: false, status: BOOTSTRAP_FAILURE_STATUS[failure], error: failure, message: PUSH_FAILURE_TEXT[failure] };
 }
 
-/** Checks, commits, and compare-and-swaps a bootstrap without embedding HTTP or storage concerns. */
+/** Submit each reviewed bootstrap as a single conditional gateway write. */
 export async function executeRepoBootstrap(deps: ExecuteRepoBootstrapDeps, req: ExecuteRepoBootstrapRequest): Promise<ExecuteRepoBootstrapOutcome> {
   const attempts = deps.maxAttempts ?? 3;
   for (let attempt = 1; attempt <= attempts; attempt++) {
@@ -691,17 +690,13 @@ export async function executeRepoBootstrap(deps: ExecuteRepoBootstrapDeps, req: 
     const author = req.authorEmail ? { name: inspection.username, email: req.authorEmail } : undefined;
     try {
       const commit = inspection.sha
-        ? await deps.createMultiFileCommit(inspection.sha, inspection.commitFiles ?? inspection.proposedFiles, inspection.commitMessage, author)
-        : await deps.seedEmptyRepoFiles(inspection.proposedFiles, inspection.commitMessage, author);
-      if (!inspection.sha) {
-        return { ok: true, commitSha: commit.sha, files: inspection.proposedFiles.map((f) => f.path), memberName: inspection.username, attempts: attempt };
-      }
-      await deps.compareAndSwapBranch(inspection.sha, commit.sha);
+        ? await deps.commitBootstrapAtHead(inspection.sha, inspection.commitFiles ?? inspection.proposedFiles, inspection.commitMessage, author)
+        : await deps.initializeViaGateway(inspection.proposedFiles, inspection.commitMessage, author);
       return { ok: true, commitSha: commit.sha, files: inspection.proposedFiles.map((f) => f.path), memberName: inspection.username, attempts: attempt };
     } catch (error) {
       const status = deps.statusOf?.(error) ?? null;
       if (status === null) throw error;
-      const now = await deps.tryHeadSha().catch(() => null);
+      const now = await deps.gatewayHead().catch(() => null);
       if (now && now !== inspection.sha) continue;
       return bootstrapFailure(status === 0 ? "unavailable" : classifyPushFailure(status, String((error as Error).message ?? "")));
     }
@@ -710,7 +705,7 @@ export async function executeRepoBootstrap(deps: ExecuteRepoBootstrapDeps, req: 
 }
 
 export type BootstrapRouteRepo = { id: string; installationId: number | null; storageProvider?: "byo_github" | "managed_github"; githubRepo: string; defaultBranch: string; enabled: boolean };
-export type BootstrapRepoSource = { apiUrl: string; owner: string; name: string; branch: string; token: string; repoPath?: string; caller?: { iss?: string; sub: string; emails: string[] } };
+export type BootstrapRepoSource = { branch: string; repoPath: string; caller: { iss?: string; sub: string; emails: string[] } };
 
 export type BootstrapRouteDeps<Repo extends BootstrapRouteRepo = BootstrapRouteRepo> = {
   appOrigin(req: Request): string | undefined;
@@ -721,25 +716,19 @@ export type BootstrapRouteDeps<Repo extends BootstrapRouteRepo = BootstrapRouteR
   verifiedAccess(req: Request, target: { userId: string; orgId: string; repoId: string; installationId: number | null }): { login: string } | null;
   findOrgRepoById(orgId: string, id: string): Promise<Repo | null>;
   gatewayRepoPath?(orgId: string, repo: Repo): string | Promise<string>;
-  readToken(repo: Repo): Promise<string>;
-  repoToken(repo: Repo): Promise<{ token: string }>;
   /**
    * Keyed digest of what a person reviewed. Keyed because it also covers lines they aren't shown: a
    * plain hash would let them check guesses about those.
    */
   reviewDigest(content: string): string;
   issuer(): string;
-  githubApiUrl(): string;
   githubWebUrl(): string;
-  tryHeadSha(src: BootstrapRepoSource): Promise<string | null>;
-  tryRawText(src: BootstrapRepoSource, sha: string, path: string): Promise<string | null>;
-  loadAclFilesAt(src: BootstrapRepoSource, sha: string): Promise<ExistingRepoAcl>;
-  createMultiFileCommit(src: BootstrapRepoSource, parent: string, files: BootstrapChange[], message: string, author?: { name: string; email: string }): Promise<{ sha: string }>;
-  seedEmptyRepoFiles(src: BootstrapRepoSource, files: BootstrapFile[], message: string, author?: { name: string; email: string }): Promise<{ sha: string }>;
-  compareAndSwapBranch(src: BootstrapRepoSource, before: string, after: string): Promise<void>;
+  gatewayHead(src: BootstrapRepoSource): Promise<string | null>;
+  readGatewayPolicyFile(src: BootstrapRepoSource, sha: string, path: string): Promise<string | null>;
+  readGatewayAcl(src: BootstrapRepoSource, sha: string): Promise<ExistingRepoAcl>;
+  commitBootstrapAtHead(src: BootstrapRepoSource, parent: string, files: BootstrapChange[], message: string, author?: { name: string; email: string }): Promise<{ sha: string }>;
+  initializeViaGateway(src: BootstrapRepoSource, files: BootstrapFile[], message: string, author?: { name: string; email: string }): Promise<{ sha: string }>;
   statusOf(err: unknown): number | null;
-  isTokenError(err: unknown): boolean;
-  isNoWriteTokenError(err: unknown): boolean;
 };
 
 type BootstrapContext<Repo extends BootstrapRouteRepo = BootstrapRouteRepo> = {
@@ -761,21 +750,20 @@ async function bootstrapContext<Repo extends BootstrapRouteRepo>(req: Request, i
   if (!identity || !repo || !repo.enabled) return null;
   const verified = deps.verifiedAccess(req, { userId: session.userId, orgId: session.orgId, repoId: repo.id, installationId: repo.installationId });
   if (write && !verified) return "unverified";
-  const token = write ? (await deps.repoToken(repo)).token : await deps.readToken(repo);
   const [owner, name] = repo.githubRepo.split("/");
   const repoPath = deps.gatewayRepoPath ? await deps.gatewayRepoPath(session.orgId, repo) : `${owner}/${name}`;
-  return { orgId: session.orgId, identity, repo, src: { apiUrl: deps.githubApiUrl(), owner, name, branch: repo.defaultBranch, token, repoPath, caller: { sub: identity.sub, emails: identity.emails } }, verified };
+  return { orgId: session.orgId, identity, repo, src: { branch: repo.defaultBranch, repoPath, caller: { ...identity, iss: deps.issuer() } }, verified };
 }
 
 async function inspectRouteBootstrap<Repo extends BootstrapRouteRepo>(ctx: BootstrapContext<Repo>, deps: BootstrapRouteDeps<Repo>, username?: string): Promise<BootstrapExecutionInspection> {
   const issuerUrl = deps.issuer();
   if (!issuerUrl) throw new BootstrapError("issuer_missing", "OIDC issuer is not configured.");
-  const sha = await deps.tryHeadSha(ctx.src);
-  const [identitiesText, usersText] = sha ? await Promise.all([deps.tryRawText(ctx.src, sha, IDENTITIES_PATH), deps.tryRawText(ctx.src, sha, USERS_PATH)]) : [null, null];
+  const sha = await deps.gatewayHead(ctx.src);
+  const [identitiesText, usersText] = sha ? await Promise.all([deps.readGatewayPolicyFile(ctx.src, sha, IDENTITIES_PATH), deps.readGatewayPolicyFile(ctx.src, sha, USERS_PATH)]) : [null, null];
   const needsAclScan = !!sha && identitiesText === null && usersText === null;
-  const existingAcl = needsAclScan ? await deps.loadAclFilesAt(ctx.src, sha) : null;
+  const existingAcl = needsAclScan ? await deps.readGatewayAcl(ctx.src, sha) : null;
   const joining = !!ctx.verified && !!sha && !needsAclScan;
-  const permissionsText = joining ? await deps.tryRawText(ctx.src, sha, ".permissions") : null;
+  const permissionsText = joining ? await deps.readGatewayPolicyFile(ctx.src, sha, ".permissions") : null;
   return buildBootstrapInspection({
     sha,
     identitiesText,
@@ -827,11 +815,7 @@ export async function handleBootstrapGet<Repo extends BootstrapRouteRepo>(req: R
   }
 }
 
-/**
- * Handles the one direct GitHub write boundary in the web app. This route is intentionally limited
- * to initial onboarding, before `.org/identities.yaml` exists, and keeps the matching folder and
- * reserved-name validation in this module. Every post-bootstrap mutation uses the gateway.
- */
+/** The gateway checks the leased tree before publishing the reviewed bootstrap. */
 export async function handleBootstrapPost<Repo extends BootstrapRouteRepo>(req: Request, id: string, deps: BootstrapRouteDeps<Repo>): Promise<Response> {
   if (!checkOrigin(req.headers.get("origin"), deps.appOrigin(req))) return bootstrapFail(403, "bad_origin");
   const body = (await req.json().catch(() => null)) as { confirm?: unknown; username?: unknown; join?: unknown; digest?: unknown } | null;
@@ -848,10 +832,9 @@ export async function handleBootstrapPost<Repo extends BootstrapRouteRepo>(req: 
     const result = await executeRepoBootstrap(
       {
         inspect: (username) => inspectRouteBootstrap(c, deps, username),
-        tryHeadSha: () => deps.tryHeadSha(c.src),
-        createMultiFileCommit: (parent, files, message, author) => deps.createMultiFileCommit(c.src, parent, files, message, author),
-        seedEmptyRepoFiles: (files, message, author) => deps.seedEmptyRepoFiles(c.src, files, message, author),
-        compareAndSwapBranch: (before, after) => deps.compareAndSwapBranch(c.src, before, after),
+        gatewayHead: () => deps.gatewayHead(c.src),
+        commitBootstrapAtHead: (parent, files, message, author) => deps.commitBootstrapAtHead(c.src, parent, files, message, author),
+        initializeViaGateway: (files, message, author) => deps.initializeViaGateway(c.src, files, message, author),
         statusOf: (err) => deps.statusOf(err),
         digestOf: (i) => deps.reviewDigest(reviewedContent(i)),
       },
@@ -866,10 +849,6 @@ export async function handleBootstrapPost<Repo extends BootstrapRouteRepo>(req: 
       memberName: result.memberName,
     });
   } catch (err) {
-    if (deps.isTokenError(err)) {
-      const f: PushFailure = deps.isNoWriteTokenError(err) ? "no_write" : "unavailable";
-      return bootstrapFail(f === "no_write" ? 403 : 503, f, PUSH_FAILURE_TEXT[f]);
-    }
     console.error("bootstrap POST: unavailable");
     return bootstrapFail(503, "unavailable");
   }

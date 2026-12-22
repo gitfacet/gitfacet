@@ -53,7 +53,7 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
   const pg = new PGlite();
   t.after(() => pg.close());
   await pg.exec("CREATE TABLE workspaces(id uuid PRIMARY KEY); CREATE TABLE workspace_repos(id uuid PRIMARY KEY, workspace_id uuid, UNIQUE(id,workspace_id))");
-  for (const migration of ["0011_pull_requests", "0012_ci_runner_settings", "0013_ci_runs", "0015_ci_fly_machines"]) {
+  for (const migration of ["0011_pull_requests", "0012_ci_runner_settings", "0013_ci_runs", "0015_ci_fly_machines", "0017_ci_trigger_subject"]) {
     await pg.exec(readFileSync(new URL("../db/migrations/" + migration + ".sql", import.meta.url), "utf8"));
   }
   await pg.query("INSERT INTO workspace_repos VALUES($1,$2)", [repo, workspace]);
@@ -254,7 +254,8 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
     const revoked = structuredClone(model);
     revoked.perms.prod.folder.secrets_ci = [];
     assert.notEqual(dispatchDigest(parseCiWorkflow(".gitfacet/ci.yaml", workflowText, "").jobs[name], revoked, "fly"), run.workflow_digest);
-    await db.withTransaction(tx => insertCiRun(tx, run));
+    await db.withTransaction(tx => insertCiRun(tx, run, "user_alice"));
+    assert.equal((await db.query("SELECT trigger_subject FROM ci_runs WHERE job_id=$1", [run.job_id])).rows[0].trigger_subject, "user_alice");
     await check("queued");
     await client.ensureApp(runner.repoName, runner.org);
     if (failing) await client.setSecret(app, "SSH_KEY", pem);

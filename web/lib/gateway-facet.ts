@@ -27,7 +27,16 @@ export type FacetBranchesResponse = {
   default_branch: string;
   branches: FacetBranch[];
 };
+export type CiJobGrant = {
+  trigger: string;
+  agent: string;
+  machine_id: string;
+  digest: string;
+  scope: string[];
+  pushers: string[];
+};
 export type FacetPolicyResponse = {
+  ci_jobs?: Record<string, Record<string, CiJobGrant>>;
   status: "ok" | "unlisted" | "empty_repo";
   upstream_head: string | null;
   default_branch: string;
@@ -126,10 +135,11 @@ export function comparePulls(repoPath: string, caller: FacetCaller, items: unkno
 }
 
 export function fetchFacetPolicy(
-  request: { repoPath: string; branch?: string; caller: FacetCaller; requireCompletePolicy?: boolean },
+  request: { repoPath: string; branch?: string; caller: FacetCaller; requireCompletePolicy?: boolean; ciPushers?: string[] },
   fetchImpl: typeof fetch = fetch,
 ): Promise<FacetPolicyResponse> {
   return post("/internal/facet/policy", {
+    ...(request.ciPushers ? { ci_pushers: request.ciPushers } : {}),
     ...(request.requireCompletePolicy ? { require_complete_policy: true } : {}),
     repo_path: request.repoPath,
     ...(request.branch ? { branch: request.branch } : {}),

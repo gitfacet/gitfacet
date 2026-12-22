@@ -72,7 +72,7 @@ test("end-to-end Foundation 4 lifecycle: no-secret isolation, sealed deposit, OI
       ].join("\n"),
       "app/prod/.permissions": `version: 2\ninherit: false\ngrants:\n  alice: admin\n${caroleReadsProd ? "  carole: read\n" : ""}  agent-prod: read\nsecrets:\n  ci: [${declaredSecrets.join(", ")}]\n`,
     };
-    return buildModel(Object.keys(files).map((p) => ({ path: p, type: "file" as const })), async (p) => files[p]);
+    return buildModel([{ path: "app", type: "dir" }, ...Object.keys(files).map((p) => ({ path: p, type: "file" as const }))], async (p) => files[p]);
   };
 
   // 4. Push:main + PR dispatch (with pr_number preserved) -> immediate push revocation removes LEGACY_TOKEN before GitHub cleanup!

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
-import { fetchFacetBlob, fetchFacetBlobs, fetchFacetBranches, fetchFacetTree } from "./gateway-facet.ts";
+import { fetchFacetBlob, fetchFacetBlobs, fetchFacetBranches, fetchFacetPolicy, fetchFacetTree } from "./gateway-facet.ts";
 
 process.env.GITACL_GATEWAY_INTERNAL_URL = "https://gateway.example";
 process.env.INTERNAL_API_SECRET = "a".repeat(32);
@@ -116,4 +116,15 @@ test("facet gateway configuration fails closed when environment is missing or in
     if (previous.url === undefined) delete process.env.GITACL_GATEWAY_INTERNAL_URL; else process.env.GITACL_GATEWAY_INTERNAL_URL = previous.url;
     if (previous.secret === undefined) delete process.env.INTERNAL_API_SECRET; else process.env.INTERNAL_API_SECRET = previous.secret;
   }
+});
+
+test("CI policy checks bind pushers to the caller without requiring the whole directory", async () => {
+  const caller = { sub: "user_bob", emails: [], iss: "https://issuer.example" };
+  await fetchFacetPolicy({ repoPath: "ws/repo", branch: "main", caller, ciPushers: ["bob"] }, async (url, init) => {
+    assert.equal(String(url), "https://gateway.example/internal/facet/policy");
+    assert.deepEqual(JSON.parse(String(init?.body)), {
+      repo_path: "ws/repo", branch: "main", caller, ci_pushers: ["bob"],
+    });
+    return Response.json({ status: "unlisted", upstream_head: null, entries: [], policy_files: {} });
+  });
 });

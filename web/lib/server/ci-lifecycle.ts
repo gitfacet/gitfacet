@@ -5,7 +5,7 @@ import { syncCiCheckRun } from "./ci-check-runs.ts";
 import type { Queryable } from "./db.ts";
 
 // The caller supplies the same transaction for the run, its log and PR check.
-export async function insertCiRun(tx: Queryable, run: CiRun, triggerSubject?: string) {
+export async function insertCiRun(tx: Queryable, run: CiRun, triggerSubject: string) {
   await tx.query(
     `INSERT INTO ci_runs(
        job_id,workspace_id,repo_id,trigger_event,ref,head_sha,job_name,workflow_dir,workflow_digest,
@@ -18,7 +18,7 @@ export async function insertCiRun(tx: Queryable, run: CiRun, triggerSubject?: st
       run.workflow_dir, run.workflow_digest, run.secrets_from ?? null, run.trigger_identity, JSON.stringify(run.branch_pushers),
       run.agent_identity, run.runner_repo, run.runner_org, run.runner_installation_id, JSON.stringify(run.log_scope_folders),
       run.status, run.conclusion ?? null, run.reason ?? null, run.claim_deadline, run.timeout_minutes, run.ci_minutes_reserved,
-      run.ci_minutes_used, run.pr_number ?? null, run.runner_provider, triggerSubject ?? null],
+      run.ci_minutes_used, run.pr_number ?? null, run.runner_provider, triggerSubject],
   );
   await syncCiCheckRun(tx, run);
 }

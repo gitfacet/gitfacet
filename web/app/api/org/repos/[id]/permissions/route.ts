@@ -90,7 +90,7 @@ export async function POST(
     if (target instanceof Response) return target;
     const deps = {
       ...target.deps,
-      createCommit: (
+      commitAtHead: (
         parent: string,
         file: {
           path: string;
@@ -99,7 +99,7 @@ export async function POST(
           author?: { name: string; email: string };
         },
       ) =>
-        target.deps.createCommit(parent, {
+        target.deps.commitAtHead(parent, {
           files: [{ path: file.path, text: file.text }],
           message: file.message,
           author: file.author,

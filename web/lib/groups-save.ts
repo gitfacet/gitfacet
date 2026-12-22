@@ -155,12 +155,11 @@ export async function saveGroupChange(deps: IdentityDeps, req: { change: GroupRe
     }
     const email = req.caller.emails[0];
     try {
-      const commit = await deps.createCommit(head.sha, { files: plan.files, message: plan.message, author: email ? { name: who.me, email } : undefined });
-      await deps.compareAndSwap(head.sha, commit.sha);
+      const commit = await deps.commitAtHead(head.sha, { files: plan.files, message: plan.message, author: email ? { name: who.me, email } : undefined });
       return { ok: true, commitSha: commit.sha, attempts: attempt };
     } catch (err) {
       if (deps.statusOf(err) === null) throw err;
-      const now = await deps.headSha().catch(() => null);
+      const now = await deps.gatewayHead().catch(() => null);
       if (now && now !== head.sha) continue; // someone pushed in between: check again on the new head
       return fromGitHubError(deps, err);
     }

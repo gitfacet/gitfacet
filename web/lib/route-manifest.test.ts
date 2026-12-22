@@ -14,7 +14,7 @@ for (const item of readdirSync(resolve(root, "app"), { recursive: true, withFile
   if (!item.isFile()) continue;
   const file = relative(root, resolve(item.parentPath, item.name)).split(sep).join("/");
   sources.set(file, read(file));
-  if (/\.[cm]?[jt]sx?$/.test(file)) modules.set(file, parseModule(file));
+  if (/\.[cm]?[jt]sx?$/.test(file)) modules.set(file, parseModule(file, sources.get(file)));
 }
 
 function parseModule(file: string, source = read(file)) {
@@ -255,26 +255,54 @@ test("every mutating handler enforces the declared origin check or a reviewed ex
 });
 
 // Fold literal fragments before inspecting endpoint paths or computed property names.
-function stringShape(node: Node): string {
+function stringShape(node: Node, constants: ReadonlyMap<string, string>): string {
+  if (node.type === "Identifier") return constants.get(node.name) ?? "{dynamic}";
+  if (node.type === "TSAsExpression" || node.type === "TSSatisfiesExpression") {
+    return stringShape(node.expression, constants);
+  }
   if (node.type === "StringLiteral") return node.value;
   if (node.type === "BinaryExpression" && node.operator === "+") {
-    return stringShape(node.left) + stringShape(node.right);
+    return stringShape(node.left, constants) + stringShape(node.right, constants);
   }
   if (node.type === "TemplateLiteral") {
     return node.quasis.map((q, i) => (q.value.cooked ?? q.value.raw) +
-      (i < node.expressions.length ? stringShape(node.expressions[i]) : "")).join("");
+      (i < node.expressions.length ? stringShape(node.expressions[i], constants) : "")).join("");
   }
   return "{dynamic}";
 }
 
 function checkReaderBoundary(file: string, program: Node) {
-  const forbidden = new Set(["rawText", "rawBlobText", "fetchFacetBlob", "tryRawText"]);
+  const forbidden = new Set([
+    "rawText", "rawBlobText", "fetchFacetBlob", "tryRawText", "headSha", "tryHeadSha",
+    "loadAclFilesAt", "loadRepo", "createMultiFileCommit", "seedEmptyRepoFiles",
+    "compareAndSwapBranch", "readTokenForRepo", "writeTokenForRepo", "@/lib/github",
+  ]);
+  const constants = new Map<string, string>();
+  for (const declaration of nodes(program, "VariableDeclaration")) {
+    if (declaration.kind !== "const") continue;
+    for (const { id, init } of declaration.declarations) {
+      if (id.type === "Identifier" && init) constants.set(id.name, stringShape(init, constants));
+    }
+  }
   const ids = nodes(program, "Identifier");
   for (const id of ids) {
     assert.ok(!forbidden.has(id.name), file + " must not use " + id.name);
   }
   const strings = [...nodes(program, "StringLiteral"), ...nodes(program, "TemplateLiteral"),
-    ...nodes(program, "BinaryExpression")].map(stringShape);
+    ...nodes(program, "BinaryExpression")].map((node) => stringShape(node, constants));
+  // A property key may be an identifier bound to a constant expression.
+  traverseFast(program, (node) => {
+    if ((node.type === "ObjectProperty" || node.type === "ObjectMethod") && node.computed) {
+      strings.push(stringShape(node.key, constants));
+    }
+    if ((node.type === "MemberExpression" || node.type === "OptionalMemberExpression") && node.computed) {
+      strings.push(stringShape(node.property, constants));
+    }
+    if (node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
+        node.callee.object.type === "Identifier" && node.callee.object.name === "Object" &&
+        node.callee.property.type === "Identifier" && node.callee.property.name === "defineProperty" &&
+        node.arguments[1]) strings.push(stringShape(node.arguments[1], constants));
+  });
   const github = ids.some((id) => id.name === "githubApiUrl") ||
     strings.some((s) => s.includes("api.github.com") || s.includes("/repos/"));
   for (const value of strings) {
@@ -293,6 +321,9 @@ test("reader boundary detects aliases and computed names without scanning commen
   const check = (source: string) => checkReaderBoundary("sample.ts", parseModule("sample.ts", source));
   check("// fetchFacetBlob");
   assert.throws(() => check('import { fetchFacetBlob as read } from "@/lib/gateway-facet"'));
+  assert.throws(() => check('const prefix = "head"; const key = prefix + "Sha"; Object.defineProperty(deps, key, {})'), /headSha/);
+  assert.throws(() => check('const deps = { ["try" + "RawText"]: read }'), /tryRawText/);
+  assert.throws(() => check('const prefix = "load"; api[prefix + "AclFilesAt"]()'), /loadAclFilesAt/);
   assert.throws(() => check('gateway["fetchFacet" + "Blob"](input)'));
   assert.throws(() => check('fetch(`/repos/${repo}/contents/${path}`)'));
 });
@@ -304,5 +335,7 @@ test("SEC-29: web routes and repository writer contain no direct GitHub content 
     assert.doesNotMatch(source, /\/repos\/[^\s"'`]*?\/contents\b|\/git\/blobs\b/, file);
     if (!modules.has(file)) assert.doesNotMatch(source, /\b(?:rawText|rawBlobText|tryRawText|fetchFacetBlob)\b/, file);
   }
-  assert.doesNotMatch(read("lib/server/repo-write.ts"), forbidden, "lib/server/repo-write.ts");
+  const writer = "lib/server/repo-write.ts";
+  assert.doesNotMatch(read(writer), forbidden, writer);
+  checkReaderBoundary(writer, parseModule(writer));
 });
