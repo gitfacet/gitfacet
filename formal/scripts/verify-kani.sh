@@ -55,7 +55,7 @@ run_one() {
   local harness_target="$TARGET/$harness"
   mkdir -p "$harness_target"
   /usr/bin/time -v -o "$time_file" \
-    CARGO_TARGET_DIR="$harness_target" cargo --locked kani --manifest-path "$SERVER/Cargo.toml" -p "$package" \
+    env CARGO_TARGET_DIR="$harness_target" cargo --locked kani --manifest-path "$SERVER/Cargo.toml" -p "$package" \
       --harness "$harness" --jobs 4 --output-format terse >"$log" 2>&1
   rc=$?
   set -e
