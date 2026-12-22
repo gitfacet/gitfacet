@@ -1790,12 +1790,18 @@ else
 import json, pathlib, re, subprocess, sys
 
 def load_yaml(path):
+    def normalize_on(workflow):
+        for alias in (True, "true"):
+            if alias in workflow:
+                workflow["on"] = workflow.pop(alias)
+        return workflow
+
     try:
         import yaml
-        return yaml.safe_load(open(path, encoding="utf-8"))
+        return normalize_on(yaml.safe_load(open(path, encoding="utf-8")))
     except ImportError:
-        return json.loads(subprocess.check_output(
-            ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))", path], text=True))
+        return normalize_on(json.loads(subprocess.check_output(
+            ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))", path], text=True)))
 
 wf = load_yaml(sys.argv[1])
 jobs = wf["jobs"]
@@ -1883,7 +1889,7 @@ except FileNotFoundError:
     live = None
     failures.append("cd-e2e-live.yml: workflow file is missing")
 if live:
-    if live.get("on", live.get(True, {}))["workflow_run"].get("workflows") != ["ci"]:
+    if live.get("on")["workflow_run"].get("workflows") != ["ci"]:
         failures.append("cd-e2e-live.yml: must follow ci")
     build = next((s for s in live["jobs"]["live"]["steps"] if str(s.get("uses", "")).startswith("docker/build-push-action@")), {})
     cache = str(build.get("with", {}).get("cache-from", ""))

@@ -63,16 +63,22 @@ python3 - <<'PY'
 import base64, fnmatch, glob, gzip, json, os, pathlib, subprocess, zlib
 
 def parse_yaml(path: str):
+    def normalize_on(workflow):
+        for alias in (True, "true"):
+            if alias in workflow:
+                workflow["on"] = workflow.pop(alias)
+        return workflow
+
     try:
         import yaml  # type: ignore
         with open(path, encoding="utf-8") as f:
-            return yaml.safe_load(f)
+            return normalize_on(yaml.safe_load(f))
     except ImportError:
         out = subprocess.check_output(
             ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))", path],
             text=True,
         )
-        return json.loads(out)
+        return normalize_on(json.loads(out))
 
 workflows = {pathlib.Path(p).name: parse_yaml(p) for p in sorted(glob.glob(".github/workflows/*.yml"))}
 assert {"ci.yml", "cd-e2e-live.yml", "cd-saas.yml", "cd-public-pr.yml", "cd-public-verify.yml"}.issubset(workflows.keys()), workflows.keys()
@@ -92,7 +98,7 @@ import re
 def write_permissions(perms):
     return perms == "write-all" or isinstance(perms, dict) and perms.get("contents") == "write"
 for name, wf in workflows.items():
-    trigger = wf.get("on", wf.get(True, {})) or {}
+    trigger = wf.get("on") or {}
     if "workflow_run" not in trigger:
         continue
     assert not write_permissions(wf.get("permissions")), f"{name}: workflow_run workflow grants contents: write"
@@ -100,7 +106,7 @@ for name, wf in workflows.items():
         assert not write_permissions(job.get("permissions")), f"{name}:{job_id}: workflow_run job grants contents: write"
 
 # A workflow started by workflow_run after another workflow_run-started one only gets read access to the Actions cache: `cache-to` fails its build.
-wr = {wf.get("name"): ((wf.get("on", wf.get(True)) or {}).get("workflow_run") or {}).get("workflows") or [] for wf in workflows.values()}
+wr = {wf.get("name"): ((wf.get("on") or {}).get("workflow_run") or {}).get("workflows") or [] for wf in workflows.values()}
 for name, wf in workflows.items():
     if any(wr.get(up) for up in wr.get(wf.get("name"), [])):
         assert "cache-to:" not in pathlib.Path(".github/workflows", name).read_text(encoding="utf-8"), f"{name}: chained workflow_run cannot write the Actions cache"
@@ -144,7 +150,7 @@ heavy_runner = "${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 
 cd_amd64_runner = "${{ vars.GITFACET_CD_AMD64_RUNNER || vars.GITFACET_CD_RUNNER || 'ubuntu-latest' }}"
 cd_runner = "${{ vars.GITFACET_CD_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}"
 live_wf = workflows["cd-e2e-live.yml"]
-live_on = live_wf.get("on", live_wf.get(True, {})) or {}
+live_on = live_wf.get("on") or {}
 assert live_on.get("workflow_run", {}).get("workflows") == ["ci"]
 assert live_on.get("workflow_run", {}).get("types") == ["completed"]
 assert live_on.get("workflow_run", {}).get("branches") == ["main"]
@@ -189,7 +195,7 @@ assert cd_saas["jobs"]["build"].get("runs-on") == cd_runner
 assert cd_saas["jobs"]["deploy-production"].get("runs-on") == cd_runner
 cd_public_pr = workflows["cd-public-pr.yml"]
 for wf_name in ("cd-public-pr.yml", "cd-public-verify.yml"):
-    trig = workflows[wf_name].get("on", workflows[wf_name].get(True)) or {}
+    trig = workflows[wf_name].get("on") or {}
     assert set(trig) == {"workflow_dispatch"}, f"{wf_name}: publication suspended, workflow_dispatch only"
 assert cd_public_pr["jobs"]["prepare"].get("runs-on") == heavy_runner
 # CD routing keeps CPU-heavy build/test jobs configurable while deployment environments and
@@ -203,7 +209,7 @@ cd_public_pr = workflows["cd-public-pr.yml"]
 # Publication to the public repository is suspended (owner decision, 2026-12-16): cd-public-pr and
 # cd-public-verify start only by hand. Resuming means restoring their triggers and this check.
 for wf_name in ("cd-public-pr.yml", "cd-public-verify.yml"):
-    trig = workflows[wf_name].get("on", workflows[wf_name].get(True)) or {}
+    trig = workflows[wf_name].get("on") or {}
     assert set(trig) == {"workflow_dispatch"}, f"{wf_name}: publication suspended, workflow_dispatch only, found {sorted(trig)}"
 assert cd_public_pr["jobs"]["prepare"].get("runs-on") == heavy_runner, "cd-public-pr:prepare heavy runner"
 
