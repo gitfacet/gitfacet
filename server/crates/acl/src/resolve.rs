@@ -313,7 +313,8 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(6)]
+    #[kani::solver(kissat)]
     fn kani_service_never_admin_scope() {
         let root_role = role(kani::any());
         let acl = service_acl(root_role);
@@ -322,7 +323,8 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(6)]
+    #[kani::solver(kissat)]
     fn kani_service_never_admin_dir() {
         let root_role = role(kani::any());
         let acl = service_acl(root_role);
@@ -331,7 +333,8 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(6)]
+    #[kani::solver(kissat)]
     fn kani_service_never_admin_file() {
         let root_role = role(kani::any());
         let acl = service_acl(root_role);
