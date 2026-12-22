@@ -83,6 +83,8 @@ bash infra/bootstrap/create-tfstate-db.sh --print-only --print   # connection st
 | `GH_CI_APP_ID`, `GH_CI_APP_PRIVATE_KEY`, `GH_CI_APP_CLIENT_ID`, `GH_CI_APP_CLIENT_SECRET` (environment secrets) | Sensitive `TF_VAR_github_ci_app` object → corresponding `GITHUB_CI_APP_*` secrets on `web` |
 | `GH_CI_APP_SLUG` (environment variable) | `TF_VAR_github_ci_app.slug` → public `GITHUB_CI_APP_SLUG` on `web` |
 | `GH_CI_MODE`, `GH_CI_OIDC_AUDIENCE` (optional environment variables) | App activation switch → `GITHUB_CI_MODE=github` when enabled, `TF_VAR_github_ci_oidc_audience` → `GITHUB_CI_OIDC_AUDIENCE` if set |
+| `CI_JOB_OIDC_PRIVATE_KEY` (optional environment secret) | `TF_VAR_ci_job_oidc_private_key` → `CI_JOB_OIDC_PRIVATE_KEY` of `web` |
+| `FLY_API_TOKEN` (optional environment secret), `FLY_CI_ORG`, `FLY_CI_RUNNER_IMAGE`, `FLY_CI_REGION`, `FLY_CI_OIDC_AUDIENCE`, `FLY_CI_MODE` (optional environment variables) | `TF_VAR_fly_*` → the same names on `web`, only when managed CI is complete |
 | `GH_STORAGE_MODE`, `GH_STORAGE_ORG`, `GH_STORAGE_INSTALLATION_ID`, `GH_STORAGE_POOL`, `GH_STORAGE_MUTATION_CONCURRENCY`, `GH_STORAGE_MUTATION_MIN_INTERVAL_MS`, `GH_STORAGE_MAX_RETRIES` (environment variables) | `TF_VAR_github_storage_*` → the corresponding `GITHUB_STORAGE_*` variables of `web` |
 | `GH_STORAGE_APP_ID`, `GH_STORAGE_APP_PRIVATE_KEY` (environment secrets) | `TF_VAR_github_storage_app_id` / `TF_VAR_github_storage_app_private_key` → `GITHUB_STORAGE_APP_ID` / `GITHUB_STORAGE_APP_PRIVATE_KEY` of `web` |
 
@@ -118,7 +120,17 @@ bump `secrets_version` in the matching staging or prod root and rerun `cd-saas`.
 Leave `GH_CI_MODE` empty or set it to `github` for automatic activation when all four secrets
 and the slug are present. A partial set produces a warning and omits all CI settings.
 To switch off, set `GH_CI_MODE=disabled` and rerun `cd-saas`. Other modes fail validation.
-Without the App, the Railway plan stays unchanged. Managed Fly Machines stays off.
+Without the App, the Railway plan stays unchanged.
+
+### Managed CI and external runner pools
+
+Both need `CI_JOB_OIDC_PRIVATE_KEY`, the key that signs the identity of each job. The
+[runner guide](../docs/ci-byo-runners.md#job-identity) gives the command that creates it.
+External runner pools need nothing else.
+
+Managed CI on Fly Machines also needs `FLY_API_TOKEN`, `FLY_CI_ORG` and `FLY_CI_RUNNER_IMAGE`. It
+stays off, with a warning, until all four are set. `FLY_CI_MODE=disabled` switches it off.
+To replace a secret that is already deployed, update it, bump `secrets_version` and rerun `cd-saas`.
 
 ### Managed GitHub Storage App
 

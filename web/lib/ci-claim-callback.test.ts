@@ -1,13 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
-import { claimCiJob, CiClaimRefused, type CiClaimDeps } from "./ci-claim-service.ts";
+import { claimCiJob, claimVerifiedRun, CiClaimRefused, type CiClaimDeps } from "./ci-claim-service.ts";
 import { callbackCiJob, CiCallbackRefused, timedOutCiRun } from "./ci-callback-service.ts";
 import { resetCiOidcCacheForTests } from "./ci-oidc.ts";
 import { deriveSecretRunnerRepo } from "./ci-runners.ts";
+import { poolTarget } from "./ci-provider.ts";
 import { parseCiWorkflow, workflowDigest } from "./ci-workflow.ts";
 import { buildModel } from "./model.ts";
-import type { CiRun } from "./ci-dispatch.ts";
+import { dispatchDigest, type CiRun } from "./ci-dispatch.ts";
 
 function signJwt(privateKey: ReturnType<typeof generateKeyPairSync>["privateKey"], kid: string, claims: Record<string, unknown>): string {
   const header = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT", kid })).toString("base64url");
@@ -265,6 +266,56 @@ test("mutual GitHub OIDC claim verifies JWKS + rotation, binds run_id atomically
   );
   assert.equal(consumeCalled, 0);
   assert.equal(storedRun.status, "queued");
+
+  // 8. The bootstrapper of a BYO repository knows no `env`: it is exported by the commands.
+  const envWorkflow = `${WORKFLOW_TEXT}\n    env: { GREETING: "it's $HOME" }`;
+  storedRun = { ...baseRun(), workflow_digest: workflowDigest(parseCiWorkflow("app/.gitfacet/ci.yaml", envWorkflow, "app").jobs.deploy) };
+  const main = await makeDeps().loadMain(storedRun);
+  const byo = await claimCiJob(makeDeps({ loadMain: async () => ({ ...main, workflowText: envWorkflow }), mintIdToken: () => "identity" }),
+    { job_id: storedRun.job_id, oidc_token: rotatedJwt });
+  assert.equal(Buffer.from(byo.commands_b64, "base64").toString(), "export GREETING='it'\\''s $HOME'\n./scripts/deploy.sh");
+  assert.ok(!("env" in byo) && !("id_token" in byo));
+});
+
+test("a pool claim passes the same guards, and keeps the run when no identity can be minted", async () => {
+  const model = await makeModel();
+  const poolId = "33333333-3333-4333-8333-333333333333";
+  const workflowText = `${WORKFLOW_TEXT}\n    runs_on: gpu\n    image: node:22\n    env: { MODE: live }`;
+  const job = parseCiWorkflow("app/.gitfacet/ci.yaml", workflowText, "app").jobs.deploy;
+  const now = new Date(1_750_000_000_000);
+  const run: CiRun = {
+    job_id: "01AR3NDEKTSV4RRFFQ69G5FAVX", workspace_id: "w", repo_id: "r", trigger_event: "push:main", ref: "main", head_sha: "c".repeat(40),
+    job_name: "deploy", workflow_dir: "app", workflow_digest: dispatchDigest(job, model, "pool"), secrets_from: "app/prod",
+    trigger_identity: "alice", branch_pushers: ["alice"], agent_identity: "agent-prod", runner_provider: "pool", runner_pool_id: poolId,
+    runner_repo: poolTarget(poolId).repoName, runner_org: "pool", runner_installation_id: 0, log_scope_folders: ["", "app/prod"],
+    status: "queued", claim_deadline: now, timeout_minutes: 20, ci_minutes_reserved: 20, ci_minutes_used: 0, created_at: now,
+  };
+  let consumed = 0, refused = 0;
+  const claim = (change: Partial<CiRun> = {}, deps: Partial<CiClaimDeps> = {}, text = workflowText) => claimVerifiedRun({
+    loadMain: async () => ({ model, workflowText: text, workflowPath: "app/.gitfacet/ci.yaml", cloneUrl: "https://git.test/a.git", upstreamRepo: "o/r", machineId: "mch_prod" }),
+    closeRefused: async () => { refused++; }, consume: async () => { consumed++; return true; },
+    mintJwt: async () => ({ token: "jwt" }), mintIdToken: () => "identity", ...deps,
+  }, { ...run, ...change }, null, now);
+  const claimed = await claim();
+  assert.deepEqual([claimed.id_token, claimed.job.image, claimed.job.env, claimed.allowlist_json], ["identity", "node:22", { MODE: "live" }, ["STRIPE_LIVE_KEY", "DEPLOY_TOKEN"]]);
+  assert.equal(consumed, 1);
+  await assert.rejects(claim({}, { mintIdToken: () => { throw new Error("no key"); } }), /no key/);
+  assert.deepEqual([consumed, refused], [1, 0]);
+
+  const changed: [Partial<CiRun>, Partial<CiClaimDeps>, string?][] = [
+    [{ runner_pool_id: "44444444-4444-4444-8444-444444444444" }, {}],
+    [{}, {}, workflowText.replace("node:22", "node:23")],
+    [{}, {}, workflowText.replace("MODE: live", "MODE: test")],
+    // A pusher of the branch who cannot read the secrets folder.
+    [{ branch_pushers: ["alice", "mallory"] }, {}],
+  ];
+  for (const args of changed) await assert.rejects(claim(...args), CiClaimRefused);
+  // A secret declared after dispatch under a name that `env` already uses.
+  const shadowed = await makeModel({ secrets: ["MODE"] });
+  await assert.rejects(claim({ workflow_digest: dispatchDigest(job, shadowed, "pool") }, {
+    loadMain: async () => ({ model: shadowed, workflowText, workflowPath: "app/.gitfacet/ci.yaml", cloneUrl: "", upstreamRepo: "", machineId: "mch_prod" }),
+  }), CiClaimRefused);
+  assert.deepEqual([consumed, refused], [1, 5]);
 });
 
 test("callback enforces single-use token hash, charges capped minutes, syncs check_runs and detects timeouts", async () => {
@@ -317,6 +368,12 @@ test("callback enforces single-use token hash, charges capped minutes, syncs che
   await assert.rejects(() => callbackCiJob(deps, "Bearer wrong", "success"), CiCallbackRefused);
   assert.deepEqual(await callbackCiJob(deps, `Bearer ${token}`, "timed_out"), { ok: true });
   assert.deepEqual(synced, { pr: 19, conclusion: "timed_out", used: 5 });
+  // Pool runners report their logs here. A GitHub run keeps its own.
+  const running = (provider: CiRun["runner_provider"]) => ({ ...deps, complete: async () => true,
+    loadRunningByHash: async () => ({ runner_provider: provider, status: "running", started_at: new Date(0), timeout_minutes: 5 }) as CiRun, syncCheckRun: undefined });
+  assert.deepEqual(await callbackCiJob(running("pool"), `Bearer ${token}`, "success", "logs"), { ok: true });
+  await assert.rejects(() => callbackCiJob(running("pool"), `Bearer ${token}`, "success", "x".repeat(1048577)), CiCallbackRefused);
+  await assert.rejects(() => callbackCiJob(running("github_byo"), `Bearer ${token}`, "success", "logs"), CiCallbackRefused);
   // Second callback with same token is refused
   await assert.rejects(() => callbackCiJob(deps, `Bearer ${token}`, "success"), CiCallbackRefused);
 

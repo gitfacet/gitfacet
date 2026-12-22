@@ -97,3 +97,26 @@ case ${GH_CI_MODE:-${GITHUB_CI_MODE:-}} in
     ;;
   *) echo "GH_CI_MODE must be empty, github or disabled" >&2; return 1 ;;
 esac
+
+# Signs the identity tokens of CI jobs: needed by managed CI and by external runner pools.
+unset TF_VAR_ci_job_oidc_private_key TF_VAR_fly_api_token TF_VAR_fly_ci_org TF_VAR_fly_ci_runner_image \
+  TF_VAR_fly_ci_region TF_VAR_fly_ci_oidc_audience
+if [[ -n ${CI_JOB_OIDC_PRIVATE_KEY:-} ]]; then export TF_VAR_ci_job_oidc_private_key=$CI_JOB_OIDC_PRIVATE_KEY; fi
+# As above, a partial configuration leaves managed CI off.
+case ${FLY_CI_MODE:-} in
+  disabled) ;;
+  '' | fly)
+    fly_ci_missing=()
+    for fly_ci_name in FLY_API_TOKEN FLY_CI_ORG FLY_CI_RUNNER_IMAGE; do
+      [[ -n ${!fly_ci_name:-} ]] || fly_ci_missing+=("$fly_ci_name")
+    done
+    if ((${#fly_ci_missing[@]} < 3)) && [[ -z ${CI_JOB_OIDC_PRIVATE_KEY:-} ]]; then fly_ci_missing+=(CI_JOB_OIDC_PRIVATE_KEY); fi
+    if ((${#fly_ci_missing[@]} == 0)); then
+      export TF_VAR_fly_api_token=$FLY_API_TOKEN TF_VAR_fly_ci_org=$FLY_CI_ORG TF_VAR_fly_ci_runner_image=$FLY_CI_RUNNER_IMAGE
+      export TF_VAR_fly_ci_region=${FLY_CI_REGION:-} TF_VAR_fly_ci_oidc_audience=${FLY_CI_OIDC_AUDIENCE:-}
+    elif [[ -n ${FLY_CI_MODE:-} || -n ${FLY_API_TOKEN:-}${FLY_CI_ORG:-}${FLY_CI_RUNNER_IMAGE:-} ]]; then
+      echo "Warning: managed CI disabled; missing ${fly_ci_missing[*]}" >&2
+    fi
+    ;;
+  *) echo "FLY_CI_MODE must be empty, fly or disabled" >&2; return 1 ;;
+esac

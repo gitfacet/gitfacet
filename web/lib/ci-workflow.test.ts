@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { foldersReadableBy, matchesJobPaths, parseCiWorkflow, workflowDigest, workflowDir } from "./ci-workflow.ts";
+import { readFileSync } from "node:fs";
+import { safeJobEnvName } from "./ci-secret-policy.ts";
+import { jobRunsOn, managedSize, validImage, foldersReadableBy, matchesJobPaths, parseCiWorkflow, workflowDigest, workflowDir } from "./ci-workflow.ts";
 import { buildModel } from "./model.ts";
 
 test("CI workflow parser rejects anchors, aliases, tags and nulls", () => {
@@ -56,6 +58,29 @@ test("workflowDigest matches Rust acl::workflow::workflow_digest byte-for-byte",
     .digest("hex");
 
   assert.equal(workflowDigest(job), expected);
+});
+
+test("workflow v2 vectors match Rust acl::workflow", () => {
+  // Also read by server/crates/acl/src/workflow.rs.
+  const vectors = JSON.parse(readFileSync(new URL("../../server/crates/acl/testdata/workflow-v2.json", import.meta.url), "utf8")) as {
+    digests: { fields: string; digest: string }[]; rejected: string[]; images: string[]; rejected_images: string[]; rejected_env_names: string[];
+  };
+  const parse = (fields: string) => parseCiWorkflow("app/.gitfacet/ci.yaml",
+    `version: 1\njobs:\n  deploy: {on: push:main, as: agent-deploy, run: [./deploy.sh], ${fields}}\n`, "app").jobs.deploy;
+  for (const { fields, digest } of vectors.digests) assert.equal(workflowDigest(parse(fields)), digest, fields);
+  for (const fields of vectors.rejected) assert.throws(() => parse(fields), fields);
+  for (const image of vectors.images) assert.ok(validImage(image), image);
+  for (const image of vectors.rejected_images) assert.ok(!validImage(image), JSON.stringify(image));
+  for (const name of vectors.rejected_env_names) assert.ok(!safeJobEnvName(name), name);
+
+  const entries = (n: number) => `env: {${Array.from({ length: n }, (_, i) => `V${i}: x`).join(", ")}}`;
+  assert.equal(Object.keys(parse(entries(50)).env!).length, 50);
+  assert.throws(() => parse(entries(51)));
+  assert.doesNotThrow(() => parse(`env: {A: ${"x".repeat(4096)}}`));
+  assert.throws(() => parse(`env: {A: ${"x".repeat(4097)}}`));
+  assert.deepEqual(jobRunsOn(parse("timeout_minutes: 15")), ["managed:small"]);
+  assert.equal(managedSize(parse("runs_on: managed:large")), "managed:large");
+  assert.equal(managedSize(parse("runs_on: [linux, gpu]")), null);
 });
 
 test("matchesJobPaths scopes subfolder workflows and evaluates globs", () => {

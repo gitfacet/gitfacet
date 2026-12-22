@@ -7,8 +7,12 @@ import { findOrgManagedRepo } from "@/lib/server/repo-access";
 import { query } from "@/lib/server/db";
 import { MAX_PERMISSIONS_BYTES } from "@/lib/permissions-edit";
 import { resolveRunnerTarget, type RunnerTarget } from "@/lib/ci-provider";
+import { parseCiWorkflow, workflowDir, type CiJob } from "@/lib/ci-workflow";
+import { UUID } from "@/lib/ci-runner-pools";
+import { listPools, secretTarget } from "@/lib/server/ci-runner-pools";
 
 import type { RepoRecord } from "@/lib/store";
+import type { RepoModel } from "@/lib/acl";
 import { declaredSecrets, humanFolderAdmin, SECRET_NAME, SECRET_QUOTA, validSecretName } from "@/lib/ci-secret-policy";
 
 const OPAQUE = { error: "not_found", message: "Not found" };
@@ -26,10 +30,13 @@ export async function contextForSecret(req: Request, repoId: string, folder: unk
   const session = await currentSession();
   const caller = await currentIdentity();
   if (!session?.orgId || !caller) return null;
-  return contextForSecretAs(session.orgId, repoId, folder, caller);
+  // Optional: a deposit made before the workflow that reads the folder can name its pool.
+  const pool = new URL(req.url).searchParams.get("pool");
+  if (pool !== null && !UUID.test(pool)) return null;
+  return contextForSecretAs(session.orgId, repoId, folder, caller, pool);
 }
 
-export async function contextForSecretAs(orgId: string, repoId: string, folder: unknown, caller: { sub: string; emails: string[]; iss?: string }) {
+export async function contextForSecretAs(orgId: string, repoId: string, folder: unknown, caller: { sub: string; emails: string[]; iss?: string }, pool?: string | null) {
   if (typeof folder !== "string" || folder.length > 1024 || folder.includes("//") || folder.split("/").some((part) => !part || part === "." || part === "..")) return null;
   let target = await readableRepo(orgId, repoId).catch(() => null);
   if ((!target || target instanceof Response) && /^[a-z0-9][a-z0-9_.-]{0,99}$/i.test(repoId)) {
@@ -39,8 +46,23 @@ export async function contextForSecretAs(orgId: string, repoId: string, folder: 
   if (!target || target instanceof Response) return null;
   const head = await target.deps.loadHead();
   if (!humanFolderAdmin(head.model, folder, caller)) return null;
-  const cfg = await runnerTarget(target.repo, folder);
+  const managed = () => runnerTarget(target.repo, folder);
+  const cfg = (await listPools({ query }, target.repo.workspaceId)).length || pool
+    ? await secretTarget({ query }, target.repo.workspaceId, await jobsReading(folder, head, target.deps), managed, pool)
+    : await managed();
   return { repo: target.repo, deps: target.deps, model: head.model, sha: head.sha, folder, caller, target: cfg };
+}
+
+/** The jobs of main that receive this folder's secrets. */
+async function jobsReading(folder: string, head: { sha: string; model: RepoModel }, deps: { readText: (sha: string, path: string) => Promise<string> }): Promise<CiJob[]> {
+  const jobs: CiJob[] = [];
+  for (const entry of head.model.entries) {
+    const dir = entry.type === "file" ? workflowDir(entry.path) : null;
+    if (dir === null) continue;
+    // Dispatch skips an invalid workflow too.
+    try { jobs.push(...Object.values(parseCiWorkflow(entry.path, await deps.readText(head.sha, entry.path), dir).jobs)); } catch { continue; }
+  }
+  return jobs.filter((job) => job.secrets_from === folder);
 }
 
 export async function visibleSecretFolders(repoId: string): Promise<string[] | null> {

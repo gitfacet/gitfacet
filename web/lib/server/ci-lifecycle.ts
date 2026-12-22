@@ -46,6 +46,10 @@ export async function completeCiRun(tx: Queryable, run: CiRun, conclusion: CiCon
      callback_token_hash=NULL, finished_at=$3 WHERE job_id=$4 AND status='running'`,
     [conclusion, used, now, run.job_id]);
   if (result.rowCount !== 1) return false;
+  if (run.runner_provider === "pool") {
+    // An ephemeral runner lives for one job.
+    await tx.query("UPDATE ci_runners SET status='revoked', revoked_at=now() WHERE id=$1 AND ephemeral AND revoked_at IS NULL", [run.runner_id]);
+  }
   if (logs !== undefined) {
     await tx.query("INSERT INTO ci_run_logs(job_id,body) VALUES($1,$2)", [run.job_id, Buffer.from(logs)]);
   }

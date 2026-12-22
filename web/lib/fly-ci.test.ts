@@ -77,6 +77,7 @@ test("Fly reserves runner and transport variables before depositing or launching
 
 test("Fly verifies conflicting app ownership, requests metadata only and never injects secrets for no-secret jobs", async () => {
   let owned = false, missing = true, id = "";
+  let guest = { cpu_kind: "shared", cpus: 2, memory_mb: 2048 };
   const client = createFlyCiClient({ ...config, region: "fra", async fetch(url, init) {
     const path = String(url).slice(config.apiUrl.length);
     assert.equal(init?.redirect, "error");
@@ -102,7 +103,7 @@ test("Fly verifies conflicting app ownership, requests metadata only and never i
     assert.equal(body.min_secrets_version, 12);
     assert.equal(body.region, "fra");
     assert.deepEqual(body.config.processes, [{ name: "ci", ignore_app_secrets: true, secrets: [] }]);
-    assert.deepEqual(body.config.guest, { cpu_kind: "shared", cpus: 1, memory_mb: 512 });
+    assert.deepEqual(body.config.guest, guest);
     return Response.json({ id });
   } });
   await assert.rejects(client.ensureApp(app, config.org), /ownership/);
@@ -118,6 +119,11 @@ test("Fly verifies conflicting app ownership, requests metadata only and never i
   await assert.rejects(client.launchMachine(app, input), /machine ID/);
   id = "machine";
   assert.deepEqual(await client.launchMachine(app, input), { machineId: id });
+  await client.launchMachine(app, { ...input, size: "managed:small" });
+  guest = { cpu_kind: "performance", cpus: 4, memory_mb: 8192 };
+  await client.launchMachine(app, { ...input, size: "managed:medium" });
+  guest = { cpu_kind: "performance", cpus: 8, memory_mb: 16384 };
+  await client.launchMachine(app, { ...input, size: "managed:large" });
   await assert.rejects(client.launchMachine(app, { ...input, noSecret: false, allowlist: ["BASH_ENV"] }), /Reserved/);
 });
 
