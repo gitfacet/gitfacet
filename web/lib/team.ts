@@ -15,7 +15,8 @@ export interface TeamClient {
   listMembers(orgId: string): Promise<Member[]>;
   /** Pending invitations only. */
   listInvitations(orgId: string): Promise<Invitation[]>;
-  invite(orgId: string, inviterUserId: string, email: string, role: Role): Promise<"ok" | "duplicate">;
+  /** `notify: false` makes the same pending invitation without emailing it. */
+  invite(orgId: string, inviterUserId: string, email: string, role: Role, notify: boolean): Promise<"ok" | "duplicate">;
   /**
    * Makes sure `email` has an account, so the repositories can name its id (`sub`) from the start. A new one
    * is empty and unverified: whoever proves the email at sign-in (code or Google) takes it over.
@@ -59,14 +60,17 @@ export async function getTeam(session: OrgSession | null, client: TeamClient): P
   return { status: 200, body: { members, invitations } satisfies Team };
 }
 
+/** `sent`: the invitations made, emailed or not (`notify` in the request). */
 export type InviteResult = { sent: string[]; skipped: { email: string; reason: "member" | "pending" | "duplicate" }[] };
 
 export async function inviteMembers(ctx: TeamCtx, body: unknown, client: TeamClient): Promise<ApiResult> {
   const g = guard(ctx);
   if (g) return g;
-  const b = body as { emails?: unknown; role?: unknown } | null;
+  const b = body as { emails?: unknown; role?: unknown; notify?: unknown } | null;
   const role = b?.role ?? "org:member";
   if (typeof role !== "string" || !ROLES.includes(role as Role)) return err(400, "invalid_role");
+  const notify = b?.notify ?? true;
+  if (typeof notify !== "boolean") return err(400, "invalid_request");
   const raw = Array.isArray(b?.emails) ? b.emails : typeof b?.emails === "string" ? [b.emails] : null;
   if (!raw || raw.some((e) => typeof e !== "string")) return err(400, "invalid_request");
   const emails = [...new Set((raw as string[]).flatMap(splitEmails))];
@@ -84,7 +88,7 @@ export async function inviteMembers(ctx: TeamCtx, body: unknown, client: TeamCli
   for (const email of emails) {
     if (memberEmails.has(email)) out.skipped.push({ email, reason: "member" });
     else if (pendingEmails.has(email)) out.skipped.push({ email, reason: "pending" });
-    else if ((await client.invite(orgId!, userId, email, role as Role)) === "duplicate") out.skipped.push({ email, reason: "duplicate" });
+    else if ((await client.invite(orgId!, userId, email, role as Role, notify)) === "duplicate") out.skipped.push({ email, reason: "duplicate" });
     else {
       await client.reserveAccount(email);
       out.sent.push(email);

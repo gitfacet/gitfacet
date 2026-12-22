@@ -218,10 +218,11 @@ export default async function TeamSettingsPage({
           {admin && (
             <Card>
               <CardHeader>
-                <CardTitle>Invite people</CardTitle>
+                <CardTitle>Add members</CardTitle>
                 <CardDescription>
-                  They&apos;ll get an email to join the workspace, and are added
-                  to the repository if you select it.
+                  Email them an invitation to join the workspace, or add them
+                  without an email and share the link yourself. They&apos;re
+                  added to the repository if you select it.
                 </CardDescription>
               </CardHeader>
               <CardContent>
