@@ -80,15 +80,6 @@ impl Acl {
             .is_some_and(|e| e.kind == crate::model::IdentityKind::Service)
     }
 
-    /// A service account reads and writes at most: `admin` would let it change its own rights.
-    fn cap(&self, user: &str, role: Option<Role>) -> Option<Role> {
-        let kind = self
-            .users
-            .get(user)
-            .map_or(IdentityKind::User, |entry| entry.kind);
-        Self::cap_role(kind, role)
-    }
-
     fn cap_role(kind: IdentityKind, role: Option<Role>) -> Option<Role> {
         if kind == IdentityKind::Service {
             role.map(|r| r.min(Role::Write))
