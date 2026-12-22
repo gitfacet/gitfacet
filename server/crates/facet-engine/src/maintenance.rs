@@ -26,6 +26,7 @@ pub struct MaintenanceStats {
     pub deferred_readers_total: AtomicU64,
     pub deferred_writer_total: AtomicU64,
     pub failed_total: AtomicU64,
+    pub timed_out_total: AtomicU64,
     pub skipped_total: AtomicU64,
 }
 
@@ -35,6 +36,7 @@ pub struct MaintenanceStatsSnapshot {
     pub deferred_readers_total: u64,
     pub deferred_writer_total: u64,
     pub failed_total: u64,
+    pub timed_out_total: u64,
     pub skipped_total: u64,
 }
 
@@ -45,6 +47,7 @@ impl MaintenanceStats {
             deferred_readers_total: self.deferred_readers_total.load(Ordering::Relaxed),
             deferred_writer_total: self.deferred_writer_total.load(Ordering::Relaxed),
             failed_total: self.failed_total.load(Ordering::Relaxed),
+            timed_out_total: self.timed_out_total.load(Ordering::Relaxed),
             skipped_total: self.skipped_total.load(Ordering::Relaxed),
         }
     }
@@ -102,19 +105,25 @@ pub fn measure_repository(path: &Path) -> RepositoryMeasurement {
                 .count()
         })
         .unwrap_or(0);
-    let loose = crate::git_command()
-        .arg("--git-dir")
-        .arg(path)
-        .args(["count-objects", "-v"])
-        .output()
-        .ok()
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .and_then(|text| {
-            text.lines()
-                .find_map(|line| line.strip_prefix("count: "))
-                .and_then(|value| value.trim().parse().ok())
+    let loose = std::fs::read_dir(path.join("objects"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            name.len() == 2 && name.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit)
         })
-        .unwrap_or(0);
+        .flat_map(|entry| {
+            std::fs::read_dir(entry.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+        })
+        .filter(|entry| {
+            let name = entry.file_name();
+            name.len() == 38 && name.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit)
+        })
+        .count();
     RepositoryMeasurement {
         packs,
         loose,
@@ -177,7 +186,13 @@ pub async fn maintain_facet_repository(
             ..Default::default()
         });
     }
-    let graph_ok = write_facet_commit_graph(repo.path(), Duration::from_secs(120), None).await;
+    let graph_ok = write_facet_commit_graph(
+        repo.maintenance_git(),
+        repo.path(),
+        Duration::from_secs(120),
+        None,
+    )
+    .await;
     let Some(_writer) = repo.writer_lock.clone().try_write_owned().ok() else {
         return Ok(MaintenanceReport {
             commit_graph_ok: graph_ok,
@@ -195,8 +210,8 @@ pub async fn maintain_facet_repository(
     maintain_facet_repository_locked(repo, Duration::from_secs(120), None).await
 }
 
-fn hardened_git() -> TokioCommand {
-    let mut command = TokioCommand::new("git");
+fn hardened_git(program: &Path) -> TokioCommand {
+    let mut command = TokioCommand::new(program);
     command
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -205,11 +220,12 @@ fn hardened_git() -> TokioCommand {
 }
 
 pub(crate) async fn write_facet_commit_graph(
+    program: &Path,
     path: &Path,
     timeout: Duration,
     cancel: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> bool {
-    let mut graph = hardened_git();
+    let mut graph = hardened_git(program);
     graph.arg("--git-dir").arg(path).args([
         "commit-graph",
         "write",
@@ -235,7 +251,7 @@ pub(crate) async fn maintain_facet_repository_locked(
         });
     }
     let path = repo.path();
-    let mut repack = hardened_git();
+    let mut repack = hardened_git(repo.maintenance_git());
     repack
         .arg("--git-dir")
         .arg(path)

@@ -1,0 +1,479 @@
+use crate::{
+    layout::FacetRepository,
+    maintenance::{measure_repository, MaintenanceStatsSnapshot as Stats},
+    periods_codec, EngineConfig, EngineError, FacetEngine,
+};
+use gitacl_core::{
+    FacetKey, FacetPeriods, FacetStore, Oid, PeriodRule, PolicyStore, ProjectRequest,
+    ProjectionMode, RepoSession, Sha256, TenantContext, UpstreamAccess,
+};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tempfile::{tempdir, TempDir};
+
+fn tenant(repo: &str) -> TenantContext {
+    TenantContext {
+        id: "tenant".into(),
+        repo: repo.into(),
+        branch: "main".into(),
+    }
+}
+
+struct Fixture {
+    dir: TempDir,
+    engine: FacetEngine,
+    facets: Arc<FacetRepository>,
+    key: gitacl_core::RepoKey,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let dir = tempdir().unwrap();
+        let engine = FacetEngine::new(EngineConfig {
+            cache_root: dir.path().join("cache"),
+            maintenance_pack_threshold: 0,
+            maintenance_debounce: Duration::from_millis(5),
+            maintenance_retry_delay: Duration::from_millis(10),
+            maintenance_reader_wait: Duration::from_secs(5),
+            maintenance_command_timeout: Duration::from_secs(10),
+            ..Default::default()
+        });
+        let key = tenant("org/repo").cache_key();
+        let (_, facets) = engine.repositories(&key).await.unwrap();
+        Self {
+            dir,
+            engine,
+            facets,
+            key,
+        }
+    }
+
+    fn program(&self) {
+        let script = self.dir.path().join("git-wrapper");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+dir=$(dirname "$0")
+log=$dir/log
+touch "$log"
+while read -r event name pid; do
+    if [ "$event" = start ] && kill -0 "$pid" 2>/dev/null; then echo overlap >> "$log"; fi
+done < "$log"
+echo "start $3 $$" >> "$log"
+if [ -f "$dir/hold" ] && { [ ! -s "$dir/hold" ] || [ "$(cat "$dir/hold")" = "$3" ]; }; then
+    # A descendant that survives a leader-only kill leaves evidence on release.
+    (while [ -f "$dir/hold" ]; do sleep 0.01; done; echo released >> "$log") &
+    wait
+fi
+git "$@"
+status=$?
+echo "end $$" >> "$log"
+exit "$status"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        self.facets.maintenance_program.set(script).unwrap();
+    }
+
+    fn schedule(&self) {
+        self.engine
+            .schedule_maintenance(self.key.as_str().into(), self.facets.clone());
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(self.dir.path().join("log")).unwrap_or_default()
+    }
+
+    async fn hold(&self, command: &str) -> i32 {
+        self.program();
+        fs::write(self.dir.path().join("hold"), command).unwrap();
+        self.schedule();
+        let prefix = format!("start {command} ");
+        wait_for(|| self.log().contains(&prefix)).await;
+        self.log()
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    fn release(&self) {
+        fs::remove_file(self.dir.path().join("hold")).unwrap();
+    }
+
+    async fn idle(&self) {
+        wait_for(|| self.engine.maintenance_jobs.lock().unwrap().is_empty()).await;
+    }
+
+    fn work(&self) -> PathBuf {
+        let work = self.dir.path().join("work");
+        fs::create_dir(&work).unwrap();
+        git(&work, &["init", "-b", "main"]);
+        git(&work, &["config", "user.name", "maintenance-tests"]);
+        git(
+            &work,
+            &["config", "user.email", "maintenance-tests@example.invalid"],
+        );
+        git(self.facets.path(), &["config", "receive.unpackLimit", "1"]);
+        work
+    }
+
+    fn push_pack(&self, work: &Path, n: usize) -> Oid {
+        fs::write(work.join("file"), format!("contents {n}\n")).unwrap();
+        git(work, &["add", "."]);
+        git(work, &["commit", "-m", &format!("commit {n}")]);
+        git(
+            work,
+            &["push", self.facets.path().to_str().unwrap(), "main"],
+        );
+        Oid::from_hex(git(work, &["rev-parse", "HEAD"]).trim()).unwrap()
+    }
+}
+
+fn git(cwd: &Path, args: &[&str]) -> String {
+    let output = crate::git_command()
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+async fn wait_for<F: Fn() -> bool>(f: F) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !f() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("maintenance did not reach expected state");
+}
+
+fn assert_dead(pid: i32) {
+    // SAFETY: signal zero only checks whether this child still exists.
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        -1,
+        "maintenance pid {pid} still alive"
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+}
+
+fn refs(path: &Path) -> String {
+    git(path, &["for-each-ref", "--format=%(refname) %(objectname)"])
+}
+
+fn fsck(path: &Path) {
+    git(path, &["fsck", "--full", "--no-dangling"]);
+}
+
+#[tokio::test]
+async fn past_threshold_projection_triggers_maintenance() {
+    let mut f = Fixture::new().await;
+    f.engine.config.maintenance_pack_threshold = 4;
+    let work = f.work();
+    for n in 0..4 {
+        f.push_pack(&work, n);
+    }
+    let main = f.engine.main_repo_path(&f.key).await.unwrap();
+    git(&work, &["push", main.to_str().unwrap(), "main"]);
+    let rule = PeriodRule {
+        rule_id: Sha256([3; 32]),
+        start_main: None,
+        include_dirs: vec![String::new()],
+        include_files: Vec::new(),
+        exclude_paths: Vec::new(),
+        history_no_splice: false,
+    };
+    let (canonical_blob, filter_hash) = periods_codec::encode(std::slice::from_ref(&rule));
+    let reader = f.facets.reader_guard();
+    f.engine
+        .project_facet(ProjectRequest {
+            key: FacetKey {
+                repo: f.key.clone(),
+                filter_hash,
+            },
+            branch: "main".into(),
+            target_head: Oid::from_hex(git(&work, &["rev-parse", "HEAD"]).trim()).unwrap(),
+            periods: FacetPeriods {
+                rules: vec![rule],
+                canonical_blob,
+                canonical_blob_oid: Oid::ZERO,
+                filter_hash,
+            },
+            checkpoint: None,
+            mode: ProjectionMode::Rebuild,
+        })
+        .await
+        .unwrap();
+    wait_for(|| f.engine.maintenance_stats().deferred_readers_total == 1).await;
+    let path = f.facets.path();
+    let before = measure_repository(path);
+    let expected = refs(path);
+    drop(reader);
+    f.idle().await;
+    let after = measure_repository(path);
+    assert!(
+        after.packs < before.packs && after.loose < before.loose,
+        "{before:?} -> {after:?}"
+    );
+    assert_eq!(refs(path), expected);
+    fsck(path);
+    assert_eq!(
+        f.engine.maintenance_stats(),
+        Stats {
+            runs_total: 1,
+            deferred_readers_total: 1,
+            ..Stats::default()
+        }
+    );
+}
+
+#[tokio::test]
+async fn active_reader_defers_then_completes() {
+    let f = Fixture::new().await;
+    let reader = f.engine.acquire_reader_guard(&f.key).await.unwrap();
+    f.schedule();
+    wait_for(|| f.engine.maintenance_stats().deferred_readers_total == 1).await;
+    assert_eq!(f.engine.maintenance_stats().runs_total, 0);
+    drop(reader);
+    f.idle().await;
+    assert_eq!(
+        f.engine.maintenance_stats(),
+        Stats {
+            runs_total: 1,
+            deferred_readers_total: 1,
+            ..Stats::default()
+        }
+    );
+    fsck(f.facets.path());
+}
+
+#[tokio::test]
+async fn cancel_while_reader_active() {
+    let f = Fixture::new().await;
+    let reader = f.facets.reader_guard();
+    f.schedule();
+    wait_for(|| f.engine.maintenance_stats().deferred_readers_total == 1).await;
+    assert!(matches!(
+        f.engine.purge_repo("tenant", "org/repo").await,
+        Err(EngineError::Busy)
+    ));
+    f.idle().await;
+    assert!(f.facets.path().exists());
+    drop(reader);
+    wait_for(|| !f.facets.path().exists()).await;
+}
+
+#[tokio::test]
+async fn sustained_writer_is_counted_and_retried() {
+    let f = Fixture::new().await;
+    f.program();
+    let writer = f.facets.writer_lock.write().await;
+    f.schedule();
+    wait_for(|| f.engine.maintenance_stats().deferred_writer_total == 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!f.log().contains("repack"));
+    drop(writer);
+    f.idle().await;
+    assert_eq!(f.log().matches("start commit-graph").count(), 2);
+    assert_eq!(
+        f.engine.maintenance_stats(),
+        Stats {
+            runs_total: 1,
+            deferred_writer_total: 1,
+            ..Stats::default()
+        }
+    );
+    fsck(f.facets.path());
+}
+
+#[tokio::test]
+async fn purge_waits_for_a_running_git_command() {
+    let f = Fixture::new().await;
+    let pid = f.hold("commit-graph").await;
+    f.engine.purge_repo("tenant", "org/repo").await.unwrap();
+    assert_dead(pid);
+    let root = f.facets.path().parent().unwrap();
+    assert!(!root.exists());
+    f.release();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!root.exists());
+    assert!(!f.log().contains("released"));
+}
+
+#[tokio::test]
+async fn eviction_refuses_while_maintenance_runs() {
+    let f = Fixture::new().await;
+    f.hold("commit-graph").await;
+    let pair = f.engine.existing_repositories(&f.key).unwrap();
+    f.engine
+        .pending_evictions
+        .lock()
+        .unwrap()
+        .insert(f.key.as_str().into(), pair);
+    let evict = || f.engine.try_evict_pending_repo_locked("tenant", "org/repo");
+    assert!(
+        matches!(evict(), Err(EngineError::Busy)),
+        "eviction bypassed maintenance"
+    );
+    assert!(f.facets.path().exists());
+    f.release();
+    f.idle().await;
+    assert!(evict().unwrap());
+    assert!(!f.facets.path().exists());
+}
+
+#[tokio::test]
+async fn late_job_after_purge_runs_no_git_command() {
+    let f = Fixture::new().await;
+    f.program();
+    f.engine.purge_repo("tenant", "org/repo").await.unwrap();
+    let (_, new) = f.engine.repositories(&f.key).await.unwrap();
+    assert!(!Arc::ptr_eq(&new, &f.facets));
+    f.schedule();
+    f.idle().await;
+    assert!(!f.log().contains("start"), "stale job ran Git: {}", f.log());
+}
+
+#[tokio::test]
+async fn replacement_waits_for_the_cancelled_job() {
+    let f = Fixture::new().await;
+    f.program();
+    let lease = f.facets.maintenance_lease.lock().await;
+    f.schedule();
+    tokio::task::yield_now().await;
+    let cancelled = f.engine.cancel_maintenance(f.key.as_str()).unwrap();
+    assert!(*cancelled.cancel_rx.borrow());
+    f.schedule();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!f.log().contains("start"), "replacement ignored lease");
+    drop(lease);
+    f.idle().await;
+    assert_eq!(f.log().matches("start repack").count(), 1);
+    assert!(!f.log().contains("overlap"));
+    assert_eq!(f.engine.maintenance_stats().runs_total, 1);
+}
+
+#[tokio::test]
+async fn rebuilt_repository_shares_the_locks() {
+    let f = Fixture::new().await;
+    let store = f.engine.policy_store(None, Default::default());
+    let session = RepoSession::native(
+        tenant("org/repo"),
+        UpstreamAccess {
+            authorization: None,
+        },
+        String::new(),
+    );
+    let mut old = f.facets;
+    for policy in [false, true] {
+        fs::remove_file(old.path().join("objects/info/alternates")).unwrap();
+        let (_, new) = if policy {
+            let _lock = store.push_lock(&session);
+            f.engine.existing_repositories(&f.key).unwrap()
+        } else {
+            f.engine.repositories(&f.key).await.unwrap()
+        };
+        assert!(!Arc::ptr_eq(&old, &new));
+        assert!(Arc::ptr_eq(&old.maintenance_lease, &new.maintenance_lease));
+        assert!(Arc::ptr_eq(&old.writer_lock, &new.writer_lock));
+        old = new;
+    }
+}
+
+#[tokio::test]
+async fn burst_of_triggers_runs_once_then_one_follow_up() {
+    let f = Fixture::new().await;
+    f.hold("repack").await;
+    for _ in 0..20 {
+        f.schedule();
+    }
+    f.release();
+    f.idle().await;
+    assert_eq!(
+        f.log().matches("start repack").count(),
+        2,
+        "expected exactly two repacks"
+    );
+    assert!(!f.log().contains("overlap"));
+    assert_eq!(f.engine.maintenance_stats().runs_total, 2);
+}
+
+#[tokio::test]
+async fn busy_repository_does_not_delay_another() {
+    let f = Fixture::new().await;
+    let reader = f.facets.reader_guard();
+    f.schedule();
+    wait_for(|| f.engine.maintenance_stats().deferred_readers_total == 1).await;
+    let other = tenant("org/second").cache_key();
+    let (_, facets) = f.engine.repositories(&other).await.unwrap();
+    f.engine.schedule_maintenance(other.as_str().into(), facets);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        wait_for(|| f.engine.maintenance_stats().runs_total == 1),
+    )
+    .await
+    .expect("second repository blocked behind reader");
+    assert!(f
+        .engine
+        .maintenance_jobs
+        .lock()
+        .unwrap()
+        .contains_key(f.key.as_str()));
+    drop(reader);
+    f.idle().await;
+    assert_eq!(f.engine.maintenance_stats().runs_total, 2);
+}
+
+#[tokio::test]
+async fn command_timeout_kills_and_counts() {
+    let mut f = Fixture::new().await;
+    f.engine.config.maintenance_command_timeout = Duration::from_secs(1);
+    let pid = f.hold("repack").await;
+    f.idle().await;
+    assert_dead(pid);
+    assert!(f.facets.maintenance_lease.try_lock().is_ok());
+    f.release();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !f.log().contains("released"),
+        "process group survived timeout"
+    );
+    assert_eq!(
+        f.engine.maintenance_stats(),
+        Stats {
+            failed_total: 1,
+            timed_out_total: 1,
+            ..Stats::default()
+        }
+    );
+}
+
+#[tokio::test]
+async fn main_rebuild_during_prechecks_prevents_stale_repack() {
+    let f = Fixture::new().await;
+    f.hold("commit-graph").await;
+    fs::remove_file(f.facets.path().with_file_name("main.git").join("HEAD")).unwrap();
+    let (_, new) = f.engine.repositories(&f.key).await.unwrap();
+    assert!(!Arc::ptr_eq(&new.writer_lock, &f.facets.writer_lock));
+    f.release();
+    f.idle().await;
+    assert!(!f.log().contains("start repack"));
+}

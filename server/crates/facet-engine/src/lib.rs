@@ -7,6 +7,8 @@ pub mod fanout;
 pub mod freshness;
 pub mod layout;
 pub mod maintenance;
+#[cfg(all(test, unix))]
+mod maintenance_tests;
 pub mod mapping;
 pub mod periods_codec;
 pub mod policy_store;
@@ -162,15 +164,6 @@ impl FacetEngine {
 
     pub fn maintenance_stats_handle(&self) -> Arc<maintenance::MaintenanceStats> {
         self.maintenance_stats.clone()
-    }
-
-    #[doc(hidden)]
-    pub async fn maintenance_test_writer_lock(
-        &self,
-        repo: &gitacl_core::RepoKey,
-    ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, EngineError> {
-        let (_, facets) = self.existing_repositories(repo)?;
-        Ok(facets.writer_lock.clone().write_owned().await)
     }
 
     fn schedule_maintenance(&self, key: String, facets: Arc<layout::FacetRepository>) {
@@ -379,7 +372,8 @@ impl FacetEngine {
                 }
                 let main = facets.path().with_file_name("main.git");
                 if main.is_dir() {
-                    crate::sync::write_commit_graph_cancelled(
+                    maintenance::write_facet_commit_graph(
+                        facets.maintenance_git(),
                         &main,
                         self.config.maintenance_command_timeout,
                         Some(job.cancel_rx.clone()),
@@ -387,6 +381,7 @@ impl FacetEngine {
                     .await;
                 }
                 facet_graph_ok = maintenance::write_facet_commit_graph(
+                    facets.maintenance_git(),
                     facets.path(),
                     self.config.maintenance_command_timeout,
                     Some(job.cancel_rx.clone()),
@@ -454,6 +449,17 @@ impl FacetEngine {
                 drop(permit);
                 continue;
             }
+            // Facet-only repairs share both locks. If main.git itself was rebuilt,
+            // the new pair has different locks and this job must not repack it.
+            if !self
+                .repositories
+                .lock()
+                .expect("repository map poisoned")
+                .get(key)
+                .is_some_and(|(_, current)| Arc::ptr_eq(current, facets))
+            {
+                return Ok(());
+            }
             let exclusive_started = Instant::now();
             let mut report = maintenance::maintain_facet_repository_locked(
                 facets,
@@ -471,13 +477,18 @@ impl FacetEngine {
             })
             .await
             .map_err(|_| EngineError::Internal)?;
-            self.maintenance_stats
-                .runs_total
-                .fetch_add(1, Ordering::Relaxed);
-            let stats = self.maintenance_stats.snapshot();
             if report.commit_graph_ok && report.multi_pack_index_ok && report.repack_ok {
+                self.maintenance_stats
+                    .runs_total
+                    .fetch_add(1, Ordering::Relaxed);
+                let stats = self.maintenance_stats.snapshot();
                 tracing::info!(repo_id = %log_id(key), reason = "threshold", active_readers = facets.active_readers(), packs_before = before.packs, packs_after = after.packs, loose_before = before.loose, loose_after = after.loose, duration_ms = started.elapsed().as_millis() as u64, exclusive_ms, runs_total = stats.runs_total, deferred_readers_total = stats.deferred_readers_total, deferred_writer_total = stats.deferred_writer_total, failed_total = stats.failed_total, skipped_total = stats.skipped_total, "facet maintenance completed");
             } else {
+                if report.command_timed_out {
+                    self.maintenance_stats
+                        .timed_out_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 self.maintenance_stats
                     .failed_total
                     .fetch_add(1, Ordering::Relaxed);

@@ -138,6 +138,8 @@ pub struct MainRepository {
     path: PathBuf,
     pub push_lock: Arc<Mutex<()>>,
     pub fetch_lock: Arc<Mutex<()>>,
+    writer_lock: Arc<tokio::sync::RwLock<()>>,
+    maintenance_lease: Arc<Mutex<()>>,
     readers: Arc<AtomicUsize>,
     reader_notify: Arc<Notify>,
     pub(crate) eviction_lock: Arc<std::sync::Mutex<()>>,
@@ -168,6 +170,8 @@ impl MainRepository {
             path,
             push_lock: Arc::new(Mutex::new(())),
             fetch_lock: Arc::new(Mutex::new(())),
+            writer_lock: Default::default(),
+            maintenance_lease: Default::default(),
             readers: Arc::new(AtomicUsize::new(0)),
             reader_notify: Arc::new(Notify::new()),
             eviction_lock: Arc::new(std::sync::Mutex::new(())),
@@ -200,6 +204,8 @@ impl MainRepository {
             path,
             push_lock: Arc::new(Mutex::new(())),
             fetch_lock: Arc::new(Mutex::new(())),
+            writer_lock: Default::default(),
+            maintenance_lease: Default::default(),
             readers: Arc::new(AtomicUsize::new(0)),
             reader_notify: Arc::new(Notify::new()),
             eviction_lock: Arc::new(std::sync::Mutex::new(())),
@@ -244,6 +250,8 @@ pub struct FacetRepository {
         std::sync::Mutex<std::collections::HashMap<(gitacl_core::Sha256, gitacl_core::Oid), usize>>,
     pub(crate) eviction_lock: Arc<std::sync::Mutex<()>>,
     pub(crate) maintenance_lease: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
+    pub(crate) maintenance_program: std::sync::OnceLock<PathBuf>,
 }
 impl std::fmt::Debug for FacetRepository {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -253,6 +261,14 @@ impl std::fmt::Debug for FacetRepository {
     }
 }
 impl FacetRepository {
+    pub(crate) fn maintenance_git(&self) -> &Path {
+        #[cfg(test)]
+        if let Some(program) = self.maintenance_program.get() {
+            return program;
+        }
+        Path::new("git")
+    }
+
     /// Open or initialize a facet repository next to an existing main repository.
     pub fn from_existing(
         main: &MainRepository,
@@ -280,12 +296,14 @@ impl FacetRepository {
             path,
             readers: main.readers.clone(),
             reader_notify: main.reader_notify.clone(),
-            writer_lock: Default::default(),
+            writer_lock: main.writer_lock.clone(),
             namespace_locks: std::array::from_fn(|_| Default::default()),
             active_rules: Default::default(),
             cold_walk: Default::default(),
             eviction_lock: main.eviction_lock.clone(),
-            maintenance_lease: Arc::new(tokio::sync::Mutex::new(())),
+            maintenance_lease: main.maintenance_lease.clone(),
+            #[cfg(test)]
+            maintenance_program: Default::default(),
         })
     }
     pub fn path(&self) -> &Path {
