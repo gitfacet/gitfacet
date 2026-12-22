@@ -378,11 +378,15 @@ mod tests {
     #[test]
     fn incompatible_rules_distinguish_revocation_from_retained_move() {
         assert_eq!(
-            reason(decide_freshness(false, true, true, false, false, true, false)),
+            reason(decide_freshness(
+                false, true, true, false, false, true, false
+            )),
             NeverServeReason::Revoked
         );
         assert_eq!(
-            reason(decide_freshness(false, true, true, false, true, true, false)),
+            reason(decide_freshness(
+                false, true, true, false, true, true, false
+            )),
             NeverServeReason::RetainedMove
         );
     }
