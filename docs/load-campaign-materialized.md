@@ -145,8 +145,8 @@ shifted onto another push.
 contract and remains tolerant of the current fallback and deferred warnings until that contract is
 present in the deployed image. Missing maintenance lines are recorded as zero. Store checks record
 pack count, loose object count, byte size, and full fsck status for `main.git` and `facets.git` at
-load completion and after a bounded 90-second settle deadline. The settle result records whether
-thresholds, stability, no-lines, or the deadline ended the wait. The helper never invokes repack,
+load completion and after a bounded 180-second settle deadline. The settle result records whether
+both stores reached `below-threshold` or the bounded wait ended with `deadline`. The helper never invokes repack,
 gc, prune, or another mutating Git command. Any fsck error, slotmap/corruption log line, or volume
 use above 12 GiB is a failure reason.
 

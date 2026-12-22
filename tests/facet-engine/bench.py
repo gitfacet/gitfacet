@@ -498,6 +498,7 @@ def live_gateway_matrix(base, manifest, work, repeats, probe_budget, probes, gat
     all_timings = []
     leak_count = 0
     clone_reports = []
+    gateway_store_paths = None
     personas = ["admin", "person0001", "person0101", "person0201", "person0498", "person0499"]
     for person in personas:
         remote = remote_for_person(base, person)
@@ -520,7 +521,6 @@ def live_gateway_matrix(base, manifest, work, repeats, probe_budget, probes, gat
     grant_timings = {str(k): [] for k in (1, 10, 100, 500)}
     revoke_timings = {str(k): [] for k in (1, 10, 100, 500)}
     push_sequence = []
-    gateway_store_paths = None
     admin_clone = work / "admin"
     if admin_clone.exists():
         sample_count = max(3, repeats)
