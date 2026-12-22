@@ -165,7 +165,22 @@ pod with a read-only root filesystem, no capabilities and no service account tok
 registers the runner, so the registration token and the pool's key file never reach the job's
 container. The runner deletes its identity, which holds a copy of the key, before the commands start.
 
-The pool's key comes from a Kubernetes Secret, mounted read-only with mode `0400`:
+**First, once per pool, give the pool its encryption key.** GitFacet takes it from a runner registered
+without `--ephemeral`. Single-use pods cannot set it, and until it is set they receive no job that uses
+secrets. On a trusted machine, with a registration token of its own:
+
+```bash
+gfct-runner keygen-encryption --out pool.key
+read -rs GFCT_RUNNER_TOKEN && export GFCT_RUNNER_TOKEN
+gfct-runner register --url https://gitfacet.com --name pool-key \
+  --encryption-key-file pool.key --config ./pool-key-runner.json
+unset GFCT_RUNNER_TOKEN
+```
+
+[One encryption key per pool](#one-encryption-key-per-pool) explains how to clean up this runner, and
+what to do if the pool already has another key.
+
+Then store the same key in a Kubernetes Secret. The template mounts it read-only with mode `0400`:
 
 ```bash
 kubectl -n gitfacet-runners create secret generic gfct-runner-encryption --from-file=key=pool.key

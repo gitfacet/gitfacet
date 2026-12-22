@@ -1,10 +1,21 @@
 # Single-use GitFacet runner: each pod registers, takes one job, then disappears.
 #
-#   kubectl create namespace gitfacet-runners
-#   kubectl -n gitfacet-runners create secret generic gfct-runner-registration --from-file=token=/dev/stdin
-#   # Once per pool. See "One encryption key per pool" in docs/self-hosted-runners.md:
+# 1. Once per pool, on a trusted machine: give the pool its encryption key. GitFacet takes it from a
+#    runner registered WITHOUT --ephemeral. Single-use pods cannot set it, and until it is set they
+#    receive no job that uses secrets. This step needs a registration token of its own. See "One
+#    encryption key per pool" in docs/self-hosted-runners.md, also to clean up this runner.
+#
 #   gfct-runner keygen-encryption --out pool.key
+#   read -rs GFCT_RUNNER_TOKEN && export GFCT_RUNNER_TOKEN
+#   gfct-runner register --url https://gitfacet.com --name pool-key \
+#     --encryption-key-file pool.key --config ./pool-key-runner.json
+#   unset GFCT_RUNNER_TOKEN
+#
+# 2. Store the same key and a new registration token in the cluster, then start the pod:
+#
+#   kubectl create namespace gitfacet-runners
 #   kubectl -n gitfacet-runners create secret generic gfct-runner-encryption --from-file=key=pool.key
+#   kubectl -n gitfacet-runners create secret generic gfct-runner-registration --from-file=token=/dev/stdin
 #   kubectl apply -f deploy/runner/k8s-ephemeral-job.yaml
 #
 # Set `image` to your build of deploy/runner/Dockerfile (default target), with your build tools added.
