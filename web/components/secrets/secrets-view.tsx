@@ -1,8 +1,9 @@
 "use client";
 import { useEffect, useState } from "react";
+import { ciSecretsCopy } from "@/lib/ci-runner-copy";
 
 type Secret = { name: string; configured: boolean };
-export function SecretsView({ workspace, repoId }: { workspace: string; repoId: string }) {
+export function SecretsView({ workspace, repoId, managedFly }: { workspace: string; repoId: string; managedFly: boolean }) {
   const [folder, setFolder] = useState("");
   const [folders, setFolders] = useState<string[]>([]);
   const [secrets, setSecrets] = useState<Secret[]>([]);
@@ -43,7 +44,7 @@ export function SecretsView({ workspace, repoId }: { workspace: string; repoId: 
     await load();
   }
   return <section className="mx-auto max-w-3xl space-y-6 p-6">
-    <header><h1 className="text-xl font-semibold">CI secrets</h1><p className="text-sm text-muted-foreground">Managed Fly deposits pass through GitFacet in memory over TLS to Fly Vault. GitHub BYO deposits are encrypted in your browser. Neither can be read back.</p></header>
+    <header><h1 className="text-xl font-semibold">CI secrets</h1><p className="text-sm text-muted-foreground">{ciSecretsCopy(managedFly)}</p></header>
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     <label className="grid gap-1 text-sm">Closed folder<select className="rounded border p-2" value={folder} onChange={(event) => setFolder(event.target.value)}><option value="">Select a folder</option>{folders.map((item) => <option key={item} value={item}>{item}</option>)}</select></label>
     <div className="rounded border p-4">

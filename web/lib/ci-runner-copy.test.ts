@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ciRunnerCopy } from "./ci-runner-copy.ts";
+import { ciRunnerCopy, ciSecretsCopy } from "./ci-runner-copy.ts";
 
 for (const disabled of [false, true]) {
   test(`managed runner copy stays unchanged with GitHub disabled=${disabled}`, () => {
@@ -22,3 +22,14 @@ for (const disabled of [false, true]) {
     assert.equal(copy.clear, "Clear runner");
   });
 }
+
+test("secrets copy promises browser encryption without exception only when managed Fly is unavailable", () => {
+  const github = ciSecretsCopy(false);
+  assert.doesNotMatch(github, /fly|managed|byo|default/i);
+  assert.match(github, /encrypted in your browser before they leave it.*cannot be read back/);
+
+  const managed = ciSecretsCopy(true);
+  assert.match(managed, /managed Fly runners pass through GitFacet in memory over TLS/);
+  assert.match(managed, /your own GitHub runner organization are encrypted in your browser/);
+  assert.doesNotMatch(managed, /byo|before they leave it/i);
+});

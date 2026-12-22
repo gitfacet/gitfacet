@@ -15,3 +15,9 @@ export function ciRunnerCopy(managed: boolean, disabled: boolean) {
     clear: "Clear runner",
   };
 }
+
+export function ciSecretsCopy(managed: boolean) {
+  return managed
+    ? "Secrets for managed Fly runners pass through GitFacet in memory over TLS to Fly Vault. Secrets for your own GitHub runner organization are encrypted in your browser. Neither can be read back."
+    : "Secret values are encrypted in your browser before they leave it. They cannot be read back, only replaced or deleted.";
+}
