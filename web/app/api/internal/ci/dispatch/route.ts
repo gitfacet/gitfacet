@@ -12,6 +12,8 @@ import { runnerBackend, recordCiRunnerRepo } from "@/lib/server/ci-runners";
 import { runnerTarget, runnerErrorResponse, declaredSecrets } from "@/lib/server/ci-secrets";
 import { expireTimedOutCiRuns } from "@/lib/server/ci-db";
 import { reconcileRepositoryCiSecrets } from "@/lib/server/ci-reconcile";
+import { after } from "next/server";
+import { announceDispatch } from "@/lib/server/webhook-events";
 
 const requestSchema = z.strictObject({
   trigger_event: z.enum(["push:main", "push:branch", "pull_request"]), repo_id: z.string().optional(), ref: z.string().min(1), head_sha: z.string().regex(/^[0-9a-f]{40}$/), trigger_identity: z.string().min(1), changed_paths: z.array(z.string()).max(4096).default([]), unmerged_commits: z.array(z.string().regex(/^[0-9a-f]{40}$/)).max(512).default([]), unmerged_commits_truncated: z.boolean().default(false), permissions_changed: z.boolean().default(false), pr_number: z.number().int().positive().optional(), explicitApproval: z.boolean().default(false), explicit_head_sha: z.string().regex(/^[0-9a-f]{40}$/).optional(),
@@ -27,6 +29,7 @@ export async function POST(req: Request) {
   if ((env.signingRequired || signed) && !(await claimInternalNonce(getPool(), requireEnv("BETTER_AUTH_SECRET"), req))) return Response.json({ error: "unauthorized" }, { status: 401 });
   let envelope: z.infer<typeof envelopeSchema>;
   try { const parsed = envelopeSchema.safeParse(JSON.parse(new TextDecoder().decode(raw))); if (!parsed.success || parsed.data.iss !== issuerUrl()) return Response.json({ error: "not_found" }, { status: 404 }); envelope = parsed.data; } catch { return Response.json({ error: "invalid_request" }, { status: 400 }); }
+  after(() => announceDispatch(envelope));
   const { rows: [row] } = await query<any>(`SELECT w.id AS workspace_id,w.org_id,w.slug,w.ci_monthly_minutes_limit,r.* FROM workspace_repos r JOIN workspaces w ON w.id=r.workspace_id WHERE w.id=$1 AND (lower(r.github_repo)=lower($2) OR lower(coalesce(r.storage_org,'') || '/' || coalesce(r.storage_repo_name,''))=lower($2))`, [envelope.workspace, envelope.repo]);
   if (!row) return Response.json({ error: "not_found" }, { status: 404 });
   const targetRepo = await readableRepo(row.org_id, row.id); if (targetRepo instanceof Response) return Response.json({ error: "not_found" }, { status: 404 });

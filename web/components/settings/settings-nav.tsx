@@ -2,15 +2,21 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { SlidersHorizontal, Users } from "lucide-react";
+import { ScrollText, SlidersHorizontal, Users, Webhook } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { workspaceSettingsPath } from "@/lib/workspace-paths";
 
-export function SettingsNav({ slug }: { slug: string }) {
+export function SettingsNav({ slug, admin }: { slug: string; admin: boolean }) {
   const pathname = usePathname();
   const links = [
     { href: workspaceSettingsPath(slug), label: "General", icon: SlidersHorizontal },
     { href: workspaceSettingsPath(slug, "team"), label: "Team", icon: Users },
+    ...(admin
+      ? [
+          { href: workspaceSettingsPath(slug, "webhooks"), label: "Webhooks", icon: Webhook },
+          { href: workspaceSettingsPath(slug, "audit-log"), label: "Audit log", icon: ScrollText },
+        ]
+      : []),
   ];
   return (
     <nav aria-label="Settings" className="flex gap-1 md:w-48 md:shrink-0 md:flex-col">

@@ -28,6 +28,7 @@ The web repository URL can also be used directly with `git clone`. Its initial `
 |---|---|---|
 | `DATABASE_URL` | yes | Postgres. Railway private address: nothing to add; public address: `?sslmode=require` |
 | `BETTER_AUTH_SECRET` | yes | at least 32 random bytes (`openssl rand -base64 32`): signs sessions and encrypts the issuer's signing keys stored in Postgres. Rotating it signs everyone out |
+| `WEBHOOK_SECRET_KEY` | no | at least 32 random characters: encrypts the signing secrets of outbound webhooks ([`docs/webhooks.md`](../docs/webhooks.md)). Defaults to `BETTER_AUTH_SECRET`. Changing the one in use makes existing webhooks fail until they are recreated |
 | `BETTER_AUTH_URL` | yes | public origin of `web`; the OIDC issuer is `<BETTER_AUTH_URL>/api/auth`. Falls back to `APP_URL` |
 | `BETTER_AUTH_API_KEY` | yes in production, unless SMTP is set | Better Auth Infrastructure: dashboard, audit logs, and the emails (sign-in codes, verification, invitations) when SMTP is not configured. Without it or SMTP, development prints codes in the server output and production refuses email flows |
 | `SMTP_PASSWORD` | no | enables email over SMTP, which then takes precedence over Better Auth Infrastructure. With the default Resend relay: a Resend API key (`re_…`) with sending access |
