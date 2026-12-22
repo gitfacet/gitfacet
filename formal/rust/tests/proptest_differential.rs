@@ -218,6 +218,7 @@ fn _real_types_are_linked() {
         push_mode: None,
         history_on_grant: None,
         grants: BTreeMap::<String, Role>::new(),
+        secrets_ci: BTreeSet::new(),
     };
     let _ = NativePeriodRule {
         start_main: None,

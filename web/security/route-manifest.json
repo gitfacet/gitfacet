@@ -220,6 +220,16 @@
     "contentExposure": "filtered-facet-only"
   },
   {
+    "file": "app/[workspace]/[repo]/secrets/page.tsx",
+    "kind": "page",
+    "surface": "repo-acl",
+    "auth": "workspaceAccess",
+    "tenantGuard": "active workspace + findOrgManagedRepo",
+    "aclGuard": "UI shell only, folder administration checked by secrets API",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "metadata-only"
+  },
+  {
     "file": "app/[workspace]/gh/[owner]/[repo]/info/refs/route.ts",
     "kind": "api-route",
     "surface": "redirect",
@@ -303,7 +313,7 @@
     "file": "app/[workspace]/settings/team/page.tsx",
     "kind": "page",
     "surface": "workspace-member",
-    "auth": "requireSession + currentIdentity",
+    "auth": "workspaceAccess + currentIdentity via readTeamDirectory",
     "tenantGuard": "workspaceAccess + listWorkspaceRepos(workspace.id)",
     "aclGuard": "readTeamDirectory + resolveTeamDirectory enforce root read",
     "originGuard": "exempt-read-only",
@@ -380,6 +390,30 @@
     "contentExposure": "none"
   },
   {
+    "file": "app/api/github/ci/callback/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "currentSession + signed OAuth state, nonce cookie and GitHub code",
+    "tenantGuard": "finishCiInstall binds the user and active org to state and checks workspace and GitHub org admin rights",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "none",
+    "gatewayBoundary": "n/a",
+    "notes": "GET verifies the CI App installation before saving the binding and clears the nonce cookie."
+  },
+  {
+    "file": "app/api/github/ci/install/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "currentSession",
+    "tenantGuard": "startCiInstall checks org:admin and signs the user and active organization IDs",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "none",
+    "gatewayBoundary": "n/a",
+    "notes": "GET sets the nonce cookie and redirects to the GitHub CI App installation flow."
+  },
+  {
     "file": "app/api/github/claim/route.ts",
     "kind": "api-route",
     "surface": "workspace-admin",
@@ -430,6 +464,56 @@
     "contentExposure": "metadata-only"
   },
   {
+    "file": "app/api/internal/ci/branch-pushers/route.ts",
+    "kind": "api-route",
+    "surface": "internal-hmac",
+    "auth": "checkInternalSecret + signature and nonce when signed or required",
+    "tenantGuard": "issuer + workspace and repository lookup",
+    "aclGuard": "trusted gateway attributes branch commits",
+    "originGuard": "exempt-hmac",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/internal/ci/callback/route.ts",
+    "kind": "api-route",
+    "surface": "internal-ci",
+    "auth": "callbackCiJob + one-use callback token",
+    "tenantGuard": "running job selected by callback token hash",
+    "aclGuard": "job-scoped completion only",
+    "originGuard": "exempt-callback-token",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/internal/ci/claim/route.ts",
+    "kind": "api-route",
+    "surface": "internal-ci",
+    "auth": "claimCiJob + verifyCiOidcToken",
+    "tenantGuard": "queued job + derived runner repo + workspace-scoped machine",
+    "aclGuard": "revalidate workflow digest, agent and pusher rights at main",
+    "originGuard": "exempt-runner-oidc",
+    "contentExposure": "ci-job-credentials"
+  },
+  {
+    "file": "app/api/internal/ci/dispatch/route.ts",
+    "kind": "api-route",
+    "surface": "internal-hmac",
+    "auth": "checkInternalSecret + signature and nonce when signed or required",
+    "tenantGuard": "issuer + workspace and repository lookup + readableRepo",
+    "aclGuard": "authorizeDispatch against main workflow and ACL",
+    "originGuard": "exempt-hmac",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/internal/ci/reconcile/route.ts",
+    "kind": "api-route",
+    "surface": "internal-hmac",
+    "auth": "checkInternalSecret + signature and nonce when signed or required",
+    "tenantGuard": "reconcileRepositoryCiSecrets(workspace, repoId)",
+    "aclGuard": "declarations from current main policy",
+    "originGuard": "exempt-hmac",
+    "contentExposure": "metadata-only"
+  },
+  {
     "file": "app/api/internal/pulls/route.ts",
     "kind": "api-route",
     "surface": "internal-hmac",
@@ -446,6 +530,16 @@
     "auth": "checkInternalSecret + checkRequestSignature (configurable)",
     "tenantGuard": "resolveRepoToken scopes to user organizations or machine repository",
     "aclGuard": "n/a",
+    "originGuard": "exempt-hmac",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/internal/secrets/route.ts",
+    "kind": "api-route",
+    "surface": "internal-hmac",
+    "auth": "checkInternalSecret + signature and nonce when signed or required",
+    "tenantGuard": "issuer + workspace and repository lookup + verified user",
+    "aclGuard": "contextForSecretAs + humanFolderAdmin at head",
     "originGuard": "exempt-hmac",
     "contentExposure": "metadata-only"
   },
@@ -626,6 +720,20 @@
     "contentExposure": "metadata-only"
   },
   {
+    "file": "app/api/org/workspace/ci-runner/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "currentSession",
+    "tenantGuard": "ciRunnerSettings checks isAdmin and scopes reads and writes to the session organization",
+    "aclGuard": "n/a",
+    "originGuard": "checkOrigin",
+    "contentExposure": "metadata-only",
+    "gatewayBoundary": "n/a",
+    "notes": "PUT verifies ownership and the installation outside mock mode. DELETE removes the binding.",
+    "originGuardFile": "lib/ci-runner-settings.ts",
+    "originGuardSymbol": "ciRunnerSettings"
+  },
+  {
     "file": "app/api/org/workspace/route.ts",
     "kind": "api-route",
     "surface": "workspace-admin",
@@ -638,6 +746,48 @@
     "originGuardSymbol": "updateWorkspaceSettings"
   },
   {
+    "file": "app/api/org/workspace/pull-protection/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "currentSession",
+    "tenantGuard": "pullProtectionSettings scopes ownership to the active organization",
+    "aclGuard": "ownsWorkspaceRepo before reading or mutating merge protection",
+    "originGuard": "checkOrigin",
+    "contentExposure": "metadata-only",
+    "originGuardFile": "lib/pull-protection-settings.ts",
+    "originGuardSymbol": "pullProtectionSettings"
+  },
+  {
+    "file": "app/api/v1/workspaces/[workspace]/repos/[repoId]/ci/runs/[jobId]/logs/route.ts",
+    "kind": "api-route",
+    "surface": "repo-acl",
+    "auth": "currentSession + currentIdentity",
+    "tenantGuard": "workspace slug and org match + readableRepo + repository workspace match",
+    "aclGuard": "directoryName + getCiRunLogs checks workflow and log folder access via canReadCiRun",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "authorized-ci-logs"
+  },
+  {
+    "file": "app/api/v1/workspaces/[workspace]/repos/[repoId]/ci/runs/[jobId]/route.ts",
+    "kind": "api-route",
+    "surface": "repo-acl",
+    "auth": "currentSession + currentIdentity",
+    "tenantGuard": "workspace slug and org match + readableRepo + repository workspace match",
+    "aclGuard": "directoryName + getCiRun checks workflow and log folder access via canReadCiRun",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/v1/workspaces/[workspace]/repos/[repoId]/ci/runs/route.ts",
+    "kind": "api-route",
+    "surface": "repo-acl",
+    "auth": "currentSession + currentIdentity",
+    "tenantGuard": "workspace slug and org match + readableRepo + repository workspace match",
+    "aclGuard": "directoryName + listCiRuns checks workflow and log folder access via canReadCiRun",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "metadata-only"
+  },
+  {
     "file": "app/api/v1/workspaces/[workspace]/repos/[repoId]/pulls/[[...parts]]/route.ts",
     "kind": "api-route",
     "surface": "repo-acl",
@@ -648,6 +798,26 @@
     "contentExposure": "filtered-facet-only",
     "originGuardFile": "lib/server/pulls.ts",
     "originGuardSymbol": "pullHttp"
+  },
+  {
+    "file": "app/api/v1/workspaces/[workspace]/repos/[repoId]/secrets/public-key/route.ts",
+    "kind": "api-route",
+    "surface": "repo-acl",
+    "auth": "currentSession + currentIdentity",
+    "tenantGuard": "session org + readableRepo or findOrgManagedRepo",
+    "aclGuard": "contextForSecret + humanFolderAdmin on current head",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/v1/workspaces/[workspace]/repos/[repoId]/secrets/route.ts",
+    "kind": "api-route",
+    "surface": "repo-acl",
+    "auth": "currentSession + currentIdentity",
+    "tenantGuard": "session org + readableRepo or findOrgManagedRepo",
+    "aclGuard": "contextForSecret + humanFolderAdmin on current head",
+    "originGuard": "checkOrigin-if-present",
+    "contentExposure": "metadata-only"
   },
   {
     "file": "app/connect/choose/page.tsx",

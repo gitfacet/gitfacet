@@ -3,9 +3,8 @@ use gitacl_core::{
     FacetPeriods, Oid, PeriodRule, PolicyStore, RepoSession, Sha256, TenantContext, UpstreamAccess,
 };
 use gitfacet_engine::policy_store::NativePolicyStore;
-#[cfg(unix)]
-use std::os::unix::ffi::OsStringExt;
 use std::process::Command;
+use std::io::Write;
 use std::sync::Arc;
 use tempfile::tempdir;
 
@@ -17,6 +16,21 @@ fn run_git(work: &std::path::Path, args: &[&str]) {
         .status()
         .unwrap()
         .success());
+}
+
+fn run_git_bytes(work: &std::path::Path, args: &[&str], input: &[u8]) -> Vec<u8> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(work)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "git {:?}: {:?}", args, output);
+    output.stdout
 }
 
 fn git_head(work: &std::path::Path) -> String {
@@ -427,10 +441,20 @@ async fn non_utf8_history_paths_do_not_fail_rename_scans_or_views() {
         b"version: 3\nidentities:\n  alice:\n    sub: alice\n",
     )
     .unwrap();
-    let invalid = std::ffi::OsString::from_vec(b"history-\xff.txt".to_vec());
-    std::fs::write(work.join(invalid), b"old").unwrap();
     run_git(&work, &["add", "."]);
     run_git(&work, &["commit", "-m", "non utf8 path"]);
+
+    // macOS filesystems reject ill-formed UTF-8 names, so insert the historical
+    // path directly into the Git index. This keeps the fixture portable while
+    // exercising the same object-level path that a Linux checkout can contain.
+    let old_blob = run_git_bytes(&work, &["hash-object", "-w", "--stdin"], b"old");
+    let old_blob = String::from_utf8(old_blob).unwrap();
+    let mut index_info = format!("100644 {}\t", old_blob.trim()).into_bytes();
+    index_info.extend_from_slice(b"history-\xff.txt\0");
+    run_git_bytes(&work, &["update-index", "--add", "-z", "--index-info"], &index_info);
+    run_git(&work, &["commit", "-m", "non utf8 history path"]);
+    let tree = run_git_bytes(&work, &["ls-tree", "-r", "-z", "HEAD"], &[]);
+    assert!(tree.windows(b"history-\xff.txt".len()).any(|path| path == b"history-\xff.txt"));
     std::fs::write(work.join("ordinary.txt"), b"new").unwrap();
     run_git(&work, &["add", "."]);
     run_git(&work, &["commit", "-m", "follow up"]);

@@ -44,7 +44,7 @@ use gitacl_core::gitcmd::{self, Input};
 use gitacl_core::{
     is_commit_id, private_dir, AclStore, AuthenticatedIdentity, FacetKey, FacetStore,
     FanoutRequest, FanoutTarget, IdentityProvider, Oid, PolicyStore, ProjectRequest,
-    ProjectionMode, RepoSession, Secret, TenantContext, TenantResolver, MAX_BRANCH_NAME_BYTES,
+    ProjectionMode, RepoSession, Secret, TenantContext, TenantResolver,
 };
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
@@ -2316,8 +2316,7 @@ fn too_big(branch_ref: &str) -> Response<Body> {
 /// This mirrors `git check-ref-format --branch` for the refname grammar used by the gateway.
 fn command_branch(name: &str) -> Option<&str> {
     let branch = name.strip_prefix("refs/heads/")?;
-    gitacl_core::fsutil::valid_push_branch_name(branch)
-    .then_some(branch)
+    gitacl_core::fsutil::valid_push_branch_name(branch).then_some(branch)
 }
 
 fn create_refusal(name: &str) -> Verdict {
@@ -3482,6 +3481,7 @@ fn parse_raw_diff(out: &[u8]) -> Result<Vec<RawDiff>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gitacl_core::MAX_BRANCH_NAME_BYTES;
 
     const BASE: &str = "1111111111111111111111111111111111111111";
     const TIP: &str = "2222222222222222222222222222222222222222";
