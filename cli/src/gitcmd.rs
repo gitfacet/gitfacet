@@ -44,24 +44,38 @@ pub fn hooks_path_query() -> Command {
     cmd
 }
 
-pub fn clone_options(cmd: &mut Command, mut args: &[String]) -> Result<()> {
-    // git clone -c writes local config, which cannot override git -c. Mirror
-    // leading overrides at command scope too, preserving clone's usual
-    // persistence (including custom hooksPath for gfct setup).
+pub fn clone_options(cmd: &mut Command, args: &[String]) -> Result<()> {
+    // git clone -c/--config writes local config, which cannot override git -c.
+    // Mirror any operator override anywhere before `--` at command scope too,
+    // preserving clone's usual persistence (including custom hooksPath for gfct setup).
     let mut redirects = "false";
-    while let [flag, setting, rest @ ..] = args {
-        if flag != "-c" {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
             break;
         }
-        args = rest;
-        if let Some((key, value)) = setting.split_once('=') {
-            if HARDENED.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)) {
-                cmd.arg("-c").arg(setting);
-            }
-            if key.eq_ignore_ascii_case("http.followRedirects") {
-                redirects = value;
+        let setting = if arg == "-c" || arg == "--config" {
+            i += 1;
+            args.get(i).map(String::as_str)
+        } else if let Some(rest) = arg.strip_prefix("--config=") {
+            Some(rest)
+        } else if let Some(rest) = arg.strip_prefix("-c").filter(|rest| rest.contains('=')) {
+            Some(rest)
+        } else {
+            None
+        };
+        if let Some(setting) = setting {
+            if let Some((key, value)) = setting.split_once('=') {
+                if HARDENED.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)) {
+                    cmd.arg("-c").arg(setting);
+                }
+                if key.eq_ignore_ascii_case("http.followRedirects") {
+                    redirects = value;
+                }
             }
         }
+        i += 1;
     }
     // Git has no wildcard switch for external checkout filters.
     mask_config(

@@ -12,13 +12,29 @@ pub struct CloneArgs {
     git_args: Vec<String>,
 }
 
+fn is_windows_drive_path(url: &str) -> bool {
+    let bytes = url.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+fn allows_local_file_transport(url: &str, path_exists: impl Fn(&str) -> bool) -> bool {
+    if url.starts_with("file://") {
+        return true;
+    }
+    // Like Git, treat a colon before the first slash as a remote (including
+    // scp syntax), except for a Windows drive prefix such as C:\ or C:/.
+    let local_candidate =
+        is_windows_drive_path(url) || !url.split('/').next().unwrap_or_default().contains(':');
+    local_candidate && (path_exists(url) || path_exists(&format!("{url}.git")))
+}
+
 fn command(args: &CloneArgs) -> Result<Command> {
     let mut cmd = gitcmd::command();
-    // Like Git, treat a colon before the first slash as a remote (including
-    // scp syntax). Only a directly requested local source can use file.
-    let local_path = !args.url.split('/').next().unwrap_or_default().contains(':')
-        && (Path::new(&args.url).exists() || Path::new(&format!("{}.git", args.url)).exists());
-    if args.url.starts_with("file://") || local_path {
+    // Only a directly requested local source can use file.
+    if allows_local_file_transport(&args.url, |p| Path::new(p).exists()) {
         cmd.args(["-c", "protocol.file.allow=user"]);
     }
     gitcmd::clone_options(&mut cmd, &args.git_args)?;
@@ -73,6 +89,71 @@ pub fn run(args: CloneArgs) -> Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_drive_paths_are_treated_as_local_sources() {
+        assert!(allows_local_file_transport(r"C:\repos\brain", |p| p == r"C:\repos\brain"));
+        assert!(allows_local_file_transport("C:/repos/brain", |p| p == "C:/repos/brain"));
+        assert!(!allows_local_file_transport(
+            "git@github.com:org/repo.git",
+            |_| true
+        ));
+        assert!(!allows_local_file_transport(
+            "https://git.example.test/repo.git",
+            |_| true
+        ));
+        assert!(!allows_local_file_transport("ext::sh -c id", |_| true));
+    }
+
+    #[test]
+    fn clone_config_overrides_match_all_git_spellings_and_positions() {
+        for git_args in [
+            vec![
+                "--quiet".into(),
+                "-c".into(),
+                "http.followRedirects=initial".into(),
+            ],
+            vec!["--config".into(), "http.followRedirects=initial".into()],
+            vec!["--config=http.followRedirects=initial".into()],
+            vec!["-chttp.followRedirects=initial".into()],
+        ] {
+            let args = CloneArgs {
+                url: "https://git.example.test/repo.git".into(),
+                directory: Some("checkout".into()),
+                git_args,
+            };
+            let cmd = command(&args).unwrap();
+            let argv: Vec<_> = cmd
+                .get_args()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+            let clone_idx = argv.iter().position(|a| a == "clone").unwrap();
+            assert!(
+                argv[..clone_idx]
+                    .windows(2)
+                    .any(|w| w == ["-c", "http.followRedirects=initial"]),
+                "missing mirrored override in {argv:?}"
+            );
+        }
+        let after_dd = CloneArgs {
+            url: "https://git.example.test/repo.git".into(),
+            directory: Some("checkout".into()),
+            git_args: vec![
+                "--".into(),
+                "-c".into(),
+                "http.followRedirects=initial".into(),
+            ],
+        };
+        let cmd = command(&after_dd).unwrap();
+        let argv: Vec<_> = cmd
+            .get_args()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let clone_idx = argv.iter().position(|a| a == "clone").unwrap();
+        assert!(!argv[..clone_idx]
+            .iter()
+            .any(|a| a == "http.followRedirects=initial"));
+    }
 
     #[test]
     fn command_sets_defaults_before_operator_overrides_and_clone_options() {
