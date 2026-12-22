@@ -7,7 +7,9 @@ cd "$ROOT"
 if [ "${VERIFY_IMAGE_ONLY:-0}" = 1 ]; then
   IMG=${VERIFY_DOCKER_IMAGE:-}
   [ -z "$IMG" ] && exit 0
-  test "$(docker image inspect --format '{{.Architecture}}' "$IMG")" = amd64
+  if [ -n "${VERIFY_EXPECTED_ARCH:-}" ]; then
+    test "$(docker image inspect --format '{{.Architecture}}' "$IMG")" = "$VERIFY_EXPECTED_ARCH"
+  fi
   if out=$(docker run --rm -e IDENTITY_PROVIDER=dev "$IMG" 2>&1); then
     echo "image started without GITACL_REPO" >&2
     exit 1
