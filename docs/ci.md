@@ -76,8 +76,8 @@ of the Kani 0.68.0 bundle for x86-64 or ARM64 on installation and restores the m
 on cache hits. Only pushes to `main` can save the verifier cache.
 
 On ARM64, Kani needs glibc 2.39 or later (Ubuntu 24.04). Two proofs peak close to 6 GB of memory.
-On a self-hosted runner the job therefore takes a machine-wide lock in `/ci-cache`, waits up to
-50 minutes for a quiet machine
+On a self-hosted runner the job therefore takes a machine-wide lock in `/ci-cache` (or in `/tmp`,
+with a warning, when `/ci-cache` is not writable), waits up to 50 minutes for a quiet machine
 ([`wait-for-quiet-machine.sh`](../formal/scripts/wait-for-quiet-machine.sh)), limits each proof to
 8 GB, and keeps Kani, its Rust toolchains and its build directory in its own workspace, which it
 empties at the end.

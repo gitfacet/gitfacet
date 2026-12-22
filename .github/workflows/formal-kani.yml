@@ -60,11 +60,6 @@ jobs:
             echo "::error title=Kani prerequisites::Kani $KANI_VERSION for ARM64 needs glibc 2.39 or later (Ubuntu 24.04), this runner has $glibc"
             exit 1
           fi
-          # verify-kani.sh measures the peak memory of every proof with GNU time.
-          if [ ! -x /usr/bin/time ]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends time
-          fi
 
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
@@ -116,9 +111,22 @@ jobs:
           if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
             # Two proofs need close to 6 GB each on a machine shared with the timing-sensitive `ci`
             # job: run one Kani job at a time, once the machine is quiet.
-            if [ -w /ci-cache ]; then
-              exec 9>/ci-cache/formal-kani.lock
-              flock 9
+            lock_dir=/ci-cache
+            if [ ! -w "$lock_dir" ]; then
+              echo "::warning title=formal-kani::/ci-cache is not writable: the lock in /tmp only covers runners that share /tmp"
+              lock_dir=/tmp
+            fi
+            exec 9>"$lock_dir/formal-kani.lock"
+            flock 9
+            # verify-kani.sh measures the peak memory of every proof with GNU time. The lock also keeps
+            # two Kani jobs from running apt at the same time.
+            if [ ! -x /usr/bin/time ]; then
+              if ! sudo -n true; then
+                echo "::error title=Kani prerequisites::GNU time is missing and passwordless sudo is not available on this runner"
+                exit 1
+              fi
+              sudo -n apt-get -o DPkg::Lock::Timeout=60 update -qq
+              sudo -n apt-get -o DPkg::Lock::Timeout=60 install -y -qq --no-install-recommends time
             fi
             bash formal/scripts/wait-for-quiet-machine.sh
             export KANI_MEMORY_LIMIT_KB=8388608

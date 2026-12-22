@@ -297,6 +297,7 @@ assert verify_steps[0]["run"].splitlines()[-1] == "bash formal/scripts/verify-ka
 kani_text = json.dumps(kani_job)
 for needle in ("KANI_SHA256_ARM64", "sha256sum --strict", "flock 9", "wait-for-quiet-machine.sh", "kani-v2-"):
     assert needle in kani_text, f"formal-kani.yml missing {needle}"
+assert kani_text.index("flock 9") < kani_text.index("apt-get"), "formal-kani.yml: apt must run under the lock"
 # Another runner of the same machine may be using the shared Rust toolchains.
 for name in ("KANI_HOME", "RUSTUP_HOME", "CARGO_TARGET_DIR"):
     assert kani_job["env"][name].startswith("${{ github.workspace }}/"), f"formal-kani.yml: {name} must stay in the workspace"
