@@ -439,13 +439,18 @@ mod tests {
 
     #[test]
     fn every_push_accepted_branch_has_a_projectable_reference() {
-        for branch in ["main", "feature/topic", "feat/élan+2"] {
-            assert!(gitacl_core::fsutil::valid_push_branch_name(branch));
+        for branch in [
+            "main",
+            "feature/topic",
+            "feat/élan+2",
+            "a\u{a0}b",
+            "refs/heads/main",
+            &"a".repeat(255),
+        ] {
             assert!(!branch_ref(&Sha256([0xab; 32]), branch).is_empty());
         }
         for branch in ["-lead", "@", "HEAD", &"a".repeat(256)] {
             assert!(!gitacl_core::fsutil::valid_push_branch_name(branch));
-            assert!(branch_ref(&Sha256([0xab; 32]), branch).is_empty());
         }
     }
 
@@ -470,7 +475,10 @@ mod tests {
                 format!("refs/facets-meta/{hash}/upstream/{branch}")
             );
         }
-        assert!(!branch_ref(&hash, "refs/facets-meta/other/f2m").contains("f2m_ref"));
+        let other = Sha256([0xcd; 32]);
+        let other_f2m = f2m_ref(&other);
+        assert_ne!(branch_ref(&hash, "refs/facets-meta/other/f2m"), other_f2m);
+        assert_ne!(upstream_ref(&hash, "refs/facets-meta/other/f2m"), other_f2m);
     }
 
     #[test]

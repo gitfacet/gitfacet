@@ -69,7 +69,6 @@ pub fn valid_head_name(name: &str) -> bool {
 }
 
 /// Branch names accepted by receive-pack. Facet projection accepts the broader `valid_head_name`.
-/// Keep this predicate shared by the push admission gate and the facet reference builder.
 pub const MAX_BRANCH_NAME_BYTES: usize = 255;
 pub fn valid_push_branch_name(name: &str) -> bool {
     valid_head_name(name)
