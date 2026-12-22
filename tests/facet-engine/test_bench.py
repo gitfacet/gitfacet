@@ -158,6 +158,47 @@ class BenchParsingTests(unittest.TestCase):
                 permission = bench.push_with_publication("remote", event, pathlib.Path(temp), 1, "GRANT", 2, False, str(log))
             self.assertTrue(permission["transition_valid"])
 
+    def test_interrupted_gateway_keeps_clone_and_publication_evidence(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            report = root / "benchmark.json"
+            (root / "manifest.json").write_text(json.dumps({
+                "seed": 1, "facets": [], "total_commits": 2000, "hidden_oids": [],
+                "grant_revoke_events": [{"action": "GRANT", "k": 1}],
+            }))
+            args = mock.Mock(
+                out=str(root), mode="gateway-http", gateway_url="http://gateway/repo.git",
+                gateway_log=None, gateway_storage=None, gateway_container=None,
+                report_out=str(report), tmp_dir=None, profile="quick", probe_count=0,
+                repeats=1, jobs=1, gateway_first_read_seconds=1.5, gateway_first_read_caller="admin",
+            )
+            def clone(_remote, work, name, _repeats):
+                path = work / name
+                path.mkdir()
+                return path, [0.2, 0.4], ""
+
+            first = {"returncode": 0, "cold": True, "publication": {"updated": 499}}
+            def push(*args):
+                if args[4] == "GRANT":
+                    return first
+                snapshot = json.loads(report.read_text())
+                self.assertEqual(snapshot["phase_status"], "gateway_push")
+                self.assertEqual(snapshot["metrics"]["grant_timings_by_k"]["1"], [first])
+                raise RuntimeError("interrupted during revoke")
+
+            with mock.patch.object(bench, "clone_and_measure", side_effect=clone), \
+                    mock.patch.object(bench, "inspect_clone", return_value={"leaks": 0}), \
+                    mock.patch.object(bench, "push_with_publication", side_effect=push), \
+                    self.assertRaisesRegex(RuntimeError, "interrupted during revoke"):
+                bench.run(args)
+            snapshot = json.loads(report.read_text())
+            self.assertFalse(snapshot["complete"])
+            metrics = snapshot["metrics"]
+            self.assertEqual(len(metrics["clone_reports"]), 6)
+            self.assertEqual(metrics["publication_evidence"]["matched"], 1)
+            self.assertEqual(metrics["cold_rebuild"]["gateway_first_successful_read_seconds"], 1.5)
+            self.assertEqual(metrics["cold_rebuild"]["gateway_first_facet_read_after_warmup_seconds"], 0.4)
+
     def test_gateway_failure_without_store_path_is_reported_before_settle(self):
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
@@ -175,10 +216,7 @@ class BenchParsingTests(unittest.TestCase):
                 probe_count=0, repeats=1, jobs=1, gateway_first_read_seconds=None,
                 gateway_first_read_caller=None,
             )
-            empty_timings = {str(k): [] for k in (1, 10, 100, 500)}
-            matrix = ([], 0, [{"persona": "admin", "error": "clone failed", "timings": []}],
-                      empty_timings, empty_timings, [], None)
-            with mock.patch.object(bench, "live_gateway_matrix", return_value=matrix):
+            with mock.patch.object(bench, "clone_and_measure", return_value=(None, [], "clone failed")):
                 with self.assertRaisesRegex(RuntimeError, "store paths were not resolved"):
                     bench.run(args)
             report = json.loads((root / "benchmark.json").read_text())
@@ -215,10 +253,10 @@ class BenchParsingTests(unittest.TestCase):
                 probe_count=0, repeats=1, jobs=1, gateway_first_read_seconds=None,
                 gateway_first_read_caller=None,
             )
-            empty_timings = {str(k): [] for k in (1, 10, 100, 500)}
-            matrix = ([], 0, [], empty_timings, empty_timings, [], None)
-            with mock.patch.object(bench, "live_gateway_matrix", return_value=matrix):
+            with mock.patch.object(bench, "live_gateway_matrix", return_value=([], 0, None)):
                 report = bench.run(args)
+            self.assertTrue(report["complete"])
+            self.assertEqual(json.loads((root / "benchmark.json").read_text()), report)
             self.assertEqual(report["metrics"]["maintenance_settle"]["end_reason"], "store-paths-unavailable")
 
 

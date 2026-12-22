@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Git-only benchmark and authorization harness for the synthetic facet fixture."""
 from __future__ import annotations
-import argparse, concurrent.futures, importlib.util, json, os, re, resource, shutil, subprocess, tempfile, time
+import argparse, concurrent.futures, importlib.util, json, os, re, resource, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -491,13 +491,30 @@ def push_with_publication(remote, event, work, k, action, sample, cold, gateway_
     return result
 
 
+def publication_summary(push_sequence):
+    if not push_sequence:
+        return {"records": 0, "matched": 0, "status": "not-provided"}
+    accepted_pushes = [record for record in push_sequence if record.get("returncode") == 0]
+    publication_records = [record for record in accepted_pushes if record.get("publication")]
+    return {
+        "records": len(publication_records),
+        "pushes": len(push_sequence),
+        "matched": len(publication_records),
+        "accepted_pushes": len(accepted_pushes),
+        "missing": len(accepted_pushes) - len(publication_records),
+        "status": "matched-per-push" if len(publication_records) == len(accepted_pushes)
+        else "missing-per-push",
+    }
+
+
 def live_gateway_matrix(base, manifest, work, repeats, probe_budget, probes, gateway_log=None,
-                        gateway_container=None, progress=None):
+                        gateway_container=None, *, clone_reports, grant_timings, revoke_timings,
+                        push_sequence, cold_rebuild, progress):
     all_timings = []
     leak_count = 0
-    clone_reports = []
     gateway_store_paths = None
     store_lookup_errors = []
+    warmed_up = cold_rebuild["gateway_first_successful_read_seconds"] is not None
     personas = ["admin", "person0001", "person0101", "person0201", "person0498", "person0499"]
     for person in personas:
         remote = remote_for_person(base, person)
@@ -507,6 +524,12 @@ def live_gateway_matrix(base, manifest, work, repeats, probe_budget, probes, gat
             clone, timings, error = None, [], str(exc)
         all_timings.extend(timings)
         report = {"persona": person, "error": error, "timings": timings}
+        if warmed_up and clone is not None and cold_rebuild["gateway_first_facet_read_after_warmup_seconds"] is None:
+            # clone_and_measure performs one ls-remote per repeat before the full clone.
+            cold_rebuild["gateway_first_facet_read_after_warmup_seconds"] = timings[repeats]
+        elif timings and cold_rebuild["gateway_first_successful_read_seconds"] is None:
+            cold_rebuild["gateway_first_successful_read_seconds"] = timings[0]
+            cold_rebuild["gateway_first_read_caller"] = person
         if clone is not None and gateway_container and gateway_store_paths is None:
             try:
                 gateway_store_paths = (
@@ -521,11 +544,9 @@ def live_gateway_matrix(base, manifest, work, repeats, probe_budget, probes, gat
             leak_count += checks["leaks"]
             report.update(checks)
         clone_reports.append(report)
+        progress("gateway_clone")
     if gateway_container and gateway_store_paths is None and store_lookup_errors:
         raise RuntimeError("gateway store paths unavailable: " + "; ".join(store_lookup_errors))
-    grant_timings = {str(k): [] for k in (1, 10, 100, 500)}
-    revoke_timings = {str(k): [] for k in (1, 10, 100, 500)}
-    push_sequence = []
     admin_clone = work / "admin"
     if admin_clone.exists():
         sample_count = max(3, repeats)
@@ -543,8 +564,7 @@ def live_gateway_matrix(base, manifest, work, repeats, probe_budget, probes, gat
                     bucket[str(k)].append(result)
                     push_sequence.append(result)
                     first_permission_push = False
-                    if progress:
-                        progress("gateway_push")
+                    progress("gateway_push")
     else:
         for event in manifest["grant_revoke_events"]:
             (grant_timings if event["action"] == "GRANT" else revoke_timings)[str(event["k"])].append({
@@ -558,7 +578,7 @@ def live_gateway_matrix(base, manifest, work, repeats, probe_budget, probes, gat
                 "stderr": "admin clone missing",
             })
             push_sequence.append((grant_timings if event["action"] == "GRANT" else revoke_timings)[str(event["k"])][-1])
-    return all_timings, leak_count, clone_reports, grant_timings, revoke_timings, push_sequence, gateway_store_paths
+    return all_timings, leak_count, gateway_store_paths
 
 
 def resolve_gateway_store(root, name, container=None):
@@ -806,7 +826,10 @@ def run(args):
     incremental_projection = None
     cold_rebuild = cold_rebuild_metrics()
     graph_seconds = 0.0
-    publication_evidence = {"records": 0, "matched": 0, "status": "not-provided"}
+    if args.mode == "gateway-http":
+        mode_status = "LIVE_GATEWAY"
+        cold_rebuild["gateway_first_successful_read_seconds"] = args.gateway_first_read_seconds
+        cold_rebuild["gateway_first_read_caller"] = args.gateway_first_read_caller
     maintenance_summary = aggregate_maintenance([])
     maintenance_settle = {"wait_seconds": 0.0, "end_reason": "not-run"}
     gateway_store_paths = None
@@ -816,23 +839,29 @@ def run(args):
     probes = collect_hidden_probes(out / "repo.git", manifest)
 
     def write_partial(status, rows=None, error=None):
+        nonlocal incremental_projection
+        if rows is not None:
+            incremental_projection = rows
         payload = {
             "seed": manifest.get("seed"), "profile": args.profile, "mode": args.mode,
             "phase_status": status,
-            "complete": status == "complete",
+            "complete": False,
             "error": error,
             "metrics": {
                 "mode_status": mode_status,
                 "cold_rebuild": cold_rebuild,
-                "incremental_projection": rows if rows is not None else incremental_projection,
+                "incremental_projection": incremental_projection,
                 "grant_timings_by_k": grant_timings,
                 "revoke_timings_by_k": revoke_timings,
-                "publication_evidence": publication_evidence,
+                "publication_evidence": publication_summary(push_sequence),
                 "clone_reports": clone_reports,
                 "maintenance": maintenance_summary,
                 "maintenance_settle": maintenance_settle,
             },
         }
+        save_report(payload)
+
+    def save_report(payload):
         dest = Path(args.report_out)
         dest.parent.mkdir(parents=True, exist_ok=True)
         temporary = dest.with_suffix(dest.suffix + ".partial")
@@ -913,32 +942,12 @@ def run(args):
             incremental_projection = run_incremental_projection(args, out, work, manifest, write_partial)
             write_partial("engine_complete")
         if args.mode == "gateway-http":
-            mode_status = "LIVE_GATEWAY"
-            timings, gateway_leaks, clone_reports, grant_timings, revoke_timings, push_sequence, gateway_store_paths = live_gateway_matrix(
+            timings, gateway_leaks, gateway_store_paths = live_gateway_matrix(
                 args.gateway_url, manifest, work, args.repeats, min(args.probe_count, 100000), probes,
-                args.gateway_log, args.gateway_container, write_partial)
+                args.gateway_log, args.gateway_container, clone_reports=clone_reports,
+                grant_timings=grant_timings, revoke_timings=revoke_timings,
+                push_sequence=push_sequence, cold_rebuild=cold_rebuild, progress=write_partial)
             leak_count = gateway_leaks + namespace_leak_count
-            for report in clone_reports:
-                if report.get("timings"):
-                    cold_rebuild["gateway_first_facet_read_after_warmup_seconds"] = report["timings"][0]
-                    break
-            if args.gateway_first_read_seconds is not None:
-                cold_rebuild["gateway_first_successful_read_seconds"] = args.gateway_first_read_seconds
-                cold_rebuild["gateway_first_read_caller"] = args.gateway_first_read_caller or "unknown"
-            elif cold_rebuild.get("gateway_first_facet_read_after_warmup_seconds") is not None:
-                cold_rebuild["gateway_first_successful_read_seconds"] = cold_rebuild["gateway_first_facet_read_after_warmup_seconds"]
-                cold_rebuild["gateway_first_read_caller"] = "bench"
-            accepted_pushes = [record for record in push_sequence if record.get("returncode") == 0]
-            publication_records = [record for record in accepted_pushes if record.get("publication")]
-            publication_evidence = {
-                "records": len(publication_records),
-                "pushes": len(push_sequence),
-                "matched": len(publication_records),
-                "accepted_pushes": len(accepted_pushes),
-                "missing": len(accepted_pushes) - len(publication_records),
-                "status": "matched-per-push" if len(publication_records) == len(accepted_pushes)
-                else "missing-per-push",
-            }
             if args.gateway_log and Path(args.gateway_log).is_file():
                 if args.gateway_container:
                     if not gateway_store_paths:
@@ -1009,7 +1018,8 @@ def run(args):
             "p95_latency_seconds": percentile(timings, .95),
             "p99_latency_seconds": percentile(timings, .99),
             "throughput_commands_per_second": len(timings) / sum(timings) if sum(timings) else 0.0,
-            "peak_rss_bytes": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024,
+            # macOS returns bytes, Linux returns KiB.
+            "peak_rss_bytes": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * (1 if sys.platform == "darwin" else 1024),
             "cpu_seconds": resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime,
             "main_git_bytes": main_bytes,
             "facets_git_bytes": facets_bytes,
@@ -1036,10 +1046,13 @@ def run(args):
             "grant_stats_by_k": summarize_k_timings(grant_timings),
             "revoke_stats_by_k": summarize_k_timings(revoke_timings),
             "first_permission_push": next((e for bucket in grant_timings.values() for e in bucket if e.get("cold")), None),
-            "cold_permission_push_context": "first push for each K after the gateway smoke clone and smoke push",
+            "cold_permission_push_context": (
+                "first permission push overall after the admin clone and root content push"
+                if args.mode == "gateway-http" and args.gateway_first_read_seconds is not None else None
+            ),
             "cold_rebuild": cold_rebuild,
             "incremental_projection": incremental_projection,
-            "publication_evidence": publication_evidence,
+            "publication_evidence": publication_summary(push_sequence),
             "maintenance": maintenance_summary,
             "maintenance_settle": maintenance_settle,
             "invisible_advance_cmd_old_preserved": None,
@@ -1068,7 +1081,8 @@ def run(args):
         metrics["go_no_go"] = "FIXTURE_ONLY" if mode_status == "FIXTURE_ONLY" else ("GO" if all(gates.values()) else "NO-GO")
         report = {"seed": manifest["seed"], "profile": args.profile, "mode": args.mode,
                   "manifest": str(out / "manifest.json"), "phase_status": "complete", "metrics": metrics}
-        write_partial("complete")
+        report["complete"] = True
+        save_report(report)
         return report
     except Exception as exc:
         write_partial("failed", error=str(exc))
@@ -1097,8 +1111,6 @@ def main():
     args = p.parse_args()
     report = run(args)
     dest = Path(args.report_out)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(json.dumps(report, indent=2) + "\n")
     m = report["metrics"]
     md = dest.with_suffix(".md")
     lines = [f"# FacetEngine benchmark ({report['profile']})", "", f"Seed: `{report['seed']}`", "",

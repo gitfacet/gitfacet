@@ -27,7 +27,8 @@ cleanup() {
   [ -n "$LOG_PID" ] && kill "$LOG_PID" 2>/dev/null
   [ -n "$LOG_PID" ] && wait "$LOG_PID" 2>/dev/null
   [ -n "$EARLY_DIR" ] && rm -rf "$EARLY_DIR"
-  docker rm -f "$CONT" >/dev/null 2>&1
+  # The distributable also declares an anonymous /cache volume.
+  docker rm -fv "$CONT" >/dev/null 2>&1
   "${COMPOSE[@]}" down -v --remove-orphans >/dev/null 2>&1
   if [ "$AUTO_STORAGE" -eq 1 ]; then docker volume rm -f "$STORAGE" >/dev/null 2>&1; fi
   if [ "$AUTO_OUT" -eq 1 ]; then rm -rf "$OUT"; fi
