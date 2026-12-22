@@ -1,6 +1,6 @@
 //! Effective role of a user on a path (algorithm from permissions-spec.md §2).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::model::{Acl, IdentityKind, Role, Scope, ALL_GROUP};
 
@@ -241,12 +241,12 @@ mod tests {
                             crate::model::PermFile {
                                 version: 2,
                                 folder: scope,
-                                files: BTreeMap::new(),
+                                files: std::collections::BTreeMap::new(),
                             },
                         );
-                        let mut child_grants = BTreeMap::new();
+                        let mut child_grants = std::collections::BTreeMap::new();
                         child_grants.insert("agent-ci".into(), folder);
-                        let mut files = BTreeMap::new();
+                        let mut files = std::collections::BTreeMap::new();
                         files.insert(
                             "f".into(),
                             Scope {
