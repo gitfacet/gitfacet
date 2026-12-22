@@ -177,6 +177,25 @@ That is 17 phases. Phases nest in time (for example `acl.rules` inside `acl.view
 | `gitfacet.gateway.body.size` | histogram | By | `operation`, `direction` |
 | `gitfacet.gateway.requests.active` | up-down counter | requests | `operation` (includes waiting for a slot and response streaming) |
 | `process.memory.usage` | gauge | By | none; resident memory, Linux only (read from `/proc/self/status` at each export) |
+| `gitfacet.facet.maintenance.runs_total` | observable counter | successful repacks | none |
+| `gitfacet.facet.maintenance.deferred_readers_total` | observable counter | waits for readers | none |
+| `gitfacet.facet.maintenance.deferred_writer_total` | observable counter | waits for a writer lock | none |
+| `gitfacet.facet.maintenance.failed_total` | observable counter | failed maintenance passes | none |
+| `gitfacet.facet.maintenance.timed_out_total` | observable counter | repack timeouts | none |
+| `gitfacet.facet.maintenance.cancelled_total` | observable counter | cancelled maintenance passes | none |
+| `gitfacet.facet.maintenance.skipped_total` | observable counter | passes skipped for disk space | none |
+
+Maintenance counters accumulate for the lifetime of the engine. Each reader or writer
+deferral counts once per wait window. A pass can defer and later succeed. Repack
+timeouts also count as failures. Cancellation during a wait or a Git command counts
+only as a cancellation. A commit-graph error produces a warning and leaves the repack
+outcome unchanged. Below-threshold checks do not increment the counters.
+
+The scheduler logs `facet maintenance completed`, `deferred`, `skipped` or `failed`
+with a hashed repository identifier, the reason, active reader count, pack and loose
+object counts before and after the pass, and the cumulative counters. `duration_ms`
+includes waiting, while `exclusive_ms` measures the repack inside the writer lock.
+Repository identifiers and reasons appear only in logs.
 
 Request duration starts when the request arrives, **before** it waits for a slot of the
 concurrency limit, and ends with the **last byte of the response**, not when headers are ready:
@@ -197,10 +216,11 @@ Worst case, if every combination occurred:
 | `bytes`, `body.size` | 6 operations × 2 directions = 12 each |
 | `requests.active` | 7 |
 | `process.memory.usage` | 1 |
+| `gitfacet.facet.maintenance.*` | 1 series per counter × 7 counters = 7 |
 
-That is **387 series** as OpenTelemetry counts them. A Prometheus-style backend such as Grafana
+That is **394 series** as OpenTelemetry counts them. A Prometheus-style backend such as Grafana
 Cloud stores each histogram as one series per bucket plus a sum and a count (17 for durations, 13
-for sizes), which gives **3,859 series** at most, under the free tier's 10,000. A real deployment
+for sizes), which gives **3,866 series** at most, under the free tier's 10,000. A real deployment
 uses a fraction of these combinations.
 
 ### Example
@@ -379,7 +399,7 @@ requests). `OTEL_TRACES_SAMPLER_ARG` lowers trace volume without affecting metri
 
 **Recommendation: Grafana Cloud Free.** It is the only one of the four whose free tier is meant
 for ongoing use by a team (not "personal" use), it covers both signals with generous volume
-(50 GB of traces, 10,000 metric series where this gateway can use at most 3,859), retention is two
+(50 GB of traces, 10,000 metric series where this gateway can use at most 3,866), retention is two
 weeks, EU regions exist, and the setup is exactly the three variables above (endpoint plus a
 `Basic` authorization header). Honeycomb is the runner-up for trace analysis; its event quota is
 the tighter limit.
