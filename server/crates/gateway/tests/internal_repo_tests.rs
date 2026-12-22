@@ -18,6 +18,12 @@ mod shared {
             head
         }
 
+        pub fn deny_upstream(&self) {
+            std::fs::write(self._root.path().join("upstream.git/deny"), "").unwrap();
+        }
+        pub fn notifications(&self) -> Vec<Value> {
+            self.app.gw.tenants.0.lock().unwrap().clone()
+        }
         pub fn upstream_head(&self) -> String {
             git(
                 &self._root.path().join("upstream.git"),
@@ -167,7 +173,7 @@ async fn empty_repository_bootstrap_is_atomic() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(inspected["head"], Value::Null);
-    assert!(inspected["entries"].as_array().unwrap().is_empty());
+    assert!(inspected.get("entries").is_none());
 
     let files = vec![
         json!({ "path": ".org/identities.yaml", "text": "version: 3\nidentities: {}\n" }),
@@ -364,10 +370,14 @@ async fn failed_web_projection_keeps_the_branch_fenced() {
         StatusCode::OK
     );
     let lock = f.lock_projection().await;
-    let (status, _) = revoke_carol(&f).await;
+    let (status, published) = revoke_carol(&f).await;
     std::fs::remove_file(lock).unwrap();
     assert_ne!(f.upstream_head(), f.head);
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(published["sha"], f.upstream_head());
+    assert_eq!(f.notifications().len(), 1);
+    assert_eq!(f.notifications()[0]["permissions_changed"], true);
+    assert_eq!(f.notifications()[0]["head_sha"], published["sha"]);
     assert_eq!(
         policy_for(&f, "bob", "after-lock-policy").await.0,
         StatusCode::SERVICE_UNAVAILABLE
@@ -476,4 +486,321 @@ async fn ci_policy_checks_job_scope_without_disclosing_hidden_declarations() {
     let (_, changed) = read(json!([]), "partial-ci-grant-03").await;
     assert_eq!(changed["ci_jobs"], json!({}));
     assert!(!changed.to_string().contains("secret/"));
+}
+
+async fn uncertain_machine(f: &Fixture, repo: &str, branch: &str) {
+    let (status, response) = post_signed(
+        f.address,
+        "/internal/facet/service-account",
+        json!({"repo_path":repo,"branch":branch,"machine_id":"mch_missing"}),
+        "machine-uncertain-01",
+    )
+    .await;
+    assert!(!status.is_success(), "{response}");
+    assert!(response.get("declared").is_none());
+}
+#[tokio::test]
+async fn machine_unknown_tenant() {
+    uncertain_machine(&start_fixture(false).await, "org/other", "main").await;
+}
+#[tokio::test]
+async fn machine_wrong_branch() {
+    uncertain_machine(&start_fixture(false).await, "org/repo", "other").await;
+}
+#[tokio::test]
+async fn machine_missing_branch() {
+    uncertain_machine(&start_fixture(true).await, "org/repo", "main").await;
+}
+#[tokio::test]
+async fn machine_invalid_rules() {
+    let f = start_fixture(false).await;
+    f.push_files(&[(".permissions", "invalid")]);
+    uncertain_machine(&f, "org/repo", "main").await;
+}
+#[tokio::test]
+async fn machine_denied_upstream() {
+    let f = start_fixture(false).await;
+    f.deny_upstream();
+    uncertain_machine(&f, "org/repo", "main").await;
+}
+#[tokio::test]
+async fn policy_ignores_derived_person() {
+    let f = start_fixture(false).await;
+    let mut c = caller("eve");
+    c["derived_person"] = json!("alice");
+    let (_, response) = post_signed(
+        f.address,
+        "/internal/facet/policy",
+        json!({"repo_path":"org/repo","caller":c}),
+        "derived-person-spoof",
+    )
+    .await;
+    assert_eq!(response["status"], "unlisted");
+}
+#[tokio::test]
+async fn oidc_requires_issuer_for_policy_and_repository_routes() {
+    let f = fixture_with_provider(false, true).await;
+    for (i, (path, op)) in [
+        ("/internal/facet/policy", None),
+        ("/internal/repo/bootstrap", Some("inspect")),
+        ("/internal/repo/commit", None),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut v = json!({"branch":"main","repo_path":"org/repo","expected_upstream_head":f.head,"message":"write","caller":caller("alice"),"files":[{"path":"README.md","text":"edit"}]});
+        if let Some(op) = op {
+            v["operation"] = json!(op);
+        }
+        assert_eq!(
+            post_signed(f.address, path, v, &format!("issuer-required-0{i}"))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        post_signed(
+            f.address,
+            "/internal/repo/bootstrap",
+            json!({"operation":"inspect","branch":"main","repo_path":"org/repo"}),
+            "issuer-required-04"
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(f.upstream_head(), f.head);
+}
+
+#[tokio::test]
+async fn web_commit_notifies_only_changed_paths() {
+    let f = start_fixture(false).await;
+    let (status,reply)=post_signed(f.address,"/internal/repo/commit",json!({"branch":"main","repo_path":"org/repo","expected_upstream_head":f.head,"message":"write","caller":caller("alice"),"files":[{"path":"README.md","text":"edit"},{"path":".permissions","text":"version: 2\ngrants:\n  alice: admin\n  carol: read\n"}]}),"web-notify-commit-01").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        f.notifications(),
+        vec![
+            json!({"trigger_event":"push:main","repo_id":"org/repo","ref":"main","head_sha":reply["sha"],"trigger_identity":"alice","changed_paths":["README.md"],"unmerged_commits":[],"unmerged_commits_truncated":false,"permissions_changed":false})
+        ]
+    );
+}
+
+#[tokio::test]
+async fn folder_admin_can_reconcile_only_known_runners() {
+    let f = start_fixture(false).await;
+    let head = f.push_files(&[(
+        "secret/.permissions",
+        "version: 2\ninherit: false\ngrants: {alice: admin}\nsecrets: {ci: [TOKEN]}\n",
+    )]);
+    let runner = |dir| acl::workflow::derive_secret_runner_repo("default", "repo-id", dir);
+    let known = runner("secret");
+    let old = runner("old");
+    let request = json!({"repo_path":"org/repo","caller":caller("dave"),"runner_query":{"workspace_id":"default","repo_id":"repo-id","names":[known,old]}});
+    let (status, reply) = post_signed(
+        f.address,
+        "/internal/facet/policy",
+        request,
+        "runner-query-test-01",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        reply,
+        json!({"upstream_head":head,"declarations":{known:["TOKEN"],old:null}})
+    );
+}
+
+const PEOPLE: &str =
+    "version: 3\nidentities:\n  alice: {sub: user_alice, iss: 'https://id.test'}\n";
+const NEW: &str = "  jane: {sub: user_jane, iss: 'https://id.test'}\n";
+const ROOT: &str = "version: 2\ngrants: {alice: admin}\n";
+const JOINED: &str = "version: 2\ngrants: {alice: admin, jane: admin}\n";
+fn onboarding(op: &str, head: &str, people: &str, root: &str) -> Value {
+    json!({"operation":op,"repo_path":"org/repo","branch":"main","expected_upstream_head":head,"caller":{"iss":"https://id.test/","sub":"user_jane","emails":["jane@example.test"]},"message":"onboard","files":[{"path":".org/identities.yaml","text":people},{"path":".permissions","text":root}]})
+}
+#[tokio::test]
+async fn join_adds_only_the_verified_writer() {
+    let f = start_fixture(true).await;
+    let head = f.push_files(&[(".org/identities.yaml", PEOPLE), (".permissions", ROOT)]);
+    let req = onboarding("join", &head, &format!("{PEOPLE}{NEW}"), JOINED);
+    let (status, v) = post_signed(
+        f.address,
+        "/internal/repo/bootstrap",
+        req,
+        "onboard-join-valid",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["sha"], f.upstream_head());
+}
+#[tokio::test]
+async fn join_refuses_unrelated_or_unbound_changes() {
+    let f = start_fixture(true).await;
+    let head = f.push_files(&[(".org/identities.yaml", PEOPLE), (".permissions", ROOT)]);
+    let base = onboarding("join", &head, &format!("{PEOPLE}{NEW}"), JOINED);
+    let mut extra = base.clone();
+    extra["files"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"path":"extra","text":"bad"}));
+    let mut missing = base.clone();
+    missing.as_object_mut().unwrap().remove("caller");
+    let mut cases = vec![
+        extra,
+        missing,
+        onboarding(
+            "join",
+            &head,
+            &format!("{PEOPLE}{NEW}"),
+            &JOINED.replace("alice: admin", "alice: read"),
+        ),
+    ];
+    for altered in [
+        NEW.replace("user_jane", "user_eve"),
+        NEW.replace("id.test", "other.test"),
+        NEW.replace("jane:", "alice:"),
+        NEW.replace("sub:", "admin: true, sub:"),
+        format!("{NEW}  eve: {{sub: user_eve}}\n"),
+    ] {
+        cases.push(onboarding(
+            "join",
+            &head,
+            &format!("{PEOPLE}{altered}"),
+            JOINED,
+        ));
+    }
+    for (i, req) in cases.into_iter().enumerate() {
+        assert_eq!(
+            post_signed(
+                f.address,
+                "/internal/repo/bootstrap",
+                req,
+                &format!("invalid-join-case-{i}")
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN,
+            "{i}"
+        );
+        assert_eq!(f.upstream_head(), head);
+    }
+}
+#[tokio::test]
+async fn bootstrap_preserves_existing_rules_without_directory() {
+    let f = start_fixture(true).await;
+    let head = f.push_files(&[
+        (".permissions", "version: 2\ngrants: {'@all': read}\n"),
+        (".org/groups/eng.yaml", "version: 1\nmembers: []\n"),
+    ]);
+    let req = onboarding(
+        "commit",
+        &head,
+        &format!("version: 3\nidentities:\n{NEW}"),
+        "version: 2\ngrants: {'@all': read, jane: admin}\n",
+    );
+    let mut bad = req.clone();
+    bad["files"][1]["text"] = json!("version: 2\ngrants: {jane: admin}\n");
+    assert_eq!(
+        post_signed(
+            f.address,
+            "/internal/repo/bootstrap",
+            bad,
+            "onboard-edit-root"
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(f.upstream_head(), head);
+    let (status, v) = post_signed(
+        f.address,
+        "/internal/repo/bootstrap",
+        req,
+        "onboard-no-directory",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["sha"], f.upstream_head());
+}
+
+#[tokio::test]
+async fn join_rejects_even_an_explicit_false_admin_field() {
+    let f = start_fixture(true).await;
+    let head = f.push_files(&[(".org/identities.yaml", PEOPLE), (".permissions", ROOT)]);
+    let req = onboarding(
+        "join",
+        &head,
+        &format!("{PEOPLE}{}", NEW.replace("sub:", "admin: false, sub:")),
+        JOINED,
+    );
+    assert_eq!(
+        post_signed(
+            f.address,
+            "/internal/repo/bootstrap",
+            req,
+            "join-no-admin-flag"
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(f.upstream_head(), head);
+}
+
+#[tokio::test]
+async fn join_preserves_legacy_users_during_directory_migration() {
+    let f = start_fixture(true).await;
+    let head = f.push_files(&[(
+        ".org/users.yaml",
+        "version: 2\nusers:\n  alice: {sub: user_alice, iss: 'https://id.test'}\n",
+    )]);
+    let mut req = onboarding(
+        "join",
+        &head,
+        &format!("{PEOPLE}{NEW}"),
+        "version: 2\ngrants: {jane: admin}\n",
+    );
+    req["files"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"path":".org/users.yaml","text":null}));
+    let (status, v) = post_signed(
+        f.address,
+        "/internal/repo/bootstrap",
+        req,
+        "onboard-join-legacy",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["sha"], f.upstream_head());
+}
+
+#[tokio::test]
+async fn ci_dispatch_and_claim_match_pending_email_only() {
+    let f = fixture_with_provider(true, true).await;
+    let path = ".gitfacet/ci.yaml";
+    f.push_files(&[
+        (".org/identities.yaml","version: 3\nidentities:\n  pending: {email: pending@example.test}\n  agent-build: {type: service, sub: mch_build}\n"),
+        (".permissions","version: 2\ngrants: {pending: admin, agent-build: read}\n"),
+        (path,"version: 1\njobs:\n  build:\n    on: push:main\n    as: agent-build\n    run: [echo ok]\n"),
+    ]);
+    for phase in ["dispatch", "claim", "unverified"] {
+        let emails = if phase == "unverified" {
+            json!([])
+        } else {
+            json!(["pending@example.test"])
+        };
+        let (status,reply)=post_signed(f.address,"/internal/facet/policy",json!({"repo_path":"org/repo","caller":{"iss":"https://id.test","sub":"user_123","emails":emails},"ci_pushers":[]}),&format!("pending-email-{phase}")).await;
+        assert_eq!(status, StatusCode::OK);
+        if phase == "unverified" {
+            assert_eq!(reply["status"], "unlisted");
+            assert!(reply.get("ci_jobs").is_none());
+        } else {
+            assert_eq!(
+                reply["ci_jobs"][path]["build"]["trigger"], "pending",
+                "{reply}"
+            );
+        }
+    }
 }

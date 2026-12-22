@@ -102,6 +102,20 @@ const REFUSAL_READ_GAP: Duration = Duration::from_secs(1);
 /// Commits at most between H and a newer upstream tip to relate it to the written commit (#83);
 /// beyond it, the outcome is unknown.
 const ANCESTRY_MAX_COMMITS: usize = 100;
+/// Both Smart HTTP and signed web commits report the actual published diff.
+pub(crate) fn ci_push_notification(
+    s: &RepoSession,
+    identity: &AuthenticatedIdentity,
+    target_branch: &str,
+    tip: &str,
+    changed_paths: Vec<String>,
+    unmerged_commits: Vec<String>,
+    unmerged_commits_truncated: bool,
+) -> Vec<u8> {
+    let is_main = target_branch == s.tenant.default_branch();
+    serde_json::to_vec(&json!({"trigger_event": if is_main { "push:main" } else { "push:branch" }, "repo_id": s.tenant.repo, "ref": target_branch, "head_sha": tip, "trigger_identity": identity.person, "changed_paths": changed_paths, "unmerged_commits": unmerged_commits, "unmerged_commits_truncated": unmerged_commits_truncated, "permissions_changed": is_main && changed_paths.iter().any(|path| path == ".permissions" || path.ends_with("/.permissions"))})).unwrap_or_default()
+}
+
 /// Bytes at most written by the ancestry fetch (#83): file size limit set on the git process
 /// and its children (`RLIMIT_FSIZE`), objects kept in a single pack (`fetch.unpackLimit=1`),
 /// so the limit bounds the whole download. Beyond it, git is stopped and the outcome is unknown.
@@ -133,7 +147,7 @@ where
         }
     }
 
-    async fn release_write_guard_and_notify_ci(
+    pub(crate) async fn release_write_guard_and_notify_ci(
         &self,
         write_guard: tokio::sync::OwnedMutexGuard<()>,
         tenant: &TenantContext,
@@ -1257,7 +1271,15 @@ where
                     .iter()
                     .flat_map(|c| c.changes.iter().map(|change| change.path.clone()))
                     .collect();
-                let notify = serde_json::to_vec(&json!({"trigger_event": if is_main { "push:main" } else { "push:branch" }, "repo_id": s.tenant.repo, "ref": target_branch, "head_sha": tip, "trigger_identity": identity.person, "changed_paths": changed_paths, "unmerged_commits": unmerged_commits, "unmerged_commits_truncated": unmerged_commits_truncated, "permissions_changed": is_main && changed_paths.iter().any(|path| path == ".permissions" || path.ends_with("/.permissions"))})).unwrap_or_default();
+                let notify = ci_push_notification(
+                    s,
+                    identity,
+                    target_branch,
+                    &tip,
+                    changed_paths,
+                    unmerged_commits,
+                    unmerged_commits_truncated,
+                );
                 let refreshed = match app.gw.policy.branches_locked(s).await {
                     Ok(snapshot) => {
                         app.remember_branches(s, snapshot.clone());

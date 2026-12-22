@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use crate::facet_read::{caller, json_response};
 use crate::proxy::{bad_gateway, text, App};
-use crate::push::{force_with_lease, git_url, upstream_secret, Work};
+use crate::push::{ci_push_notification, force_with_lease, git_url, upstream_secret, Work};
 use crate::INTERNAL_FACET_BLOBS_MAX;
 
 type Reply = Response<Body>;
@@ -130,9 +130,11 @@ where
             .verify_internal_request(request, path, INTERNAL_FACET_BLOBS_MAX)
             .await?;
         let value: Value = serde_json::from_slice(&body).map_err(|_| bad("invalid_json"))?;
+        let join = bootstrap && value["operation"] == "join";
+        let denied = || text(StatusCode::FORBIDDEN, "git-acl: unauthorized onboarding");
         let inspect = match (bootstrap, value.get("operation").and_then(Value::as_str)) {
             (true, Some("inspect")) => true,
-            (true, Some("commit")) | (false, None) => false,
+            (true, Some("commit" | "join")) | (false, None) => false,
             _ => return Err(bad("invalid_operation")),
         };
         let repo = value["repo_path"]
@@ -153,6 +155,14 @@ where
         } else {
             caller(&value).map_err(bad)?
         };
+        if (join || self.gw.identity.name() == "oidc")
+            && identity
+                .issuer
+                .as_deref()
+                .is_none_or(|iss| iss.trim().is_empty())
+        {
+            return Err(denied());
+        }
         let session = self.internal_session(repo, &identity).await?;
         let branch = session.tenant.default_branch();
         if value["branch"].as_str() != Some(branch) || !gitacl_core::valid_branch(branch) {
@@ -184,30 +194,23 @@ where
             .filter(|s| !s.trim().is_empty() && s.len() <= 65536 && !s.contains('\0'))
             .ok_or_else(|| bad("invalid_message"))?;
         let lock = self.gw.policy.push_lock(&session);
-        let _guard = lock.lock().await;
+        let guard = lock.lock_owned().await;
         if remote_head(&work, &url, branch).await?.as_deref() != expected {
             return Err(conflict());
         }
         if let Some(h) = expected {
             fetch_base(&work, &url, branch, h).await?;
-            if bootstrap {
-                // Check names, including non-regular entries, on the immutable leased tree.
-                // Neither a preceding inspection nor the proposed replacement files are proof.
-                let paths = work
-                    .run(&["ls-tree", "-r", "-t", "--name-only", "-z", h])
-                    .await
-                    .map_err(|_| unavailable())?;
-                if paths.split_terminator('\0').any(acl::is_policy_file) {
-                    return Err(text(
-                        StatusCode::FORBIDDEN,
-                        "git-acl: repository already configured",
-                    ));
-                }
+        }
+        if bootstrap {
+            let before = policy_files(&work, expected).await.map_err(|_| denied())?;
+            if !valid_onboarding(&before, &files, &identity, join, expected.is_none()) {
+                return Err(denied());
             }
         }
         let tree = stage(&work, expected, &files)
             .await
             .map_err(|_| invalid())?;
+        let mut changed_paths = Vec::new();
         if !bootstrap {
             let h = expected.ok_or_else(invalid)?;
             let snapshot = self
@@ -250,6 +253,7 @@ where
             };
             // Diff the exact candidate tree against H. No commit exists until it passes.
             let changes = work.changes(Some(h), &tree).await.map_err(|_| invalid())?;
+            changed_paths = changes.iter().map(|change| change.path.clone()).collect();
             let refusals = check_push(
                 &context,
                 &[PushCommit {
@@ -307,7 +311,27 @@ where
             };
             return Err(text(status, cause.explanation()));
         }
-        self.refresh_publication(&session, sha).await?;
+        // Read-back has proved publication. A failed projection leaves its fence in
+        // place, but must never trigger a retry of an already published commit.
+        if self.refresh_publication(&session, sha).await.is_err() {
+            tracing::warn!(
+                error_kind = "sync_unavailable",
+                "post-write synchronization unavailable"
+            );
+        }
+        if !bootstrap {
+            let body = ci_push_notification(
+                &session,
+                &identity,
+                branch,
+                sha,
+                changed_paths,
+                vec![],
+                false,
+            );
+            self.release_write_guard_and_notify_ci(guard, &session.tenant, &identity, body)
+                .await;
+        }
         Ok(json_response(json!({"sha":sha})))
     }
 
@@ -491,9 +515,15 @@ async fn stage(work: &Work, head: Option<&str>, files: &Files<'_>) -> anyhow::Re
 }
 
 async fn inspect_tree(work: &Work, head: Option<&str>) -> anyhow::Result<Value> {
-    let mut entries = Vec::new();
-    let mut policies = BTreeMap::new();
-    let mut org = BTreeMap::new();
+    let (org, policies): (BTreeMap<_, _>, BTreeMap<_, _>) = policy_files(work, head)
+        .await?
+        .into_iter()
+        .partition(|(path, _)| acl::permissions_dir(path).is_none());
+    Ok(json!({"head":head,"policy_files":policies,"org_files":org}))
+}
+
+async fn policy_files(work: &Work, head: Option<&str>) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut files = BTreeMap::new();
     if let Some(h) = head {
         let listing = work.run(&["ls-tree", "-r", "-t", "-l", "-z", h]).await?;
         for entry in listing.split_terminator('\0') {
@@ -502,15 +532,7 @@ async fn inspect_tree(work: &Work, head: Option<&str>) -> anyhow::Result<Value> 
                 .ok_or_else(|| anyhow::anyhow!("invalid tree"))?;
             let fields: Vec<_> = meta.split_whitespace().collect();
             anyhow::ensure!(fields.len() == 4, "invalid tree");
-            let dir = fields[1] == "tree";
-            if dir || !path.contains('/') {
-                entries.push(json!({"path":path,"type":if dir {"dir"} else {"file"}}));
-            }
-            let directory = matches!(path, ".org/identities.yaml" | ".org/users.yaml")
-                || path
-                    .strip_prefix(".org/groups/")
-                    .is_some_and(|p| !p.contains('/') && p.ends_with(".yaml"));
-            if !directory && path != ".permissions" && !path.ends_with("/.permissions") {
+            if !acl::is_policy_file(path) {
                 continue;
             }
             anyhow::ensure!(
@@ -519,12 +541,121 @@ async fn inspect_tree(work: &Work, head: Option<&str>) -> anyhow::Result<Value> 
                 "invalid policy file"
             );
             let value = work.run(&["cat-file", "blob", fields[2]]).await?;
-            if directory {
-                org.insert(path.to_owned(), value);
-            } else {
-                policies.insert(path.to_owned(), value);
-            }
+            files.insert(path.to_owned(), value);
         }
     }
-    Ok(json!({"head":head,"entries":entries,"policy_files":policies,"org_files":org}))
+    Ok(files)
+}
+
+// Called under the push lock against the fetched lease. Stage accepts regular
+// files only, preserves modes, and rejects path collisions. Apply exactly the
+// same replacements to the policy map before checking the semantic delta.
+fn valid_onboarding(
+    before: &BTreeMap<String, String>,
+    files: &Files<'_>,
+    identity: &AuthenticatedIdentity,
+    join: bool,
+    empty: bool,
+) -> bool {
+    use acl::{Acl, Role, IDENTITIES_PATH, USERS_PATH};
+    let has_directory = before.contains_key(IDENTITIES_PATH) || before.contains_key(USERS_PATH);
+    if join != has_directory || identity.machine {
+        return false;
+    }
+    let mut proposed = before.clone();
+    for (&path, contents) in files {
+        match (path, contents) {
+            (".permissions" | IDENTITIES_PATH, Some(text)) => {
+                proposed.insert(path.to_owned(), text.to_string());
+            }
+            (USERS_PATH, None) if join && before.contains_key(USERS_PATH) => {
+                proposed.remove(path);
+            }
+            ("README.md", Some(_)) if empty => {}
+            _ => return false,
+        }
+    }
+    let parse = |files: &BTreeMap<String, String>| {
+        Acl::from_files(files.iter().map(|(p, t)| (p.as_str(), t.as_str())))
+    };
+    let Ok(after) = parse(&proposed) else {
+        return false;
+    };
+    if after.directory_path != IDENTITIES_PATH {
+        return false;
+    }
+    let mut original = before.clone();
+    if !join {
+        // An existing individual grant must not become valid merely by claiming that name.
+        original.insert(
+            IDENTITIES_PATH.into(),
+            "version: 3\nidentities: {}\n".into(),
+        );
+    }
+    let Ok(old) = parse(&original) else {
+        return false;
+    };
+    let Some(root) = after.perms.get("") else {
+        return false;
+    };
+    let mut expected = old.perms.get("").cloned().unwrap_or_else(|| {
+        acl::parse_permissions(".permissions", "version: 2\ngrants: {}\n").expect("empty root")
+    });
+    // A fixed-repository deployment can initialize an empty, unowned directory.
+    if identity.external_subject.is_empty() {
+        return !join && before.is_empty() && after.users.is_empty() && root == &expected;
+    }
+    let Some(issuer) = identity
+        .issuer
+        .as_deref()
+        .map(|s| s.trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    if old
+        .resolve_person(acl::Claimed {
+            issuer: Some(issuer),
+            subject: &identity.external_subject,
+            email: identity.email.as_deref(),
+            derived: &identity.person,
+            machine: false,
+        })
+        .is_ok()
+        || after.users.len() != old.users.len() + 1
+        || old
+            .users
+            .iter()
+            .any(|(name, user)| after.users.get(name) != Some(user))
+    {
+        return false;
+    }
+    let Some((name, user)) = after
+        .users
+        .iter()
+        .find(|(name, _)| !old.users.contains_key(*name))
+    else {
+        return false;
+    };
+    if user.kind != acl::IdentityKind::User
+        || !acl::onboarding_entry_without_admin(&proposed[IDENTITIES_PATH], name)
+        || user.admin
+        || user.iss.as_deref() != Some(issuer)
+        || user.sub.as_deref() != Some(&identity.external_subject)
+        || user
+            .email
+            .as_ref()
+            .is_some_and(|email| Some(email) != identity.email.as_ref())
+        || expected
+            .folder
+            .grants
+            .insert(name.clone(), Role::Admin)
+            .is_some()
+    {
+        return false;
+    }
+    if !join && !old.perms.contains_key("") && root.folder.grants.get("@all") == Some(&Role::Read) {
+        expected.folder.grants.insert("@all".into(), Role::Read);
+    }
+    root == &expected
 }

@@ -67,15 +67,10 @@ pub(crate) fn caller(value: &Value) -> Result<AuthenticatedIdentity, &'static st
         })
         .collect::<Option<Vec<_>>>()
         .ok_or("invalid_caller")?;
-    let person = c
-        .get("derived_person")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            emails.first().map(|email| {
-                gitacl_core::person_id_from_email_local(email.split('@').next().unwrap_or("member"))
-            })
+    let person = emails
+        .first()
+        .map(|email| {
+            gitacl_core::person_id_from_email_local(email.split('@').next().unwrap_or("member"))
         })
         .unwrap_or_else(|| "member".to_string());
     Ok(AuthenticatedIdentity {
@@ -107,6 +102,60 @@ fn request_fields(value: &Value) -> Result<(&str, &str, AuthenticatedIdentity), 
 
 fn policy_path(path: &str) -> bool {
     path == ".permissions" || path.ends_with("/.permissions") || path.starts_with(".org/")
+}
+
+/// The signed caller supplies only runner names already recorded for this repository.
+/// An explicit null distinguishes an obsolete runner from an incomplete response.
+fn runner_declarations(
+    query: &Value,
+    workspace: &str,
+    head: &str,
+    acl: &acl::Acl,
+) -> Response<Body> {
+    let invalid = || bad_request("invalid_runner_query");
+    let Some(repo) = query["repo_id"]
+        .as_str()
+        .filter(|s| gitacl_core::is_external_subject(s))
+    else {
+        return invalid();
+    };
+    let Some(names) = query["names"]
+        .as_array()
+        .filter(|a| !a.is_empty() && a.len() <= 512)
+    else {
+        return invalid();
+    };
+    if query["workspace_id"] != workspace {
+        return invalid();
+    }
+    let mut declarations = BTreeMap::new();
+    for name in names {
+        let Some(name) = name.as_str() else {
+            return invalid();
+        };
+        let canonical = name.strip_prefix("gfct-").unwrap_or(name);
+        if !canonical.strip_prefix("ci-").is_some_and(|hash| {
+            hash.len() == 24
+                && hash
+                    .bytes()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        }) || declarations.insert(name, Value::Null).is_some()
+        {
+            return invalid();
+        }
+    }
+    for (folder, perm) in &acl.perms {
+        if folder.is_empty() || perm.folder.inherit || perm.folder.grants.contains_key("@all") {
+            continue;
+        }
+        let runner = acl::derive_secret_runner_repo(workspace, repo, folder);
+        for name in [&runner, &format!("gfct-{runner}")] {
+            if let Some(entry) = declarations.get_mut(name.as_str()) {
+                *entry = json!(perm.folder.secrets_ci);
+            }
+        }
+    }
+    json_response(json!({"upstream_head":head, "declarations":declarations}))
 }
 
 // A partial reader cannot check an agent's whole scope from the visible policy
@@ -384,6 +433,15 @@ where
             Err(response) => return response,
         };
         if policy_only
+            && self.gw.identity.name() == "oidc"
+            && identity
+                .issuer
+                .as_deref()
+                .is_none_or(|iss| iss.trim().is_empty())
+        {
+            return text(StatusCode::FORBIDDEN, "git-acl: issuer required");
+        }
+        if policy_only
             && value
                 .get("branch")
                 .is_some_and(|b| b.as_str() != Some(&branch))
@@ -547,8 +605,12 @@ where
                 )
             }
         };
-        // Only the orphan sweep needs all declarations to identify obsolete runners.
-        // Never expand a partial facet to satisfy that requirement.
+        if policy_only {
+            if let Some(query) = value.get("runner_query") {
+                return runner_declarations(query, &session.tenant.id, &policy.main_head, &acl);
+            }
+        }
+        // Never expand a partial facet to satisfy a complete-policy request.
         let ci_pushers = match value.get("ci_pushers") {
             Some(v) if policy_only => match serde_json::from_value::<Vec<String>>(v.clone()) {
                 Ok(names) if names.len() <= 512 => Some(names),
@@ -956,60 +1018,41 @@ where
             secret_id: None,
             ci_scope: None,
         };
-        let absent = || json_response(json!({"declared":false,"upstream_head":null}));
+        let unavailable = || {
+            text(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "git-acl: access rules unavailable",
+            )
+        };
         let session = match self.internal_session(repo_path, &identity).await {
             Ok(session) => session,
-            Err(response) if response.status() == StatusCode::NOT_FOUND => return absent(),
             Err(response) => return response,
         };
+        let branch = session.tenant.default_branch();
         if value
             .get("branch")
-            .is_some_and(|b| b.as_str() != Some(session.tenant.default_branch()))
+            .is_some_and(|b| b.as_str() != Some(branch))
         {
-            return absent();
+            return bad_request("invalid_branch");
         }
         let snapshot = match self.gw.policy.branches(&session).await {
             Ok(snapshot) => snapshot,
-            Err(gitacl_core::RulesError::Unavailable(message))
-                if message.contains("default branch missing")
-                    || message.contains("default branch is missing") =>
-            {
-                return json_response(json!({"declared": false, "upstream_head": null}));
-            }
             Err(gitacl_core::RulesError::UpstreamDenied(_)) => {
-                return json_response(json!({"declared": false, "upstream_head": null}))
+                self.gw.tenants.upstream_denied(&session.tenant).await;
+                return bad_gateway();
             }
-            Err(_) => {
-                return text(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "git-acl: access rules unavailable",
-                )
-            }
+            Err(_) => return unavailable(),
         };
-        let Some(head) = snapshot
-            .default_head(session.tenant.default_branch())
-            .map(str::to_string)
-        else {
-            return json_response(json!({"declared": false, "upstream_head": null}));
+        let Some(head) = snapshot.default_head(branch) else {
+            return unavailable();
         };
-        let acl = match self.gw.policy.rules_at(&session, &head).await {
-            Ok(acl) => acl,
-            Err(gitacl_core::RulesError::Invalid { .. }) => return absent(),
-            Err(_) => {
-                return text(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "git-acl: access rules unavailable",
-                )
-            }
+        let Ok(acl) = self.gw.policy.rules_at(&session, head).await else {
+            return unavailable();
         };
         let declared = acl.users.values().any(|entry| {
             entry.kind == acl::IdentityKind::Service && entry.sub.as_deref() == Some(machine_id)
         });
-        if declared {
-            json_response(json!({"declared":true,"upstream_head":head}))
-        } else {
-            json_response(json!({"declared":false,"upstream_head":head}))
-        }
+        json_response(json!({"declared":declared,"upstream_head":head}))
     }
 
     pub(crate) async fn internal_facet_branches(&self, request: Request<Body>) -> Response<Body> {
