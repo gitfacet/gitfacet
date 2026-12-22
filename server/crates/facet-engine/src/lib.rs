@@ -361,15 +361,16 @@ impl FacetEngine {
                     reader_deferred = true;
                     run.record(Event::Readers);
                 }
-                // Creating Notified before rechecking the count closes the drain race.
-                // Tokio remembers notify_waiters() from creation, even before the first poll.
+                // Register before rechecking the count, as in singleflight.rs.
                 let notified = facets.reader_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if facets.active_readers() == 0 {
                     break;
                 }
                 let mut cancel = job.cancel_rx.clone();
                 tokio::select! {
-                    _ = notified => {},
+                    _ = &mut notified => {},
                     _ = cancel.changed() => return Err(CommandError::Cancelled),
                     _ = tokio::time::sleep_until(deadline) => {
                         run.record(Event::ReaderWaitExpired);
