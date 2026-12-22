@@ -456,7 +456,9 @@ async fn non_utf8_history_paths_do_not_fail_rename_scans_or_views() {
     let tree = run_git_bytes(&work, &["ls-tree", "-r", "-z", "HEAD"], &[]);
     assert!(tree.windows(b"history-\xff.txt".len()).any(|path| path == b"history-\xff.txt"));
     std::fs::write(work.join("ordinary.txt"), b"new").unwrap();
-    run_git(&work, &["add", "."]);
+    // Keep the historical non-UTF-8 entry in HEAD. `git add .` would stage its
+    // deletion because the fixture is represented directly in the index.
+    run_git(&work, &["add", "ordinary.txt"]);
     run_git(&work, &["commit", "-m", "follow up"]);
     let head = git_head(&work);
     let remote = dir.path().join("tenant/org/repo/main.git");
