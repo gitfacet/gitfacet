@@ -132,7 +132,7 @@ done
 check "dist/Dockerfile" dist/Dockerfile "dist-checks e2e-security-1 e2e-security-2 $LOAD_TASKS image-scan sbom public-export workflow-lint" \
   "web idp e2e-phase0"
 check "SaaS image" dist/Dockerfile.saas "e2e-multitenant dist-checks workflow-lint" "web idp"
-check "load suite" tests/e2e/load/cases.sh "$LOAD_TASKS server-rust" "web idp e2e-phase0 image-scan"
+check "load suite" tests/e2e/load/cases.sh "$LOAD_TASKS server-rust workflow-lint" "web idp e2e-phase0 image-scan"
 check "web" web/package.json "formal web sbom" "$RUST_TASKS e2e-phase0 idp workflow-lint"
 # Name rule shared by the gateway and the web app (issue #187): the web tests read these vectors.
 check "shared person-id vectors" server/crates/core/src/person_id_vectors.json "formal server-rust web" "idp e2e-phase0 workflow-lint"
@@ -143,6 +143,9 @@ check "test identity provider" tests/idp/run.sh "idp" "$RUST_TASKS web e2e-phase
 check "infra" infra/README.md "workflow-lint" "$RUST_TASKS web idp"
 check "another workflow" .github/workflows/load.yml "workflow-lint" "$RUST_TASKS web idp"
 check "AI reviewer (its unit tests)" scripts/ai-review/review.py "workflow-lint" "$RUST_TASKS web idp"
+check "load campaign tooling (its unit tests)" tests/facet-engine/bench.py "workflow-lint" "$RUST_TASKS web idp"
+check "engine maintenance thresholds read by the load tooling" server/crates/facet-engine/src/lib.rs \
+  "formal $RUST_TASKS workflow-lint" "web idp e2e-phase0"
 check "docs only" docs/README.md "" "$ALL"
 for f in .github/workflows/ci.yml turbo.json package.json package-lock.json tests/ci/tasks.sh deny.toml .trivyignore; do
   check "$f" "$f" all

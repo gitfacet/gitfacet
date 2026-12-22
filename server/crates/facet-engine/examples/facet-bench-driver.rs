@@ -30,7 +30,9 @@ fn git_oid(repo: &PathBuf, branch: &str) -> Result<Oid, String> {
     Oid::from_hex(String::from_utf8_lossy(&out.stdout).trim()).map_err(|e| e.to_string())
 }
 fn usage() -> ! {
-    eprintln!("usage: facet-bench-driver <project|sync|push|upload-pack> ...");
+    eprintln!(
+        "usage: facet-bench-driver <project|project-many|prepare-policy|sync|push|upload-pack> ..."
+    );
     std::process::exit(2)
 }
 
@@ -296,7 +298,12 @@ fn project_command(args: &[String]) -> Result<(), String> {
     let repo = PathBuf::from(value(args, "--repo")?);
     let requested_hash = Sha256::from_hex(&value(args, "--facet")?).map_err(|e| e.to_string())?;
     let hash_hex = requested_hash.to_hex();
-    let branch = value(args, "--head")?;
+    let head_ref = value(args, "--head")?;
+    let branch = args
+        .windows(2)
+        .find(|pair| pair[0] == "--branch")
+        .map(|pair| pair[1].clone())
+        .unwrap_or_else(|| head_ref.clone());
     let manifest_path = repo
         .parent()
         .ok_or("repository has no parent")?
@@ -321,7 +328,7 @@ fn project_command(args: &[String]) -> Result<(), String> {
         .ok_or("repository has no parent")?
         .join("facets.git");
     let facets = FacetRepository::from_existing(&main, facet_path).map_err(|e| e.to_string())?;
-    let target = git_oid(&repo, &branch)?;
+    let target = git_oid(&repo, &head_ref)?;
     let main_gix = main.open().map_err(|e| e.to_string())?;
     let people = manifest
         .get("facets")
@@ -367,15 +374,89 @@ fn project_command(args: &[String]) -> Result<(), String> {
         target_head: target,
         periods,
         checkpoint: None,
-        mode: ProjectionMode::Rebuild,
+        mode: match args
+            .windows(2)
+            .find(|pair| pair[0] == "--mode")
+            .map(|pair| pair[1].as_str())
+        {
+            Some("incremental") => ProjectionMode::Incremental,
+            Some("rebuild") | None => ProjectionMode::Rebuild,
+            Some(value) => return Err(format!("invalid projection mode {value}")),
+        },
     };
     let outcome = project::project_facet(&EngineConfig::default(), &main, &facets, request)
         .map_err(|e| e.to_string())?;
     println!(
-        "{} {}",
+        "{} {} rebuilt={}",
         computed.to_hex(),
-        outcome.facet_tip.map(|v| v.to_hex()).unwrap_or_default()
+        outcome.facet_tip.map(|v| v.to_hex()).unwrap_or_default(),
+        outcome.rebuilt
     );
+    Ok(())
+}
+
+fn prepare_policy_command(args: &[String]) -> Result<(), String> {
+    let repo = PathBuf::from(value(args, "--repo")?);
+    let branch = value(args, "--head")?;
+    let target = git_oid(&repo, &branch)?;
+    let manifest_path = repo
+        .parent()
+        .ok_or("repository has no parent")?
+        .join("manifest.json");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    let people = manifest
+        .get("facets")
+        .and_then(|facets| facets.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|facet| facet.get("person").and_then(|value| value.as_str()))
+        .map(str::to_owned)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let main = MainRepository::from_existing(&repo).map_err(|e| e.to_string())?;
+    let main_gix = main.open().map_err(|e| e.to_string())?;
+    let periods = cached_periods(
+        &main_gix,
+        target,
+        repo.parent().ok_or("repository has no parent")?,
+        &people,
+    )?;
+    println!("{}", periods.len());
+    Ok(())
+}
+
+fn project_many_command(args: &[String]) -> Result<(), String> {
+    let repo = value(args, "--repo")?;
+    let facets = value(args, "--facets")?;
+    let head = value(args, "--head")?;
+    let branch = args
+        .windows(2)
+        .find(|pair| pair[0] == "--branch")
+        .map(|pair| pair[1].clone());
+    let mode = args
+        .windows(2)
+        .find(|pair| pair[0] == "--mode")
+        .map(|pair| pair[1].clone());
+    for facet in facets.split(',').filter(|value| !value.is_empty()) {
+        let mut child = vec![
+            "--repo".to_string(),
+            repo.clone(),
+            "--facet".to_string(),
+            facet.to_string(),
+            "--head".to_string(),
+            head.clone(),
+        ];
+        if let Some(value) = &branch {
+            child.extend(["--branch".to_string(), value.clone()]);
+        }
+        if let Some(value) = &mode {
+            child.extend(["--mode".to_string(), value.clone()]);
+        }
+        project_command(&child)?;
+    }
     Ok(())
 }
 
@@ -410,6 +491,8 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let result = match args.get(1).map(String::as_str) {
         Some("project") => project_command(&args[2..]),
+        Some("project-many") => project_many_command(&args[2..]),
+        Some("prepare-policy") => prepare_policy_command(&args[2..]),
         Some("sync") => sync_command(&args[2..]),
         Some("push") | Some("upload-pack") => Ok(()),
         _ => usage(),

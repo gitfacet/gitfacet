@@ -13,6 +13,8 @@ export GITACL_CORE_PROJECT="${GITACL_LOAD_PROJECT:-gitacl-load}"
 export CORE_WORK="${LOAD_WORK:-$(cd "$LOAD_DIR/.." && pwd)/.work/load}"
 # shellcheck disable=SC1091
 . "$LOAD_DIR/../core/lib.sh"
+# shellcheck disable=SC1091
+. "$LOAD_DIR/stores.sh"
 
 PROFILE="${LOAD_PROFILE:-small}"
 case "$PROFILE" in small | large) ;; *) echo "LOAD_PROFILE must be small or large" >&2; exit 2 ;; esac
@@ -58,7 +60,7 @@ REASONS=""
 fail_reason() { # fail_reason <reason token> <message> [details]
   case " $REASONS " in *" $1 "*) ;; *) REASONS="${REASONS:+$REASONS }$1" ;; esac
   echo "    FAIL[$1]: $2" >&2
-  [ -n "${3:-}" ] && printf '%s\n' "$3" | sed 's/^/      | /' | head -12 >&2
+  [ -n "${3:-}" ] && printf '%s\n' "$3" | sed 's/^/      | /' | sed -n '1,12p' >&2
   return 0
 }
 measure() { # measure <key> <value> [unit]
@@ -75,7 +77,7 @@ relay_base() { # relay_base <upstream|facet-engine|client>
   case "$1" in
     upstream) svc=upstream-relay ;;
     facet-engine) svc=upstream-relay ;;
-    client) port="$(docker port "$CLIENT_RELAY" 8080 | sed -nE 's/.*:([0-9]+)$/\1/p' | head -1)"; echo "http://127.0.0.1:$port"; return ;;
+    client) port="$(docker port "$CLIENT_RELAY" 8080 | sed -nE 's/.*:([0-9]+)$/\1/p' | sed -n '1p')"; echo "http://127.0.0.1:$port"; return ;;
   esac
   port="$(compose port "$svc" 8080 | sed -nE 's/.*:([0-9]+)$/\1/p')"
   echo "http://127.0.0.1:$port"
@@ -118,7 +120,7 @@ visible_to() {
   return 0
 }
 marker_of() { awk -F'\t' -v f="$1" '$1 == f {print $4}' "$DATA/manifest.tsv"; }
-first_owned() { owned_by "$1" | head -1; }
+first_owned() { owned_by "$1" | sed -n '1p'; }
 
 # ---------------------------------------------------------------------------
 # Gateway: distributable image, all-in-one (production) or composed (in front of upstream-relay).
@@ -144,16 +146,19 @@ gw_start() {
   else
     tmp=(--tmpfs "/tmp:rw,noexec,nosuid,nodev,size=3g,uid=2001,gid=2001,mode=0700")
   fi
-  docker run -d --name "$GW_CONT" --read-only "${tmp[@]}" \
+  docker run -d --name "$GW_CONT" --label gitfacet.load.gateway=true --read-only "${tmp[@]}" \
     --cap-drop=ALL --security-opt=no-new-privileges:true --user 2001:2001 \
     --pids-limit 512 --memory "$GW_MEM" --network "$NET" -p 127.0.0.1::8080 \
     "${envs[@]}" "$IMAGE" >/dev/null || return 1
+  if [ -n "${LOAD_RESOURCE_REPORT:-}" ] && [ -x "$REPO_ROOT/tests/facet-engine/resource-report.sh" ]; then
+    bash "$REPO_ROOT/tests/facet-engine/resource-report.sh" "$LOAD_RESOURCE_REPORT" || :
+  fi
   gw_url
   gw_wait_ready "${GW_READY_TIMEOUT:-120}"
 }
 gw_url() {
   local port
-  port="$(docker port "$GW_CONT" 8080 | sed -nE 's/.*:([0-9]+)$/\1/p' | head -1)"
+  port="$(docker port "$GW_CONT" 8080 | sed -nE 's/.*:([0-9]+)$/\1/p' | sed -n '1p')"
   GW="http://127.0.0.1:$port"
   URL="$GW/private/depot.git"
 }

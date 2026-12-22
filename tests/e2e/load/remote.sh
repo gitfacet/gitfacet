@@ -176,7 +176,7 @@ rs_R2() {
     measure "clients_${n}_read_seconds_p95" "$(stat_of p95 $times)" s
     measure "clients_${n}_commands_per_minute" "$(calc "$n * 60 / $wall")"
     measure "clients_${n}_failed" "$fails"
-    [ "$fails" -eq 0 ] || fail_reason read-failed "$fails of $n concurrent reads failed" "$(cat "$WORK/c/$SC/l$n-"*.out | sort | uniq -c | head -5)"
+    [ "$fails" -eq 0 ] || fail_reason read-failed "$fails of $n concurrent reads failed" "$(cat "$WORK/c/$SC/l$n-"*.out | sort | uniq -c | sed -n '1,5p')"
   done
 }
 
