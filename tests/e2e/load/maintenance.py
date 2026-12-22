@@ -11,6 +11,7 @@ ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 MAINTENANCE = re.compile(r"facet maintenance (completed|deferred|failed|skipped)\b")
 PUBLICATION = re.compile(r"push publication\b")
 FIELD = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"]*\"|'[^']*'|[^\s]+)")
+TIMESTAMP = re.compile(r"^\s*(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))\s")
 
 
 def clean(text: str) -> str:
@@ -19,6 +20,9 @@ def clean(text: str) -> str:
 
 def fields(line: str) -> dict[str, object]:
     result: dict[str, object] = {}
+    timestamp = TIMESTAMP.match(line)
+    if timestamp:
+        result["timestamp"] = timestamp.group(1)
     for key, raw in FIELD.findall(line):
         raw = raw.strip("\"'")
         if raw.lower() in {"true", "false"}:

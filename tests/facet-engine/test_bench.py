@@ -82,6 +82,78 @@ class BenchParsingTests(unittest.TestCase):
         self.assertFalse(records[0]["published"])
         self.assertEqual(records[0]["total_ms"], 9)
 
+    def test_interleaving_cancels_linear_drift_for_both_actions(self):
+        for requested, rounds in [(1, 4), (3, 4), (4, 4), (5, 6), (8, 8)]:
+            with self.subTest(requested=requested):
+                schedule = list(bench.permission_schedule(requested))
+                self.assertEqual(schedule[0], (0, 1))
+                self.assertEqual(len(schedule), 1 + 4 * rounds)
+                for sample in range(1, rounds + 1):
+                    self.assertCountEqual([k for n, k in schedule if n == sample], [1, 10, 100, 500])
+                pushes = []
+                by_action = {"GRANT": {}, "REVOKE": {}}
+                for sample, k in schedule:
+                    for action, buckets in by_action.items():
+                        ordinal = len(pushes)
+                        policy = 2536 + 215 * ordinal
+                        row = dict(returncode=0, ordinal=ordinal, setup_pair=sample == 0,
+                                   cold=ordinal == 0, policy_ms=policy, author_ms=350, fanout_ms=1400,
+                                   total_ms=policy + 1750, seconds=(policy + 1750) / 1000)
+                        buckets.setdefault(str(k), []).append(row)
+                        pushes.append(row)
+                for offset, buckets in enumerate(by_action.values()):
+                    expected_position = 1 + 4 * rounds + offset
+                    stats = bench.summarize_k_timings(buckets)
+                    for k, values in stats.items():
+                        positions = [p["ordinal"] for p in buckets[k] if not p["setup_pair"]]
+                        self.assertEqual(sum(positions) / rounds, expected_position)
+                        self.assertEqual(values["samples"], rounds)
+                        self.assertAlmostEqual(values["server_policy_p50_ms"],
+                                               2536 + 215 * expected_position, delta=0.001)
+                        self.assertEqual(values["server_author_max_ms"], 350)
+                        self.assertEqual(values["server_fanout_p50_ms"], 1400)
+                fit = bench.policy_drift(pushes)
+                self.assertEqual(fit["samples"], len(pushes))
+                self.assertAlmostEqual(fit["slope_ms_per_push"], 215, delta=0.001)
+                self.assertAlmostEqual(fit["intercept_ms"], 2536, delta=0.001)
+                self.assertAlmostEqual(fit["r_squared"], 1)
+
+    def test_drift_preserves_ordinal_gaps_and_undefined_fit(self):
+        rows = [dict(ordinal=0, policy_ms=1, returncode=0),
+                dict(ordinal=1, policy_ms=700, returncode=1),
+                dict(ordinal=2, returncode=0),
+                dict(ordinal=3, policy_ms=7, returncode=0)]
+        self.assertEqual(bench.policy_drift(rows)["slope_ms_per_push"], 2)
+        self.assertIsNone(bench.policy_drift(rows[:3])["slope_ms_per_push"])
+        rows[-1]["policy_ms"] = 1
+        self.assertEqual(bench.policy_drift(rows)["slope_ms_per_push"], 0)
+        self.assertIsNone(bench.policy_drift(rows)["r_squared"])
+
+    def test_peak_author_matches_only_passes_overlapping_the_author_phase(self):
+        log = (
+            "2026-12-22T17:40:33Z INFO facet maintenance completed duration_ms=18000 exclusive_ms=13000\n"
+            "\x1b[32m2026-12-22T17:40:43.042356Z\x1b[0m INFO facet maintenance completed "
+            "duration_ms=17033 exclusive_ms=10618\n"
+            "2026-12-22T17:40:43.043Z INFO facet maintenance deferred duration_ms=17034 exclusive_ms=0\n"
+            "2026-12-22T17:40:46Z INFO facet maintenance completed duration_ms=500 exclusive_ms=200\n"
+            "2026-12-22T17:40:47.214446Z INFO push publication author_ms=9832 total_ms=13980\n"
+        )
+        publication = bench.parse_publication_log(log)[0]
+        pushes = [dict(ordinal=0, k=1, action="GRANT", author_ms=354),
+                  dict(ordinal=1, k=1, action="REVOKE", author_ms=9832, publication=publication)]
+        maintenance = bench.aggregate_maintenance(log)
+        peak = bench.peak_author(pushes, maintenance)
+        self.assertEqual(peak["ordinal"], 1)
+        self.assertEqual(peak["author_ms"], 9832)
+        self.assertEqual(len(peak["overlapping_maintenance"]), 1)
+        overlap = peak["overlapping_maintenance"][0]
+        self.assertEqual(overlap["exclusive_ms"], 10618)
+        self.assertAlmostEqual(overlap["pass_overlap_ms"], 9807.91, places=3)
+        self.assertEqual(bench.peak_author(pushes, bench.aggregate_maintenance(""))["overlapping_maintenance"], [])
+        del publication["timestamp"]
+        self.assertFalse(bench.peak_author(pushes, maintenance)["timestamp_available"])
+        self.assertIsNone(bench.peak_author([], maintenance))
+
     def test_cold_rebuild_metrics_keep_three_labels(self):
         result = bench.cold_rebuild_metrics(1.2, 500, 8, 0.2, 0.3, 7.9, 8.4, 0.7)
         self.assertEqual(result["one_facet_wall_seconds"], 1.2)

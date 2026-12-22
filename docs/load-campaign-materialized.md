@@ -141,13 +141,36 @@ gh workflow run load.yml --repo gitfacet/gitfacet --ref main \
   -f profile=large -f campaign=true -f part=all -f scenarios=""
 ```
 
-The gateway report contains `grant_timings_by_k` and `revoke_timings_by_k` raw samples. Their
-statistics keep client wall time separate from server publication time and exclude the first cold
-permission push from warm p50/max values. Each push alternates GRANT and REVOKE so every sample is
-a real ACL transition. Publication fields include `author_ms`, `policy_ms`, `fanout_ms`, `targets`,
-`updated`, `failed`, `published`, and `total_ms` when emitted. A publication line is matched at the
-individual push log offset. Missing structured lines are reported as missing evidence, never
-shifted onto another push.
+The gateway report keeps raw `grant_timings_by_k` and `revoke_timings_by_k` records. Each
+`ordinal` counts previous permission push attempts, starting at zero after the root content
+smoke push. The initial K=1 grant materializes the remaining facets. Its paired revoke restores
+the starting permissions. Both have `setup_pair=true` and stay out of warm statistics. The
+first grant alone has `cold=true`.
+
+Each warm round visits every K once and always pairs a GRANT with its REVOKE. The default
+orders are (1, 10, 100, 500), (100, 500, 1, 10), (10, 1, 500, 100) and (500, 100, 10, 1).
+`GATEWAY_SAMPLES` requests a minimum round count, rounded up to an even number of at least
+four. The second half mirrors the first so that every K has the same mean and median ordinal
+within each action. Warm p50 uses the midpoint of the two central values for even sample counts.
+Check sample counts and failures first. Missing or invalid observations can break the balance.
+
+Read client wall time and server `total_ms` separately. Compare the p50 and maximum of
+`author_ms`, `policy_ms` and `fanout_ms` in `grant_stats_by_k` and `revoke_stats_by_k`.
+K counts affected people. Check actual publication work in `targets`, `updated`, `failed`
+and `published`. A publication line is matched at the individual push log offset. Missing lines
+remain missing evidence. `policy_drift` fits policy milliseconds against ordinal by ordinary
+least squares across accepted pushes with timings, including the initial pair. The slope
+estimates additional policy cost per earlier push, the intercept estimates cost at ordinal zero,
+and R² describes how well a linear trend fits. Inspect the raw series for nonlinear growth
+before attributing a timing difference to K.
+
+`peak_author` identifies the highest recorded author time. For this single-repository run the
+gateway log timestamp minus `total_ms` estimates when publication began. The first `author_ms`
+of that interval is compared with each completed maintenance pass ending at its log timestamp
+and lasting `duration_ms`. Each match gives the whole pass's `exclusive_ms` and the estimated
+`pass_overlap_ms` with the author phase. The log does not time the writer's actual lock wait
+or locate the exclusive section precisely. An empty list with `timestamp_available=false`
+means the correlation lacks timing evidence.
 
 `maintenance.jsonl` parses the structured `facet maintenance completed|deferred|failed|skipped`
 contract and remains tolerant of the current fallback and deferred warnings until that contract is
@@ -180,8 +203,8 @@ creation race. Its estimate uses the measured p95 for each series and scales by 
 writer count. Engine CLI has 500 cold projections, 48 incremental cells, 7,332 timed facet
 projections, 48 policy-history preparations, and 48 batched untimed catch-up processes. Its
 history-dependent times scale by the month-to-quick commit ratio, while per-facet times scale by K.
-Gateway HTTP has six persona clone rounds, 24 permission pushes total with 12 in each action
-family, and the configured security probe budget across six probe categories.
+Gateway HTTP has six persona clone rounds, 34 permission pushes by default (one setup pair and
+four warm rounds of four pairs), and the configured security probe budget across six categories.
 The report's measured per-operation medians and p95 values are multiplied by those counts and
 compared with the 150-minute P1 and 180-minute engine and gateway bounds. If any estimate exceeds
 70 percent of its job bound, split that job before starting the large campaign.

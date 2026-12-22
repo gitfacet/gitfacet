@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Git-only benchmark and authorization harness for the synthetic facet fixture."""
 from __future__ import annotations
-import argparse, concurrent.futures, importlib.util, json, os, re, resource, shutil, subprocess, sys, tempfile, time
+import argparse, concurrent.futures, importlib.util, json, os, resource, shutil, subprocess, sys, tempfile, time
+from datetime import datetime, timedelta
 from pathlib import Path
+from statistics import mean, median
 from urllib.parse import urlsplit, urlunsplit
 
 
-PUBLICATION_RE = re.compile(r"push publication\b")
+PERMISSION_SIZES = (1, 10, 100, 500)
 _MAINTENANCE_SPEC = importlib.util.spec_from_file_location(
     "load_maintenance", Path(__file__).parent.parent / "e2e" / "load" / "maintenance.py"
 )
@@ -14,41 +16,107 @@ _MAINTENANCE = importlib.util.module_from_spec(_MAINTENANCE_SPEC)
 _MAINTENANCE_SPEC.loader.exec_module(_MAINTENANCE)
 parse_maintenance_log = _MAINTENANCE.parse_maintenance
 aggregate_maintenance = _MAINTENANCE.aggregate_maintenance
+parse_publication_log = _MAINTENANCE.parse_publications
 
 
-def strip_ansi(text):
-    return _MAINTENANCE.clean(text)
+def permission_schedule(repeats):
+    """Keep the materialization pair separate, then mirror rotated rounds around the midpoint."""
+    yield 0, 1
+    half = (max(3, repeats) + 1) // 2
+    for index in range(2 * half):
+        # With four rounds each K occupies each within-round position exactly once.
+        rotation = (0, 2, 1, 3)[min(index, 2 * half - 1 - index) % 4]
+        order = PERMISSION_SIZES[rotation:] + PERMISSION_SIZES[:rotation]
+        for k in order if index < half else reversed(order):
+            yield index + 1, k
 
 
-def parse_publication_log(text):
-    return [dict(_MAINTENANCE.fields(line), event="push publication")
-            for line in strip_ansi(text).splitlines() if PUBLICATION_RE.search(line)]
+def policy_drift(pushes):
+    """Least squares over accepted publications, including the initial pair."""
+    points = [(p["ordinal"], p["policy_ms"]) for p in pushes
+              if p["returncode"] == 0 and p.get("policy_ms") is not None]
+    fit = {"samples": len(points), "slope_ms_per_push": None, "intercept_ms": None, "r_squared": None}
+    if len(points) < 2:
+        return fit
+    x_mean, y_mean = map(mean, zip(*points))
+    xx = sum((x - x_mean) ** 2 for x, _ in points)
+    if not xx:
+        return fit
+    slope = sum((x - x_mean) * (y - y_mean) for x, y in points) / xx
+    intercept = y_mean - slope * x_mean
+    total = sum((y - y_mean) ** 2 for _, y in points)
+    residual = sum((y - intercept - slope * x) ** 2 for x, y in points)
+    fit.update(slope_ms_per_push=slope, intercept_ms=intercept,
+               r_squared=1 - residual / total if total else None)
+    return fit
+
+
+def event_start(record, duration):
+    if not record.get("timestamp") or record.get(duration) is None:
+        return None
+    try:
+        end = datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00"))
+        return end - timedelta(milliseconds=record[duration])
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def peak_author(pushes, maintenance):
+    """Correlate the slowest author phase with full maintenance intervals on the gateway clock."""
+    peak = max((p for p in pushes if p.get("author_ms") is not None),
+               key=lambda p: p["author_ms"], default=None)
+    if peak is None:
+        return None
+    result = {key: peak[key] for key in ("ordinal", "action", "k", "author_ms")}
+    start = event_start(peak["publication"], "total_ms")
+    overlaps = []
+    result["overlapping_maintenance"] = overlaps
+    result["timestamp_available"] = start is not None
+    if start is None:
+        return result
+    end = start + timedelta(milliseconds=peak["author_ms"])
+    for run in maintenance["records"]:
+        if run["event"] != "completed":
+            continue
+        run_start = event_start(run, "duration_ms")
+        if run_start is None:
+            result["timestamp_available"] = False
+            continue
+        run_end = run_start + timedelta(milliseconds=run["duration_ms"])
+        overlap = min(end, run_end) - max(start, run_start)
+        if overlap > timedelta(0):
+            overlaps.append({
+                "timestamp": run["timestamp"], "duration_ms": run["duration_ms"],
+                "exclusive_ms": run.get("exclusive_ms"),
+                "pass_overlap_ms": round(overlap.total_seconds() * 1000, 3),
+            })
+    return result
 
 
 def summarize_k_timings(timings):
     """Summarize warm client and server publication timings by K."""
     summary = {}
-    for key in ("1", "10", "100", "500"):
-        all_items = timings.get(str(key), [])
-        warm = [item for item in all_items if not item.get("cold") and item.get("transition_valid", True)]
-        invalid = [item for item in all_items if not item.get("cold") and item.get("transition_valid") is False]
+    for key in map(str, PERMISSION_SIZES):
+        all_items = timings.get(key, [])
+        measured = [item for item in all_items if not item.get("cold") and not item.get("setup_pair")]
+        warm = [item for item in measured if item.get("transition_valid", True) and not item.get("returncode")]
         client = [float(item.get("seconds", 0.0)) * 1000 for item in warm]
         server = [float(item["total_ms"]) for item in warm if item.get("total_ms") is not None]
-        def server_values(field):
-            return [float(item[field]) for item in warm if item.get(field) is not None]
         summary[key] = {
             "samples": len(warm),
             "all_samples": len(all_items),
-            "invalid_samples": len(invalid),
-            "client_p50_ms": percentile(client, .50),
+            "invalid_samples": len(measured) - len(warm),
+            "client_p50_ms": median(client) if client else None,
             "client_max_ms": max(client, default=0.0),
-            "server_total_p50_ms": percentile(server, .50),
+            "server_total_p50_ms": median(server) if server else None,
             "server_total_max_ms": max(server, default=0.0),
-            "server_author_p50_ms": percentile(server_values("author_ms"), .50),
-            "server_policy_p50_ms": percentile(server_values("policy_ms"), .50),
-            "server_fanout_p50_ms": percentile(server_values("fanout_ms"), .50),
             "server_samples": len(server),
         }
+        for phase in ("author", "policy", "fanout"):
+            field = f"{phase}_ms"
+            values = [item[field] for item in warm if item.get(field) is not None]
+            summary[key][f"server_{phase}_p50_ms"] = median(values) if values else None
+            summary[key][f"server_{phase}_max_ms"] = max(values, default=None)
     return summary
 
 
@@ -549,22 +617,19 @@ def live_gateway_matrix(base, manifest, work, repeats, probe_budget, probes, gat
         raise RuntimeError("gateway store paths unavailable: " + "; ".join(store_lookup_errors))
     admin_clone = work / "admin"
     if admin_clone.exists():
-        sample_count = max(3, repeats)
-        first_permission_push = True
         grant_events = {event["k"]: event for event in manifest["grant_revoke_events"] if event["action"] == "GRANT"}
-        for k in (1, 10, 100, 500):
-            event = grant_events[k]
-            for sample in range(1, sample_count + 1):
-                for action in ("GRANT", "REVOKE"):
-                    result = push_with_publication(
-                        remote_for_person(base, "admin"), event, admin_clone, k, action, sample,
-                        first_permission_push, gateway_log,
-                    )
-                    bucket = grant_timings if action == "GRANT" else revoke_timings
-                    bucket[str(k)].append(result)
-                    push_sequence.append(result)
-                    first_permission_push = False
-                    progress("gateway_push")
+        for sample, k in permission_schedule(repeats):
+            for action in ("GRANT", "REVOKE"):
+                ordinal = len(push_sequence)
+                result = push_with_publication(
+                    remote_for_person(base, "admin"), grant_events[k], admin_clone, k, action,
+                    sample, ordinal == 0, gateway_log,
+                )
+                result.update(ordinal=ordinal, setup_pair=sample == 0)
+                bucket = grant_timings if action == "GRANT" else revoke_timings
+                bucket[str(k)].append(result)
+                push_sequence.append(result)
+                progress("gateway_push")
     else:
         for event in manifest["grant_revoke_events"]:
             (grant_timings if event["action"] == "GRANT" else revoke_timings)[str(event["k"])].append({
@@ -572,6 +637,7 @@ def live_gateway_matrix(base, manifest, work, repeats, probe_budget, probes, gat
                 "returncode": 1,
                 "k": event["k"],
                 "action": event["action"],
+                "ordinal": None,
                 "sample": 0,
                 "cold": False,
                 "commit_oid": event["commit_oid"],
@@ -834,8 +900,8 @@ def run(args):
     maintenance_settle = {"wait_seconds": 0.0, "end_reason": "not-run"}
     gateway_store_paths = None
     push_sequence = []
-    grant_timings = {str(k): [] for k in (1, 10, 100, 500)}
-    revoke_timings = {str(k): [] for k in (1, 10, 100, 500)}
+    grant_timings = {str(k): [] for k in PERMISSION_SIZES}
+    revoke_timings = {str(k): [] for k in PERMISSION_SIZES}
     probes = collect_hidden_probes(out / "repo.git", manifest)
 
     def write_partial(status, rows=None, error=None):
@@ -854,6 +920,7 @@ def run(args):
                 "grant_timings_by_k": grant_timings,
                 "revoke_timings_by_k": revoke_timings,
                 "publication_evidence": publication_summary(push_sequence),
+                "policy_drift": policy_drift(push_sequence),
                 "clone_reports": clone_reports,
                 "maintenance": maintenance_summary,
                 "maintenance_settle": maintenance_settle,
@@ -1053,6 +1120,8 @@ def run(args):
             "cold_rebuild": cold_rebuild,
             "incremental_projection": incremental_projection,
             "publication_evidence": publication_summary(push_sequence),
+            "policy_drift": policy_drift(push_sequence),
+            "peak_author": peak_author(push_sequence, maintenance_summary),
             "maintenance": maintenance_summary,
             "maintenance_settle": maintenance_settle,
             "invisible_advance_cmd_old_preserved": None,
@@ -1133,6 +1202,7 @@ def main():
         "grant": m["grant_timings_by_k"], "revoke": m["revoke_timings_by_k"],
         "grant_stats": m["grant_stats_by_k"], "revoke_stats": m["revoke_stats_by_k"],
         "first_permission_push": m["first_permission_push"],
+        "policy_drift": m["policy_drift"], "peak_author": m["peak_author"],
     }, indent=2), "```"]
     lines += ["", "## Cold rebuild and incremental projection", "", "```json",
               json.dumps({"cold_rebuild": m["cold_rebuild"], "incremental_projection": m["incremental_projection"]}, indent=2), "```"]
