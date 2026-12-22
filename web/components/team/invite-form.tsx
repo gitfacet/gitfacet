@@ -93,7 +93,7 @@ export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {
         if (!res.ok) {
           if (data.error === "invalid_email") setError(`Invalid address${data.invalid!.length > 1 ? "es" : ""}: ${data.invalid!.join(", ")}`);
           else if (data.error === "too_many") setError(`You can add at most ${data.max} people at once.`);
-          else setError(ERRORS[data.error ?? ""] ?? notify ? "Sending failed. Please try again." : "Adding failed. Please try again.");
+          else setError(ERRORS[data.error ?? ""] ?? (notify ? "Sending failed. Please try again." : "Adding failed. Please try again."));
           break;
         }
         merged.sent.push(...data.sent);
