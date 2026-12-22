@@ -3,8 +3,8 @@ use gitacl_core::{
     FacetPeriods, Oid, PeriodRule, PolicyStore, RepoSession, Sha256, TenantContext, UpstreamAccess,
 };
 use gitfacet_engine::policy_store::NativePolicyStore;
-use std::process::Command;
 use std::io::Write;
+use std::process::Command;
 use std::sync::Arc;
 use tempfile::tempdir;
 
@@ -451,10 +451,16 @@ async fn non_utf8_history_paths_do_not_fail_rename_scans_or_views() {
     let old_blob = String::from_utf8(old_blob).unwrap();
     let mut index_info = format!("100644 {}\t", old_blob.trim()).into_bytes();
     index_info.extend_from_slice(b"history-\xff.txt\0");
-    run_git_bytes(&work, &["update-index", "--add", "-z", "--index-info"], &index_info);
+    run_git_bytes(
+        &work,
+        &["update-index", "--add", "-z", "--index-info"],
+        &index_info,
+    );
     run_git(&work, &["commit", "-m", "non utf8 history path"]);
     let tree = run_git_bytes(&work, &["ls-tree", "-r", "-z", "HEAD"], &[]);
-    assert!(tree.windows(b"history-\xff.txt".len()).any(|path| path == b"history-\xff.txt"));
+    assert!(tree
+        .windows(b"history-\xff.txt".len())
+        .any(|path| path == b"history-\xff.txt"));
     std::fs::write(work.join("ordinary.txt"), b"new").unwrap();
     // Keep the historical non-UTF-8 entry in HEAD. `git add .` would stage its
     // deletion because the fixture is represented directly in the index.
