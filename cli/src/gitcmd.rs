@@ -60,10 +60,8 @@ pub fn clone_options(cmd: &mut Command, args: &[String]) -> Result<()> {
             args.get(i).map(String::as_str)
         } else if let Some(rest) = arg.strip_prefix("--config=") {
             Some(rest)
-        } else if let Some(rest) = arg.strip_prefix("-c").filter(|rest| rest.contains('=')) {
-            Some(rest)
         } else {
-            None
+            arg.strip_prefix("-c").filter(|rest| rest.contains('='))
         };
         if let Some(setting) = setting {
             if let Some((key, value)) = setting.split_once('=') {
