@@ -17,6 +17,11 @@ fn number(bytes: &[u8]) -> Option<u32> {
     Some(u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?))
 }
 
+/// Bit read by hash `i` in a filter of `len` bytes. `len` is not zero.
+fn bit_position(a: u32, b: u32, i: u32, len: usize) -> usize {
+    a.wrapping_add(i.wrapping_mul(b)) as usize % (8 * len)
+}
+
 impl Layer {
     fn read(path: &Path) -> Option<Self> {
         // Keep the optional accelerator bounded even for untrusted graph sizes.
@@ -109,7 +114,7 @@ impl Layer {
         }
         Some(paths.0.iter().all(|&(a, b)| {
             (0..self.hashes).any(|i| {
-                let bit = a.wrapping_add(i.wrapping_mul(b)) as usize % (8 * filter.len());
+                let bit = bit_position(a, b, i, filter.len());
                 filter[bit / 8] & (1 << (bit % 8)) == 0
             })
         }))
@@ -296,19 +301,31 @@ mod kani_proofs {
         let end_a = kani::any::<usize>();
         let end_b = kani::any::<usize>();
         let paths = Paths(vec![(h1 as u32, h2 as u32)]);
+        let mut bits = vec![0; 8];
+        bits.truncate(bit_len);
         let layer = Layer::from_parts(
             vec![[0; 20], [1; 20]],
             vec![end_a, end_b],
-            vec![0; bit_len],
+            bits,
             hashes as u32,
         );
-        let malformed = hashes == 0 || end_a > end_b || end_b > bit_len;
+        let malformed = hashes == 0 || end_a > end_b || end_b != bit_len || end_a == 0;
         kani::cover!(malformed);
         kani::cover!(!malformed);
-        if malformed {
-            assert!(layer.is_none());
-        } else {
-            assert!(layer.unwrap().excludes(Oid::ZERO, &paths).is_some());
+        match layer {
+            None => assert!(malformed),
+            Some(layer) if malformed => assert!(layer.excludes(Oid::ZERO, &paths).is_none()),
+            Some(layer) => assert!(layer.excludes(Oid::ZERO, &paths).is_some()),
         }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn kani_bloom_position_in_bounds() {
+        let len = 1 + kani::any::<usize>() % 8;
+        let (a, b, i) = (kani::any::<u32>(), kani::any::<u32>(), kani::any::<u32>());
+        let bit = bit_position(a, b, i, len);
+        kani::cover!(bit / 8 == len - 1);
+        assert!(bit / 8 < len);
     }
 }

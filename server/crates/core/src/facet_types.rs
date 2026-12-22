@@ -26,7 +26,18 @@ impl Oid {
     }
 
     pub fn to_hex(&self) -> String {
-        encode_hex(&self.0)
+        // Keep the fixed-width encoder shared with fan-out mapping proofs.
+        String::from_utf8(self.hex_digits().to_vec()).expect("hex digits are ASCII")
+    }
+
+    pub fn hex_digits(&self) -> [u8; 40] {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = [0; 40];
+        for (i, byte) in self.0.iter().enumerate() {
+            out[2 * i] = HEX[(byte >> 4) as usize];
+            out[2 * i + 1] = HEX[(byte & 0x0f) as usize];
+        }
+        out
     }
 
     pub fn as_bytes(&self) -> &[u8; 20] {

@@ -89,33 +89,71 @@ mod kani_proofs {
         assert_eq!(side_branch_policy_path(&path), policy);
     }
 
-    #[kani::proof]
-    #[kani::unwind(3)]
-    #[kani::solver(kissat)]
-    fn kani_touches_hidden_protects_hidden_paths() {
-        let hidden_choice = kani::any::<u8>() % 2;
-        let candidate_choice = kani::any::<u8>() % 4;
-        let empty: BTreeSet<&str> = BTreeSet::new();
-        assert!(!touches_hidden(&empty, "private.txt"));
-        kani::cover!(candidate_choice < 3);
-        kani::cover!(candidate_choice >= 3);
-        let hidden_sec = BTreeSet::from(["sec"]);
-        let hidden_sec_a = BTreeSet::from(["sec/a"]);
-        if hidden_choice == 0 {
-            match candidate_choice {
-                0 => assert!(touches_hidden(&hidden_sec, "sec")),
-                1 => assert!(touches_hidden(&hidden_sec, "sec/x")),
-                2 => assert!(touches_hidden(&hidden_sec, "sec")),
-                _ => assert!(!touches_hidden(&hidden_sec, "secret/x")),
-            }
-        } else {
-            match candidate_choice {
-                0 => assert!(touches_hidden(&hidden_sec_a, "sec/a")),
-                1 => assert!(touches_hidden(&hidden_sec_a, "sec/a/x")),
-                2 => assert!(touches_hidden(&hidden_sec_a, "sec")),
-                _ => assert!(!touches_hidden(&hidden_sec_a, "pub/x")),
+    fn ascii<const N: usize>(bytes: &mut [u8; N]) -> &str {
+        for byte in bytes.iter_mut() {
+            *byte &= 0x7f;
+        }
+        // SAFETY: every byte is ASCII.
+        unsafe { std::str::from_utf8_unchecked(&bytes[..]) }
+    }
+
+    fn under(path: &str, parent: &str) -> bool {
+        let (path, parent) = (path.as_bytes(), parent.as_bytes());
+        if path.len() <= parent.len() || path[parent.len()] != b'/' {
+            return false;
+        }
+        for i in 0..parent.len() {
+            if path[i] != parent[i] {
+                return false;
             }
         }
+        true
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn kani_touches_hidden_protects_hidden_paths() {
+        let (mut pb, mut ab, mut bb) = (
+            kani::any::<[u8; 4]>(),
+            kani::any::<[u8; 4]>(),
+            kani::any::<[u8; 4]>(),
+        );
+        let p = &ascii(&mut pb)[..kani::any::<usize>() % 5];
+        let a = &ascii(&mut ab)[..kani::any::<usize>() % 5];
+        let b = &ascii(&mut bb)[..kani::any::<usize>() % 5];
+        let hidden = [a, b];
+        let hidden = &hidden[..kani::any::<usize>() % 3];
+        let actual = touches_hidden_in(
+            p,
+            |q| hidden.iter().any(|h| *h == q),
+            |lower, upper| hidden.iter().any(|h| lower <= *h && *h < upper),
+        );
+        let expected = hidden.iter().any(|h| *h == p || under(p, h) || under(h, p));
+        kani::cover!(hidden.len() == 2 && under(p, a) && !under(p, b));
+        kani::cover!(hidden.len() == 2 && under(b, p) && p.len() == 2);
+        kani::cover!(hidden.len() == 2 && a.len() > p.len() && p.len() == 2 && !expected);
+        assert_eq!(actual, expected);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn kani_descendant_bounds_match_slash_prefix() {
+        let mut pb = kani::any::<[u8; 3]>();
+        let mut hb = kani::any::<[u8; 5]>();
+        let pl = kani::any::<usize>() % 4;
+        let hl = kani::any::<usize>() % 6;
+        let p = &ascii(&mut pb)[..pl];
+        let h = &ascii(&mut hb)[..hl];
+        let (lower, upper) = descendant_bounds(p);
+        let in_range = lower.as_str() <= h && h < upper.as_str();
+        let mut same = hl > pl;
+        for i in 0..pl {
+            same = same && h.as_bytes()[i] == p.as_bytes()[i];
+        }
+        let descendant = same && h.as_bytes()[pl] == b'/';
+        assert_eq!(in_range, descendant);
+        kani::cover!(pl > 0 && descendant);
+        kani::cover!(pl > 0 && same && !descendant);
     }
 }
 
@@ -432,7 +470,10 @@ pub(crate) fn is_github_workflow_path(path: &str) -> bool {
 
 /// The path and each of its parent folders: `a`, `a/b`, `a/b/c`.
 pub(crate) fn prefixes(path: &str) -> impl Iterator<Item = &str> {
-    path.match_indices('/')
+    path.as_bytes()
+        .iter()
+        .enumerate()
+        .filter(|(_, byte)| **byte == b'/')
         .map(move |(i, _)| &path[..i])
         .chain(std::iter::once(path))
 }
@@ -662,15 +703,40 @@ fn hidden_paths_for<'a>(acl: &Acl, user: &str, files: &BTreeSet<&'a str>) -> BTr
     hidden
 }
 
+/// Lexicographic bounds for descendants whose next path component starts with `p/`.
+fn descendant_bounds(p: &str) -> (String, String) {
+    let mut lower = String::from(p);
+    lower.push('/');
+    let mut upper = String::from(p);
+    upper.push('0');
+    (lower, upper)
+}
+
 /// True if `p` or one of its parents is in `hidden`, or a path in `hidden` lies beneath `p`.
 fn touches_hidden(hidden: &BTreeSet<&str>, p: &str) -> bool {
-    if hidden.is_empty() {
-        return false;
-    }
-    prefixes(p).any(|q| hidden.contains(q))
-        || hidden
-            .range::<str, _>((std::ops::Bound::Excluded(p), std::ops::Bound::Unbounded))
-            .any(|h| h.starts_with(p) && h.as_bytes().get(p.len()) == Some(&b'/'))
+    !hidden.is_empty()
+        && touches_hidden_in(
+            p,
+            |q| hidden.contains(q),
+            |lower, upper| {
+                hidden
+                    .range::<str, _>((
+                        std::ops::Bound::Included(lower),
+                        std::ops::Bound::Excluded(upper),
+                    ))
+                    .next()
+                    .is_some()
+            },
+        )
+}
+
+fn touches_hidden_in(
+    p: &str,
+    contains: impl Fn(&str) -> bool,
+    any_between: impl Fn(&str, &str) -> bool,
+) -> bool {
+    let (lower, upper) = descendant_bounds(p);
+    prefixes(p).any(contains) || any_between(&lower, &upper)
 }
 
 fn side_branch_policy_path(path: &str) -> bool {
@@ -4451,5 +4517,28 @@ mod tests {
             &visible_base,
         );
         assert!(branch_refusals.is_empty(), "{branch_refusals:?}");
+    }
+
+    #[test]
+    fn touches_hidden_cases_use_bounded_prefix_search() {
+        let cases = [
+            (["sec"].as_slice(), "sec", true),
+            (["sec"].as_slice(), "sec/x", true),
+            (["sec"].as_slice(), "secret/x", false),
+            (["sec/a"].as_slice(), "sec/a", true),
+            (["sec/a"].as_slice(), "sec/a/x", true),
+            (["sec/a"].as_slice(), "sec", true),
+            (["sec/a"].as_slice(), "pub/x", false),
+            ([].as_slice(), "private.txt", false),
+            (["docs-archive", "docs/secret"].as_slice(), "docs", true),
+        ];
+        for (paths, path, expected) in cases {
+            let hidden = paths.iter().copied().collect::<BTreeSet<_>>();
+            assert_eq!(
+                touches_hidden(&hidden, path),
+                expected,
+                "{paths:?} / {path}"
+            );
+        }
     }
 }

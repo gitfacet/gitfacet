@@ -74,3 +74,11 @@ jobs:
 
       - name: Verify bounded Rust harnesses
         run: bash formal/scripts/verify-kani.sh
+
+      - name: Publish Kani logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: formal-kani-logs
+          path: formal/rust/target-kani/results
+          if-no-files-found: warn

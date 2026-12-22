@@ -19,9 +19,16 @@ fn core_oid(oid: gix::ObjectId) -> Result<Oid, EngineError> {
 fn repo(path: &Path) -> Result<gix::Repository, EngineError> {
     gix::open(path).map_err(|_| EngineError::Internal)
 }
+fn split_key(hex: &[u8; 40]) -> (&[u8], &[u8]) {
+    hex.split_at(2)
+}
 fn key_parts(key: Oid) -> ([u8; 2], String) {
-    let h = key.to_hex();
-    ([h.as_bytes()[0], h.as_bytes()[1]], h[2..].to_string())
+    let hex = key.hex_digits();
+    let (fan, leaf) = split_key(&hex);
+    (
+        [fan[0], fan[1]],
+        String::from_utf8(leaf.to_vec()).expect("hex digits are ASCII"),
+    )
 }
 fn valid_fanout(name: &[u8]) -> bool {
     name.len() == 2 && name.iter().all(|b| b.is_ascii_hexdigit())
@@ -261,9 +268,8 @@ pub fn stage_mapping_updates(
     let mut touched = std::collections::BTreeSet::new();
     let mut val_blobs: HashMap<Oid, gix::ObjectId> = HashMap::new();
     for (&key, &val) in &reduced {
-        let h = key.to_hex();
-        let fan = h[..2].to_string();
-        let leaf = h[2..].to_string();
+        let (fan_bytes, leaf) = key_parts(key);
+        let fan = String::from_utf8(fan_bytes.to_vec()).expect("hex digits are ASCII");
         let blob = match val_blobs.entry(val) {
             std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
             std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(
@@ -415,8 +421,26 @@ mod kani_proofs {
         assert_eq!(lower_oid(lower_oid(a, b), c), lower_oid(a, lower_oid(b, c)));
         assert_eq!(lower_oid(a, a), a);
         assert!(ab <= a && ab <= b);
-        let hex = a.to_hex();
-        let (prefix, suffix) = hex.split_at(2);
-        assert_eq!(format!("{prefix}{suffix}"), hex);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(41)]
+    fn kani_fanout_split_preserves_every_digit() {
+        let key = Oid(kani::any());
+        let hex = key.hex_digits();
+        let (fan, leaf) = split_key(&hex);
+        assert_eq!((fan.len(), leaf.len()), (2, 38));
+        let i = kani::any::<usize>() % 40;
+        let digit = |n: u8| if n < 10 { b'0' + n } else { b'a' + n - 10 };
+        let nibble = if i % 2 == 0 {
+            key.0[i / 2] >> 4
+        } else {
+            key.0[i / 2] & 15
+        };
+        let actual = if i < 2 { fan[i] } else { leaf[i - 2] };
+        assert_eq!(actual, digit(nibble));
+        kani::cover!(i < 2);
+        kani::cover!(i >= 2);
+        assert!(valid_fanout(fan) && valid_leaf(leaf));
     }
 }
