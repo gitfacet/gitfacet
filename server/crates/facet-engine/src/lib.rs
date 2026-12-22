@@ -405,6 +405,8 @@ impl FacetEngine {
             let permit = match permit_result {
                 Some(Ok(Ok(permit))) => permit,
                 _ => {
+                    let stats = self.maintenance_stats.snapshot();
+                    tracing::warn!(repo_id = %log_id(key), reason = "permit", active_readers = facets.active_readers(), packs_before = before.packs, packs_after = before.packs, loose_before = before.loose, loose_after = before.loose, duration_ms = started.elapsed().as_millis() as u64, exclusive_ms = 0u64, runs_total = stats.runs_total, deferred_readers_total = stats.deferred_readers_total, deferred_writer_total = stats.deferred_writer_total, failed_total = stats.failed_total, skipped_total = stats.skipped_total, "facet maintenance deferred");
                     if Self::maintenance_sleep_or_cancel(self.config.maintenance_retry_delay, job)
                         .await
                     {
