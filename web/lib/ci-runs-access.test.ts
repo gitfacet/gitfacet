@@ -95,6 +95,15 @@ test("GET ci/runs?sha omits hidden runs, requires workflow_dir and log_scope_fol
   // Hidden run returns opaque 404 with ZERO GitHub calls
   await assert.rejects(() => getCiRun(deps, bob!, rhRun.job_id), CiRunNotFound);
   await assert.rejects(() => getCiRunLogs(deps, bob!, rhRun.job_id), CiRunNotFound);
+  // An external pool's log follows the same rights, and exists once a runner took the job.
+  let poolLogReads = 0;
+  const logs = async () => { poolLogReads += 1; return new TextEncoder().encode("build ok"); };
+  const poolLogs = (run: CiRun, change: Partial<CiRun> = {}) => getCiRunLogs({ ...deps, logs, get: async () =>
+    ({ ...run, runner_provider: "pool", runner_id: "runner", github_run_id: undefined, runner_machine_id: undefined, ...change }) }, bob!, run.job_id);
+  assert.equal(new TextDecoder().decode(await poolLogs(appRun)), "build ok");
+  await assert.rejects(() => poolLogs(rhRun), CiRunNotFound);
+  await assert.rejects(() => poolLogs(appRun, { runner_id: null }), CiRunNotFound);
+  assert.equal(poolLogReads, 1);
   assert.equal(githubLogCalls, 1);
 
   // Post-execution source-folder revocation returns opaque 404 with ZERO GitHub calls

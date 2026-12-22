@@ -17,8 +17,8 @@ export function validSecretName(name: unknown): name is string {
 // Never let a declared secret or a workflow `env` configure the runner's loader, shell, HTTP
 // client or Git transport. Same lists as server/crates/acl/src/workflow.rs.
 const RESERVED_ENV_NAMES = new Set([
-  "CI", "PATH", "HOME", "PWD", "OLDPWD", "SHLVL", "SHELLOPTS", "ENV", "IFS", "CDPATH", "PS4",
-  "LANG", "LANGUAGE", "TMPDIR", "TZ", "LOCPATH", "CALLBACK_TOKEN", "ALL_PROXY", "HTTP_PROXY",
+  "CI", "UID", "EUID", "PPID", "PATH", "HOME", "PWD", "OLDPWD", "SHLVL", "SHELLOPTS", "ENV", "IFS", "CDPATH", "PS4",
+  "LANG", "LANGUAGE", "TMPDIR", "TZ", "LOCPATH", "CALLBACK_TOKEN", "ALL_PROXY", "FTP_PROXY", "HTTP_PROXY",
   "HTTPS_PROXY", "NO_PROXY",
 ]);
 const RESERVED_ENV_PREFIXES = /^(?:FLY_|LD_|DYLD_|BASH|GIT_|CURL_|PYTHON|SSL_|LC_|MALLOC_|GCONV_|OPENSSL_)/;

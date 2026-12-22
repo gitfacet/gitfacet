@@ -42,8 +42,12 @@ const MAX_ENV_VALUE_BYTES: usize = 4096;
 const MAX_IMAGE_BYTES: usize = 512;
 // Same lists as web/lib/ci-secret-policy.ts: names that configure the runner's loader, shell,
 // HTTP client or Git transport. testdata/workflow-v2.json checks both.
-const RESERVED_ENV_NAMES: [&str; 21] = [
+const RESERVED_ENV_NAMES: [&str; 25] = [
     "CI",
+    "UID",
+    "EUID",
+    "PPID",
+    "FTP_PROXY",
     "PATH",
     "HOME",
     "PWD",

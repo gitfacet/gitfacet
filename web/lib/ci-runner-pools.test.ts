@@ -8,7 +8,7 @@ import { authorizeDispatch, refuseDispatch, type CiRun } from "./ci-dispatch.ts"
 import { poolTarget, type RunnerTarget } from "./ci-provider.ts";
 import { runnerPoolSettings, type PoolSettingsDeps } from "./ci-runner-pool-settings.ts";
 import {
-  canonicalRunnerRequest, createPoolSchema, encryptionKeyId, matchesLabels, registerSchema, validCiphertext,
+  canonicalRunnerRequest, createPoolSchema, encryptionKeyId, matchesLabels, registerSchema, validCiphertext, verifyEd25519,
 } from "./ci-runner-pools.ts";
 import { parseCiWorkflow, type CiJob } from "./ci-workflow.ts";
 import { CiRunnerNotConfiguredError } from "./github-ci-config.ts";
@@ -104,6 +104,13 @@ test("labels, pool names, keys and ciphertexts are validated strictly", () => {
   assert.ok(validCiphertext(sealSecret(boxKey(), "value")));
   assert.ok(!validCiphertext("plain text"));
   assert.ok(!validCiphertext(Buffer.alloc(48).toString("base64")));
+});
+
+test("the signature vector published with gfct-runner verifies", () => {
+  const message = (timestamp: string) => canonicalRunnerRequest("POST", "/api/v1/runner/poll", timestamp, "000102030405060708090a0b0c0d0e0f", Buffer.from("{}"));
+  const signature = Buffer.from("n8OHXWibeLXN8mJ7WPIBwGURHOo+RGH6nNDZ+FWaw7YI1cs9U1eM952bncqi9uW19v12OEbMvPPhAcaV60zmCQ==", "base64");
+  assert.ok(verifyEd25519("A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=", message("1766440000"), signature));
+  assert.ok(!verifyEd25519("A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=", message("1766440001"), signature));
 });
 
 test("a runner request is accepted once, inside its window, for its exact method, path and body", async () => {
