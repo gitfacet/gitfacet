@@ -163,6 +163,8 @@ least squares across accepted pushes with timings, including the initial pair. T
 estimates additional policy cost per earlier push, the intercept estimates cost at ordinal zero,
 and R² describes how well a linear trend fits. Inspect the raw series for nonlinear growth
 before attributing a timing difference to K.
+The growth has a known cause: every permission push recomputes each person's view over the whole
+rights history ([issue #332](https://github.com/gitfacet/gitfacet/issues/332)).
 
 `peak_author` identifies the highest recorded author time. For this single-repository run the
 gateway log timestamp minus `total_ms` estimates when publication began. The first `author_ms`
@@ -173,8 +175,8 @@ or locate the exclusive section precisely. An empty list with `timestamp_availab
 means the correlation lacks timing evidence.
 
 `maintenance.jsonl` parses the structured `facet maintenance completed|deferred|failed|skipped`
-contract and remains tolerant of the current fallback and deferred warnings until that contract is
-present in the deployed image. Missing maintenance lines are recorded as zero. Store checks record
+contract and still accepts the fallback and deferred warnings of images built before that contract.
+Missing maintenance lines are recorded as zero. Store checks record
 pack count, loose object count, byte size, and full fsck status for `main.git` and `facets.git` at
 load completion and after a bounded 180-second settle deadline. The settle result records whether
 both stores reached `below-threshold` or the bounded wait ended with `deadline`. The helper never invokes repack,
