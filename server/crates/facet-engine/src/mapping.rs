@@ -394,21 +394,6 @@ mod kani_proofs {
 
     #[kani::proof]
     #[kani::unwind(24)]
-    fn kani_fanout_split_and_reduce_deterministic() {
-        let low = Oid([1; 20]);
-        let high = Oid([2; 20]);
-        let selected = lower_oid(high, low);
-        kani::cover!(selected == low);
-        assert_eq!(selected, low);
-    }
-}
-
-#[cfg(kani)]
-mod kani_proofs {
-    use super::*;
-
-    #[kani::proof]
-    #[kani::unwind(24)]
     fn kani_fanout_and_lower_oid_algebraic() {
         let a_bytes = kani::any::<[u8; 4]>();
         let b_bytes = kani::any::<[u8; 4]>();

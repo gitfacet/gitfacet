@@ -207,59 +207,6 @@ mod kani_proofs {
     #[kani::unwind(4)]
     fn kani_apply_inherit_false_severs_previous_role() {
         let acl = Acl::default();
-        let scope = Scope {
-            inherit: false,
-            push_mode: None,
-            history_on_grant: None,
-            grants: std::collections::BTreeMap::new(),
-        };
-        let a = kani::any::<u8>();
-        let b = kani::any::<u8>();
-        let acc_a = (a % 4).checked_sub(1).map(role);
-        let acc_b = (b % 4).checked_sub(1).map(role);
-        kani::cover!(acc_a != acc_b);
-        assert_eq!(acl.apply(&scope, "u", acc_a), acl.apply(&scope, "u", acc_b));
-    }
-
-    #[kani::proof]
-    #[kani::unwind(8)]
-    fn kani_service_never_in_scope_admins_or_dir_file_role() {
-        let r = role(kani::any());
-        kani::cover!(r == Role::Admin);
-        assert_ne!(
-            Acl::cap_role(IdentityKind::Service, Some(r)),
-            Some(Role::Admin)
-        );
-    }
-}
-
-#[cfg(kani)]
-mod kani_proofs {
-    use super::*;
-
-    fn role(value: u8) -> Role {
-        match value % 3 {
-            0 => Role::Read,
-            1 => Role::Write,
-            _ => Role::Admin,
-        }
-    }
-
-    #[kani::proof]
-    #[kani::unwind(4)]
-    fn kani_cap_never_allows_service_admin() {
-        let r = role(kani::any());
-        kani::cover!(r == Role::Admin);
-        assert_ne!(
-            Acl::cap_role(IdentityKind::Service, Some(r)),
-            Some(Role::Admin)
-        );
-    }
-
-    #[kani::proof]
-    #[kani::unwind(4)]
-    fn kani_apply_inherit_false_severs_previous_role() {
-        let acl = Acl::default();
         let has_grant = kani::any::<bool>();
         let grant = role(kani::any());
         let mut grants = std::collections::BTreeMap::new();

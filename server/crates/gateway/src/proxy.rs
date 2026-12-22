@@ -146,7 +146,10 @@ const UPLOAD_BODY_WAIT: Duration = Duration::from_secs(30);
 const MAX_URI_LEN: usize = 8 * 1024;
 const HEALTH_TTL: Duration = Duration::from_secs(30);
 const ENVELOPE_ALERT_TTL: Duration = Duration::from_secs(60 * 60);
-const INTERNAL_NONCE_CAPACITY: usize = 2048;
+// At 60 authenticated internal requests/sec and a 120-second replay window, 7,200 entries
+// cover the realistic peak. 8,192 entries add burst headroom and stay below roughly 2 MiB
+// including String and hash-table overhead. Saturation remains fail-closed.
+const INTERNAL_NONCE_CAPACITY: usize = 8192;
 const INTERNAL_NONCE_TTL: Duration = Duration::from_secs(120);
 const MAX_STAGING_BYTES: u64 = 50 << 20;
 const UPLOAD_STAGE_TOO_LARGE: &str =
@@ -703,7 +706,7 @@ where
             last_head: Mutex::new(Bounded::new(HEADS_KEPT)),
             last_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
             visible_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
-            internal_replays: Mutex::new(Bounded::new(2048)),
+            internal_replays: Mutex::new(Bounded::new(INTERNAL_NONCE_CAPACITY)),
             ci_tokens: Mutex::new(BTreeMap::new()),
             readiness: Readiness::default(),
         }

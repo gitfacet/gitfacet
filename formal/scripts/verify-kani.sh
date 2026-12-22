@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 SERVER="$ROOT/server"
-TARGET="$ROOT/formal/rust/target-kani"
+TARGET="${CARGO_TARGET_DIR:-$ROOT/formal/rust/target-kani}"
 export CARGO_TARGET_DIR="$TARGET"
 if [[ "${1:-}" == "--clean" ]]; then
   rm -rf "$TARGET"
@@ -11,14 +11,84 @@ elif [[ $# -ne 0 ]]; then
   echo "usage: $0 [--clean]" >&2
   exit 2
 fi
-mkdir -p "$TARGET"
+mkdir -p "$TARGET" "$ROOT/.kani-results"
+RESULTS="$ROOT/.kani-results"
 
-run_package() {
-  local package=$1
-  echo "== cargo kani -p $package =="
-  cargo kani --manifest-path "$SERVER/Cargo.toml" -p "$package" --jobs 4 --output-format terse
+# Frozen proof inventory. Any source proof added or removed must update this table deliberately.
+declare -A PACKAGE=(
+  [kani_compile_check_rejects_unsafe_chars_and_dot_segments]=acl
+  [kani_fresh_child_visibility_is_sound_for_exact_exclusions]=acl
+  [kani_period_start_revocation_and_invalid_head_fail_closed]=acl
+  [kani_cell_of_returns_deepest_present_ancestor_or_none]=acl
+  [kani_side_branch_rejects_policy_paths]=acl
+  [kani_touches_hidden_protects_hidden_paths]=acl
+  [kani_cap_never_allows_service_admin]=acl
+  [kani_apply_inherit_false_severs_previous_role]=acl
+  [kani_service_never_admin_in_scope_or_path]=acl
+  [kani_replay_check_path_validation_rejects_escape]=gitacl-core
+  [kani_cache_key_injective_across_tenants_and_repos]=gitacl-core
+  [kani_bloom_indices_in_bounds_and_conservative_on_malformed]=gitfacet-engine
+  [kani_freshness_never_serves_when_fenced_or_mismatched]=gitfacet-engine
+  [kani_fanout_and_lower_oid_algebraic]=gitfacet-engine
+)
+# Heavy harnesses are serialized on ubuntu-latest (4 vCPU, 16 GiB RAM). The order is descending
+# measured memory from the last run, with conservative defaults for a cold runner.
+declare -A HEAVY=(
+  [kani_freshness_never_serves_when_fenced_or_mismatched]=1
+  [kani_bloom_indices_in_bounds_and_conservative_on_malformed]=1
+  [kani_replay_check_path_validation_rejects_escape]=1
+  [kani_fresh_child_visibility_is_sound_for_exact_exclusions]=1
+  [kani_fanout_and_lower_oid_algebraic]=1
+)
+
+mapfile -t discovered < <(grep -RhoE 'fn kani_[A-Za-z0-9_]+' "$SERVER/crates" --include='*.rs' | awk '{print $2}' | sort -u)
+mapfile -t expected < <(printf '%s\n' "${!PACKAGE[@]}" | sort -u)
+if [[ "${#discovered[@]}" -ne "${#expected[@]}" ]] || ! diff -u <(printf '%s\n' "${discovered[@]}") <(printf '%s\n' "${expected[@]}"); then
+  echo "Kani harness inventory differs from the frozen list" >&2
+  exit 1
+fi
+
+run_one() {
+  local harness=$1 package=${PACKAGE[$1]} log="$RESULTS/$1.log" time_file="$RESULTS/$1.time" start end rc=0
+  start=$(date +%s%N)
+  set +e
+  /usr/bin/time -v -o "$time_file" \
+    cargo kani --locked --manifest-path "$SERVER/Cargo.toml" -p "$package" \
+      --harness "$harness" --jobs 4 --output-format terse >"$log" 2>&1
+  rc=$?
+  set -e
+  end=$(date +%s%N)
+  local elapsed=$(( (end-start)/1000000 )) rss
+  rss=$(awk -F: '/Maximum resident set size/ {gsub(/^[ \t]+/,"",$2); print $2; exit}' "$time_file")
+  if grep -Eiq 'cover[^\n]*(not[[:space:]]+satisfied|unreachable|uncovered|failed)' "$log"; then rc=1; fi
+  if ! grep -Eiq 'VERIFICATION SUCCESSFUL|verification successful|proof harness.*succeeded' "$log"; then rc=1; fi
+  printf '%s\t%s\t%s\t%s\n' "$harness" "$rc" "$elapsed" "${rss:-unknown}" >"$RESULTS/$1.result"
+  return "$rc"
 }
 
-run_package acl
-run_package gitacl-core
-run_package gitfacet-engine
+run_group() {
+  local harnesses=("$@") pids=() h rc=0
+  for h in "${harnesses[@]}"; do
+    run_one "$h" & pids+=("$!")
+  done
+  for p in "${pids[@]}"; do wait "$p" || rc=1; done
+  return "$rc"
+}
+
+light=()
+heavy=()
+for h in "${expected[@]}"; do
+  if [[ ${HEAVY[$h]:-0} == 1 ]]; then heavy+=("$h"); else light+=("$h"); fi
+done
+# Light proofs overlap to keep the critical path short. Heavy proofs never overlap each other.
+run_group "${light[@]}" || failed=1
+failed=${failed:-0}
+for h in "${heavy[@]}"; do run_one "$h" || failed=1; done
+
+printf '\nKani harness results\n'
+printf 'harness\tresult\ttime_ms\tpeak_rss_kb\n'
+for h in "${expected[@]}"; do cat "$RESULTS/$h.result"; done
+if (( failed != 0 )); then
+  echo "Kani verification failed" >&2
+  exit 1
+fi
