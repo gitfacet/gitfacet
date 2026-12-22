@@ -40,6 +40,48 @@ use tokio::process::{Child, ChildStdout};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
+enum CiFetch {
+    Advertised(String),
+    Shallow(String),
+    Consumed,
+}
+
+impl CiFetch {
+    // Stateless protocol v0 can ask for shallow boundaries before sending
+    // "done". Only the boundary probe may precede the single pack request.
+    fn advance(&mut self, tip: &str, body: &[u8]) -> bool {
+        use pktline::Pkt::{Data, Flush};
+        let (Self::Advertised(expected) | Self::Shallow(expected)) = self else {
+            return false;
+        };
+        if expected != tip {
+            return false;
+        }
+        let Ok(packets) = pktline::parse(body) else {
+            return false;
+        };
+        match packets.as_slice() {
+            [Data(want), Data(b"deepen 1" | b"deepen 1\n"), Flush]
+                if want.starts_with(b"want ") && matches!(self, Self::Advertised(_)) =>
+            {
+                *self = Self::Shallow(tip.to_owned());
+            }
+            [Data(want), Data(b"deepen 1" | b"deepen 1\n"), Flush, Data(b"done\n" | b"done")]
+                if want.starts_with(b"want ") =>
+            {
+                *self = Self::Consumed
+            }
+            [Data(want), Flush, Data(b"done\n" | b"done")]
+                if want.starts_with(b"want ") && matches!(self, Self::Advertised(_)) =>
+            {
+                *self = Self::Consumed
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -231,7 +273,7 @@ pub struct App<T, I, P, F> {
     /// Recently accepted purge nonces, bounded to the authentication window.
     internal_replays: Mutex<Bounded<String, Instant>>,
     /// Single-use CI clone handshakes keyed by scoped token JTI.
-    ci_tokens: Mutex<Bounded<String, (u8, Instant)>>,
+    ci_tokens: Mutex<BTreeMap<String, (CiFetch, Instant)>>,
     /// `/ready` state: last background refresh (`readiness` module).
     readiness: Readiness,
 }
@@ -636,7 +678,7 @@ where
             last_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
             visible_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
             internal_replays: Mutex::new(Bounded::new(2048)),
-            ci_tokens: Mutex::new(Bounded::new(2048)),
+            ci_tokens: Mutex::new(BTreeMap::new()),
             readiness: Readiness::default(),
         }
     }
@@ -1055,7 +1097,7 @@ where
             self.gw.cfg.upstream_url.clone(),
         );
 
-        // CI clone tokens are read-only, repository-bound and consumed after one clone pair.
+        // Check scope before doing any projection. Commit each transition under the lock below.
         if let Some(scope) = &identity.ci_scope {
             if !scope.single_use
                 || !scope.workspace_id.eq_ignore_ascii_case(&session.tenant.id)
@@ -1066,27 +1108,11 @@ where
             if !matches!(route, Route::Advertise | Route::Upload) {
                 return text(StatusCode::FORBIDDEN, "git-acl: ci token is read-only");
             }
-            let mut states = self.ci_tokens.lock().unwrap();
-            let now = Instant::now();
-            if let Some((_, seen)) = states.get(&scope.jti) {
-                if now.duration_since(seen) > Duration::from_secs(900) {
-                    states.remove(&scope.jti);
-                }
-            }
-            match route {
-                Route::Advertise => {
-                    if states.get(&scope.jti).is_some() {
-                        return text(StatusCode::FORBIDDEN, "git-acl: ci token already used");
-                    }
-                    states.insert(scope.jti.clone(), (1, now));
-                }
-                Route::Upload => {
-                    if states.get(&scope.jti).map(|s| s.0) != Some(1) {
-                        return text(StatusCode::FORBIDDEN, "git-acl: ci token already used");
-                    }
-                    states.insert(scope.jti.clone(), (2, now));
-                }
-                _ => {}
+            let states = self.ci_tokens.lock().unwrap();
+            match (route, states.get(&scope.jti)) {
+                (Route::Advertise, None)
+                | (Route::Upload, Some((CiFetch::Advertised(_) | CiFetch::Shallow(_), _))) => {}
+                _ => return text(StatusCode::FORBIDDEN, "git-acl: ci token already used"),
             }
         }
 
@@ -2044,6 +2070,21 @@ where
                 &view.person,
             );
         }
+        if let Some(scope) = &identity.ci_scope {
+            let mut states = self.ci_tokens.lock().unwrap();
+            // Never evict a live replay marker to admit a different job.
+            states.retain(|_, (_, seen)| seen.elapsed() <= Duration::from_secs(900));
+            if states.contains_key(&scope.jti) {
+                return text(StatusCode::FORBIDDEN, "git-acl: ci token already used");
+            }
+            if states.len() >= 2048 {
+                return unavailable();
+            }
+            states.insert(
+                scope.jti.clone(),
+                (CiFetch::Advertised(views[0].tip.clone()), Instant::now()),
+            );
+        }
         let body = pktline::build_upload_advertisement(s.tenant.default_branch(), &caps, &refs);
         no_store(
             Response::builder()
@@ -2650,6 +2691,13 @@ where
                     StatusCode::FORBIDDEN,
                     "git-acl: ci token requested an unadvertised object",
                 );
+            }
+            let mut states = self.ci_tokens.lock().unwrap();
+            if !states
+                .get_mut(&scope.jti)
+                .is_some_and(|(state, _)| state.advance(&pinned.tip, &plain))
+            {
+                return text(StatusCode::FORBIDDEN, "git-acl: invalid ci fetch round");
             }
             vec![pinned]
         } else {

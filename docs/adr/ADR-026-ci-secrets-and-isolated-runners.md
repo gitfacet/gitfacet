@@ -39,7 +39,7 @@ provide the policy, write boundary and GitHub API integration on which a narrowe
    `.gitfacet/ci.yaml` are ordinary content until merged to `main` under ADR-024.
 
 3. **Each secret folder has an opaque empty runner repository.** GitFacet provisions a private
-   repository in the dedicated `gitfacet-runners` organization through the `gitfacet-ci` GitHub
+   repository in the customer’s dedicated GitHub organization through the `gitfacet-ci` GitHub
    App. Hash inputs are domain-separated by runner type:
    - Secret folder `(workspace_id, repo_id, canonical_secret_dir)`:
      `ci-<hex(sha256("secret\\0" + workspace_id + "\\0" + repo_id + "\\0" + canonical_secret_dir))[0..24]>`
@@ -49,8 +49,14 @@ provide the policy, write boundary and GitHub API integration on which a narrowe
    Both forms match `^ci-[0-9a-f]{24}$` and cannot collide with any legal folder name. Runner
    repositories contain no tenant, repository or folder names, no source code and only a pinned
    `.github/workflows/gitfacet-run.yml` bootstrapper. This works on GitHub Free and gives every
-   folder its own `actions/cache` namespace. A customer may select a BYO runner organization in
-   workspace settings.
+   folder its own `actions/cache` namespace. Workspace admins configure the organization and
+   installation ID in Workspace Settings. Manual binding requires a matching active GitHub
+   organization already connected to the workspace. A dedicated organization uses a signed
+   OAuth callback and proof of GitHub organization administration. Both paths verify the
+   active CI App installation and stable account ID and enforce one workspace per installation.
+   Only single-tenant operators may explicitly configure a fallback pair. Customer ownership
+   keeps Actions billing and policy under the customer’s control and avoids pooling hosted minutes
+   across third parties. See the [setup and live tests](../ci-byo-runners.md).
 
 4. **Deposits and secret management are client-side sealed boxes gated on human `admin`.** Web and
    CLI clients fetch `{key_id, public_key}`, list secret status (`gfct secret list`), deposit
@@ -110,8 +116,11 @@ provide the policy, write boundary and GitHub API integration on which a narrowe
    dispatch rights requirement** (aborting and closing the run on any drift or revocation). On
    success, GitFacet records `jwt.run_id` on the run row (with uniqueness per runner repository) and
    returns a single-use 15-minute scoped Git token acting as `as`, the exact `head_sha`, commands
-   pinned from `main` and the `secrets.ci` allowlist. The bootstrapper unsets every other secret,
-   runs the commands and reports the conclusion with a job-scoped callback token.
+   pinned from `main` and the `secrets.ci` allowlist. A single filtered checkout may negotiate
+   depth before requesting the pack. The versioned bootstrapper binds only sorted declarations
+   in the claim step, intersects them with fresh policy, masks individual lines and runs commands
+   with `bash -euo pipefail`. A scoped callback token reports completion. Reprovisioning checks
+   the sole workflow blob and uses its SHA for updates. Foreign files stop dispatch.
 
 8. **Run listings and logs are caller-scoped and execution metadata is non-secret.** Postgres stores
    only non-secret CI execution records (`ci_runs` plus authenticated branch-push provenance
@@ -122,7 +131,9 @@ provide the policy, write boundary and GitHub API integration on which a narrowe
    stores no secret name or value. Both `GET /api/.../ci/runs?sha=...` and on-demand GitHub log fetches perform a live `main`
    check requiring `read+` on every recorded source folder (and on the workflow's containing folder).
    Unauthorized runs are omitted from list responses and answered with an opaque 404 on single-run
-   and log endpoints. `GET /api/.../ci/runs?sha=...` is the clean read API for Foundation 3.
+   and log endpoints. PR checks use the revision matching the run head. Evidence includes every
+   original image, workflow and readable folder at each main frontier. Checks exceeding manifest
+   limits are omitted. `GET /api/.../ci/runs?sha=...` is the clean read API for Foundation 3.
 
 ## Consequences
 
@@ -133,7 +144,7 @@ provide the policy, write boundary and GitHub API integration on which a narrowe
   folder intentionally disconnects its old repository and requires an administrator to redeposit or
   migrate the value.
 - GitHub Free is sufficient, and cache state is isolated per folder. Runner repositories and
-  bootstrapper commits reveal no customer naming metadata.
+  bootstrapper commits expose declared secret names to the customer’s runner administrators.
 - A declaration removal blocks exposure immediately, while bounded cleanup preserves a short,
   explicit accidental-revert window.
 - The service must maintain runner provisioning, GitHub secret reconciliation, OIDC verification,

@@ -9,7 +9,7 @@ workflow configuration, isolated execution and caller-scoped CI run records for 
 
 ### Requirement: Opaque per-folder runner repositories
 
-Each secret folder SHALL get an empty private repository in `gitfacet-runners` through `gitfacet-ci`. Runner names MUST domain-separate SHA-256 inputs (`"secret\0" + ws + "\0" + repo + "\0" + folder` vs `"nosecret\0" + ws + "\0" + repo`) so no folder path collides with the no-secret runner, matching `^ci-[0-9a-f]{24}$`. Only the pinned bootstrapper is committed; names, source code and caches stay isolated on GitHub Free.
+Each secret folder SHALL get an empty private repository in the customer-owned organization through `gitfacet-ci`. Runner names MUST domain-separate SHA-256 inputs (`"secret\0" + ws + "\0" + repo + "\0" + folder` vs `"nosecret\0" + ws + "\0" + repo`) so no folder path collides with the no-secret runner, matching `^ci-[0-9a-f]{24}$`. Only the pinned bootstrapper is committed; names, source code and caches stay isolated on GitHub Free.
 
 #### Scenario: deterministic folder isolation
 
@@ -227,3 +227,56 @@ Postgres SHALL store only non-secret CI metadata in `ci_runs` (including `workfl
 - **WHEN** an authorized caller queries visible runs by SHA
 - **THEN** the response contains execution metadata only and no secret names, values, dispatch tokens
   or hidden source paths
+
+### Requirement: Customer-owned Actions installation
+
+Workspace Settings SHALL restrict runner access to organization admins, enforce same-origin
+writes and verify the active CI App installation ID and organization login on GitHub.
+The workspace pair MUST take precedence over a complete, explicit single-tenant fallback.
+
+#### Scenario: manual connection requires prior ownership
+
+- **WHEN** a workspace admin enters an organization without an active GitHub organization installation in that workspace
+- **THEN** the request is refused before querying GitHub for the installation ID
+
+#### Scenario: dedicated runner organization
+
+- **WHEN** an admin connects a dedicated organization through the CI App
+- **THEN** GitFacet verifies signed state, session and cookie, user access to the exact installation,
+  active GitHub organization administration and the live CI App account before saving
+
+#### Scenario: installation already in use
+
+- **WHEN** another workspace already owns that installation
+- **THEN** both connection paths refuse the assignment and preserve the original owner
+
+#### Scenario: unconfigured workspace
+
+- **WHEN** neither a workspace pair nor an explicit fallback exists
+- **THEN** provisioning fails with instructions to configure Workspace Settings
+
+### Requirement: Versioned runner execution and scoped PR checks
+
+Provisioning SHALL bind only sorted declared names to the trusted claim step and MUST verify
+the sole workflow blob before updating by SHA. The fresh allowlist MUST narrow these bindings.
+
+#### Scenario: bootstrapper upgrade
+
+- **WHEN** the version or declarations change
+- **THEN** the workflow updates once, repeated provisioning is idempotent and foreign files block dispatch
+
+#### Scenario: multiline secret and failing job
+
+- **WHEN** the job receives a multiline secret and an early command fails
+- **THEN** each nonempty line is masked, bytes are preserved and later commands do not execute
+
+#### Scenario: shallow checkout
+
+- **WHEN** Git requests a shallow boundary before the pack
+- **THEN** the gateway serves the pinned service facet and rejects a second checkout or write
+
+#### Scenario: late PR completion
+
+- **WHEN** a result arrives after the PR head changed
+- **THEN** only the matching revision receives the check and viewers must authorize all original,
+  workflow and service scope images within the manifest limits

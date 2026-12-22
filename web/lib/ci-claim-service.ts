@@ -27,9 +27,10 @@ export async function claimCiJob(deps: CiClaimDeps, input: { job_id: string; oid
   let job;
   try { job = parseCiWorkflow(main.workflowPath, main.workflowText, run.workflow_dir).jobs[run.job_name]; } catch { job = undefined; }
   const expectedRepo = run.secrets_from ? deriveSecretRunnerRepo(run.workspace_id, run.repo_id, run.secrets_from) : deriveNoSecretRunnerRepo(run.workspace_id, run.repo_id);
+  const recordedScope = new Set(run.log_scope_folders);
   const invalid = !job || job.as !== run.agent_identity || (job.secrets_from ?? undefined) !== (run.secrets_from ?? undefined) || workflowDigest(job) !== run.workflow_digest || run.runner_repo !== expectedRepo ||
     (job.secrets_from && resolve(main.model, job.as, job.secrets_from, "dir").role === "none") ||
-    foldersReadableBy(main.model, job?.as ?? "").some((folder) => [run.trigger_identity, ...(run.branch_pushers ?? [])].some((identity) => resolve(main.model, identity, folder, "dir").role === "none"));
+    foldersReadableBy(main.model, job?.as ?? "").some((folder) => !recordedScope.has(folder) || [run.trigger_identity, ...(run.branch_pushers ?? [])].some((identity) => resolve(main.model, identity, folder, "dir").role === "none"));
   if (invalid) { await deps.closeRefused(run); throw new CiClaimRefused(); }
   const callback_token = randomBytes(32).toString("base64url"); const jti = randomBytes(16).toString("hex");
   const { token } = await deps.mintJwt(main.machineId, 900, { ci_job_id: run.job_id, ci_head_sha: run.head_sha, ci_workspace_id: run.workspace_id, ci_repo: main.upstreamRepo, jti, ci_single_use: true });

@@ -15,7 +15,7 @@ provide the per-folder cache isolation required by Foundation 4.
   `secrets.local` in V1, enforce quotas and reserved prefixes, and require a closed folder with a
   human administrator and no `@all` grant.
 - Derive one opaque empty private GitHub runner repository per secret folder, plus a per-repository
-  no-secret runner. Keep only a pinned bootstrapper in each repository and use client-side NaCl
+  no-secret runner in a verified customer-owned GitHub organization. Keep only a pinned bootstrapper in each repository and use client-side NaCl
   sealed-box deposits so plaintext never reaches GitFacet or Postgres.
 - Add strict root or folder `.gitfacet/ci.yaml` workflow declarations. Read them only from `main`,
   require human-admin ownership and apply an additional secret-folder admin check for
@@ -43,7 +43,7 @@ provide the per-folder cache isolation required by Foundation 4.
 ## Out of scope
 
 - Plaintext local secrets, a vault integration, or `gfct env run`.
-- Arbitrary GitHub Actions workflows, customer source code in runner repositories, or mutable
+- Arbitrary GitHub Actions workflows, customer source code in runner repositories, or user-defined
   runner bootstrapper content.
 - Pull-request review, merge buttons and filtered pull-request storage from Foundation 3.
 - GitHub-hosted runner billing beyond recording and enforcing workspace CI-minute usage.

@@ -48,7 +48,7 @@ export function ciRunnerClient(): Backend {
 }
 
 export function createCiRunnerClient(input: { apiUrl?: string; fetch?: typeof fetch; tokens: StorageTokenProvider; queue?: InstallationMutationQueue; maxRetries?: number }) {
-  return createBaseCiRunnerClient({ ...input, appUrl, gatewayUrl });
+  return createBaseCiRunnerClient({ ...input, appUrl, gatewayUrl, audience: ciRunnerConfig().audience });
 }
 
 export function createMockCiRunnerBackend() {
@@ -80,12 +80,12 @@ export function createMockCiRunnerBackend() {
       return repo;
     },
     async getRepo(target: CiRunnerTarget) { return get(target); },
-    async provisionRunner(target: CiRunnerTarget, noSecret = false) {
+    async provisionRunner(target: CiRunnerTarget, noSecret = false, declaredSecrets: readonly string[] = []) {
       const repo = await this.createPrivateRepo(target);
       const stored = get(target);
-      const workflow = ciBootstrapperWorkflow({ noSecret });
-      if (stored.files.size === 0) stored.files.set(".github/workflows/gitfacet-run.yml", workflow);
-      if (stored.files.size !== 1 || !stored.files.has(".github/workflows/gitfacet-run.yml") || stored.files.get(".github/workflows/gitfacet-run.yml") !== workflow) throw new Error("CI runner workflow tree verification failed");
+      const workflow = ciBootstrapperWorkflow({ noSecret, declaredSecrets, audience: ciRunnerConfig().audience });
+      if (stored.files.size && (stored.files.size !== 1 || !stored.files.has(".github/workflows/gitfacet-run.yml"))) throw new Error("CI runner workflow tree verification failed");
+      stored.files.set(".github/workflows/gitfacet-run.yml", workflow);
       stored.variables.set("GITFACET_CI_URL", appUrl());
       stored.variables.set("GITFACET_GATEWAY_URL", gatewayUrl());
       return repo;
@@ -105,3 +105,12 @@ export function createMockCiRunnerBackend() {
 }
 
 function mockToken(token: string) { const expiry = new Date(Date.now() + 3_600_000).toISOString(); return { token: `mock-${token}`, expires_at: expiry, expiresAt: expiry }; }
+
+export async function readCiInstallation(orgId: string) {
+  const { rows: [row] } = await query<{ org: string | null; installation_id: string | null }>(
+    "SELECT ci_runner_org AS org, ci_runner_installation_id AS installation_id FROM workspaces WHERE org_id=$1",
+    [orgId],
+  );
+  if (!row) return undefined;
+  return row.org && row.installation_id ? { org: row.org, installationId: Number(row.installation_id) } : null;
+}

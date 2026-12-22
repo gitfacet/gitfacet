@@ -1,5 +1,5 @@
 import { checkOrigin } from "@/lib/org";
-import { contextForSecret, declaredSecrets, declarationCommit, ciRunnerClient, visibleSecretFolders } from "@/lib/server/ci-secrets";
+import { runnerErrorResponse, contextForSecret, declaredSecrets, declarationCommit, ciRunnerClient, visibleSecretFolders } from "@/lib/server/ci-secrets";
 import { recordCiRunnerRepo } from "@/lib/server/ci-runners";
 import { reconcileRepositoryCiSecrets } from "@/lib/server/ci-reconcile";
 import { handleSecretsDelete, handleSecretsGet, handleSecretsPut, type SecretContext, type SecretServiceDeps } from "@/lib/ci-secrets-service";
@@ -18,7 +18,7 @@ async function dependencies(request: Request, workspace: string, repoId: string)
     authorize,
     folders: () => visibleSecretFolders(repoId),
     runner: {
-      provision: async (context) => { const c = context as any; await client().provisionRunner(c.target); await recordCiRunnerRepo(c.repo.id, c.target); },
+      provision: async (context) => { const c = context as any; await client().provisionRunner(c.target, false, context.names); await recordCiRunnerRepo(c.repo.id, c.target); },
       publicKey: async (context) => client().publicKey((context as any).target),
       list: async (context) => client().listSecrets((context as any).target),
       put: async (context, name, encrypted, keyId) => client().putSecret((context as any).target, name, encrypted, keyId),
@@ -32,13 +32,13 @@ async function dependencies(request: Request, workspace: string, repoId: string)
 
 export async function GET(req: Request, ctx: Ctx) {
   const { workspace, repoId } = await ctx.params;
-  return handleSecretsGet(req, await dependencies(req, workspace, repoId));
+  return handleSecretsGet(req, await dependencies(req, workspace, repoId)).catch(runnerErrorResponse);
 }
 export async function PUT(req: Request, ctx: Ctx) {
   const { workspace, repoId } = await ctx.params;
-  return handleSecretsPut(req, await dependencies(req, workspace, repoId));
+  return handleSecretsPut(req, await dependencies(req, workspace, repoId)).catch(runnerErrorResponse);
 }
 export async function DELETE(req: Request, ctx: Ctx) {
   const { workspace, repoId } = await ctx.params;
-  return handleSecretsDelete(req, await dependencies(req, workspace, repoId));
+  return handleSecretsDelete(req, await dependencies(req, workspace, repoId)).catch(runnerErrorResponse);
 }
