@@ -49,6 +49,7 @@ pub struct Gateway {
     pub pause: AtomicBool,
     stop: AtomicBool,
     pub fetches: AtomicUsize,
+    pub redirects: AtomicUsize,
     pub fetch_status: AtomicUsize,
 }
 
@@ -150,6 +151,11 @@ impl Gateway {
         }
         assert!(!target.contains("receive-pack"), "sync attempted a push");
         if method == "GET" {
+            if path == "/redirect.git/info/refs" {
+                self.redirects.fetch_add(1, SeqCst);
+                write!(stream, "HTTP/1.1 302 Found\r\nLocation: {origin}/upstream.git/info/refs?{query}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+                return;
+            }
             if !headers.contains_key("authorization") {
                 stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"gitfacet\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                 return;

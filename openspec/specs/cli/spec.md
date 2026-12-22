@@ -73,6 +73,20 @@ Unless `--skip-git-config`, the CLI SHALL also atomically write an owner-only (`
 - **WHEN** she checks `git config --get pull.rebase` and `git config --get rebase.autoStash` in a repository whose remote is `https://git.acme.test/acme/company-brain.git`, and in another repository whose remote is `https://github.com/acme/company-brain.git`
 - **THEN** both settings evaluate to `true` in the `git.acme.test` repository and remain unset in the `github.com` repository
 
+### Requirement: Git defaults for clone and sync
+`gfct clone` and `gfct sync` SHALL apply command-scoped `core.hooksPath=/dev/null`, `core.fsmonitor=false`, `protocol.file.allow=never`, `protocol.ext.allow=never` and `http.followRedirects=false` by default, preserving credential helpers. For an explicit local path or `file://` source, clone SHALL use `protocol.file.allow=user`. Setup SHALL read the actual hooks path before installing the pre-rebase guard.
+
+Clone SHALL disable external filter drivers visible in Git configuration before cloning and retain built-in attribute handling, including line endings. LFS pointers may remain in the checkout. Clone does not request external diffs or change `diff.external`. Filters enabled only by the new checkout or used by subsequent syncs remain outside this protection.
+
+#### Scenario: a recursive clone requests a local submodule
+- **WHEN** a recursive clone from HTTP or an explicit local source requests a `file://` submodule
+- **THEN** Git refuses the submodule transport
+
+#### Scenario: the operator explicitly allows an initial redirect
+- **WHEN** the operator runs `gfct clone <url> -- -c http.followRedirects=initial`
+- **THEN** the leading `-c` setting takes precedence during clone and Git saves it in the new repository
+- **AND** subsequent `gfct sync` commands still refuse redirects
+
 ### Requirement: Credential helper
 `gfct auth git-credential get` SHALL return the identity token only if the protocol, host and port requested by `git` are exactly those of a stored gateway. If the token expires in less than 2 minutes, the CLI SHALL renew it with the refresh token; without a valid refresh token, it MUST return nothing and invite the user to run `gfct auth login` again. `erase` SHALL erase the identity token only if it is the one `git` reports as refused; `git` only calls it after a 401, never after a 503 (`identite` capability).
 

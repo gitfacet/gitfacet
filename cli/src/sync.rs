@@ -109,7 +109,7 @@ pub fn run(args: SyncArgs) -> Result<std::process::ExitCode> {
 }
 
 fn command(root: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::gitcmd::command();
     cmd.arg("-C")
         .arg(root)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -120,7 +120,6 @@ fn command(root: &Path) -> Command {
         .stdin(Stdio::null())
         .stderr(Stdio::null());
     for setting in [
-        "core.hooksPath=/dev/null",
         "maintenance.auto=false",
         "gc.auto=0",
         "rebase.autoStash=false",
@@ -129,7 +128,6 @@ fn command(root: &Path) -> Command {
         "rerere.enabled=false",
         "merge.renames=false",
         "commit.gpgSign=false",
-        "http.followRedirects=false",
         "http.lowSpeedLimit=1",
         "http.lowSpeedTime=30",
     ] {
@@ -1306,7 +1304,9 @@ fn sync_branch(
 fn fetch_tracked(root: &Path, host: &Binding, merge_ref: &str, track: &str) -> SyncResult<()> {
     // Disable opportunistic updates through remote.origin.fetch. Inspect only
     // Git's own C-locale diagnostics from this fetch, never a later snapshot.
-    let fetch = command(root)
+    let mut cmd = command(root);
+    crate::gitcmd::remote_options(&mut cmd, root)?;
+    let fetch = cmd
         .env("LC_ALL", "C")
         .args([
             "fetch",
@@ -1723,6 +1723,25 @@ pub(crate) fn secret_endpoint(root: &Path) -> Result<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::fetch_stderr_indicates_access_unavailable;
+
+    #[test]
+    fn sync_never_uses_file_or_ext_even_with_permissive_config() {
+        let root = std::env::current_dir().unwrap();
+        for (protocol, url) in [("file", "file:///nonexistent"), ("ext", "ext::false")] {
+            let out = super::command(&root)
+                .env("LC_ALL", "C")
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", format!("protocol.{protocol}.allow"))
+                .env("GIT_CONFIG_VALUE_0", "always")
+                .args(["ls-remote", url])
+                .stderr(std::process::Stdio::piped())
+                .output()
+                .unwrap();
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr)
+                .contains(&format!("transport '{protocol}' not allowed")));
+        }
+    }
 
     #[test]
     fn fetch_stderr_classifies_missing_ref_and_auth_failures_as_access_unavailable() {
