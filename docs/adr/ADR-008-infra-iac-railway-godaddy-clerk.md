@@ -48,3 +48,6 @@ Detailed plan: [`infra-iac-cicd-blueprint.md`](../design/infra-iac-cicd-blueprin
 - [`infra/README.md`](../../infra/README.md), [`infra/envs/oss-demo/main.tf`](../../infra/envs/oss-demo/main.tf)
 - Workflows: [`cd-dist.yml`](../../.github/workflows/cd-dist.yml), [`cd-e2e-live.yml`](../../.github/workflows/cd-e2e-live.yml), [`cd-demo.yml`](../../.github/workflows/cd-demo.yml), [`cd-saas.yml`](../../.github/workflows/cd-saas.yml), [`infra-ci.yml`](../../.github/workflows/infra-ci.yml)
 - Issues #13, #25, #27
+
+
+**2026-12-22 note.** The OSS demo is frozen on its last deployed image. It is no longer deployed or planned by CI pending the separate decommissioning procedure documented in `infra/README.md` section 4.4.

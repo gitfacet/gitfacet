@@ -78,7 +78,7 @@ bash infra/bootstrap/create-tfstate-db.sh --print-only --print   # connection st
 | `CLOUDFLARE_ACCOUNT_ID` (repository variable) | `TF_VAR_cloudflare_account_id`, set directly by `infra-ci.yml` (`envs/apex-bridge` only) |
 | `INFRA_GITHUB_TOKEN` | `GITHUB_TOKEN` (GitHub provider); absent → `TF_VAR_manage_github=false` |
 | `GHCR_PULL_TOKEN`, `GHCR_PULL_USERNAME` (variable) | `TF_VAR_ghcr_pull_token`, `TF_VAR_ghcr_pull_username` |
-| `DEMO_GITHUB_TOKEN` (optional secret) | `TF_VAR_demo_github_token`, set directly by `infra-ci.yml` and `cd-demo.yml` (`envs/oss-demo` only): the demo's `GITHUB_TOKEN`; absent → the value set in Railway is kept |
+| `DEMO_GITHUB_TOKEN` (legacy) | Retained only for the frozen demo state until the separate decommissioning procedure |
 | `GH_APP_ID`, `GH_APP_SLUG`, `…_PRIVATE_KEY`, `…_WEBHOOK_SECRET`, `…_CLIENT_ID`, `…_CLIENT_SECRET` (environment secrets; GitHub Actions forbids secret names starting with `GITHUB_`) | `TF_VAR_github_app` (JSON object) |
 | `GH_STORAGE_MODE`, `GH_STORAGE_ORG`, `GH_STORAGE_INSTALLATION_ID`, `GH_STORAGE_POOL`, `GH_STORAGE_MUTATION_CONCURRENCY`, `GH_STORAGE_MUTATION_MIN_INTERVAL_MS`, `GH_STORAGE_MAX_RETRIES` (environment variables) | `TF_VAR_github_storage_*` → the corresponding `GITHUB_STORAGE_*` variables of `web` |
 | `GH_STORAGE_APP_ID`, `GH_STORAGE_APP_PRIVATE_KEY` (environment secrets) | `TF_VAR_github_storage_app_id` / `TF_VAR_github_storage_app_private_key` → `GITHUB_STORAGE_APP_ID` / `GITHUB_STORAGE_APP_PRIVATE_KEY` of `web` |
@@ -379,30 +379,23 @@ its state has migrated.
 
 ## 5. Open-source demo deployment
 
-`envs/oss-demo` describes the whole demo (`gitfacet-oss-demo`, `demo.gitfacet.com`). Its gateway
-runs the private image `ghcr.io/gitfacet/gitfacet-gateway-oss`, built from `dist/release/`:
+`envs/oss-demo` describes the frozen `gitfacet-oss-demo` workspace and `demo.gitfacet.com`. It
+continues to serve its last deployed `ghcr.io/gitfacet/gitfacet-gateway-oss` image. CI no longer
+builds, plans, or deploys this root. The GHCR package remains in use by the stress workflow.
 
-1. `cd-demo.yml` (after `cd-e2e-live` on `main`, or a manual run on `main`) builds the image,
-   pushes it, checks that an anonymous pull is refused (`scripts/ghcr-assert-private.sh`), then runs
-   `tofu apply -var gateway_image=<image by digest>` on `envs/oss-demo`. OpenTofu waits for the
-   Railway deployment to answer `/ready` (`wait_for_deployment`) and fails the job otherwise; the
-   previous deployment keeps serving.
-2. `infra-ci` plans and applies (`apply: oss-demo`) with the image last applied, read from the
-   state output `deployed_image` (a `:bootstrap` placeholder in the plan before the first
-   deployment). A manual apply never changes the image, and only works once `cd-demo` has
-   deployed the demo once (it reads `deployed_image`).
-3. `GITHUB_TOKEN` of the demo: while the `DEMO_GITHUB_TOKEN` secret is absent, the value set in
-   Railway is kept (`preserve_variables`); once it exists, OpenTofu sends it as a write-only secret
-   variable and preserves nothing.
+### 4.4 Decommissioning procedure (separate approved change)
 
-The Railway command-line tool is no longer used. The old secrets `RAILWAY_TOKEN`,
-`RAILWAY_SERVICE_ID`, `RAILWAY_ENVIRONMENT_ID` and `RAILWAY_PROJECT_ID` are read by no workflow;
-deleting them and the old `gitfacet-demo` project follows §4.4 of the master
-blueprint.
+After the owner approves a separate pull request, the decommissioning job must:
 
-Read-only inventory of the workspace (projects, services, image or repository sources, Railway and
-custom domains, latest deployment, volumes; never a variable): run `infra-ci` manually with
-`inventory: true` (`scripts/railway-inventory.sh`); the tables land in the job summary.
+1. Remove `prevent_destroy` in `infra/envs/oss-demo` and add a one-off manually approved CI job.
+2. Run `tofu state list` and verify that `module.github` and the `main-protection` ruleset are not
+   in this root's state. Remove them from the plan first if they are present.
+3. Review `tofu plan -destroy`. It may contain only the Railway project, service, custom domain,
+   and the two Cloudflare DNS records for `demo.gitfacet.com`. Then destroy those resources.
+4. Remove the root, its static checks, and the `DEMO_GITHUB_REPO` variable.
+5. Keep the `gitfacet-gateway-oss` GHCR package.
+
+Read-only inventory remains available through `infra-ci` with `inventory: true`.
 
 ## 6. Local Checks
 

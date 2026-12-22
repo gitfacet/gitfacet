@@ -86,22 +86,22 @@ module "railway" {
     GITFACET_TOKEN_ENDPOINT = "https://${var.web_domain}/api/oauth/token"
   }
   web_variables = merge({
-    GITACL_PUBLIC_URL      = "https://${var.gateway_domain}"
-    APP_URL                = "https://${var.web_domain}"
-    BETTER_AUTH_URL        = "https://${var.web_domain}"
-    GITHUB_APP_SLUG        = var.github_app.slug
-    GOOGLE_CLIENT_ID       = var.google_client_id
-    GITHUB_OAUTH_CLIENT_ID = var.github_oauth_client_id
+    GITACL_PUBLIC_URL       = "https://${var.gateway_domain}"
+    APP_URL                 = "https://${var.web_domain}"
+    BETTER_AUTH_URL         = "https://${var.web_domain}"
+    GITHUB_APP_SLUG         = var.github_app.slug
+    GOOGLE_CLIENT_ID        = var.google_client_id
+    GITHUB_OAUTH_CLIENT_ID  = var.github_oauth_client_id
   }, local.web_email_variables, local.web_admin_variables, local.web_storage_variables)
   web_secret_variables = merge({
-    BETTER_AUTH_SECRET         = var.better_auth_secret
-    GOOGLE_CLIENT_SECRET       = var.google_client_secret
-    GITHUB_OAUTH_CLIENT_SECRET = var.github_oauth_client_secret
-    GITHUB_APP_ID              = var.github_app.id
-    GITHUB_APP_PRIVATE_KEY     = var.github_app.private_key
-    GITHUB_WEBHOOK_SECRET      = var.github_app.webhook_secret
-    GITHUB_APP_CLIENT_ID       = var.github_app.client_id
-    GITHUB_APP_CLIENT_SECRET   = var.github_app.client_secret
+    BETTER_AUTH_SECRET          = var.better_auth_secret
+    GOOGLE_CLIENT_SECRET        = var.google_client_secret
+    GITHUB_OAUTH_CLIENT_SECRET  = var.github_oauth_client_secret
+    GITHUB_APP_ID               = var.github_app.id
+    GITHUB_APP_PRIVATE_KEY      = var.github_app.private_key
+    GITHUB_WEBHOOK_SECRET       = var.github_app.webhook_secret
+    GITHUB_APP_CLIENT_ID        = var.github_app.client_id
+    GITHUB_APP_CLIENT_SECRET    = var.github_app.client_secret
   }, local.web_optional_secrets)
 }
 

@@ -9,7 +9,7 @@
 # Step 8: OpenTofu root validity and unified Railway web domain contract.
 # Step 10: Cloudflare invariants of the workflows and scripts (no GoDaddy left).
 # Step 19: railway-inventory.sh against the mock, and infra-ci.yml inventory gating.
-# Step 20: demo deployment path: oss-demo planned with the image, cd-demo.yml build then apply.
+# Step 20: the frozen oss-demo root remains covered by offline plans.
 # Step 21: modules/railway domain switch (existing roots unchanged), stress root, teardown guard,
 # stress OIDC service, remote.sh seed/signing and stress.yml invariants.
 # Step 7 (Postgres migrations): delegated to web/scripts/test-migrations.sh, owned by the web
@@ -890,11 +890,10 @@ check "infra-ci.yml sets plan-only placeholders for ghcr_pull" infra_ci_plan_pla
 # shellcheck disable=SC2016 # literal workflow shell fragments are matched by grep
 workflow_digest_invariants() {
   local f wf="$root/.github/workflows"
-  for f in "$wf/cd-demo.yml" "$wf/cd-saas.yml" "$wf/stress.yml"; do
+  for f in "$wf/cd-saas.yml" "$wf/stress.yml"; do
     ! grep -Fq "index .RepoDigests 0" "$f" || return 1
   done
-  grep -Fq 'ghcr.io/$GATEWAY_REPO@sha256:' "$wf/cd-demo.yml" &&
-    grep -Fq 'ghcr.io/$GATEWAY_REPO@sha256:' "$wf/cd-saas.yml" &&
+  grep -Fq 'ghcr.io/$GATEWAY_REPO@sha256:' "$wf/cd-saas.yml" &&
     grep -Fq 'ghcr.io/$WEB_REPO@sha256:' "$wf/cd-saas.yml" &&
     grep -Fq 'ghcr.io/$GATEWAY_REPO@sha256:' "$wf/stress.yml"
 }
@@ -1309,9 +1308,9 @@ head_check() { # [fail]: exit code of assert-main-head.sh against $work/compare.
 compare_fixture identical
 check "assert-main-head.sh: commit equal to the head of main accepted" test "$(head_check)" = 0
 compare_fixture ahead "dist:dist/release/DIST_MANIFEST.txt dist/release/DIST_SHA256SUMS"
-check "assert-main-head.sh: main ahead by one bot dist commit touching only dist/release/ accepted" test "$(head_check)" = 0
+check "assert-main-head.sh: main ahead is refused" test "$(head_check)" = 1
 compare_fixture ahead "dist:dist/release/DIST_MANIFEST.txt" "dist:dist/release/DIST_SHA256SUMS"
-check "assert-main-head.sh: main ahead by two bot dist commits accepted" test "$(head_check)" = 0
+check "assert-main-head.sh: multiple ahead commits are refused" test "$(head_check)" = 1
 compare_fixture ahead "human:web/app.ts"
 check "assert-main-head.sh: main ahead by a normal commit refused" test "$(head_check)" = 1
 compare_fixture ahead "dist:dist/release/DIST_MANIFEST.txt" "human:web/app.ts"
@@ -1526,8 +1525,8 @@ workflows_pinned() {
   done
 }
 check "infra-ci and cd-saas: actions pinned to 40-char SHAs, persist-credentials: false" workflows_pinned
-check "infra-ci.yml: plan matrix has oss-demo, apex-bridge, staging, prod" \
-  grep -Fq 'root: [oss-demo, apex-bridge, staging, prod]' "$wf/infra-ci.yml"
+check "infra-ci.yml: plan matrix has apex-bridge, staging, prod" \
+  grep -Fq 'root: [apex-bridge, staging, prod]' "$wf/infra-ci.yml"
 infra_ci_direct_plan_environments() {
   grep -Fq "environment: \${{ matrix.root == 'prod' && 'production' || matrix.root == 'staging' && 'staging' || '' }}" "$wf/infra-ci.yml" &&
     ! grep -Eq 'staging-[[:alnum:]_-]+|production-[[:alnum:]_-]+' "$wf/infra-ci.yml"
@@ -1535,7 +1534,7 @@ infra_ci_direct_plan_environments() {
 check "infra-ci.yml: plans directly against staging and production environments" infra_ci_direct_plan_environments
 # shellcheck disable=SC2016 # literal GitHub expressions
 apex_mode_dispatch_only() { # choice input defaulting to keep, read by the plan step and the apply job
-  grep -Fq 'options: [none, oss-demo, apex-bridge]' "$wf/infra-ci.yml" &&
+  grep -Fq 'options: [none, apex-bridge]' "$wf/infra-ci.yml" &&
     grep -Fq 'options: [keep, pages, railway]' "$wf/infra-ci.yml" &&
     grep -Fxq '        default: keep' < <(grep -A4 '^      apex_mode:$' "$wf/infra-ci.yml") &&
     test "$(sed -n '/^  apply-apex-bridge:$/,$p' "$wf/infra-ci.yml" | grep -c 'inputs.apex_mode')" = 2 &&
@@ -1893,17 +1892,19 @@ for job_name in ("deploy-staging", "deploy-production"):
 
 try:
     import yaml
-    cd_dist = yaml.safe_load(open(str(__import__('pathlib').Path(sys.argv[1]).with_name("cd-dist.yml")), encoding="utf-8"))
+    live = yaml.safe_load(open(str(__import__('pathlib').Path(sys.argv[1]).with_name("cd-e2e-live.yml")), encoding="utf-8"))
 except (ImportError, FileNotFoundError):
-    cd_dist = None
-if cd_dist:
-    dist_build = next((s for s in cd_dist["jobs"]["package"]["steps"] if str(s.get("uses", "")).startswith("docker/build-push-action@")), {})
-    dist_cache = str(dist_build.get("with", {}).get("cache-from", ""))
-    if "scope=git-acl-dist" not in dist_cache or "scope=gitfacet-gateway-saas" not in dist_cache:
-        failures.append("cd-dist.yml: package must read both GHA cache scopes")
-    package_script = "\n".join(str(s.get("run", "")) for s in cd_dist["jobs"]["package"]["steps"])
-    if "command -v pigz" not in package_script or "gzip -1" not in package_script or "git-acl-release.tar.gz.sha256" not in package_script:
-        failures.append("cd-dist.yml: package must use pigz with gzip fallback and preserve the checksum artifact")
+    live = None
+if live:
+    live_text = json.dumps(live)
+    if live.get("on", live.get(True, {}))["workflow_run"].get("workflows") != ["ci"]:
+        failures.append("cd-e2e-live.yml: must follow ci")
+    build = next((s for s in live["jobs"]["live"]["steps"] if str(s.get("uses", "")).startswith("docker/build-push-action@")), {})
+    cache = str(build.get("with", {}).get("cache-from", ""))
+    if "scope=git-acl-dist" not in cache or "scope=gitfacet-gateway-saas" not in cache:
+        failures.append("cd-e2e-live.yml: live build must read both GHA cache scopes")
+    if "scope=git-acl-dist" not in str(build.get("with", {}).get("cache-to", "")):
+        failures.append("cd-e2e-live.yml: live build must write the git-acl-dist scope")
 
 def needs(j):
     n = jobs[j].get("needs", [])
@@ -2729,12 +2730,12 @@ scenarios = [
     ("dispatch, defaults", dict(base, **{"github.event_name": "workflow_dispatch", "inputs.apply": "none",
                                           "inputs.inventory": False}), ["plan", "verify"]),
     ("dispatch apply on main", dict(base, **{"github.event_name": "workflow_dispatch", "github.ref": "refs/heads/main",
-                                              "inputs.apply": "oss-demo", "inputs.inventory": False}),
-     ["apply-oss-demo", "plan", "verify"]),
+                                              "inputs.apply": "apex-bridge", "inputs.inventory": False}),
+     ["apply-apex-bridge", "plan", "verify"]),
     ("dispatch inventory", dict(base, **{"github.event_name": "workflow_dispatch", "inputs.apply": "none",
                                           "inputs.inventory": True}), ["inventory"]),
     ("dispatch inventory and apply on main", dict(base, **{"github.event_name": "workflow_dispatch",
-                                                            "github.ref": "refs/heads/main", "inputs.apply": "oss-demo",
+                                                            "github.ref": "refs/heads/main", "inputs.apply": "apex-bridge",
                                                             "inputs.inventory": True}), ["inventory"]),
     ("dispatch inventory and apex-bridge rollback on main", dict(base, **{"github.event_name": "workflow_dispatch",
                                                                            "github.ref": "refs/heads/main",
@@ -2763,8 +2764,8 @@ PY3
 fi
 
 # ---------------------------------------------------------------- 20. demo deployment
-# The open-source demo runs the private image built from dist/release by cd-demo.yml and is
-# deployed by `tofu apply` on envs/oss-demo, never by the Railway CLI. Planned on a copy of the root
+# The open-source demo root remains frozen and is covered by offline plans. Decommissioning is a
+# separate approved change. Planned on a copy of the root
 # (local state, no refresh, no request): image source with registry credentials, wait for a healthy
 # deployment, no setting Railway drops (build, restart_policy_max_retries), and GITHUB_TOKEN kept as
 # set in Railway until DEMO_GITHUB_TOKEN exists, then managed without its value in the plan.
@@ -2793,7 +2794,7 @@ gateway_after() { "$tofu_bin" -chdir="$demo" show -json "$1" 2>>"$work/tofu.log"
   jq -c '.resource_changes[] | select(.address == "railway_service.gateway") | .change.after'; }
 keep=$(gateway_after keep.plan)
 managed=$(gateway_after managed.plan)
-check "oss-demo: gateway runs the image given by cd-demo, pulled with the GHCR credentials" test "$(jq -c \
+check "oss-demo: gateway runs the frozen image, pulled with the GHCR credentials" test "$(jq -c \
   '[.source.image.image, .source.empty, .source.github, .deploy.registry_credentials]' <<<"$keep")" = \
   "[\"$demo_image\",null,null,{\"password\":\"dry-run-pull\",\"username\":\"dry-run-user\"}]"
 check "oss-demo: apply waits for a healthy deployment (/ready)" test "$(jq -c \
@@ -2807,61 +2808,6 @@ check "oss-demo: without DEMO_GITHUB_TOKEN, no secret version (plan unchanged)" 
 check "oss-demo: with DEMO_GITHUB_TOKEN, the secret version is its SHA-256 (a new token is sent again)" \
   test "$(jq -r '.secret_variables_version' <<<"$managed")" = "$(printf '%s' ghp_canary_demo_7c1e | str_sha256)"
 check "oss-demo: the token never shows in the plan text" plan_text_omits "$demo" managed.plan ghp_canary_demo_7c1e
-if ! python3 -c 'import yaml' 2>/dev/null && ! command -v ruby >/dev/null; then
-  echo "SKIP   cd-demo.yml demo deployment: neither PyYAML nor ruby available to read YAML"
-else
-  demo_wf=$(python3 - "$wf/cd-demo.yml" "$wf/infra-ci.yml" <<'PY4'
-import json, subprocess, sys
-
-def load(path):
-    try:  # same fallback as tests/ci/verify-dist-and-workflows.sh
-        import yaml
-        return yaml.safe_load(open(path, encoding="utf-8"))
-    except ImportError:
-        return json.loads(subprocess.check_output(
-            ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))", path], text=True))
-
-text = open(sys.argv[1], encoding="utf-8").read()
-cd, ci = load(sys.argv[1]), load(sys.argv[2])
-failures = []
-for needle in ("railway up", "releases/download", "RAILWAY_TOKEN", "RAILWAY_PROJECT_ID",
-               "RAILWAY_SERVICE_ID", "RAILWAY_ENVIRONMENT_ID", "railway-ids.sh"):
-    if needle in text:
-        failures.append("cd-demo.yml still mentions " + needle)
-build, deploy = cd["jobs"]["build"], cd["jobs"]["deploy"]
-runs = lambda job: "\n".join(str(s.get("run", "")) for s in job["steps"])
-if build.get("permissions", {}).get("packages") != "write" or "packages" in deploy.get("permissions", {}):
-    failures.append("packages: write on build only")
-if build.get("env", {}).get("GATEWAY_REPO") != "gitfacet/gitfacet-gateway-oss":
-    failures.append("build: image ghcr.io/gitfacet/gitfacet-gateway-oss")
-push = runs(build).find("docker push")
-private = runs(build).find('ghcr-assert-private.sh "$GATEWAY_REPO"')
-if push < 0 or private < push:
-    failures.append("build: image pushed, then checked private")
-if "environment" in deploy:
-    failures.append("deploy: no GitHub environment (uses repository-level deployment secrets)")
-if "build" not in deploy.get("needs", []):
-    failures.append("deploy: needs build")
-apply = [s for s in deploy["steps"] if s.get("id") == "deploy"]
-if not apply or 'tofu -chdir=infra/envs/oss-demo apply' not in apply[0]["run"] or \
-        '-var "gateway_image=$GW"' not in apply[0]["run"] or \
-        apply[0].get("env", {}).get("GW") != "${{ needs.build.outputs.gateway_image }}":
-    failures.append("deploy: tofu apply oss-demo with the image built by build")
-env = deploy.get("env", {})
-for k in ("GHCR_PULL_TOKEN", "GHCR_PULL_USERNAME", "TF_VAR_demo_github_token", "RAILWAY_API_TOKEN"):
-    if k not in env:
-        failures.append("deploy: env lacks " + k)
-plan = "\n".join(str(s.get("run", "")) for s in ci["jobs"]["plan"]["steps"])
-if "output -raw deployed_image" not in plan or "gitfacet-gateway-oss:bootstrap" not in plan:
-    failures.append("infra-ci plan: oss-demo planned with the deployed image")
-if "output -raw deployed_image" not in runs(ci["jobs"]["apply-oss-demo"]):
-    failures.append("infra-ci apply-oss-demo: keeps the deployed image")
-print("\n".join(failures) if failures else "ok")
-PY4
-  ) || demo_wf="evaluator crashed: $demo_wf"
-  check "cd-demo.yml: private image pushed and checked, then tofu apply on oss-demo; no Railway CLI or legacy secret" test "$demo_wf" = ok
-  if [[ $demo_wf != ok ]]; then while IFS= read -r line; do echo "  $line"; done <<<"$demo_wf"; fi
-fi
 
 # ---------------------------------------------------------------- 21. stress environment
 # The stress root uses an ephemeral OIDC service and deterministic locally signed identities.

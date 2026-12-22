@@ -1,7 +1,6 @@
 # Automatic publication suspended on 2026-12-16 by owner decision: manual workflow_dispatch only.
-# CD step 4: propose open-source code updates to the public repository gitfacet/gitfacet-server
-# via a pull request reviewed and merged by a human. Runs after a successful `cd-e2e-live`
-# (chained from `cd-dist` on `main`), or manually from `main`. Nothing is ever pushed directly to
+# Propose open-source code updates to the public repository gitfacet/gitfacet-server
+# via a pull request reviewed and merged by a human. Nothing is ever pushed directly to
 # `main` in the public repo, nor into its `.github/` directory. Setup: dist/public-repo/README.md.
 #
 #   prepare      read-only: assembles the export (dist/assemble-public.sh), runs all checks
@@ -17,13 +16,6 @@
 name: cd-public-pr
 
 on:
-  # The automatic trigger after cd-e2e-live is suspended (see first line). To resume, restore:
-  #   workflow_run: # zizmor: ignore[dangerous-triggers]
-  #     workflows: [cd-e2e-live]
-  #     types: [completed]
-  #     branches: [main]
-  # Every job still verifies the cd-e2e-live run came from a push or workflow_run chain on main of
-  # this repository (never from a PR or a fork).
   workflow_dispatch:
 
 permissions:
@@ -48,53 +40,9 @@ env:
   SYNC_BRANCH: sync/oss-main
 
 jobs:
-  # cd-e2e-live re-uploads `dist-release` only after testing a new release: without it there is
-  # nothing new to propose (see cd-dist.yml, Actions minutes).
-  scope:
-    if: >-
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_run') &&
-       github.event.workflow_run.head_branch == 'main' &&
-       github.event.workflow_run.head_repository.full_name == github.repository)
-    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 5
-    permissions:
-      actions: read
-    outputs:
-      ship: ${{ steps.artifact.outputs.ship }}
-    steps:
-      - name: New release tested by cd-e2e-live?
-        id: artifact
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-        run: |
-          set -euo pipefail
-          if [ "$EVENT_NAME" = workflow_dispatch ]; then
-            echo "ship=true" >>"$GITHUB_OUTPUT"
-            exit 0
-          fi
-          n=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts" \
-            --jq '[.artifacts[] | select(.name == "dist-release" and (.expired | not))] | length')
-          if [ "$n" -gt 0 ]; then
-            echo "ship=true" >>"$GITHUB_OUTPUT"
-          else
-            echo "ship=false" >>"$GITHUB_OUTPUT"
-            echo "::notice::No new release from cd-e2e-live: nothing to propose."
-          fi
-
   prepare:
     name: assemble and verify public export
-    needs: [scope]
-    if: >-
-      needs.scope.outputs.ship == 'true' && (
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_run') &&
-       github.event.workflow_run.head_branch == 'main' &&
-       github.event.workflow_run.head_repository.full_name == github.repository))
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     permissions:
@@ -106,7 +54,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Detect local runner environment
@@ -195,7 +143,7 @@ jobs:
 
       - name: Assemble public export (without .github)
         env:
-          SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
+          SOURCE_COMMIT: ${{ github.sha }}
         run: ./dist/assemble-public.sh "$RUNNER_TEMP/public-export"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -289,13 +237,7 @@ jobs:
   sync-pr:
     name: push sync/oss-main and open PR
     needs: [prepare]
-    if: >-
-      always() && needs.prepare.result == 'success' &&
-      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-       (github.event.workflow_run.conclusion == 'success' &&
-        (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_run') &&
-        github.event.workflow_run.head_branch == 'main' &&
-        github.event.workflow_run.head_repository.full_name == github.repository))
+    if: always() && needs.prepare.result == 'success' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     # Dedicated environment: restricts PUBLIC_SYNC_TOKEN to branch main.
@@ -484,13 +426,7 @@ jobs:
   verify-sync:
     name: sync status
     needs: [prepare, sync-pr]
-    if: >-
-      always() && needs.prepare.result == 'success' &&
-      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-       (github.event.workflow_run.conclusion == 'success' &&
-        (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_run') &&
-        github.event.workflow_run.head_branch == 'main' &&
-        github.event.workflow_run.head_repository.full_name == github.repository))
+    if: always() && needs.prepare.result == 'success' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
@@ -498,7 +434,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       # A pending review PR is the expected state right after sync-pr: allowed here,
       # rejected by the daily strict check (cd-public-verify). Report is written to the run

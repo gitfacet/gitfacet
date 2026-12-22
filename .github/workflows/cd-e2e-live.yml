@@ -1,23 +1,12 @@
-# CD step 2: live end-to-end test against real GitHub, between `cd-dist` and `cd-demo`.
-# The image built from the `dist-release` distributable directory is launched as in production in
-# front of https://github.com/gitfacet/git-acl-cd-e2e; `tests/e2e/run-cd-live-github.sh` proves it
-# filters reads and only writes to GitHub what is permitted. On success, `dist-release` is
-# re-uploaded for `cd-demo`. The gateway cache endurance suite (tests/e2e/run-endurance.sh) also runs
-# here, on the same image, before anything touches GitHub.
-#
-# `scope`: cd-dist uploads `dist-release` only when something shipped changed. Without it there is
-# nothing new to test or deploy, and `live` is skipped (no artifact re-upload, so cd-demo and
-# cd-public-pr stop too).
-#
-# Required secret: CD_E2E_GITHUB_TOKEN (write access to the test repo only). Without it the job
-# fails: a skipped test would let the deployment through.
-# Specification: docs/design/infra-iac-cicd-blueprint.md §5.2, docs/design/opus-infra-package.md §6.5.
+# Live E2E and cache endurance after a successful CI push on main.
+# The scope job uses a verified marker from this workflow so documentation-only commits do not
+# rebuild the image, while failures and uncertain GitHub comparisons fail closed. A run whose live
+# job is skipped still concludes success, so the marker, rather than the conclusion, proves testing.
 name: cd-e2e-live
 
 on:
-  # Privileged trigger: job verifies cd-dist came from main on this repository.
-  workflow_run: # zizmor: ignore[dangerous-triggers]
-    workflows: [cd-dist]
+  workflow_run: # zizmor: ignore[dangerous-triggers] guarded below for branch, event and repository
+    workflows: [ci]
     types: [completed]
     branches: [main]
   workflow_dispatch:
@@ -38,144 +27,166 @@ jobs:
     if: >-
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event.workflow_run.conclusion == 'success' &&
-       (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_run') &&
+       github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
-      ship: ${{ steps.artifact.outputs.ship }}
+      ship: ${{ steps.scope.outputs.ship }}
     steps:
-      - name: New release from cd-dist?
-        id: artifact
+      - name: Decide whether a shipped input changed
+        id: scope
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
+          REPO: ${{ github.repository }}
+          TESTED_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
           set -euo pipefail
+          fail_closed() {
+            echo "::warning::$1"
+            echo 'ship=true' >>"$GITHUB_OUTPUT"
+            exit 0
+          }
           if [ "$EVENT_NAME" = workflow_dispatch ]; then
-            echo "ship=true" >>"$GITHUB_OUTPUT"
+            echo 'ship=true' >>"$GITHUB_OUTPUT"
             exit 0
           fi
-          n=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts" \
-            --jq '[.artifacts[] | select(.name == "dist-release" and (.expired | not))] | length')
-          if [ "$n" -gt 0 ]; then
-            echo "ship=true" >>"$GITHUB_OUTPUT"
+          runs=$(gh api "repos/$REPO/actions/workflows/cd-e2e-live.yml/runs?branch=main&status=completed&per_page=100") || fail_closed 'Could not list previous cd-e2e-live runs'
+          latest_conclusion=$(jq -r '[.workflow_runs[] | select(.conclusion != "skipped" and .conclusion != "neutral" and .conclusion != "cancelled")][0].conclusion // empty' <<<"$runs")
+          if [ -n "$latest_conclusion" ] && [ "$latest_conclusion" != success ]; then
+            echo "::warning::The latest completed live run concluded $latest_conclusion; retrying the tested commit."
+            echo 'ship=true' >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          artifacts=$(gh api "repos/$REPO/actions/artifacts?name=e2e-live-passed&per_page=100") || fail_closed 'Could not list verified live markers'
+          marker_sha=''
+          marker_zip=''
+          trap 'rm -f "${marker_zip:-}"' EXIT
+          while IFS=$'\t' read -r artifact_id run_id; do
+            [ -n "$artifact_id" ] || continue
+            run_json=$(gh api "repos/$REPO/actions/runs/$run_id") || fail_closed "Could not inspect marker run $run_id"
+            if ! jq -e --arg repo "$REPO" '.path == ".github/workflows/cd-e2e-live.yml" and .event as $e | ($e == "workflow_run" or $e == "workflow_dispatch") and .head_branch == "main" and .conclusion == "success" and .repository.full_name == $repo and .head_repository.full_name == $repo' <<<"$run_json" >/dev/null; then
+              continue
+            fi
+            marker_zip=$(mktemp)
+            gh api "repos/$REPO/actions/artifacts/$artifact_id/zip" >"$marker_zip" || fail_closed "Could not download marker artifact $artifact_id"
+            if marker_sha=$(python3 - "$marker_zip" <<'PY'
+          import re, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              if len(z.infolist()) != 1 or z.infolist()[0].filename != 'source_commit.txt':
+                  raise SystemExit(1)
+              info = z.infolist()[0]
+              if info.file_size > 4096:
+                  raise SystemExit(1)
+              text = z.read(info).decode('utf-8')
+          m = re.fullmatch(r'source_commit=([0-9a-f]{40})\n?', text)
+          if not m:
+              raise SystemExit(1)
+          print(m.group(1))
+          PY
+            ); then
+              rm -f "$marker_zip"; marker_zip=''
+              break
+            fi
+            rm -f "$marker_zip"; marker_zip=''
+          done < <(jq -r '[(.artifacts // [])[] | select(.expired != true and .name == "e2e-live-passed" and ((.size_in_bytes // 0) <= 65536) and .workflow_run.id != null)] | sort_by(.created_at) | reverse | .[] | [.id, .workflow_run.id] | @tsv' <<<"$artifacts")
+          [ -n "$marker_sha" ] || fail_closed 'No verified e2e-live-passed marker was found'
+          if [ "$marker_sha" = "$TESTED_SHA" ]; then
+            echo 'ship=false' >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          compare=$(gh api "repos/$REPO/compare/$marker_sha...$TESTED_SHA") || fail_closed "Could not compare $marker_sha with $TESTED_SHA"
+          jq -e '(.status == "ahead") and (.behind_by == 0) and ((.commits | type) == "array") and ((.files | type) == "array") and (.ahead_by == (.commits | length)) and ((.commits | length) < 250) and ((.files | length) < 300)' <<<"$compare" >/dev/null || fail_closed 'Comparison is non-linear or truncated'
+          changed=false
+          while IFS= read -r file; do
+            case "$file" in
+              server/*|cli/*|dist/*|tests/e2e/*|tests/phase0/*|.github/workflows/cd-e2e-live.yml) changed=true; break;;
+            esac
+          done < <(jq -r '.files[]? | .filename, (.previous_filename // empty)' <<<"$compare")
+          if [ "$changed" = true ]; then
+            echo 'ship=true' >>"$GITHUB_OUTPUT"
           else
-            echo "ship=false" >>"$GITHUB_OUTPUT"
-            echo "::notice::cd-dist produced no new release: nothing to test or deploy."
+            echo "::notice::No shipped live-test input changed since $marker_sha."
+            echo 'ship=false' >>"$GITHUB_OUTPUT"
           fi
 
   live:
     needs: [scope]
-    # `cd-dist` is itself triggered by `workflow_run` (after `ci` on a push to main): its event
-    # is therefore `workflow_run`, or `push` if ever triggered directly.
     if: >-
-      needs.scope.outputs.ship == 'true' && (
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_run') &&
-       github.event.workflow_run.head_branch == 'main' &&
-       github.event.workflow_run.head_repository.full_name == github.repository))
+      needs.scope.outputs.ship == 'true' &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ${{ vars.GITFACET_CD_AMD64_RUNNER || vars.GITFACET_CD_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 30
+    timeout-minutes: 65
     steps:
+      - name: Require the live E2E token
+        env:
+          CD_E2E_GITHUB_TOKEN: ${{ secrets.CD_E2E_GITHUB_TOKEN }}
+        run: test -n "$CD_E2E_GITHUB_TOKEN"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
 
-
       - name: Detect local runner environment
         id: runner_env
-        shell: bash
         run: |
           set -euo pipefail
-          local_cache=false; [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && local_cache=true
-          rust_prebaked=false; command -v rustc >/dev/null 2>&1 && rustc --version | grep -qF "$RUST_TOOLCHAIN" && rust_prebaked=true
           {
-            echo "local_cache=$local_cache"
+            echo "local_cache=${GITFACET_LOCAL_CACHE:-0}"
             echo "buildkit_addr=${GITFACET_BUILDKIT_ADDR:-}"
-            echo "tofu_prebaked=false"
-            echo "tofu_cache_dir=${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}"
-            echo "rust_prebaked=$rust_prebaked"
-          } >> "$GITHUB_OUTPUT"
+            echo "rust_prebaked=$(command -v rustc >/dev/null 2>&1 && rustc --version | grep -qF "$RUST_TOOLCHAIN" && echo true || echo false)"
+          } >>"$GITHUB_OUTPUT"
 
-      - name: Download dist-release artifact from cd-dist
-        if: github.event_name == 'workflow_run'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: dist-release
-          path: /tmp/git-acl-dist-live
-          run-id: ${{ github.event.workflow_run.id }}
-          github-token: ${{ github.token }}
-
-      - name: Download verified release image from cd-dist
-        if: github.event_name == 'workflow_run'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-image
-          path: ${{ runner.temp }}/release-image
-          run-id: ${{ github.event.workflow_run.id }}
-          github-token: ${{ github.token }}
-
-      - name: Verify and load release image from cd-dist
-        if: github.event_name == 'workflow_run'
+      - name: Assemble distributable directory
         env:
-          IMAGE_DIR: ${{ runner.temp }}/release-image
-        run: |
-          set -euo pipefail
-          grep -Eq '^[0-9a-f]{64}  git-acl-release\.tar\.gz$' "$IMAGE_DIR/git-acl-release.tar.gz.sha256"
-          [ "$(wc -l <"$IMAGE_DIR/git-acl-release.tar.gz.sha256")" -eq 1 ]
-          (cd "$IMAGE_DIR" && sha256sum --strict --quiet -c git-acl-release.tar.gz.sha256)
-          gzip -dc "$IMAGE_DIR/git-acl-release.tar.gz" | docker load
-          docker tag git-acl-release:cd git-acl-release:live
-          test "$(docker image inspect --format '{{.Architecture}}' git-acl-release:live)" = amd64
-
-      - name: Assemble distributable directory (manual dispatch)
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          SOURCE_COMMIT: ${{ github.sha }}
+          SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: ./dist/assemble.sh /tmp/git-acl-dist-live
+
+      - name: Validate compose configuration
+        run: |
+          docker compose -f /tmp/git-acl-dist-live/docker-compose.yml config -q
+          docker compose -f /tmp/git-acl-dist-live/docker-compose.yml --profile compose config -q
 
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         if: steps.runner_env.outputs.rust_prebaked != 'true'
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: steps.runner_env.outputs.local_cache != 'true'
+        if: steps.runner_env.outputs.local_cache != '1'
         with:
           workspaces: cli
           save-if: false
-
       - name: Build gfct
         run: |
           set -euo pipefail
-          if command -v rustup >/dev/null 2>&1 && tc_rustc=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustc 2>/dev/null); then
+          if command -v rustup >/dev/null 2>&1; then
+            tc_rustc=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustc 2>/dev/null)
             tc_bin=$(dirname "$tc_rustc")
-            export PATH="$tc_bin:$PATH"
-            export RUSTUP_TOOLCHAIN="$RUST_TOOLCHAIN"
+            export PATH="$tc_bin:$PATH" RUSTUP_TOOLCHAIN="$RUST_TOOLCHAIN"
           fi
           rustc --version | grep -qF "$RUST_TOOLCHAIN"
           cargo build --release --locked --manifest-path cli/Cargo.toml
 
       - name: Use remote BuildKit
         id: remote_buildkit
-        if: github.event_name == 'workflow_dispatch' && steps.runner_env.outputs.buildkit_addr != ''
+        if: steps.runner_env.outputs.buildkit_addr != ''
         env:
           BUILDKIT_ADDR: ${{ steps.runner_env.outputs.buildkit_addr }}
         run: |
           set -euo pipefail
           builder="gitfacet-cd-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}"
           docker buildx create --name "$builder" --driver remote --use "$BUILDKIT_ADDR"
-          echo "builder=$builder" >> "$GITHUB_OUTPUT"
+          echo "builder=$builder" >>"$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        if: github.event_name == 'workflow_dispatch' && steps.runner_env.outputs.buildkit_addr == ''
-
-      - name: Build image from distributable directory
-        if: github.event_name == 'workflow_dispatch'
+        if: steps.runner_env.outputs.buildkit_addr == ''
+      - name: Build live image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: /tmp/git-acl-dist-live
@@ -184,29 +195,35 @@ jobs:
           push: false
           platforms: linux/amd64
           tags: git-acl-release:live
-          cache-from: ${{ steps.runner_env.outputs.local_cache != 'true' && 'type=gha,scope=git-acl-dist' || '' }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: |
+            type=gha,scope=git-acl-dist
+            type=gha,scope=gitfacet-gateway-saas
+          cache-to: ${{ steps.runner_env.outputs.local_cache != '1' && 'type=gha,mode=max,scope=git-acl-dist' || '' }}
 
-      - name: Verify manual release image is linux/amd64
-        if: github.event_name == 'workflow_dispatch'
+      - name: Verify image architecture
         run: test "$(docker image inspect --format '{{.Architecture}}' git-acl-release:live)" = amd64
+      - name: Smoke test image
+        run: |
+          set +e
+          output=$(docker run --rm -e IDENTITY_PROVIDER=dev git-acl-release:live 2>&1)
+          rc=$?
+          set -e
+          [ "$rc" -ne 0 ]
+          grep -Eq 'GITACL_REPO.*(is required|est obligatoire)' <<<"$output"
 
-      # 45 clones and 45 pushes with native integrity checks and pack-count reporting.
-      # Moved from ci (pull requests): it gates deployments, not merges.
       - name: e2e endurance (gateway cache pack maintenance, release image)
         run: ENDURANCE_IMAGE=git-acl-release:live bash tests/e2e/run-endurance.sh
-
       - name: Live E2E suite against GitHub
         env:
           CD_E2E_GITHUB_TOKEN: ${{ secrets.CD_E2E_GITHUB_TOKEN }}
           GITACL_IMAGE: git-acl-release:live
         run: PATH="$GITHUB_WORKSPACE/cli/target/release:$PATH" bash tests/e2e/run-cd-live-github.sh
-
       - name: Reset test repository and release lock
         if: always()
         env:
           CD_E2E_GITHUB_TOKEN: ${{ secrets.CD_E2E_GITHUB_TOKEN }}
         run: bash tests/e2e/run-cd-live-github.sh --reset-only
-
       - name: Upload test suite logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -217,29 +234,24 @@ jobs:
             tests/e2e/.work/endurance/**
           if-no-files-found: ignore
           retention-days: 7
-
-      - name: Re-upload dist-release artifact for cd-demo
-        if: success()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: dist-release
-          path: /tmp/git-acl-dist-live
-          retention-days: 7
-          include-hidden-files: true
-
-      - name: Re-upload verified release image for cd-demo
-        if: success() && github.event_name == 'workflow_run'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-image
-          path: |
-            ${{ runner.temp }}/release-image/git-acl-release.tar.gz
-            ${{ runner.temp }}/release-image/git-acl-release.tar.gz.sha256
-          retention-days: 7
-          if-no-files-found: error
-
       - name: Remove remote BuildKit builder
         if: always() && steps.remote_buildkit.outputs.builder != ''
         env:
           BUILDER: ${{ steps.remote_buildkit.outputs.builder }}
         run: docker buildx rm "$BUILDER" || true
+      - name: Write verified live marker
+        if: success()
+        env:
+          SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          mkdir -p /tmp/e2e-live-passed
+          printf 'source_commit=%s\n' "$SOURCE_COMMIT" > /tmp/e2e-live-passed/source_commit.txt
+      - name: Upload verified live marker
+        if: success()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-live-passed
+          path: /tmp/e2e-live-passed/source_commit.txt
+          retention-days: 90
+          if-no-files-found: error

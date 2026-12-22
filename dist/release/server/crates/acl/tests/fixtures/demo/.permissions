@@ -1,5 +1,0 @@
-version: 2
-# Root of the brain: everyone reads, the Company Brain skill is shared.
-grants:
-  "@all": read
-  "etienne": admin

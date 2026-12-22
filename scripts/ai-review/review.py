@@ -1314,7 +1314,6 @@ def is_generated_or_lock_path(path: str) -> bool:
     basename = normalized.rsplit("/", 1)[-1]
     return (
         basename in {"Cargo.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb", "poetry.lock", "uv.lock"}
-        or normalized.startswith("dist/release/")
         or normalized.endswith((".snap", ".min.js", ".min.css", ".tsbuildinfo"))
     )
 

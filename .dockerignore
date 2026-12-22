@@ -1,7 +1,6 @@
 # Build context for dist/Dockerfile (repository root): do not send Git history,
 # local dependencies, build artifacts, or secrets to Docker.
 .git
-dist/release
 web/node_modules
 web/.next
 server/target
