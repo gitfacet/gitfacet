@@ -273,16 +273,30 @@ for job_id, job in load_jobs.items():
     if job_id != "selection_guard":
         assert any("require-free-disk.sh" in str(s.get("run") or "") for s in job["steps"]), f"load.yml:{job_id}: no free disk check"
 
-# Kani must stay on a hosted runner and report a result even for a docs-only pull request.
+# Kani and the backups run on the self-hosted machine only: no billed GitHub-hosted fallback.
 kani_wf = workflows["formal-kani.yml"]
 events = kani_wf.get("on", kani_wf.get(True))
-assert set(events) == {"pull_request", "push", "workflow_dispatch"} and not events["pull_request"]
-assert events["push"] == {"branches": ["main"]}
+kani_paths = [".github/workflows/formal-kani.yml", "formal/**", "server/**"]
+assert set(events) == {"pull_request", "push", "workflow_dispatch"}
+assert events["pull_request"] == {"paths": kani_paths}, "formal-kani.yml: pull_request paths"
+assert events["push"] == {"branches": ["main"], "paths": kani_paths}, "formal-kani.yml: push paths"
 assert set(kani_wf["jobs"]) == {"formal-kani"}
 kani_job = kani_wf["jobs"]["formal-kani"]
-assert kani_job["runs-on"] == "ubuntu-latest" and kani_job["timeout-minutes"] == 30
+assert kani_job["runs-on"] == "${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER }}"
+assert kani_job["timeout-minutes"] == 90
+for job_id, job in workflows["backup-postgres.yml"]["jobs"].items():
+    assert job["runs-on"] == "${{ vars.GITFACET_CI_RUNNER }}", f"backup-postgres.yml:{job_id}: runner"
+    # A dump killed halfway must not survive in /tmp on the persistent machine.
+    for step in job["steps"]:
+        if "run" in step:
+            assert step["env"].get("TMPDIR") == "${{ runner.temp }}", f"backup-postgres.yml:{job_id}: TMPDIR"
 assert kani_wf["permissions"] == kani_job["permissions"] == {"contents": "read"}
-assert any(s.get("run") == "bash formal/scripts/verify-kani.sh" and not s.get("if") for s in kani_job["steps"])
+verify_steps = [s for s in kani_job["steps"] if "formal/scripts/verify-kani.sh" in str(s.get("run"))]
+assert len(verify_steps) == 1 and not verify_steps[0].get("if"), "formal-kani.yml: the proofs always run"
+assert verify_steps[0]["run"].splitlines()[-1] == "bash formal/scripts/verify-kani.sh"
+kani_text = json.dumps(kani_job)
+for needle in ("KANI_SHA256_ARM64", "sha256sum --strict", "flock 9", "wait-for-quiet-machine.sh"):
+    assert needle in kani_text, f"formal-kani.yml missing {needle}"
 for step in kani_job["steps"]:
     if step.get("uses", "").startswith("actions/cache/save@"):
         assert "github.event_name == 'push' && github.ref == 'refs/heads/main'" in step.get("if", "")

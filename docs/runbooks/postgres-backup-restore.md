@@ -12,6 +12,8 @@ This runbook covers the GitFacet SaaS PostgreSQL logical backups, encrypted off-
 
 The scheduled GitHub workflow runs daily at 03:00 UTC for both `staging` and `production` when the repository variable `PG_BACKUP_ENABLED=true` is set (matching `PROD_INFRA_ENABLED` and `SAAS_CD_ENABLED`, because GitHub evaluates job-level `if:` before attaching the Environment). A manual dispatch targets either `staging` or `production` and can skip the restore verification only when an operator has a documented reason.
 
+The jobs run on the self-hosted machine named by `GITFACET_CI_RUNNER`, without a GitHub-hosted fallback. That machine must be on: GitHub cancels a job that no runner has taken within 24 hours, and that day then has no off-site backup.
+
 ## One-time Railway native backup toggle
 
 Railway native volume backups are a separate safety net. Enable them manually for the `postgres` volume in each of these Railway projects and environments:

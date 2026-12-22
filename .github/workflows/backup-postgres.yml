@@ -23,7 +23,8 @@ jobs:
   backup-staging:
     # Repository-level variable (evaluated before `environment` attachment, matching PROD_INFRA_ENABLED).
     if: (github.event_name == 'schedule' && vars.PG_BACKUP_ENABLED == 'true') || (github.event_name == 'workflow_dispatch' && inputs.environment == 'staging')
-    runs-on: ubuntu-latest
+    # No GitHub-hosted fallback: hosted minutes are billed.
+    runs-on: ${{ vars.GITFACET_CI_RUNNER }}
     timeout-minutes: 30
     environment: staging
     permissions:
@@ -35,6 +36,8 @@ jobs:
 
       - name: Create and upload encrypted staging backup
         env:
+          # The runner deletes this directory after the job, even if the script is killed mid-dump.
+          TMPDIR: ${{ runner.temp }}
           DATABASE_URL: ${{ secrets.BACKUP_DATABASE_URL }}
           BACKUP_ENCRYPTION_KEY: ${{ secrets.BACKUP_ENCRYPTION_KEY }}
           BACKUP_S3_ENDPOINT: ${{ secrets.BACKUP_S3_ENDPOINT }}
@@ -55,6 +58,7 @@ jobs:
       - name: Verify the latest uploaded staging backup in a disposable database
         if: github.event_name == 'schedule' || inputs.verify_restore == true
         env:
+          TMPDIR: ${{ runner.temp }}
           BACKUP_ENCRYPTION_KEY: ${{ secrets.BACKUP_ENCRYPTION_KEY }}
           BACKUP_S3_ENDPOINT: ${{ secrets.BACKUP_S3_ENDPOINT }}
           BACKUP_S3_BUCKET: ${{ secrets.BACKUP_S3_BUCKET }}
@@ -66,7 +70,8 @@ jobs:
   backup-production:
     # Repository-level variable (evaluated before `environment` attachment, matching PROD_INFRA_ENABLED).
     if: (github.event_name == 'schedule' && vars.PG_BACKUP_ENABLED == 'true') || (github.event_name == 'workflow_dispatch' && inputs.environment == 'production')
-    runs-on: ubuntu-latest
+    # No GitHub-hosted fallback: hosted minutes are billed.
+    runs-on: ${{ vars.GITFACET_CI_RUNNER }}
     timeout-minutes: 30
     environment: production
     permissions:
@@ -78,6 +83,8 @@ jobs:
 
       - name: Create and upload encrypted production backup
         env:
+          # The runner deletes this directory after the job, even if the script is killed mid-dump.
+          TMPDIR: ${{ runner.temp }}
           DATABASE_URL: ${{ secrets.BACKUP_DATABASE_URL }}
           BACKUP_ENCRYPTION_KEY: ${{ secrets.BACKUP_ENCRYPTION_KEY }}
           BACKUP_S3_ENDPOINT: ${{ secrets.BACKUP_S3_ENDPOINT }}
@@ -98,6 +105,7 @@ jobs:
       - name: Verify the latest uploaded production backup in a disposable database
         if: github.event_name == 'schedule' || inputs.verify_restore == true
         env:
+          TMPDIR: ${{ runner.temp }}
           BACKUP_ENCRYPTION_KEY: ${{ secrets.BACKUP_ENCRYPTION_KEY }}
           BACKUP_S3_ENDPOINT: ${{ secrets.BACKUP_S3_ENDPOINT }}
           BACKUP_S3_BUCKET: ${{ secrets.BACKUP_S3_BUCKET }}

@@ -6,8 +6,12 @@ only job with `pull-requests: write` and `OPENROUTER_API_KEY`. It stages the rev
 from the trusted base Git object and runs only the standard-library reviewer snapshot.
 
 The heavy runner is selected with `GITFACET_CI_HEAVY_RUNNER`, then `GITFACET_CI_RUNNER`, and finally
-`ubuntu-latest`. The isolated reviewer uses `GITFACET_REVIEW_RUNNER` and defaults to ephemeral
-`ubuntu-latest`, keeping it off the PR-code runner. An Apple-silicon M1 runner can set
+`ubuntu-latest`. The reviewer uses `GITFACET_REVIEW_RUNNER` and defaults to ephemeral
+`ubuntu-latest`. In this private repository, all three name the self-hosted `mba-m1-arm64`
+runner, so `ci` and `ai-review` use no billed minutes. The reviewer is still a separate job that runs
+only code from the base commit, but it now shares a persistent machine with pull-request code. Point
+`GITFACET_REVIEW_RUNNER` at an ephemeral runner before accepting pull requests from people without
+write access. An Apple-silicon M1 runner can set
 `GITFACET_LOCAL_CACHE=1` and use persistent `/ci-cache/turbo`, BuildKit's `buildkitd` endpoint
 through `GITFACET_BUILDKIT_ADDR`, and a prewarmed `sccache`. The workflow detects matching Node,
 Rust, Lean, cargo tools, Trivy, actionlint, and zizmor versions and skips downloads when they are already
@@ -64,10 +68,18 @@ ARM64. The blocking task shares the web dependency lock and runs
 Changing the Lean model invalidates `formal`. Changing the exported vectors also invalidates `web`.
 
 The separate [`formal-kani` workflow](../.github/workflows/formal-kani.yml) runs
-[`verify-kani.sh`](../formal/scripts/verify-kani.sh) on every pull request, push to `main` and
-manual dispatch. An ephemeral `ubuntu-latest` runner keeps the Kani build directory off the
-self-hosted runner. The job verifies the Kani 0.68.0 bundle checksum on installation and restores
-the matching Rust nightly on cache hits. Only pushes to `main` can save the verifier cache.
+[`verify-kani.sh`](../formal/scripts/verify-kani.sh) on manual dispatch, and on pull requests and
+pushes to `main` that change `server/`, `formal/` or the workflow. It is not a required check: a
+required one would stay pending on the pull requests that this filter skips. It uses the heavy
+runner without a hosted fallback, because hosted minutes are billed. The job verifies the checksum
+of the Kani 0.68.0 bundle for x86-64 or ARM64 on installation and restores the matching Rust nightly
+on cache hits. Only pushes to `main` can save the verifier cache.
+
+On ARM64, Kani needs glibc 2.39 or later (Ubuntu 24.04). Two proofs peak close to 6 GB of memory.
+On a self-hosted runner the job therefore takes a machine-wide lock in `/ci-cache`, waits up to
+50 minutes for a quiet machine
+([`wait-for-quiet-machine.sh`](../formal/scripts/wait-for-quiet-machine.sh)), limits each proof to
+8 GB, and deletes Kani, its Rust nightly and its build directory at the end.
 
 ## Task selection and cache behavior
 
