@@ -798,6 +798,7 @@ def run(args):
     graph_seconds = 0.0
     publication_evidence = {"records": 0, "matched": 0, "status": "not-provided"}
     maintenance_summary = aggregate_maintenance([])
+    maintenance_settle = {"wait_seconds": 0.0, "end_reason": "not-run"}
     gateway_store_paths = None
     push_sequence = []
     grant_timings = {str(k): [] for k in (1, 10, 100, 500)}
@@ -818,6 +819,7 @@ def run(args):
                 "revoke_timings_by_k": revoke_timings,
                 "publication_evidence": publication_evidence,
                 "maintenance": maintenance_summary,
+                "maintenance_settle": maintenance_settle,
             },
         }
         dest = Path(args.report_out)
@@ -921,6 +923,9 @@ def run(args):
                 else "missing-per-push",
             }
             if args.gateway_log and Path(args.gateway_log).is_file():
+                maintenance_settle = settle_gateway_maintenance(
+                    args.gateway_container, args.gateway_log, gateway_store_paths
+                )
                 maintenance_summary = aggregate_maintenance(
                     Path(args.gateway_log).read_text(errors="replace")
                 )
@@ -1005,6 +1010,7 @@ def run(args):
             "incremental_projection": incremental_projection,
             "publication_evidence": publication_evidence,
             "maintenance": maintenance_summary,
+            "maintenance_settle": maintenance_settle,
             "invisible_advance_cmd_old_preserved": None,
             "stale_parent_refused": None,
             "mode_status": mode_status,

@@ -114,7 +114,9 @@ fan-out incremental cohorts. Use `--profile quick` for a CI smoke run.
 
 ## GitHub Actions execution
 
-The manual `load.yml` workflow runs three serialized jobs. The P1 and scenario job runs
+The manual `load.yml` workflow runs three serialized jobs. The `part` input selects `all`, `p1`,
+`engine`, or `gateway`, and skipped parts are recorded in each artifact as requested rather than
+being treated as passing evidence. The P1 and scenario job runs
 `run-load.sh` with the selected profile and uploads scenario measures, gateway logs, fsck logs,
 maintenance evidence, and P1 writer output. With `campaign=true`, it runs a second P1 soak labelled
 `concurrency-50` at `LOAD_P1_MAX_CONCURRENT_PUSHES=50` and uploads its fsck and maintenance files.
@@ -163,5 +165,17 @@ for P1/scenarios, 180 minutes and 14--18 GiB for the release engine benchmark, a
 prove the persistent 12 GiB capacity gate. Only the large P1 profile uses a volume for that gate.
 The large P1 gateway limit is 6 GiB with 512 pids and a Docker volume. The gateway-http runner uses
 4 GiB with 512 pids and a 3 GiB tmpfs.
+
+The month duration estimate is derived from the small artifact rather than a fixed promise. P1 has
+50 writers in each of the concurrency-8 and concurrency-50 bursts plus the five-writer branch
+creation race. Its estimate uses the measured p95 for each series and scales by the requested
+writer count. Engine CLI has 500 cold projections, 48 incremental cells, 7,332 timed facet
+projections, 48 policy-history preparations, and 48 batched untimed catch-up processes. Its
+history-dependent times scale by the month-to-quick commit ratio, while per-facet times scale by K.
+Gateway HTTP has six persona clone rounds, 24 permission pushes total with 12 in each action
+family, and the configured security probe budget across six probe categories.
+The report's measured per-operation medians and p95 values are multiplied by those counts and
+compared with the 150-minute P1 and 180-minute engine and gateway bounds. If any estimate exceeds
+70 percent of its job bound, split that job before starting the large campaign.
 The gateway-http runner uses 4 GiB by default with the same pids and tmpfs limits. These are
 planning bounds. The 12 GiB cache limit remains a release gate, so exceeding it is a NO-GO.
