@@ -1,14 +1,13 @@
 # Declarative infrastructure checks (infra/). Blueprint §7.1, specification §8.1.
 #
 # - verify (static, Trivy, dry run): no secrets, single runner, on every pull request.
-# - plan (oss-demo, apex-bridge, staging, prod): with secrets; on pull requests (never from an
+# - plan (apex-bridge, staging, prod): with secrets; on pull requests (never from an
 #   external fork) and manual runs. infra/envs/stress is validated and dry-run planned by verify,
 #   but not planned here: stress is applied only by stress.yml. Posts/updates one plan summary
 #   comment per root. Not re-run on
 #   the push to main: the pull request plan already covered it, and cd-saas plans again when it
 #   applies.
-# - apply-oss-demo, apply-apex-bridge: manual dispatch on main only with input apply = oss-demo or
-#   apply = apex-bridge. apply-oss-demo keeps the demo image last deployed by cd-demo.yml.
+# - apply-apex-bridge: manual dispatch on main only with input apply = apex-bridge.
 #   apex_mode (keep by default = the recorded position, pages or railway) steers the apex-bridge
 #   plan and apply: cutover and rollback of the gitfacet.com apex (infra/README.md). staging and
 #   prod are applied via cd-saas.yml.
@@ -35,7 +34,7 @@ on:
       apply:
         description: "Root to apply after checks (none = skip apply)"
         type: choice
-        options: [none, oss-demo, apex-bridge]
+        options: [none, apex-bridge]
         default: none
       apex_mode:
         description: "apex-bridge only: where gitfacet.com points (keep = position recorded in the state, pages = former Cloudflare Pages site, railway = production web service)"
@@ -59,7 +58,7 @@ concurrency:
 jobs:
   # Secret-free checks on a single runner: static validation, Trivy scan, dry run.
   verify:
-    # plan and apply-oss-demo need verify, so an inventory dispatch skips them too.
+    # plan needs verify, so an inventory dispatch skips them too.
     if: github.event_name != 'workflow_dispatch' || !inputs.inventory
     runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
@@ -181,7 +180,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        root: [oss-demo, apex-bridge, staging, prod]
+        root: [apex-bridge, staging, prod]
     # staging and prod read directly from the staging and production GitHub environments
     # (same secrets and variables as cd-saas.yml; no separate *-plan environments).
     environment: ${{ matrix.root == 'prod' && 'production' || matrix.root == 'staging' && 'staging' || '' }}
@@ -209,7 +208,7 @@ jobs:
       SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
       GITFACET_ADMIN_ORG_ID: ${{ vars.GITFACET_ADMIN_ORG_ID }}
       # Optional Grafana Cloud settings are supplied by staging/production when configured.
-      # Terraform defaults keep oss-demo and unset environments fail-safe.
+      # Terraform defaults keep unset environments fail-safe.
       TF_VAR_otel_exporter_otlp_endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}
       TF_VAR_otel_exporter_otlp_headers: ${{ secrets.OTEL_EXPORTER_OTLP_HEADERS }}
       TF_VAR_otel_traces_sampler_arg: ${{ vars.OTEL_TRACES_SAMPLER_ARG || (matrix.root == 'prod' && '0.25' || '1') }}
@@ -232,8 +231,6 @@ jobs:
       GH_STORAGE_MUTATION_CONCURRENCY: ${{ vars.GH_STORAGE_MUTATION_CONCURRENCY }}
       GH_STORAGE_MUTATION_MIN_INTERVAL_MS: ${{ vars.GH_STORAGE_MUTATION_MIN_INTERVAL_MS }}
       GH_STORAGE_MAX_RETRIES: ${{ vars.GH_STORAGE_MAX_RETRIES }}
-      TF_VAR_demo_github_repo: ${{ vars.DEMO_GITHUB_REPO }}
-      TF_VAR_demo_github_token: ${{ secrets.DEMO_GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -339,11 +336,6 @@ jobs:
               export TF_VAR_otel_exporter_otlp_headers=plan
             fi
           fi
-          if [[ "$ROOT" == oss-demo ]]; then
-            # Gateway image applied by cd-demo, or a placeholder before its first run.
-            gw=$(tofu -chdir="$dir" output -raw deployed_image 2>/dev/null || true)
-            args+=(-var "gateway_image=${gw:-ghcr.io/gitfacet/gitfacet-gateway-oss:bootstrap}")
-          fi
           if [[ "$ROOT" != apex-bridge ]]; then
             if [[ -z "${TF_VAR_ghcr_pull_username:-}" ]]; then
               export TF_VAR_ghcr_pull_username='plan'
@@ -385,71 +377,6 @@ jobs:
             } else {
               await github.rest.issues.createComment({ owner, repo, issue_number, body });
             }
-
-  apply-oss-demo:
-    needs: [verify]
-    if: github.event_name == 'workflow_dispatch' && inputs.apply == 'oss-demo' && github.ref == 'refs/heads/main'
-    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 30
-    concurrency:
-      group: tofu-apply-oss-demo
-      cancel-in-progress: false
-    env:
-      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
-      INFRA_GITHUB_TOKEN: ${{ secrets.INFRA_GITHUB_TOKEN }}
-      GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
-      GHCR_PULL_USERNAME: ${{ vars.GHCR_PULL_USERNAME }}
-      TF_VAR_demo_github_repo: ${{ vars.DEMO_GITHUB_REPO }}
-      TF_VAR_demo_github_token: ${{ secrets.DEMO_GITHUB_TOKEN }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Detect local runner environment
-        id: runner_env
-        shell: bash
-        run: |
-          set -euo pipefail
-          tofu_prebaked=false
-          expected_tofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env | head -n1)
-          current_tofu=$(tofu version -json 2>/dev/null | jq -r '.terraform_version // empty' 2>/dev/null || true)
-          [ "$current_tofu" = "$expected_tofu" ] && tofu_prebaked=true
-          mkdir -p "$RUNNER_TEMP/tofu-plugin-cache"
-          if [ -n "${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}" ] && [ -d "$GITFACET_TOFU_PLUGIN_CACHE_DIR" ]; then
-            cp -al "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tofu-plugin-cache"/ 2>/dev/null || cp -a "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tofu-plugin-cache"/
-          fi
-          {
-            echo "tofu_prebaked=$tofu_prebaked"
-            echo "tofu_cache_dir=${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}"
-          } >> "$GITHUB_OUTPUT"
-      - name: Tool versions
-        run: grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
-      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
-        if: steps.runner_env.outputs.tofu_prebaked != 'true'
-        with:
-          tofu_version: ${{ env.OPENTOFU_VERSION }}
-          tofu_wrapper: false
-      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        if: steps.runner_env.outputs.tofu_cache_dir == ''
-        with:
-          path: ${{ runner.temp }}/tofu-plugin-cache
-          key: tofu-plugins-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('infra/**/.terraform.lock.hcl') }}
-          restore-keys: tofu-plugins-v1-${{ runner.os }}-${{ runner.arch }}-
-      - name: State database (create if missing)
-        run: bash infra/bootstrap/create-tfstate-db.sh
-      - name: tofu apply oss-demo
-        env:
-          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tofu-plugin-cache
-        run: |
-          set -euo pipefail
-          source infra/scripts/tofu-env.sh
-          tofu -chdir=infra/envs/oss-demo init -input=false
-          # Keeps the gateway image last applied by cd-demo (cd-demo deploys new images).
-          gw=$(tofu -chdir=infra/envs/oss-demo output -raw deployed_image)
-          tofu -chdir=infra/envs/oss-demo apply -auto-approve -lock-timeout=10m -no-color -var "gateway_image=$gw"
 
   apply-apex-bridge:
     needs: [verify]

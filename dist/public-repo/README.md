@@ -15,7 +15,7 @@ This file is an internal note and is not exported. The public repository's READM
 > `schedule` triggers (kept as comments in each file) and the check in
 > `tests/ci/verify-dist-and-workflows.sh`. The `public-export` CI task still verifies the export.
 
-1. A merge to `main` here triggers the normal delivery chain (`cd-dist`, then `cd-e2e-live`).
+1. A merge to `main` here triggers the normal delivery chain (`cd-e2e-live` directly after `ci`).
 2. After that succeeds, `cd-public-pr` assembles the export, verifies it completely, pushes
    the `sync/oss-main` branch to the public repo, and opens (or updates) a pull request.
 3. **A human reviews and merges** that pull request into `main` on the public repo. No
@@ -43,7 +43,7 @@ site, infra, or internal docs does not open one.
 
 **Never exported**: `server/modules/tenant-saas`,
 `server/crates/saas`, `dist/Dockerfile.saas`, `dist/saas`, `web/`, `infra/`, `docs/security/`,
-`docs/design/`, `openspec/`, `dist/release/`.
+`docs/design/`, and `openspec/`.
 
 `server/Cargo.toml` and `server/Cargo.lock` are rewritten to drop the two private packages.
 `tests/ci/verify-public-export.sh` rejects the export if any private path, package name,

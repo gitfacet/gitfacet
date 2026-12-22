@@ -1,7 +1,7 @@
 # Build cross-platform release archives for the `gfct` CLI and publish them (plus the Homebrew
 # formula `Formula/gfct.rb`) to the public tap repository `gitfacet/homebrew-tap`.
 #
-# Security model (mirrors cd-dist.yml / cd-public-pr.yml):
+# Security model (mirrors the live delivery workflow / cd-public-pr.yml):
 # - `version`, `build`, and `package` are read-only (persist-credentials: false) and hold no
 #   external write tokens. `package` produces a verified bundle + SHA256 digest.
 # - `publish` runs in the protected `cli-release` environment with `permissions: {}` and executes no

@@ -67,3 +67,6 @@ This record captures the substantive decisions; the details of the fixes are in 
 - Implementation deltas: [`saas-josh-pool/design.md`](../../openspec/changes/archive/2026-12-14-saas-josh-pool/design.md), [`saas-web-github-app/design.md`](../../openspec/changes/saas-web-github-app/design.md), [`passe2-coeur-modulaire/design.md`](../../openspec/changes/passe2-coeur-modulaire/design.md)
 - [`ci.yml`](../../.github/workflows/ci.yml), [`cd-dist.yml`](../../.github/workflows/cd-dist.yml), [`dist/Dockerfile.saas`](../../dist/Dockerfile.saas)
 - Issues #15, #26
+
+
+**2026-12-22 note.** The `cd-dist` write workflow was removed. Live E2E now follows `ci` directly with read-only permissions and a verified marker artifact.

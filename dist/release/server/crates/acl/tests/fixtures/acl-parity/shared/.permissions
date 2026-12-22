@@ -1,7 +1,0 @@
-version: 2
-inherit: false
-files:
-  public.md:
-    inherit: false
-    grants:
-      "@all": read

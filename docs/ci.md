@@ -66,8 +66,11 @@ Changing the Lean model invalidates `formal`. Changing the exported vectors also
 ## Task selection and cache behavior
 
 Pull requests and ordinary pushes build the list from `bash tests/ci/tasks.sh list`. A push to
-`main`, or a manual run with `full_run` enabled, adds `sbom`. `GITFACET_DIST_RELEASE_EDIT` is set
-from `tasks.sh dist-release-edit` for pull requests, preserving the distribution-release behavior.
+`main`, or a manual run with `full_run` enabled, adds `sbom`. The live delivery workflow starts
+directly from a successful `ci` push run and decides independently whether shipped inputs changed.
+The SaaS delivery workflow also starts from that successful `ci` run and handles staging and
+production image delivery. The two workflows run in parallel, so live E2E does not gate the SaaS
+workflow and the SaaS workflow does not consume a live artifact.
 The manual `profile` input adds Turborepo's `--profile` flag. `full_run` adds `--force`, and a
 `main` push forces `sbom` so its release artifact is always produced.
 

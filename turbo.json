@@ -120,7 +120,6 @@
         "deny.toml",
         "dist/**",
         ".trivyignore*",
-        "!dist/release/**",
         "!**/target/**",
         "!**/node_modules/**",
         "!**/.work/**",
@@ -162,7 +161,6 @@
         "deny.toml",
         "dist/**",
         ".trivyignore*",
-        "!dist/release/**",
         "!**/target/**",
         "!**/node_modules/**",
         "!**/.work/**",
@@ -202,7 +200,6 @@
         "deny.toml",
         "dist/**",
         ".trivyignore*",
-        "!dist/release/**",
         "!**/target/**",
         "!**/node_modules/**",
         "!**/.work/**",
@@ -390,7 +387,6 @@
         "dist/**",
         "tests/ci/verify-dist-and-workflows.sh",
         ".trivyignore*",
-        "!dist/release/**",
         "!**/target/**",
         "!**/node_modules/**",
         "!**/.work/**",
@@ -421,7 +417,6 @@
       ],
       "outputs": [],
       "env": [
-        "GITFACET_DIST_RELEASE_EDIT"
       ]
     },
     "e2e-security-1": {
@@ -433,7 +428,6 @@
         "deny.toml",
         "dist/**",
         ".trivyignore*",
-        "!dist/release/**",
         "!**/target/**",
         "!**/node_modules/**",
         "!**/.work/**",
@@ -464,7 +458,6 @@
       ],
       "outputs": [],
       "env": [
-        "GITFACET_DIST_RELEASE_EDIT"
       ]
     },
     "e2e-security-2": {
@@ -476,7 +469,6 @@
         "deny.toml",
         "dist/**",
         ".trivyignore*",
-        "!dist/release/**",
         "!**/target/**",
         "!**/node_modules/**",
         "!**/.work/**",
@@ -507,7 +499,6 @@
       ],
       "outputs": [],
       "env": [
-        "GITFACET_DIST_RELEASE_EDIT"
       ]
     },
     "image-scan": {
@@ -516,7 +507,6 @@
         "server/**",
         "cli/**",
         ".trivyignore*",
-        "!dist/release/**",
         "!**/target/**",
         "!**/node_modules/**",
         "!**/.work/**",
@@ -547,7 +537,6 @@
       ],
       "outputs": [],
       "env": [
-        "GITFACET_DIST_RELEASE_EDIT"
       ]
     },
     "sbom": {
@@ -559,7 +548,6 @@
         ".trivyignore*",
         "web/package.json",
         "web/package-lock.json",
-        "!dist/release/**",
         "!**/target/**",
         "!**/node_modules/**",
         "!**/.work/**",
@@ -828,7 +816,6 @@
         "deny.toml",
         "dist/**",
         ".trivyignore*",
-        "!dist/release/**",
         "!**/target/**",
         "!**/node_modules/**",
         "!**/.work/**",
@@ -859,7 +846,6 @@
       ],
       "outputs": [],
       "env": [
-        "GITFACET_DIST_RELEASE_EDIT"
       ]
     },
     "e2e-load-2": {
@@ -871,7 +857,6 @@
         "deny.toml",
         "dist/**",
         ".trivyignore*",
-        "!dist/release/**",
         "!**/target/**",
         "!**/node_modules/**",
         "!**/.work/**",
@@ -902,7 +887,6 @@
       ],
       "outputs": [],
       "env": [
-        "GITFACET_DIST_RELEASE_EDIT"
       ]
     },
     "e2e-load-3": {
@@ -914,7 +898,6 @@
         "deny.toml",
         "dist/**",
         ".trivyignore*",
-        "!dist/release/**",
         "!**/target/**",
         "!**/node_modules/**",
         "!**/.work/**",
@@ -945,7 +928,6 @@
       ],
       "outputs": [],
       "env": [
-        "GITFACET_DIST_RELEASE_EDIT"
       ]
     }
   }
