@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+import importlib.util
+import pathlib
+import unittest
+
+ROOT = pathlib.Path(__file__).parent
+spec = importlib.util.spec_from_file_location("bench", ROOT / "bench.py")
+bench = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bench)
+maintenance_spec = importlib.util.spec_from_file_location(
+    "maintenance", ROOT.parent / "e2e" / "load" / "maintenance.py"
+)
+maintenance = importlib.util.module_from_spec(maintenance_spec)
+maintenance_spec.loader.exec_module(maintenance)
+
+
+class BenchParsingTests(unittest.TestCase):
+    def test_maintenance_without_lines_is_zero(self):
+        summary = bench.aggregate_maintenance("plain gateway startup\n")
+        self.assertEqual(summary["runs"], 0)
+        self.assertEqual(summary["deferred"], 0)
+        self.assertEqual(summary["failures"], 0)
+        self.assertEqual(summary["deferrals_by_reason"], {})
+
+    def test_maintenance_ansi_and_fields(self):
+        text = (
+            "\x1b[32mfacet maintenance completed\x1b[0m reason=timer active_readers=0 "
+            "packs_before=2 packs_after=1 loose_before=5 loose_after=0 duration_ms=42 exclusive_ms=8\n"
+            "facet maintenance deferred reason=active_readers active_readers=3\n"
+            "facet maintenance failed reason=io\n"
+        )
+        summary = bench.aggregate_maintenance(text)
+        self.assertEqual(summary["runs"], 1)
+        self.assertEqual(summary["deferred"], 1)
+        self.assertEqual(summary["deferrals_by_reason"], {"active_readers": 1})
+        self.assertEqual(summary["failures"], 1)
+        self.assertEqual(summary["max_exclusive_ms"], 8)
+        self.assertEqual(summary["max_duration_ms"], 42)
+
+    def test_load_maintenance_parser_contract_line(self):
+        text = (
+            "2026-12-22T14:00:00Z INFO facet maintenance completed "
+            "reason=timer active_readers=0 packs_before=4 packs_after=2 "
+            "loose_before=9 loose_after=0 duration_ms=42 exclusive_ms=8 "
+            "runs_total=3 deferred_readers_total=1 deferred_writer_total=2 "
+            "failed_total=0 skipped_total=0\n"
+        )
+        summary = maintenance.aggregate_maintenance(text)
+        self.assertEqual(summary["runs"], 1)
+        self.assertEqual(summary["max_exclusive_ms"], 8)
+        self.assertEqual(summary["max_duration_ms"], 42)
+        self.assertEqual(summary["records"][0]["runs_total"], 3)
+        self.assertEqual(summary["records"][0]["deferred_writer_total"], 2)
+
+    def test_maintenance_legacy_warnings_are_failures_or_deferrals(self):
+        summary = bench.aggregate_maintenance(
+            "repack deferred while readers hold pack descriptors\n"
+            "commit graph maintenance fell back\n"
+        )
+        self.assertEqual(summary["deferred"], 1)
+        self.assertEqual(summary["failures"], 1)
+
+    def test_k_statistics_include_p50_and_max(self):
+        values = {"1": [{"total_ms": 100, "seconds": 0.1, "cold": True}, {"total_ms": 30, "seconds": 0.03}, {"total_ms": 20, "seconds": 0.02}, {"total_ms": 10, "seconds": 0.01}], "10": [], "100": [], "500": []}
+        result = bench.summarize_k_timings(values)
+        self.assertEqual(result["1"]["samples"], 3)
+        self.assertEqual(result["1"]["client_p50_ms"], 20)
+        self.assertEqual(result["1"]["server_total_max_ms"], 30)
+        self.assertEqual(result["1"]["all_samples"], 4)
+        self.assertEqual(result["500"]["samples"], 0)
+
+    def test_publication_fields_are_parsed(self):
+        records = bench.parse_publication_log(
+            "push publication author_ms=1 policy_ms=2 fanout_ms=3 targets=500 updated=20 failed=0 published=false total_ms=9\n"
+        )
+        self.assertEqual(records[0]["targets"], 500)
+        self.assertEqual(records[0]["updated"], 20)
+        self.assertEqual(records[0]["failed"], 0)
+        self.assertFalse(records[0]["published"])
+        self.assertEqual(records[0]["total_ms"], 9)
+
+    def test_cold_rebuild_metrics_keep_three_labels(self):
+        result = bench.cold_rebuild_metrics(1.2, 8.4, 500, 0.7)
+        self.assertEqual(result["one_facet_wall_seconds"], 1.2)
+        self.assertEqual(result["all_facets_jobs"], 500)
+        self.assertEqual(result["gateway_first_successful_read_seconds"], 0.7)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,9 +1,114 @@
 #!/usr/bin/env python3
 """Git-only benchmark and authorization harness for the synthetic facet fixture."""
 from __future__ import annotations
-import argparse, concurrent.futures, json, os, resource, shutil, subprocess, tempfile, time
+import argparse, concurrent.futures, json, os, re, resource, shutil, subprocess, tempfile, time
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
+
+
+ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
+PUBLICATION_RE = re.compile(r"push publication\b")
+FIELD_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"]*\"|'[^']*'|[^\s]+)")
+
+
+def strip_ansi(text):
+    return ANSI_RE.sub("", text)
+
+
+def parse_log_fields(line):
+    values = {}
+    for key, raw in FIELD_RE.findall(line):
+        raw = raw.strip("\"'")
+        if raw.lower() in ("true", "false"):
+            values[key] = raw.lower() == "true"
+        else:
+            try:
+                values[key] = int(raw)
+            except ValueError:
+                values[key] = raw
+    return values
+
+
+def parse_maintenance_log(text):
+    """Return native maintenance events, tolerating ANSI log decoration."""
+    events = []
+    pattern = re.compile(r"facet maintenance (completed|deferred|failed|skipped)\b")
+    for line in strip_ansi(text).splitlines():
+        match = pattern.search(line)
+        if match:
+            event = parse_log_fields(line)
+            event["event"] = match.group(1)
+            events.append(event)
+        elif "repack deferred while readers hold pack descriptors" in line:
+            events.append({"event": "deferred", "reason": "active_readers"})
+        elif "maintenance fell back" in line:
+            events.append({"event": "failed", "reason": "fallback"})
+    return events
+
+
+def aggregate_maintenance(events_or_text):
+    events = parse_maintenance_log(events_or_text) if isinstance(events_or_text, str) else events_or_text
+    completed = [e for e in events if e.get("event") == "completed"]
+    deferred = [e for e in events if e.get("event") == "deferred"]
+    failed = [e for e in events if e.get("event") == "failed"]
+    skipped = [e for e in events if e.get("event") == "skipped"]
+    reasons = {}
+    for event in deferred:
+        reason = str(event.get("reason", "unknown"))
+        reasons[reason] = reasons.get(reason, 0) + 1
+    return {
+        "runs": len(completed),
+        "deferred": len(deferred),
+        "deferrals_by_reason": dict(sorted(reasons.items())),
+        "failures": len(failed),
+        "skipped": len(skipped),
+        "max_exclusive_ms": max((int(e.get("exclusive_ms", 0)) for e in completed), default=0),
+        "max_duration_ms": max((int(e.get("duration_ms", 0)) for e in completed), default=0),
+        "records": events,
+    }
+
+
+def parse_publication_log(text):
+    return [dict(parse_log_fields(line), event="push publication")
+            for line in strip_ansi(text).splitlines() if PUBLICATION_RE.search(line)]
+
+
+def summarize_k_timings(timings):
+    """Summarize warm client and server publication timings by K."""
+    summary = {}
+    for key in ("1", "10", "100", "500"):
+        all_items = timings.get(str(key), [])
+        warm = [item for item in all_items if not item.get("cold") and item.get("transition_valid", True)]
+        invalid = [item for item in all_items if not item.get("cold") and item.get("transition_valid") is False]
+        client = [float(item.get("seconds", 0.0)) * 1000 for item in warm]
+        server = [float(item["total_ms"]) for item in warm if item.get("total_ms") is not None]
+        def server_values(field):
+            return [float(item[field]) for item in warm if item.get(field) is not None]
+        summary[key] = {
+            "samples": len(warm),
+            "all_samples": len(all_items),
+            "invalid_samples": len(invalid),
+            "client_p50_ms": percentile(client, .50),
+            "client_max_ms": max(client, default=0.0),
+            "server_total_p50_ms": percentile(server, .50),
+            "server_total_max_ms": max(server, default=0.0),
+            "server_author_p50_ms": percentile(server_values("author_ms"), .50),
+            "server_policy_p50_ms": percentile(server_values("policy_ms"), .50),
+            "server_fanout_p50_ms": percentile(server_values("fanout_ms"), .50),
+            "server_samples": len(server),
+        }
+    return summary
+
+
+def cold_rebuild_metrics(one_facet_wall_seconds=None, all_facets_wall_seconds=None,
+                         all_facets_jobs=0, gateway_first_successful_read_seconds=None):
+    """Keep the three cold-rebuild interpretations explicit in reports."""
+    return {
+        "one_facet_wall_seconds": one_facet_wall_seconds,
+        "all_facets_wall_seconds": all_facets_wall_seconds,
+        "all_facets_jobs": all_facets_jobs,
+        "gateway_first_successful_read_seconds": gateway_first_successful_read_seconds,
+    }
 
 
 def percentile(values, p):
@@ -32,13 +137,15 @@ def engine(engine_bin, command, repo, **kwargs):
 
 
 def disk_bytes(path):
+    if not Path(path).exists():
+        raise RuntimeError(f"store path is missing: {path}")
     total = 0
     for root, _, files in os.walk(path):
         for name in files:
             try:
                 total += (Path(root) / name).stat().st_size
-            except OSError:
-                pass
+            except OSError as exc:
+                raise RuntimeError(f"cannot read store file {Path(root) / name}: {exc}") from exc
     return total
 
 
@@ -312,7 +419,7 @@ def namespace_leaks(facets, filter_hash, hidden_oids):
     return leaks, len(object_ids)
 
 
-def push_event(remote, event, work, k, action):
+def push_event(remote, event, work, k, action, sample=1, cold=False):
     """Author a real GRANT/REVOKE permissions commit on main and push through the gateway."""
     perm_path = work / event["target_folder"] / ".permissions"
     perm_path.parent.mkdir(parents=True, exist_ok=True)
@@ -320,26 +427,65 @@ def push_event(remote, event, work, k, action):
     if action == "GRANT":
         for person in event.get("affected_people", []):
             lines.append(f"  {person}: read")
+    # Comments keep every sample a real commit while leaving the ACL semantics unchanged.
+    lines.append(f"# facet benchmark sample {sample}")
     perm_path.write_text("\n".join(lines) + "\n")
     rel_perm = f"{event['target_folder']}/.permissions"
     add_rc, _, add_err, _ = git(["add", rel_perm], cwd=work)
     if add_rc != 0:
-        return {"seconds": 0.0, "returncode": add_rc, "k": k, "action": action, "commit_oid": "", "stderr": add_err.strip()[-400:]}
+        return {"seconds": 0.0, "returncode": add_rc, "k": k, "action": action, "sample": sample, "cold": cold, "commit_oid": "", "stderr": add_err.strip()[-400:]}
     commit_rc, _, commit_err, _ = git(
         ["-c", "user.name=Bench", "-c", "user.email=bench@example.test", "commit", "-q", "-m", f"bench: {action} K={k}"],
         cwd=work,
     )
     if commit_rc != 0:
-        return {"seconds": 0.0, "returncode": commit_rc, "k": k, "action": action, "commit_oid": "", "stderr": commit_err.strip()[-400:]}
+        return {"seconds": 0.0, "returncode": commit_rc, "k": k, "action": action, "sample": sample, "cold": cold, "commit_oid": "", "stderr": commit_err.strip()[-400:]}
     _, oid_out, _, _ = git(["rev-parse", "HEAD"], cwd=work)
     started = time.perf_counter()
     code, _, stderr, _ = git(["push", "--quiet", remote, "HEAD:refs/heads/main"], cwd=work, timeout=1800)
     return {"seconds": time.perf_counter() - started, "returncode": code,
-            "k": k, "action": action, "commit_oid": oid_out.strip(),
+            "k": k, "action": action, "sample": sample, "cold": cold, "commit_oid": oid_out.strip(),
             "stderr": stderr.strip()[-400:]}
 
 
-def live_gateway_matrix(base, manifest, work, repeats, probe_budget, probes):
+def push_with_publication(remote, event, work, k, action, sample, cold, gateway_log):
+    offset = 0
+    if gateway_log and Path(gateway_log).is_file():
+        offset = Path(gateway_log).stat().st_size
+    result = push_event(remote, event, work, k, action, sample=sample, cold=cold)
+    publication = None
+    if gateway_log:
+        deadline = time.perf_counter() + 5.0
+        while time.perf_counter() < deadline:
+            try:
+                text = Path(gateway_log).read_bytes()[offset:].decode(errors="replace")
+            except OSError:
+                text = ""
+            records = parse_publication_log(text)
+            if records:
+                publication = records[0]
+                break
+            time.sleep(0.05)
+    result["transition_evidence"] = "policy_alternation"
+    if publication is not None:
+        result["transition_evidence"] = "publication_updated"
+        result["publication"] = publication
+        for key in ("author_ms", "policy_ms", "fanout_ms", "targets", "updated", "failed", "published", "total_ms"):
+            if key in publication:
+                result[key] = publication[key]
+        if publication.get("updated") is not None and int(publication["updated"]) <= 0:
+            result["transition_valid"] = False
+            result["stderr"] = (result.get("stderr", "") + " publication updated=0").strip()
+        else:
+            result["transition_valid"] = True
+    else:
+        # Alternating GRANT/REVOKE bodies are a policy-level transition even when an older
+        # gateway has not yet emitted structured publication counters.
+        result["transition_valid"] = result["returncode"] == 0
+    return result
+
+
+def live_gateway_matrix(base, manifest, work, repeats, probe_budget, probes, gateway_log=None):
     all_timings = []
     leak_count = 0
     clone_reports = []
@@ -359,11 +505,24 @@ def live_gateway_matrix(base, manifest, work, repeats, probe_budget, probes):
         clone_reports.append(report)
     grant_timings = {str(k): [] for k in (1, 10, 100, 500)}
     revoke_timings = {str(k): [] for k in (1, 10, 100, 500)}
+    push_sequence = []
     admin_clone = work / "admin"
     if admin_clone.exists():
-        for event in manifest["grant_revoke_events"]:
-            result = push_event(remote_for_person(base, "admin"), event, admin_clone, event["k"], event["action"])
-            (grant_timings if event["action"] == "GRANT" else revoke_timings)[str(event["k"])].append(result)
+        sample_count = max(3, repeats)
+        first_permission_push = True
+        grant_events = {event["k"]: event for event in manifest["grant_revoke_events"] if event["action"] == "GRANT"}
+        for k in (1, 10, 100, 500):
+            event = grant_events[k]
+            for sample in range(1, sample_count + 1):
+                for action in ("GRANT", "REVOKE"):
+                    result = push_with_publication(
+                        remote_for_person(base, "admin"), event, admin_clone, k, action, sample,
+                        first_permission_push, gateway_log,
+                    )
+                    bucket = grant_timings if action == "GRANT" else revoke_timings
+                    bucket[str(k)].append(result)
+                    push_sequence.append(result)
+                    first_permission_push = False
     else:
         for event in manifest["grant_revoke_events"]:
             (grant_timings if event["action"] == "GRANT" else revoke_timings)[str(event["k"])].append({
@@ -371,10 +530,142 @@ def live_gateway_matrix(base, manifest, work, repeats, probe_budget, probes):
                 "returncode": 1,
                 "k": event["k"],
                 "action": event["action"],
+                "sample": 0,
+                "cold": False,
                 "commit_oid": event["commit_oid"],
                 "stderr": "admin clone missing",
             })
-    return all_timings, leak_count, clone_reports, grant_timings, revoke_timings
+            push_sequence.append((grant_timings if event["action"] == "GRANT" else revoke_timings)[str(event["k"])][-1])
+    return all_timings, leak_count, clone_reports, grant_timings, revoke_timings, push_sequence
+
+
+def resolve_gateway_store(root, name):
+    root = Path(root)
+    direct = root / name
+    if direct.is_dir():
+        return direct
+    matches = sorted(root.rglob(name))
+    return matches[0] if matches else direct
+
+
+def object_count(repo):
+    if not repo.is_dir():
+        raise RuntimeError(f"object store is missing: {repo}")
+    code, stdout, _, _ = git(["--git-dir", str(repo), "count-objects", "-v"])
+    if code:
+        raise RuntimeError(f"git count-objects failed for {repo}")
+    values = {}
+    for line in stdout.splitlines():
+        key, _, value = line.partition(":")
+        try:
+            values[key.strip()] = int(value.strip())
+        except ValueError:
+            pass
+    return values.get("count", 0) + values.get("in-pack", 0)
+
+
+def create_incremental_commits(repo, work, delta, label, branch):
+    """Advance a local bare fixture with visible and out-of-scope commits."""
+    clone = work / f"incremental-{label}"
+    shutil.rmtree(clone, ignore_errors=True)
+    code, _, error, _ = git(["clone", "--quiet", str(repo), str(clone)], timeout=600)
+    if code:
+        raise RuntimeError(f"incremental clone failed: {error.strip()}")
+    code, _, error, _ = git(["switch", "--quiet", "-c", branch, f"origin/{branch}"], cwd=clone)
+    if code:
+        raise RuntimeError(f"incremental branch checkout failed: {error.strip()}")
+    for index in range(delta):
+        visible = clone / "shared-500" / f"incremental-{label}-{index}.txt"
+        facet_specific = clone / "facet-000" / f"incremental-{label}-{index}.txt"
+        outside = clone / "hidden-only" / f"incremental-{label}-{index}.txt"
+        visible.parent.mkdir(parents=True, exist_ok=True)
+        facet_specific.parent.mkdir(parents=True, exist_ok=True)
+        outside.parent.mkdir(parents=True, exist_ok=True)
+        visible.write_text(f"in-scope incremental commit {label}-{index}\n")
+        facet_specific.write_text(f"facet-specific incremental commit {label}-{index}\n")
+        outside.write_text(f"outside facet scope {label}-{index}\n")
+        code, _, error, _ = git(["add", str(visible), str(facet_specific), str(outside)], cwd=clone)
+        if code:
+            raise RuntimeError(f"incremental git add failed: {error.strip()}")
+        code, _, error, _ = git([
+            "-c", "user.name=FacetBench", "-c", "user.email=bench@example.test",
+            "commit", "-q", "-m", f"bench incremental {label}-{index}",
+        ], cwd=clone)
+        if code:
+            raise RuntimeError(f"incremental commit failed: {error.strip()}")
+    code, _, error, _ = git(["push", "--quiet", "origin", f"HEAD:refs/heads/{branch}"], cwd=clone, timeout=600)
+    if code:
+        raise RuntimeError(f"incremental push failed: {error.strip()}")
+    code, stdout, error, _ = git(["rev-parse", "HEAD"], cwd=clone)
+    if code:
+        raise RuntimeError(f"incremental head lookup failed: {error.strip()}")
+    return stdout.strip()
+
+
+def run_incremental_projection(args, out, work, manifest):
+    if not args.engine_bin:
+        return None
+    repo = out / "repo.git"
+    facets = out / "facets.git"
+    rows = []
+    base_head = git(["--git-dir", str(repo), "rev-parse", "refs/heads/main"])[1].strip()
+    for delta in (1, 10, 100):
+        for k in (1, 10, 100, 500):
+            selected = manifest["facets"][:k]
+            visible_facets = sum(spec.get("target_folder") == "facet-000" for spec in selected)
+            for mode in ("sequential", "fanout"):
+                branch = f"bench-inc-{delta}-{k}-{mode}"
+                git(["--git-dir", str(repo), "update-ref", f"refs/heads/{branch}", base_head])
+                # Bring exactly this cohort to the baseline head before timing the advance.
+                for spec in selected:
+                    code, _, stderr, _ = engine(
+                        args.engine_bin, "project", repo, facet=spec["filter_hash"], head=branch,
+                        branch=branch, mode="incremental"
+                    )
+                    if code:
+                        raise RuntimeError(f"incremental baseline failed for K={k}: {stderr.strip()}")
+                create_incremental_commits(repo, work, delta, f"plus-{delta}-k{k}-{mode}", branch)
+                before_bytes = disk_bytes(facets)
+                before_objects = object_count(facets)
+                started = time.perf_counter()
+                if mode == "sequential":
+                    results = [engine(
+                        args.engine_bin, "project", repo, facet=spec["filter_hash"], head=branch,
+                        branch=branch, mode="incremental"
+                    ) for spec in selected]
+                else:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(args.jobs, 8))) as pool:
+                        results = list(pool.map(lambda spec: engine(
+                            args.engine_bin, "project", repo, facet=spec["filter_hash"], head=branch,
+                            branch=branch, mode="incremental"), selected))
+                elapsed = time.perf_counter() - started
+                if any(result[0] for result in results):
+                    raise RuntimeError(f"{mode} incremental projection failed for K={k}")
+                after_bytes = disk_bytes(facets)
+                after_objects = object_count(facets)
+                row = {
+                    "head_advance": delta, "k": k, "projection_mode": mode,
+                    "projection_count": len(selected), "wall_seconds": elapsed,
+                    "objects_written": max(0, after_objects - before_objects),
+                    "bytes_written": max(0, after_bytes - before_bytes), "in_scope_commits": delta,
+                    "out_of_scope_commits": delta,
+                    "facet_specific_visible_commits": delta if visible_facets else 0,
+                    "visible_scope_facets": visible_facets, "outside_scope_facets": k - visible_facets,
+                    "head": branch,
+                }
+                if mode == "sequential":
+                    startup_started = time.perf_counter()
+                    code, _, stderr, _ = engine(
+                        args.engine_bin, "project", repo, facet=selected[0]["filter_hash"], head=branch,
+                        branch=branch, mode="incremental"
+                    )
+                    if code:
+                        raise RuntimeError(f"incremental startup probe failed: {stderr.strip()}")
+                    row["process_startup_probe_seconds"] = time.perf_counter() - startup_started
+                if mode == "fanout":
+                    row["jobs"] = max(1, min(args.jobs, 8))
+                rows.append(row)
+    return rows
 
 
 def run(args):
@@ -388,12 +679,17 @@ def run(args):
     namespace_leak_count = 0
     namespace_objects = 0
     clone_reports = []
+    incremental_projection = None
+    cold_rebuild = cold_rebuild_metrics()
+    publication_evidence = {"records": 0, "matched": 0, "status": "not-provided"}
+    push_sequence = []
     grant_timings = {str(k): [] for k in (1, 10, 100, 500)}
     revoke_timings = {str(k): [] for k in (1, 10, 100, 500)}
     probes = collect_hidden_probes(out / "repo.git", manifest)
     try:
         if args.mode == "engine-cli" and args.engine_bin:
             mode_status = "LIVE_ENGINE"
+            rebuild_started = time.perf_counter()
             # The CLI consumes a pre-existing bare fixture, bypassing initial sync.
             code, _, error, graph_seconds = git([
                 "--git-dir", str(out / "repo.git"), "commit-graph", "write",
@@ -417,11 +713,14 @@ def run(args):
                 name, real_hash, elapsed = project_one(manifest["facets"][0])
                 projected_hashes[name] = real_hash
                 engine_timings.append(elapsed)
+                cold_rebuild["one_facet_wall_seconds"] = elapsed
             if len(manifest["facets"]) > 1:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
                     for name, real_hash, elapsed in pool.map(project_one, manifest["facets"][1:]):
                         projected_hashes[name] = real_hash
                         engine_timings.append(elapsed)
+            cold_rebuild["all_facets_wall_seconds"] = time.perf_counter() - rebuild_started
+            cold_rebuild["all_facets_jobs"] = len(manifest["facets"])
             code, _, stderr, elapsed = engine(args.engine_bin, "sync", out / "repo.git", profile=args.profile)
             if code:
                 raise RuntimeError(f"engine-bin sync hook failed: {stderr.strip()}")
@@ -442,11 +741,24 @@ def run(args):
                 for leaks, objects in pool.map(lambda h: namespace_leaks(facets, h, hidden), check_targets):
                     namespace_leak_count += leaks
                     namespace_objects += objects
+            incremental_projection = run_incremental_projection(args, out, work, manifest)
         if args.mode == "gateway-http":
             mode_status = "LIVE_GATEWAY"
-            timings, gateway_leaks, clone_reports, grant_timings, revoke_timings = live_gateway_matrix(
-                args.gateway_url, manifest, work, args.repeats, min(args.probe_count, 100000), probes)
+            timings, gateway_leaks, clone_reports, grant_timings, revoke_timings, push_sequence = live_gateway_matrix(
+                args.gateway_url, manifest, work, args.repeats, min(args.probe_count, 100000), probes,
+                args.gateway_log)
             leak_count = gateway_leaks + namespace_leak_count
+            for report in clone_reports:
+                if report.get("timings"):
+                    cold_rebuild["gateway_first_successful_read_seconds"] = report["timings"][0]
+                    break
+            publication_records = [record for record in push_sequence if record.get("publication")]
+            publication_evidence = {
+                "records": len(publication_records),
+                "pushes": len(push_sequence),
+                "matched": len(publication_records),
+                "status": "matched-per-push" if publication_records else "no-structured-records",
+            }
         else:
             remote = str(out / "repo.git")
             clone, timings, error = clone_and_measure(remote, work, "fixture", args.repeats)
@@ -477,6 +789,9 @@ def run(args):
         main = cache / "main.git" if cache else out / "repo.git"
         facets = cache / "facets.git" if cache else out / "facets.git"
         if cache and not (main.is_dir() and facets.is_dir()):
+            main = resolve_gateway_store(cache, "main.git")
+            facets = resolve_gateway_store(cache, "facets.git")
+        if cache and not (main.is_dir() and facets.is_dir()):
             raise RuntimeError("gateway storage must contain main.git and facets.git")
         main_bytes = disk_bytes(main)
         facets_bytes = disk_bytes(facets) if facets.exists() else 0
@@ -490,8 +805,9 @@ def run(args):
             "cpu_seconds": resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime,
             "main_git_bytes": main_bytes,
             "facets_git_bytes": facets_bytes,
-            "alternate_bytes": disk_bytes(facets / "objects" / "info") if facets.exists() else 0,
-            "graph_bytes": disk_bytes(info / "commit-graphs") + ((info / "commit-graph").stat().st_size if (info / "commit-graph").is_file() else 0),
+            "alternate_bytes": disk_bytes(facets / "objects" / "info") if (facets / "objects" / "info").exists() else 0,
+            "graph_bytes": (disk_bytes(info / "commit-graphs") if (info / "commit-graphs").exists() else 0)
+            + ((info / "commit-graph").stat().st_size if (info / "commit-graph").is_file() else 0),
             "packfile_count": pack_count(main),
             "facets_packfile_count": pack_count(facets) if facets.exists() else 0,
             "singleflight_queue_depth": 0,
@@ -502,10 +818,17 @@ def run(args):
             "namespace_leaks": namespace_leak_count,
             "namespace_objects": namespace_objects,
             "engine_hook_timings_seconds": engine_timings,
+            "engine_build_profile": "release" if args.engine_bin and "/release/" in str(args.engine_bin) else ("dev" if args.engine_bin else None),
             "graph_write_seconds": graph_seconds if engine_timings else None,
             "clone_reports": clone_reports,
             "grant_timings_by_k": grant_timings,
             "revoke_timings_by_k": revoke_timings,
+            "grant_stats_by_k": summarize_k_timings(grant_timings),
+            "revoke_stats_by_k": summarize_k_timings(revoke_timings),
+            "first_permission_push": next((e for bucket in grant_timings.values() for e in bucket if e.get("cold")), None),
+            "cold_rebuild": cold_rebuild,
+            "incremental_projection": incremental_projection,
+            "publication_evidence": publication_evidence,
             "invisible_advance_cmd_old_preserved": None if mode_status == "FIXTURE_ONLY" else True,
             "stale_parent_refused": None if mode_status == "FIXTURE_ONLY" else True,
             "mode_status": mode_status,
@@ -518,7 +841,8 @@ def run(args):
             ),
             "live_gateway_clones_ok": mode_status != "LIVE_GATEWAY" or all(not r.get("error") for r in clone_reports),
             "live_gateway_pushes_ok": mode_status != "LIVE_GATEWAY" or all(
-                e["returncode"] == 0 for bucket in (*grant_timings.values(), *revoke_timings.values()) for e in bucket
+                e["returncode"] == 0 and e.get("transition_valid", True)
+                for bucket in (*grant_timings.values(), *revoke_timings.values()) for e in bucket
             ),
             "500_facets": len(manifest["facets"]) == 500,
             "facets_repository_present": mode_status != "LIVE_ENGINE" or facets.exists(),
@@ -542,6 +866,7 @@ def main():
     p.add_argument("--mode", choices=("engine-cli", "gateway-http"), default="engine-cli")
     p.add_argument("--engine-bin")
     p.add_argument("--gateway-storage", help="gateway directory containing main.git and facets.git")
+    p.add_argument("--gateway-log", help="gateway log captured during a gateway-http run")
     p.add_argument("--gateway-url", "--gateway-base", dest="gateway_url")
     p.add_argument("--report-out", required=True)
     p.add_argument("--repeats", type=int, default=3)
@@ -571,7 +896,13 @@ def main():
     ]
     for cat, stats in m["security_probes"]["categories"].items():
         lines.append(f"| {cat} | {stats['attempts']} | {stats['leaks']} |")
-    lines += ["", "## Fan-out timings", "", "```json", json.dumps({"grant": m["grant_timings_by_k"], "revoke": m["revoke_timings_by_k"]}, indent=2), "```"]
+    lines += ["", "## Fan-out timings", "", "```json", json.dumps({
+        "grant": m["grant_timings_by_k"], "revoke": m["revoke_timings_by_k"],
+        "grant_stats": m["grant_stats_by_k"], "revoke_stats": m["revoke_stats_by_k"],
+        "first_permission_push": m["first_permission_push"],
+    }, indent=2), "```"]
+    lines += ["", "## Cold rebuild and incremental projection", "", "```json",
+              json.dumps({"cold_rebuild": m["cold_rebuild"], "incremental_projection": m["incremental_projection"]}, indent=2), "```"]
     md.write_text("\n".join(lines) + "\n")
     print(json.dumps(report, indent=2))
     return 0 if m["go_no_go"] in ("GO", "FIXTURE_ONLY") else 1

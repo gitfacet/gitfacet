@@ -1,9 +1,5 @@
-# Load and robustness suite, large profile (tests/e2e/run-load.sh, LOAD_PROFILE=large): synthetic
-# repository of ~1.2 GiB and >= 100,000 files, like the instance stress-tested on Dec 11, 2026.
-# Manual only (~1 h of runner time); the quick profile runs on every pull request in ci.yml.
-# No secrets: everything runs in local containers.
-#
-# Actions pinned by 40-character commit SHA.
+# Native materialized-facet load campaign. Manual only because the month and large profiles are
+# intentionally expensive. Jobs are serialized so their Docker workloads never compete.
 name: load
 
 on:
@@ -19,9 +15,14 @@ on:
         type: string
         default: ""
       campaign:
-        description: "Include P1 peak writer campaign (50 concurrent main/feature pushes)"
+        description: "Run the native engine and live gateway campaigns"
         type: boolean
         default: false
+      runner:
+        description: "Runner selection"
+        type: choice
+        options: [default, ubuntu-latest]
+        default: default
 
 permissions:
   contents: read
@@ -32,74 +33,200 @@ concurrency:
 
 env:
   RUST_TOOLCHAIN: 1.99.0
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
 
 jobs:
-  load:
-    name: load (${{ inputs.profile }})
-    runs-on: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+  p1_scenario:
+    name: P1 and scenario harness (${{ inputs.profile }})
+    runs-on: ${{ inputs.runner == 'ubuntu-latest' && 'ubuntu-latest' || vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Free disk space (dataset, images and Git repositories)
+      - name: Runner resource evidence
+        run: |
+          mkdir -p .ci-load
+          bash tests/facet-engine/resource-report.sh .ci-load/runner-resources.txt
+      - name: Free disk space
         run: |
           paths=(/usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL)
-          if command -v sudo >/dev/null 2>&1; then sudo rm -rf "${paths[@]}" 2>/dev/null || true
-          else rm -rf "${paths[@]}" 2>/dev/null || true; fi
+          if command -v sudo >/dev/null 2>&1; then sudo rm -rf "${paths[@]}" 2>/dev/null || true; else rm -rf "${paths[@]}" 2>/dev/null || true; fi
           df -h /
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Assemble standalone distributable directory
         run: ./dist/assemble.sh /tmp/git-acl-dist-load
-      - name: Build image from distributable directory (no publish)
+      - name: Build distributable image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: /tmp/git-acl-dist-load
           file: /tmp/git-acl-dist-load/Dockerfile
           load: true
           push: false
+          provenance: false
           tags: git-acl-dist:load
           cache-from: type=gha,scope=git-acl-dist
-      - name: e2e load and robustness
+      - name: Run P1 and scenario harness
         env:
           LOAD_PROFILE: ${{ inputs.profile }}
           LOAD_SCENARIOS: ${{ inputs.scenarios }}
           LOAD_CAMPAIGN: ${{ inputs.campaign && '1' || '0' }}
+          LOAD_RESOURCE_REPORT: ${{ github.workspace }}/.ci-load/gateway-resources.txt
         run: |
-          # shellcheck disable=SC2086 # scenario list split on purpose
+          # shellcheck disable=SC2086
           LOAD_IMAGE=git-acl-dist:load bash tests/e2e/run-load.sh $LOAD_SCENARIOS
-      - name: Install Rust for native facet benchmark
-        if: inputs.campaign
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - name: Run separately labelled P1 admission soak at concurrency 50
+        if: ${{ always() && inputs.campaign }}
+        env:
+          LOAD_PROFILE: ${{ inputs.profile }}
+          LOAD_WORK: ${{ github.workspace }}/tests/e2e/.work/load-soak
+          LOAD_PEAK_WRITERS: 50
+          LOAD_P1_MAX_CONCURRENT_PUSHES: 50
+          LOAD_P1_RUN_LABEL: concurrency-50
+        run: |
+          LOAD_IMAGE=git-acl-dist:load LOAD_CAMPAIGN=0 bash tests/e2e/run-load.sh P1
+      - name: Capture final runner and gateway limits
+        if: always()
+        run: |
+          bash tests/facet-engine/resource-report.sh .ci-load/gateway-resources-final.txt
+      - name: Upload P1 and scenario evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: load-${{ inputs.profile }}-p1-scenario
+          path: |
+            .ci-load/runner-resources.txt
+            .ci-load/gateway-resources.txt
+            .ci-load/gateway-resources-final.txt
+            tests/e2e/.work/load/measures.tsv
+            tests/e2e/.work/load/results.md
+            tests/e2e/.work/load/gw-*.log
+            tests/e2e/.work/load/fsck-*.log
+            tests/e2e/.work/load/maintenance.jsonl
+            tests/e2e/.work/load/c/P1/push-*.out
+            tests/e2e/.work/load-soak/measures.tsv
+            tests/e2e/.work/load-soak/results.md
+            tests/e2e/.work/load-soak/gw-*.log
+            tests/e2e/.work/load-soak/fsck-*.log
+            tests/e2e/.work/load-soak/maintenance.jsonl
+            tests/e2e/.work/load-soak/c/P1/push-*.out
+          if-no-files-found: ignore
+
+  engine_cli:
+    name: Engine CLI benchmark (${{ inputs.profile }})
+    needs: p1_scenario
+    if: ${{ always() && inputs.campaign && needs.p1_scenario.result != 'cancelled' }}
+    runs-on: ${{ inputs.runner == 'ubuntu-latest' && 'ubuntu-latest' || vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Runner resource evidence
+        run: mkdir -p .ci-load && bash tests/facet-engine/resource-report.sh .ci-load/runner-resources.txt
+      - name: Free disk space
+        run: |
+          paths=(/usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL)
+          if command -v sudo >/dev/null 2>&1; then sudo rm -rf "${paths[@]}" 2>/dev/null || true; else rm -rf "${paths[@]}" 2>/dev/null || true; fi
+          df -h /
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Pin Rust toolchain on PATH
+        run: |
+          set -euo pipefail
+          if command -v rustup >/dev/null 2>&1 && tc_rustc=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustc 2>/dev/null); then
+            tc_bin=$(dirname "$tc_rustc")
+            echo "$tc_bin" >>"$GITHUB_PATH"
+            echo "RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN" >>"$GITHUB_ENV"
+          fi
+          cargo --version
+          rustc --version
+          rustc --version | grep -qF "$RUST_TOOLCHAIN"
       - name: Build native facet benchmark driver
-        if: inputs.campaign
-        run: cargo build --locked --manifest-path server/Cargo.toml -p gitfacet-engine --example facet-bench-driver
-      - name: Native 500-facet benchmark
-        if: inputs.campaign
+        run: |
+          cargo --version
+          rustc --version
+          cargo build --release --locked --manifest-path server/Cargo.toml -p gitfacet-engine --example facet-bench-driver
+      - name: Native cold and incremental benchmark
         env:
           LOAD_BENCH_PROFILE: ${{ inputs.profile }}
         run: |
           profile=quick
           if [ "$LOAD_BENCH_PROFILE" = large ]; then profile=month; fi
           mkdir -p tests/e2e/.work/facet-benchmark
-          tests/facet-engine/run.sh \
-            --profile "$profile" \
-            --mode engine-cli \
-            --engine-bin "$GITHUB_WORKSPACE/server/target/debug/examples/facet-bench-driver" \
+          tests/facet-engine/run.sh --profile "$profile" --mode engine-cli \
+            --engine-bin "$GITHUB_WORKSPACE/server/target/release/examples/facet-bench-driver" \
             --out "$GITHUB_WORKSPACE/tests/e2e/.work/facet-benchmark/fixture" \
             --report-out "$GITHUB_WORKSPACE/tests/e2e/.work/facet-benchmark/benchmark.json"
-      - name: Upload measures
+      - name: Upload engine evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: load-${{ inputs.profile }}
+          name: load-${{ inputs.profile }}-engine-cli
           path: |
-            tests/e2e/.work/load/measures.tsv
-            tests/e2e/.work/load/results.md
-            tests/e2e/.work/load/gw-*.log
-            tests/e2e/.work/load/c/P1/push-*.out
+            .ci-load/runner-resources.txt
             tests/e2e/.work/facet-benchmark/benchmark.json
             tests/e2e/.work/facet-benchmark/benchmark.md
+          if-no-files-found: ignore
+
+  gateway_http:
+    name: Gateway HTTP benchmark (${{ inputs.profile }})
+    needs: engine_cli
+    if: ${{ always() && inputs.campaign && needs.engine_cli.result != 'cancelled' }}
+    runs-on: ${{ inputs.runner == 'ubuntu-latest' && 'ubuntu-latest' || vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Runner resource evidence
+        run: mkdir -p .ci-load && bash tests/facet-engine/resource-report.sh .ci-load/runner-resources.txt
+      - name: Free disk space
+        run: |
+          paths=(/usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL)
+          if command -v sudo >/dev/null 2>&1; then sudo rm -rf "${paths[@]}" 2>/dev/null || true; else rm -rf "${paths[@]}" 2>/dev/null || true; fi
+          df -h /
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Pin Rust toolchain on PATH
+        run: |
+          set -euo pipefail
+          if command -v rustup >/dev/null 2>&1 && tc_rustc=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustc 2>/dev/null); then
+            tc_bin=$(dirname "$tc_rustc")
+            echo "$tc_bin" >>"$GITHUB_PATH"
+            echo "RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN" >>"$GITHUB_ENV"
+          fi
+          cargo --version
+          rustc --version
+      - name: Assemble gateway distributable directory
+        run: ./dist/assemble.sh /tmp/git-acl-dist-load
+      - name: Build gateway image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: /tmp/git-acl-dist-load
+          file: /tmp/git-acl-dist-load/Dockerfile
+          load: true
+          push: false
+          provenance: false
+          tags: git-acl-dist:load
+      - name: Live gateway Smart HTTP benchmark
+        env:
+          PROFILE: ${{ inputs.profile == 'large' && 'month' || 'quick' }}
+          GATEWAY_IMAGE: git-acl-dist:load
+          GATEWAY_RESOURCE_REPORT: ${{ github.workspace }}/.ci-load/gateway-resources.txt
+        run: tests/facet-engine/gateway-http.sh
+      - name: Upload gateway evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: load-${{ inputs.profile }}-gateway-http
+          path: |
+            .ci-load/runner-resources.txt
+            .ci-load/gateway-resources.txt
+            tests/e2e/.work/facet-gateway-http/benchmark.json
+            tests/e2e/.work/facet-gateway-http/benchmark.md
+            tests/e2e/.work/facet-gateway-http/gateway.log
           if-no-files-found: ignore

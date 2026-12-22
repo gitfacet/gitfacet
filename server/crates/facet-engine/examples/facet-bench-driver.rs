@@ -296,7 +296,12 @@ fn project_command(args: &[String]) -> Result<(), String> {
     let repo = PathBuf::from(value(args, "--repo")?);
     let requested_hash = Sha256::from_hex(&value(args, "--facet")?).map_err(|e| e.to_string())?;
     let hash_hex = requested_hash.to_hex();
-    let branch = value(args, "--head")?;
+    let head_ref = value(args, "--head")?;
+    let branch = args
+        .windows(2)
+        .find(|pair| pair[0] == "--branch")
+        .map(|pair| pair[1].clone())
+        .unwrap_or_else(|| head_ref.clone());
     let manifest_path = repo
         .parent()
         .ok_or("repository has no parent")?
@@ -321,7 +326,7 @@ fn project_command(args: &[String]) -> Result<(), String> {
         .ok_or("repository has no parent")?
         .join("facets.git");
     let facets = FacetRepository::from_existing(&main, facet_path).map_err(|e| e.to_string())?;
-    let target = git_oid(&repo, &branch)?;
+    let target = git_oid(&repo, &head_ref)?;
     let main_gix = main.open().map_err(|e| e.to_string())?;
     let people = manifest
         .get("facets")
@@ -367,7 +372,15 @@ fn project_command(args: &[String]) -> Result<(), String> {
         target_head: target,
         periods,
         checkpoint: None,
-        mode: ProjectionMode::Rebuild,
+        mode: match args
+            .windows(2)
+            .find(|pair| pair[0] == "--mode")
+            .map(|pair| pair[1].as_str())
+        {
+            Some("incremental") => ProjectionMode::Incremental,
+            Some("rebuild") | None => ProjectionMode::Rebuild,
+            Some(value) => return Err(format!("invalid projection mode {value}")),
+        },
     };
     let outcome = project::project_facet(&EngineConfig::default(), &main, &facets, request)
         .map_err(|e| e.to_string())?;

@@ -13,6 +13,8 @@ export GITACL_CORE_PROJECT="${GITACL_LOAD_PROJECT:-gitacl-load}"
 export CORE_WORK="${LOAD_WORK:-$(cd "$LOAD_DIR/.." && pwd)/.work/load}"
 # shellcheck disable=SC1091
 . "$LOAD_DIR/../core/lib.sh"
+# shellcheck disable=SC1091
+. "$LOAD_DIR/stores.sh"
 
 PROFILE="${LOAD_PROFILE:-small}"
 case "$PROFILE" in small | large) ;; *) echo "LOAD_PROFILE must be small or large" >&2; exit 2 ;; esac
@@ -144,10 +146,13 @@ gw_start() {
   else
     tmp=(--tmpfs "/tmp:rw,noexec,nosuid,nodev,size=3g,uid=2001,gid=2001,mode=0700")
   fi
-  docker run -d --name "$GW_CONT" --read-only "${tmp[@]}" \
+  docker run -d --name "$GW_CONT" --label gitfacet.load.gateway=true --read-only "${tmp[@]}" \
     --cap-drop=ALL --security-opt=no-new-privileges:true --user 2001:2001 \
     --pids-limit 512 --memory "$GW_MEM" --network "$NET" -p 127.0.0.1::8080 \
     "${envs[@]}" "$IMAGE" >/dev/null || return 1
+  if [ -n "${LOAD_RESOURCE_REPORT:-}" ] && [ -x "$REPO_ROOT/tests/facet-engine/resource-report.sh" ]; then
+    bash "$REPO_ROOT/tests/facet-engine/resource-report.sh" "$LOAD_RESOURCE_REPORT" || :
+  fi
   gw_url
   gw_wait_ready "${GW_READY_TIMEOUT:-120}"
 }

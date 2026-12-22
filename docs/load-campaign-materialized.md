@@ -95,46 +95,69 @@ commit-graph, multi-pack-index and repack maintenance path.
 
 ```bash
 cd server
-cargo build --locked -p gitfacet-engine --example facet-bench-driver
+cargo build --release --locked -p gitfacet-engine --example facet-bench-driver
 cd ..
 
 tests/facet-engine/run.sh \
   --profile month \
   --mode engine-cli \
-  --engine-bin "$PWD/server/target/debug/examples/facet-bench-driver" \
+  --engine-bin "$PWD/server/target/release/examples/facet-bench-driver" \
   --out "$PWD/.work/facet-month" \
   --report-out "$PWD/.work/facet-month/benchmark.json"
 ```
 
-Review `benchmark.json`, `benchmark.md`, and the `gates` object. `ld_P1` enforces zero lost accepted
-pushes (and at least one accepted push) while `bench.py` enforces its automated `gates` / `go_no_go`
-checks. From the `load.yml` (`--mode engine-cli`) artifacts (`measures.tsv` and `benchmark.json`),
-operators verify P1 accepted-push p50 <= 5 s / p95 <= 15 s, `engine_hook_timings_seconds` /
-`graph_write_seconds`, `packfile_count` / `facets_packfile_count`, 500 facets, zero namespace leaks,
-and the disk budget above. Because `--mode engine-cli` leaves `grant_timings_by_k` and
-`revoke_timings_by_k` empty (its `v1_fanout_targets` gate only checks the fixture manifest) and
-`bench.py` does not record a combined cold 200,000-commit rebuild metric, operators must separately
-run `--mode gateway-http` with `--gateway-url` and `--gateway-storage` to collect K=1/10/100/500
-grant/revoke push timings and live HTTP security probes, and time a full cold `month` rebuild
-(< 300 s ceiling) before approving a production pilot. Use `--profile quick` for a CI smoke run.
+Review `benchmark.json`, `benchmark.md`, the `cold_rebuild` object, the incremental table, and the
+`gates` object. `ld_P1` enforces zero lost accepted pushes while `bench.py` enforces its automated
+`gates` / `go_no_go` checks. The release driver records the optimized build profile, one-facet and
+all-facet cold wall times, graph-write time, object-store sizes, and independent sequential and
+fan-out incremental cohorts. Use `--profile quick` for a CI smoke run.
 
 ## GitHub Actions execution
 
-The manual `load.yml` workflow builds the same distributable image used by the local harness. Run
-this command from a checkout with GitHub Actions permission.
+The manual `load.yml` workflow runs three serialized jobs. The P1 and scenario job runs
+`run-load.sh` with the selected profile and uploads scenario measures, gateway logs, fsck logs,
+maintenance evidence, and P1 writer output. With `campaign=true`, it runs a second P1 soak labelled
+`concurrency-50` at `LOAD_P1_MAX_CONCURRENT_PUSHES=50` and uploads its fsck and maintenance files.
+The engine-cli job uses an optimized release driver and records cold rebuild and incremental
+projection evidence. The gateway-http job installs the Rust toolchain needed by the fixture
+ generator, starts a writable HTTP upstream and the distributable gateway, then records live
+Smart-HTTP samples. Each job has its own timeout, resource report, disk cleanup, and artifact with
+`if: always()`. The jobs use `needs` and `always()` so a failed earlier job does not suppress later
+campaign evidence. `runner=default` preserves the configured runner fallback. `runner=ubuntu-latest`
+selects the dedicated hosted VM.
 
 ```bash
-gh workflow run load.yml --repo gitfacet/gitfacet --ref main \
-  -f profile=large -f campaign=true -f scenarios=""
+gh workflow run load.yml --repo gitfacet/gitfacet --ref t3/load-campaign-gateway-http \
+  -f profile=small -f campaign=true -f scenarios=""
 ```
 
-Use `-f scenarios="P1"` to run only the 50-writer campaign. The workflow uploads
-`tests/e2e/.work/load/measures.tsv`, `results.md`, gateway logs, P1 per-writer `push-*.out` outputs,
-and `benchmark.json` / `benchmark.md` (excluding the multi-GiB generated fixture repositories) as
-the `load-large` artifact.
-The `cd-e2e-live.yml` workflow uploads the endurance logs as part of `cd-e2e-live-logs`, including
-round-specific `git-*.stderr`, gateway snapshots, `container.log`, and facet `fsck-*` files.
+The gateway report contains `grant_timings_by_k` and `revoke_timings_by_k` raw samples. Their
+statistics keep client wall time separate from server publication time and exclude the first cold
+permission push from warm p50/max values. Each push alternates GRANT and REVOKE so every sample is
+a real ACL transition. Publication fields include `author_ms`, `policy_ms`, `fanout_ms`, `targets`,
+`updated`, `failed`, `published`, and `total_ms` when emitted. A publication line is matched at the
+individual push log offset. Missing structured lines are reported as missing evidence, never
+shifted onto another push.
 
-Before the first production pilot, attach the two workflow artifacts and the month benchmark report
-to the release record. A missing runtime maintenance scheduler, any lost accepted push, a nonzero
-integrity error, a `slotmap` line, or a failed Go/No-Go gate is a stop condition.
+`maintenance.jsonl` parses the structured `facet maintenance completed|deferred|failed|skipped`
+contract and remains tolerant of the current fallback and deferred warnings until that contract is
+present in the deployed image. Missing maintenance lines are recorded as zero. Store checks record
+pack count, loose object count, byte size, and full fsck status for `main.git` and `facets.git` at
+load completion and after a bounded 90-second settle deadline. The settle result records whether
+thresholds, stability, no-lines, or the deadline ended the wait. The helper never invokes repack,
+gc, prune, or another mutating Git command. Any fsck error, slotmap/corruption log line, or volume
+use above 12 GiB is a failure reason.
+
+The cold report labels three interpretations. `one_facet_wall_seconds` is one facet over the full
+history. `all_facets_wall_seconds` is the wall time for all 500 jobs and includes
+`all_facets_jobs`. `gateway_first_successful_read_seconds` is the first successful read after an
+empty gateway cache. Incremental rows are independent per `(head advance, K)`, bring each selected
+cohort to a baseline before timing, assert the projection count, and report sequential and fan-out
+wall times, process-startup probe time, objects, bytes, in-scope commits, out-of-scope commits,
+and facet-specific visibility.
+
+Expected large-profile planning bounds are approximately 150 minutes and 10--14 GiB peak workspace
+for P1/scenarios, 180 minutes and 14--18 GiB for the release engine benchmark, and 180 minutes and
+14--18 GiB for gateway-http. The large P1 gateway limit is 6 GiB with 512 pids and a 3 GiB tmpfs.
+The gateway-http runner uses 4 GiB by default with the same pids and tmpfs limits. These are
+planning bounds. The 12 GiB cache limit remains a release gate, so exceeding it is a NO-GO.

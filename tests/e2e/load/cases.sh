@@ -719,6 +719,9 @@ ld_J1() {
   measure commits_landed "$landed"
   measure leak_reasons "$(printf '%s' "$REASONS" | grep -c leak)"
   [ "$landed" -ge 1 ] || fail_reason setup "no push landed during the isolation run"
+  store_checks end_of_load
+  maintenance_checks end_of_load
+  store_checks after_maintenance
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -738,8 +741,10 @@ ld_P1() {
     hold="${LOAD_P1_HOLD_SECONDS:-0}" i half user folder target dir result rc secs token
   local accepted=0 main_total=0 main_accepted=0 feature_total=0 feature_accepted=0
   local http503=0 queue_ng=0
-  local main_rate feature_rate accepted_times="" refusal_times="" accepted_ids="" base_main_count
+  local main_rate feature_rate accepted_times="" refusal_times="" http503_times="" stale_times="" accepted_ids="" base_main_count
+  local http503_retry_after=0 http503_trace=0 stale_refusals=0
   half=$((writers / 2))
+  measure peak_run_label "${LOAD_P1_RUN_LABEL:-production-concurrency-8}"
   relay_config upstream "{\"latency_ms\":$latency,\"hold_receive_pack_s\":$hold,\"fault_count\":-1}"
   for i in $(seq 1 "$writers"); do
     user="u$(printf '%02d' $(( (i - 1) % 20 + 1 )))"
@@ -772,8 +777,15 @@ ld_P1() {
       if [ "$i" -le "$half" ]; then main_accepted=$((main_accepted + 1)); else feature_accepted=$((feature_accepted + 1)); fi
     else
       refusal_times="$refusal_times $secs"
-      grep -Eq 'HTTP/[0-9.]+ 503([[:space:]]|$)' "$result.out" && http503=$((http503 + 1)) || :
+      if grep -Eq 'HTTP/[0-9.]+ 503([[:space:]]|$)' "$result.out"; then
+        http503=$((http503 + 1)); http503_times="$http503_times $secs"
+        grep -Eiq 'Retry-After' "$result.out" && http503_retry_after=$((http503_retry_after + 1)) || :
+        grep -Eq '<= Recv header: HTTP/[0-9.]+ 503' "$result.out" && http503_trace=$((http503_trace + 1)) || :
+      fi
       grep -Fq 'git-acl: too many pushes queued' "$result.out" && queue_ng=$((queue_ng + 1)) || :
+      if [ "$i" -le "$half" ] && grep -Eiq 'stale|non-fast-forward|fetch first|main changed' "$result.out"; then
+        stale_refusals=$((stale_refusals + 1)); stale_times="$stale_times $secs"
+      fi
     fi
   done
   measure peak_writers "$writers"
@@ -798,6 +810,21 @@ ld_P1() {
     measure peak_refusal_latency_p50_ms 0 ms; measure peak_refusal_latency_p95_ms 0 ms
   fi
   measure peak_push_http_503 "$http503"
+  measure peak_push_503_retry_after "$http503_retry_after"
+  measure peak_push_503_trace_samples "$http503_trace"
+  if [ -n "$http503_times" ]; then
+    measure peak_push_503_client_wall_p50_ms "$(calc "1000 * $(stat_of p50 $http503_times)")" ms
+    measure peak_push_503_client_wall_p95_ms "$(calc "1000 * $(stat_of p95 $http503_times)")" ms
+  else
+    measure peak_push_503_client_wall_p50_ms 0 ms; measure peak_push_503_client_wall_p95_ms 0 ms
+  fi
+  measure peak_push_stale_main_refusals "$stale_refusals"
+  if [ -n "$stale_times" ]; then
+    measure peak_push_stale_main_p50_ms "$(calc "1000 * $(stat_of p50 $stale_times)")" ms
+    measure peak_push_stale_main_p95_ms "$(calc "1000 * $(stat_of p95 $stale_times)")" ms
+  else
+    measure peak_push_stale_main_p50_ms 0 ms; measure peak_push_stale_main_p95_ms 0 ms
+  fi
   measure peak_push_queue_timeout_ng "$queue_ng"
   main_delta=$(( $(up_count) - base_main_count ))
   measure peak_upstream_main_delta "$main_delta"
@@ -815,6 +842,9 @@ ld_P1() {
   measure peak_upstream_commits "$(up_count)"
   [ "$accepted" -gt 0 ] || fail_reason peak-no-accepted-push "none of $writers concurrent pushes was accepted"
   [ "$http503" -gt 0 ] || [ "$queue_ng" -gt 0 ] || note "no queue timeout observed at this runner speed"
+  store_checks end_of_load
+  maintenance_checks end_of_load
+  store_checks after_maintenance
 }
 
 # ---------------------------------------------------------------------------------------------
