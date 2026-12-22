@@ -1,6 +1,6 @@
 //! Native gateway integration coverage with real in-process HTTP and local bare Git upstreams.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -235,7 +235,7 @@ impl TenantResolver for SingleTestTenant {
 struct ProvenanceCalls {
     recorded: Mutex<Vec<Vec<String>>>,
     rolled_back: Mutex<Vec<Vec<String>>>,
-    prior: Mutex<Vec<String>>,
+    stored: Mutex<BTreeSet<String>>,
     upstream: PathBuf,
     fail_next_branches_only: bool,
     race_main_to: Mutex<Option<String>>,
@@ -284,12 +284,17 @@ impl TenantResolver for ProvenanceTenant {
         _person: &str,
     ) -> Result<Vec<String>, TenantError> {
         self.calls.recorded.lock().unwrap().push(commits.to_vec());
+        self.calls
+            .stored
+            .lock()
+            .unwrap()
+            .extend(commits.iter().cloned());
         if self.calls.fail_next_branches_only {
             std::fs::write(self.calls.upstream.join("fail-next-info"), b"1").unwrap();
         }
         if let Some(oid) = self.calls.race_main_to.lock().unwrap().clone() {
             std::fs::write(
-                self.calls.upstream.join("next-race"),
+                self.calls.upstream.join("next-read-race"),
                 format!("refs/heads/main {oid}"),
             )
             .unwrap();
@@ -309,6 +314,10 @@ impl TenantResolver for ProvenanceTenant {
             .lock()
             .unwrap()
             .push(commits.to_vec());
+        let mut stored = self.calls.stored.lock().unwrap();
+        for commit in commits {
+            stored.remove(commit);
+        }
         Ok(())
     }
 }
@@ -455,12 +464,14 @@ async fn start_upstream_http(bare_repo: PathBuf) -> SocketAddr {
             "git-receive-pack" => "receive-pack",
             _ => return Response::builder().status(404).body(Body::empty()).unwrap(),
         };
-        // Tests may schedule a competing update before a conditional read or write.
-        let race = repo.join("next-race");
-        if let Ok(value) = std::fs::read_to_string(&race) {
-            let (name, oid) = value.split_once(' ').unwrap();
-            git(&repo, &["update-ref", name, oid]);
-            std::fs::remove_file(race).unwrap();
+        // The provenance tests schedule a competing update before the conditional read.
+        if subcmd == "upload-pack" {
+            let race = repo.join("next-read-race");
+            if let Ok(value) = std::fs::read_to_string(&race) {
+                let (name, oid) = value.split_once(' ').unwrap();
+                git(&repo, &["update-ref", name, oid]);
+                std::fs::remove_file(race).unwrap();
+            }
         }
         if repo.join("fail-next-info").exists() {
             std::fs::remove_file(repo.join("fail-next-info")).unwrap();
@@ -472,6 +483,12 @@ async fn start_upstream_http(bare_repo: PathBuf) -> SocketAddr {
         // A test may schedule a competing update just before the gateway's conditional
         // write. Record every write advertisement so a retry cannot pass unnoticed.
         if subcmd == "receive-pack" {
+            let race = repo.join("next-race");
+            if let Ok(value) = std::fs::read_to_string(&race) {
+                let (name, oid) = value.split_once(' ').unwrap();
+                git(&repo, &["update-ref", name, oid]);
+                std::fs::remove_file(race).unwrap();
+            }
             use std::io::Write;
             std::fs::OpenOptions::new()
                 .create(true)
@@ -3022,7 +3039,7 @@ mod branch_writes {
         let calls = Arc::new(ProvenanceCalls {
             recorded: Mutex::new(Vec::new()),
             rolled_back: Mutex::new(Vec::new()),
-            prior: Mutex::new(vec!["prior-commit".into()]),
+            stored: Mutex::new(BTreeSet::from(["prior-commit".into()])),
             upstream: bare.clone(),
             fail_next_branches_only,
             race_main_to: Mutex::new(race_main_to),
@@ -3057,7 +3074,10 @@ mod branch_writes {
         let rolled_back = calls.rolled_back.lock().unwrap().clone();
         assert!(!recorded.is_empty(), "record_branch_pushers was not called");
         assert_eq!(rolled_back, recorded);
-        assert_eq!(&*calls.prior.lock().unwrap(), &["prior-commit"]);
+        assert_eq!(
+            &*calls.stored.lock().unwrap(),
+            &BTreeSet::from(["prior-commit".into()])
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3089,7 +3109,7 @@ mod branch_writes {
         let calls = Arc::new(ProvenanceCalls {
             recorded: Mutex::new(Vec::new()),
             rolled_back: Mutex::new(Vec::new()),
-            prior: Mutex::new(vec!["prior-commit".into()]),
+            stored: Mutex::new(BTreeSet::from(["prior-commit".into()])),
             upstream: bare.clone(),
             fail_next_branches_only: false,
             race_main_to: Mutex::new(Some(old_main.clone())),
@@ -3114,7 +3134,10 @@ mod branch_writes {
         let recorded = calls.recorded.lock().unwrap().clone();
         assert!(!recorded.is_empty(), "record_branch_pushers was not called");
         assert_eq!(*calls.rolled_back.lock().unwrap(), recorded);
-        assert_eq!(&*calls.prior.lock().unwrap(), &["prior-commit"]);
+        assert_eq!(
+            &*calls.stored.lock().unwrap(),
+            &BTreeSet::from(["prior-commit".into()])
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
