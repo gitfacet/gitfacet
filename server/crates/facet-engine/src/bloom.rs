@@ -318,4 +318,14 @@ mod kani_proofs {
             Some(layer) => assert!(layer.excludes(Oid::ZERO, &paths).is_some()),
         }
     }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn kani_bloom_position_in_bounds() {
+        let len = 1 + kani::any::<usize>() % 8;
+        let (a, b, i) = (kani::any::<u32>(), kani::any::<u32>(), kani::any::<u32>());
+        let bit = bit_position(a, b, i, len);
+        kani::cover!(bit / 8 == len - 1);
+        assert!(bit / 8 < len);
+    }
 }

@@ -268,9 +268,8 @@ pub fn stage_mapping_updates(
     let mut touched = std::collections::BTreeSet::new();
     let mut val_blobs: HashMap<Oid, gix::ObjectId> = HashMap::new();
     for (&key, &val) in &reduced {
-        let h = key.to_hex();
-        let fan = h[..2].to_string();
-        let leaf = h[2..].to_string();
+        let (fan_bytes, leaf) = key_parts(key);
+        let fan = String::from_utf8(fan_bytes.to_vec()).expect("hex digits are ASCII");
         let blob = match val_blobs.entry(val) {
             std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
             std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(
@@ -440,6 +439,8 @@ mod kani_proofs {
         };
         let actual = if i < 2 { fan[i] } else { leaf[i - 2] };
         assert_eq!(actual, digit(nibble));
+        kani::cover!(i < 2);
+        kani::cover!(i >= 2);
         assert!(valid_fanout(fan) && valid_leaf(leaf));
     }
 }

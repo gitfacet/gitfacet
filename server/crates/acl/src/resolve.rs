@@ -1,6 +1,6 @@
 //! Effective role of a user on a path (algorithm from permissions-spec.md §2).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::{Acl, IdentityKind, Role, Scope, ALL_GROUP};
 
@@ -111,10 +111,6 @@ impl Acl {
         }
     }
 
-    fn apply(&self, scope: &Scope, user: &str, acc: Option<Role>) -> Option<Role> {
-        combine(scope.inherit, acc, self.granted(scope, user))
-    }
-
     fn granted<'a>(&'a self, scope: &'a Scope, user: &'a str) -> impl Iterator<Item = Role> + 'a {
         scope
             .grants
@@ -131,24 +127,21 @@ impl Acl {
 
     /// Role on a folder (`""` = root). `None` = invisible.
     pub fn dir_role(&self, user: &str, dir: &str) -> Option<Role> {
-        let role = dir_chain(dir).fold(None, |acc, d| {
-            self.perms
-                .get(d)
-                .map_or(acc, |p| self.apply(&p.folder, user, acc))
-        });
-        Self::cap_role(self.kind(user), role)
+        let levels = dir_chain(dir)
+            .filter_map(|d| self.perms.get(d))
+            .map(|p| (p.folder.inherit, self.granted(&p.folder, user)));
+        role_along(self.kind(user), None, levels)
     }
 
     /// Role on a file, including `files:` overrides. `None` = invisible.
     pub fn file_role(&self, user: &str, path: &str) -> Option<Role> {
         let dir = parent_dir(path);
-        let role = self.dir_role(user, dir);
-        let role = self
+        let entry = self
             .perms
             .get(dir)
             .and_then(|p| p.files.get(base_name(path)))
-            .map_or(role, |entry| self.apply(entry, user, role));
-        Self::cap_role(self.kind(user), role)
+            .map(|entry| (entry.inherit, self.granted(entry, user)));
+        role_along(self.kind(user), self.dir_role(user, dir), entry.into_iter())
     }
 }
 
@@ -156,6 +149,17 @@ impl Acl {
 fn combine(inherit: bool, acc: Option<Role>, grants: impl Iterator<Item = Role>) -> Option<Role> {
     let base = if inherit { acc } else { None };
     grants.fold(base, |a, r| a.max(Some(r)))
+}
+
+fn role_along<G: Iterator<Item = Role>>(
+    kind: IdentityKind,
+    start: Option<Role>,
+    levels: impl Iterator<Item = (bool, G)>,
+) -> Option<Role> {
+    Acl::cap_role(
+        kind,
+        levels.fold(start, |acc, (inherit, grants)| combine(inherit, acc, grants)),
+    )
 }
 
 #[cfg(test)]
@@ -183,6 +187,94 @@ mod tests {
         ] {
             assert_eq!(parent_dir(path), parent, "parent of {path:?}");
             assert_eq!(base_name(path), base, "base of {path:?}");
+        }
+    }
+
+    #[test]
+    fn service_account_never_admin_in_scope_or_path_for_all_role_combinations() {
+        let roles = [Role::Read, Role::Write, Role::Admin];
+        for &root in &roles {
+            for &group in &roles {
+                for &folder in &roles {
+                    for &file in &roles {
+                        let mut acl = Acl::default();
+                        acl.users.insert(
+                            "agent-ci".into(),
+                            crate::model::UserEntry {
+                                kind: IdentityKind::Service,
+                                owner: Some("alice".into()),
+                                admin: false,
+                                iss: None,
+                                sub: None,
+                                email: None,
+                            },
+                        );
+                        acl.users.insert(
+                            "alice".into(),
+                            crate::model::UserEntry {
+                                kind: IdentityKind::User,
+                                owner: None,
+                                admin: false,
+                                iss: None,
+                                sub: None,
+                                email: None,
+                            },
+                        );
+                        let mut groups = BTreeSet::new();
+                        groups.insert("agent-ci".to_string());
+                        acl.groups.insert("ops".into(), groups);
+                        let mut grants = std::collections::BTreeMap::new();
+                        grants.insert("agent-ci".into(), root);
+                        grants.insert(ALL_GROUP.to_string(), group);
+                        grants.insert("@ops".into(), folder);
+                        let scope = Scope {
+                            inherit: true,
+                            push_mode: None,
+                            history_on_grant: None,
+                            secrets_ci: BTreeSet::new(),
+                            grants: grants.clone(),
+                        };
+                        acl.perms.insert(
+                            "".into(),
+                            crate::model::PermFile {
+                                version: 2,
+                                folder: scope,
+                                files: BTreeMap::new(),
+                            },
+                        );
+                        let mut child_grants = BTreeMap::new();
+                        child_grants.insert("agent-ci".into(), folder);
+                        let mut files = BTreeMap::new();
+                        files.insert(
+                            "f".into(),
+                            Scope {
+                                inherit: true,
+                                push_mode: None,
+                                history_on_grant: None,
+                                secrets_ci: BTreeSet::new(),
+                                grants: [("agent-ci".to_string(), file)].into_iter().collect(),
+                            },
+                        );
+                        acl.perms.insert(
+                            "sub".into(),
+                            crate::model::PermFile {
+                                version: 2,
+                                folder: Scope {
+                                    inherit: true,
+                                    push_mode: None,
+                                    history_on_grant: None,
+                                    secrets_ci: BTreeSet::new(),
+                                    grants: child_grants,
+                                },
+                                files,
+                            },
+                        );
+                        assert!(!acl.scope_admins(&acl.perms[""].folder).contains("agent-ci"));
+                        assert_ne!(acl.dir_role("agent-ci", "sub"), Some(Role::Admin));
+                        assert_ne!(acl.file_role("agent-ci", "sub/f"), Some(Role::Admin));
+                    }
+                }
+            }
         }
     }
 }
@@ -232,113 +324,41 @@ mod kani_proofs {
         let acc_a = (a % 4).checked_sub(1).map(role);
         let acc_b = (b % 4).checked_sub(1).map(role);
         kani::cover!(acc_a != acc_b);
-        assert_eq!(acl.apply(&scope, "u", acc_a), acl.apply(&scope, "u", acc_b));
-    }
-
-    fn service_acl(root_role: Role) -> Acl {
-        let group_role = role(kani::any());
-        let child_role = role(kani::any());
-        let mut acl = Acl::default();
-        acl.users.insert(
-            "agent-ci".into(),
-            crate::model::UserEntry {
-                kind: IdentityKind::Service,
-                owner: Some("alice".into()),
-                admin: false,
-                iss: None,
-                sub: None,
-                email: None,
-            },
+        assert_eq!(
+            combine(scope.inherit, acc_a, acl.granted(&scope, "u")),
+            combine(scope.inherit, acc_b, acl.granted(&scope, "u"))
         );
-        acl.users.insert(
-            "alice".into(),
-            crate::model::UserEntry {
-                kind: IdentityKind::User,
-                owner: None,
-                admin: false,
-                iss: None,
-                sub: None,
-                email: None,
-            },
-        );
-        let mut ops = std::collections::BTreeSet::new();
-        ops.insert("agent-ci".into());
-        acl.groups.insert("ops".into(), ops);
-        let mut root_grants = std::collections::BTreeMap::new();
-        root_grants.insert("agent-ci".into(), root_role);
-        root_grants.insert(ALL_GROUP.to_string(), group_role);
-        root_grants.insert("@ops".into(), child_role);
-        acl.perms.insert(
-            "".into(),
-            crate::model::PermFile {
-                version: 2,
-                folder: Scope {
-                    secrets_ci: std::collections::BTreeSet::new(),
-                    inherit: true,
-                    push_mode: None,
-                    history_on_grant: None,
-                    grants: root_grants,
-                },
-                files: std::collections::BTreeMap::new(),
-            },
-        );
-        let mut child_grants = std::collections::BTreeMap::new();
-        child_grants.insert("agent-ci".into(), role(kani::any()));
-        let mut files = std::collections::BTreeMap::new();
-        files.insert(
-            "f".into(),
-            Scope {
-                secrets_ci: std::collections::BTreeSet::new(),
-                inherit: true,
-                push_mode: None,
-                history_on_grant: None,
-                grants: child_grants.clone(),
-            },
-        );
-        acl.perms.insert(
-            "sub".into(),
-            crate::model::PermFile {
-                version: 2,
-                folder: Scope {
-                    secrets_ci: std::collections::BTreeSet::new(),
-                    inherit: true,
-                    push_mode: None,
-                    history_on_grant: None,
-                    grants: child_grants.clone(),
-                },
-                files,
-            },
-        );
-        acl
     }
 
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(5)]
     #[kani::solver(kissat)]
-    fn kani_service_never_admin_scope() {
-        let root_role = role(kani::any());
-        let acl = service_acl(root_role);
-        kani::cover!(root_role == Role::Admin);
-        assert!(!acl.scope_admins(&acl.perms[""].folder).contains("agent-ci"));
-    }
-
-    #[kani::proof]
-    #[kani::unwind(6)]
-    #[kani::solver(kissat)]
-    fn kani_service_never_admin_dir() {
-        let root_role = role(kani::any());
-        let acl = service_acl(root_role);
-        kani::cover!(root_role == Role::Admin);
-        assert!(acl.dir_role("agent-ci", "sub") != Some(Role::Admin));
-    }
-
-    #[kani::proof]
-    #[kani::unwind(6)]
-    #[kani::solver(kissat)]
-    fn kani_service_never_admin_file() {
-        let root_role = role(kani::any());
-        let acl = service_acl(root_role);
-        kani::cover!(root_role == Role::Admin);
-        assert!(acl.file_role("agent-ci", "sub/f") != Some(Role::Admin));
+    fn kani_service_never_admin_in_scope_or_path() {
+        let roles = kani::any::<[[u8; 3]; 3]>();
+        let counts = kani::any::<[usize; 3]>();
+        let inherit = kani::any::<[bool; 3]>();
+        let depth = kani::any::<usize>() % 4;
+        let start = (kani::any::<u8>() % 4).checked_sub(1).map(role);
+        let levels = || {
+            (0..depth).map(|i| {
+                (
+                    inherit[i],
+                    roles[i][..counts[i] % 4].iter().map(|r| role(*r)),
+                )
+            })
+        };
+        let service = role_along(IdentityKind::Service, start, levels());
+        let person = role_along(IdentityKind::User, start, levels());
+        let k = match kani::any::<u8>() % 3 {
+            0 => None,
+            1 => Some(IdentityKind::User),
+            _ => Some(IdentityKind::Service),
+        };
+        kani::cover!(depth == 3 && person == Some(Role::Admin));
+        kani::cover!(k == Some(IdentityKind::User));
+        assert!(service != Some(Role::Admin));
+        assert_eq!(service.is_none(), person.is_none());
+        assert_eq!(service, person.map(|r| r.min(Role::Write)));
+        assert_eq!(can_administer(k), k == Some(IdentityKind::User));
     }
 }

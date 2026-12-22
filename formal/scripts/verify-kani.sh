@@ -16,7 +16,7 @@ RESULTS="$TARGET/results"
 rm -rf "$RESULTS"
 mkdir -p "$RESULTS"
 KANI_MEMORY_LIMIT_KB="${KANI_MEMORY_LIMIT_KB:-12582912}"
-CARGO_BIN="${CARGO_BIN:-$(command -v cargo || printf '%s' /home/t3/.cargo/bin/cargo)}"
+CARGO_BIN="${CARGO_BIN:-cargo}"
 
 # Frozen proof inventory. Any source proof added or removed must update this table deliberately.
 declare -A PACKAGE=(
@@ -25,15 +25,15 @@ declare -A PACKAGE=(
   [kani_period_start_revocation_and_invalid_head_fail_closed]=acl
   [kani_cell_of_returns_deepest_present_ancestor_or_none]=acl
   [kani_side_branch_rejects_policy_paths]=acl
-  [kani_touches_hidden_symbolic_set]=acl
+  [kani_touches_hidden_protects_hidden_paths]=acl
   [kani_cap_never_allows_service_admin]=acl
   [kani_apply_inherit_false_severs_previous_role]=acl
-  [kani_service_never_admin_scope]=acl
-  [kani_service_never_admin_dir]=acl
-  [kani_service_never_admin_file]=acl
+  [kani_service_never_admin_in_scope_or_path]=acl
+  [kani_descendant_bounds_match_slash_prefix]=acl
   [kani_replay_check_path_validation_rejects_escape]=gitacl-core
   [kani_cache_key_injective_across_tenants_and_repos]=gitacl-core
   [kani_bloom_indices_in_bounds_and_conservative_on_malformed]=gitfacet-engine
+  [kani_bloom_position_in_bounds]=gitfacet-engine
   [kani_freshness_never_serves_when_fenced_or_mismatched]=gitfacet-engine
   [kani_fanout_and_lower_oid_algebraic]=gitfacet-engine
   [kani_fanout_split_preserves_every_digit]=gitfacet-engine
@@ -45,28 +45,27 @@ declare -A COVERS=(
   [kani_period_start_revocation_and_invalid_head_fail_closed]=2
   [kani_cell_of_returns_deepest_present_ancestor_or_none]=2
   [kani_side_branch_rejects_policy_paths]=2
-  [kani_touches_hidden_symbolic_set]=3
+  [kani_touches_hidden_protects_hidden_paths]=3
   [kani_cap_never_allows_service_admin]=1
   [kani_apply_inherit_false_severs_previous_role]=1
-  [kani_service_never_admin_scope]=1
-  [kani_service_never_admin_dir]=1
-  [kani_service_never_admin_file]=1
+  [kani_service_never_admin_in_scope_or_path]=1
+  [kani_descendant_bounds_match_slash_prefix]=1
   [kani_replay_check_path_validation_rejects_escape]=2
   [kani_cache_key_injective_across_tenants_and_repos]=2
   [kani_bloom_indices_in_bounds_and_conservative_on_malformed]=2
+  [kani_bloom_position_in_bounds]=1
   [kani_freshness_never_serves_when_fenced_or_mismatched]=1
   [kani_fanout_and_lower_oid_algebraic]=2
-  [kani_fanout_split_preserves_every_digit]=0
+  [kani_fanout_split_preserves_every_digit]=2
 )
 
 # Measured heavy proofs are run one at a time. Remaining proofs are grouped by package and
 # launched concurrently, which avoids duplicate package metadata writes while using all four CPUs.
 declare -A HEAVY=(
   [kani_apply_inherit_false_severs_previous_role]=1
-  [kani_service_never_admin_scope]=1
-  [kani_service_never_admin_dir]=1
-  [kani_service_never_admin_file]=1
-  [kani_touches_hidden_symbolic_set]=1
+  [kani_service_never_admin_in_scope_or_path]=2
+  [kani_descendant_bounds_match_slash_prefix]=2
+  [kani_touches_hidden_protects_hidden_paths]=1
   [kani_bloom_indices_in_bounds_and_conservative_on_malformed]=1
   [kani_freshness_never_serves_when_fenced_or_mismatched]=1
   [kani_fanout_and_lower_oid_algebraic]=1
@@ -81,7 +80,7 @@ if [[ "${#discovered[@]}" -ne "${#expected[@]}" || "$proof_count" -ne "${#expect
 fi
 
 run_one() {
-  local harness=$1 package=${PACKAGE[$1]} log="$RESULTS/$1.log" time_file="$RESULTS/$1.time" start end rc=0
+  local harness=$1 package=${PACKAGE[$1]} log="$RESULTS/$1.log" time_file="$RESULTS/$1.time" start end rc=0 raw_rc=0
   start=$(date +%s%N)
   local harness_target="$TARGET/$package"
   mkdir -p "$harness_target"
@@ -95,7 +94,8 @@ run_one() {
     /usr/bin/time -v -o "$time_file" \
     env CARGO_TARGET_DIR="$harness_target" "$CARGO_BIN" --locked kani --manifest-path "$SERVER/Cargo.toml" -p "$package" \
       --harness "$harness" --jobs 4 --output-format terse 2>&1 | tee "$log"
-  rc=${PIPESTATUS[0]}
+  raw_rc=${PIPESTATUS[0]}
+  rc=$raw_rc
   set -e
   end=$(date +%s%N)
   local elapsed=$(( (end-start)/1000000 )) rss covers actual expected
@@ -117,13 +117,14 @@ run_one() {
   elif [[ -n "$rss" ]] && (( rss >= KANI_MEMORY_LIMIT_KB )); then
     status_note="memory_exceeded"
     rc=1
-  elif [[ "$rc" -eq 137 || "$rc" -eq 139 ]]; then
+  elif [[ "$raw_rc" -eq 137 || "$raw_rc" -eq 139 ]]; then
     status_note="memory_exceeded"
     rc=1
-  elif [[ "$rc" -eq 124 ]] || grep -Eiq 'timed out|timeout' "$log"; then
+  elif [[ "$raw_rc" -eq 124 ]] || grep -Eiq 'timed out|timeout' "$log"; then
     status_note="timeout"
     rc=1
   fi
+  if [[ "$rc" -ne 0 && -z "$status_note" ]]; then status_note="failed"; fi
   printf '%s\t%s\t%s\t%s\t%s/%s\t%s\n' "$harness" "$rc" "$elapsed" "${rss:-unknown}" "${actual:-0}" "${expected:-0}" "${status_note:-ok}" >"$RESULTS/$1.result"
   echo "END $harness result=$rc time_ms=$elapsed peak_rss_kb=${rss:-unknown} covers=${actual:-0}/${expected:-0} status=${status_note:-ok}"
   return "$rc"

@@ -112,7 +112,7 @@ mod kani_proofs {
 
     #[kani::proof]
     #[kani::unwind(7)]
-    fn kani_touches_hidden_symbolic_set() {
+    fn kani_touches_hidden_protects_hidden_paths() {
         let (mut pb, mut ab, mut bb) = (
             kani::any::<[u8; 4]>(),
             kani::any::<[u8; 4]>(),
@@ -133,6 +133,27 @@ mod kani_proofs {
         kani::cover!(hidden.len() == 2 && under(b, p) && p.len() == 2);
         kani::cover!(hidden.len() == 2 && a.len() > p.len() && p.len() == 2 && !expected);
         assert_eq!(actual, expected);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn kani_descendant_bounds_match_slash_prefix() {
+        let mut pb = kani::any::<[u8; 3]>();
+        let mut hb = kani::any::<[u8; 5]>();
+        let pl = kani::any::<usize>() % 4;
+        let hl = kani::any::<usize>() % 6;
+        let p = &ascii(&mut pb)[..pl];
+        let h = &ascii(&mut hb)[..hl];
+        let (lower, upper) = descendant_bounds(p);
+        let in_range = lower.as_str() <= h && h < upper.as_str();
+        let mut same = hl > pl;
+        for i in 0..pl {
+            same = same && h.as_bytes()[i] == p.as_bytes()[i];
+        }
+        let descendant = same && h.as_bytes()[pl] == b'/';
+        assert_eq!(in_range, descendant);
+        kani::cover!(pl > 0 && descendant);
+        kani::cover!(pl > 0 && same && !descendant);
     }
 }
 
