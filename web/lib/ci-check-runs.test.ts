@@ -75,6 +75,11 @@ test("stored GitFacet CI checks follow the matching PR revision and require all 
       }
     }
   }
+  await pg.exec("DELETE FROM check_runs");
+  await syncCiCheckRun(db, { ...run, status: "skipped", conclusion: null });
+  const [skipped] = (await pg.query("SELECT state, conclusion, inputs FROM check_runs")).rows as { state: string; conclusion: string; inputs: Evidence }[];
+  assert.deepEqual({ state: skipped.state, conclusion: skipped.conclusion }, { state: "completed", conclusion: "skipped" });
+  assert.ok(skipped.inputs.images[oid(1)].includes("app/.gitfacet/ci.yaml"));
   const [p] = await store.candidates();
   const next = await store.advance(p, { ...snapshot, evidence: { ...evidence, head: oid(4) } });
   await syncCiCheckRun(db, { ...run, job_id: "late", status: "completed", conclusion: "success" });

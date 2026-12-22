@@ -15,6 +15,7 @@ import { workspaceMembership } from "./workspace";
 import { currentIdentity } from "./session";
 import { directoryName } from "@/lib/acl";
 import { readableRepo } from "./repo-write";
+import { loadMergeProtection } from "./pull-protection-settings";
 
 const headers = { "Cache-Control": "private, no-store", Vary: "Cookie, Authorization" };
 export async function pullResponse(run: () => Promise<unknown>) {
@@ -71,7 +72,14 @@ export async function pullsFor(slug: string, repoKey: string, sub: string, byNam
     const signature = `sha256=${createHmac("sha256", secret).update(canonical).digest("hex")}`;
     await fetch(url, { method: "POST", headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json", "X-GitFacet-Timestamp": timestamp, "X-GitFacet-Nonce": nonce, "X-GitFacet-Signature": signature }, body }).catch(() => undefined);
   };
-  const run = pullService(pullStore(pgPool, workspace.id, repo.id), actor, repo.defaultBranch, (items) => comparePulls(path, actor, items), dispatchCi);
+  const run = pullService(
+    pullStore(pgPool, workspace.id, repo.id),
+    actor,
+    repo.defaultBranch,
+    (items) => comparePulls(path, actor, items),
+    dispatchCi,
+    async () => loadMergeProtection(pgPool, workspace.id, repo.id),
+  );
   return async (number: number | undefined, command: unknown) => {
     const action = command && typeof command === "object" && "action" in command && command.action;
     const isWrite = typeof action === "string" && ["create", "comment", "review", "close", "merge"].includes(action);

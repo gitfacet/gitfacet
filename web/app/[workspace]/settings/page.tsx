@@ -7,7 +7,10 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Button, buttonVariants } from "@/components/ui/button";
 import { GeneralSettingsForm } from "@/components/settings/general-form";
 import { CiRunnerForm } from "@/components/settings/ci-runner-form";
+import { PullProtectionForm } from "@/components/settings/pull-protection-form";
 import { ciRunnerConfig, readCiInstallation } from "@/lib/server/ci-runners";
+import { listMergeProtections } from "@/lib/server/pull-protection-settings";
+import { pgPool } from "@/lib/server/db";
 import { gatewayUrl, githubWebUrl } from "@/lib/server/env";
 import { store } from "@/lib/server/store";
 import { workspaceAccess } from "@/lib/server/workspace";
@@ -32,6 +35,9 @@ export default async function GeneralSettingsPage({ params, searchParams }: {
     process.env.GITHUB_CI_APP_CLIENT_SECRET && process.env.GITHUB_STATE_SECRET);
   const host = process.env.APP_URL ? new URL(process.env.APP_URL).host : ((await headers()).get("host") ?? "");
   const installations = admin ? (await store.listInstallations(workspace.id)).filter((installation) => installation.status !== "deleted") : [];
+  const protectionRepos = admin ? await store.listWorkspaceRepos(workspace.id) : [];
+  const protectionRows = admin ? await listMergeProtections(pgPool, workspace.id) : [];
+  const protectionByRepo = new Map(protectionRows.map((row) => [row.repoId, row.policy]));
   const backups = admin ? (await query<{
     repo_id: string; repo_slug: string; target_repo: string; last_error: string | null;
     last_success_at: Date | null; running: boolean; active: boolean; queued: boolean;
@@ -93,6 +99,23 @@ export default async function GeneralSettingsPage({ params, searchParams }: {
             <CiRunnerForm initial={runner ?? null} disabled={ci.mode === "disabled"} managed={managedFlyAvailable()}
               oauth={ciOAuth} connectionFailed={(await searchParams).ci_error === "connection_failed"}
               installUrl={ciSlug ? `${githubWebUrl()}/apps/${encodeURIComponent(ciSlug)}/installations/new` : undefined} />
+          </CardContent>
+        </Card>
+      )}
+      {admin && (
+        <Card>
+          <CardHeader>
+            <CardTitle>Protected-path merges</CardTitle>
+            <CardDescription>
+              Opt in per repository to require a third-party approval and attested green CI before merging changes to policy paths.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <PullProtectionForm initial={protectionRepos.map((repo) => ({
+              id: repo.id,
+              name: repo.repoSlug ?? repo.githubRepo,
+              policy: protectionByRepo.get(repo.id) ?? null,
+            }))} />
           </CardContent>
         </Card>
       )}
