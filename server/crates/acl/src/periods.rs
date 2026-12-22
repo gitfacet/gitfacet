@@ -241,18 +241,11 @@ impl RightsHistory {
                 (f, Cell { start, readable })
             })
             .collect();
-        let cell_of = |path: &str| {
-            file_cells
-                .get(path)
-                .or_else(|| directory_cell(&dir_cells, path))
-                .ok_or(PeriodError::InvalidHead)
-        };
-
         // Retained moves, walked from newest to oldest (chaining rule).
         let mut retained: Vec<(Key, String)> = Vec::new();
         for (key, m) in self.move_keys().into_iter().rev() {
             let (j, rank) = key;
-            let target_visible = match cell_of(&m.to)?.start {
+            let target_visible = match cell_of_maps(&file_cells, &dir_cells, &m.to)?.start {
                 Some(Start::Always) => true,
                 Some(Start::At(i)) => i <= j,
                 None => false,
@@ -261,7 +254,10 @@ impl RightsHistory {
                 continue;
             }
             let before = if rank == 0 { j } else { j + 1 };
-            if cell_of(&m.from)?.readable[..before].iter().any(|r| *r) {
+            if cell_of_maps(&file_cells, &dir_cells, &m.from)?.readable[..before]
+                .iter()
+                .any(|r| *r)
+            {
                 retained.push((key, m.from.clone()));
             }
         }
@@ -342,21 +338,47 @@ impl RightsHistory {
 }
 
 /// Readability of a cell in each state, and its period start.
+#[derive(Clone)]
 struct Cell {
     start: Option<Start>,
     readable: Vec<bool>,
 }
 
-/// Visit each parent once, including the root even when the cell map is incomplete.
-fn directory_cell<'a>(cells: &'a HashMap<String, Cell>, path: &str) -> Option<&'a Cell> {
-    let mut dir = parent_dir(path);
-    while !dir.is_empty() {
-        if let Some(cell) = cells.get(dir) {
-            return Some(cell);
-        }
-        dir = parent_dir(dir);
+/// Return the most specific cell for a path, walking each parent at most once.
+/// A missing root is an invalid history head rather than an unbounded walk.
+fn cell_of<'a, F, D>(path: &str, file_cell: F, dir_cell: D) -> Result<&'a Cell, PeriodError>
+where
+    F: Fn(&str) -> Option<&'a Cell>,
+    D: Fn(&str) -> Option<&'a Cell>,
+{
+    if let Some(cell) = file_cell(path) {
+        return Ok(cell);
     }
-    cells.get("")
+    if let Some(cell) = dir_cell(path) {
+        return Ok(cell);
+    }
+    let mut directory = parent_dir(path);
+    loop {
+        if let Some(cell) = dir_cell(directory) {
+            return Ok(cell);
+        }
+        if directory.is_empty() {
+            return Err(PeriodError::InvalidHead);
+        }
+        directory = parent_dir(directory);
+    }
+}
+
+fn cell_of_maps<'a>(
+    file_cells: &'a HashMap<String, Cell>,
+    dir_cells: &'a HashMap<String, Cell>,
+    path: &str,
+) -> Result<&'a Cell, PeriodError> {
+    cell_of(
+        path,
+        |name| file_cells.get(name),
+        |name| dir_cells.get(name),
+    )
 }
 
 /// Masks file `path` in a period: adds an exclusion to the item covering it (longest included
@@ -418,21 +440,6 @@ fn render_rev(items: &[Item]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn missing_root_ends_the_parent_walk() {
-        let cells = HashMap::from([(
-            "known".into(),
-            Cell {
-                start: None,
-                readable: vec![],
-            },
-        )]);
-        assert!(directory_cell(&cells, "known/nested/file").is_some());
-        for path in ["", "file", "missing/nested/file"] {
-            assert!(directory_cell(&cells, path).is_none());
-        }
-    }
 
     /// Directory: every name the tests cite.
     static USERS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -768,6 +775,23 @@ mod tests {
     }
 
     #[test]
+    fn cell_of_rejects_a_path_without_any_present_ancestor() {
+        let file_cells = HashMap::new();
+        let dir_cells = HashMap::from([(
+            "known".to_string(),
+            Cell {
+                start: None,
+                readable: vec![],
+            },
+        )]);
+        assert!(cell_of_maps(&file_cells, &dir_cells, "known/nested/file").is_ok());
+        assert!(matches!(
+            cell_of_maps(&file_cells, &dir_cells, "missing/nested/file"),
+            Err(PeriodError::InvalidHead)
+        ));
+    }
+
+    #[test]
     fn invalid_head_is_an_error() {
         let h = hist(vec![base(1, DIR_CLAIRE, RHD), invalid(&c(2))]);
         assert_eq!(h.view("claire"), Err(PeriodError::InvalidHead));
@@ -1053,5 +1077,99 @@ mod tests {
             render_rev(&[it("", &["d/"]), it("d/o/", &[])]),
             "[:/:exclude[::d/],::d/o/]"
         );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_period_start_revocation_and_invalid_head_fail_closed() {
+        let readable = kani::any::<[bool; 4]>();
+        let from_root = kani::any::<bool>();
+        let history = RightsHistory {
+            states: Vec::new(),
+            from_root,
+            moves: Vec::new(),
+        };
+        let start = history.start(&readable);
+        kani::cover!(readable[3]);
+        kani::cover!(!readable[3]);
+        if !readable[3] {
+            assert!(start.is_none());
+        } else {
+            let k = readable
+                .iter()
+                .rposition(|value| !*value)
+                .map_or(0, |i| i + 1);
+            assert!(start.is_some());
+            assert!(readable[k..].iter().all(|value| *value));
+            assert!(k == 0 || !readable[k - 1]);
+            assert_eq!(
+                start,
+                Some(if k == 0 && from_root {
+                    Start::Always
+                } else {
+                    Start::At(k)
+                })
+            );
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn kani_cell_of_returns_deepest_present_ancestor_or_none() {
+        let has_root = kani::any::<bool>();
+        let has_a = kani::any::<bool>();
+        let has_ab = kani::any::<bool>();
+        let selector = kani::any::<u8>() % 4;
+        let root = Cell {
+            start: Some(Start::Always),
+            readable: Vec::new(),
+        };
+        let a = Cell {
+            start: Some(Start::At(1)),
+            readable: Vec::new(),
+        };
+        let ab = Cell {
+            start: Some(Start::At(2)),
+            readable: Vec::new(),
+        };
+        let expected = match selector {
+            0 if has_ab => Some(Start::At(2)),
+            0 if has_a => Some(Start::At(1)),
+            0 if has_root => Some(Start::Always),
+            1 if has_ab => Some(Start::At(2)),
+            1 if has_a => Some(Start::At(1)),
+            1 if has_root => Some(Start::Always),
+            2 if has_a => Some(Start::At(1)),
+            2 if has_root => Some(Start::Always),
+            3 if has_root => Some(Start::Always),
+            _ => None,
+        };
+        kani::cover!(expected.is_some());
+        kani::cover!(expected.is_none());
+        let actual_for = |path| {
+            cell_of(
+                path,
+                |_| None,
+                |name| match name {
+                    "" if has_root => Some(&root),
+                    "a" if has_a => Some(&a),
+                    "a/b" if has_ab => Some(&ab),
+                    _ => None,
+                },
+            )
+        };
+        let actual = match selector {
+            0 => actual_for("a/b/c"),
+            1 => actual_for("a/b"),
+            2 => actual_for("a"),
+            _ => actual_for(""),
+        };
+        let actual_start = actual.ok().and_then(|found| found.start);
+        assert_eq!(actual_start, expected);
     }
 }

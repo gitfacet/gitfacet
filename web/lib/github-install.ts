@@ -181,11 +181,25 @@ export type CallbackParams = {
 };
 
 /**
- * GitHub opens the settings page of an App that is already installed, and comes back from it with
- * `setup_action=update` but without our `state`. Nothing in that URL is trusted: an installation of
- * the active workspace is only synced, anything else goes through GitHub sign-in to prove who asks.
+ * Whether GitHub is coming back from its installation pages. Its sign-in page never sends
+ * `setup_action`, so restarting from here through sign-in cannot loop.
  */
-async function handleUpdate(params: CallbackParams, session: { userId: string; orgId?: string | null }, deps: InstallDeps): Promise<Outcome> {
+const fromInstallPage = (params: CallbackParams): boolean =>
+  params.setup_action === "update" || (params.setup_action === "install" && !!params.installation_id);
+
+/** One more trip to GitHub, to its sign-in page, with a fresh `state`. */
+function signInFirst(userId: string, orgId: string, deps: InstallDeps): Outcome {
+  const { state, nonce } = createInstallState(userId, orgId, deps.stateSecret, deps.nowSec());
+  return { redirect: authorizeUrl(deps, state), cookies: [{ name: INSTALL_COOKIE, value: nonce, maxAge: 600, path: "/api/github" }] };
+}
+
+/**
+ * GitHub's installation pages can come back without a usable `state`: the settings page of an App
+ * that is already installed drops it, choosing repositories can outlast it, and a second click on
+ * Connect replaces its cookie. Nothing in that URL is trusted: an installation of the active
+ * workspace is only synced, anything else goes through GitHub sign-in to prove who asks.
+ */
+async function handleUnproven(params: CallbackParams, session: { userId: string; orgId?: string | null }, deps: InstallDeps): Promise<Outcome> {
   const { userId, orgId } = session;
   try {
     if (!orgId || !(await deps.isOrgAdmin(userId, orgId))) return { redirect: "/?github_error=not_admin", cookies: [] };
@@ -199,8 +213,7 @@ async function handleUpdate(params: CallbackParams, session: { userId: string; o
     (deps.log ?? console.error)(`callback: update: ${(err as Error).message}`);
     return { redirect: "/?github_error=github_unavailable", cookies: [] };
   }
-  const { state, nonce } = createInstallState(userId, orgId, deps.stateSecret, deps.nowSec());
-  return { redirect: authorizeUrl(deps, state), cookies: [{ name: INSTALL_COOKIE, value: nonce, maxAge: 600, path: "/api/github" }] };
+  return signInFirst(userId, orgId, deps);
 }
 
 export async function handleCallback(
@@ -210,7 +223,6 @@ export async function handleCallback(
   deps: InstallDeps,
 ): Promise<Outcome> {
   if (!session) return { redirect: "/sign-in", cookies: [] };
-  if (!params.state && params.setup_action === "update") return handleUpdate(params, session, deps);
   const cleared = [clear(INSTALL_COOKIE)];
   const fail = (code: string): Outcome => ({ redirect: `/?github_error=${code}`, cookies: cleared });
 
@@ -221,7 +233,7 @@ export async function handleCallback(
     cookieNonce: cookies.install,
     sessionUserId: session.userId,
   });
-  if (!st) return fail("state");
+  if (!st) return fromInstallPage(params) ? handleUnproven(params, session, deps) : fail("state");
 
   let userToken: string | null = null;
   try {
@@ -229,7 +241,8 @@ export async function handleCallback(
     if (!(await deps.isOrgAdmin(st.u, st.o))) return fail("not_admin");
     // 4. Pending approval request: nothing written.
     if (params.setup_action === "request") return { redirect: "/?github=requested", cookies: cleared };
-    if (!params.code) return fail("state");
+    // Installed, but GitHub sent no authorization code: ask for one, for the organization in state.
+    if (!params.code) return fromInstallPage(params) ? signInFirst(st.u, st.o, deps) : fail("state");
 
     // 5. and 6. Code exchange and access proof.
     userToken = await deps.github.exchangeCode(params.code);

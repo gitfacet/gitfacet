@@ -32,17 +32,41 @@ pub enum ReplayCheckError {
 
 /// Validate a repository-relative path without normalizing it.  Normalization would let a
 /// caller ask about a different name than the one the server authorizes.
+fn valid_path_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 4096 || bytes[0] == b'/' || bytes[bytes.len() - 1] == b'/'
+    {
+        return false;
+    }
+    let mut start = 0;
+    for i in 0..bytes.len() {
+        if bytes[i] == b'/' {
+            let segment_len = i - start;
+            if segment_len == 0
+                || (segment_len == 1 && bytes[start] == b'.')
+                || (segment_len == 2 && bytes[start] == b'.' && bytes[start + 1] == b'.')
+            {
+                return false;
+            }
+            start = i + 1;
+        }
+    }
+    let segment_len = bytes.len() - start;
+    if segment_len == 0
+        || (segment_len == 1 && bytes[start] == b'.')
+        || (segment_len == 2 && bytes[start] == b'.' && bytes[start + 1] == b'.')
+    {
+        return false;
+    }
+    for &byte in bytes {
+        if byte < 0x20 || byte == 0x7f || byte == b'\\' {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn valid_path(path: &str) -> bool {
-    !path.is_empty()
-        && path.len() <= 4096
-        && !path.starts_with('/')
-        && !path.ends_with('/')
-        && !path.contains("//")
-        && !path.contains('\\')
-        && !path
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
-        && path.bytes().all(|byte| byte >= 0x20 && byte != 0x7f)
+    valid_path_bytes(path.as_bytes())
 }
 
 /// Validate paths and the request's bounded cardinality.
@@ -248,5 +272,56 @@ files:
             validate_paths(&too_many),
             Err(ReplayCheckError::TooManyPaths)
         );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    #[kani::solver(cadical)]
+    fn kani_replay_check_path_validation_rejects_escape() {
+        let bytes = kani::any::<[u8; 6]>();
+        let len = kani::any::<usize>() % 7;
+        let path = &bytes[..len];
+        let valid = valid_path_bytes(path);
+        kani::cover!(valid);
+        kani::cover!(!valid);
+        if valid {
+            assert!(!path.is_empty());
+            assert_ne!(path[0], b'/');
+            assert_ne!(*path.last().unwrap(), b'/');
+            for index in 0..len {
+                assert_ne!(path[index], b'\\');
+                assert_ne!(path[index], 0);
+                if index + 1 < len {
+                    assert!(!(path[index] == b'/' && path[index + 1] == b'/'));
+                }
+            }
+            let mut segment_start = 0;
+            for index in 0..len {
+                if path[index] == b'/' {
+                    let segment_len = index - segment_start;
+                    assert_ne!(segment_len, 0);
+                    assert!(!(segment_len == 1 && path[segment_start] == b'.'));
+                    assert!(
+                        !(segment_len == 2
+                            && path[segment_start] == b'.'
+                            && path[segment_start + 1] == b'.')
+                    );
+                    segment_start = index + 1;
+                }
+            }
+            let segment_len = len - segment_start;
+            assert_ne!(segment_len, 0);
+            assert!(!(segment_len == 1 && path[segment_start] == b'.'));
+            assert!(
+                !(segment_len == 2
+                    && path[segment_start] == b'.'
+                    && path[segment_start + 1] == b'.')
+            );
+        }
     }
 }

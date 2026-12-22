@@ -63,6 +63,12 @@ ARM64. The blocking task shares the web dependency lock and runs
 [`verify.sh`](../formal/scripts/verify.sh) in the compute queue with `SKIP_KANI=1`.
 Changing the Lean model invalidates `formal`. Changing the exported vectors also invalidates `web`.
 
+The separate [`formal-kani` workflow](../.github/workflows/formal-kani.yml) runs
+[`verify-kani.sh`](../formal/scripts/verify-kani.sh) on every pull request, push to `main` and
+manual dispatch. An ephemeral `ubuntu-latest` runner keeps the Kani build directory off the
+self-hosted runner. The job verifies the Kani 0.68.0 bundle checksum on installation and restores
+the matching Rust nightly on cache hits. Only pushes to `main` can save the verifier cache.
+
 ## Task selection and cache behavior
 
 Pull requests and ordinary pushes build the list from `bash tests/ci/tasks.sh list`. A push to

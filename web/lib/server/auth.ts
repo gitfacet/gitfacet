@@ -2,6 +2,7 @@ import "server-only";
 import { AUTH_IP_HEADER } from "@/lib/client-ip";
 import { authRateLimit } from "@/lib/rate-limit";
 import { rateLimits } from "@/lib/server/rate-limit";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import { betterAuth } from "better-auth";
 import { APIError, createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
@@ -68,6 +69,13 @@ export function runAuthPostWithEnrollmentRollback<T>(fn: () => Promise<T>): Prom
     isHandleTaken: async (slug) =>
       !!(await store.getWorkspaceBySlug(slug)) || (await hasOrganizationSlug(slug)),
   });
+}
+
+const invitationEmailOff = new AsyncLocalStorage<true>();
+
+/** Runs `fn` with invitation emails off: Better Auth has no per-invitation switch, only the global sender. */
+export function withoutInvitationEmail<T>(fn: () => Promise<T>): Promise<T> {
+  return invitationEmailOff.run(true, fn);
 }
 
 /** Better Auth hook guarding the browser consent endpoint, including direct API calls. */
@@ -258,6 +266,7 @@ function plugins() {
       creatorRole: "owner",
       invitationExpiresIn: 7 * 24 * 3600,
       async sendInvitationEmail(data) {
+        if (invitationEmailOff.getStore()) return;
         const link = `${appUrl()}/accept-invitation/${encodeURIComponent(data.id)}`;
         await deliver(
           "invitation",

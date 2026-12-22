@@ -52,7 +52,11 @@ function signed(path: string, body: string): Record<string, string> {
 async function post<T>(path: string, payload: unknown, fetchImpl: typeof fetch = fetch): Promise<T> {
   const body = JSON.stringify(payload);
   const response = await fetchImpl(endpoint(path), { method: "POST", headers: signed(path, body), body, cache: "no-store" });
-  if (!response.ok) throw new Error(`facet gateway returned ${response.status}`);
+  if (!response.ok) {
+    const error = new Error(`facet gateway returned ${response.status}`) as Error & { status: number };
+    error.status = response.status;
+    throw error;
+  }
   try { return await response.json() as T; } catch { throw new Error("facet gateway returned invalid JSON"); }
 }
 
@@ -79,22 +83,31 @@ export function fetchFacetBranches(
 }
 
 export function fetchFacetBlob(
-  request: { repoPath: string; branch: string; caller: FacetCaller; path: string },
+  request: { repoPath: string; branch: string; caller: FacetCaller; path: string; expectedFacetCommit?: string },
   fetchImpl: typeof fetch = fetch,
 ): Promise<FacetBlobResponse> {
-  return post<FacetBlobResponse>("/internal/facet/blob", { repo_path: request.repoPath, branch: request.branch, caller: request.caller, path: request.path }, fetchImpl);
+  const payload = {
+    repo_path: request.repoPath,
+    branch: request.branch,
+    caller: request.caller,
+    path: request.path,
+    ...(request.expectedFacetCommit === undefined ? {} : { expected_facet_commit: request.expectedFacetCommit }),
+  };
+  return post<FacetBlobResponse>("/internal/facet/blob", payload, fetchImpl);
 }
 
 export function fetchFacetBlobs(
-  request: { repoPath: string; branch: string; caller: FacetCaller; paths: string[] },
+  request: { repoPath: string; branch: string; caller: FacetCaller; paths: string[]; expectedFacetCommit?: string },
   fetchImpl: typeof fetch = fetch,
 ): Promise<{ facet_commit: string; blobs: Record<string, FacetBlobResponse | null> }> {
-  return post("/internal/facet/blobs", {
+  const payload = {
     repo_path: request.repoPath,
     branch: request.branch,
     caller: request.caller,
     paths: request.paths,
-  }, fetchImpl);
+    ...(request.expectedFacetCommit === undefined ? {} : { expected_facet_commit: request.expectedFacetCommit }),
+  };
+  return post("/internal/facet/blobs", payload, fetchImpl);
 }
 
 export function comparePulls(repoPath: string, caller: FacetCaller, items: unknown[]) {

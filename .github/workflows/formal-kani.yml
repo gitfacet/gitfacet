@@ -1,0 +1,84 @@
+name: formal-kani
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: formal-kani-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+env:
+  RUST_TOOLCHAIN: 1.99.0
+  KANI_VERSION: 0.68.0
+  KANI_SHA256: 32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3
+
+jobs:
+  formal-kani:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Restore Kani
+        id: kani-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          key: kani-${{ env.KANI_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.kani/kani-${{ env.KANI_VERSION }}
+
+      - name: Install Kani from the verified release bundle
+        if: steps.kani-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          archive="kani-${KANI_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/kani-bundle.tar.gz" "https://github.com/model-checking/kani/releases/download/kani-${KANI_VERSION}/$archive"
+          printf '%s  %s\n' "$KANI_SHA256" "$RUNNER_TEMP/kani-bundle.tar.gz" | sha256sum --strict -c -
+          cargo install --locked kani-verifier --version "$KANI_VERSION"
+          cargo kani setup --use-local-bundle "$RUNNER_TEMP/kani-bundle.tar.gz"
+
+      # The cached toolchain symlink points outside ~/.kani into rustup.
+      - name: Restore the Rust nightly required by Kani
+        if: steps.kani-cache.outputs.cache-hit == 'true'
+        run: |
+          set -euo pipefail
+          tc=$(<"$HOME/.kani/kani-$KANI_VERSION/rust-toolchain-version")
+          rustup toolchain install "$tc" --profile minimal
+          ln -sfn "${RUSTUP_HOME:-$HOME/.rustup}/toolchains/$tc" "$HOME/.kani/kani-$KANI_VERSION/toolchain"
+
+      - name: Save Kani on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.kani-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          key: ${{ steps.kani-cache.outputs.cache-primary-key }}
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.kani/kani-${{ env.KANI_VERSION }}
+
+      - name: Verify bounded Rust harnesses
+        run: bash formal/scripts/verify-kani.sh
+
+      - name: Publish Kani logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: formal-kani-logs
+          path: formal/rust/target-kani/results
+          if-no-files-found: warn

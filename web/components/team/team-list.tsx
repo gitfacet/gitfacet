@@ -1,6 +1,7 @@
 import { Mail } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import type { Team } from "@/lib/team";
+import { CopyInviteLink } from "./copy-user-id";
 import { RevokeInvitation } from "./revoke-invitation";
 
 const roleLabel = (role: string) => (role === "org:admin" ? "Admin" : "Member");
@@ -16,7 +17,7 @@ function initials(name: string): string {
   );
 }
 
-/** Members, then pending invitations. Admins can revoke an invitation. */
+/** Members, then pending invitations. Admins can copy an invitation's link or revoke it. */
 export function TeamList({ team, admin, me }: { team: Team; admin: boolean; me: string }) {
   return (
     <ul className="divide-y rounded-lg border">
@@ -47,7 +48,12 @@ export function TeamList({ team, admin, me }: { team: Team; admin: boolean; me: 
             <p className="truncate text-sm">{i.email}</p>
             <p className="text-xs text-muted-foreground">Invitation pending · {roleLabel(i.role)}</p>
           </div>
-          {admin && <RevokeInvitation id={i.id} email={i.email} />}
+          {admin && (
+            <>
+              <CopyInviteLink id={i.id} email={i.email} />
+              <RevokeInvitation id={i.id} email={i.email} />
+            </>
+          )}
         </li>
       ))}
     </ul>

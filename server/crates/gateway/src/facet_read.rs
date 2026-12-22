@@ -111,6 +111,33 @@ fn valid_blob_path(path: &str) -> bool {
             .all(|part| part != ".." && part != "." && !part.is_empty())
 }
 
+fn expected_facet_commit(value: &Value, actual: gitacl_core::Oid) -> Option<Response<Body>> {
+    let expected = value.get("expected_facet_commit")?;
+    let Some(expected) = expected.as_str() else {
+        return Some(bad_request("invalid_expected_facet_commit"));
+    };
+    let Some(expected) = gitacl_core::Oid::from_hex(expected).ok() else {
+        return Some(bad_request("invalid_expected_facet_commit"));
+    };
+    if expected != actual {
+        return Some(
+            Response::builder()
+                .status(StatusCode::CONFLICT)
+                .header("content-type", "application/json")
+                .header("cache-control", "no-store, private")
+                .body(Body::from(
+                    json!({
+                        "error": "facet_commit_mismatch",
+                        "facet_commit": actual.to_hex(),
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        );
+    }
+    None
+}
+
 fn tree_json(tree: &gitacl_core::FacetTree) -> Vec<Value> {
     tree.entries
         .iter()
@@ -401,6 +428,9 @@ where
                 )
             }
         };
+        if let Some(response) = expected_facet_commit(&value, tip) {
+            return response;
+        }
         let tree = match self.gw.facets.read_tree(&session.cache_key(), tip).await {
             Ok(v) => v,
             Err(_) => {
@@ -648,6 +678,9 @@ where
                 )
             }
         };
+        if let Some(response) = expected_facet_commit(&value, tip) {
+            return response;
+        }
         let mut blobs = serde_json::Map::new();
         for path in paths {
             let value = match self

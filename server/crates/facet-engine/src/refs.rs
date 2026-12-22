@@ -447,6 +447,7 @@ mod tests {
             "refs/heads/main",
             &"a".repeat(255),
         ] {
+            assert!(gitacl_core::fsutil::valid_push_branch_name(branch));
             assert!(!branch_ref(&Sha256([0xab; 32]), branch).is_empty());
         }
         for branch in ["-lead", "@", "HEAD", &"a".repeat(256)] {

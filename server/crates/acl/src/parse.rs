@@ -576,10 +576,14 @@ impl Acl {
                     continue;
                 }
                 match from_str_strict::<RawGroup>(text) {
-                    Ok(g) if g.version != 1 => {
-                        errors.push(format!("{path}: version must be 1 (found {})", g.version));
-                    }
                     Ok(g) => {
+                        if g.version != 1 {
+                            errors.push(format!(
+                                "{path}: invalid version ({}) (groups require version: 1)",
+                                g.version
+                            ));
+                            continue;
+                        }
                         acl.groups.insert(
                             name.to_string(),
                             g.members.into_iter().collect::<BTreeSet<_>>(),
@@ -710,7 +714,9 @@ mod tests {
             .expect_err("unsupported group version");
             assert_eq!(
                 err.to_string(),
-                format!(".org/groups/dev.yaml: version must be 1 (found {version})")
+                format!(
+                    ".org/groups/dev.yaml: invalid version ({version}) (groups require version: 1)"
+                )
             );
         }
     }
@@ -740,6 +746,22 @@ mod tests {
         ])
         .expect_err("duplicate nested keys must not be accepted");
         assert!(error.to_string().contains("duplicate"), "{error}");
+    }
+
+    #[test]
+    fn groups_accept_only_version_one() {
+        let identities = "version: 3\nidentities:\n  alice:\n    sub: alice\n";
+        let root = "version: 2\ngrants:\n  alice: admin\n";
+        for version in [0, 2, 255] {
+            let group = format!("version: {version}\nmembers: [alice]\n");
+            let error = Acl::from_files([
+                (IDENTITIES_PATH, identities),
+                (".permissions", root),
+                (".org/groups/eng.yaml", group.as_str()),
+            ])
+            .expect_err("unsupported group versions must fail closed");
+            assert!(error.to_string().contains("groups require version: 1"));
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { headers } from "next/headers";
 import { authHeaders } from "@/lib/client-ip";
 import { redirect } from "next/navigation";
-import { auth, hasActiveWorkspaceMembership, issuerUrl } from "@/lib/server/auth";
+import { auth, withoutInvitationEmail, hasActiveWorkspaceMembership, issuerUrl } from "@/lib/server/auth";
 import { currentIdentityFromSession } from "@/lib/oauth-membership";
 import { query } from "@/lib/server/db";
 import type { MachineClient } from "@/lib/service-accounts";
@@ -181,9 +181,11 @@ export function teamClient(): TeamClient {
         ...(r.userId ? { userId: r.userId } : {}),
       }));
     },
-    async invite(orgId, _inviterUserId, email, role) {
+    async invite(orgId, _inviterUserId, email, role, notify) {
       try {
-        await auth().api.createInvitation({ headers: authHeaders(await headers()), body: { organizationId: orgId, email, role: authRole(role) } });
+        const requestHeaders = authHeaders(await headers());
+        const create = () => auth().api.createInvitation({ headers: requestHeaders, body: { organizationId: orgId, email, role: authRole(role) } });
+        await (notify ? create() : withoutInvitationEmail(create));
         return "ok";
       } catch (err) {
         const msg = String((err as { body?: { code?: string }; message?: string })?.body?.code ?? (err as Error)?.message ?? "");

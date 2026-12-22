@@ -1,5 +1,6 @@
 import { Badge } from "@/components/ui/badge";
 import type { PersonRow } from "@/lib/people";
+import { CopyInviteLink } from "./copy-user-id";
 import { MemberRole } from "./member-role";
 import { Person } from "./person";
 import { RoleHint } from "./role-hint";
@@ -57,7 +58,12 @@ function Workspace({ row, admin, me }: { row: PersonRow; admin: boolean; me: str
             <span className="text-muted-foreground" title={role === "org:admin" ? "Invited as workspace admin" : "Invited as workspace member"}>
               Invited
             </span>
-            {admin && <RevokeInvitation id={row.invitation.id} email={row.invitation.email} />}
+            {admin && (
+              <>
+                <CopyInviteLink id={row.invitation.id} email={row.invitation.email} />
+                <RevokeInvitation id={row.invitation.id} email={row.invitation.email} />
+              </>
+            )}
           </>
         )
       )}
