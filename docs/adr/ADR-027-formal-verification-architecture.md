@@ -10,10 +10,10 @@ the Next.js/TypeScript web and MCP surfaces.
 
 ## Trusted Computing Base (TCB) & Scope Limitations
 
-The 62 audited Lean 4 theorems hold for the modeled functions under their stated premises.
+The 92 audited Lean 4 theorems hold for the modeled functions under their stated premises.
 Stateright exhaustively checks finite protocol models. Kani proves bounded symbolic properties
 of selected Rust harnesses. The link to the production implementation consists of 40 canonical
-vectors and randomized differential tests against the compiled Lean `eval-oracle`. These tests
+vectors, 149 CI and merge protection cases, and randomized differential tests against the compiled Lean `eval-oracle`. These tests
 sample inputs and cannot establish general implementation equivalence.
 
 **Shared metadata assumption.** `DagEngine.lean` treats commit messages, author names and
@@ -25,9 +25,20 @@ hide those fields or information a user includes in them.
 HMAC middleware, Next.js `web/` BFF and the GitHub upstream API remain trusted.
 **End-to-end confidentiality is therefore not mathematically proven.**
 
+**CI and merge protection boundary.** The CI theorems start after authentication and stop at the
+grant of a claim. Trusted and outside every proof here: OIDC verification, the derivation of
+runner names and SHA-256, the secret store and GitHub sealed secrets, PostgreSQL's compare-and-swap,
+the Fly machine or GitHub runner, and the executor that runs the commands and captures their output.
+A multi-provider runner protocol (Runner Protocol v1, or any later P2 executor) is not in
+production; its `(workspace, pool)` identity is an input of the model, and its transport,
+attestation and sandbox would join the trusted base. An authorized job can print the secrets it
+receives: the guarantee is about who can cause that and who can read the log.
+
 Kani runs separately via the dedicated GitHub Actions workflow
 `.github/workflows/formal-kani.yml` or locally via `formal/scripts/verify-kani.sh`.
-A result is limited to the harnesses and bounds of that run.
+A result is limited to the harnesses and bounds of that run. The frozen inventory holds 19
+harnesses, two of them on the CI workflow code. Workflow folder confinement, case variants, job ID
+bounds and secret folder symmetry are too expensive for Kani and are enumerated natively instead.
 
 ## Context
 
@@ -65,6 +76,16 @@ and non-interference (`projection_noninterference`), existence hiding
 replay, push write confinement, no self-elevation across commits, side-branch policy immutability,
 and root-admin liveness.
 
+`CiPolicy.lean` covers [ADR-026](ADR-026-ci-secrets-and-isolated-runners.md): a `secrets.ci`
+declaration requires a closed folder with an effective human admin; an edit of a workflow on
+`main` requires admin rights on its folder and on every secret folder named by a changed job, and
+is refused before its format is examined (P-14); a job starts only if its trigger and all pushers
+can read everything its agent can; a claim repeats that decision on current `main`, for the exact
+dispatched job, runner and deadline; logs do not distinguish a hidden run from a missing one.
+`MergeProtection.lean` proves that a protected merge needs distinct approvals of the current
+revision, green checks on the exact commits, and resolved inline threads when the policy asks for
+them, and that either side of a rename, or any commit of the range, turns protection on.
+
 The Lean exporter emits deterministic, versioned JSON vectors under `formal/vectors/*.json`.
 The live NDJSON adapter calls the same kernel functions. Both executables sit outside the
 theorem statements. The verification script checks fixture drift and theorem dependencies.
@@ -76,7 +97,7 @@ theorem statements. The verification script checks fixture drift and theorem dep
 `cargo deny` remain unchanged. The workspace imports the real `acl` and `gitacl-core` crates by
 path and uses small explicit adapters for state-machine actions.
 
-Stateright explores six bounded model families.
+Stateright explores seven bounded model families.
 
 1. **M1 Freshness and purge.** `FreshnessGate`, revocation fences, the `singleflight` leader,
    atomic reference compare-and-swap, and purge generations cannot serve a stale authorization.
@@ -93,14 +114,21 @@ Stateright explores six bounded model families.
    checks nonce replay under saturation and eviction.
 6. **M6 Web/MCP coherence.** A tree-then-blob read under concurrent revocation is coherent when
    both reads pin the same `facet_commit`.
+7. **M7 CI lifecycle.** From branch push to log read, with concurrent revocations on `main` and
+   racing claims from two tenants. A job starts at most once, on its own runner, with no secret
+   revoked from the `main` that its claim read. Two residual windows are kept reachable and
+   documented in the [formal README](../../formal/README.md#model-and-implementation-checks).
 
 ### Pillar 3 — Code-to-proof conformance and differential verification
 
 Rust consumes all 40 canonical scenarios. TypeScript checks the same five ACL scenarios
 through `web/lib/acl.formal.test.ts`. The remaining vectors cover periods, projections and
 pushes in Rust. `formal/rust/tests/proptest_differential.rs` shares one persistent Lean child
-across four properties with 256 cases each. It checks nested ACL resolution, revocation
-periods, projections with hidden mutations and sequential default/side-branch pushes.
+across six properties with 256 cases each. It checks nested ACL resolution, revocation
+periods, projections with hidden mutations, sequential default/side-branch pushes, CI dispatch
+with log rights, and the secret folders exposed by a workflow edit. The CI and merge protection
+cases also run in `ci_conformance.rs`, `ci-formal.test.ts` and `merge-protection.formal.test.ts`.
+The web tests pin two known divergences, listed in the formal README, instead of hiding them.
 A missing binary, decoding error or discrepancy fails the test.
 
 ### Pillar 4 — Structural all-paths-covered enforcement
@@ -119,8 +147,9 @@ ID validation in `replay.rs`, group-version validation in `parse.rs`, and a term
 ### Remaining work
 
 The bounded models allow testing candidate protocols independently of rollout. Pinning
-Web reads in production, validating deployment behavior and extending proofs to CI secrets
-require separate evidence. The filtered-pull model checks visibility of supplied revision
+Web reads in production, validating deployment behavior, and assuring the CI executor and secret
+store require separate evidence. The approval count, resolved threads and per-commit paths of the
+generalized merge policy are proven in the model and not implemented in production. The filtered-pull model checks visibility of supplied revision
 images. It assumes correct extraction and reachability information.
 
 ## Consequences

@@ -11,6 +11,8 @@ pub mod push_policy;
 mod resolve;
 pub mod validate;
 pub mod workflow;
+#[cfg(kani)]
+mod workflow_kani;
 
 pub use compile::{check as check_filter_path, CompileError, ACL_FILTER, ALL};
 pub use directory::{Claimed, DirectoryError, Person};

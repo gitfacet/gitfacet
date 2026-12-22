@@ -46,7 +46,7 @@ for (const line of readFileSync(process.argv[2], "utf8").trim().split("\n")) {
   checked.push(match[1]);
   for (const name of match[2]?.split(", ") ?? []) assert.ok(allowed.has(name), line);
 }
-assert.equal(expected.length, 62, "Frozen Lean theorem count");
+assert.equal(expected.length, 92, "Frozen Lean theorem count");
 assert.deepEqual(checked.sort(), expected.sort(), "Incomplete Lean axiom audit");
 console.log(`${checked.length} theorem dependencies verified`);
 JS
@@ -66,7 +66,7 @@ cargo test --locked --manifest-path server/Cargo.toml -p git-acl-gateway --test 
 cargo test --locked --manifest-path server/Cargo.toml -p acl -p gitacl-core -p gitfacet-engine
 
 section "Web conformance, route inventory and permissions origin checks"
-(cd web && node --test lib/acl.formal.test.ts lib/route-manifest.test.ts lib/permissions-route.test.ts lib/auth-redirect.test.ts)
+(cd web && node --test lib/acl.formal.test.ts lib/ci-formal.test.ts lib/merge-protection.formal.test.ts lib/route-manifest.test.ts lib/permissions-route.test.ts lib/auth-redirect.test.ts)
 
 if [[ "${RUN_KANI:-0}" == 1 || ( "${SKIP_KANI:-0}" != 1 && -n "$(command -v cargo-kani || true)" ) ]]; then
   section "Kani bounded harnesses"

@@ -1,0 +1,1497 @@
+{"schema_version": 1,
+ "path_checks":
+ [{"pattern": ".github/**", "path": ".github/ci.yml", "expected": true},
+  {"pattern": ".github/**", "path": ".github", "expected": true},
+  {"pattern": ".github/**", "path": "x/.github/ci.yml", "expected": false},
+  {"pattern": ".github/**", "path": ".GitHub/CI.yml", "expected": true},
+  {"pattern": ".github/**", "path": "./.github//ci.yml", "expected": true},
+  {"pattern": "**/AGENTS.md", "path": "AGENTS.md", "expected": true},
+  {"pattern": "**/AGENTS.md", "path": "a/b/agents.md", "expected": true},
+  {"pattern": "**/AGENTS.md", "path": "a/AGENTS.md/x", "expected": false},
+  {"pattern": "a/**/z", "path": "a/z", "expected": true},
+  {"pattern": "a/**/z", "path": "a/b/c/z", "expected": true},
+  {"pattern": "a/**/z", "path": "a/b/c", "expected": false},
+  {"pattern": "**", "path": "any/file", "expected": true},
+  {"pattern": "docs/*.md", "path": "docs/a.md", "expected": true},
+  {"pattern": "docs/*.md", "path": "docs/.md", "expected": true},
+  {"pattern": "docs/*.md", "path": "docs/a/b.md", "expected": false},
+  {"pattern": "docs/*.md", "path": "docs/a.txt", "expected": false},
+  {"pattern": "docs/a*b*c", "path": "docs/aXbYbZc", "expected": true},
+  {"pattern": "docs/a*b*c", "path": "docs/acb", "expected": false},
+  {"pattern": "docs/*", "path": "docs", "expected": false},
+  {"pattern": "docs/*.md", "path": "docs/*x.md", "expected": true},
+  {"pattern": "docs/*.md", "path": "docs/**.md", "expected": true},
+  {"pattern": "docs/[a].md", "path": "docs/a.md", "expected": false},
+  {"pattern": "docs/a.md", "path": "docs/../secret.md", "expected": true},
+  {"pattern": "docs/a.md", "path": "", "expected": true}],
+ "merges":
+ [{"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "approved_and_green",
+   "history": [],
+   "expected_v1": "allowed",
+   "expected": "allowed",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews": [],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": false},
+   "opener": "alice",
+   "id": "disabled_policy",
+   "history": [],
+   "expected_v1": "allowed",
+   "expected": "allowed",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks": []},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [],
+    "enabled": true},
+   "opener": "alice",
+   "id": "enabled_without_paths",
+   "history": [],
+   "expected_v1": "invalid_policy",
+   "expected": "invalid_policy",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews": [],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [],
+    "enabled": false},
+   "opener": "alice",
+   "id": "disabled_without_paths",
+   "history": [],
+   "expected_v1": "allowed",
+   "expected": "allowed",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": "docs/a.md", "new": "docs/a.md"}],
+   "checks": []},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews": [],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "ordinary_path",
+   "history": [],
+   "expected_v1": "allowed",
+   "expected": "allowed",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": "docs/a.md", "new": "docs/a.md"}],
+   "checks": []},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews": [],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": ["**"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "double_star_protects_everything",
+   "history": [],
+   "expected_v1": "approval_required",
+   "expected": "approval_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": "docs/a.md", "new": "docs/a.md"}],
+   "checks": []},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews": [],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "no_review",
+   "history": [],
+   "expected_v1": "approval_required",
+   "expected": "approval_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "alice"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "self_approval",
+   "history": [],
+   "expected_v1": "approval_required",
+   "expected": "approval_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000001",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "approval_of_an_older_revision",
+   "history": [],
+   "expected_v1": "approval_required",
+   "expected": "approval_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"},
+    {"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "comment",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "approval_then_comment",
+   "history": [],
+   "expected_v1": "allowed",
+   "expected": "allowed",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"},
+    {"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "request_changes",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "approval_then_changes_requested",
+   "history": [],
+   "expected_v1": "approval_required",
+   "expected": "approval_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "request_changes",
+     "author": "bob"},
+    {"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "changes_requested_then_approval",
+   "history": [],
+   "expected_v1": "allowed",
+   "expected": "allowed",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"},
+    {"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "request_changes",
+     "author": "carol"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "another_reviewer_blocks",
+   "history": [],
+   "expected_v1": "approval_required",
+   "expected": "approval_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000001",
+     "opinion": "request_changes",
+     "author": "carol"},
+    {"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "stale_objection_is_dropped",
+   "history": [],
+   "expected_v1": "allowed",
+   "expected": "allowed",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 2,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "one_of_two_approvals",
+   "history": [],
+   "expected_v1": "allowed",
+   "expected": "approval_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"},
+    {"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 2,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "same_person_approves_twice",
+   "history": [],
+   "expected_v1": "allowed",
+   "expected": "approval_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "alice"},
+    {"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 2,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "self_approval_does_not_count",
+   "history": [],
+   "expected_v1": "allowed",
+   "expected": "approval_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"},
+    {"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "carol"}],
+   "policy":
+   {"required_approvals": 2,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "two_distinct_approvals",
+   "history": [],
+   "expected_v1": "allowed",
+   "expected": "allowed",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 2,
+    "require_third_party_approval": false,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "count_without_third_party_flag",
+   "history": [],
+   "expected_v1": "allowed",
+   "expected": "approval_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews": [],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": false,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "approval_not_required",
+   "history": [],
+   "expected_v1": "allowed",
+   "expected": "allowed",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "no_check",
+   "history": [],
+   "expected_v1": "ci_required",
+   "expected": "ci_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks": []},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "check_still_running",
+   "history": [],
+   "expected_v1": "ci_required",
+   "expected": "ci_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"},
+    {"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": null}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "one_check_failed",
+   "history": [],
+   "expected_v1": "ci_required",
+   "expected": "ci_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"},
+    {"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "failure"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "one_check_cancelled",
+   "history": [],
+   "expected_v1": "ci_required",
+   "expected": "ci_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "cancelled"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "only_skipped_checks",
+   "history": [],
+   "expected_v1": "ci_required",
+   "expected": "ci_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "skipped"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "green_beside_skipped",
+   "history": [],
+   "expected_v1": "allowed",
+   "expected": "allowed",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"},
+    {"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "skipped"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "green_on_an_older_head",
+   "history": [],
+   "expected_v1": "ci_required",
+   "expected": "ci_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000009",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "green_on_an_older_base",
+   "history": [],
+   "expected_v1": "ci_required",
+   "expected": "ci_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000009"},
+     "conclusion": "success"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "green_on_an_older_target",
+   "history": [],
+   "expected_v1": "ci_required",
+   "expected": "ci_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000009",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "check_read_fewer_paths",
+   "history": [],
+   "expected_v1": "ci_required",
+   "expected": "ci_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images": {"0000000000000000000000000000000000000001": ["docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "check_read_more_paths",
+   "history": [],
+   "expected_v1": "allowed",
+   "expected": "allowed",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md", "docs/b.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "no_evidence_to_attest",
+   "history": [],
+   "expected_v1": "ci_required",
+   "expected": "ci_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images": {},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"}]},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": false,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "ci_not_required",
+   "history": [],
+   "expected_v1": "allowed",
+   "expected": "allowed",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks": []},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews": [],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "rename_out_of_a_protected_folder",
+   "history": [],
+   "expected_v1": "approval_required",
+   "expected": "approval_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": "docs/ci.yml"}],
+   "checks": []},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews": [],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "rename_into_a_protected_folder",
+   "history": [],
+   "expected_v1": "approval_required",
+   "expected": "approval_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": "docs/ci.yml", "new": ".github/ci.yml"}],
+   "checks": []},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews": [],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "protected_file_deleted",
+   "history": [],
+   "expected_v1": "approval_required",
+   "expected": "approval_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": "tools/AGENTS.md", "new": null}],
+   "checks": []},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews": [],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "protected_file_created",
+   "history": [],
+   "expected_v1": "approval_required",
+   "expected": "approval_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": null, "new": "tools/agents.MD"}],
+   "checks": []},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews": [],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "protected_change_reverted_in_history",
+   "history":
+   [[{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+    [{"old": ".github/ci.yml", "new": ".github/ci.yml"}]],
+   "expected_v1": "allowed",
+   "expected": "approval_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": "docs/a.md", "new": "docs/a.md"}],
+   "checks": []},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews": [],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "protected_rename_undone_in_history",
+   "history":
+   [[{"old": "docs/x", "new": "a/AGENTS.md"}],
+    [{"old": "a/AGENTS.md", "new": "docs/x"}]],
+   "expected_v1": "allowed",
+   "expected": "approval_required",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": "docs/a.md", "new": "docs/a.md"}],
+   "checks": []},
+  {"threads": [],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews": [],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "ordinary_history",
+   "history": [[{"old": "docs/b.md", "new": "docs/b.md"}]],
+   "expected_v1": "allowed",
+   "expected": "allowed",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": "docs/a.md", "new": "docs/a.md"}],
+   "checks": []},
+  {"threads":
+   [{"resolved": true, "inline": true}, {"resolved": false, "inline": true}],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": true,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "unresolved_inline_thread",
+   "history": [],
+   "expected_v1": "allowed",
+   "expected": "threads_unresolved",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"}]},
+  {"threads": [{"resolved": true, "inline": true}],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": true,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "resolved_inline_threads",
+   "history": [],
+   "expected_v1": "allowed",
+   "expected": "allowed",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"}]},
+  {"threads": [{"resolved": false, "inline": false}],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": true,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "general_discussion_stays_open",
+   "history": [],
+   "expected_v1": "allowed",
+   "expected": "allowed",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"}]},
+  {"threads": [{"resolved": false, "inline": true}],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews":
+   [{"revision": "00000000-0000-4000-8000-000000000002",
+     "opinion": "approve",
+     "author": "bob"}],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": false,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "threads_not_required",
+   "history": [],
+   "expected_v1": "allowed",
+   "expected": "allowed",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": ".github/ci.yml", "new": ".github/ci.yml"}],
+   "checks":
+   [{"inputs":
+     {"target": "0000000000000000000000000000000000000003",
+      "images":
+      {"0000000000000000000000000000000000000001":
+       [".github/ci.yml", "docs/a.md"]},
+      "head": "0000000000000000000000000000000000000002",
+      "base": "0000000000000000000000000000000000000001"},
+     "conclusion": "success"}]},
+  {"threads": [{"resolved": false, "inline": true}],
+   "revision": "00000000-0000-4000-8000-000000000002",
+   "reviews": [],
+   "policy":
+   {"required_approvals": 0,
+    "require_third_party_approval": true,
+    "require_resolved_threads": true,
+    "require_green_ci": true,
+    "protected_paths": [".github/**", "**/AGENTS.md"],
+    "enabled": true},
+   "opener": "alice",
+   "id": "threads_on_an_ordinary_path",
+   "history": [],
+   "expected_v1": "allowed",
+   "expected": "allowed",
+   "evidence":
+   {"target": "0000000000000000000000000000000000000003",
+    "images":
+    {"0000000000000000000000000000000000000001":
+     [".github/ci.yml", "docs/a.md"]},
+    "head": "0000000000000000000000000000000000000002",
+    "base": "0000000000000000000000000000000000000001"},
+   "diff": [{"old": "docs/a.md", "new": "docs/a.md"}],
+   "checks": []}]}

@@ -3,7 +3,10 @@
 use acl::push_policy::{
     check_branch_push, check_push, needs_text, Change, Entry, PushCommit, PushContext,
 };
-use acl::{Acl, PeriodError, RightsHistory, RightsState, Role};
+use acl::{
+    caller_can_view_run, can_identities_dispatch_job, job_log_scope_folders, parse_workflow,
+    workflow_changed_secret_dirs, Acl, PeriodError, RightsHistory, RightsState, Role,
+};
 use proptest::prelude::*;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -264,6 +267,28 @@ fn push(base: &Value, user: &str, side: bool, edits: &[(&str, Option<&Value>)]) 
     refusals.is_empty()
 }
 
+/// JSON is a YAML subset, so the oracle's job list is also the gateway's workflow file.
+fn workflow_text(jobs: &[Value]) -> String {
+    let mut by_id = json!({});
+    for job in jobs {
+        let mut body = job.clone();
+        let id = body.as_object_mut().unwrap().remove("id").unwrap();
+        if body["secrets_from"].is_null() {
+            body.as_object_mut().unwrap().remove("secrets_from");
+        }
+        if body["paths"] == json!([]) {
+            body.as_object_mut().unwrap().remove("paths");
+        }
+        by_id[id.as_str().unwrap()] = body;
+    }
+    json!({"version":1,"jobs":by_id}).to_string()
+}
+
+fn ci_job(id: &str, secrets_from: Option<&str>, command: u8) -> Value {
+    json!({"id":id,"on":["push:branch"],"paths":[],"as":"agent-ci","secrets_from":secrets_from,
+           "run":[format!("make {command}")],"timeout_minutes":15})
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
@@ -352,5 +377,83 @@ proptest! {
             push(&base, user, branch, &[(&ordinary, None)]);
             push(&base, user, branch, &[(metadata, Some(&candidate)), (&ordinary, None)]);
         }
+    }
+
+    #[test]
+    fn ci_dispatch_and_logs((mut input, dir) in nested_policy(),
+        pushers in prop::collection::vec(prop::sample::select(vec!["alice","bob","agent-ci"]), 0..=2),
+        identity in prop::sample::select(vec!["alice","bob"]), viewer in prop::sample::select(vec!["alice","bob"]),
+        secret in any::<bool>(), approved in any::<bool>(), used in 0u32..=20) {
+        // The closed secret folder is always valid for production: a human admin, never @all.
+        input["perms"]["vault"] = json!({"inherit":false,"grants":{"alice":"admin","agent-ci":"read"},"files":{}});
+        for scope in ["", dir.as_str()] {
+            input["perms"][scope]["grants"]["alice"] = json!("admin");
+        }
+        let mut files = policy_files(&input);
+        let vault = files.get_mut("vault/.permissions").unwrap();
+        let mut body: Value = serde_json::from_str(vault).unwrap();
+        body["secrets"] = json!({"ci":["TOKEN"]});
+        *vault = body.to_string();
+        let acl = Acl::from_files(files.iter().map(|(p, t)| (p.as_str(), t.as_str()))).unwrap();
+
+        let job = ci_job("deploy", secret.then_some("vault"), 0);
+        let path = format!("{dir}/.gitfacet/ci.yaml");
+        let parsed = parse_workflow(&path, &workflow_text(std::slice::from_ref(&job)), &dir, &acl).unwrap();
+        let spec = &parsed.jobs["deploy"];
+        let provenance: Vec<_> = pushers.iter().enumerate().map(|(i, who)| (format!("c{i}"), *who)).collect();
+        let commits: Vec<_> = provenance.iter().map(|(commit, _)| commit).collect();
+        let allows = |who: &[&str]| {
+            let who: Vec<String> = who.iter().map(|w| w.to_string()).collect();
+            can_identities_dispatch_job(&acl, &dir, spec, &who)
+        };
+        let outcome = if !allows(&[identity]) {
+            "dispatch_unauthorized"
+        } else if !approved && commits.is_empty() {
+            "missing_provenance"
+        } else if !approved && !allows(&pushers) {
+            "dispatch_unauthorized"
+        } else if used + 15 > 30 {
+            "quota_exceeded"
+        } else {
+            "queued"
+        };
+        let scope = job_log_scope_folders(&acl, &dir, spec);
+        let reply = evaluate(json!({
+            "op":"ci_dispatch","acl":input,"user":viewer,"workflow_dir":dir,"job":job,
+            "trigger":"push:branch","identity":identity,"commits":commits,"provenance":provenance,
+            "truncated":false,"approved":approved,"used_minutes":used,"minute_limit":30
+        }));
+        prop_assert_eq!(reply, json!({
+            "outcome":outcome,"scope":scope,
+            "viewer_reads_log":caller_can_view_run(&acl, &dir, &scope, viewer)
+        }));
+    }
+
+    #[test]
+    fn ci_secret_dirs(sides in prop::array::uniform2(prop::collection::btree_map("[ab]",
+        (prop::option::of(prop::sample::select(vec!["vault","prod"])), 0u8..2), 0..=2))) {
+        let [old, new] = sides.map(|jobs| -> Vec<Value> {
+            jobs.iter().map(|(id, (secret, command))| ci_job(id, *secret, *command)).collect()
+        });
+        let text = |jobs: &[Value]| (!jobs.is_empty()).then(|| workflow_text(jobs));
+        let dirs = workflow_changed_secret_dirs(text(&old).as_deref(), text(&new).as_deref());
+        prop_assert_eq!(evaluate(json!({"op":"ci_secret_dirs","old":old,"new":new})), json!({"secret_dirs":dirs}));
+    }
+}
+
+/// The oracle answers the shared cases as exported, for both versions of the policy.
+#[test]
+fn merge_protection_oracle_matches_vectors() {
+    let vectors: Value =
+        serde_json::from_str(include_str!("../../vectors/merge_protection.json")).unwrap();
+    for case in vectors["merges"].as_array().unwrap() {
+        let mut request = case.clone();
+        request["op"] = json!("merge_protection");
+        assert_eq!(
+            evaluate(request),
+            json!({"verdict":case["expected"],"verdict_v1":case["expected_v1"]}),
+            "{}",
+            case["id"]
+        );
     }
 }

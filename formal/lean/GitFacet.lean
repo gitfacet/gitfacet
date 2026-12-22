@@ -5,3 +5,5 @@ import GitFacet.PushPolicy
 import GitFacet.Compile
 import GitFacet.DagEngine
 import GitFacet.FilteredPulls
+import GitFacet.CiPolicy
+import GitFacet.MergeProtection
