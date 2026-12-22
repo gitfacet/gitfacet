@@ -70,7 +70,7 @@ pub fn cheap_measure_repository(path: &Path) -> RepositoryMeasurement {
     let object_dir = path.join("objects");
     let mut samples = 0usize;
     let mut files = 0usize;
-    if let Ok(_) = std::fs::read_dir(&object_dir) {
+    if std::fs::read_dir(&object_dir).is_ok() {
         for name in ["17", "34", "51", "68"] {
             let entry = object_dir.join(name);
             if !entry.is_dir() {
@@ -84,11 +84,7 @@ pub fn cheap_measure_repository(path: &Path) -> RepositoryMeasurement {
                 .unwrap_or(0);
         }
     }
-    let loose = if samples == 0 {
-        0
-    } else {
-        files.saturating_mul(256) / samples
-    };
+    let loose = files.saturating_mul(256).checked_div(samples).unwrap_or(0);
     RepositoryMeasurement {
         packs,
         loose,
