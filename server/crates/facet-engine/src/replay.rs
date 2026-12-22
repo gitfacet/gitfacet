@@ -87,10 +87,7 @@ fn splice_inner(
             oid: id(child),
         }));
     }
-    if old_tree.is_none() && new_tree.is_some() {
-        let Some((_, new_oid)) = new_tree else {
-            return Err(EngineError::CorruptMetadata);
-        };
+    if let (None, Some((new_entry, new_oid))) = (old_tree, new_tree) {
         let filtered = tree::filter_tree(
             repo,
             repo,
@@ -112,8 +109,8 @@ fn splice_inner(
                 .map(|(entry, _)| entry.clone()));
         };
         return Ok(Some(gix::objs::tree::Entry {
-            mode: new_tree.expect("checked above").0.mode,
-            filename: new_tree.expect("checked above").0.filename.clone(),
+            mode: new_entry.mode,
+            filename: new_entry.filename.clone(),
             oid: id(filtered),
         }));
     }
