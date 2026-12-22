@@ -231,6 +231,88 @@ impl TenantResolver for SingleTestTenant {
     }
 }
 
+#[derive(Default)]
+struct ProvenanceCalls {
+    recorded: Mutex<Vec<Vec<String>>>,
+    rolled_back: Mutex<Vec<Vec<String>>>,
+    prior: Mutex<Vec<String>>,
+    upstream: PathBuf,
+    fail_next_branches_only: bool,
+    race_main_to: Mutex<Option<String>>,
+}
+
+#[derive(Clone)]
+struct ProvenanceTenant {
+    calls: Arc<ProvenanceCalls>,
+}
+
+impl TenantResolver for ProvenanceTenant {
+    fn name(&self) -> &'static str {
+        "test-provenance"
+    }
+
+    async fn resolve(
+        &self,
+        target: &RequestTarget<'_>,
+        _identity: &AuthenticatedIdentity,
+    ) -> Result<Resolution, TenantError> {
+        if target.repo_path.as_str() == "org/repo" {
+            Ok(Resolution {
+                tenant: TenantContext {
+                    id: "default".into(),
+                    repo: "org/repo".into(),
+                    branch: "main".into(),
+                },
+                upstream: UpstreamAccess::default(),
+            })
+        } else {
+            Err(TenantError::Unknown)
+        }
+    }
+
+    async fn upstream_denied(&self, _tenant: &TenantContext) {}
+
+    async fn probe(&self) -> Result<Option<Resolution>, TenantError> {
+        Ok(None)
+    }
+
+    async fn record_branch_pushers(
+        &self,
+        _tenant: &TenantContext,
+        _identity: &AuthenticatedIdentity,
+        commits: &[String],
+        _person: &str,
+    ) -> Result<Vec<String>, TenantError> {
+        self.calls.recorded.lock().unwrap().push(commits.to_vec());
+        if self.calls.fail_next_branches_only {
+            std::fs::write(self.calls.upstream.join("fail-next-info"), b"1").unwrap();
+        }
+        if let Some(oid) = self.calls.race_main_to.lock().unwrap().clone() {
+            std::fs::write(
+                self.calls.upstream.join("next-race"),
+                format!("refs/heads/main {oid}"),
+            )
+            .unwrap();
+        }
+        Ok(commits.to_vec())
+    }
+
+    async fn rollback_branch_pushers(
+        &self,
+        _tenant: &TenantContext,
+        _identity: &AuthenticatedIdentity,
+        commits: &[String],
+        _person: &str,
+    ) -> Result<(), TenantError> {
+        self.calls
+            .rolled_back
+            .lock()
+            .unwrap()
+            .push(commits.to_vec());
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 struct TestIdentity;
 
@@ -373,15 +455,23 @@ async fn start_upstream_http(bare_repo: PathBuf) -> SocketAddr {
             "git-receive-pack" => "receive-pack",
             _ => return Response::builder().status(404).body(Body::empty()).unwrap(),
         };
+        // Tests may schedule a competing update before a conditional read or write.
+        let race = repo.join("next-race");
+        if let Ok(value) = std::fs::read_to_string(&race) {
+            let (name, oid) = value.split_once(' ').unwrap();
+            git(&repo, &["update-ref", name, oid]);
+            std::fs::remove_file(race).unwrap();
+        }
+        if repo.join("fail-next-info").exists() {
+            std::fs::remove_file(repo.join("fail-next-info")).unwrap();
+            return Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(Body::empty())
+                .unwrap();
+        }
         // A test may schedule a competing update just before the gateway's conditional
         // write. Record every write advertisement so a retry cannot pass unnoticed.
         if subcmd == "receive-pack" {
-            let race = repo.join("next-race");
-            if let Ok(value) = std::fs::read_to_string(&race) {
-                let (name, oid) = value.split_once(' ').unwrap();
-                git(&repo, &["update-ref", name, oid]);
-                std::fs::remove_file(race).unwrap();
-            }
             use std::io::Write;
             std::fs::OpenOptions::new()
                 .create(true)
@@ -550,6 +640,46 @@ async fn start_gateway_with_config(
     let app_serving = app.clone();
     tokio::spawn(async move { axum::serve(listener, router(app_serving)).await.unwrap() });
     (addr, app, facets)
+}
+
+async fn start_provenance_gateway(
+    cfg: GatewayConfig,
+    tenants: ProvenanceTenant,
+) -> (
+    SocketAddr,
+    Arc<
+        App<
+            ProvenanceTenant,
+            TestIdentity,
+            gitfacet_engine::policy_store::NativePolicyStore,
+            FacetEngine,
+        >,
+    >,
+) {
+    cfg.prepare_state_dir().unwrap();
+    let upstream_url = cfg.upstream_url.clone();
+    let facets = FacetEngine::new(EngineConfig {
+        cache_root: cfg.cache_dir.clone(),
+        ..Default::default()
+    });
+    let policy = facets
+        .policy_store(Some(upstream_url), SyncOptions::default())
+        .with_max_branches(cfg.max_branches);
+    let app = Arc::new(App::new(Gateway {
+        cfg: cfg.clone(),
+        tenants,
+        identity: TestIdentity,
+        policy: AclStore::with_source(policy),
+        facets,
+        http: http_client(&cfg).unwrap(),
+        telemetry: Telemetry::disabled(),
+        internal_api_secret: Some(gitacl_core::Secret::new("facet-test-secret")),
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app_serving = app.clone();
+    tokio::spawn(async move { axum::serve(listener, router(app_serving)).await.unwrap() });
+    (addr, app)
 }
 
 async fn start_blocking_gateway(
@@ -2880,6 +3010,111 @@ mod branch_writes {
 
     fn change(dir: &Path, value: &str) -> String {
         commit_files(dir, &[("public/readme.txt", Some(value))], value)
+    }
+
+    async fn provenance_fixture(
+        fail_next_branches_only: bool,
+        race_main_to: Option<String>,
+    ) -> (TempDir, PathBuf, PathBuf, SocketAddr, Arc<ProvenanceCalls>) {
+        let root = TempDir::new("branch-provenance");
+        let (seed, bare, _, _) = seed_fixture_upstream(root.path());
+        let upstream = start_upstream_http(bare.clone()).await;
+        let calls = Arc::new(ProvenanceCalls {
+            recorded: Mutex::new(Vec::new()),
+            rolled_back: Mutex::new(Vec::new()),
+            prior: Mutex::new(vec!["prior-commit".into()]),
+            upstream: bare.clone(),
+            fail_next_branches_only,
+            race_main_to: Mutex::new(race_main_to),
+        });
+        let tenants = ProvenanceTenant {
+            calls: calls.clone(),
+        };
+        let (addr, _) = start_provenance_gateway(
+            gateway_config(root.path(), &format!("http://{upstream}")),
+            tenants,
+        )
+        .await;
+        (root, seed, bare, addr, calls)
+    }
+
+    async fn assert_provenance_rollback(
+        root: &TempDir,
+        bare: &Path,
+        addr: SocketAddr,
+        calls: &Arc<ProvenanceCalls>,
+    ) {
+        let old_topic = git(bare, &["rev-parse", "refs/heads/topic"]);
+        let work = root.path().join("alice");
+        let url = format!("http://alice:pw@{addr}/org/repo.git");
+        git(root.path(), &["clone", "-q", &url, work.to_str().unwrap()]);
+        git(&work, &["checkout", "-q", "topic"]);
+        change(&work, "branch provenance rollback");
+        let result = git_cmd(&work, &["push", "origin", "HEAD:refs/heads/topic"]);
+        assert!(!result.status.success(), "the branch push must be refused");
+        assert_eq!(git(bare, &["rev-parse", "refs/heads/topic"]), old_topic);
+        let recorded = calls.recorded.lock().unwrap().clone();
+        let rolled_back = calls.rolled_back.lock().unwrap().clone();
+        assert!(!recorded.is_empty(), "record_branch_pushers was not called");
+        assert_eq!(rolled_back, recorded);
+        assert_eq!(&*calls.prior.lock().unwrap(), &["prior-commit"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn branch_push_rolls_back_provenance_when_branches_only_fails() {
+        let (root, seed, bare, addr, calls) = provenance_fixture(true, None).await;
+        let main = git(&bare, &["rev-parse", "refs/heads/main"]);
+        git(&bare, &["branch", "topic", &main]);
+        let _ = seed;
+        assert_provenance_rollback(&root, &bare, addr, &calls).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn branch_push_rolls_back_provenance_when_main_changes_before_write() {
+        let root = TempDir::new("branch-provenance-race");
+        let (seed, bare, _, _) = seed_fixture_upstream(root.path());
+        let old_main = git(&bare, &["rev-parse", "refs/heads/main"]);
+        git(&bare, &["branch", "topic", &old_main]);
+        commit_files(
+            &seed,
+            &[("public/main-race.txt", Some("race\n"))],
+            "main race",
+        );
+        let new_main = git(&seed, &["rev-parse", "HEAD"]);
+        git(
+            &seed,
+            &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+        );
+        let upstream = start_upstream_http(bare.clone()).await;
+        let calls = Arc::new(ProvenanceCalls {
+            recorded: Mutex::new(Vec::new()),
+            rolled_back: Mutex::new(Vec::new()),
+            prior: Mutex::new(vec!["prior-commit".into()]),
+            upstream: bare.clone(),
+            fail_next_branches_only: false,
+            race_main_to: Mutex::new(Some(old_main.clone())),
+        });
+        let (addr, _) = start_provenance_gateway(
+            gateway_config(root.path(), &format!("http://{upstream}")),
+            ProvenanceTenant {
+                calls: calls.clone(),
+            },
+        )
+        .await;
+        let work = root.path().join("alice");
+        let url = format!("http://alice:pw@{addr}/org/repo.git");
+        git(root.path(), &["clone", "-q", &url, work.to_str().unwrap()]);
+        git(&work, &["checkout", "-q", "topic"]);
+        change(&work, "main moved rollback");
+        let result = git_cmd(&work, &["push", "origin", "HEAD:refs/heads/topic"]);
+        assert!(!result.status.success(), "the branch push must be refused");
+        assert_eq!(git(&bare, &["rev-parse", "refs/heads/topic"]), old_main);
+        assert_eq!(git(&bare, &["rev-parse", "refs/heads/main"]), old_main);
+        assert_ne!(new_main, old_main);
+        let recorded = calls.recorded.lock().unwrap().clone();
+        assert!(!recorded.is_empty(), "record_branch_pushers was not called");
+        assert_eq!(*calls.rolled_back.lock().unwrap(), recorded);
+        assert_eq!(&*calls.prior.lock().unwrap(), &["prior-commit"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

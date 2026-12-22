@@ -143,6 +143,23 @@ where
         drop(write_guard);
         self.notify_ci_push_unlocked(tenant, identity, body).await;
     }
+
+    async fn rollback_inserted_provenance(
+        &self,
+        session: &RepoSession,
+        identity: &AuthenticatedIdentity,
+        inserted: &[String],
+        person: &str,
+    ) {
+        if inserted.is_empty() {
+            return;
+        }
+        let _ = self
+            .gw
+            .tenants
+            .rollback_branch_pushers(&session.tenant, identity, inserted, person)
+            .await;
+    }
 }
 
 impl<T, I, P, F> App<T, I, P, F>
@@ -1075,13 +1092,8 @@ where
         // whose response was dropped just before stops here, nothing written: its task is being
         // aborted, which takes effect at this await (nothing recorded, as for any cancellation).
         if !write_starting() {
-            if !inserted_provenance.is_empty() {
-                let _ = app
-                    .gw
-                    .tenants
-                    .rollback_branch_pushers(&s.tenant, identity, &inserted_provenance, branch_user)
-                    .await;
-            }
+            app.rollback_inserted_provenance(s, identity, &inserted_provenance, branch_user)
+                .await;
             tracing::info!(user_id = %log_id(user), "push cancelled before the upstream write: nothing written");
             return std::future::pending().await;
         }
@@ -1092,34 +1104,19 @@ where
             let fresh_main = match app.gw.policy.branches_only(s).await {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
-                    if !inserted_provenance.is_empty() {
-                        let _ = app
-                            .gw
-                            .tenants
-                            .rollback_branch_pushers(
-                                &s.tenant,
-                                identity,
-                                &inserted_provenance,
-                                branch_user,
-                            )
-                            .await;
-                    }
+                    app.rollback_inserted_provenance(
+                        s,
+                        identity,
+                        &inserted_provenance,
+                        branch_user,
+                    )
+                    .await;
                     return Ok(Verdict::Http(app.rules_failure(s, user, &error).await));
                 }
             };
             if fresh_main.heads.get(default) != Some(&policy.main_head) {
-                if !inserted_provenance.is_empty() {
-                    let _ = app
-                        .gw
-                        .tenants
-                        .rollback_branch_pushers(
-                            &s.tenant,
-                            identity,
-                            &inserted_provenance,
-                            branch_user,
-                        )
-                        .await;
-                }
+                app.rollback_inserted_provenance(s, identity, &inserted_provenance, branch_user)
+                    .await;
                 return refuse(Code::FastForward);
             }
         }
@@ -1553,17 +1550,14 @@ where
             }
             PushOutcome::Unknown => Ok(Verdict::Unknown),
             PushOutcome::Refused { .. } => {
-                if !is_main && !inserted_provenance.is_empty() {
-                    let _ = app
-                        .gw
-                        .tenants
-                        .rollback_branch_pushers(
-                            &s.tenant,
-                            identity,
-                            &inserted_provenance,
-                            branch_user,
-                        )
-                        .await;
+                if !is_main {
+                    app.rollback_inserted_provenance(
+                        s,
+                        identity,
+                        &inserted_provenance,
+                        branch_user,
+                    )
+                    .await;
                 }
                 if done.failure == UpstreamFailure::Conflict {
                     if let Ok(snapshot) = app.gw.policy.branches_locked(s).await {
