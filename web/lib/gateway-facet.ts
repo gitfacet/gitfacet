@@ -154,14 +154,17 @@ export function fetchFacetPolicy(
   }, fetchImpl);
 }
 
-/** No caller-visible ACL is sufficient to prove that a runner has been retired.
- * Validate the entire signed query response before permitting any mutation. */
+// "skip" is opaque: it means the caller cannot make a decision about this
+// runner. Only an explicit null permits cleanup as a retired runner.
+type RunnerDeclarations = Record<string, string[] | null | "skip">;
+
+/** Validate the entire response before permitting any provider operation. */
 export async function fetchRunnerDeclarations(
   request: FacetSource & { workspaceId: string; repoId: string; names: string[] },
   fetchImpl: typeof fetch = fetch,
-): Promise<Record<string, string[] | null>> {
+): Promise<RunnerDeclarations> {
   const { names, workspaceId, repoId, repoPath, branch, caller } = request;
-  const { upstream_head, declarations } = await post<{ upstream_head: string; declarations: Record<string, string[] | null> }>(
+  const { upstream_head, declarations } = await post<{ upstream_head: string; declarations: RunnerDeclarations }>(
     "/internal/facet/policy", { repo_path: repoPath, branch, caller, runner_query: { workspace_id: workspaceId, repo_id: repoId, names } }, fetchImpl,
   );
   if (typeof upstream_head !== "string" || !/^[0-9a-f]{40}$/.test(upstream_head) ||
@@ -169,7 +172,7 @@ export async function fetchRunnerDeclarations(
       new Set(names).size !== names.length || Object.keys(declarations).length !== names.length ||
       names.some(name => {
         const value = declarations[name];
-        return !Object.hasOwn(declarations, name) || !(value === null || (Array.isArray(value) && value.every(validSecretName)));
+        return !Object.hasOwn(declarations, name) || !(value === "skip" || value === null || (Array.isArray(value) && value.every(validSecretName)));
       })) {
     throw new Error("Incomplete CI runner declarations");
   }

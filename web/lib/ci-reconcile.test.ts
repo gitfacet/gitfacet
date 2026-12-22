@@ -90,3 +90,29 @@ test("folder admin sweeps obsolete secrets only after complete signed runner dec
   assert.equal(listed, 2);
   assert.deepEqual(deleted, [old + "/KEY"]);
 });
+
+test("partial runner answers skip hidden and absent names while sweeping the administered folder", async () => {
+  const { sweepKnownRunners } = await import("./server/ci-sweep.ts");
+  process.env.GITACL_GATEWAY_INTERNAL_URL = "https://gateway.test";
+  process.env.INTERNAL_API_SECRET = "x".repeat(32);
+  const own = "ci-" + "a".repeat(24), hidden = "ci-" + "b".repeat(24), missing = "ci-" + "c".repeat(24);
+  const request = {
+    repoPath: "ws/repo", branch: "main", caller: { iss: "https://issuer", sub: "user_dave", emails: ["dave@test"] },
+    workspaceId: "ws", repoId: "repo", names: [hidden, own, missing],
+  };
+  const deleted: string[] = [];
+  await sweepKnownRunners(request, async (repoName, declared, historical) => {
+    assert.equal(repoName, own);
+    assert.equal(historical, false);
+    await reconcileRunnerSecrets({
+      async listSecrets() { return ["OBSOLETE", "KEEP"]; },
+      async deleteSecret(_, name) { deleted.push(name); },
+      async getOrphan(runnerRepo, nameDigest) { return { runnerRepo, nameDigest, firstOrphanedAt: 0 }; },
+      async recordOrphan() { assert.fail(); },
+      async clearOrphan() {},
+    }, { org: "acme", installationId: 7, repoName }, declared, { now: 8 * 86400000 });
+  }, async () => Response.json({
+    upstream_head: "a".repeat(40), declarations: { [hidden]: "skip", [own]: ["KEEP"], [missing]: "skip" },
+  }));
+  assert.deepEqual(deleted, ["OBSOLETE"]);
+});

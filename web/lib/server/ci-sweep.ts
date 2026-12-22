@@ -9,6 +9,7 @@ export async function sweepKnownRunners(
   const declarations = await fetchRunnerDeclarations(request, fetchImpl);
   for (const name of request.names) {
     const declared = declarations[name];
+    if (declared === "skip") continue;
     await sweep(name, declared ?? [], declared === null);
   }
 }
