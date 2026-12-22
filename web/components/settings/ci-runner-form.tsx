@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { Button, buttonVariants } from "@/components/ui/button";
+import { ciRunnerCopy } from "@/lib/ci-runner-copy";
 import type { CiInstallation } from "@/lib/ci-runner-settings";
 
 const errors: Record<string, string> = {
@@ -20,6 +21,7 @@ export function CiRunnerForm({ initial, installUrl, disabled, managed, oauth, co
   disabled: boolean;
   managed: boolean;
 }) {
+  const copy = ciRunnerCopy(managed, disabled);
   const [runner, setRunner] = useState(initial);
   const [org, setOrg] = useState(initial?.org ?? "");
   const [id, setId] = useState(initial?.installationId.toString() ?? "");
@@ -46,8 +48,7 @@ export function CiRunnerForm({ initial, installUrl, disabled, managed, oauth, co
 
   return (
     <form className="space-y-4 text-sm" onSubmit={(event) => { event.preventDefault(); void save(false); }}>
-      <p role="status">{runner ? `GitHub Actions for ${runner.org} (installation ${runner.installationId}).` :
-        managed ? "Managed Fly Machines (default)" : "Managed Fly Machines (default) is unavailable on this server."}</p>
+      <p role="status">{runner ? `GitHub Actions for ${runner.org} (installation ${runner.installationId}).` : copy.empty}</p>
       <h3 className="font-medium">Bring Your Own GitHub Runner Organization (BYO)</h3>
       {disabled && <p>GitHub Actions is unavailable on this server.</p>}
       {oauth ? (
@@ -69,11 +70,11 @@ export function CiRunnerForm({ initial, installUrl, disabled, managed, oauth, co
             value={id} onChange={(e) => setId(e.target.value)} />
         </label>
       </div>
-      <p className="text-muted-foreground">Find the ID at the end of the App’s configuration URL in GitHub. Switching providers leaves existing secrets behind. Deposit them again on the new provider.</p>
+      <p className="text-muted-foreground">Find the ID at the end of the App’s configuration URL in GitHub. {copy.installationHelp}</p>
       <div className="flex items-center gap-3">
         <Button type="submit" disabled={busy || disabled || (runner?.org === org && String(runner?.installationId) === id)}>Save runner</Button>
         {runner && <Button variant="outline" type="button" disabled={busy} onClick={() => void save(true)}>
-          {managed ? "Use managed Fly Machines" : "Clear runner"}
+          {copy.clear}
         </Button>}
       </div>
       {error && <p role="alert" className="text-destructive">{error}</p>}

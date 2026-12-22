@@ -29,7 +29,7 @@ registry of what OpenTofu has created); a **digest** is the `sha256:…` identif
 | `envs/staging`, `envs/prod` | SaaS staging (`gitfacet-saas`) and production (`gitfacet-saas-prod`) |
 | `envs/stress` | Load-test environment `gitfacet-stress`: ephemeral OIDC service and gateway during a `stress.yml` run (§9) |
 | `scripts/` | Railway and authentication checks that providers do not support natively |
-| `github-app/` | GitHub App manifest (locked) and creation script |
+| `github-app/` | GitHub App manifests and creation scripts |
 | `tests/` | Mock services and dry run (`dry-run.sh`) |
 
 The web app image and its Postgres migrations belong to the web package: `web/Dockerfile` and
@@ -80,11 +80,14 @@ bash infra/bootstrap/create-tfstate-db.sh --print-only --print   # connection st
 | `GHCR_PULL_TOKEN`, `GHCR_PULL_USERNAME` (variable) | `TF_VAR_ghcr_pull_token`, `TF_VAR_ghcr_pull_username` |
 | `DEMO_GITHUB_TOKEN` (legacy) | Retained only for the frozen demo state until the separate decommissioning procedure |
 | `GH_APP_ID`, `GH_APP_SLUG`, `…_PRIVATE_KEY`, `…_WEBHOOK_SECRET`, `…_CLIENT_ID`, `…_CLIENT_SECRET` (environment secrets; GitHub Actions forbids secret names starting with `GITHUB_`) | `TF_VAR_github_app` (JSON object) |
+| `GH_CI_APP_ID`, `GH_CI_APP_PRIVATE_KEY`, `GH_CI_APP_CLIENT_ID`, `GH_CI_APP_CLIENT_SECRET` (environment secrets) | Sensitive `TF_VAR_github_ci_app` object → corresponding `GITHUB_CI_APP_*` secrets on `web` |
+| `GH_CI_APP_SLUG` (environment variable) | `TF_VAR_github_ci_app.slug` → public `GITHUB_CI_APP_SLUG` on `web` |
+| `GH_CI_MODE`, `GH_CI_OIDC_AUDIENCE` (optional environment variables) | App activation switch → `GITHUB_CI_MODE=github` when enabled, `TF_VAR_github_ci_oidc_audience` → `GITHUB_CI_OIDC_AUDIENCE` if set |
 | `GH_STORAGE_MODE`, `GH_STORAGE_ORG`, `GH_STORAGE_INSTALLATION_ID`, `GH_STORAGE_POOL`, `GH_STORAGE_MUTATION_CONCURRENCY`, `GH_STORAGE_MUTATION_MIN_INTERVAL_MS`, `GH_STORAGE_MAX_RETRIES` (environment variables) | `TF_VAR_github_storage_*` → the corresponding `GITHUB_STORAGE_*` variables of `web` |
 | `GH_STORAGE_APP_ID`, `GH_STORAGE_APP_PRIVATE_KEY` (environment secrets) | `TF_VAR_github_storage_app_id` / `TF_VAR_github_storage_app_private_key` → `GITHUB_STORAGE_APP_ID` / `GITHUB_STORAGE_APP_PRIVATE_KEY` of `web` |
 
-`infra/github-app/create-app.sh <staging|production>` creates the GitHub App and writes these six
-secrets. It does not open a browser: it prints `http://127.0.0.1:8765/` and waits up to 10 minutes
+`infra/github-app/create-app.sh <staging|production>` creates the main GitHub App and writes the six
+`GH_APP_*` secrets. It does not open a browser: it prints `http://127.0.0.1:8765/` and waits up to 10 minutes
 (override with `GITHUB_APP_LISTEN_TIMEOUT`, in seconds) for the "Create GitHub App" click. Right
 after GitHub returns the one-time credentials, it saves the raw response to
 `${XDG_STATE_HOME:-~/.local/state}/gitfacet/github-app-<env>.json` (mode 600) before writing
@@ -98,6 +101,24 @@ Repository variables read by workflows: `SAAS_CD_ENABLED` (`cd-saas` feature swi
 (allows the prod plan in `infra-ci` and the production jobs of `cd-saas`, see §7),
 `GATEWAY_SAAS_DOCKERFILE` (SaaS gateway Dockerfile), `DEMO_GITHUB_REPO` (repository served by the
 demo, decision D5), The repository membership is controlled by `.org/users.yaml`.
+
+### GitHub CI App
+
+Run `infra/github-app/create-app.sh staging --ci` for staging and
+`infra/github-app/create-app.sh production --ci` for production. For each, open the printed
+local URL and click **Create GitHub App**. The public CI App can be installed on customer
+organizations. The helper uses a separate `github-ci-app-<env>.json` recovery file in the
+same state directory as the main App. If a write fails, retry with `--ci --from-file <path>`.
+
+Rerun `cd-saas`, then [connect the organization](../docs/ci-byo-runners.md#connect-a-workspace)
+in **Workspace Settings → CI runners**. Initial activation adds new secret names and needs
+no version bump. When rotating an existing secret, update it in that GitHub environment,
+bump `secrets_version` in the matching staging or prod root and rerun `cd-saas`.
+
+Leave `GH_CI_MODE` empty or set it to `github` for automatic activation when all four secrets
+and the slug are present. A partial set produces a warning and omits all CI settings.
+To switch off, set `GH_CI_MODE=disabled` and rerun `cd-saas`. Other modes fail validation.
+Without the App, the Railway plan stays unchanged. Managed Fly Machines stays off.
 
 ### Managed GitHub Storage App
 
