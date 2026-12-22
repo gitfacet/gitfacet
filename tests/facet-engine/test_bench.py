@@ -184,6 +184,43 @@ class BenchParsingTests(unittest.TestCase):
             report = json.loads((root / "benchmark.json").read_text())
             self.assertEqual(report["metrics"]["clone_reports"][0]["error"], "clone failed")
 
+    def test_local_store_paths_settle_without_container(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            stores = []
+            for name in ("main.git", "facets.git"):
+                path = root / name
+                code, _, error, _ = bench.git(["init", "--bare", str(path)])
+                self.assertEqual(code, 0, error)
+                stores.append(path)
+            log = root / "gateway.log"
+            log.write_text("gateway ready\n")
+            result = bench.settle_gateway_maintenance(None, log, stores, wait_seconds=2)
+            self.assertEqual(result["end_reason"], "below-threshold")
+
+    def test_gateway_log_without_store_path_records_unavailable_settle(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            (root / "repo.git").mkdir()
+            (root / "manifest.json").write_text(json.dumps({
+                "seed": 1, "facets": [], "total_commits": 2000, "hidden_oids": [],
+                "secret_markers": [], "grant_revoke_events": [],
+            }))
+            log = root / "gateway.log"
+            log.write_text("gateway ready\n")
+            args = mock.Mock(
+                out=str(root), mode="gateway-http", gateway_url="http://gateway/repo.git", engine_bin=None,
+                gateway_log=str(log), gateway_storage=None, gateway_container=None,
+                report_out=str(root / "benchmark.json"), tmp_dir=None, profile="quick",
+                probe_count=0, repeats=1, jobs=1, gateway_first_read_seconds=None,
+                gateway_first_read_caller=None,
+            )
+            empty_timings = {str(k): [] for k in (1, 10, 100, 500)}
+            matrix = ([], 0, [], empty_timings, empty_timings, [], None)
+            with mock.patch.object(bench, "live_gateway_matrix", return_value=matrix):
+                report = bench.run(args)
+            self.assertEqual(report["metrics"]["maintenance_settle"]["end_reason"], "store-paths-unavailable")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -507,11 +507,6 @@ def live_gateway_matrix(base, manifest, work, repeats, probe_budget, probes, gat
             clone, timings, error = None, [], str(exc)
         all_timings.extend(timings)
         report = {"persona": person, "error": error, "timings": timings}
-        if clone is not None:
-            code, count, _, _ = git(["rev-list", "--count", "HEAD"], cwd=clone)
-            if code == 0:
-                report["head_commit_count"] = int(count.strip())
-                report["fixture_commit_delta"] = int(count.strip()) - int(manifest.get("total_commits", 0))
         if clone is not None and gateway_container and gateway_store_paths is None:
             try:
                 gateway_store_paths = (
@@ -678,7 +673,12 @@ def settle_gateway_maintenance(container, log_path, store_paths, wait_seconds=18
         active = bool(summary["records"] and summary["records"][-1].get("event") == "deferred")
         under = True
         for path in store_paths:
-            stats = docker_exec(container, "git", f"--git-dir={path}", "count-objects", "-v")
+            if container:
+                stats = docker_exec(container, "git", f"--git-dir={path}", "count-objects", "-v")
+            else:
+                code, stats, error, _ = git(["--git-dir", str(path), "count-objects", "-v"])
+                if code:
+                    raise RuntimeError(f"git count-objects failed for {path}: {error.strip()}")
             values = {}
             for line in stats.splitlines():
                 key, _, value = line.partition(":")
@@ -813,6 +813,10 @@ def run(args):
     push_sequence = []
     grant_timings = {str(k): [] for k in (1, 10, 100, 500)}
     revoke_timings = {str(k): [] for k in (1, 10, 100, 500)}
+    fixture_head_before = None
+    code, fixture_head, _, _ = git(["--git-dir", str(out / "repo.git"), "rev-parse", "refs/heads/main"])
+    if code == 0:
+        fixture_head_before = fixture_head.strip()
     probes = collect_hidden_probes(out / "repo.git", manifest)
 
     def write_partial(status, rows=None, error=None):
@@ -940,11 +944,22 @@ def run(args):
                 else "missing-per-push",
             }
             if args.gateway_log and Path(args.gateway_log).is_file():
-                if not gateway_store_paths:
-                    raise RuntimeError("gateway store paths were not resolved before maintenance settle")
-                maintenance_settle = settle_gateway_maintenance(
-                    args.gateway_container, args.gateway_log, gateway_store_paths
-                )
+                if args.gateway_container:
+                    if not gateway_store_paths:
+                        raise RuntimeError("gateway store paths were not resolved before maintenance settle")
+                    maintenance_settle = settle_gateway_maintenance(
+                        args.gateway_container, args.gateway_log, gateway_store_paths
+                    )
+                elif args.gateway_storage:
+                    gateway_store_paths = (
+                        resolve_gateway_store(args.gateway_storage, "main.git"),
+                        resolve_gateway_store(args.gateway_storage, "facets.git"),
+                    )
+                    maintenance_settle = settle_gateway_maintenance(
+                        None, args.gateway_log, gateway_store_paths
+                    )
+                else:
+                    maintenance_settle = {"wait_seconds": 0.0, "end_reason": "store-paths-unavailable"}
                 maintenance_summary = aggregate_maintenance(
                     Path(args.gateway_log).read_text(errors="replace")
                 )
@@ -1026,10 +1041,10 @@ def run(args):
             "revoke_stats_by_k": summarize_k_timings(revoke_timings),
             "first_permission_push": next((e for bucket in grant_timings.values() for e in bucket if e.get("cold")), None),
             "cold_permission_push_context": "first push for each K after the gateway smoke clone and smoke push",
-            "gateway_fixture_commit_deltas": [
-                report["fixture_commit_delta"] for report in clone_reports
-                if "fixture_commit_delta" in report
-            ],
+            "gateway_smoke_push_isolated": (
+                mode_status != "LIVE_GATEWAY" or fixture_head_before is None or
+                git(["--git-dir", str(out / "repo.git"), "rev-parse", "refs/heads/main"])[1].strip() == fixture_head_before
+            ),
             "cold_rebuild": cold_rebuild,
             "incremental_projection": incremental_projection,
             "publication_evidence": publication_evidence,
