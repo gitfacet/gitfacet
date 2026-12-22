@@ -158,7 +158,9 @@ fn role_along<G: Iterator<Item = Role>>(
 ) -> Option<Role> {
     Acl::cap_role(
         kind,
-        levels.fold(start, |acc, (inherit, grants)| combine(inherit, acc, grants)),
+        levels.fold(start, |acc, (inherit, grants)| {
+            combine(inherit, acc, grants)
+        }),
     )
 }
 
