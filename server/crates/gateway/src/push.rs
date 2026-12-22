@@ -519,7 +519,7 @@ where
     /// packets.
     #[allow(clippy::too_many_arguments)]
     async fn process(
-        self: &Arc<Self>,
+        &self,
         s: &RepoSession,
         user: &str,
         identity: &AuthenticatedIdentity,
@@ -630,7 +630,7 @@ where
 
     #[allow(clippy::too_many_arguments)]
     async fn run_push(
-        self: &Arc<Self>,
+        &self,
         s: &RepoSession,
         user: &str,
         identity: &AuthenticatedIdentity,

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::State;
@@ -23,7 +23,8 @@ use gitacl_core::{
 use gitacl_gateway::pktline::{self, Pkt};
 use gitacl_gateway::{http_client, router, App, Gateway, GatewayConfig, Telemetry};
 use gitfacet_engine::{periods_codec, sync::SyncOptions, EngineConfig, FacetEngine};
-use serde_json::Value;
+use ring::{digest, hmac};
+use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -80,6 +81,59 @@ impl TenantResolver for TiplessTenants {
 struct SingleTestTenant {
     repo: &'static str,
     branch: &'static str,
+}
+
+const INTERNAL_SECRET: &str = "facet-test-secret";
+
+fn internal_signature(path: &str, body: &str, timestamp: i64, nonce: &str) -> String {
+    let hash = digest::digest(&digest::SHA256, body.as_bytes());
+    let hex_hash = hash
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let canonical = format!("POST\n{path}\n{timestamp}\n{nonce}\n{hex_hash}");
+    let key = hmac::Key::new(hmac::HMAC_SHA256, INTERNAL_SECRET.as_bytes());
+    let tag = hmac::sign(&key, canonical.as_bytes());
+    format!(
+        "sha256={}",
+        tag.as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    )
+}
+
+async fn signed_internal_post(
+    address: SocketAddr,
+    payload: Value,
+    nonce: &str,
+) -> (StatusCode, Value) {
+    let path = "/internal/facet/pulls";
+    let body = payload.to_string();
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}{path}"))
+        .header("content-type", "application/json")
+        .header("x-gitfacet-timestamp", timestamp.to_string())
+        .header("x-gitfacet-nonce", nonce)
+        .header(
+            "x-gitfacet-signature",
+            internal_signature(path, &body, timestamp, nonce),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text})),
+    )
 }
 
 #[derive(Clone)]
@@ -544,7 +598,7 @@ async fn start_blocking_gateway(
 async fn native_push_releases_real_repository_lock_before_blocked_ci_dispatch() {
     let root = TempDir::new("push-ci-lock");
     let (_seed, bare, _, _) = seed_fixture_upstream(root.path());
-    let upstream_addr = start_upstream_http(bare).await;
+    let upstream_addr = start_upstream_http(bare.clone()).await;
     let upstream_url = format!("http://{upstream_addr}");
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
@@ -649,6 +703,78 @@ async fn native_push_releases_real_repository_lock_before_blocked_ci_dispatch() 
             && payload["unmerged_commits"].as_array().is_some()
             && payload["permissions_changed"] == false
     }));
+}
+
+/// The merged-pull path releases the real repository lock before CI dispatch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_merge_pull_releases_real_repository_lock_before_blocked_ci_dispatch() {
+    let root = TempDir::new("merge-ci-lock");
+    let (_seed, bare, _, _) = seed_fixture_upstream(root.path());
+    let seed = root.path().join("seed");
+    let source_tip = commit_files(&seed, &[("public/pull.txt", Some("pull\n"))], "pull source");
+    git(&seed, &["push", "-q", bare.to_str().unwrap(), "HEAD:topic"]);
+    let upstream_addr = start_upstream_http(bare.clone()).await;
+    let upstream_url = format!("http://{upstream_addr}");
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let payloads = Arc::new(Mutex::new(Vec::new()));
+    let tenants = BlockingTestTenant {
+        started: started.clone(),
+        release: release.clone(),
+        calls: calls.clone(),
+        payloads: payloads.clone(),
+    };
+    let (address, app, _) =
+        start_blocking_gateway(gateway_config(root.path(), &upstream_url), tenants).await;
+    let caller = json!({"sub":"user_admin","emails":["admin@example.test"]});
+    let current = json!({"repo_path":"org/repo","caller":caller,"items":[{"source":"topic","target":"main"}]});
+    let (status, current_value) =
+        signed_internal_post(address, current, "merge-lock-current-001").await;
+    assert_eq!(status, StatusCode::OK, "{current_value}");
+    let evidence = current_value[0]["evidence"].clone();
+    let prepared = json!({"repo_path":"org/repo","caller":{"sub":"user_admin","emails":["admin@example.test"]},"items":[{"source":"topic","target":"main","expected":evidence,"strategy":"squash"}]});
+    let (status, prepared_value) =
+        signed_internal_post(address, prepared.clone(), "merge-lock-prep-001").await;
+    assert_eq!(status, StatusCode::OK, "{prepared_value}");
+    let publish = json!({"repo_path":"org/repo","caller":{"sub":"user_admin","emails":["admin@example.test"]},"items":[{"source":"topic","target":"main","expected":prepared["items"][0]["expected"],"strategy":"squash","publish":prepared_value[0]["intended"]}]});
+    let request = tokio::spawn(signed_internal_post(address, publish, "merge-lock-pub-001"));
+    tokio::time::timeout(Duration::from_secs(10), started.notified())
+        .await
+        .expect("merged pull must reach blocked CI notification");
+    let session = RepoSession::native(
+        TenantContext {
+            id: "default".into(),
+            repo: "org/repo".into(),
+            branch: "main".into(),
+        },
+        UpstreamAccess::default(),
+        upstream_url,
+    );
+    let guard = tokio::time::timeout(
+        Duration::from_secs(1),
+        app.gw.policy.push_lock(&session).lock_owned(),
+    )
+    .await
+    .expect("repository lock must be free while merged-pull CI is blocked");
+    drop(guard);
+    release.notify_one();
+    let (status, result) = request.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result[0]["outcome"], "merged");
+    assert_eq!(git(&bare, &["rev-parse", "refs/heads/topic"]), source_tip);
+    let payloads = payloads.lock().unwrap();
+    assert!(payloads
+        .iter()
+        .any(|payload| payload["trigger_event"] == "push:main"
+            && payload["ref"] == "main"
+            && payload["head_sha"]
+                .as_str()
+                .is_some_and(|sha| sha.len() == 40)
+            && payload["changed_paths"]
+                .as_array()
+                .is_some_and(|paths| paths.iter().any(|path| path == "public/pull.txt"))
+            && payload["permissions_changed"] == false));
 }
 
 /// Shared real-upstream fixture for the facet read integration tests.

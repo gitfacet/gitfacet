@@ -301,7 +301,7 @@ impl<
         F: FacetStore + 'static,
     > App<T, I, P, F>
 {
-    pub(crate) async fn internal_pulls(self: &Arc<Self>, request: Request<Body>) -> Response<Body> {
+    pub(crate) async fn internal_pulls(&self, request: Request<Body>) -> Response<Body> {
         let bytes = match self
             .verify_internal_request(request, "/internal/facet/pulls", 4 * 1024 * 1024)
             .await
@@ -331,7 +331,7 @@ impl<
     }
 
     async fn pull_batch(
-        self: &Arc<Self>,
+        &self,
         s: &RepoSession,
         actor: &AuthenticatedIdentity,
         items: &[Comparison],
@@ -587,7 +587,7 @@ impl<
     }
 
     async fn merge_pull(
-        self: &Arc<Self>,
+        &self,
         s: &RepoSession,
         r: &Review<'_>,
         item: &Comparison,
