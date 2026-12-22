@@ -291,6 +291,7 @@ jobs:
       contents: read
     env:
       TASKS: ''
+      CARGO_INCREMENTAL: "0"
       FULL_RUN: ${{ inputs.full_run || false }}
       PROFILE_RUN: ${{ inputs.profile || false }}
       CI_IMAGE_STAMP: ${{ github.run_id }}-${{ github.run_attempt }}
@@ -436,6 +437,35 @@ jobs:
           restore-keys: |
             turbo-v2-${{ runner.os }}-${{ runner.arch }}-
 
+      - name: Clean runner disk before CI tasks
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Pre-task disk usage (after cache restore)"
+          df -h . "${RUNNER_TEMP:-/tmp}" /tmp || true
+          du -sh /ci-cache/* 2>/dev/null || true
+          docker system df 2>/dev/null || true
+          rm -rf "${RUNNER_TEMP:-/tmp}/public-verify-target" .ci-out
+          sudo rm -rf tests/e2e/.work >/dev/null 2>&1 || rm -rf tests/e2e/.work || true
+          rm -rf server/target/debug/incremental cli/target/debug/incremental
+
+          available_kb=$(df -Pk . | awk 'NR == 2 {print $4}')
+          case "$available_kb" in
+            ''|*[!0-9]*) available_kb=0 ;;
+          esac
+          if [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] || [ "$available_kb" -lt $((12 * 1024 * 1024)) ]; then
+            docker image prune -f >/dev/null 2>&1 || true
+            docker image prune -a -f --filter 'label=gitfacet.ci.transient=1' --filter 'until=2h' >/dev/null 2>&1 || true
+            docker volume prune -f >/dev/null 2>&1 || true
+            available_kb=$(df -Pk . | awk 'NR == 2 {print $4}')
+            case "$available_kb" in
+              ''|*[!0-9]*) available_kb=0 ;;
+            esac
+          fi
+          if [ "$available_kb" -lt $((4 * 1024 * 1024)) ]; then
+            rm -rf server/target cli/target
+          fi
+
       - name: Configure remote BuildKit
         id: remote_buildkit
         if: steps.runner_env.outputs.buildkit_addr != ''
@@ -512,6 +542,9 @@ jobs:
           set -euo pipefail
           {
             echo "## CI task summary"
+            echo
+            disk_summary=$(df -h . 2>/dev/null | awk 'NR == 2 {print}')
+            echo "Disk headroom: ${disk_summary:-unavailable}"
             echo
             echo "| Task | Status | Cache | Duration |"
             echo "| --- | --- | --- | --- |"
