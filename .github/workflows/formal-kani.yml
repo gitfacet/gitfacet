@@ -1,9 +1,19 @@
 name: formal-kani
 
+# Skipped when nothing the proofs read has changed. This workflow is not a required check: a required
+# one would stay pending on the pull requests that the path filter skips.
 on:
   pull_request:
+    paths:
+      - ".github/workflows/formal-kani.yml"
+      - "formal/**"
+      - "server/**"
   push:
     branches: [main]
+    paths:
+      - ".github/workflows/formal-kani.yml"
+      - "formal/**"
+      - "server/**"
   workflow_dispatch:
 
 permissions:
@@ -17,17 +27,39 @@ env:
   RUST_TOOLCHAIN: 1.99.0
   KANI_VERSION: 0.68.0
   KANI_SHA256: 32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3
+  KANI_SHA256_ARM64: 0042d2688bf1550270def4a79c96aaeea138631818cb4ab5480120f2d51a942c
 
 jobs:
   formal-kani:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # No GitHub-hosted fallback: hosted minutes are billed.
+    runs-on: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER }}
+    timeout-minutes: 90
     permissions:
       contents: read
+    env:
+      # The self-hosted machine is persistent, short on disk and shared by several runners: Kani and
+      # its Rust toolchains stay in this job's workspace, so deleting them at the end cannot break a
+      # job that runs next to this one.
+      KANI_HOME: ${{ github.workspace }}/.kani-home
+      RUSTUP_HOME: ${{ github.workspace }}/.rustup-home
+      CARGO_TARGET_DIR: ${{ github.workspace }}/formal/rust/target-kani
+      RUSTC_WRAPPER: ""
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Check machine prerequisites
+        run: |
+          set -euo pipefail
+          glibc=$(getconf GNU_LIBC_VERSION | awk '{print $2}')
+          echo "glibc $glibc, $(nproc) CPUs"
+          free -m
+          df -h .
+          if [ "$RUNNER_ARCH" = ARM64 ] && [ "$(printf '2.39\n%s\n' "$glibc" | sort -V | head -n 1)" != 2.39 ]; then
+            echo "::error title=Kani prerequisites::Kani $KANI_VERSION for ARM64 needs glibc 2.39 or later (Ubuntu 24.04), this runner has $glibc"
+            exit 1
+          fi
 
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
@@ -37,43 +69,69 @@ jobs:
         id: kani-cache
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
-          key: kani-${{ env.KANI_VERSION }}-${{ runner.os }}-${{ runner.arch }}
-          path: |
-            ~/.cargo/bin/cargo-kani
-            ~/.cargo/bin/kani
-            ~/.kani/kani-${{ env.KANI_VERSION }}
+          # Raise the layout number (v2) when the content of .kani-home changes shape.
+          key: kani-v2-${{ env.KANI_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+          path: .kani-home
 
       - name: Install Kani from the verified release bundle
         if: steps.kani-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          archive="kani-${KANI_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          case "$RUNNER_ARCH" in
+            X64) target=x86_64-unknown-linux-gnu; sha="$KANI_SHA256" ;;
+            ARM64) target=aarch64-unknown-linux-gnu; sha="$KANI_SHA256_ARM64" ;;
+            *) echo "::error::no pinned Kani bundle for $RUNNER_ARCH"; exit 1 ;;
+          esac
+          archive="kani-${KANI_VERSION}-${target}.tar.gz"
           curl -fsSL -o "$RUNNER_TEMP/kani-bundle.tar.gz" "https://github.com/model-checking/kani/releases/download/kani-${KANI_VERSION}/$archive"
-          printf '%s  %s\n' "$KANI_SHA256" "$RUNNER_TEMP/kani-bundle.tar.gz" | sha256sum --strict -c -
-          cargo install --locked kani-verifier --version "$KANI_VERSION"
-          cargo kani setup --use-local-bundle "$RUNNER_TEMP/kani-bundle.tar.gz"
+          printf '%s  %s\n' "$sha" "$RUNNER_TEMP/kani-bundle.tar.gz" | sha256sum --strict -c -
+          cargo install --locked --root "$KANI_HOME/cli" kani-verifier --version "$KANI_VERSION"
+          "$KANI_HOME/cli/bin/cargo-kani" kani setup --use-local-bundle "$RUNNER_TEMP/kani-bundle.tar.gz"
 
-      # The cached toolchain symlink points outside ~/.kani into rustup.
+      # The cached toolchain symlink points outside KANI_HOME, into RUSTUP_HOME.
       - name: Restore the Rust nightly required by Kani
         if: steps.kani-cache.outputs.cache-hit == 'true'
         run: |
           set -euo pipefail
-          tc=$(<"$HOME/.kani/kani-$KANI_VERSION/rust-toolchain-version")
+          tc=$(<"$KANI_HOME/kani-$KANI_VERSION/rust-toolchain-version")
           rustup toolchain install "$tc" --profile minimal
-          ln -sfn "${RUSTUP_HOME:-$HOME/.rustup}/toolchains/$tc" "$HOME/.kani/kani-$KANI_VERSION/toolchain"
+          ln -sfn "$RUSTUP_HOME/toolchains/$tc" "$KANI_HOME/kani-$KANI_VERSION/toolchain"
 
       - name: Save Kani on main
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.kani-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           key: ${{ steps.kani-cache.outputs.cache-primary-key }}
-          path: |
-            ~/.cargo/bin/cargo-kani
-            ~/.cargo/bin/kani
-            ~/.kani/kani-${{ env.KANI_VERSION }}
+          path: .kani-home
 
       - name: Verify bounded Rust harnesses
-        run: bash formal/scripts/verify-kani.sh
+        run: |
+          set -euo pipefail
+          export PATH="$KANI_HOME/cli/bin:$PATH"
+          if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
+            # Two proofs need close to 6 GB each on a machine shared with the timing-sensitive `ci`
+            # job: run one Kani job at a time, once the machine is quiet.
+            lock_dir=/ci-cache
+            if [ ! -w "$lock_dir" ]; then
+              echo "::warning title=formal-kani::/ci-cache is not writable: the lock in /tmp only covers runners that share /tmp"
+              lock_dir=/tmp
+            fi
+            exec 9>"$lock_dir/formal-kani.lock"
+            flock 9
+            # verify-kani.sh measures the peak memory of every proof with GNU time. The lock also keeps
+            # two Kani jobs from running apt at the same time.
+            if [ ! -x /usr/bin/time ]; then
+              if ! sudo -n true; then
+                echo "::error title=Kani prerequisites::GNU time is missing and passwordless sudo is not available on this runner"
+                exit 1
+              fi
+              sudo -n apt-get -o DPkg::Lock::Timeout=60 update -qq
+              sudo -n apt-get -o DPkg::Lock::Timeout=60 install -y -qq --no-install-recommends time
+            fi
+            bash formal/scripts/wait-for-quiet-machine.sh
+            export KANI_MEMORY_LIMIT_KB=8388608
+          fi
+          bash formal/scripts/verify-kani.sh
 
       - name: Publish Kani logs
         if: ${{ always() }}
@@ -82,3 +140,7 @@ jobs:
           name: formal-kani-logs
           path: formal/rust/target-kani/results
           if-no-files-found: warn
+
+      - name: Remove Kani from the persistent runner
+        if: ${{ always() && runner.environment == 'self-hosted' }}
+        run: rm -rf "$KANI_HOME" "$RUSTUP_HOME" "$CARGO_TARGET_DIR"

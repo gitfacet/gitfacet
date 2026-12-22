@@ -27,7 +27,8 @@ command -v docker >/dev/null 2>&1 || { echo 'pg-verify-restore.sh: docker is req
 
 name="gitfacet-backup-verify-${GITHUB_RUN_ID:-$$}-${env_name}"
 password="verify-${GITHUB_RUN_ID:-$$}-${RANDOM}-$(date +%s)"
-cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; }
+# -v: the anonymous volume holds the restored database in clear.
+cleanup() { docker rm -fv "$name" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
 docker run -d --name "$name" -e POSTGRES_PASSWORD="$password" -e POSTGRES_DB=restore -p 127.0.0.1::5432 "$pg_image" >/dev/null
