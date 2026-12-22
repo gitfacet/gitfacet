@@ -98,7 +98,7 @@ jobs:
             exit 0
           fi
           compare=$(gh api "repos/$REPO/compare/$marker_sha...$TESTED_SHA") || fail_closed "Could not compare $marker_sha with $TESTED_SHA"
-          jq -e '(.status == "ahead") and (.behind_by == 0) and ((.commits | type) == "array") and ((.files | type) == "array") and (.ahead_by == (.commits | length)) and ((.commits | length) < 250) and ((.files | length) < 300)' <<<"$compare" >/dev/null || fail_closed 'Comparison is non-linear or truncated'
+          jq -e '(.status == "ahead") and (.behind_by == 0) and ((.commits | type) == "array") and ((.files | type) == "array") and (.ahead_by > 0) and (.ahead_by == (.commits | length)) and ((.files | length) > 0) and ((.commits | length) < 250) and ((.files | length) < 300)' <<<"$compare" >/dev/null || fail_closed 'Comparison is non-linear or truncated'
           changed=false
           while IFS= read -r file; do
             case "$file" in

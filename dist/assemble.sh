@@ -109,8 +109,8 @@ containing only the server source code and Docker/Railway packaging.
 - Local build: `docker build -t git-acl .`
 - Compose run: `docker compose up --build` (after copying `git-acl.example.env` to `git-acl.local.env`)
 - The `cd-e2e-live` and `cd-saas` delivery workflows both start from the successful `ci` run in parallel.
-The `cd-e2e-live` workflow builds and tests this directory, and the SaaS workflow builds its own images.
-The standalone package includes `railway.toml` for local or Railway deployments.
+- The `cd-e2e-live` workflow builds and tests this directory, and the SaaS workflow builds its own images.
+- The standalone package includes `railway.toml` for local or Railway deployments.
 EOF
 
 # 8. Integrity checks on the assembled directory.

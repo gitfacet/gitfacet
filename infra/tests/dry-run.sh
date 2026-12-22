@@ -1315,6 +1315,8 @@ compare_fixture behind
 check "assert-main-head.sh: main behind the commit refused" test "$(head_check)" = 1
 compare_fixture diverged
 check "assert-main-head.sh: main diverged from the commit refused" test "$(head_check)" = 1
+printf '<html>' >"$work/compare.json"
+check "assert-main-head.sh: malformed answer refused" test "$(head_check)" = 1
 head_api_error_visible() { [[ $(head_check fail) == 1 ]] && grep -Fq 'fake API failure (HTTP 502)' "$work/head.err"; }
 check "assert-main-head.sh: API error refused, gh's error message kept" head_api_error_visible
 # Production only promotes the images staging runs (assert-staging-runs.sh, fake tofu answering

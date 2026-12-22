@@ -50,4 +50,4 @@ Detailed plan: [`infra-iac-cicd-blueprint.md`](../design/infra-iac-cicd-blueprin
 - Issues #13, #25, #27
 
 
-**2026-12-22 note.** The OSS demo is frozen on its last deployed image. It is no longer deployed or planned by CI pending the separate decommissioning procedure documented in `infra/README.md` section 4.4.
+**2026-12-22 note.** The OSS demo is frozen on its last deployed image. It is no longer deployed or planned by CI pending the separate decommissioning procedure documented in `infra/README.md` section 5.1.
