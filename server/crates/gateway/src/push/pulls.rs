@@ -322,8 +322,29 @@ impl<
             Ok(v) => v,
             Err(r) => return r,
         };
-        match tokio::time::timeout(Duration::from_secs(60), self.pull_batch(&s, &actor, &items))
-            .await
+        let merging = items.iter().any(|i| i.strategy.is_some());
+        let _permit = if merging {
+            if items.len() != 1 {
+                return unavailable();
+            }
+            let Ok(Some((permit, key))) =
+                self.admit_push(&s.tenant, &actor, &HeaderMap::new(), true)
+            else {
+                return unavailable();
+            };
+            // Preparation and publication use separate permits but constitute one push.
+            if items[0].publish.is_some() && self.limits.allow_push(&key).is_err() {
+                return unavailable();
+            }
+            Some(permit)
+        } else {
+            None
+        };
+        match tokio::time::timeout(
+            Duration::from_secs(60),
+            self.pull_batch(&s, &actor, &items, merging),
+        )
+        .await
         {
             Ok(Ok((value, pending_ci))) => {
                 if let Some(body) = pending_ci {
@@ -340,24 +361,8 @@ impl<
         s: &RepoSession,
         actor: &AuthenticatedIdentity,
         items: &[Comparison],
+        merging: bool,
     ) -> Result<(Value, Option<Vec<u8>>)> {
-        let merging = items.iter().any(|i| i.strategy.is_some());
-        let _permit = if merging {
-            ensure!(items.len() == 1, "single merge only");
-            let (permit, key) = self
-                .admit_push(&s.tenant, actor, &HeaderMap::new(), true)
-                .map_err(|_| anyhow::anyhow!("busy"))?
-                .context("admission")?;
-            // Preparation and publication use separate permits but constitute one push.
-            if items[0].publish.is_some() {
-                self.limits
-                    .allow_push(&key)
-                    .map_err(|_| anyhow::anyhow!("rate"))?;
-            }
-            Some(permit)
-        } else {
-            None
-        };
         let lock = self.gw.policy.push_lock(s);
         let _write_guard = tokio::time::timeout(
             Duration::from_secs(self.gw.cfg.limits.push_queue_secs),
