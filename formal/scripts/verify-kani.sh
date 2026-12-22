@@ -16,6 +16,7 @@ RESULTS="$TARGET/results"
 rm -rf "$RESULTS"
 mkdir -p "$RESULTS"
 KANI_MEMORY_LIMIT_KB="${KANI_MEMORY_LIMIT_KB:-12582912}"
+CARGO_BIN="${CARGO_BIN:-$(command -v cargo || printf '%s' /home/t3/.cargo/bin/cargo)}"
 
 # Frozen proof inventory. Any source proof added or removed must update this table deliberately.
 declare -A PACKAGE=(
@@ -92,7 +93,7 @@ run_one() {
   fi
   "${runner[@]}" \
     /usr/bin/time -v -o "$time_file" \
-    env CARGO_TARGET_DIR="$harness_target" cargo --locked kani --manifest-path "$SERVER/Cargo.toml" -p "$package" \
+    env CARGO_TARGET_DIR="$harness_target" "$CARGO_BIN" --locked kani --manifest-path "$SERVER/Cargo.toml" -p "$package" \
       --harness "$harness" --jobs 4 --output-format terse 2>&1 | tee "$log"
   rc=${PIPESTATUS[0]}
   set -e
