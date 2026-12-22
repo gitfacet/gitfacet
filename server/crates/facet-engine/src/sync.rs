@@ -61,8 +61,17 @@ fn hardened_async(cmd: &mut TokioCommand, opts: &SyncOptions) {
     }
 }
 pub(crate) async fn run_bounded(
+    cmd: TokioCommand,
+    timeout: Duration,
+) -> Result<Output, EngineError> {
+    run_bounded_cancelled(cmd, timeout, None).await
+}
+
+/// Run a command in an isolated process group and terminate and reap it when cancellation wins.
+pub(crate) async fn run_bounded_cancelled(
     mut cmd: TokioCommand,
     timeout: Duration,
+    mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<Output, EngineError> {
     #[cfg(unix)]
     cmd.process_group(0);
@@ -74,59 +83,49 @@ pub(crate) async fn run_bounded(
         .map_err(|_| EngineError::Internal)?;
     let mut process_group = ProcessGroupGuard::new(child.id());
     let mut stdout = child.stdout.take().ok_or(EngineError::Internal)?;
-    let stdout_task = tokio::spawn(async move {
+    let mut stdout_task = tokio::spawn(async move {
         let mut bytes = Vec::new();
         stdout.read_to_end(&mut bytes).await.map(|_| bytes)
     });
     let mut stderr = child.stderr.take().ok_or(EngineError::Internal)?;
-    let stderr_task = tokio::spawn(async move {
+    let mut stderr_task = tokio::spawn(async move {
         let mut bytes = Vec::new();
         stderr.read_to_end(&mut bytes).await.map(|_| bytes)
     });
-    let stdout_abort = stdout_task.abort_handle();
-    let stderr_abort = stderr_task.abort_handle();
-    let wait_all = async {
-        let status = child.wait().await.map_err(|_| EngineError::Internal)?;
-        let stdout = stdout_task
-            .await
-            .map_err(|_| EngineError::Internal)?
-            .map_err(|_| EngineError::Internal)?;
-        let stderr = stderr_task
-            .await
-            .map_err(|_| EngineError::Internal)?
-            .map_err(|_| EngineError::Internal)?;
-        Ok::<Output, EngineError>(Output {
-            status,
-            stdout,
-            stderr,
-        })
-    };
-    let output = match tokio::time::timeout(timeout, wait_all).await {
-        Ok(res) => match res {
-            Ok(out) => {
-                process_group.disarm();
-                out
-            }
-            Err(err) => {
-                process_group.kill();
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-                process_group.disarm();
-                stdout_abort.abort();
-                stderr_abort.abort();
-                return Err(err);
-            }
-        },
-        Err(_) => {
+    let output = tokio::select! {
+        result = async {
+            let status = child.wait().await.map_err(|_| EngineError::Internal)?;
+            let stdout = (&mut stdout_task).await.map_err(|_| EngineError::Internal)?.map_err(|_| EngineError::Internal)?;
+            let stderr = (&mut stderr_task).await.map_err(|_| EngineError::Internal)?.map_err(|_| EngineError::Internal)?;
+            Ok::<Output, EngineError>(Output { status, stdout, stderr })
+        } => result,
+        _ = tokio::time::sleep(timeout) => {
             process_group.kill();
             let _ = child.start_kill();
             let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
             process_group.disarm();
-            stdout_abort.abort();
-            stderr_abort.abort();
             return Err(EngineError::Unavailable);
-        }
-    };
+        },
+        _ = async {
+            if let Some(ref mut receiver) = cancel {
+                if *receiver.borrow() || receiver.changed().await.is_ok() && *receiver.borrow() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await
+        } => {
+            process_group.kill();
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            process_group.disarm();
+            return Err(EngineError::Unavailable);
+        },
+    }?;
+    process_group.disarm();
     if output.status.success() {
         return Ok(output);
     }
@@ -420,6 +419,14 @@ pub async fn sync_main_with_options(
     sync_main_locked(repo, remote, branch, opts).await
 }
 pub(crate) async fn write_commit_graph(path: &std::path::Path, timeout: Duration) {
+    write_commit_graph_cancelled(path, timeout, None).await;
+}
+
+pub(crate) async fn write_commit_graph_cancelled(
+    path: &std::path::Path,
+    timeout: Duration,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
+) {
     let mut write = TokioCommand::new("git");
     write.arg("--git-dir").arg(path).args([
         "commit-graph",
@@ -429,7 +436,7 @@ pub(crate) async fn write_commit_graph(path: &std::path::Path, timeout: Duration
         "--changed-paths",
     ]);
     hardened_async(&mut write, &SyncOptions::default());
-    if run_bounded(write, timeout.min(Duration::from_secs(30)))
+    if run_bounded_cancelled(write, timeout.min(Duration::from_secs(30)), cancel)
         .await
         .is_err()
     {

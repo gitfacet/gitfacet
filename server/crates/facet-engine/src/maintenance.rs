@@ -181,7 +181,7 @@ pub async fn maintain_facet_repository(
             ..Default::default()
         });
     }
-    let graph_ok = write_facet_commit_graph(repo.path(), Duration::from_secs(120)).await;
+    let graph_ok = write_facet_commit_graph(repo.path(), Duration::from_secs(120), None).await;
     let Some(_writer) = repo.writer_lock.clone().try_write_owned().ok() else {
         return Ok(MaintenanceReport {
             commit_graph_ok: graph_ok,
@@ -196,7 +196,7 @@ pub async fn maintain_facet_repository(
             ..Default::default()
         });
     }
-    maintain_facet_repository_locked(repo, Duration::from_secs(120)).await
+    maintain_facet_repository_locked(repo, Duration::from_secs(120), None).await
 }
 
 fn hardened_git() -> TokioCommand {
@@ -208,7 +208,11 @@ fn hardened_git() -> TokioCommand {
     command
 }
 
-pub(crate) async fn write_facet_commit_graph(path: &Path, timeout: Duration) -> bool {
+pub(crate) async fn write_facet_commit_graph(
+    path: &Path,
+    timeout: Duration,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
+) -> bool {
     let mut graph = hardened_git();
     graph.arg("--git-dir").arg(path).args([
         "commit-graph",
@@ -217,12 +221,15 @@ pub(crate) async fn write_facet_commit_graph(path: &Path, timeout: Duration) -> 
         "--split",
         "--changed-paths",
     ]);
-    crate::sync::run_bounded(graph, timeout).await.is_ok()
+    crate::sync::run_bounded_cancelled(graph, timeout, cancel)
+        .await
+        .is_ok()
 }
 
 pub(crate) async fn maintain_facet_repository_locked(
     repo: &FacetRepository,
     timeout: Duration,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<MaintenanceReport, EngineError> {
     if repo.active_readers() != 0 {
         return Ok(MaintenanceReport {
@@ -238,7 +245,9 @@ pub(crate) async fn maintain_facet_repository_locked(
         .arg(path)
         .args(["repack", "--geometric=2", "-d", "-l", "--write-midx"]);
     let repack_started = std::time::Instant::now();
-    let repack_ok = crate::sync::run_bounded(repack, timeout).await.is_ok();
+    let repack_ok = crate::sync::run_bounded_cancelled(repack, timeout, cancel)
+        .await
+        .is_ok();
     Ok(MaintenanceReport {
         commit_graph_ok: true,
         multi_pack_index_ok: true,
