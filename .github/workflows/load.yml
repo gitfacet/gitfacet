@@ -99,5 +99,7 @@ jobs:
             tests/e2e/.work/load/measures.tsv
             tests/e2e/.work/load/results.md
             tests/e2e/.work/load/gw-*.log
-            tests/e2e/.work/facet-benchmark/**
+            tests/e2e/.work/load/c/P1/push-*.out
+            tests/e2e/.work/facet-benchmark/benchmark.json
+            tests/e2e/.work/facet-benchmark/benchmark.md
           if-no-files-found: ignore

@@ -43,9 +43,11 @@ these targets.
 | Pack stability | Zero lost accepted pushes, zero `slotmap`, corruption, or integrity errors. Pack count is reported for sizing. Native maintenance logs and deferred-reader counts are retained. | Endurance `container.log`, `fsck-*`, gateway snapshots, and benchmark pack metrics. |
 | Capacity | Combined `main.git` + `facets.git` remains below 60% of the 20 GiB baseline volume. | `bench.py` Go/No-Go report. |
 
-The 500-facet envelope is the OpenSpec V1 envelope of 200,000 commits, 200 identities, 500 grants,
-100 simultaneous clients and 6 pushes per minute. The campaign deliberately records behavior outside
-that envelope as a separate capacity observation.
+The OpenSpec V1 envelope (`openspec/specs/load-robustness/spec.md`) guarantees 2 GiB of packed data,
+200,000 files at the head, 200 identities, 500 grants, 100 simultaneous clients and 6 pushes per
+minute. Separately, the `month` engine benchmark fixture scales history depth to 200,000 commits
+across 500 facets. The campaign deliberately records behavior outside the V1 envelope as a separate
+capacity observation.
 
 ## Local execution
 
@@ -104,10 +106,14 @@ tests/facet-engine/run.sh \
   --report-out "$PWD/.work/facet-month/benchmark.json"
 ```
 
-Review `benchmark.json`, `benchmark.md`, and the `gates` object. A production pilot requires
-`go_no_go=GO`, 500 facets, all K targets, zero authorization leaks, a rebuild below 300 s, and the
-pack and disk gates above. Use `--profile quick` for a CI smoke run. Use `--mode gateway-http` with
-`--gateway-url` and `--gateway-storage` to measure a deployed gateway's actual repositories.
+Review `benchmark.json`, `benchmark.md`, and the `gates` object. `ld_P1` enforces zero lost accepted
+pushes (and at least one accepted push) while `bench.py` enforces its automated `gates` / `go_no_go`
+checks; operators additionally verify the release-gate thresholds from the uploaded `measures.tsv`
+and `benchmark.json` (P1 accepted-push p50 <= 5 s / p95 <= 15 s, full 200,000-commit rebuild < 300 s,
+pack-count sizing, 500 facets, all K targets, zero authorization leaks, and the disk budget above)
+before approving a production pilot. Use `--profile quick` for a CI smoke run. Use
+`--mode gateway-http` with `--gateway-url` and `--gateway-storage` to measure a deployed gateway's
+actual repositories.
 
 ## GitHub Actions execution
 
@@ -120,7 +126,9 @@ gh workflow run load.yml --repo gitfacet/gitfacet --ref main \
 ```
 
 Use `-f scenarios="P1"` to run only the 50-writer campaign. The workflow uploads
-`tests/e2e/.work/load/measures.tsv`, `results.md`, and gateway logs as the `load-large` artifact.
+`tests/e2e/.work/load/measures.tsv`, `results.md`, gateway logs, P1 per-writer `push-*.out` outputs,
+and `benchmark.json` / `benchmark.md` (excluding the multi-GiB generated fixture repositories) as
+the `load-large` artifact.
 The `cd-e2e-live.yml` workflow uploads the endurance logs as part of `cd-e2e-live-logs`, including
 round-specific `git-*.stderr`, gateway snapshots, `container.log`, and facet `fsck-*` files.
 
