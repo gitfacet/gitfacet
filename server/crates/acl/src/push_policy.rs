@@ -711,8 +711,7 @@ fn check_push_mode(
             .collect();
         let workflow_collision = |p: &str| {
             let prefix = format!("{p}/");
-            prefixes(p)
-                .any(|q| q != p && current_files.contains(q) && !commit_deleted.contains(q))
+            prefixes(p).any(|q| q != p && current_files.contains(q) && !commit_deleted.contains(q))
                 || current_files
                     .iter()
                     .any(|q| q.starts_with(&prefix) && !commit_deleted.contains(q))
@@ -3141,7 +3140,10 @@ mod tests {
             &f.paths,
             &visible_without_workflow,
         );
-        assert_eq!(hidden_res, vec![Refusal::new("refs/heads/topic", Unauthorized)]);
+        assert_eq!(
+            hidden_res,
+            vec![Refusal::new("refs/heads/topic", Unauthorized)]
+        );
         assert_eq!(missing_res, hidden_res);
     }
 
