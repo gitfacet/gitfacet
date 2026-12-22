@@ -6,6 +6,7 @@ import { notFound } from "next/navigation";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { GeneralSettingsForm } from "@/components/settings/general-form";
+import { ciRunnerCopy } from "@/lib/ci-runner-copy";
 import { CiRunnerForm } from "@/components/settings/ci-runner-form";
 import { PullProtectionForm } from "@/components/settings/pull-protection-form";
 import { ciRunnerConfig, readCiInstallation } from "@/lib/server/ci-runners";
@@ -29,6 +30,7 @@ export default async function GeneralSettingsPage({ params, searchParams }: {
   const { workspace, orgRole } = access;
   const admin = orgRole === "org:admin";
   const ci = admin ? ciRunnerConfig() : null;
+  const managed = admin && managedFlyAvailable();
   const runner = admin ? await readCiInstallation(workspace.orgId) : null;
   const ciSlug = process.env.GITHUB_CI_APP_SLUG;
   const ciOAuth = ci?.mode === "github" && Boolean(ciSlug && process.env.GITHUB_CI_APP_CLIENT_ID &&
@@ -90,13 +92,10 @@ export default async function GeneralSettingsPage({ params, searchParams }: {
         <Card>
           <CardHeader>
             <CardTitle>CI runners</CardTitle>
-            <CardDescription>
-              Each managed job runs in a fresh Fly microVM. Optionally connect your own GitHub organization for Actions billing.
-              Its administrators can access runner workflows and logs.
-            </CardDescription>
+            <CardDescription>{ciRunnerCopy(managed, ci.mode === "disabled").description}</CardDescription>
           </CardHeader>
           <CardContent>
-            <CiRunnerForm initial={runner ?? null} disabled={ci.mode === "disabled"} managed={managedFlyAvailable()}
+            <CiRunnerForm initial={runner ?? null} disabled={ci.mode === "disabled"} managed={managed}
               oauth={ciOAuth} connectionFailed={(await searchParams).ci_error === "connection_failed"}
               installUrl={ciSlug ? `${githubWebUrl()}/apps/${encodeURIComponent(ciSlug)}/installations/new` : undefined} />
           </CardContent>

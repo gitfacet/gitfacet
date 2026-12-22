@@ -66,3 +66,34 @@ if [[ -n $github_storage_pool ]]; then export TF_VAR_github_storage_pool=$github
 if [[ -n $github_storage_mutation_concurrency ]]; then export TF_VAR_github_storage_mutation_concurrency=$github_storage_mutation_concurrency; fi
 if [[ -n $github_storage_mutation_min_interval_ms ]]; then export TF_VAR_github_storage_mutation_min_interval_ms=$github_storage_mutation_min_interval_ms; fi
 if [[ -n $github_storage_max_retries ]]; then export TF_VAR_github_storage_max_retries=$github_storage_max_retries; fi
+
+# A partial CI App must never enable GitHub mode. Clear prior exports when re-sourcing.
+unset TF_VAR_github_ci_app TF_VAR_github_ci_oidc_audience
+case ${GH_CI_MODE:-${GITHUB_CI_MODE:-}} in
+  disabled) ;;
+  '' | github)
+    github_ci_app_id=${GH_CI_APP_ID:-${GITHUB_CI_APP_ID:-}}
+    github_ci_app_slug=${GH_CI_APP_SLUG:-${GITHUB_CI_APP_SLUG:-}}
+    github_ci_app_private_key=${GH_CI_APP_PRIVATE_KEY:-${GITHUB_CI_APP_PRIVATE_KEY:-}}
+    github_ci_app_client_id=${GH_CI_APP_CLIENT_ID:-${GITHUB_CI_APP_CLIENT_ID:-}}
+    github_ci_app_client_secret=${GH_CI_APP_CLIENT_SECRET:-${GITHUB_CI_APP_CLIENT_SECRET:-}}
+    github_ci_missing=()
+    [[ -n $github_ci_app_id ]] || github_ci_missing+=(GH_CI_APP_ID)
+    [[ -n $github_ci_app_slug ]] || github_ci_missing+=(GH_CI_APP_SLUG)
+    [[ -n $github_ci_app_private_key ]] || github_ci_missing+=(GH_CI_APP_PRIVATE_KEY)
+    [[ -n $github_ci_app_client_id ]] || github_ci_missing+=(GH_CI_APP_CLIENT_ID)
+    [[ -n $github_ci_app_client_secret ]] || github_ci_missing+=(GH_CI_APP_CLIENT_SECRET)
+    if ((${#github_ci_missing[@]} == 0)); then
+      TF_VAR_github_ci_app=$(jq -cn \
+        --arg id "$github_ci_app_id" --arg slug "$github_ci_app_slug" \
+        --arg private_key "$github_ci_app_private_key" --arg client_id "$github_ci_app_client_id" \
+        --arg client_secret "$github_ci_app_client_secret" '$ARGS.named')
+      export TF_VAR_github_ci_app
+      github_ci_audience=${GH_CI_OIDC_AUDIENCE:-${GITHUB_CI_OIDC_AUDIENCE:-}}
+      if [[ -n $github_ci_audience ]]; then export TF_VAR_github_ci_oidc_audience=$github_ci_audience; fi
+    elif ((${#github_ci_missing[@]} < 5)); then
+      echo "Warning: GitHub CI disabled; missing ${github_ci_missing[*]}" >&2
+    fi
+    ;;
+  *) echo "GH_CI_MODE must be empty, github or disabled" >&2; return 1 ;;
+esac

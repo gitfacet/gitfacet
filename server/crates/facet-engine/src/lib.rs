@@ -7,6 +7,8 @@ pub mod fanout;
 pub mod freshness;
 pub mod layout;
 pub mod maintenance;
+#[cfg(all(test, unix))]
+mod maintenance_tests;
 pub mod mapping;
 pub mod periods_codec;
 pub mod policy_store;
@@ -19,11 +21,16 @@ pub mod sync;
 pub mod tree;
 pub mod types;
 
+use maintenance::{Event, Run};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::Duration;
-use tokio::sync::Mutex as AsyncMutex;
+use sync::CommandError;
+use tokio::sync::{watch, Mutex as AsyncMutex, Semaphore};
 
 pub use error::EngineError;
 pub use gitacl_core::{
@@ -66,6 +73,12 @@ pub struct EngineConfig {
     pub disk_reserve_ratio: f64,
     pub fanout_concurrency: usize,
     pub proactive_max_k: Option<usize>,
+    pub maintenance_pack_threshold: usize,
+    pub maintenance_loose_threshold: usize,
+    pub maintenance_reader_wait: Duration,
+    pub maintenance_command_timeout: Duration,
+    pub maintenance_retry_delay: Duration,
+    pub maintenance_debounce: Duration,
 }
 
 impl Default for EngineConfig {
@@ -83,6 +96,12 @@ impl Default for EngineConfig {
             disk_reserve_ratio: 0.40,
             fanout_concurrency: 8,
             proactive_max_k: None,
+            maintenance_pack_threshold: 50,
+            maintenance_loose_threshold: 6700,
+            maintenance_reader_wait: Duration::from_secs(30),
+            maintenance_command_timeout: Duration::from_secs(120),
+            maintenance_retry_delay: Duration::from_millis(100),
+            maintenance_debounce: Duration::from_millis(100),
         }
     }
 }
@@ -101,6 +120,17 @@ pub struct FacetEngine {
     registered_periods: Arc<AsyncMutex<HashMap<(FacetKey, String), FacetPeriods>>>,
     repository_gates: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     tenant_gates: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+    maintenance_jobs: Arc<Mutex<HashMap<String, Arc<MaintenanceJob>>>>,
+    maintenance_permit: Arc<Semaphore>,
+    maintenance_stats: Arc<maintenance::MaintenanceStats>,
+}
+
+#[derive(Debug)]
+struct MaintenanceJob {
+    facets: std::sync::Weak<layout::FacetRepository>,
+    pending: AtomicBool,
+    cancel: watch::Sender<bool>,
+    cancel_rx: watch::Receiver<bool>,
 }
 
 pub(crate) type RepositoryPair = (Arc<layout::MainRepository>, Arc<layout::FacetRepository>);
@@ -120,11 +150,334 @@ impl FacetEngine {
             registered_periods: Arc::new(AsyncMutex::new(HashMap::new())),
             repository_gates: Arc::new(Mutex::new(HashMap::new())),
             tenant_gates: Arc::new(Mutex::new(HashMap::new())),
+            maintenance_jobs: Arc::new(Mutex::new(HashMap::new())),
+            maintenance_permit: Arc::new(Semaphore::new(1)),
+            maintenance_stats: Arc::new(maintenance::MaintenanceStats::default()),
         }
     }
 
     pub fn config(&self) -> &EngineConfig {
         &self.config
+    }
+
+    pub fn maintenance_stats(&self) -> maintenance::MaintenanceStatsSnapshot {
+        self.maintenance_stats.snapshot()
+    }
+
+    pub fn maintenance_stats_handle(&self) -> Arc<maintenance::MaintenanceStats> {
+        self.maintenance_stats.clone()
+    }
+
+    fn is_registered(&self, key: &str, facets: &Arc<layout::FacetRepository>) -> bool {
+        self.repositories
+            .lock()
+            .expect("repository map poisoned")
+            .get(key)
+            .is_some_and(|(_, current)| Arc::ptr_eq(current, facets))
+    }
+
+    fn schedule_maintenance(&self, key: String, facets: Arc<layout::FacetRepository>) {
+        let job = {
+            let mut jobs = self
+                .maintenance_jobs
+                .lock()
+                .expect("maintenance map poisoned");
+            if let Some(job) = jobs.get(&key).filter(|job| !*job.cancel_rx.borrow()) {
+                if job.facets.ptr_eq(&Arc::downgrade(&facets)) {
+                    job.pending.store(true, Ordering::Release);
+                    return;
+                }
+                // A stale task must neither absorb a fresh trigger nor displace
+                // the job for a pair that has replaced it.
+                if !self.is_registered(&key, &facets) {
+                    return;
+                }
+                let _ = job.cancel.send(true);
+            }
+            jobs.remove(&key);
+            let (cancel, cancel_rx) = watch::channel(false);
+            let job = Arc::new(MaintenanceJob {
+                facets: Arc::downgrade(&facets),
+                pending: AtomicBool::new(false),
+                cancel,
+                cancel_rx,
+            });
+            jobs.insert(key.clone(), job.clone());
+            job
+        };
+        let engine = self.clone();
+        let jobs = self.maintenance_jobs.clone();
+        tokio::spawn(async move {
+            struct JobGuard {
+                jobs: Arc<Mutex<HashMap<String, Arc<MaintenanceJob>>>>,
+                key: String,
+                job: Arc<MaintenanceJob>,
+            }
+            impl Drop for JobGuard {
+                fn drop(&mut self) {
+                    let mut jobs = self.jobs.lock().expect("maintenance map poisoned");
+                    if jobs
+                        .get(&self.key)
+                        .is_some_and(|job| Arc::ptr_eq(job, &self.job))
+                    {
+                        jobs.remove(&self.key);
+                    }
+                }
+            }
+            let _guard = JobGuard {
+                jobs,
+                key: key.clone(),
+                job: job.clone(),
+            };
+            loop {
+                if *job.cancel_rx.borrow() {
+                    return;
+                }
+                let mut run = Run::new(&key, &engine.maintenance_stats, &facets);
+                match engine
+                    .run_maintenance_job(&key, &facets, &job, &mut run)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(CommandError::Cancelled) => {
+                        engine
+                            .maintenance_stats
+                            .cancelled_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    Err(CommandError::Timeout) => run.record(Event::Timeout),
+                    Err(CommandError::Failed(_)) => run.record(Event::Failed),
+                }
+                let continue_running = {
+                    let mut jobs = engine
+                        .maintenance_jobs
+                        .lock()
+                        .expect("maintenance map poisoned");
+                    if jobs
+                        .get(&key)
+                        .is_none_or(|current| !Arc::ptr_eq(current, &job))
+                    {
+                        false
+                    } else if job.pending.swap(false, Ordering::AcqRel) {
+                        true
+                    } else {
+                        jobs.remove(&key);
+                        false
+                    }
+                };
+                if !continue_running {
+                    return;
+                }
+            }
+        });
+    }
+
+    fn cancel_maintenance(&self, key: &str) -> Option<Arc<MaintenanceJob>> {
+        let job = self
+            .maintenance_jobs
+            .lock()
+            .expect("maintenance map poisoned")
+            .get(key)
+            .cloned();
+        if let Some(job) = &job {
+            let _ = job.cancel.send(true);
+        }
+        job
+    }
+
+    async fn maintenance_sleep_or_cancel(duration: Duration, job: &Arc<MaintenanceJob>) -> bool {
+        let mut cancel = job.cancel_rx.clone();
+        tokio::select! {
+            _ = tokio::time::sleep(duration) => false,
+            changed = cancel.changed() => changed.is_ok() && *cancel.borrow(),
+        }
+    }
+
+    async fn run_maintenance_job(
+        &self,
+        key: &str,
+        facets: &Arc<layout::FacetRepository>,
+        job: &Arc<MaintenanceJob>,
+        run: &mut Run<'_>,
+    ) -> Result<(), CommandError> {
+        use std::time::Instant;
+        let mut cancel = job.cancel_rx.clone();
+        let _maintenance_lease = tokio::select! {
+            lease = facets.maintenance_lease.clone().lock_owned() => lease,
+            _ = cancel.changed() => return Err(CommandError::Cancelled),
+        };
+        if !self.is_registered(key, facets) {
+            return Ok(());
+        }
+        if Self::maintenance_sleep_or_cancel(self.config.maintenance_debounce, job).await {
+            return Err(CommandError::Cancelled);
+        }
+        let path = facets.path().to_path_buf();
+        let cheap = tokio::task::spawn_blocking({
+            let path = path.clone();
+            move || maintenance::cheap_measure_repository(&path)
+        })
+        .await
+        .map_err(|_| EngineError::Internal)?;
+        // Below the 1-in-64 sample resolution, a single missed loose object
+        // can hide the entire threshold. Use the exact measurement there.
+        if cheap.packs < self.config.maintenance_pack_threshold
+            && self.config.maintenance_loose_threshold > 64
+            && cheap.loose < self.config.maintenance_loose_threshold
+        {
+            return Ok(());
+        }
+        let before = tokio::task::spawn_blocking({
+            let path = path.clone();
+            move || maintenance::measure_repository(&path)
+        })
+        .await
+        .map_err(|_| EngineError::Internal)?;
+        if before.packs < self.config.maintenance_pack_threshold
+            && before.loose < self.config.maintenance_loose_threshold
+        {
+            return Ok(());
+        }
+        run.before = before;
+        let commands = maintenance::Commands {
+            program: facets.maintenance_git(),
+            timeout: self.config.maintenance_command_timeout,
+            cancel: Some(job.cancel_rx.clone()),
+        };
+        let mut deadline = tokio::time::Instant::now() + self.config.maintenance_reader_wait;
+        let mut reader_deferred = false;
+        let mut writer_deferred = false;
+
+        loop {
+            if *job.cancel_rx.borrow() {
+                return Err(CommandError::Cancelled);
+            }
+            while facets.active_readers() != 0 {
+                if *job.cancel_rx.borrow() {
+                    return Err(CommandError::Cancelled);
+                }
+                if !reader_deferred {
+                    reader_deferred = true;
+                    run.record(Event::Readers);
+                }
+                // Register before rechecking the count, as in singleflight.rs.
+                let notified = facets.reader_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if facets.active_readers() == 0 {
+                    break;
+                }
+                let mut cancel = job.cancel_rx.clone();
+                tokio::select! {
+                    _ = &mut notified => {},
+                    _ = cancel.changed() => return Err(CommandError::Cancelled),
+                    _ = tokio::time::sleep_until(deadline) => {
+                        run.record(Event::ReaderWaitExpired);
+                        if Self::maintenance_sleep_or_cancel(self.config.maintenance_retry_delay, job).await { return Err(CommandError::Cancelled); }
+                        deadline = tokio::time::Instant::now() + self.config.maintenance_reader_wait;
+                        reader_deferred = false;
+                    }
+                }
+            }
+            if facets.active_readers() != 0 {
+                continue;
+            }
+            if run.commit_graph_ok.is_none() {
+                let available = tokio::task::spawn_blocking({
+                    let path = facets.path().to_path_buf();
+                    move || maintenance::available(&path)
+                })
+                .await
+                .map_err(|_| EngineError::Internal)?;
+                if !before.has_repack_space(available) {
+                    run.record(Event::Disk);
+                    return Ok(());
+                }
+                let main = path.with_file_name("main.git");
+                let main_ok = commands.graph(&main).await.is_ok();
+                let facet_ok = commands.graph(&path).await.is_ok();
+                run.commit_graph_ok = Some(main_ok && facet_ok);
+                if *job.cancel_rx.borrow() {
+                    return Err(CommandError::Cancelled);
+                }
+            }
+            let mut cancel = job.cancel_rx.clone();
+            let permit_result = tokio::select! {
+                result = tokio::time::timeout_at(deadline, self.maintenance_permit.clone().acquire_owned()) => result,
+                _ = cancel.changed() => return Err(CommandError::Cancelled),
+            };
+            let permit = match permit_result {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => return Err(EngineError::Internal.into()),
+                _ => {
+                    run.record(Event::Permit);
+                    if Self::maintenance_sleep_or_cancel(self.config.maintenance_retry_delay, job)
+                        .await
+                    {
+                        return Err(CommandError::Cancelled);
+                    }
+                    deadline = tokio::time::Instant::now() + self.config.maintenance_reader_wait;
+                    continue;
+                }
+            };
+            let Some(writer) = facets.writer_lock.clone().try_write_owned().ok() else {
+                drop(permit);
+                if !writer_deferred {
+                    writer_deferred = true;
+                    run.record(Event::Writer);
+                }
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    writer_deferred = false;
+                    deadline = now + self.config.maintenance_reader_wait;
+                    continue;
+                }
+                let delay = self.config.maintenance_retry_delay.min(deadline - now);
+                if Self::maintenance_sleep_or_cancel(delay, job).await {
+                    return Err(CommandError::Cancelled);
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    writer_deferred = false;
+                    deadline = tokio::time::Instant::now() + self.config.maintenance_reader_wait;
+                }
+                continue;
+            };
+            writer_deferred = false;
+            if facets.active_readers() != 0 {
+                if !reader_deferred {
+                    reader_deferred = true;
+                    run.record(Event::Readers);
+                }
+                drop(writer);
+                drop(permit);
+                continue;
+            }
+            // Facet-only repairs share both locks. If main.git itself was rebuilt,
+            // the new pair has different locks and this job must not repack it.
+            if !self.is_registered(key, facets) {
+                return Ok(());
+            }
+            let exclusive_started = Instant::now();
+            let result = commands.repack(&path).await;
+            drop(writer);
+            drop(permit);
+            run.exclusive_ms = exclusive_started.elapsed().as_millis() as u64;
+            self.maintenance_stats
+                .max_exclusive_ms
+                .fetch_max(run.exclusive_ms, Ordering::Relaxed);
+            if matches!(result, Err(CommandError::Cancelled)) {
+                return result;
+            }
+            run.after = Some(
+                tokio::task::spawn_blocking(move || maintenance::measure_repository(&path))
+                    .await
+                    .map_err(|_| EngineError::Internal)?,
+            );
+            result?;
+            run.record(Event::Completed);
+            return Ok(());
+        }
     }
 
     fn repository_gate(&self, key: &str) -> Arc<AsyncMutex<()>> {
@@ -430,6 +783,9 @@ impl FacetEngine {
             let Ok(_writer) = facets.writer_lock.try_write() else {
                 return Err(EngineError::Busy);
             };
+            let Ok(_maintenance) = facets.maintenance_lease.try_lock() else {
+                return Err(EngineError::Busy);
+            };
             let _eviction = main.eviction_lock.lock().expect("eviction lock poisoned");
             if main.active_readers() != 0 {
                 return Err(EngineError::Busy);
@@ -485,6 +841,7 @@ impl FacetEngine {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
             let mut delay = Duration::from_millis(20);
             loop {
+                engine.cancel_maintenance(&key);
                 let outcome = {
                     let tenant_gate = engine.tenant_gate(&tenant_id);
                     let _tenant_gate = tenant_gate.lock().await;
@@ -558,6 +915,10 @@ impl FacetEngine {
         repository: &str,
     ) -> Result<(), EngineError> {
         let key = format!("{tenant_id}\0{repository}");
+        // Stop the current job before taking ownership of the repository. The registry entry is
+        // removed under the repository gate below, so a finishing projection cannot schedule a
+        // replacement against the tree being purged.
+        self.cancel_maintenance(&key);
         let gate = self.repository_gate(&key);
         let _gate = gate.lock().await;
         let pair = self
@@ -572,7 +933,11 @@ impl FacetEngine {
                     .remove(&key)
             });
         let (disk_result, busy) = if let Some((main, facets)) = pair {
+            // Remove the registry entry before waiting on the lease. This makes any late
+            // projection completion fail the registration check under the lease.
+            self.cancel_maintenance(&key);
             let outcome = {
+                let _maintenance = facets.maintenance_lease.lock().await;
                 let fetch = main.fetch_lock.try_lock();
                 let push = main.push_lock.try_lock();
                 let writer = facets.writer_lock.try_write();
@@ -862,6 +1227,9 @@ impl gitacl_core::FacetStore for FacetEngine {
             };
             let config = this.config.clone();
             let writer_lock = facets.writer_lock.clone();
+            let maintenance_facets = facets.clone();
+            let maintenance_key = request.key.repo.as_str().to_string();
+            let scheduler = this.clone();
             this.flights
                 .run(key, move || async move {
                     // Independent namespaces can project concurrently. Branches
@@ -869,12 +1237,16 @@ impl gitacl_core::FacetStore for FacetEngine {
                     let writer = writer_lock.read_owned().await;
                     let stripe = request.key.filter_hash.0[0] as usize;
                     let namespace = facets.namespace_locks[stripe].clone().lock_owned().await;
-                    tokio::task::spawn_blocking(move || {
+                    let outcome = tokio::task::spawn_blocking(move || {
                         let _guards = (writer, namespace);
                         project::project_facet(&config, &main, &facets, request)
                     })
                     .await
-                    .map_err(|_| EngineError::Internal)?
+                    .map_err(|_| EngineError::Internal)??;
+                    if outcome.changed {
+                        scheduler.schedule_maintenance(maintenance_key, maintenance_facets);
+                    }
+                    Ok(outcome)
                 })
                 .await
         }
@@ -922,17 +1294,23 @@ impl gitacl_core::FacetStore for FacetEngine {
             }
             let first = request.targets.first().ok_or(EngineError::Unavailable)?;
             let main = this.main_repository_only(&first.key.repo)?;
+            let maintenance_keys = request
+                .targets
+                .iter()
+                .map(|target| target.key.repo.as_str().to_string())
+                .collect::<HashSet<_>>();
             let registered = this.registered_periods.clone();
             let gate = this.gate.clone();
             let upstream_head = request.upstream_head;
-            fanout::fanout(
+            let fanout_engine = this.clone();
+            let outcome = fanout::fanout(
                 &index,
                 &config,
                 main.path(),
                 old_head,
                 request,
                 move |target| {
-                    let this = this.clone();
+                    let this = fanout_engine.clone();
                     let registered = registered.clone();
                     let gate = gate.clone();
                     async move {
@@ -1004,7 +1382,19 @@ impl gitacl_core::FacetStore for FacetEngine {
                     }
                 },
             )
-            .await
+            .await?;
+            for key in maintenance_keys {
+                let facets = this
+                    .repositories
+                    .lock()
+                    .expect("repository map poisoned")
+                    .get(&key)
+                    .map(|(_, facets)| facets.clone());
+                if let Some(facets) = facets {
+                    this.schedule_maintenance(key, facets);
+                }
+            }
+            Ok(outcome)
         }
     }
     fn arm_revocation_fence(

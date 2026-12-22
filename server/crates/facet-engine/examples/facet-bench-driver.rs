@@ -30,7 +30,9 @@ fn git_oid(repo: &PathBuf, branch: &str) -> Result<Oid, String> {
     Oid::from_hex(String::from_utf8_lossy(&out.stdout).trim()).map_err(|e| e.to_string())
 }
 fn usage() -> ! {
-    eprintln!("usage: facet-bench-driver <project|project-many|prepare-policy|sync|push|upload-pack> ...");
+    eprintln!(
+        "usage: facet-bench-driver <project|project-many|prepare-policy|sync|push|upload-pack> ..."
+    );
     std::process::exit(2)
 }
 
@@ -458,7 +460,8 @@ fn project_many_command(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn sync_command(args: &[String]) -> Result<(), String> {
+#[tokio::main(flavor = "current_thread")]
+async fn sync_command(args: &[String]) -> Result<(), String> {
     let repo = PathBuf::from(value(args, "--repo")?);
     let main = MainRepository::from_existing(&repo).map_err(|e| e.to_string())?;
     let facet_path = repo
@@ -476,7 +479,11 @@ fn sync_command(args: &[String]) -> Result<(), String> {
     if !invalid.is_empty() {
         return Err(format!("invalid namespaces: {}", invalid.join(",")));
     }
-    let _ = gitfacet_engine::maintenance::maintain_report(facets.path(), facets.active_readers());
+    let report =
+        gitfacet_engine::maintenance::maintain_report(facets.path(), facets.active_readers()).await;
+    if !report.repack_ok {
+        return Err("facet repack failed".into());
+    }
     Ok(())
 }
 

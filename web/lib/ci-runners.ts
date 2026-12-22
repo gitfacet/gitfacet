@@ -46,8 +46,8 @@ export function createCiRunnerTokenProvider(input: CiTokenProviderInput): Storag
     now: input.now,
     cacheMax: input.cacheMax,
     validateRepoName: isCiRunnerRepoName,
-    readPermissions: { contents: "read", secrets: "read", actions: "read", variables: "read", metadata: "read" },
-    writePermissions: { contents: "write", workflows: "write", secrets: "write", actions: "write", variables: "write", metadata: "read" },
+    readPermissions: { contents: "read", secrets: "read", actions: "read", actions_variables: "read", metadata: "read" },
+    writePermissions: { contents: "write", workflows: "write", secrets: "write", actions: "write", actions_variables: "write", metadata: "read" },
     repoAdminPermissions: { administration: "write", metadata: "read" },
     missingRepoError: () => new RunnerRepoNotFoundError(),
   });

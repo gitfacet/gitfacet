@@ -51,7 +51,6 @@ struct RawSecrets {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawGroup {
-    #[allow(dead_code)]
     version: u8,
     #[serde(default)]
     #[allow(dead_code)]
@@ -577,6 +576,9 @@ impl Acl {
                     continue;
                 }
                 match from_str_strict::<RawGroup>(text) {
+                    Ok(g) if g.version != 1 => {
+                        errors.push(format!("{path}: version must be 1 (found {})", g.version));
+                    }
                     Ok(g) => {
                         acl.groups.insert(
                             name.to_string(),
@@ -696,6 +698,22 @@ impl Acl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_version_must_match_push_policy() {
+        for version in [0, 2] {
+            let group = format!("version: {version}\nmembers: [alice]\n");
+            let err = Acl::from_files([
+                (USERS_PATH, "version: 2\nusers:\n  alice: {sub: alice}\n"),
+                (".org/groups/dev.yaml", group.as_str()),
+            ])
+            .expect_err("unsupported group version");
+            assert_eq!(
+                err.to_string(),
+                format!(".org/groups/dev.yaml: version must be 1 (found {version})")
+            );
+        }
+    }
 
     #[test]
     fn duplicate_yaml_keys_are_rejected_with_a_parse_error() {

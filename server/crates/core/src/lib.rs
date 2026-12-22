@@ -26,7 +26,9 @@ pub use facet_types::{
     FreshnessRequest, MainSync, NeverServeReason, ObjectFormat, Oid, PeriodRule, ProjectOutcome,
     ProjectRequest, ProjectionMode, ReplayCommitInput, ReplayOutcome, ReplayRequest, Sha256,
 };
-pub use fsutil::{current_uid, private_dir, valid_branch};
+pub use fsutil::{
+    current_uid, private_dir, valid_branch, valid_push_branch_name, MAX_BRANCH_NAME_BYTES,
+};
 pub use replay_check::{
     eligible as replay_check_eligible, validate_paths, ReplayCheckError, ReplayCheckInput,
     MAX_REPLAY_CHECK_BODY, MAX_REPLAY_CHECK_PATHS,

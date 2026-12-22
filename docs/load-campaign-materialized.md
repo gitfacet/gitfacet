@@ -21,12 +21,12 @@ output with its round number, snapshots relevant gateway lines, runs a non-mutat
 uploads `tests/e2e/.work/endurance/**` together with the GitHub suite logs on every outcome.
 
 The native maintenance implementation is in `server/crates/facet-engine/src/maintenance.rs`.
-`maintain_facet_repository` takes the facet writer lock and defers repack while `ReaderGuard` is
-active. The current gateway wiring exposes this implementation but does not schedule it from
-`publish_push_and_fanout`. The campaign must never compensate by running `git repack` from a shell.
-The production pilot remains blocked until the runtime maintenance scheduler and its metrics are
-confirmed in the deployed image. The benchmark `sync` command is the explicit maintenance path used
-for the current engine CLI verification.
+The engine now schedules bounded native maintenance after object-writing projections and
+`publish_push_and_fanout`. It coalesces requests per repository, uses geometric repacking under the
+facet writer lock only after readers drain, and exports cumulative scheduler counters. The campaign
+must never compensate by running `git repack` from a shell. The benchmark `sync` command remains the
+explicit maintenance path used for engine CLI verification. Routine geometric maintenance does not
+reclaim unreachable objects from revoked facets, which remains a separate purge policy concern.
 
 ## Dec 11 baseline and launch targets
 
