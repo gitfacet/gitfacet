@@ -70,6 +70,7 @@ if [ -f "$dir/hold" ] && { [ ! -s "$dir/hold" ] || [ "$(cat "$dir/hold")" = "$3"
     (while [ -f "$dir/hold" ]; do sleep 0.01; done; echo released >> "$log") &
     wait
 fi
+if [ -f "$dir/fail-$3" ]; then exit 1; fi
 git "$@"
 status=$?
 echo "end $$" >> "$log"
@@ -306,16 +307,25 @@ async fn sustained_writer_is_counted_and_retried() {
 
 #[tokio::test]
 async fn purge_waits_for_a_running_git_command() {
-    let f = Fixture::new().await;
-    let pid = f.hold("commit-graph").await;
-    f.engine.purge_repo("tenant", "org/repo").await.unwrap();
-    assert_dead(pid);
-    let root = f.facets.path().parent().unwrap();
-    assert!(!root.exists());
-    f.release();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!root.exists());
-    assert!(!f.log().contains("released"));
+    for command in ["commit-graph", "repack"] {
+        let f = Fixture::new().await;
+        let pid = f.hold(command).await;
+        f.engine.purge_repo("tenant", "org/repo").await.unwrap();
+        assert_dead(pid);
+        let root = f.facets.path().parent().unwrap();
+        assert!(!root.exists());
+        f.release();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!root.exists());
+        assert!(!f.log().contains("released"));
+        assert_eq!(
+            f.engine.maintenance_stats(),
+            Stats {
+                cancelled_total: 1,
+                ..Stats::default()
+            }
+        );
+    }
 }
 
 #[tokio::test]
@@ -599,4 +609,87 @@ async fn new_readers_during_repack_never_fail() {
 #[ignore = "ten-minute reader endurance run"]
 async fn reader_endurance() {
     race_readers(Duration::from_secs(600)).await;
+}
+
+#[tokio::test]
+async fn successful_repack_counts_even_if_both_commit_graphs_fail() {
+    let f = Fixture::new().await;
+    f.program();
+    fs::write(f.dir.path().join("fail-commit-graph"), "").unwrap();
+    f.schedule();
+    f.idle().await;
+    assert_eq!(f.log().matches("start commit-graph").count(), 2);
+    assert_eq!(
+        f.engine.maintenance_stats(),
+        Stats {
+            runs_total: 1,
+            ..Stats::default()
+        }
+    );
+}
+
+#[tokio::test]
+async fn repack_exit_error_is_one_failure_without_timeout() {
+    let f = Fixture::new().await;
+    f.program();
+    fs::write(f.dir.path().join("fail-repack"), "").unwrap();
+    f.schedule();
+    f.idle().await;
+    assert_eq!(
+        f.engine.maintenance_stats(),
+        Stats {
+            failed_total: 1,
+            ..Stats::default()
+        }
+    );
+}
+
+#[tokio::test]
+async fn reader_arriving_during_graph_defers_repack() {
+    let f = Fixture::new().await;
+    f.hold("commit-graph").await;
+    let reader = f.facets.reader_guard();
+    f.release();
+    wait_for(|| f.engine.maintenance_stats().deferred_readers_total == 1).await;
+    assert!(!f.log().contains("start repack"));
+    drop(reader);
+    f.idle().await;
+    assert_eq!(
+        f.engine.maintenance_stats(),
+        Stats {
+            runs_total: 1,
+            deferred_readers_total: 1,
+            ..Stats::default()
+        }
+    );
+}
+
+#[tokio::test]
+async fn offline_report_only_claims_an_index_when_present_and_verified() {
+    let f = Fixture::new().await;
+    let path = f.facets.path();
+    let empty = crate::maintenance::maintain_report(path, 0).await;
+    assert!(!empty.multi_pack_index_ok);
+    let work = f.work();
+    f.push_pack(&work, 0);
+    f.push_pack(&work, 1);
+    let report = crate::maintenance::maintain_report(path, 0).await;
+    assert!(report.repack_ok && report.commit_graph_ok && report.multi_pack_index_ok);
+    git(path, &["multi-pack-index", "verify"]);
+}
+
+#[tokio::test]
+async fn stale_job_cannot_absorb_or_replace_a_fresh_trigger() {
+    let f = Fixture::new().await;
+    f.program();
+    f.engine.purge_repo("tenant", "org/repo").await.unwrap();
+    let (_, new) = f.engine.repositories(&f.key).await.unwrap();
+    // Schedule all three synchronously before the current-thread runtime can
+    // poll the first task. Only the middle request is for the registered pair.
+    f.schedule();
+    f.engine.schedule_maintenance(f.key.as_str().into(), new);
+    f.schedule();
+    f.idle().await;
+    assert!(!f.log().contains("start"));
+    assert_eq!(f.engine.maintenance_stats().runs_total, 1);
 }

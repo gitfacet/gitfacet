@@ -608,6 +608,16 @@ fn register_maintenance_gauges(meter: &Meter, stats: Arc<MaintenanceStats>) {
         stats.clone(),
         |s| s.failed_total.load(Ordering::Relaxed),
     );
+    register(
+        "gitfacet.facet.maintenance.timed_out_total",
+        stats.clone(),
+        |s| s.timed_out_total.load(Ordering::Relaxed),
+    );
+    register(
+        "gitfacet.facet.maintenance.cancelled_total",
+        stats.clone(),
+        |s| s.cancelled_total.load(Ordering::Relaxed),
+    );
     register("gitfacet.facet.maintenance.skipped_total", stats, |s| {
         s.skipped_total.load(Ordering::Relaxed)
     });
