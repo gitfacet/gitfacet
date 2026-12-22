@@ -16,6 +16,7 @@ _MAINTENANCE = importlib.util.module_from_spec(_MAINTENANCE_SPEC)
 _MAINTENANCE_SPEC.loader.exec_module(_MAINTENANCE)
 parse_maintenance_log = _MAINTENANCE.parse_maintenance
 aggregate_maintenance = _MAINTENANCE.aggregate_maintenance
+engine_thresholds = _MAINTENANCE.engine_thresholds
 parse_publication_log = _MAINTENANCE.parse_publications
 
 
@@ -750,7 +751,8 @@ def visible_facets_for_path(selected, path):
 
 
 def settle_gateway_maintenance(container, log_path, store_paths, wait_seconds=180,
-                               pack_threshold=50, loose_threshold=6700):
+                               thresholds=None):
+    pack_threshold, loose_threshold = thresholds or engine_thresholds()
     started = time.perf_counter()
     end_reason = "deadline"
     while time.perf_counter() - started < wait_seconds:
@@ -772,7 +774,7 @@ def settle_gateway_maintenance(container, log_path, store_paths, wait_seconds=18
                     values[key.strip()] = int(value.strip())
                 except ValueError:
                     pass
-            under = under and values.get("packs", 0) <= pack_threshold and values.get("count", 0) <= loose_threshold
+            under = under and values.get("packs", 0) < pack_threshold and values.get("count", 0) < loose_threshold
         if under and not active:
             end_reason = "below-threshold"
             break

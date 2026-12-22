@@ -69,9 +69,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Runner resource evidence
+        env:
+          LOAD_PART: ${{ inputs.part }}
         run: |
           mkdir -p .ci-load
-          printf 'requested_part=%s\n' '${{ inputs.part }}' > .ci-load/part-selection.txt
+          printf 'requested_part=%s\n' "$LOAD_PART" > .ci-load/part-selection.txt
           bash tests/facet-engine/resource-report.sh .ci-load/runner-resources.txt
       - name: Free disk space
         run: |
@@ -149,7 +151,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Runner resource evidence
-        run: mkdir -p .ci-load && printf 'requested_part=%s\n' '${{ inputs.part }}' > .ci-load/part-selection.txt && bash tests/facet-engine/resource-report.sh .ci-load/runner-resources.txt
+        env:
+          LOAD_PART: ${{ inputs.part }}
+        run: mkdir -p .ci-load && printf 'requested_part=%s\n' "$LOAD_PART" > .ci-load/part-selection.txt && bash tests/facet-engine/resource-report.sh .ci-load/runner-resources.txt
       - name: Free disk space
         run: |
           paths=(/usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL)
@@ -213,7 +217,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Runner resource evidence
-        run: mkdir -p .ci-load && printf 'requested_part=%s\n' '${{ inputs.part }}' > .ci-load/part-selection.txt && bash tests/facet-engine/resource-report.sh .ci-load/runner-resources.txt
+        env:
+          LOAD_PART: ${{ inputs.part }}
+        run: mkdir -p .ci-load && printf 'requested_part=%s\n' "$LOAD_PART" > .ci-load/part-selection.txt && bash tests/facet-engine/resource-report.sh .ci-load/runner-resources.txt
       - name: Free disk space
         run: |
           paths=(/usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL)

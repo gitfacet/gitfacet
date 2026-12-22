@@ -6,12 +6,28 @@ import json
 import re
 import sys
 from collections import Counter
+from pathlib import Path
 
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 MAINTENANCE = re.compile(r"facet maintenance (completed|deferred|failed|skipped)\b")
 PUBLICATION = re.compile(r"push publication\b")
 FIELD = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"]*\"|'[^']*'|[^\s]+)")
 TIMESTAMP = re.compile(r"^\s*(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))\s")
+
+
+ENGINE_SOURCE = Path(__file__).resolve().parents[3] / "server/crates/facet-engine/src/lib.rs"
+
+
+def engine_thresholds(source: Path = ENGINE_SOURCE) -> tuple[int, int]:
+    """Read the engine's default pack and loose object thresholds, its only definition."""
+    text = source.read_text(encoding="utf-8")
+    values = []
+    for name in ("maintenance_pack_threshold", "maintenance_loose_threshold"):
+        found = re.findall(rf"^\s*{name}: ([0-9_]+),", text, re.MULTILINE)
+        if len(found) != 1:
+            raise ValueError(f"expected one default for {name} in {source}, found {len(found)}")
+        values.append(int(found[0]))
+    return values[0], values[1]
 
 
 def clean(text: str) -> str:
@@ -84,8 +100,11 @@ def parse_publications(text: str) -> list[dict[str, object]]:
 
 def main() -> int:
     if len(sys.argv) != 2:
-        print("usage: maintenance.py LOG", file=sys.stderr)
+        print("usage: maintenance.py LOG | --thresholds", file=sys.stderr)
         return 2
+    if sys.argv[1] == "--thresholds":
+        print(*engine_thresholds())
+        return 0
     text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
     print(json.dumps({"maintenance": aggregate_maintenance(text), "publications": parse_publications(text)}))
     return 0

@@ -58,9 +58,26 @@ p1_refusal_reason main "$tmp_dir/unknown"
 
 echo "refusal classification ok"
 
-identities="$(printf 'u%02d\n' $(seq 1 20) | sed -n '1,12p')"
-[ "$(printf '%s\n' "$identities" | wc -l | tr -d ' ')" -eq 12 ]
-details="$(printf 'line%02d\n' $(seq 1 12))"
-failure_output="$(fail_reason details-test "details" "$details" 2>&1)"
-printf '%s\n' "$failure_output" | grep -Fxq '      | line12'
-echo "identity and failure detail reporting ok"
+# Details larger than a pipe buffer: a reader that stops early would end this script (pipefail).
+details="$(seq -f 'line%05g' 1 20000)"
+fail_reason details-test "details" "$details" 2>"$tmp_dir/details.log"
+[ "$(grep -c '^      | line' "$tmp_dir/details.log")" -eq 12 ]
+grep -Fxq '      | line00012' "$tmp_dir/details.log"
+echo "failure detail reporting ok"
+
+# maintenance_checks: a store exactly at an engine threshold is not settled.
+WORK="$tmp_dir"
+SC=settle-test
+GW_CONT=unused
+read -r packs loose <<<"$(python3 "$ROOT/maintenance.py" --thresholds)"
+gw_logs() { echo "gateway ready"; }
+docker() { printf 'main.git\t0\t0\nfacets.git\t%s\t%s\n' "$store_packs" "$store_loose"; }
+settle_reason() { # settle_reason <packs> <loose>
+  store_packs="$1" store_loose="$2"
+  LOAD_MAINTENANCE_SETTLE_SECS=1 maintenance_checks test \
+    | sed -n 's/.*maintenance_settle_end_reason_test=//p'
+}
+[ "$(settle_reason "$((packs - 1))" "$((loose - 1))")" = below-threshold ]
+[ "$(settle_reason "$packs" 0)" = deadline ]
+[ "$(settle_reason 0 "$loose")" = deadline ]
+echo "maintenance settle thresholds ok"

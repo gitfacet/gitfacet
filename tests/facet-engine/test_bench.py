@@ -308,6 +308,36 @@ class BenchParsingTests(unittest.TestCase):
             result = bench.settle_gateway_maintenance(None, log, stores, wait_seconds=2)
             self.assertEqual(result["end_reason"], "below-threshold")
 
+    def test_store_at_a_threshold_is_not_settled(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            store = root / "facets.git"
+            code, _, error, _ = bench.git(["init", "--bare", str(store)])
+            self.assertEqual(code, 0, error)
+            blob = root / "blob"
+            blob.write_text("one loose object\n")
+            code, _, error, _ = bench.git(["--git-dir", str(store), "hash-object", "-w", str(blob)])
+            self.assertEqual(code, 0, error)
+            log = root / "gateway.log"
+            log.write_text("gateway ready\n")
+            for thresholds, reason in (((1, 1), "deadline"), ((1, 2), "below-threshold")):
+                result = bench.settle_gateway_maintenance(
+                    None, log, [store], wait_seconds=0.2, thresholds=thresholds
+                )
+                self.assertEqual(result["end_reason"], reason, thresholds)
+
+    def test_engine_thresholds_come_from_the_engine_source(self):
+        packs, loose = maintenance.engine_thresholds()
+        self.assertGreater(packs, 0)
+        self.assertGreater(loose, 0)
+        with tempfile.TemporaryDirectory() as temp:
+            source = pathlib.Path(temp) / "lib.rs"
+            source.write_text("            maintenance_pack_threshold: 7,\n")
+            with self.assertRaisesRegex(ValueError, "maintenance_loose_threshold"):
+                maintenance.engine_thresholds(source)
+            source.write_text(source.read_text() + "            maintenance_loose_threshold: 1_234,\n")
+            self.assertEqual(maintenance.engine_thresholds(source), (7, 1234))
+
     def test_gateway_log_without_store_path_records_unavailable_settle(self):
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)

@@ -57,23 +57,23 @@ store_checks() {
 }
 
 maintenance_checks() {
-  local phase="${1:-load}" wait_seconds="${LOAD_MAINTENANCE_SETTLE_SECS:-180}" log_file json previous=-1 current remaining end_reason=deadline
+  local phase="${1:-load}" wait_seconds="${LOAD_MAINTENANCE_SETTLE_SECS:-180}" log_file json active counts thresholds under_threshold remaining end_reason=deadline
+  thresholds="$(python3 "$LOAD_DIR/maintenance.py" --thresholds)" || {
+    fail_reason maintenance-thresholds "the engine maintenance thresholds could not be read"
+    return 0
+  }
   log_file="$WORK/gw-${SC:-maintenance}-$phase.log"
   gw_logs >"$log_file" 2>&1 || :
-  previous="$(grep -Ec 'facet maintenance (completed|deferred|failed|skipped)|maintenance fell back|repack deferred while readers' "$log_file" || true)"
   remaining="$wait_seconds"
   while [ "$remaining" -gt 0 ]; do
     sleep 1
     gw_logs >"$log_file" 2>&1 || :
     json="$(python3 "$LOAD_DIR/maintenance.py" "$log_file")"
-    current="$(grep -Ec 'facet maintenance (completed|deferred|failed|skipped)|maintenance fell back|repack deferred while readers' "$log_file" || true)"
     active="$(printf '%s' "$json" | python3 -c 'import json,sys; r=json.load(sys.stdin)["maintenance"]["records"]; print(1 if r and r[-1].get("event")=="deferred" else 0)')"
-    previous="$current"
     counts="$(docker exec "$GW_CONT" sh -c 'for repo in $(find /tmp/git-acl -type d \( -name main.git -o -name facets.git \)); do stats=$(git --git-dir="$repo" count-objects -v) || exit 1; packs=$(printf "%s\\n" "$stats" | awk -F": " '\''$1 == "packs" {print $2+0}'\''); loose=$(printf "%s\\n" "$stats" | awk -F": " '\''$1 == "count" {print $2+0}'\''); printf "%s\\t%s\\t%s\\n" "$repo" "$packs" "$loose"; done' 2>/dev/null || true)"
-    pack_threshold="${LOAD_MAINTENANCE_PACK_THRESHOLD:-50}"
-    loose_threshold="${LOAD_MAINTENANCE_LOOSE_THRESHOLD:-6700}"
-    under_threshold="$(printf '%s\n' "$counts" | awk -F '\t' -v p="$pack_threshold" -v l="$loose_threshold" \
-      'BEGIN {ok=0; n=0} NF == 3 {n++; if ($2 > p || $3 > l) bad=1} END {print (n == 2 && !bad) ? 1 : 0}')"
+    # Like the engine, a store is settled only when both counts are strictly below the thresholds.
+    under_threshold="$(printf '%s\n' "$counts" | awk -F '\t' -v p="${thresholds% *}" -v l="${thresholds#* }" \
+      'BEGIN {ok=0; n=0} NF == 3 {n++; if ($2 >= p || $3 >= l) bad=1} END {print (n == 2 && !bad) ? 1 : 0}')"
     if [ "$active" -eq 0 ] && [ "$under_threshold" -eq 1 ]; then
       end_reason=below-threshold
       break
