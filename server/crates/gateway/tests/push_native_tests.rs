@@ -490,10 +490,7 @@ async fn start_upstream_http(bare_repo: PathBuf) -> SocketAddr {
     addr
 }
 
-async fn start_gateway(
-    root: &Path,
-    upstream_url: &str,
-) -> (
+type TestGateway = (
     SocketAddr,
     Arc<
         App<
@@ -504,30 +501,23 @@ async fn start_gateway(
         >,
     >,
     FacetEngine,
-) {
+);
+
+async fn start_gateway(root: &Path, upstream_url: &str) -> TestGateway {
     let cfg = gateway_config(root, upstream_url);
     start_gateway_with_config(cfg).await
 }
 
-async fn start_gateway_with_config(
-    cfg: GatewayConfig,
-) -> (
-    SocketAddr,
-    Arc<
-        App<
-            SingleTestTenant,
-            TestIdentity,
-            gitfacet_engine::policy_store::NativePolicyStore,
-            FacetEngine,
-        >,
-    >,
-    FacetEngine,
-) {
+async fn start_gateway_with_config(cfg: GatewayConfig) -> TestGateway {
+    start_gateway_with_engine(cfg, EngineConfig::default()).await
+}
+
+async fn start_gateway_with_engine(cfg: GatewayConfig, engine_config: EngineConfig) -> TestGateway {
     cfg.prepare_state_dir().unwrap();
     let upstream_url = cfg.upstream_url.clone();
     let facets = FacetEngine::new(EngineConfig {
         cache_root: cfg.cache_dir.clone(),
-        ..Default::default()
+        ..engine_config
     });
     let policy = facets
         .policy_store(Some(upstream_url), SyncOptions::default())
@@ -3441,5 +3431,230 @@ mod branch_writes {
         assert!(!text.contains(&mixed) && !text.contains("secret/"));
         assert_eq!(f.upstream("topic"), mixed);
         assert_eq!(f.upstream("main"), f.main);
+    }
+}
+
+mod push_maintenance {
+    use super::*;
+    use gitfacet_engine::maintenance::measure_repository;
+    use std::time::Instant;
+
+    struct Fixture {
+        root: TempDir,
+        bare: PathBuf,
+        address: SocketAddr,
+        engine: FacetEngine,
+        key: gitacl_core::RepoKey,
+        main: PathBuf,
+        facets: PathBuf,
+    }
+
+    async fn until(condition: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("maintenance did not reach expected state");
+    }
+
+    impl Fixture {
+        async fn new(enabled: bool, branches: &[&str]) -> Self {
+            let root = TempDir::new("push-maintenance");
+            let (_, bare, _, _) = seed_fixture_upstream(root.path());
+            for branch in branches {
+                git(&bare, &["branch", branch, "main"]);
+            }
+            let upstream = start_upstream_http(bare.clone()).await;
+            let cfg = gateway_config(root.path(), &format!("http://{upstream}"));
+            let (address, _, engine) = start_gateway_with_engine(
+                cfg,
+                EngineConfig {
+                    maintenance_loose_threshold: if enabled { 1 } else { usize::MAX },
+                    maintenance_pack_threshold: usize::MAX,
+                    maintenance_debounce: Duration::from_millis(20),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let key = TenantContext {
+                id: "default".into(),
+                repo: "org/repo".into(),
+                branch: "main".into(),
+            }
+            .cache_key();
+            let url = format!("http://alice:pw@{address}/org/repo.git");
+            git(root.path(), &["clone", "-q", &url, "main"]);
+            let main = engine.main_repo_path(&key).await.unwrap();
+            let facets = engine.facets_repo_path(&key).await.unwrap();
+            if enabled {
+                until(|| {
+                    engine.maintenance_stats().runs_total > 0
+                        && measure_repository(&facets).loose == 0
+                })
+                .await;
+            }
+            Self {
+                root,
+                bare,
+                address,
+                engine,
+                key,
+                main,
+                facets,
+            }
+        }
+
+        fn client(&self, branch: &str) -> PathBuf {
+            let client = self.root.path().join(branch);
+            if !client.exists() {
+                let url = format!("http://alice:pw@{}/org/repo.git", self.address);
+                git(
+                    self.root.path(),
+                    &["clone", "-q", "-b", branch, &url, branch],
+                );
+            }
+            client
+        }
+
+        async fn reader(&self) -> Arc<dyn Send + Sync> {
+            self.engine.acquire_reader_guard(&self.key).await.unwrap()
+        }
+
+        async fn wait_run(&self, before: u64) {
+            until(|| self.engine.maintenance_stats().runs_total > before).await;
+            assert_eq!(self.engine.maintenance_stats().failed_total, 0);
+        }
+
+        fn check(&self) {
+            for path in [&self.main, &self.facets] {
+                git(path, &["fsck", "--full", "--no-dangling"]);
+            }
+        }
+    }
+
+    // Prepare all commits before join! polls any of the push futures.
+    fn push(
+        client: PathBuf,
+        branch: &'static str,
+        text: String,
+    ) -> impl std::future::Future<Output = (String, Duration)> {
+        let oid = commit_files(&client, &[("public/readme.txt", Some(&text))], &text);
+        async move {
+            let start = Instant::now();
+            let mut cmd = tokio::process::Command::new("git");
+            cmd.current_dir(&client)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(["push", "-q", "origin", &format!("HEAD:refs/heads/{branch}")])
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(Duration::from_secs(25), cmd.output())
+                .await
+                .expect("push blocked waiting for the maintenance reader")
+                .unwrap();
+            let elapsed = start.elapsed();
+            assert!(
+                output.status.success(),
+                "push to {branch}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            (oid, elapsed)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_pushes_trigger_geometric_consolidation() {
+        let f = Fixture::new(true, &[]).await;
+        let mut packs = measure_repository(&f.facets).packs;
+        // The first pass packs loose projections. Later passes consolidate
+        // small packs once they no longer form a geometric sequence.
+        for n in 1..=10 {
+            let before = f.engine.maintenance_stats().runs_total;
+            push(f.client("main"), "main", format!("pack {n}")).await;
+            f.wait_run(before).await;
+            let after = measure_repository(&f.facets).packs;
+            eprintln!("push {n}: packs {packs} -> {after}");
+            if after < packs {
+                f.check();
+                return;
+            }
+            packs = after;
+        }
+        panic!("no push reduced the pack count");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn push_returns_while_reader_defers_maintenance_and_preserves_every_commit() {
+        let f = Fixture::new(true, &[]).await;
+        let reader = f.reader().await;
+        let before = f.engine.maintenance_stats();
+        let mut accepted = Vec::new();
+        for n in 1..=3 {
+            let (oid, _) = push(f.client("main"), "main", format!("held {n}")).await;
+            accepted.push((oid, git(&f.bare, &["rev-parse", "main"])));
+        }
+        until(|| {
+            f.engine.maintenance_stats().deferred_readers_total > before.deferred_readers_total
+        })
+        .await;
+        assert_eq!(f.engine.maintenance_stats().runs_total, before.runs_total);
+        drop(reader);
+        f.wait_run(before.runs_total).await;
+        for (projected, upstream) in accepted {
+            git(
+                &f.facets,
+                &["cat-file", "-e", &format!("{projected}^{{commit}}")],
+            );
+            git(
+                &f.main,
+                &["cat-file", "-e", &format!("{upstream}^{{commit}}")],
+            );
+        }
+        f.check();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_branch_pushes_finish_before_reader_release() {
+        for enabled in [false, true] {
+            let f = Fixture::new(enabled, &["topic", "other"]).await;
+            let clients = ["main", "topic", "other"].map(|branch| f.client(branch));
+            let reader = f.reader().await;
+            let before = f.engine.maintenance_stats();
+            push(f.client("main"), "main", "warmup".into()).await;
+            if enabled {
+                until(|| {
+                    f.engine.maintenance_stats().deferred_readers_total
+                        > before.deferred_readers_total
+                })
+                .await;
+            }
+            let [main, topic, other] = clients;
+            let ((_, main_time), (_, topic_time), (_, other_time)) = tokio::join!(
+                push(main, "main", "change main".into()),
+                push(topic, "topic", "change topic".into()),
+                push(other, "other", "change other".into()),
+            );
+            assert_eq!(f.engine.maintenance_stats().runs_total, before.runs_total);
+            for branch in ["main", "topic", "other"] {
+                assert_eq!(
+                    git(
+                        &f.bare,
+                        &["show", &format!("refs/heads/{branch}:public/readme.txt")]
+                    ),
+                    format!("change {branch}")
+                );
+            }
+            drop(reader);
+            if enabled {
+                f.wait_run(before.runs_total).await;
+            }
+            eprintln!(
+                "maintenance={enabled} main={main_time:?} topic={topic_time:?} other={other_time:?} max_exclusive_ms={}",
+                f.engine.maintenance_stats_handle().max_exclusive_ms()
+            );
+            f.check();
+        }
     }
 }

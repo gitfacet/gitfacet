@@ -423,7 +423,7 @@ impl Telemetry {
     /// Any invalid value disables telemetry with one log line naming the variable (never its
     /// value). Must be called inside the Tokio runtime.
     pub fn from_env() -> Self {
-        Self::from_lookup_with_maintenance(|name| std::env::var(name).ok(), None)
+        Self::from_lookup(|name| std::env::var(name).ok())
     }
 
     pub fn from_env_with_maintenance(stats: Arc<MaintenanceStats>) -> Self {
