@@ -344,6 +344,26 @@ test("rules that cannot be read suppress every event", async () => {
   assert.deepEqual([received.length, await attempts()], [0, 0]);
 });
 
+test("the rules are read once per change, and each webhook is still judged on its own readers", async () => {
+  await hook();
+  const add = (user: string) => createWebhook(db, KEY, workspaceId, user, { url: `${base}/ok`, as_identity: "agent-bot", repo_id: null, events: ["push", "permissions"], enabled: true });
+  await add("user_alice");
+  await add("user_unknown");
+  let reads = 0;
+  const counting = (read: AccessDeps["acl"]) => ({ ...deps, access: { ...access, acl: (id: string) => { reads++; return read(id); } } });
+
+  await emitRepoChange(counting(access.acl), workspaceId, repo, change(["app/.permissions"]));
+  assert.equal(reads, 1, "three webhooks, two events");
+  assert.equal(received.length, 4, "both events for the two webhooks saved by a reader, none for the third");
+
+  await emitRepoChange(counting(access.acl), workspaceId, repo, change(["app/main.ts"]));
+  assert.equal(reads, 2, "the next change reads the rules again");
+
+  const sent = received.length;
+  await emitRepoChange(counting(async () => { throw new Error("GitHub down"); }), workspaceId, repo, change(["app/.permissions"]));
+  assert.deepEqual([reads, received.length], [3, sent], "one failed reading suppresses everything");
+});
+
 test("paused, unsubscribed and other-repository webhooks receive nothing", async () => {
   for (const input of [{ enabled: false }, { events: ["ci_run" as const] }]) {
     await hook("/ok", input);

@@ -17,7 +17,7 @@ import { emitCiRun, emitRepoChange, type AccessDeps } from "./webhooks";
 const usable = (repo: RepoRecord | null, workspaceId: string): repo is RepoRecord =>
   !!repo && repo.workspaceId === workspaceId && repo.enabled && !(repo.storageProvider === "managed_github" && repo.provisioningState !== "ready");
 
-/** Reads the rules and the admin's directory name from their live sources, for every delivery. */
+/** Reads the rules and the admin's directory name from their live sources, never from a cache. */
 export function webhookAccess(workspace: Pick<WorkspaceRow, "id" | "orgId">): AccessDeps {
   return {
     async acl(repoId) {

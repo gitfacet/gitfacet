@@ -251,9 +251,13 @@ async function emit(deps: EmitDeps, workspaceId: string, repo: WebhookRepo, emis
     `SELECT ${TARGET}, events FROM workspace_webhooks WHERE workspace_id=$1 AND enabled AND (repo_id IS NULL OR repo_id=$2)`,
     [workspaceId, repo.id],
   );
+  // One reading of the rules for the whole change, shared by every webhook and event, and only when
+  // one is subscribed. A failed reading is shared too: it suppresses them all.
+  let rules: Promise<AclSnapshot | null> | undefined;
+  const access: AccessDeps = { ...deps.access, acl: (repoId) => (rules ??= deps.access.acl(repoId)) };
   await Promise.all(rows.flatMap((target) =>
     emissions.filter(({ data }) => target.events.includes(data.event)).map(async ({ data, scope }) => {
-      if (!(await mayReceive(target, repo.id, scope, deps.access))) return;
+      if (!(await mayReceive(target, repo.id, scope, access))) return;
       await deliverWebhook(deps.db, deps.key, target, buildPayload({ workspaceId, repo, data }), deps.options);
     }),
   ));

@@ -156,7 +156,8 @@ test("CSV: formulas are neutralized, quotes and new lines stay inside their cell
 // Team changes, on the Better Auth endpoints themselves.
 // ---------------------------------------------------------------------------
 
-test("team changes are recorded for app calls and direct calls alike, refused ones are not", async () => {
+/** A real Better Auth instance with one organization (owner: ada), and the events it recorded. */
+async function team() {
   const BASE = "http://localhost:3000";
   const store: Record<string, Record<string, unknown>[]> = Object.fromEntries(["user", "session", "account", "verification", "organization", "member", "invitation"].map((m) => [m, []]));
   const events: { orgId: string; userId: string; ip: string; action: string; resourceId: string; metadata: unknown }[] = [];
@@ -174,7 +175,11 @@ test("team changes are recorded for app calls and direct calls alike, refused on
   const org = await auth.api.createOrganization({ headers: ada.headers, body: { name: "Acme", slug: "acme" } });
   const organizationId = org!.id;
   const direct = (who: typeof ada, path: string, body: unknown) => auth.handler(new Request(`${BASE}/api/auth/organization/${path}`, { method: "POST", headers: who.headers, body: JSON.stringify(body) }));
+  return { auth, store, events, ada, bob, cy, organizationId, direct };
+}
 
+test("team changes are recorded for app calls and direct calls alike, refused ones are not", async () => {
+  const { auth, store, events, ada, bob, cy, organizationId, direct } = await team();
   const invite = await auth.api.createInvitation({ headers: ada.headers, body: { organizationId, email: "bob@example.com", role: "member" } });
   assert.equal((await direct(bob, "accept-invitation", { invitationId: invite.id })).status, 200);
   const memberId = store.member.find((m) => m.userId === bob.id)!.id as string;
@@ -191,6 +196,19 @@ test("team changes are recorded for app calls and direct calls alike, refused on
   assert.ok(events.every((e) => e.orgId === organizationId && e.ip === "203.0.113.9"));
   assert.deepEqual(events[2].metadata, { role: "admin" });
   assert.doesNotMatch(JSON.stringify(events), /@example/, "no email in a log that cannot be edited");
+});
+
+test("a member who leaves is recorded, from Better Auth's own answer", async () => {
+  const { auth, events, ada, bob, organizationId, direct } = await team();
+  const invite = await auth.api.createInvitation({ headers: ada.headers, body: { organizationId, email: "bob@example.com", role: "member" } });
+  // Accepting makes the organization active in bob's session, which leaving then clears.
+  assert.equal((await direct(bob, "accept-invitation", { invitationId: invite.id })).status, 200);
+  events.length = 0;
+
+  assert.notEqual((await direct(ada, "leave", { organizationId })).status, 200, "the only owner cannot leave");
+  assert.deepEqual(events, []);
+  assert.equal((await direct(bob, "leave", { organizationId })).status, 200);
+  assert.deepEqual(events, [{ orgId: organizationId, userId: bob.id, ip: "203.0.113.9", action: "member.left", resourceId: bob.id, metadata: { role: "member" } }]);
 });
 
 test("answers that are not a team change produce no event", () => {
