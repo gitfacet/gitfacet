@@ -23,7 +23,8 @@ gfct-runner run       -- signed poll -------->  a job is waiting?
 ```
 
 1. **Register** creates two key pairs on the machine. An Ed25519 key signs requests, and an X25519
-   key decrypts secrets. Only the public halves leave the machine.
+   key decrypts secrets. Only the public halves leave the machine. Runners of the same pool can
+   [share the X25519 key](#one-encryption-key-per-pool).
 2. **Run** polls for a job, claims it, and downloads the source as a shallow filtered clone.
 3. The commands run with `bash -euo pipefail`, in the repository root, with a time limit.
 4. The runner removes secrets from the output and reports the result.
@@ -83,6 +84,45 @@ gfct-runner run --once
 On macOS, Docker often cannot mount the default temporary directory. Add a directory under your home
 with `--work-dir`.
 
+### One encryption key per pool
+
+A pool has one encryption key. GitFacet offers a job that uses secrets only to runners that hold it.
+By default each runner makes its own key, so only one runner of the pool gets those jobs. **When a
+pool has several runners, or single-use runners, give all of them the same key:**
+
+1. Create the key once, on a trusted machine. The command prints the public half. An existing file is
+   never replaced.
+
+   ```bash
+   gfct-runner keygen-encryption --out pool.key
+   ```
+
+2. Give the key to the pool. The first runner registered **without** `--ephemeral` does it:
+
+   ```bash
+   read -rs GFCT_RUNNER_TOKEN && export GFCT_RUNNER_TOKEN
+   gfct-runner register --url https://gitfacet.com --name pool-key \
+     --encryption-key-file pool.key --config ./pool-key-runner.json
+   unset GFCT_RUNNER_TOKEN
+   ```
+
+   If this runner only serves to set the key, revoke it in GitFacet and delete
+   `pool-key-runner.json`, which contains a copy of the key. The pool keeps its public key. If the pool
+   already had another key, first choose **Use for secrets** next to this runner in GitFacet: it
+   deletes the secrets already stored for the pool, so deposit them again.
+3. Register every other runner with `--encryption-key-file`, single-use ones included.
+
+The key file must be readable by its owner only (`chmod 600`). One exception: a file that belongs to
+root and that a group can only read, because that is how Kubernetes mounts a Secret for a pod that
+does not run as root. `register` copies the key into the runner's identity file, so delete the key
+file from the machine afterwards. This is required with `sandbox-shell` outside Kubernetes: the job
+runs as the same user and could read it.
+
+Keep one copy in your secret manager. Without it, you cannot add a runner that opens the stored
+secrets. **Whoever obtains the key can decrypt all the secrets of the pool**, so use separate pools for
+machines you trust differently. To replace the key, create a new one, repeat the steps above, and
+change the secrets themselves if the old key may have leaked.
+
 ### Docker Compose
 
 [`deploy/runner/docker-compose.yml`](../deploy/runner/docker-compose.yml) runs a long-lived runner
@@ -108,10 +148,18 @@ on the VM can read it from there.
 
 [`deploy/runner/k8s-ephemeral-job.yaml`](../deploy/runner/k8s-ephemeral-job.yaml) is a single-use
 pod with a read-only root filesystem, no capabilities and no service account token. An init container
-registers the runner, so the registration token never reaches the job's container.
+registers the runner, so the registration token and the pool's key file never reach the job's
+container. The runner deletes its identity, which holds a copy of the key, before the commands start.
 
-The file explains how to keep a warm pool and how to use the template with KEDA. Protocol v1 does not
-expose the number of waiting jobs, so an autoscaler needs a schedule or a metric of your own.
+The pool's key comes from a Kubernetes Secret, mounted read-only with mode `0400`:
+
+```bash
+kubectl -n gitfacet-runners create secret generic gfct-runner-encryption --from-file=key=pool.key
+```
+
+A registration token works once and expires after 60 minutes, so each pod needs its own. The file
+explains what this means for several pods and for KEDA. Protocol v1 does not expose the number of
+waiting jobs, so an autoscaler needs a schedule or a metric of your own.
 
 ### Options
 
@@ -123,8 +171,15 @@ expose the number of waiting jobs, so an autoscaler needs a schedule or a metric
 | `--name`, `--labels a,b` | How the runner appears in its pool |
 | `--token` | Registration token. Prefer `GFCT_RUNNER_TOKEN` |
 | `--ephemeral` | Single-use runner |
+| `--encryption-key-file` | Private key [shared by the pool](#one-encryption-key-per-pool). Default: a new key for this runner |
 | `--config` | Identity file, also `GFCT_RUNNER_CONFIG`. Default: `~/.config/gfct-runner/config.json` |
 | `--allow-insecure-http` | Accept plain HTTP to other hosts. For local tests only |
+
+`gfct-runner keygen-encryption`
+
+| Option | Meaning |
+|---|---|
+| `--out` | New private key file. The public key is printed on standard output |
 
 `gfct-runner run`
 
@@ -145,7 +200,9 @@ The exit code is 0 once the job's result has been reported, even when the job it
 |---|---|
 | `poll refused with HTTP 401` or `403` | The runner was removed, a single-use runner was already used, or the clock is off by more than 60 seconds |
 | `the sandbox-shell executor requires…` | Register again with `--ephemeral` |
-| `secret X is not encrypted for this runner's key` | The secret was sealed for another runner |
+| `secret X is not encrypted for this runner's key` | The secret was sealed for another key |
+| `… is accessible to other users` | Run `chmod 600` on the identity or key file |
+| GitFacet shows `no secrets` next to a runner | It does not hold [the pool's key](#one-encryption-key-per-pool). Register it again with `--encryption-key-file` |
 | `could not fetch the source` | The gateway is unreachable, or the single-use token has expired |
 
 ## Security boundaries
@@ -172,7 +229,7 @@ What the runner does not do for you:
 
 ### Secrets
 
-- Secrets arrive encrypted for this runner's key (NaCl sealed box) and are decrypted in memory only.
+- Secrets arrive encrypted for the pool's key (NaCl sealed box) and are decrypted in memory only.
   The runner never writes them to disk and wipes its own buffers after use.
 - Container jobs receive secrets through standard input. They do not appear in command lines, in
   `docker inspect` or in a file.
@@ -223,7 +280,7 @@ Everything a third-party runner needs. "Must" marks a requirement for compatibil
 | `name` | string | |
 | `ephemeral` | boolean | `true`: the runner can claim one job |
 | `signing_public_key_b64` | string | Raw 32-byte Ed25519 public key |
-| `encryption_public_key_b64` | string, optional | Raw 32-byte X25519 public key, needed to receive secrets |
+| `encryption_public_key_b64` | string, optional | Raw 32-byte X25519 public key. The runner receives jobs with secrets only if it equals the pool's key |
 | `labels` | string[], optional | |
 
 Response `200`:
@@ -312,7 +369,7 @@ On a `4xx`, forget the job and go back to polling.
    - `sealed_secrets` contains a name that is not in `allowlist_json`;
    - a secret cannot be decrypted.
 2. **Decrypt.** Each `ciphertext_b64` is a NaCl sealed box (libsodium `crypto_box_seal`) for the
-   runner's X25519 key. A name in `allowlist_json` without a sealed value is not an error. If a secret
+   runner's X25519 key, which is the pool's key. A name in `allowlist_json` without a sealed value is not an error. If a secret
    and a plain variable share a name, the secret wins.
 3. **Fetch.** Authenticate to `clone_url` with HTTP Basic, user `gfct` and password `token`. Fetch
    `HEAD` once with depth 1. The gateway pins it to the claimed revision. The commit is filtered to

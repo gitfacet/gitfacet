@@ -1,4 +1,5 @@
 # /etc/systemd/system/gfct-runner.service: long-lived runner, one Docker container per job.
+# When the pool has several machines, also give `register` the pool's key: --encryption-key-file.
 #
 #   sudo useradd --system --home-dir /var/lib/gfct-runner --shell /usr/sbin/nologin gfct-runner
 #   sudo install -d -o gfct-runner -g gfct-runner -m 0700 /var/lib/gfct-runner

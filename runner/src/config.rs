@@ -1,8 +1,9 @@
-//! Runner identity on disk: one 0600 JSON file, written atomically.
+//! Private files on disk, 0600 and written atomically: the runner's identity and the pool key.
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::fs::File;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
@@ -34,14 +35,15 @@ pub struct Keys {
 }
 
 impl Keys {
-    pub fn generate() -> Result<Self> {
-        let mut signing = Zeroizing::new([0u8; 32]);
-        let mut encryption = Zeroizing::new([0u8; 32]);
-        getrandom::fill(&mut *signing).map_err(|e| anyhow!("system randomness: {e}"))?;
-        getrandom::fill(&mut *encryption).map_err(|e| anyhow!("system randomness: {e}"))?;
+    /// A new signing key, with the pool's encryption key or a new one.
+    pub fn generate(pool_key: Option<crypto_box::SecretKey>) -> Result<Self> {
+        let encryption = match pool_key {
+            Some(key) => key,
+            None => crypto_box::SecretKey::from(*random_key()?),
+        };
         Ok(Self {
-            signing: ed25519_dalek::SigningKey::from_bytes(&signing),
-            encryption: crypto_box::SecretKey::from(*encryption),
+            signing: ed25519_dalek::SigningKey::from_bytes(&*random_key()?),
+            encryption,
         })
     }
 
@@ -54,18 +56,73 @@ impl Keys {
     }
 }
 
-fn decode_key(encoded: &str) -> Result<Zeroizing<[u8; 32]>> {
-    let bytes = Zeroizing::new(
-        STANDARD
-            .decode(encoded)
-            .map_err(|_| anyhow!("invalid key in the runner configuration"))?,
-    );
+fn random_key() -> Result<Zeroizing<[u8; 32]>> {
+    let mut key = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *key).map_err(|e| anyhow!("system randomness: {e}"))?;
+    Ok(key)
+}
+
+fn decode_key(encoded: &str) -> Option<Zeroizing<[u8; 32]>> {
+    let bytes = Zeroizing::new(STANDARD.decode(encoded).ok()?);
     let mut key = Zeroizing::new([0u8; 32]);
     if bytes.len() != key.len() {
-        bail!("invalid key in the runner configuration");
+        return None;
     }
     key.copy_from_slice(&bytes);
-    Ok(key)
+    Some(key)
+}
+
+/// Creates the X25519 key shared by the runners of a pool, and returns its public half in base64.
+pub fn create_pool_key(path: &Path) -> Result<String> {
+    let key = random_key()?;
+    let mut text = Zeroizing::new(STANDARD.encode(*key));
+    text.push('\n');
+    PrivateFile::create(path)?.save_new(text.as_bytes())?;
+    Ok(STANDARD.encode(crypto_box::SecretKey::from(*key).public_key().as_bytes()))
+}
+
+pub fn load_pool_key(path: &Path) -> Result<crypto_box::SecretKey> {
+    let file = File::open(path).with_context(|| format!("cannot read {}", path.display()))?;
+    check_private(&file, path, true)?;
+    // A key is 44 characters: the limit only stops a wrong path from filling the memory.
+    let mut text = Zeroizing::new(String::with_capacity(1024));
+    file.take(1024)
+        .read_to_string(&mut text)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let key = decode_key(text.trim()).with_context(|| {
+        format!(
+            "{} is not a key made by `gfct-runner keygen-encryption`",
+            path.display()
+        )
+    })?;
+    Ok(crypto_box::SecretKey::from(*key))
+}
+
+/// Checks the open file, not its path, so that it cannot be swapped in between.
+fn check_private(file: &File, path: &Path, allow_mounted_secret: bool) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        // SAFETY: geteuid has no arguments and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        let mode = meta.mode() & 0o777;
+        if mode & 0o077 != 0 && !(allow_mounted_secret && is_mounted_secret(mode, meta.uid(), euid))
+        {
+            bail!(
+                "{} is accessible to other users (mode {mode:o}): run `chmod 600` on it",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Kubernetes gives a Secret volume to root and adds group read for the pod's `fsGroup`, whatever
+/// `defaultMode` says. The reader cannot change that, and only root chose who is in the group.
+#[cfg(unix)]
+fn is_mounted_secret(mode: u32, owner: u32, euid: u32) -> bool {
+    owner == 0 && euid != 0 && mode & 0o037 == 0
 }
 
 impl Config {
@@ -93,8 +150,9 @@ impl Config {
     }
 
     pub fn keys(&self) -> Result<Keys> {
-        let signing = decode_key(&self.signing_private_key_b64)?;
-        let encryption = decode_key(&self.encryption_private_key_b64)?;
+        let decode = |key: &str| decode_key(key).context("invalid key in the runner configuration");
+        let signing = decode(&self.signing_private_key_b64)?;
+        let encryption = decode(&self.encryption_private_key_b64)?;
         Ok(Keys {
             signing: ed25519_dalek::SigningKey::from_bytes(&signing),
             encryption: crypto_box::SecretKey::from(*encryption),
@@ -102,42 +160,30 @@ impl Config {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(path)
-                .with_context(|| {
-                    format!(
-                        "cannot read {}: run `gfct-runner register` first",
-                        path.display()
-                    )
-                })?
-                .permissions()
-                .mode();
-            if mode & 0o077 != 0 {
-                bail!(
-                    "{} is accessible to other users (mode {:o}): run `chmod 600` on it",
-                    path.display(),
-                    mode & 0o777
-                );
-            }
-        }
-        let text = Zeroizing::new(
-            std::fs::read_to_string(path)
-                .with_context(|| format!("cannot read {}", path.display()))?,
-        );
+        let mut file = File::open(path).with_context(|| {
+            format!(
+                "cannot read {}: run `gfct-runner register` first",
+                path.display()
+            )
+        })?;
+        check_private(&file, path, false)?;
+        let mut text = Zeroizing::new(String::new());
+        file.read_to_string(&mut text)
+            .with_context(|| format!("cannot read {}", path.display()))?;
         serde_json::from_str(&text)
             .map_err(|_| anyhow!("{} is not a valid runner configuration", path.display()))
     }
 }
 
-/// Destination opened before registration, so an unwritable path never wastes a registration token.
-pub struct PendingConfig {
+/// A 0600 file that appears at its path complete, or not at all.
+///
+/// Created before registration, so an unwritable path never wastes a registration token.
+pub struct PrivateFile {
     file: NamedTempFile,
     path: PathBuf,
 }
 
-impl PendingConfig {
+impl PrivateFile {
     pub fn create(path: &Path) -> Result<Self> {
         let parent = match path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
@@ -162,14 +208,31 @@ impl PendingConfig {
         })
     }
 
-    pub fn save(mut self, config: &Config) -> Result<()> {
-        let text = Zeroizing::new(serde_json::to_vec_pretty(config)?);
-        self.file.write_all(&text)?;
+    fn write(&mut self, content: &[u8]) -> Result<()> {
+        self.file.write_all(content)?;
         self.file.as_file().sync_all()?;
+        Ok(())
+    }
+
+    /// Replaces the file at this path.
+    pub fn save(mut self, content: &[u8]) -> Result<()> {
+        self.write(content)?;
         self.file
             .persist(&self.path)
             .with_context(|| format!("cannot write {}", self.path.display()))?;
         Ok(())
+    }
+
+    /// Refuses to replace a file: losing a pool key makes the pool's secrets unreadable.
+    pub fn save_new(mut self, content: &[u8]) -> Result<()> {
+        self.write(content)?;
+        match self.file.persist_noclobber(&self.path) {
+            Ok(_) => Ok(()),
+            Err(e) if e.error.kind() == ErrorKind::AlreadyExists => {
+                bail!("{} already exists: it was not changed", self.path.display())
+            }
+            Err(e) => Err(e.error).with_context(|| format!("cannot write {}", self.path.display())),
+        }
     }
 }
 
@@ -181,4 +244,37 @@ pub fn default_path() -> Result<PathBuf> {
             .join(".config"),
     };
     Ok(base.join("gfct-runner").join("config.json"))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_secret_mounted_by_root_may_be_group_readable() {
+        let user = 10001;
+        assert!(is_mounted_secret(0o440, 0, user));
+        assert!(is_mounted_secret(0o640, 0, user));
+        for (mode, owner, euid) in [
+            (0o444, 0, user),    // everyone
+            (0o460, 0, user),    // group can write
+            (0o440, user, user), // the reader can fix its own file
+            (0o440, 502, user),  // another user
+            (0o440, 0, 0),       // root can fix it too
+        ] {
+            assert!(!is_mounted_secret(mode, owner, euid), "{mode:o} {owner}");
+        }
+    }
+
+    #[test]
+    fn a_pool_key_is_exactly_32_bytes_of_base64() {
+        assert!(decode_key(&STANDARD.encode([1u8; 32])).is_some());
+        for bad in [
+            String::new(),
+            "not base64".into(),
+            STANDARD.encode([1u8; 31]),
+        ] {
+            assert!(decode_key(&bad).is_none(), "{bad}");
+        }
+    }
 }

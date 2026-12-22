@@ -34,3 +34,5 @@ RUN apk add --no-cache docker-cli
 USER 10001:10001
 
 FROM base AS shell
+# No container client here: the default docker executor could not start.
+CMD ["run", "--executor", "sandbox-shell"]

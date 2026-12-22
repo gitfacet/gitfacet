@@ -2,16 +2,20 @@
 #
 #   kubectl create namespace gitfacet-runners
 #   kubectl -n gitfacet-runners create secret generic gfct-runner-registration --from-file=token=/dev/stdin
+#   # Once per pool. See "One encryption key per pool" in docs/self-hosted-runners.md:
+#   gfct-runner keygen-encryption --out pool.key
+#   kubectl -n gitfacet-runners create secret generic gfct-runner-encryption --from-file=key=pool.key
 #   kubectl apply -f deploy/runner/k8s-ephemeral-job.yaml
 #
 # Set `image` to your build of deploy/runner/Dockerfile (default target), with your build tools added.
 #
 # Capacity:
-#   - One job: this file as is.
-#   - Warm pool: `parallelism` is the number of waiting runners, and a large `completions` replaces
-#     each finished pod. Remove --poll-timeout-secs and activeDeadlineSeconds in that case.
-#   - KEDA: move `spec` below to `spec.jobTargetRef` of a ScaledJob. Runner Protocol v1 has no
-#     queue-depth endpoint, so scale on a schedule (`cron` trigger) or on a metric of your own.
+#   - One job: this file as is. A registration token works once and expires after 60 minutes, so
+#     replace its Secret before you create the next Job. The encryption key stays the same.
+#   - More pods, with `parallelism` and `completions` or with KEDA (move `spec` below to
+#     `spec.jobTargetRef` of a ScaledJob): each pod needs a registration token of its own, which you
+#     must supply. With a single token, only the first pod can register. Runner Protocol v1 has no
+#     queue-depth endpoint, so KEDA scales on a schedule (`cron` trigger) or on a metric of your own.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -82,10 +86,15 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       initContainers:
-        # Only this container sees the registration token: jobs run in the next one.
+        # Only this container sees the registration token and the pool's key: jobs run in the next one.
         - name: register
           image: gfct-runner:latest
-          args: ["register", "--ephemeral", "--url", "https://gitfacet.com", "--name", "$(POD_NAME)"]
+          args:
+            - register
+            - --ephemeral
+            - --url=https://gitfacet.com
+            - --name=$(POD_NAME)
+            - --encryption-key-file=/pool-key/key
           env:
             - name: POD_NAME
               valueFrom:
@@ -108,6 +117,7 @@ spec:
             limits: { cpu: 500m, memory: 128Mi }
           volumeMounts:
             - { name: identity, mountPath: /identity }
+            - { name: pool-key, mountPath: /pool-key, readOnly: true }
       containers:
         - name: runner
           image: gfct-runner:latest
@@ -122,13 +132,19 @@ spec:
             requests: { cpu: "1", memory: 2Gi, ephemeral-storage: 5Gi }
             limits: { cpu: "2", memory: 4Gi, ephemeral-storage: 10Gi }
           volumeMounts:
-            # The runner deletes its identity before job commands start.
+            # The runner deletes its identity, which holds a copy of the key, before commands start.
             - { name: identity, mountPath: /identity }
             - { name: work, mountPath: /work }
             - { name: tmp, mountPath: /tmp }
       volumes:
         - name: identity
           emptyDir: { medium: Memory, sizeLimit: 1Mi }
+        # Every runner of the pool needs this same key to decrypt the pool's secrets.
+        - name: pool-key
+          secret:
+            secretName: gfct-runner-encryption
+            # Kubernetes adds read access for fsGroup. The files stay owned by root.
+            defaultMode: 0400
         - name: work
           emptyDir: { sizeLimit: 8Gi }
         - name: tmp

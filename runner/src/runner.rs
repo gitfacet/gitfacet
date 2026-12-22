@@ -3,8 +3,9 @@ use anyhow::{bail, ensure, Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
-use crate::config::{Config, Keys, PendingConfig};
+use crate::config::{self, Config, Keys, PrivateFile};
 use crate::executor::Executor;
 use crate::job::{self, JobOptions};
 use crate::policy;
@@ -19,6 +20,8 @@ pub struct RegisterOptions {
     pub name: String,
     pub ephemeral: bool,
     pub labels: Vec<String>,
+    /// X25519 key shared by the pool. Without it, the runner makes its own.
+    pub encryption_key_file: Option<PathBuf>,
     pub allow_insecure_http: bool,
 }
 
@@ -30,8 +33,13 @@ pub fn register(path: &Path, token: &str, options: RegisterOptions) -> Result<Co
     );
     ensure!(!token.is_empty(), "the registration token is empty");
     ensure!(!options.name.trim().is_empty(), "the runner name is empty");
-    let pending = PendingConfig::create(path)?;
-    let keys = Keys::generate()?;
+    let pool_key = options
+        .encryption_key_file
+        .as_deref()
+        .map(config::load_pool_key)
+        .transpose()?;
+    let file = PrivateFile::create(path)?;
+    let keys = Keys::generate(pool_key)?;
     let registration = Client::new(url.clone())?
         .register(&RegisterRequest {
             registration_token: token,
@@ -48,7 +56,7 @@ pub fn register(path: &Path, token: &str, options: RegisterOptions) -> Result<Co
         registration,
         &keys,
     );
-    pending.save(&config)?;
+    file.save(&Zeroizing::new(serde_json::to_vec_pretty(&config)?))?;
     Ok(config)
 }
 

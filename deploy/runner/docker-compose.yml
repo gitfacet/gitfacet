@@ -3,6 +3,8 @@
 # The runner needs the Docker socket, which is equivalent to root on this machine: dedicate the
 # machine to CI. Jobs never see the socket. See docs/self-hosted-runners.md.
 #
+# When the pool has several machines, also give `register` the pool's key: --encryption-key-file.
+#
 #   sudo install -d -o 10001 -g 10001 -m 0700 /var/lib/gfct-runner /var/lib/gfct-runner/work
 #   export DOCKER_GID=$(stat -c %g /var/run/docker.sock)
 #   read -rs GFCT_RUNNER_TOKEN && export GFCT_RUNNER_TOKEN

@@ -23,6 +23,8 @@ struct Cli {
 enum Command {
     /// Register this machine in a runner pool and store its identity.
     Register(Register),
+    /// Create the encryption key shared by the runners of a pool, and print its public half.
+    KeygenEncryption(KeygenEncryption),
     /// Wait for jobs and run them. Only makes outgoing HTTPS requests.
     Run(Run),
 }
@@ -42,12 +44,23 @@ struct Register {
     ephemeral: bool,
     #[arg(long, value_delimiter = ',')]
     labels: Vec<String>,
+    /// Private key shared by the pool, made by `keygen-encryption`. Needed by every runner that must
+    /// receive secrets when the pool has more than one [default: a new key for this runner].
+    #[arg(long)]
+    encryption_key_file: Option<PathBuf>,
     /// Identity file [default: $XDG_CONFIG_HOME/gfct-runner/config.json].
     #[arg(long, env = "GFCT_RUNNER_CONFIG")]
     config: Option<PathBuf>,
     /// Allow plain HTTP to a host other than this machine. Local tests only.
     #[arg(long)]
     allow_insecure_http: bool,
+}
+
+#[derive(Args)]
+struct KeygenEncryption {
+    /// New private key file, readable by its owner only. An existing file is never replaced.
+    #[arg(long)]
+    out: PathBuf,
 }
 
 #[derive(Args)]
@@ -79,6 +92,9 @@ fn path(given: Option<PathBuf>) -> Result<PathBuf> {
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Command::Register(args) => register(args),
+        Command::KeygenEncryption(args) => {
+            config::create_pool_key(&args.out).map(|public_key| println!("{public_key}"))
+        }
         Command::Run(args) => run(args),
     };
     match result {
@@ -101,6 +117,7 @@ fn register(args: Register) -> Result<()> {
             name: args.name,
             ephemeral: args.ephemeral,
             labels: args.labels.into_iter().filter(|l| !l.is_empty()).collect(),
+            encryption_key_file: args.encryption_key_file,
             allow_insecure_http: args.allow_insecure_http,
         },
     )?;
