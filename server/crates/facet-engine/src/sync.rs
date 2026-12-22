@@ -60,7 +60,10 @@ fn hardened_async(cmd: &mut TokioCommand, opts: &SyncOptions) {
         cmd.env("GIT_CONFIG_VALUE_0", format!("Authorization: {auth}"));
     }
 }
-async fn run_bounded(mut cmd: TokioCommand, timeout: Duration) -> Result<Output, EngineError> {
+pub(crate) async fn run_bounded(
+    mut cmd: TokioCommand,
+    timeout: Duration,
+) -> Result<Output, EngineError> {
     #[cfg(unix)]
     cmd.process_group(0);
     let mut child = cmd

@@ -22,6 +22,7 @@ mod disabled {
     use axum::http::{Method, Request, Response, StatusCode};
     use axum::middleware::Next;
     use gitacl_core::TenantContext;
+    use gitfacet_engine::maintenance::MaintenanceStats;
 
     use crate::proxy::PROTECTED_RESOURCE_PATH;
 
@@ -115,6 +116,9 @@ mod disabled {
             Self
         }
         pub fn from_env() -> Self {
+            Self
+        }
+        pub fn from_env_with_maintenance(_stats: std::sync::Arc<MaintenanceStats>) -> Self {
             Self
         }
         pub fn is_enabled(&self) -> bool {

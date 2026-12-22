@@ -171,6 +171,7 @@ async fn main() -> Result<()> {
         cache_root: cfg.cache_dir.clone(),
         ..Default::default()
     });
+    let maintenance_stats = facets.maintenance_stats_handle();
     let policy = facets
         .policy_store(
             Some(cfg.upstream_url.clone()),
@@ -195,7 +196,7 @@ async fn main() -> Result<()> {
         policy: AclStore::with_source(policy),
         facets,
         http: reqwest::Client::new(),
-        telemetry: Telemetry::from_env(),
+        telemetry: Telemetry::from_env_with_maintenance(maintenance_stats),
         internal_api_secret: None,
     })
     .await

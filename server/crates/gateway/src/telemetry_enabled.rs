@@ -37,6 +37,7 @@ use axum::http::{Method, Request, Response, StatusCode};
 use axum::middleware::Next;
 use gitacl_core::observe::{self, CacheUse, KeyCache, Observer, Probe};
 use gitacl_core::{parse_git_path, TenantContext};
+use gitfacet_engine::maintenance::MaintenanceStats;
 use opentelemetry::metrics::{Counter, Histogram, Meter, MeterProvider as _, UpDownCounter};
 use opentelemetry::trace::{
     Span as _, SpanKind, Status, TraceContextExt as _, Tracer as _, TracerProvider as _,
@@ -422,11 +423,22 @@ impl Telemetry {
     /// Any invalid value disables telemetry with one log line naming the variable (never its
     /// value). Must be called inside the Tokio runtime.
     pub fn from_env() -> Self {
-        Self::from_lookup(|name| std::env::var(name).ok())
+        Self::from_lookup_with_maintenance(|name| std::env::var(name).ok(), None)
+    }
+
+    pub fn from_env_with_maintenance(stats: Arc<MaintenanceStats>) -> Self {
+        Self::from_lookup_with_maintenance(|name| std::env::var(name).ok(), Some(stats))
     }
 
     /// [`Self::from_env`] with the variables read through `get`.
     pub(crate) fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        Self::from_lookup_with_maintenance(get, None)
+    }
+
+    fn from_lookup_with_maintenance(
+        get: impl Fn(&str) -> Option<String>,
+        maintenance: Option<Arc<MaintenanceStats>>,
+    ) -> Self {
         let settings = match Settings::read(&get) {
             Ok(Some(s)) => s,
             Ok(None) => return Telemetry::disabled(),
@@ -435,7 +447,7 @@ impl Telemetry {
                 return Telemetry::disabled();
             }
         };
-        match build(&settings) {
+        match build(&settings, maintenance) {
             Ok(t) => {
                 tracing::info!(
                     target: "gitacl_gateway::telemetry",
@@ -534,7 +546,7 @@ impl Telemetry {
             .with_reader(opentelemetry_sdk::metrics::PeriodicReader::builder(metrics).build())
             .with_resource(resource())
             .build();
-        Telemetry(Some(Arc::new(Enabled::new(tracers, meters))))
+        Telemetry(Some(Arc::new(Enabled::new(tracers, meters, None))))
     }
 
     #[cfg(test)]
@@ -548,10 +560,17 @@ impl Telemetry {
 }
 
 impl Enabled {
-    fn new(tracers: SdkTracerProvider, meters: SdkMeterProvider) -> Self {
+    fn new(
+        tracers: SdkTracerProvider,
+        meters: SdkMeterProvider,
+        maintenance: Option<Arc<MaintenanceStats>>,
+    ) -> Self {
         let tracer = tracers.tracer("gitacl_gateway");
         let m = Instruments::new(&meters.meter("gitacl_gateway"));
         register_memory_gauge(&meters.meter("gitacl_gateway"));
+        if let Some(stats) = maintenance {
+            register_maintenance_gauges(&meters.meter("gitacl_gateway"), stats);
+        }
         Enabled {
             tracer,
             tracers,
@@ -559,6 +578,39 @@ impl Enabled {
             m,
         }
     }
+}
+
+fn register_maintenance_gauges(meter: &Meter, stats: Arc<MaintenanceStats>) {
+    let register =
+        |name: &'static str, stats: Arc<MaintenanceStats>, load: fn(&MaintenanceStats) -> u64| {
+            let _ = meter
+                .u64_observable_counter(name)
+                .with_callback(move |g| g.observe(load(&stats), &[]))
+                .build();
+        };
+    register(
+        "gitfacet.facet.maintenance.runs_total",
+        stats.clone(),
+        |s| s.runs_total.load(Ordering::Relaxed),
+    );
+    register(
+        "gitfacet.facet.maintenance.deferred_readers_total",
+        stats.clone(),
+        |s| s.deferred_readers_total.load(Ordering::Relaxed),
+    );
+    register(
+        "gitfacet.facet.maintenance.deferred_writer_total",
+        stats.clone(),
+        |s| s.deferred_writer_total.load(Ordering::Relaxed),
+    );
+    register(
+        "gitfacet.facet.maintenance.failed_total",
+        stats.clone(),
+        |s| s.failed_total.load(Ordering::Relaxed),
+    );
+    register("gitfacet.facet.maintenance.skipped_total", stats, |s| {
+        s.skipped_total.load(Ordering::Relaxed)
+    });
 }
 
 fn resource() -> Resource {
@@ -787,10 +839,10 @@ mod log_capture {
 pub(crate) fn build_otlp(endpoint: &str, ratio: f64) -> Result<Telemetry, String> {
     let mut s = Settings::new(endpoint);
     s.ratio = ratio;
-    build(&s)
+    build(&s, None)
 }
 
-fn build(s: &Settings) -> Result<Telemetry, String> {
+fn build(s: &Settings, maintenance: Option<Arc<MaintenanceStats>>) -> Result<Telemetry, String> {
     use opentelemetry_otlp::{Compression, Protocol, WithExportConfig as _, WithHttpConfig as _};
 
     check_endpoint(&s.endpoint)?;
@@ -864,7 +916,11 @@ fn build(s: &Settings) -> Result<Telemetry, String> {
         .with_reader(reader)
         .with_resource(resource())
         .build();
-    Ok(Telemetry(Some(Arc::new(Enabled::new(tracers, meters)))))
+    Ok(Telemetry(Some(Arc::new(Enabled::new(
+        tracers,
+        meters,
+        maintenance,
+    )))))
 }
 
 /// Telemetry signal, for export problem reports.

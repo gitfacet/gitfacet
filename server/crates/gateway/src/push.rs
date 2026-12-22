@@ -1429,18 +1429,26 @@ where
                         }
                         let policy_ms = publication.elapsed().as_millis() - author_ms;
                         let count = fanout_targets.len();
-                        let published = count == 0
-                            || app
-                                .gw
+                        let fanout_outcome = if count == 0 {
+                            None
+                        } else {
+                            app.gw
                                 .facets
                                 .publish_push_and_fanout(FanoutRequest {
                                     upstream_head: remote_head,
                                     targets: fanout_targets,
                                 })
                                 .await
-                                .is_ok_and(|outcome| {
-                                    outcome.failed.is_empty() && outcome.updated == count
-                                });
+                                .ok()
+                        };
+                        let updated = fanout_outcome.as_ref().map_or(0, |outcome| outcome.updated);
+                        let failed = fanout_outcome
+                            .as_ref()
+                            .map_or(0, |outcome| outcome.failed.len());
+                        let published = count == 0
+                            || fanout_outcome.as_ref().is_some_and(|outcome| {
+                                outcome.failed.is_empty() && outcome.updated == count
+                            });
                         let fanout_ms = publication.elapsed().as_millis() - author_ms - policy_ms;
                         // All prefix borrowers have finished. A newer push may have
                         // reactivated an obsolete namespace while the lock was released.
@@ -1459,6 +1467,8 @@ where
                             policy_ms,
                             fanout_ms,
                             targets = count,
+                            updated,
+                            failed,
                             published,
                             total_ms = publication.elapsed().as_millis(),
                             "push publication"

@@ -4,6 +4,9 @@ use gitacl_core::{log_id, EngineHealth, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::process::Command as TokioCommand;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MaintenanceReport {
@@ -12,6 +15,115 @@ pub struct MaintenanceReport {
     pub repack_ok: bool,
     pub prune_skipped_readers: bool,
     pub deferred_due_to_readers: bool,
+    pub command_timed_out: bool,
+}
+
+/// Cumulative native maintenance counters. The snapshot is cheap to obtain and suitable for
+/// request-independent telemetry callbacks.
+#[derive(Debug, Default)]
+pub struct MaintenanceStats {
+    pub runs_total: AtomicU64,
+    pub deferred_readers_total: AtomicU64,
+    pub deferred_writer_total: AtomicU64,
+    pub failed_total: AtomicU64,
+    pub skipped_total: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MaintenanceStatsSnapshot {
+    pub runs_total: u64,
+    pub deferred_readers_total: u64,
+    pub deferred_writer_total: u64,
+    pub failed_total: u64,
+    pub skipped_total: u64,
+}
+
+impl MaintenanceStats {
+    pub fn snapshot(&self) -> MaintenanceStatsSnapshot {
+        MaintenanceStatsSnapshot {
+            runs_total: self.runs_total.load(Ordering::Relaxed),
+            deferred_readers_total: self.deferred_readers_total.load(Ordering::Relaxed),
+            deferred_writer_total: self.deferred_writer_total.load(Ordering::Relaxed),
+            failed_total: self.failed_total.load(Ordering::Relaxed),
+            skipped_total: self.skipped_total.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RepositoryMeasurement {
+    pub packs: usize,
+    pub loose: usize,
+    pub bytes: u64,
+}
+
+pub fn cheap_measure_repository(path: &Path) -> RepositoryMeasurement {
+    let packs = std::fs::read_dir(path.join("objects/pack"))
+        .ok()
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "pack"))
+                .count()
+        })
+        .unwrap_or(0);
+    let object_dir = path.join("objects");
+    let mut samples = 0usize;
+    let mut files = 0usize;
+    if let Ok(_) = std::fs::read_dir(&object_dir) {
+        for name in ["17", "34", "51", "68"] {
+            let entry = object_dir.join(name);
+            if !entry.is_dir() {
+                samples += 1;
+                continue;
+            }
+            samples += 1;
+            files += std::fs::read_dir(entry)
+                .ok()
+                .map(|children| children.flatten().count())
+                .unwrap_or(0);
+        }
+    }
+    let loose = if samples == 0 {
+        0
+    } else {
+        files.saturating_mul(256) / samples
+    };
+    RepositoryMeasurement {
+        packs,
+        loose,
+        bytes: 0,
+    }
+}
+
+pub fn measure_repository(path: &Path) -> RepositoryMeasurement {
+    let packs = std::fs::read_dir(path.join("objects/pack"))
+        .ok()
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "pack"))
+                .count()
+        })
+        .unwrap_or(0);
+    let loose = crate::git_command()
+        .arg("--git-dir")
+        .arg(path)
+        .args(["count-objects", "-v"])
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("count: "))
+                .and_then(|value| value.trim().parse().ok())
+        })
+        .unwrap_or(0);
+    RepositoryMeasurement {
+        packs,
+        loose,
+        bytes: size(path),
+    }
 }
 fn run(path: &Path, args: &[&str]) -> bool {
     crate::git_command()
@@ -40,39 +152,100 @@ pub fn maintain_report(path: &Path, active_readers: usize) -> MaintenanceReport 
     if !graph {
         tracing::warn!(repo_id = %log_id(&path.to_string_lossy()), fallback=true, "commit graph maintenance fell back");
     }
-    let midx = run(path, ["multi-pack-index", "write", "--bitmap"].as_ref());
-    if !midx {
-        tracing::warn!(repo_id = %log_id(&path.to_string_lossy()), fallback=true, "multi-pack-index maintenance fell back");
-    }
     let skipped = active_readers > 0;
     let repack = if skipped {
         tracing::warn!(repo_id = %log_id(&path.to_string_lossy()), active_readers, "repack deferred while readers hold pack descriptors");
         false
     } else {
-        run(path, ["repack", "-Adl"].as_ref())
-    };
-    let _ = if skipped {
-        true
-    } else {
-        run(path, ["prune", "--expire=1.hour.ago"].as_ref())
+        run(
+            path,
+            ["repack", "--geometric=2", "-d", "-l", "--write-midx"].as_ref(),
+        )
     };
     MaintenanceReport {
         commit_graph_ok: graph,
-        multi_pack_index_ok: midx,
+        multi_pack_index_ok: true,
         repack_ok: repack,
         prune_skipped_readers: skipped,
         deferred_due_to_readers: skipped,
+        command_timed_out: false,
     }
 }
 pub async fn maintain_facet_repository(
     repo: &FacetRepository,
 ) -> Result<MaintenanceReport, EngineError> {
-    let _writer = repo.writer_lock.write().await;
-    let main = repo.path().with_file_name("main.git");
-    if main.is_dir() {
-        crate::sync::write_commit_graph(&main, std::time::Duration::from_secs(30)).await;
+    if repo.active_readers() != 0 {
+        return Ok(MaintenanceReport {
+            deferred_due_to_readers: true,
+            prune_skipped_readers: true,
+            ..Default::default()
+        });
     }
-    Ok(maintain_report(repo.path(), repo.active_readers()))
+    let graph_ok = write_facet_commit_graph(repo.path(), Duration::from_secs(120)).await;
+    let Some(_writer) = repo.writer_lock.clone().try_write_owned().ok() else {
+        return Ok(MaintenanceReport {
+            commit_graph_ok: graph_ok,
+            ..Default::default()
+        });
+    };
+    if repo.active_readers() != 0 {
+        return Ok(MaintenanceReport {
+            commit_graph_ok: graph_ok,
+            deferred_due_to_readers: true,
+            prune_skipped_readers: true,
+            ..Default::default()
+        });
+    }
+    maintain_facet_repository_locked(repo, Duration::from_secs(120)).await
+}
+
+fn hardened_git() -> TokioCommand {
+    let mut command = TokioCommand::new("git");
+    command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    command
+}
+
+pub(crate) async fn write_facet_commit_graph(path: &Path, timeout: Duration) -> bool {
+    let mut graph = hardened_git();
+    graph.arg("--git-dir").arg(path).args([
+        "commit-graph",
+        "write",
+        "--reachable",
+        "--split",
+        "--changed-paths",
+    ]);
+    crate::sync::run_bounded(graph, timeout).await.is_ok()
+}
+
+pub(crate) async fn maintain_facet_repository_locked(
+    repo: &FacetRepository,
+    timeout: Duration,
+) -> Result<MaintenanceReport, EngineError> {
+    if repo.active_readers() != 0 {
+        return Ok(MaintenanceReport {
+            deferred_due_to_readers: true,
+            prune_skipped_readers: true,
+            ..Default::default()
+        });
+    }
+    let path = repo.path();
+    let mut repack = hardened_git();
+    repack
+        .arg("--git-dir")
+        .arg(path)
+        .args(["repack", "--geometric=2", "-d", "-l", "--write-midx"]);
+    let repack_started = std::time::Instant::now();
+    let repack_ok = crate::sync::run_bounded(repack, timeout).await.is_ok();
+    Ok(MaintenanceReport {
+        commit_graph_ok: true,
+        multi_pack_index_ok: true,
+        repack_ok,
+        command_timed_out: !repack_ok && repack_started.elapsed() >= timeout,
+        ..Default::default()
+    })
 }
 pub fn purge_orphaned_facets(
     repo: &FacetRepository,
@@ -165,7 +338,7 @@ fn prune_empty_dirs(path: &Path) {
     }
     let _ = std::fs::remove_dir(path);
 }
-fn available(path: &Path) -> u64 {
+pub(crate) fn available(path: &Path) -> u64 {
     Command::new("df")
         .args(["-Pk", path.to_string_lossy().as_ref()])
         .output()

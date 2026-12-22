@@ -19,11 +19,15 @@ pub mod sync;
 pub mod tree;
 pub mod types;
 
+use gitacl_core::log_id;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::Duration;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 
 pub use error::EngineError;
 pub use gitacl_core::{
@@ -66,6 +70,12 @@ pub struct EngineConfig {
     pub disk_reserve_ratio: f64,
     pub fanout_concurrency: usize,
     pub proactive_max_k: Option<usize>,
+    pub maintenance_pack_threshold: usize,
+    pub maintenance_loose_threshold: usize,
+    pub maintenance_reader_wait: Duration,
+    pub maintenance_command_timeout: Duration,
+    pub maintenance_retry_delay: Duration,
+    pub maintenance_debounce: Duration,
 }
 
 impl Default for EngineConfig {
@@ -83,6 +93,12 @@ impl Default for EngineConfig {
             disk_reserve_ratio: 0.40,
             fanout_concurrency: 8,
             proactive_max_k: None,
+            maintenance_pack_threshold: 50,
+            maintenance_loose_threshold: 6700,
+            maintenance_reader_wait: Duration::from_secs(30),
+            maintenance_command_timeout: Duration::from_secs(120),
+            maintenance_retry_delay: Duration::from_millis(100),
+            maintenance_debounce: Duration::from_millis(100),
         }
     }
 }
@@ -101,6 +117,16 @@ pub struct FacetEngine {
     registered_periods: Arc<AsyncMutex<HashMap<(FacetKey, String), FacetPeriods>>>,
     repository_gates: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     tenant_gates: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+    maintenance_jobs: Arc<Mutex<HashMap<String, Arc<MaintenanceJob>>>>,
+    maintenance_permit: Arc<Semaphore>,
+    maintenance_stats: Arc<maintenance::MaintenanceStats>,
+}
+
+#[derive(Debug)]
+struct MaintenanceJob {
+    pending: AtomicBool,
+    cancelled: AtomicBool,
+    notify: Notify,
 }
 
 pub(crate) type RepositoryPair = (Arc<layout::MainRepository>, Arc<layout::FacetRepository>);
@@ -120,11 +146,289 @@ impl FacetEngine {
             registered_periods: Arc::new(AsyncMutex::new(HashMap::new())),
             repository_gates: Arc::new(Mutex::new(HashMap::new())),
             tenant_gates: Arc::new(Mutex::new(HashMap::new())),
+            maintenance_jobs: Arc::new(Mutex::new(HashMap::new())),
+            maintenance_permit: Arc::new(Semaphore::new(1)),
+            maintenance_stats: Arc::new(maintenance::MaintenanceStats::default()),
         }
     }
 
     pub fn config(&self) -> &EngineConfig {
         &self.config
+    }
+
+    pub fn maintenance_stats(&self) -> maintenance::MaintenanceStatsSnapshot {
+        self.maintenance_stats.snapshot()
+    }
+
+    pub fn maintenance_stats_handle(&self) -> Arc<maintenance::MaintenanceStats> {
+        self.maintenance_stats.clone()
+    }
+
+    fn schedule_maintenance(&self, key: String, facets: Arc<layout::FacetRepository>) {
+        let job = {
+            let mut jobs = self
+                .maintenance_jobs
+                .lock()
+                .expect("maintenance map poisoned");
+            if let Some(job) = jobs
+                .get(&key)
+                .filter(|job| !job.cancelled.load(Ordering::Acquire))
+            {
+                job.pending.store(true, Ordering::Release);
+                job.notify.notify_one();
+                return;
+            }
+            jobs.remove(&key);
+            let job = Arc::new(MaintenanceJob {
+                pending: AtomicBool::new(false),
+                cancelled: AtomicBool::new(false),
+                notify: Notify::new(),
+            });
+            jobs.insert(key.clone(), job.clone());
+            job
+        };
+        let engine = self.clone();
+        let jobs = self.maintenance_jobs.clone();
+        tokio::spawn(async move {
+            struct JobGuard {
+                jobs: Arc<Mutex<HashMap<String, Arc<MaintenanceJob>>>>,
+                key: String,
+                job: Arc<MaintenanceJob>,
+            }
+            impl Drop for JobGuard {
+                fn drop(&mut self) {
+                    let mut jobs = self.jobs.lock().expect("maintenance map poisoned");
+                    if jobs
+                        .get(&self.key)
+                        .is_some_and(|job| Arc::ptr_eq(job, &self.job))
+                    {
+                        jobs.remove(&self.key);
+                    }
+                }
+            }
+            let _guard = JobGuard {
+                jobs,
+                key: key.clone(),
+                job: job.clone(),
+            };
+            loop {
+                if job.cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                let _ = engine.run_maintenance_job(&key, &facets, &job).await;
+                let continue_running = {
+                    let mut jobs = engine
+                        .maintenance_jobs
+                        .lock()
+                        .expect("maintenance map poisoned");
+                    if jobs
+                        .get(&key)
+                        .is_none_or(|current| !Arc::ptr_eq(current, &job))
+                    {
+                        false
+                    } else if job.pending.swap(false, Ordering::AcqRel) {
+                        true
+                    } else {
+                        jobs.remove(&key);
+                        false
+                    }
+                };
+                if !continue_running {
+                    return;
+                }
+            }
+        });
+    }
+
+    fn cancel_maintenance(&self, key: &str) {
+        if let Some(job) = self
+            .maintenance_jobs
+            .lock()
+            .expect("maintenance map poisoned")
+            .get(key)
+        {
+            job.cancelled.store(true, Ordering::Release);
+            job.notify.notify_waiters();
+        }
+    }
+
+    async fn run_maintenance_job(
+        &self,
+        key: &str,
+        facets: &Arc<layout::FacetRepository>,
+        job: &Arc<MaintenanceJob>,
+    ) -> Result<(), EngineError> {
+        use std::time::Instant;
+        tokio::time::sleep(self.config.maintenance_debounce).await;
+        if job.cancelled.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let path = facets.path().to_path_buf();
+        let cheap = tokio::task::spawn_blocking({
+            let path = path.clone();
+            move || maintenance::cheap_measure_repository(&path)
+        })
+        .await
+        .map_err(|_| EngineError::Internal)?;
+        if cheap.packs < self.config.maintenance_pack_threshold
+            && cheap.loose < self.config.maintenance_loose_threshold
+        {
+            return Ok(());
+        }
+        let before = tokio::task::spawn_blocking({
+            let path = path.clone();
+            move || maintenance::measure_repository(&path)
+        })
+        .await
+        .map_err(|_| EngineError::Internal)?;
+        if before.packs < self.config.maintenance_pack_threshold
+            && before.loose < self.config.maintenance_loose_threshold
+        {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let mut deadline = tokio::time::Instant::now() + self.config.maintenance_reader_wait;
+        let mut reader_deferred = false;
+        let mut prechecks_done = false;
+        let mut facet_graph_ok = true;
+        loop {
+            if job.cancelled.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            while facets.active_readers() != 0 {
+                if job.cancelled.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if !reader_deferred {
+                    reader_deferred = true;
+                    self.maintenance_stats
+                        .deferred_readers_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    let stats = self.maintenance_stats.snapshot();
+                    tracing::warn!(repo_id = %log_id(key), reason = "readers", active_readers = facets.active_readers(), packs_before = before.packs, packs_after = before.packs, loose_before = before.loose, loose_after = before.loose, duration_ms = started.elapsed().as_millis() as u64, exclusive_ms = 0u64, runs_total = stats.runs_total, deferred_readers_total = stats.deferred_readers_total, deferred_writer_total = stats.deferred_writer_total, failed_total = stats.failed_total, skipped_total = stats.skipped_total, "facet maintenance deferred");
+                }
+                let notified = facets.reader_notify.notified();
+                if facets.active_readers() == 0 {
+                    break;
+                }
+                let cancel = job.notify.notified();
+                tokio::select! {
+                    _ = notified => {},
+                    _ = cancel => {},
+                    _ = tokio::time::sleep_until(deadline) => {
+                        let stats = self.maintenance_stats.snapshot();
+                        tracing::warn!(repo_id = %log_id(key), reason = "reader_wait_expired", active_readers = facets.active_readers(), packs_before = before.packs, packs_after = before.packs, loose_before = before.loose, loose_after = before.loose, duration_ms = started.elapsed().as_millis() as u64, exclusive_ms = 0u64, runs_total = stats.runs_total, deferred_readers_total = stats.deferred_readers_total, deferred_writer_total = stats.deferred_writer_total, failed_total = stats.failed_total, skipped_total = stats.skipped_total, "facet maintenance deferred");
+                        tokio::time::sleep(self.config.maintenance_retry_delay).await;
+                        deadline = tokio::time::Instant::now() + self.config.maintenance_reader_wait;
+                        reader_deferred = false;
+                    }
+                }
+            }
+            if facets.active_readers() != 0 {
+                continue;
+            }
+            if !prechecks_done {
+                let available = tokio::task::spawn_blocking({
+                    let path = facets.path().to_path_buf();
+                    move || maintenance::available(&path)
+                })
+                .await
+                .map_err(|_| EngineError::Internal)?;
+                if available < before.bytes {
+                    self.maintenance_stats
+                        .skipped_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    let stats = self.maintenance_stats.snapshot();
+                    tracing::warn!(repo_id = %log_id(key), reason = "disk", active_readers = 0usize, packs_before = before.packs, packs_after = before.packs, loose_before = before.loose, loose_after = before.loose, duration_ms = started.elapsed().as_millis() as u64, exclusive_ms = 0u64, runs_total = stats.runs_total, deferred_readers_total = stats.deferred_readers_total, deferred_writer_total = stats.deferred_writer_total, failed_total = stats.failed_total, skipped_total = stats.skipped_total, "facet maintenance skipped");
+                    return Ok(());
+                }
+                let main = facets.path().with_file_name("main.git");
+                if main.is_dir() {
+                    crate::sync::write_commit_graph(&main, self.config.maintenance_command_timeout)
+                        .await;
+                }
+                facet_graph_ok = maintenance::write_facet_commit_graph(
+                    facets.path(),
+                    self.config.maintenance_command_timeout,
+                )
+                .await;
+                prechecks_done = true;
+            }
+            let permit = match tokio::time::timeout_at(
+                deadline,
+                self.maintenance_permit.clone().acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => permit,
+                _ => {
+                    let stats = self.maintenance_stats.snapshot();
+                    tracing::warn!(repo_id = %log_id(key), reason = "permit", active_readers = facets.active_readers(), packs_before = before.packs, packs_after = before.packs, loose_before = before.loose, loose_after = before.loose, duration_ms = started.elapsed().as_millis() as u64, exclusive_ms = 0u64, runs_total = stats.runs_total, deferred_readers_total = stats.deferred_readers_total, deferred_writer_total = stats.deferred_writer_total, failed_total = stats.failed_total, skipped_total = stats.skipped_total, "facet maintenance deferred");
+                    tokio::time::sleep(self.config.maintenance_retry_delay).await;
+                    deadline = tokio::time::Instant::now() + self.config.maintenance_reader_wait;
+                    continue;
+                }
+            };
+            let Some(writer) = facets.writer_lock.clone().try_write_owned().ok() else {
+                drop(permit);
+                tokio::time::sleep(self.config.maintenance_retry_delay).await;
+                continue;
+            };
+            if facets.active_readers() != 0 {
+                drop(writer);
+                drop(permit);
+                continue;
+            }
+            let registered = self
+                .repositories
+                .lock()
+                .expect("repository map poisoned")
+                .get(key)
+                .cloned();
+            if registered
+                .as_ref()
+                .is_none_or(|(_, current)| !Arc::ptr_eq(current, facets))
+            {
+                drop(writer);
+                drop(permit);
+                return Ok(());
+            }
+            let exclusive_started = Instant::now();
+            let mut report = maintenance::maintain_facet_repository_locked(
+                facets,
+                self.config.maintenance_command_timeout,
+            )
+            .await?;
+            report.commit_graph_ok = facet_graph_ok;
+            let exclusive_ms = exclusive_started.elapsed().as_millis() as u64;
+            drop(writer);
+            drop(permit);
+            let after = tokio::task::spawn_blocking({
+                let path = facets.path().to_path_buf();
+                move || maintenance::measure_repository(&path)
+            })
+            .await
+            .map_err(|_| EngineError::Internal)?;
+            self.maintenance_stats
+                .runs_total
+                .fetch_add(1, Ordering::Relaxed);
+            let stats = self.maintenance_stats.snapshot();
+            if report.commit_graph_ok && report.multi_pack_index_ok && report.repack_ok {
+                tracing::info!(repo_id = %log_id(key), reason = "threshold", active_readers = facets.active_readers(), packs_before = before.packs, packs_after = after.packs, loose_before = before.loose, loose_after = after.loose, duration_ms = started.elapsed().as_millis() as u64, exclusive_ms, runs_total = stats.runs_total, deferred_readers_total = stats.deferred_readers_total, deferred_writer_total = stats.deferred_writer_total, failed_total = stats.failed_total, skipped_total = stats.skipped_total, "facet maintenance completed");
+            } else {
+                self.maintenance_stats
+                    .failed_total
+                    .fetch_add(1, Ordering::Relaxed);
+                let stats = self.maintenance_stats.snapshot();
+                let reason = if report.command_timed_out {
+                    "timeout"
+                } else {
+                    "command"
+                };
+                tracing::error!(repo_id = %log_id(key), reason, active_readers = facets.active_readers(), packs_before = before.packs, packs_after = after.packs, loose_before = before.loose, loose_after = after.loose, duration_ms = started.elapsed().as_millis() as u64, exclusive_ms, runs_total = stats.runs_total, deferred_readers_total = stats.deferred_readers_total, deferred_writer_total = stats.deferred_writer_total, failed_total = stats.failed_total, skipped_total = stats.skipped_total, "facet maintenance failed");
+            }
+            return Ok(());
+        }
     }
 
     fn repository_gate(&self, key: &str) -> Arc<AsyncMutex<()>> {
@@ -558,6 +862,7 @@ impl FacetEngine {
         repository: &str,
     ) -> Result<(), EngineError> {
         let key = format!("{tenant_id}\0{repository}");
+        self.cancel_maintenance(&key);
         let gate = self.repository_gate(&key);
         let _gate = gate.lock().await;
         let pair = self
@@ -862,6 +1167,9 @@ impl gitacl_core::FacetStore for FacetEngine {
             };
             let config = this.config.clone();
             let writer_lock = facets.writer_lock.clone();
+            let maintenance_facets = facets.clone();
+            let maintenance_key = request.key.repo.as_str().to_string();
+            let scheduler = this.clone();
             this.flights
                 .run(key, move || async move {
                     // Independent namespaces can project concurrently. Branches
@@ -869,12 +1177,16 @@ impl gitacl_core::FacetStore for FacetEngine {
                     let writer = writer_lock.read_owned().await;
                     let stripe = request.key.filter_hash.0[0] as usize;
                     let namespace = facets.namespace_locks[stripe].clone().lock_owned().await;
-                    tokio::task::spawn_blocking(move || {
+                    let outcome = tokio::task::spawn_blocking(move || {
                         let _guards = (writer, namespace);
                         project::project_facet(&config, &main, &facets, request)
                     })
                     .await
-                    .map_err(|_| EngineError::Internal)?
+                    .map_err(|_| EngineError::Internal)??;
+                    if outcome.changed {
+                        scheduler.schedule_maintenance(maintenance_key, maintenance_facets);
+                    }
+                    Ok(outcome)
                 })
                 .await
         }
@@ -922,17 +1234,23 @@ impl gitacl_core::FacetStore for FacetEngine {
             }
             let first = request.targets.first().ok_or(EngineError::Unavailable)?;
             let main = this.main_repository_only(&first.key.repo)?;
+            let maintenance_keys = request
+                .targets
+                .iter()
+                .map(|target| target.key.repo.as_str().to_string())
+                .collect::<HashSet<_>>();
             let registered = this.registered_periods.clone();
             let gate = this.gate.clone();
             let upstream_head = request.upstream_head;
-            fanout::fanout(
+            let fanout_engine = this.clone();
+            let outcome = fanout::fanout(
                 &index,
                 &config,
                 main.path(),
                 old_head,
                 request,
                 move |target| {
-                    let this = this.clone();
+                    let this = fanout_engine.clone();
                     let registered = registered.clone();
                     let gate = gate.clone();
                     async move {
@@ -1004,7 +1322,19 @@ impl gitacl_core::FacetStore for FacetEngine {
                     }
                 },
             )
-            .await
+            .await?;
+            for key in maintenance_keys {
+                if let Some((_, facets)) = this
+                    .repositories
+                    .lock()
+                    .expect("repository map poisoned")
+                    .get(&key)
+                    .cloned()
+                {
+                    this.schedule_maintenance(key, facets);
+                }
+            }
+            Ok(outcome)
         }
     }
     fn arm_revocation_fence(
