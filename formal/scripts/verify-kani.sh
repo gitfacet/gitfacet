@@ -53,7 +53,7 @@ run_one() {
   start=$(date +%s%N)
   set +e
   /usr/bin/time -v -o "$time_file" \
-    cargo kani --locked --manifest-path "$SERVER/Cargo.toml" -p "$package" \
+    cargo --locked kani --manifest-path "$SERVER/Cargo.toml" -p "$package" \
       --harness "$harness" --jobs 4 --output-format terse >"$log" 2>&1
   rc=$?
   set -e
