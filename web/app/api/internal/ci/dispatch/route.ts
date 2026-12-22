@@ -51,7 +51,26 @@ export async function POST(req: Request) {
       const result = await withTransaction(async (tx) => {
         await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`ci:${row.workspace_id}`]);
         const usage = await tx.query<{ used: number; reserved: number }>("SELECT COALESCE(SUM(ci_minutes_used),0)::int AS used, COALESCE(SUM(ci_minutes_reserved),0)::int AS reserved FROM ci_runs WHERE workspace_id=$1 AND created_at >= date_trunc('month', now())", [row.workspace_id]);
-        const auth = authorizeDispatch({ grant, model: { ...head.model, workspaceId: row.workspace_id, repoId: row.id, workspace: { id: row.workspace_id, ci_monthly_minutes_limit: Number(row.ci_monthly_minutes_limit) } }, job: { ...job, id: name }, workflowDir: wf.dir, workspaceId: row.workspace_id, repoId: row.id, ref: envelope.request.ref, upstreamHead: envelope.request.head_sha, triggerEvent: envelope.request.trigger_event, triggerIdentity: grant.trigger, unmergedCommits: envelope.request.unmerged_commits, unmergedCommitsTruncated: envelope.request.unmerged_commits_truncated, branchPushers: pusherRows, explicitApproval, runner, monthlyLimit: Number(row.ci_monthly_minutes_limit), usedThisMonth: Number(usage.rows[0]?.used ?? 0), inFlightReserved: Number(usage.rows[0]?.reserved ?? 0), pr_number: envelope.request.pr_number });
+        const auth = authorizeDispatch({
+          grant,
+          model: {
+            ...head.model, workspaceId: row.workspace_id, repoId: row.id,
+            workspace: { id: row.workspace_id, ci_monthly_minutes_limit: Number(row.ci_monthly_minutes_limit) },
+          },
+          job: { ...job, id: name }, workflowDir: wf.dir,
+          workspaceId: row.workspace_id, repoId: row.id, ref: envelope.request.ref,
+          // Run the exact pushed or approved commit, even if main has advanced.
+          // The workflow and grant come from current main and are rechecked at claim.
+          upstreamHead: envelope.request.head_sha,
+          triggerEvent: envelope.request.trigger_event, triggerIdentity: grant.trigger,
+          unmergedCommits: envelope.request.unmerged_commits,
+          unmergedCommitsTruncated: envelope.request.unmerged_commits_truncated,
+          branchPushers: pusherRows, explicitApproval, runner,
+          monthlyLimit: Number(row.ci_monthly_minutes_limit),
+          usedThisMonth: Number(usage.rows[0]?.used ?? 0),
+          inFlightReserved: Number(usage.rows[0]?.reserved ?? 0),
+          pr_number: envelope.request.pr_number,
+        });
         const run = auth.run;
         await insertCiRun(tx, run, caller.sub);
         return { auth, run };

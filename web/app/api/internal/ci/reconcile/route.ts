@@ -9,7 +9,7 @@ import { requireEnv } from "@/lib/server/env";
 import { reconcileRepositoryCiSecrets } from "@/lib/server/ci-reconcile";
 
 const reconcileSchema = z.strictObject({
-  sub: z.string().min(1),
+  sub: z.string().min(1).optional(),
   workspace: z.string().min(1),
   repoId: z.string().min(1),
   gracePeriodMs: z.number().finite().min(0).optional(),
@@ -30,13 +30,17 @@ export async function POST(req: Request) {
   let parsed;
   try { parsed = reconcileSchema.safeParse(JSON.parse(new TextDecoder().decode(raw))); } catch { return Response.json({ error: "invalid_request" }, { status: 400 }); }
   if (!parsed.success) return Response.json({ error: "invalid_request" }, { status: 400 });
-  const { workspace, repoId, gracePeriodMs, maxWork, maxDeletes } = parsed.data;
-  const caller = await verifiedCiCaller(parsed.data.sub, issuerUrl(), query);
+  const { sub, workspace, repoId, gracePeriodMs, maxWork, maxDeletes } = parsed.data;
+  const headers = { "Cache-Control": "no-store" };
   await purgeCiLogs(getPool());
+  if (sub === undefined) {
+    return Response.json({ swept: false, inspected: 0, recorded: 0, deleted: 0, cleared: 0 }, { headers });
+  }
+  const caller = await verifiedCiCaller(sub, issuerUrl(), query);
   const result = await reconcileRepositoryCiSecrets(workspace, repoId, caller, {
     ...(gracePeriodMs !== undefined ? { gracePeriodMs } : {}),
     ...(maxWork !== undefined ? { maxWork } : {}),
     ...(maxDeletes !== undefined ? { maxDeletes } : {}),
   });
-  return Response.json(result, { headers: { "Cache-Control": "no-store" } });
+  return Response.json({ ...result, swept: true }, { headers });
 }

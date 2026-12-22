@@ -141,8 +141,13 @@ on `main` are bound at launch. Fly rejects `FLY_*`, `CI`, and shell, loader and 
 control variables such as `BASH_ENV`, `PATH` or `GIT_CONFIG`. Both providers reserve
 `GITFACET_*` and `GITHUB_*`. An ephemeral machine claims with Fly OIDC. The runner masks
 literal secret lines in output before uploading at most 1 MiB. GitFacet expires logs after
-seven days. Schedule authenticated CI reconciliation for idle repositories to reclaim expired
-rows and clean orphan secrets. Expired logs are unreadable even between sweeps.
+seven days. Expired logs are unreadable even between sweeps.
+
+For idle repositories, schedule a signed `POST /api/internal/ci/reconcile` with
+`{ "workspace": "<slug>", "repoId": "<id>" }` to reclaim expired log rows. Without a
+subject, the response reports `swept: false` and zero counts. Provider secrets stay untouched.
+To clean up orphan secrets, include the `sub` of a repository admin who can see every policy
+file. The response reports `swept: true` when secret reconciliation runs.
 
 For both providers, `gfct secret set --value-stdin` removes one final LF or CRLF and preserves
 interior line breaks. To retain a final newline in a key file, append one extra newline when
