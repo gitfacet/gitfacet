@@ -116,7 +116,7 @@ one: GitHub would print it in the log of the run step, and offers its own identi
 - A pool is disabled, never deleted, so past runs keep their history. Disabling revokes its runners,
   deletes its tokens and secrets, and cancels waiting jobs.
 - Replacing the job identity key has no overlap: tokens already issued stop verifying once the
-  provider refreshes the key document (cached for 5 minutes). Replace it while no job needs it.
+  provider refreshes the key document, which GitFacet serves as `no-store`. Replace it while no job needs it.
 - Managed Fly stays off until its token, organization, image and the identity key are all set.
 
 ## Rejected alternatives

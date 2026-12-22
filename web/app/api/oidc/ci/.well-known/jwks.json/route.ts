@@ -4,6 +4,6 @@ export const dynamic = "force-dynamic";
 
 /** Public keys that verify the identity tokens of CI jobs. */
 export function GET() {
-  try { return Response.json({ keys: [jobOidcKey().jwk] }, { headers: { "Cache-Control": "public, max-age=300" } }); }
-  catch { return Response.json({ error: "not_configured" }, { status: 503, headers: { "Cache-Control": "no-store" } }); }
+  try { return Response.json({ keys: [jobOidcKey().jwk] }, { headers: { "Cache-Control": "private, no-store" } }); }
+  catch { return Response.json({ error: "not_configured" }, { status: 503, headers: { "Cache-Control": "private, no-store" } }); }
 }
