@@ -1,0 +1,71 @@
+import { mergeProtectionPolicySchema, type MergeProtectionPolicy } from "../pulls.ts";
+import { PullError } from "../pull-store.ts";
+import type { Queryable } from "./db.ts";
+
+export type StoredPullProtection = { repoId: string; policy: MergeProtectionPolicy };
+
+function parsePolicy(row: Record<string, unknown>): MergeProtectionPolicy {
+  const parsed = mergeProtectionPolicySchema.safeParse({
+    enabled: row.enabled,
+    protectedPaths: row.protected_paths,
+    requireThirdPartyApproval: row.require_third_party_approval,
+    requireGreenCi: row.require_green_ci,
+  });
+  if (!parsed.success) throw new PullError(500, "merge_protection_invalid");
+  return parsed.data;
+}
+
+export async function loadMergeProtection(db: Queryable, workspaceId: string, repoId: string): Promise<MergeProtectionPolicy | null> {
+  const { rows } = await db.query<Record<string, unknown>>(
+    `SELECT enabled, protected_paths, require_third_party_approval, require_green_ci
+       FROM pull_merge_protections WHERE workspace_id=$1 AND repo_id=$2`,
+    [workspaceId, repoId],
+  );
+  return rows[0] ? parsePolicy(rows[0]) : null;
+}
+
+export async function listMergeProtections(db: Queryable, workspaceId: string): Promise<StoredPullProtection[]> {
+  const { rows } = await db.query<Record<string, unknown>>(
+    `SELECT repo_id, enabled, protected_paths, require_third_party_approval, require_green_ci
+       FROM pull_merge_protections WHERE workspace_id=$1 ORDER BY repo_id`,
+    [workspaceId],
+  );
+  return rows.map((row) => ({ repoId: String(row.repo_id), policy: parsePolicy(row) }));
+}
+
+export async function ownsWorkspaceRepo(db: Queryable, orgId: string, repoId: string): Promise<boolean> {
+  const { rows } = await db.query(
+    `SELECT 1 FROM workspace_repos r JOIN workspaces w ON w.id=r.workspace_id
+      WHERE w.org_id=$1 AND r.id=$2`,
+    [orgId, repoId],
+  );
+  return rows.length > 0;
+}
+
+export async function saveMergeProtection(
+  db: Queryable,
+  workspaceId: string,
+  repoId: string,
+  policy: MergeProtectionPolicy,
+  updatedBy: string,
+): Promise<void> {
+  const parsed = mergeProtectionPolicySchema.safeParse(policy);
+  if (!parsed.success) throw new PullError(400, "invalid_request");
+  await db.query(
+    `INSERT INTO pull_merge_protections
+       (workspace_id, repo_id, enabled, protected_paths, require_third_party_approval, require_green_ci, updated_at, updated_by)
+     VALUES ($1,$2,$3,$4,$5,$6,now(),$7)
+     ON CONFLICT (workspace_id, repo_id) DO UPDATE SET
+       enabled=EXCLUDED.enabled,
+       protected_paths=EXCLUDED.protected_paths,
+       require_third_party_approval=EXCLUDED.require_third_party_approval,
+       require_green_ci=EXCLUDED.require_green_ci,
+       updated_at=now(),
+       updated_by=EXCLUDED.updated_by`,
+    [workspaceId, repoId, parsed.data.enabled, parsed.data.protectedPaths, parsed.data.requireThirdPartyApproval, parsed.data.requireGreenCi, updatedBy],
+  );
+}
+
+export async function deleteMergeProtection(db: Queryable, workspaceId: string, repoId: string): Promise<void> {
+  await db.query("DELETE FROM pull_merge_protections WHERE workspace_id=$1 AND repo_id=$2", [workspaceId, repoId]);
+}
