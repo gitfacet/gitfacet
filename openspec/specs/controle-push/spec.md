@@ -295,6 +295,32 @@ Two paths of the same push that differ only by case or Unicode form MUST be refu
 - **WHEN** bob pushes a `.gitmodules` and a submodule entry `dev/sm`
 - **THEN** the push is refused with the code `format` for each of the two paths, and nothing is written
 
+### Requirement: GitHub workflow paths are repository-governed
+The gateway MUST treat `.github/workflows` and every descendant, after case-folding and Unicode
+normalization, as repository-governed paths. Creating, modifying, deleting, or renaming one of
+these paths MUST require `current_acl.is_admin(user)`. A folder-level administrator is insufficient.
+Unauthorized callers MUST receive only `Code::Unauthorized`, with the same refusal whether the
+path exists, is hidden, shadowed by a file, or is new. Repository super-admins remain subject to
+all normal checks, including path collisions, file size, symlink and submodule rejection,
+different-readers, and format validation. `.github` files outside the workflow subtree retain
+their ordinary ACL behavior.
+
+Blocking `.github/workflows/**` prevents direct workflow injection by non-super-admins. It does
+**not** close the residual upstream-CI execution risk (tracked in the external scenario register as
+RIS-35) if a non-admin writer can modify a script, configuration, or manifest that an existing
+workflow executes. That risk is mitigated separately with opt-in path-based merge protections and
+isolated runners under ADR-026.
+
+#### Scenario: non-admin workflow changes refused
+- **WHEN** a caller with `write` on `.github/` creates, modifies, deletes, or renames a workflow
+  path
+- **THEN** every workflow-side path is refused with `Code::Unauthorized`
+
+#### Scenario: repository admin workflow change keeps normal checks
+- **WHEN** a repository super-admin changes `.github/workflows/ci.yml`
+- **THEN** authorization succeeds, but ordinary collision, size, format, symlink, submodule, and
+  reader checks still apply
+
 ### Requirement: Validation of modified permission files
 Any permission file created or modified MUST respect the `format-permissions` capability in the state produced by its commit; otherwise refusal with the code `format`. `.org/users.yaml` MUST NOT be deleted.
 

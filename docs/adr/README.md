@@ -35,6 +35,7 @@ This index was audited against the repository at **December 13, 2026**. The cano
 | [ADR-024](ADR-024-main-governed-branches.md) | Main-governed multi-branch support | Proposed | December 20, 2026 |
 | [ADR-025](ADR-025-filtered-pull-requests.md) | Native pull requests with whole-request visibility | Proposed | December 21, 2026 |
 | [ADR-026](ADR-026-ci-secrets-and-isolated-runners.md) | Write-only CI secrets in `.permissions` and isolated GitHub runners | Proposed | December 21, 2026 |
+| [ADR-029](ADR-029-intra-facet-symlinks.md) | Opt-in strictly intra-facet symbolic links | Proposed; current gateway remains fail-closed | December 21, 2026 |
 
 ADR-022 is reserved by [the external repository proposal](https://github.com/gitfacet/gitfacet/pull/274).
 
