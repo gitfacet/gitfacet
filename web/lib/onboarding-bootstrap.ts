@@ -1,9 +1,9 @@
 import { isMap, isScalar, isSeq, parseDocument, stringify, type YAMLMap } from "yaml";
 import { applyChange, FALLBACK_NAME, IDENTITIES_PATH, IDENTITIES_VERSION, IdentityError, MAX_NAME, NAME_RE, personIdFromEmail, SERVICE_PREFIX, USERS_PATH, type Identity } from "./identities.ts";
 import { grantRootAdmin } from "./identities-save.ts";
-import { checkOrigin } from "./org.ts";
 import { blockedReason, classifyPushFailure, EditError, PUSH_FAILURE_TEXT, renderPermissions as editPermissions, type DesiredGrant, type PushFailure } from "./permissions-edit.ts";
 import { lineDiff, ownLinesDiff, type FileDiff } from "./line-diff.ts";
+import { checkOrigin } from "./org.ts";
 
 const REPO_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 const ACL_PRINCIPAL_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;

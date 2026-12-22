@@ -13,6 +13,9 @@ fn id(oid: Oid) -> gix::ObjectId {
     gix::ObjectId::from_bytes_or_panic(oid.as_bytes())
 }
 fn oid(id: gix::ObjectId) -> Result<Oid, EngineError> {
+    if id.kind() != gix::hash::Kind::Sha1 {
+        return Err(EngineError::CorruptMetadata);
+    }
     let mut b = [0; 20];
     b.copy_from_slice(id.as_bytes());
     Ok(Oid(b))
@@ -124,10 +127,11 @@ fn splice_inner(
     names.extend(new_by_name.keys().cloned());
     let mut result = Vec::new();
     for name in names {
+        let filename = std::str::from_utf8(&name).map_err(|_| EngineError::CorruptMetadata)?;
         let child_path = if path.is_empty() {
-            String::from_utf8_lossy(&name).into_owned()
+            filename.to_owned()
         } else {
-            format!("{path}/{}", String::from_utf8_lossy(&name))
+            format!("{path}/{filename}")
         };
         let old = match old_by_name.get(&name) {
             Some(entry) => Some((entry, oid(entry.oid)?)),
@@ -337,4 +341,53 @@ pub fn replay_onto_head(
         projected_facet_tip: staged.projected_facet_tip,
         view_differs: staged.projected_facet_tip != Some(expected),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_accepts_only_sha1_ids() {
+        // The default gix build rejects SHA-256 at decode time. With gix/sha256
+        // enabled the same input reaches the replay conversion itself.
+        let decode = |bytes: &[u8]| {
+            gix::ObjectId::try_from(bytes)
+                .map_err(|_| EngineError::CorruptMetadata)
+                .and_then(oid)
+        };
+        assert_eq!(decode(&[1; 20]), Ok(Oid([1; 20])));
+        assert_eq!(decode(&[1; 32]), Err(EngineError::CorruptMetadata));
+    }
+
+    #[test]
+    fn replay_rejects_non_utf8_names_on_either_side_before_matching_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init_bare(dir.path()).unwrap();
+        let empty = empty_tree(&repo).unwrap();
+        let invalid = write_tree(
+            &repo,
+            vec![gix::objs::tree::Entry {
+                mode: gix::objs::tree::EntryMode::try_from(0o100644).unwrap(),
+                filename: vec![0xff].into(),
+                oid: repo.write_blob(b"content").unwrap().detach(),
+            }],
+        )
+        .unwrap();
+        let rule = acl::NativePeriodRule {
+            start_main: None,
+            include_dirs: vec![],
+            include_files: vec![],
+            exclude_paths: vec![],
+            history_no_splice: false,
+        };
+        for (old, new) in [(empty, invalid), (invalid, empty)] {
+            for prefix in ["", "nested"] {
+                assert_eq!(
+                    splice(&repo, old, new, &rule, prefix),
+                    Err(EngineError::CorruptMetadata)
+                );
+            }
+        }
+    }
 }

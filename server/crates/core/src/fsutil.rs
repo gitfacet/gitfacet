@@ -68,6 +68,15 @@ pub fn valid_head_name(name: &str) -> bool {
             .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
+/// Branch names accepted by receive-pack. Facet projection accepts the broader `valid_head_name`.
+pub const MAX_BRANCH_NAME_BYTES: usize = 255;
+pub fn valid_push_branch_name(name: &str) -> bool {
+    valid_head_name(name)
+        && name.len() <= MAX_BRANCH_NAME_BYTES
+        && !name.starts_with('-')
+        && !matches!(name, "@" | "HEAD")
+}
+
 /// Branch name with no character that could break out of a URL or GraphQL query.
 pub fn valid_branch(b: &str) -> bool {
     !b.is_empty()

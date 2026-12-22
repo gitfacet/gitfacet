@@ -241,24 +241,18 @@ impl RightsHistory {
                 (f, Cell { start, readable })
             })
             .collect();
-        let cell_of = |path: &str| -> &Cell {
-            if let Some(c) = file_cells.get(path) {
-                return c;
-            }
-            let mut d = parent_dir(path);
-            loop {
-                if let Some(c) = dir_cells.get(d) {
-                    return c;
-                }
-                d = parent_dir(d);
-            }
+        let cell_of = |path: &str| {
+            file_cells
+                .get(path)
+                .or_else(|| directory_cell(&dir_cells, path))
+                .ok_or(PeriodError::InvalidHead)
         };
 
         // Retained moves, walked from newest to oldest (chaining rule).
         let mut retained: Vec<(Key, String)> = Vec::new();
         for (key, m) in self.move_keys().into_iter().rev() {
             let (j, rank) = key;
-            let target_visible = match cell_of(&m.to).start {
+            let target_visible = match cell_of(&m.to)?.start {
                 Some(Start::Always) => true,
                 Some(Start::At(i)) => i <= j,
                 None => false,
@@ -267,7 +261,7 @@ impl RightsHistory {
                 continue;
             }
             let before = if rank == 0 { j } else { j + 1 };
-            if cell_of(&m.from).readable[..before].iter().any(|r| *r) {
+            if cell_of(&m.from)?.readable[..before].iter().any(|r| *r) {
                 retained.push((key, m.from.clone()));
             }
         }
@@ -353,6 +347,18 @@ struct Cell {
     readable: Vec<bool>,
 }
 
+/// Visit each parent once, including the root even when the cell map is incomplete.
+fn directory_cell<'a>(cells: &'a HashMap<String, Cell>, path: &str) -> Option<&'a Cell> {
+    let mut dir = parent_dir(path);
+    while !dir.is_empty() {
+        if let Some(cell) = cells.get(dir) {
+            return Some(cell);
+        }
+        dir = parent_dir(dir);
+    }
+    cells.get("")
+}
+
 /// Masks file `path` in a period: adds an exclusion to the item covering it (longest included
 /// prefix) unless already hidden there; removes the item if it only includes this file.
 /// No-op if the path is not visible in this period.
@@ -412,6 +418,21 @@ fn render_rev(items: &[Item]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_root_ends_the_parent_walk() {
+        let cells = HashMap::from([(
+            "known".into(),
+            Cell {
+                start: None,
+                readable: vec![],
+            },
+        )]);
+        assert!(directory_cell(&cells, "known/nested/file").is_some());
+        for path in ["", "file", "missing/nested/file"] {
+            assert!(directory_cell(&cells, path).is_none());
+        }
+    }
 
     /// Directory: every name the tests cite.
     static USERS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {

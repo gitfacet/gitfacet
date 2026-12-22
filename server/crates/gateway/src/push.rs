@@ -75,9 +75,6 @@ fn failed_step(e: &anyhow::Error) -> &'static str {
 /// Declared length of Git's pre-flight request (body `0000`).
 const PREFLIGHT_LEN: u64 = 4;
 const ZERO_ID: &str = "0000000000000000000000000000000000000000";
-/// Explicit bound for branch names accepted by receive-pack. Git permits longer refnames,
-/// while the gateway keeps names bounded before they enter URLs, logs, or CAS arguments.
-const MAX_BRANCH_NAME_BYTES: usize = 255;
 /// Slack for ref commands beyond the maximum packfile size.
 const COMMANDS_SLACK: usize = 1 << 20;
 /// `ng` reason displayed by git (`! [remote rejected] main -> main (…)`).
@@ -2317,11 +2314,7 @@ fn too_big(branch_ref: &str) -> Response<Body> {
 /// This mirrors `git check-ref-format --branch` for the refname grammar used by the gateway.
 fn command_branch(name: &str) -> Option<&str> {
     let branch = name.strip_prefix("refs/heads/")?;
-    (gitacl_core::fsutil::valid_head_name(branch)
-        && branch.len() <= MAX_BRANCH_NAME_BYTES
-        && !branch.starts_with('-')
-        && !matches!(branch, "@" | "HEAD"))
-    .then_some(branch)
+    gitacl_core::fsutil::valid_push_branch_name(branch).then_some(branch)
 }
 
 fn create_refusal(name: &str) -> Verdict {
@@ -3486,6 +3479,7 @@ fn parse_raw_diff(out: &[u8]) -> Result<Vec<RawDiff>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gitacl_core::MAX_BRANCH_NAME_BYTES;
 
     const BASE: &str = "1111111111111111111111111111111111111111";
     const TIP: &str = "2222222222222222222222222222222222222222";

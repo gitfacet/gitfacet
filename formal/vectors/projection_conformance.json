@@ -1,0 +1,247 @@
+{"schema_version": 1,
+ "scenarios":
+ [{"user": "bob",
+   "upstream_tree_alt":
+   {"public.md": "public-1",
+    "hidden/item1.md": "mutated-hidden-1",
+    "hidden/added.md": "added-1"},
+   "upstream_tree":
+   {"public.md": "public-1",
+    "hidden/removed.md": "removed-1",
+    "hidden/item1.md": "up-1"},
+   "id": "projection_noninterference_01",
+   "files":
+   {"hidden/.permissions": "version: 2\ninherit: false\ngrants: {}\n",
+    ".permissions": "version: 2\ninherit: true\ngrants:\n  bob: read\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    sub: user_bob\n    email: bob@example.test\n"},
+   "expected_replayed":
+   {"public.md": "public-1",
+    "hidden/removed.md": "removed-1",
+    "hidden/item1.md": "up-1"},
+   "expected_filtered": {"public.md": "public-1"},
+   "client_tree":
+   {"public.md": "client-public-1",
+    "hidden/removed.md": "client-hidden-1",
+    "hidden/item1.md": "client-1"}},
+  {"user": "bob",
+   "upstream_tree_alt":
+   {"public.md": "public-2",
+    "hidden/added.md": "added-2",
+    "docs/item2.md": "up-2"},
+   "upstream_tree":
+   {"public.md": "public-2",
+    "hidden/removed.md": "removed-2",
+    "docs/item2.md": "up-2"},
+   "id": "projection_noninterference_02",
+   "files":
+   {"hidden/.permissions": "version: 2\ninherit: false\ngrants: {}\n",
+    ".permissions": "version: 2\ninherit: true\ngrants:\n  bob: read\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    sub: user_bob\n    email: bob@example.test\n"},
+   "expected_replayed":
+   {"public.md": "public-2",
+    "hidden/removed.md": "removed-2",
+    "docs/item2.md": "up-2"},
+   "expected_filtered": {"public.md": "public-2", "docs/item2.md": "up-2"},
+   "client_tree":
+   {"public.md": "client-public-2",
+    "hidden/removed.md": "client-hidden-2",
+    "docs/item2.md": "client-2"}},
+  {"user": "bob",
+   "upstream_tree_alt":
+   {"public.md": "public-3",
+    "hidden/item3.md": "mutated-hidden-3",
+    "hidden/added.md": "added-3"},
+   "upstream_tree":
+   {"public.md": "public-3",
+    "hidden/removed.md": "removed-3",
+    "hidden/item3.md": "up-3"},
+   "id": "projection_noninterference_03",
+   "files":
+   {"hidden/.permissions": "version: 2\ninherit: false\ngrants: {}\n",
+    ".permissions": "version: 2\ninherit: true\ngrants:\n  bob: read\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    sub: user_bob\n    email: bob@example.test\n"},
+   "expected_replayed":
+   {"public.md": "public-3",
+    "hidden/removed.md": "removed-3",
+    "hidden/item3.md": "up-3"},
+   "expected_filtered": {"public.md": "public-3"},
+   "client_tree":
+   {"public.md": "client-public-3",
+    "hidden/removed.md": "client-hidden-3",
+    "hidden/item3.md": "client-3"}},
+  {"user": "bob",
+   "upstream_tree_alt":
+   {"public.md": "public-4",
+    "hidden/added.md": "added-4",
+    "docs/item4.md": "up-4"},
+   "upstream_tree":
+   {"public.md": "public-4",
+    "hidden/removed.md": "removed-4",
+    "docs/item4.md": "up-4"},
+   "id": "projection_noninterference_04",
+   "files":
+   {"hidden/.permissions": "version: 2\ninherit: false\ngrants: {}\n",
+    ".permissions": "version: 2\ninherit: true\ngrants:\n  bob: read\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    sub: user_bob\n    email: bob@example.test\n"},
+   "expected_replayed":
+   {"public.md": "public-4",
+    "hidden/removed.md": "removed-4",
+    "docs/item4.md": "up-4"},
+   "expected_filtered": {"public.md": "public-4", "docs/item4.md": "up-4"},
+   "client_tree":
+   {"public.md": "client-public-4",
+    "hidden/removed.md": "client-hidden-4",
+    "docs/item4.md": "client-4"}},
+  {"user": "bob",
+   "upstream_tree_alt":
+   {"public.md": "public-5",
+    "hidden/item5.md": "mutated-hidden-5",
+    "hidden/added.md": "added-5"},
+   "upstream_tree":
+   {"public.md": "public-5",
+    "hidden/removed.md": "removed-5",
+    "hidden/item5.md": "up-5"},
+   "id": "projection_noninterference_05",
+   "files":
+   {"hidden/.permissions": "version: 2\ninherit: false\ngrants: {}\n",
+    ".permissions": "version: 2\ninherit: true\ngrants:\n  bob: read\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    sub: user_bob\n    email: bob@example.test\n"},
+   "expected_replayed":
+   {"public.md": "public-5",
+    "hidden/removed.md": "removed-5",
+    "hidden/item5.md": "up-5"},
+   "expected_filtered": {"public.md": "public-5"},
+   "client_tree":
+   {"public.md": "client-public-5",
+    "hidden/removed.md": "client-hidden-5",
+    "hidden/item5.md": "client-5"}},
+  {"user": "bob",
+   "upstream_tree_alt":
+   {"public.md": "public-6",
+    "hidden/added.md": "added-6",
+    "docs/item6.md": "up-6"},
+   "upstream_tree":
+   {"public.md": "public-6",
+    "hidden/removed.md": "removed-6",
+    "docs/item6.md": "up-6"},
+   "id": "projection_noninterference_06",
+   "files":
+   {"hidden/.permissions": "version: 2\ninherit: false\ngrants: {}\n",
+    "docs/.permissions": "version: 2\ninherit: true\ngrants:\n  bob: write\n",
+    ".permissions": "version: 2\ninherit: true\ngrants:\n  bob: read\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    sub: user_bob\n    email: bob@example.test\n"},
+   "expected_replayed":
+   {"public.md": "public-6",
+    "hidden/removed.md": "removed-6",
+    "docs/item6.md": "client-6"},
+   "expected_filtered": {"public.md": "public-6", "docs/item6.md": "up-6"},
+   "client_tree":
+   {"public.md": "client-public-6",
+    "hidden/removed.md": "client-hidden-6",
+    "docs/item6.md": "client-6"}},
+  {"user": "bob",
+   "upstream_tree_alt":
+   {"public.md": "public-7",
+    "hidden/item7.md": "mutated-hidden-7",
+    "hidden/added.md": "added-7"},
+   "upstream_tree":
+   {"public.md": "public-7",
+    "hidden/removed.md": "removed-7",
+    "hidden/item7.md": "up-7"},
+   "id": "projection_noninterference_07",
+   "files":
+   {"hidden/.permissions": "version: 2\ninherit: false\ngrants: {}\n",
+    "docs/.permissions": "version: 2\ninherit: true\ngrants:\n  bob: write\n",
+    ".permissions": "version: 2\ninherit: true\ngrants:\n  bob: read\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    sub: user_bob\n    email: bob@example.test\n"},
+   "expected_replayed":
+   {"public.md": "public-7",
+    "hidden/removed.md": "removed-7",
+    "hidden/item7.md": "up-7"},
+   "expected_filtered": {"public.md": "public-7"},
+   "client_tree":
+   {"public.md": "client-public-7",
+    "hidden/removed.md": "client-hidden-7",
+    "hidden/item7.md": "client-7"}},
+  {"user": "bob",
+   "upstream_tree_alt":
+   {"public.md": "public-8",
+    "hidden/added.md": "added-8",
+    "docs/item8.md": "up-8"},
+   "upstream_tree":
+   {"public.md": "public-8",
+    "hidden/removed.md": "removed-8",
+    "docs/item8.md": "up-8"},
+   "id": "projection_noninterference_08",
+   "files":
+   {"hidden/.permissions": "version: 2\ninherit: false\ngrants: {}\n",
+    "docs/.permissions": "version: 2\ninherit: true\ngrants:\n  bob: write\n",
+    ".permissions": "version: 2\ninherit: true\ngrants:\n  bob: read\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    sub: user_bob\n    email: bob@example.test\n"},
+   "expected_replayed":
+   {"public.md": "public-8",
+    "hidden/removed.md": "removed-8",
+    "docs/item8.md": "client-8"},
+   "expected_filtered": {"public.md": "public-8", "docs/item8.md": "up-8"},
+   "client_tree":
+   {"public.md": "client-public-8",
+    "hidden/removed.md": "client-hidden-8",
+    "docs/item8.md": "client-8"}},
+  {"user": "bob",
+   "upstream_tree_alt":
+   {"public.md": "public-9",
+    "hidden/item9.md": "mutated-hidden-9",
+    "hidden/added.md": "added-9"},
+   "upstream_tree":
+   {"public.md": "public-9",
+    "hidden/removed.md": "removed-9",
+    "hidden/item9.md": "up-9"},
+   "id": "projection_noninterference_09",
+   "files":
+   {"hidden/.permissions": "version: 2\ninherit: false\ngrants: {}\n",
+    "docs/.permissions": "version: 2\ninherit: true\ngrants:\n  bob: write\n",
+    ".permissions": "version: 2\ninherit: true\ngrants:\n  bob: read\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    sub: user_bob\n    email: bob@example.test\n"},
+   "expected_replayed":
+   {"public.md": "public-9",
+    "hidden/removed.md": "removed-9",
+    "hidden/item9.md": "up-9"},
+   "expected_filtered": {"public.md": "public-9"},
+   "client_tree":
+   {"public.md": "client-public-9",
+    "hidden/removed.md": "client-hidden-9",
+    "hidden/item9.md": "client-9"}},
+  {"user": "bob",
+   "upstream_tree_alt":
+   {"public.md": "public-10",
+    "hidden/added.md": "added-10",
+    "docs/item10.md": "up-10"},
+   "upstream_tree":
+   {"public.md": "public-10",
+    "hidden/removed.md": "removed-10",
+    "docs/item10.md": "up-10"},
+   "id": "projection_noninterference_10",
+   "files":
+   {"hidden/.permissions": "version: 2\ninherit: false\ngrants: {}\n",
+    "docs/.permissions": "version: 2\ninherit: true\ngrants:\n  bob: write\n",
+    ".permissions": "version: 2\ninherit: true\ngrants:\n  bob: read\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    sub: user_bob\n    email: bob@example.test\n"},
+   "expected_replayed":
+   {"public.md": "public-10",
+    "hidden/removed.md": "removed-10",
+    "docs/item10.md": "client-10"},
+   "expected_filtered": {"public.md": "public-10", "docs/item10.md": "up-10"},
+   "client_tree":
+   {"public.md": "client-public-10",
+    "hidden/removed.md": "client-hidden-10",
+    "docs/item10.md": "client-10"}}]}

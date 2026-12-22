@@ -1,0 +1,291 @@
+{"schema_version": 1,
+ "scenarios":
+ [{"user": "bob",
+   "states":
+   [{"files":
+     {".permissions":
+      "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: read\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000001"},
+    {"files":
+     {".permissions":
+      "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: read\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000002"}],
+   "path": "docs/guide.md",
+   "moves": [],
+   "id": "full_history_access",
+   "expected_visible_at":
+   [{"visible": true, "state": 0, "rank": 0},
+    {"visible": true, "state": 1, "rank": 0}],
+   "expected_period_start": 0},
+  {"user": "bob",
+   "states":
+   [{"files":
+     {".permissions": "version: 2\ninherit: true\ngrants:\n  alice: admin\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000001"},
+    {"files":
+     {".permissions":
+      "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: read\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000002"},
+    {"files":
+     {".permissions":
+      "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: read\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000003"}],
+   "path": "docs/guide.md",
+   "moves": [],
+   "id": "mid_history_grant_cut",
+   "expected_visible_at":
+   [{"visible": false, "state": 0, "rank": 0},
+    {"visible": true, "state": 1, "rank": 0},
+    {"visible": true, "state": 2, "rank": 0}],
+   "expected_period_start": 1},
+  {"user": "bob",
+   "states":
+   [{"files":
+     {".permissions":
+      "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: read\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000001"},
+    {"files":
+     {".permissions": "version: 2\ninherit: true\ngrants:\n  alice: admin\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000002"}],
+   "path": "docs/guide.md",
+   "moves": [],
+   "id": "revocation_erases_all",
+   "expected_visible_at":
+   [{"visible": false, "state": 0, "rank": 0},
+    {"visible": false, "state": 1, "rank": 0}],
+   "expected_period_start": null},
+  {"user": "bob",
+   "states":
+   [{"files":
+     {".permissions": "version: 2\ninherit: true\ngrants:\n  alice: admin\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000001"},
+    {"files":
+     {".permissions":
+      "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: read\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000002"},
+    {"files":
+     {".permissions": "version: 2\ninherit: true\ngrants:\n  alice: admin\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000003"},
+    {"files":
+     {".permissions":
+      "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: read\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000004"}],
+   "path": "docs/guide.md",
+   "moves": [],
+   "id": "grant_revoke_regrant",
+   "expected_visible_at":
+   [{"visible": false, "state": 0, "rank": 0},
+    {"visible": false, "state": 1, "rank": 0},
+    {"visible": false, "state": 2, "rank": 0},
+    {"visible": true, "state": 3, "rank": 0}],
+   "expected_period_start": 3},
+  {"user": "bob",
+   "states":
+   [{"files":
+     {".permissions":
+      "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: read\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000001"},
+    {"files": null, "commit": "0000000000000000000000000000000000000002"},
+    {"files":
+     {".permissions":
+      "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: read\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000003"}],
+   "path": "docs/guide.md",
+   "moves": [],
+   "id": "bridged_invalid_intermediate",
+   "expected_visible_at":
+   [{"visible": true, "state": 0, "rank": 0},
+    {"visible": true, "state": 1, "rank": 0},
+    {"visible": true, "state": 2, "rank": 0}],
+   "expected_period_start": 0},
+  {"user": "bob",
+   "states":
+   [{"files":
+     {".permissions":
+      "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: read\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000001"},
+    {"files": null, "commit": "0000000000000000000000000000000000000002"},
+    {"files":
+     {".permissions": "version: 2\ninherit: true\ngrants:\n  alice: admin\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000003"}],
+   "path": "docs/guide.md",
+   "moves": [],
+   "id": "unbridged_invalid_intermediate",
+   "expected_visible_at":
+   [{"visible": false, "state": 0, "rank": 0},
+    {"visible": false, "state": 1, "rank": 0},
+    {"visible": false, "state": 2, "rank": 0}],
+   "expected_period_start": null},
+  {"user": "bob",
+   "states":
+   [{"files":
+     {".permissions":
+      "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: read\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000001"},
+    {"files": null, "commit": "0000000000000000000000000000000000000002"}],
+   "path": "docs/guide.md",
+   "moves": [],
+   "id": "invalid_head_null",
+   "expected_visible_at":
+   [{"visible": false, "state": 0, "rank": 0},
+    {"visible": false, "state": 1, "rank": 0}],
+   "expected_period_start": null},
+  {"user": "bob",
+   "states":
+   [{"files":
+     {".permissions":
+      "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: read\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000001"},
+    {"files":
+     {"secret/.permissions": "version: 2\ninherit: false\ngrants: {}\n",
+      ".permissions":
+      "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: read\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000002"}],
+   "path": "docs/old.md",
+   "moves":
+   [{"state": 1, "src": "docs/old.md", "rank": 0, "dst": "secret/old.md"}],
+   "id": "rename_into_hidden_masks_source",
+   "expected_visible_at":
+   [{"visible": false, "state": 0, "rank": 0},
+    {"visible": true, "state": 1, "rank": 0}],
+   "expected_period_start": 0},
+  {"user": "bob",
+   "states":
+   [{"files":
+     {".permissions":
+      "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: read\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000001"},
+    {"files":
+     {".permissions":
+      "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: read\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000002"}],
+   "path": "docs/new.md",
+   "moves":
+   [{"state": 1, "src": "docs/old.md", "rank": 0, "dst": "docs/new.md"}],
+   "id": "rename_between_readable_folders",
+   "expected_visible_at":
+   [{"visible": true, "state": 0, "rank": 0},
+    {"visible": true, "state": 1, "rank": 0}],
+   "expected_period_start": 0},
+  {"user": "bob",
+   "states":
+   [{"files":
+     {".permissions": "version: 2\ninherit: true\ngrants:\n  alice: admin\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000001"},
+    {"files":
+     {".permissions": "version: 2\ninherit: true\ngrants:\n  alice: admin\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000002"},
+    {"files":
+     {"projects/.permissions":
+      "version: 2\ninherit: true\ngrants:\n  bob: read\n",
+      ".permissions": "version: 2\ninherit: true\ngrants:\n  alice: admin\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000003"}],
+   "path": "projects/a.md",
+   "moves": [],
+   "id": "folder_grant_starts_period",
+   "expected_visible_at":
+   [{"visible": false, "state": 0, "rank": 0},
+    {"visible": false, "state": 1, "rank": 0},
+    {"visible": true, "state": 2, "rank": 0}],
+   "expected_period_start": 2},
+  {"user": "bob",
+   "states":
+   [{"files":
+     {".permissions":
+      "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: read\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000001"},
+    {"files": null, "commit": "0000000000000000000000000000000000000002"},
+    {"files": null, "commit": "0000000000000000000000000000000000000003"},
+    {"files":
+     {".permissions":
+      "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: read\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000004"}],
+   "path": "docs/guide.md",
+   "moves": [],
+   "id": "multiple_invalid_states_bridge",
+   "expected_visible_at":
+   [{"visible": true, "state": 0, "rank": 0},
+    {"visible": true, "state": 1, "rank": 0},
+    {"visible": true, "state": 2, "rank": 0},
+    {"visible": true, "state": 3, "rank": 0}],
+   "expected_period_start": 0},
+  {"user": "bob",
+   "states":
+   [{"files":
+     {".permissions":
+      "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: read\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000001"},
+    {"files":
+     {"docs/.permissions":
+      "version: 2\ninherit: true\ngrants: {}\nfiles:\n  guide.md:\n    inherit: false\n    grants: {}\n",
+      ".permissions":
+      "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: read\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000002"},
+    {"files":
+     {".permissions":
+      "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: read\n",
+      ".org/identities.yaml":
+      "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n"},
+     "commit": "0000000000000000000000000000000000000003"}],
+   "path": "docs/guide.md",
+   "moves": [],
+   "id": "file_revoke_then_new_grant",
+   "expected_visible_at":
+   [{"visible": false, "state": 0, "rank": 0},
+    {"visible": false, "state": 1, "rank": 0},
+    {"visible": true, "state": 2, "rank": 0}],
+   "expected_period_start": 2}]}
