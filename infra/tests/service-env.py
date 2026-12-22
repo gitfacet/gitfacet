@@ -157,7 +157,9 @@ def main():
             # CI runner OAuth is an opt-in feature. Its dedicated App variables are required only
             # when the environment enables the GitHub mode. A disabled service must not invent or
             # reuse the storage App credentials.
-            if service == "web" and all(n.startswith("GITHUB_CI_APP_") for n in group) and "GITHUB_CI_MODE" not in names:
+            if service == "web" and all(n.startswith("GITHUB_CI_APP_") for n in group) and not names.intersection(
+                {"GITHUB_CI_MODE", "GITHUB_CI_APP_ID", "GITHUB_CI_APP_PRIVATE_KEY"}
+            ):
                 continue
             if not have & set(group):
                 problems.append(f"{service}: the image requires {' or '.join(group)}, which the {service} service does not set")

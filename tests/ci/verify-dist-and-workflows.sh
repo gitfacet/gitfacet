@@ -18,6 +18,7 @@ fi
 sh -n dist/entrypoint.sh dist/assemble.sh
 if command -v shellcheck >/dev/null 2>&1; then shellcheck -s sh dist/entrypoint.sh dist/assemble.sh; fi
 if command -v actionlint >/dev/null 2>&1; then actionlint .github/workflows/*.yml; fi
+python3 -m unittest discover -s scripts/ai-review/tests -p 'test_review.py'
 WF_SCRIPTS=$(mktemp -d "${TMPDIR:-/tmp}/verify-workflows.XXXXXX")
 trap 'rm -rf "$WF_SCRIPTS"' EXIT
 export WF_SCRIPTS
@@ -58,6 +59,12 @@ for pub in ('cd-public-pr.yml','cd-public-verify.yml'):
  assert set((wfs[pub].get('on',wfs[pub].get(True,{})) or {})) == {'workflow_dispatch'}, f'{pub}: publication trigger'
 ci=wfs['ci.yml']; public=wfs['cd-public-pr.yml']
 ci_env=ci.get('env') or {}; public_env=public.get('env') or {}
+pins=dict(line.split('=',1) for line in pathlib.Path('dist/versions.env').read_text().splitlines()
+          if line.strip() and not line.lstrip().startswith('#'))
+for dockerfile in ('dist/Dockerfile','dist/Dockerfile.saas'):
+ args=dict(re.findall(r'^ARG ([A-Z_]+)=(\S*)$', pathlib.Path(dockerfile).read_text(), re.M))
+ for key,value in pins.items():
+  assert args.get(key)==value, f'{dockerfile}: ARG {key}={args.get(key)} but dist/versions.env has {value}'
 for key in ('TRIVY_SHA256','TRIVY_SHA256_ARM64','ACTIONLINT_SHA256','ACTIONLINT_SHA256_ARM64'):
  assert re.fullmatch(r'[0-9a-f]{64}',str(ci_env.get(key,''))) and ci_env.get(key)==public_env.get(key), f'{key}: scanner checksum parity'
 for key in ('TRIVY_VERSION','ACTIONLINT_VERSION','ZIZMOR_VERSION'):
