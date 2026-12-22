@@ -9,6 +9,7 @@ mod auth_status;
 mod client_credentials;
 mod clone;
 mod credential;
+mod gitcmd;
 mod login;
 mod pr;
 mod secret;

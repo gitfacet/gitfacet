@@ -26,8 +26,31 @@ cargo install --path cli        # installs the `gfct` binary
 
 ```bash
 gfct auth login --url https://git.acme.test
-git clone https://git.acme.test/acme/brain.git
+gfct clone https://git.acme.test/acme/brain.git
 ```
+
+## Git safety during clone and sync
+
+Use the gateway URL directly. By default, `gfct clone` and `gfct sync` disable
+Git hooks, fsmonitor, HTTP redirects and the `ext` and `file` transports.
+An explicit local path or `file://` clone uses Git's `user` policy, so a
+recursive clone still refuses file submodules. The defaults apply only to
+Git commands run by `gfct`. After checkout, `gfct setup` can still install
+the pre-rebase guard for ordinary Git use.
+
+For a trusted exception, put `-c key=value` pairs first after `--` in
+`gfct clone`. Git also saves these options in the new repository. Sync
+reapplies its own defaults.
+
+```bash
+gfct clone https://git.acme.test/acme/brain.git -- -c http.followRedirects=initial
+```
+
+Clone disables external clean, smudge and process filters visible in Git
+configuration before cloning. LFS files may remain pointers. Git still applies
+built-in attributes such as `eol=lf`. Clone runs no external diff and leaves
+`diff.external` unchanged. Credential helpers, configuration activated only
+in the new checkout, and filters used by later syncs remain trusted.
 
 ## `gfct pr`
 
