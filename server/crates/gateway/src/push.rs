@@ -2339,8 +2339,7 @@ fn too_big(branch_ref: &str) -> Response<Body> {
 /// This mirrors `git check-ref-format --branch` for the refname grammar used by the gateway.
 fn command_branch(name: &str) -> Option<&str> {
     let branch = name.strip_prefix("refs/heads/")?;
-    gitacl_core::fsutil::valid_push_branch_name(branch)
-    .then_some(branch)
+    gitacl_core::fsutil::valid_push_branch_name(branch).then_some(branch)
 }
 
 fn create_refusal(name: &str) -> Verdict {
