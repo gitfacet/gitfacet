@@ -3781,17 +3781,65 @@ mod branch_writes {
                 && !error.contains("private identity")
         );
         assert_eq!(f.upstream("hidden"), hidden);
+        // Two branches share one visible tip, and it is not the tip of main.
         git(&f.seed, &["reset", "--hard", &f.main]);
+        change(&f.seed, "shared");
+        f.publish("first");
         commit_files(
             &f.seed,
             &[("secret/flag.txt", Some("distinct"))],
             "same projected tip",
         );
-        f.publish("alias");
+        f.publish("second");
+        git(&a, &["fetch", "-q", "origin"]);
+        assert_eq!(
+            git(&a, &["rev-parse", "origin/first"]),
+            git(&a, &["rev-parse", "origin/second"])
+        );
+        git(&a, &["reset", "--hard", "origin/first"]);
+        change(&a, "from shared");
         denied(&a, &["push", "origin", "HEAD:refs/heads/ambiguous"], CREATE);
         for name in ["root", "stale", "hidden-base", "ambiguous"] {
             f.absent(name);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn creation_from_main_ignores_branches_that_differ_only_in_hidden_paths() {
+        let f = Fixture::new(10).await;
+        let secret = |value: &str| {
+            commit_files(&f.seed, &[("secret/flag.txt", Some(value))], value);
+        };
+        // One colleague's branch is ahead of main, in a folder that alice cannot read.
+        secret("colleague only");
+        f.publish("ahead");
+        let a = f.clone_as("alice");
+        let tip = git(&a, &["rev-parse", "origin/main"]);
+        assert_eq!(git(&a, &["rev-parse", "origin/ahead"]), tip);
+        change(&a, "from main");
+        git(&a, &["push", "origin", "HEAD:refs/heads/mine"]);
+        assert_eq!(f.upstream("mine^"), f.main);
+        assert_eq!(
+            git(&f.bare, &["show", "mine:secret/flag.txt"]),
+            "top secret v1"
+        );
+
+        // Main moves on in that folder, which leaves another branch behind it.
+        git(&f.bare, &["branch", "behind", "main"]);
+        git(&f.seed, &["reset", "--hard", &f.main]);
+        secret("main moved");
+        f.publish("main");
+        git(&a, &["fetch", "-q", "origin"]);
+        assert_eq!(git(&a, &["rev-parse", "origin/main"]), tip);
+        assert_eq!(git(&a, &["rev-parse", "origin/behind"]), tip);
+        git(&a, &["reset", "--hard", "origin/main"]);
+        change(&a, "from latest main");
+        git(&a, &["push", "origin", "HEAD:refs/heads/latest"]);
+        assert_eq!(f.upstream("latest^"), f.upstream("main"));
+        assert_eq!(
+            git(&f.bare, &["show", "latest:secret/flag.txt"]),
+            "main moved"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

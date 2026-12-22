@@ -868,15 +868,23 @@ where
                 return Ok(invalid_range());
             }
             if creating {
-                let mut sources = views.iter().filter(|v| v.tip == base);
-                let Some(source) = sources.next() else {
-                    return Ok(invalid_range());
+                // Branches that differ only in hidden paths share one visible tip. Main wins, so
+                // that a branch the caller cannot tell from main never blocks a creation from it.
+                let source = match main.filter(|main| main.tip == base) {
+                    Some(main) => main,
+                    None => {
+                        let mut sources = views.iter().filter(|v| v.tip == base);
+                        let Some(source) = sources.next() else {
+                            return Ok(invalid_range());
+                        };
+                        // Aliases of the same upstream vertex are safe. Distinct private trees
+                        // collapsed to the same visible tip cannot be told apart by the client.
+                        if sources.any(|other| other.head != source.head) {
+                            return Ok(invalid_range());
+                        }
+                        source
+                    }
                 };
-                // Aliases of the same upstream vertex are safe. Distinct private trees
-                // collapsed to the same visible tip cannot be disambiguated by the client.
-                if sources.any(|other| other.head != source.head) {
-                    return Ok(invalid_range());
-                }
                 replay_parent = source.head.clone();
             } else if rewrite {
                 let Some(main) = main else {
