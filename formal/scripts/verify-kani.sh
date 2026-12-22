@@ -61,7 +61,7 @@ run_one() {
   local elapsed=$(( (end-start)/1000000 )) rss
   rss=$(awk -F: '/Maximum resident set size/ {gsub(/^[ \t]+/,"",$2); print $2; exit}' "$time_file")
   if grep -Eiq 'cover[^\n]*(not[[:space:]]+satisfied|unreachable|uncovered|failed)' "$log"; then rc=1; fi
-  if ! grep -Eiq 'VERIFICATION SUCCESSFUL|verification successful|proof harness.*succeeded' "$log"; then rc=1; fi
+  if ! grep -Eiq 'VERIFICATION.*SUCCESSFUL|verification successful|proof harness.*succeeded' "$log"; then rc=1; fi
   printf '%s\t%s\t%s\t%s\n' "$harness" "$rc" "$elapsed" "${rss:-unknown}" >"$RESULTS/$1.result"
   return "$rc"
 }
