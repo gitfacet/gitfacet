@@ -8,11 +8,13 @@ import manifest from "../security/route-manifest.json" with { type: "json" };
 
 const root = resolve(import.meta.dirname, "..");
 const read = (file: string) => readFileSync(resolve(root, file), "utf8");
+const sources = new Map<string, string>();
 const modules = new Map<string, ReturnType<typeof parseModule>>();
 for (const item of readdirSync(resolve(root, "app"), { recursive: true, withFileTypes: true })) {
   if (!item.isFile()) continue;
   const file = relative(root, resolve(item.parentPath, item.name)).split(sep).join("/");
-  if (/\.[cm]?[jt]sx?$/.test(file)) modules.set(file, parseModule(file));
+  sources.set(file, read(file));
+  if (/\.[cm]?[jt]sx?$/.test(file)) modules.set(file, parseModule(file, sources.get(file)));
 }
 
 function parseModule(file: string, source = read(file)) {
@@ -252,41 +254,55 @@ test("every mutating handler enforces the declared origin check or a reviewed ex
   }
 });
 
-const bootstrap = "app/api/org/repos/[id]/bootstrap/route.ts";
-
 // Fold literal fragments before inspecting endpoint paths or computed property names.
-function stringShape(node: Node): string {
+function stringShape(node: Node, constants: ReadonlyMap<string, string>): string {
+  if (node.type === "Identifier") return constants.get(node.name) ?? "{dynamic}";
+  if (node.type === "TSAsExpression" || node.type === "TSSatisfiesExpression") {
+    return stringShape(node.expression, constants);
+  }
   if (node.type === "StringLiteral") return node.value;
   if (node.type === "BinaryExpression" && node.operator === "+") {
-    return stringShape(node.left) + stringShape(node.right);
+    return stringShape(node.left, constants) + stringShape(node.right, constants);
   }
   if (node.type === "TemplateLiteral") {
     return node.quasis.map((q, i) => (q.value.cooked ?? q.value.raw) +
-      (i < node.expressions.length ? stringShape(node.expressions[i]) : "")).join("");
+      (i < node.expressions.length ? stringShape(node.expressions[i], constants) : "")).join("");
   }
   return "{dynamic}";
 }
 
 function checkReaderBoundary(file: string, program: Node) {
-  const forbidden = new Set(["rawText", "rawBlobText", "fetchFacetBlob", "tryRawText"]);
-  const allowed = new Set<Node>();
-  if (file === bootstrap) {
-    // Bootstrap wires a policy reader into onboarding before a facet exists.
-    // Permit only these two AST positions. No direct read is allowed here.
-    assert.ok(imports(program, "tryRawText", "@/lib/github"));
-    const spec = nodes(program, "ImportSpecifier").find((s) => s.local.name === "tryRawText")!;
-    const deps = lookup(program, "routeDeps")!;
-    const prop = nodes(deps, "ObjectProperty").find((p) =>
-      p.shorthand && p.key.type === "Identifier" && p.key.name === "tryRawText");
-    assert.ok(prop);
-    for (const node of [spec.imported, spec.local, prop.key, prop.value]) allowed.add(node);
+  const forbidden = new Set([
+    "rawText", "rawBlobText", "fetchFacetBlob", "tryRawText", "headSha", "tryHeadSha",
+    "loadAclFilesAt", "loadRepo", "createMultiFileCommit", "seedEmptyRepoFiles",
+    "compareAndSwapBranch", "readTokenForRepo", "writeTokenForRepo", "@/lib/github",
+  ]);
+  const constants = new Map<string, string>();
+  for (const declaration of nodes(program, "VariableDeclaration")) {
+    if (declaration.kind !== "const") continue;
+    for (const { id, init } of declaration.declarations) {
+      if (id.type === "Identifier" && init) constants.set(id.name, stringShape(init, constants));
+    }
   }
   const ids = nodes(program, "Identifier");
   for (const id of ids) {
-    assert.ok(allowed.has(id) || !forbidden.has(id.name), file + " must not use " + id.name);
+    assert.ok(!forbidden.has(id.name), file + " must not use " + id.name);
   }
   const strings = [...nodes(program, "StringLiteral"), ...nodes(program, "TemplateLiteral"),
-    ...nodes(program, "BinaryExpression")].map(stringShape);
+    ...nodes(program, "BinaryExpression")].map((node) => stringShape(node, constants));
+  // A property key may be an identifier bound to a constant expression.
+  traverseFast(program, (node) => {
+    if ((node.type === "ObjectProperty" || node.type === "ObjectMethod") && node.computed) {
+      strings.push(stringShape(node.key, constants));
+    }
+    if ((node.type === "MemberExpression" || node.type === "OptionalMemberExpression") && node.computed) {
+      strings.push(stringShape(node.property, constants));
+    }
+    if (node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
+        node.callee.object.type === "Identifier" && node.callee.object.name === "Object" &&
+        node.callee.property.type === "Identifier" && node.callee.property.name === "defineProperty" &&
+        node.arguments[1]) strings.push(stringShape(node.arguments[1], constants));
+  });
   const github = ids.some((id) => id.name === "githubApiUrl") ||
     strings.some((s) => s.includes("api.github.com") || s.includes("/repos/"));
   for (const value of strings) {
@@ -305,6 +321,21 @@ test("reader boundary detects aliases and computed names without scanning commen
   const check = (source: string) => checkReaderBoundary("sample.ts", parseModule("sample.ts", source));
   check("// fetchFacetBlob");
   assert.throws(() => check('import { fetchFacetBlob as read } from "@/lib/gateway-facet"'));
+  assert.throws(() => check('const prefix = "head"; const key = prefix + "Sha"; Object.defineProperty(deps, key, {})'), /headSha/);
+  assert.throws(() => check('const deps = { ["try" + "RawText"]: read }'), /tryRawText/);
+  assert.throws(() => check('const prefix = "load"; api[prefix + "AclFilesAt"]()'), /loadAclFilesAt/);
   assert.throws(() => check('gateway["fetchFacet" + "Blob"](input)'));
   assert.throws(() => check('fetch(`/repos/${repo}/contents/${path}`)'));
+});
+
+test("SEC-29: web routes and repository writer contain no direct GitHub content or ACL calls", () => {
+  const forbidden = /(?:@\/lib\/github(?:["']|$)|loadRepo|rawText|headSha|createMultiFileCommit|seedEmptyRepoFiles|compareAndSwapBranch|readTokenForRepo|writeTokenForRepo)/;
+  for (const [file, source] of sources) {
+    assert.doesNotMatch(source, forbidden, file);
+    assert.doesNotMatch(source, /\/repos\/[^\s"'`]*?\/contents\b|\/git\/blobs\b/, file);
+    if (!modules.has(file)) assert.doesNotMatch(source, /\b(?:rawText|rawBlobText|tryRawText|fetchFacetBlob)\b/, file);
+  }
+  const writer = "lib/server/repo-write.ts";
+  assert.doesNotMatch(read(writer), forbidden, writer);
+  checkReaderBoundary(writer, parseModule(writer));
 });

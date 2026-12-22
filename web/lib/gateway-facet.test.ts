@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
-import { fetchFacetBlob, fetchFacetBlobs, fetchFacetBranches, fetchFacetTree } from "./gateway-facet.ts";
+import { fetchFacetBlob, fetchFacetBlobs, fetchFacetBranches, fetchFacetPolicy, fetchFacetTree } from "./gateway-facet.ts";
 
 process.env.GITACL_GATEWAY_INTERNAL_URL = "https://gateway.example";
 process.env.INTERNAL_API_SECRET = "a".repeat(32);
@@ -116,4 +116,36 @@ test("facet gateway configuration fails closed when environment is missing or in
     if (previous.url === undefined) delete process.env.GITACL_GATEWAY_INTERNAL_URL; else process.env.GITACL_GATEWAY_INTERNAL_URL = previous.url;
     if (previous.secret === undefined) delete process.env.INTERNAL_API_SECRET; else process.env.INTERNAL_API_SECRET = previous.secret;
   }
+});
+
+test("CI policy checks bind pushers to the caller without requiring the whole directory", async () => {
+  const caller = { sub: "user_bob", emails: [], iss: "https://issuer.example" };
+  await fetchFacetPolicy({ repoPath: "ws/repo", branch: "main", caller, ciPushers: ["bob"] }, async (url, init) => {
+    assert.equal(String(url), "https://gateway.example/internal/facet/policy");
+    assert.deepEqual(JSON.parse(String(init?.body)), {
+      repo_path: "ws/repo", branch: "main", caller, ci_pushers: ["bob"],
+    });
+    return Response.json({ status: "unlisted", upstream_head: null, entries: [], policy_files: {} });
+  });
+});
+
+test("a folder admin receives a complete answer only for known runners or no sweep", async () => {
+  const { fetchRunnerDeclarations } = await import("./gateway-facet.ts");
+  const active = "ci-" + "a".repeat(24), old = "ci-" + "b".repeat(24);
+  const caller = { iss: "https://issuer", sub: "user_1", emails: ["me@test"] };
+  const head = "c".repeat(40);
+  const request = { repoPath: "ws/gh/org/repo", branch: "main", caller, names: [active, old], workspaceId: "ws", repoId: "repo" };
+  const read = (reply: unknown) => fetchRunnerDeclarations(request, async (_, init) => {
+    assert.deepEqual(JSON.parse(String(init?.body)), { repo_path: request.repoPath, branch: "main", caller,
+      runner_query: { workspace_id: "ws", repo_id: "repo", names: [active, old] } });
+    return Response.json(reply);
+  });
+  const declarations = { [active]: ["TOKEN"], [old]: null };
+  assert.deepEqual(await read({ upstream_head: head, declarations }), declarations);
+  for (const invalid of [{ [old]: null }, { ...declarations, other: [] }, { ...declarations, [active]: false }, { ...declarations, [active]: [1] }]) {
+    await assert.rejects(() => read({ upstream_head: head, declarations: invalid }));
+  }
+  await assert.rejects(() => read({ upstream_head: null, declarations }));
+  await assert.rejects(() => read({ status: "unlisted" }));
+  await assert.rejects(() => fetchRunnerDeclarations(request, async () => new Response(null, { status: 503 })));
 });

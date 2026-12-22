@@ -29,7 +29,7 @@ async function context(req: Request, ctx: Ctx, write: boolean) {
   if (!session?.orgId) return fail(404, "not_found", "Not found");
   const caller = await currentIdentity();
   if (!caller) return fail(401, "unauthenticated", "Sign in again.");
-  const target = await readableRepo(session.orgId, id);
+  const target = await readableRepo(session.orgId, id, caller);
   if (target instanceof Response) return target;
   return { account, caller, deps: target.deps, ownership: serviceAccountOwnership(target.repo), secrets: clientSecretStore(target.repo) };
 }

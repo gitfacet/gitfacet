@@ -1,8 +1,7 @@
 import { isMap, isScalar, isSeq, parseDocument, stringify, type YAMLMap } from "yaml";
 import { applyChange, FALLBACK_NAME, IDENTITIES_PATH, IDENTITIES_VERSION, IdentityError, MAX_NAME, NAME_RE, personIdFromEmail, SERVICE_PREFIX, USERS_PATH, type Identity } from "./identities.ts";
-import { grantRootAdmin } from "./identities-save.ts";
 import { checkOrigin } from "./org.ts";
-import { blockedReason, classifyPushFailure, EditError, PUSH_FAILURE_TEXT, renderPermissions as editPermissions, type DesiredGrant, type PushFailure } from "./permissions-edit.ts";
+import { blockedReason, classifyPushFailure, EditError, PUSH_FAILURE_TEXT, type PushFailure } from "./permissions-edit.ts";
 import { lineDiff, ownLinesDiff, type FileDiff } from "./line-diff.ts";
 
 const REPO_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
@@ -476,7 +475,7 @@ export function planBootstrapFiles(input: {
   else {
     const root = input.existingAcl?.permFiles.find((f) => f.path === ".permissions")?.text;
     if (root === undefined) throw new Error("The root .permissions could not be read.");
-    files.push({ path: ".permissions", text: grantRootAdmin(root, [input.username]) });
+    files.push({ path: ".permissions", text: addOnboardingGrant(root, input.username) });
   }
   if (status === "empty_repo" || input.isEmptyRepo) files.push({ path: "README.md", text: "# Memory repository\n\nThis repository is ready for your team memory.\n" });
   return files;
@@ -484,6 +483,24 @@ export function planBootstrapFiles(input: {
 
 /** `text: null` deletes the file. */
 export type BootstrapChange = { path: string; text: string | null };
+
+// A join may change exactly one grant. Preserve the existing version, comments,
+// inheritance and legacy settings so the gateway can compare the leased policies.
+function addOnboardingGrant(text: string | null, username: string): string {
+  const blocked = blockedReason(text);
+  if (blocked) throw new EditError("unsupported", blocked);
+  const doc = parseDocument(text ?? "version: 2\ngrants: {}\n");
+  if (!isMap(doc.contents)) throw new EditError("invalid", "Invalid root policy.");
+  if (!doc.has("grants")) doc.set("grants", doc.createNode({}));
+  const grants = doc.get("grants");
+  if (!isMap(grants)) throw new EditError("invalid", "Invalid root grants.");
+  if (grants.has(username)) throw new IdentityError("exists", `${username} is already used in this repository. Choose another name.`);
+  const key = doc.createNode(username);
+  key.type = "QUOTE_DOUBLE";
+  grants.add(doc.createPair(key, "admin"));
+  grants.flow = false;
+  return doc.toString({ lineWidth: 0 });
+}
 
 function renderEntry(name: string, value: unknown, key: "identities" | "grants"): string {
   return stringify({ [key]: { [name]: value } }, { lineWidth: 0 });
@@ -506,13 +523,7 @@ export function planJoinFiles(input: {
   const { files } = applyChange(input.directory, {
     action: "add_member", name: input.username, access: "none", sub: input.identity.sub, ...(iss ? { iss } : {}), email: identityEmails(input.identity)[0],
   });
-  const blocked = blockedReason(input.permissionsText);
-  if (blocked) throw new EditError("unsupported", blocked);
-  const current = parseDocument(input.permissionsText ?? "").toJS() as { inherit?: boolean; grants?: Record<string, DesiredGrant["role"]> | null } | null;
-  const grants = Object.entries(current?.grants ?? {}).map(([principal, role]) => ({ principal, role }));
-  // A rule left behind for a name nobody holds: taking that name would silently take its rights.
-  if (grants.some((g) => g.principal === input.username)) throw new IdentityError("exists", `${input.username} is already used in this repository. Choose another name.`);
-  const permissions = editPermissions(input.permissionsText, { inherit: current?.inherit !== false, grants: [...grants, { principal: input.username, role: "admin" }] }, true);
+  const permissions = addOnboardingGrant(input.permissionsText, input.username);
   const preview = [
     { path: IDENTITIES_PATH, text: renderEntry(input.username, { ...(iss ? { iss } : {}), sub: input.identity.sub }, "identities") },
     { path: ".permissions", text: renderEntry(input.username, "admin", "grants") },
@@ -638,10 +649,9 @@ export type ExecuteRepoBootstrapRequest = {
 
 export type ExecuteRepoBootstrapDeps = {
   inspect(username?: string): Promise<BootstrapExecutionInspection>;
-  tryHeadSha(): Promise<string | null>;
-  createMultiFileCommit(parent: string, files: BootstrapChange[], message: string, author?: { name: string; email: string }): Promise<{ sha: string }>;
-  seedEmptyRepoFiles(files: BootstrapFile[], message: string, author?: { name: string; email: string }): Promise<{ sha: string }>;
-  compareAndSwapBranch(before: string, after: string): Promise<void>;
+  gatewayHead(): Promise<string | null>;
+  commitBootstrapAtHead(parent: string, files: BootstrapChange[], message: string, author: { name: string; email: string } | undefined, operation: "join" | "commit"): Promise<{ sha: string }>;
+  initializeViaGateway(files: BootstrapFile[], message: string, author?: { name: string; email: string }): Promise<{ sha: string }>;
   statusOf?(error: unknown): number | null;
   /** Digest of what would be committed: checked against the reviewed one on every attempt. */
   digestOf?(inspection: BootstrapExecutionInspection): string;
@@ -658,7 +668,7 @@ function bootstrapFailure(failure: PushFailure): ExecuteRepoBootstrapOutcome {
   return { ok: false, status: BOOTSTRAP_FAILURE_STATUS[failure], error: failure, message: PUSH_FAILURE_TEXT[failure] };
 }
 
-/** Checks, commits, and compare-and-swaps a bootstrap without embedding HTTP or storage concerns. */
+/** Submit each reviewed bootstrap as a single conditional gateway write. */
 export async function executeRepoBootstrap(deps: ExecuteRepoBootstrapDeps, req: ExecuteRepoBootstrapRequest): Promise<ExecuteRepoBootstrapOutcome> {
   const attempts = deps.maxAttempts ?? 3;
   for (let attempt = 1; attempt <= attempts; attempt++) {
@@ -691,17 +701,13 @@ export async function executeRepoBootstrap(deps: ExecuteRepoBootstrapDeps, req: 
     const author = req.authorEmail ? { name: inspection.username, email: req.authorEmail } : undefined;
     try {
       const commit = inspection.sha
-        ? await deps.createMultiFileCommit(inspection.sha, inspection.commitFiles ?? inspection.proposedFiles, inspection.commitMessage, author)
-        : await deps.seedEmptyRepoFiles(inspection.proposedFiles, inspection.commitMessage, author);
-      if (!inspection.sha) {
-        return { ok: true, commitSha: commit.sha, files: inspection.proposedFiles.map((f) => f.path), memberName: inspection.username, attempts: attempt };
-      }
-      await deps.compareAndSwapBranch(inspection.sha, commit.sha);
+        ? await deps.commitBootstrapAtHead(inspection.sha, inspection.commitFiles ?? inspection.proposedFiles, inspection.commitMessage, author, inspection.status === "needs_member" ? "join" : "commit")
+        : await deps.initializeViaGateway(inspection.proposedFiles, inspection.commitMessage, author);
       return { ok: true, commitSha: commit.sha, files: inspection.proposedFiles.map((f) => f.path), memberName: inspection.username, attempts: attempt };
     } catch (error) {
       const status = deps.statusOf?.(error) ?? null;
       if (status === null) throw error;
-      const now = await deps.tryHeadSha().catch(() => null);
+      const now = await deps.gatewayHead().catch(() => null);
       if (now && now !== inspection.sha) continue;
       return bootstrapFailure(status === 0 ? "unavailable" : classifyPushFailure(status, String((error as Error).message ?? "")));
     }
@@ -710,7 +716,7 @@ export async function executeRepoBootstrap(deps: ExecuteRepoBootstrapDeps, req: 
 }
 
 export type BootstrapRouteRepo = { id: string; installationId: number | null; storageProvider?: "byo_github" | "managed_github"; githubRepo: string; defaultBranch: string; enabled: boolean };
-export type BootstrapRepoSource = { apiUrl: string; owner: string; name: string; branch: string; token: string };
+export type BootstrapRepoSource = { branch: string; repoPath: string; caller: { iss?: string; sub: string; emails: string[] } };
 
 export type BootstrapRouteDeps<Repo extends BootstrapRouteRepo = BootstrapRouteRepo> = {
   appOrigin(req: Request): string | undefined;
@@ -720,25 +726,20 @@ export type BootstrapRouteDeps<Repo extends BootstrapRouteRepo = BootstrapRouteR
   /** The caller's own, recent proof of GitHub write access to this repository, if any. */
   verifiedAccess(req: Request, target: { userId: string; orgId: string; repoId: string; installationId: number | null }): { login: string } | null;
   findOrgRepoById(orgId: string, id: string): Promise<Repo | null>;
-  readToken(repo: Repo): Promise<string>;
-  repoToken(repo: Repo): Promise<{ token: string }>;
+  gatewayRepoPath?(orgId: string, repo: Repo): string | Promise<string>;
   /**
    * Keyed digest of what a person reviewed. Keyed because it also covers lines they aren't shown: a
    * plain hash would let them check guesses about those.
    */
   reviewDigest(content: string): string;
   issuer(): string;
-  githubApiUrl(): string;
   githubWebUrl(): string;
-  tryHeadSha(src: BootstrapRepoSource): Promise<string | null>;
-  tryRawText(src: BootstrapRepoSource, sha: string, path: string): Promise<string | null>;
-  loadAclFilesAt(src: BootstrapRepoSource, sha: string): Promise<ExistingRepoAcl>;
-  createMultiFileCommit(src: BootstrapRepoSource, parent: string, files: BootstrapChange[], message: string, author?: { name: string; email: string }): Promise<{ sha: string }>;
-  seedEmptyRepoFiles(src: BootstrapRepoSource, files: BootstrapFile[], message: string, author?: { name: string; email: string }): Promise<{ sha: string }>;
-  compareAndSwapBranch(src: BootstrapRepoSource, before: string, after: string): Promise<void>;
+  gatewayHead(src: BootstrapRepoSource): Promise<string | null>;
+  readGatewayPolicyFile(src: BootstrapRepoSource, sha: string, path: string): Promise<string | null>;
+  readGatewayAcl(src: BootstrapRepoSource, sha: string): Promise<ExistingRepoAcl>;
+  commitBootstrapAtHead(src: BootstrapRepoSource, parent: string, files: BootstrapChange[], message: string, author: { name: string; email: string } | undefined, operation: "join" | "commit"): Promise<{ sha: string }>;
+  initializeViaGateway(src: BootstrapRepoSource, files: BootstrapFile[], message: string, author?: { name: string; email: string }): Promise<{ sha: string }>;
   statusOf(err: unknown): number | null;
-  isTokenError(err: unknown): boolean;
-  isNoWriteTokenError(err: unknown): boolean;
 };
 
 type BootstrapContext<Repo extends BootstrapRouteRepo = BootstrapRouteRepo> = {
@@ -760,20 +761,20 @@ async function bootstrapContext<Repo extends BootstrapRouteRepo>(req: Request, i
   if (!identity || !repo || !repo.enabled) return null;
   const verified = deps.verifiedAccess(req, { userId: session.userId, orgId: session.orgId, repoId: repo.id, installationId: repo.installationId });
   if (write && !verified) return "unverified";
-  const token = write ? (await deps.repoToken(repo)).token : await deps.readToken(repo);
   const [owner, name] = repo.githubRepo.split("/");
-  return { orgId: session.orgId, identity, repo, src: { apiUrl: deps.githubApiUrl(), owner, name, branch: repo.defaultBranch, token }, verified };
+  const repoPath = deps.gatewayRepoPath ? await deps.gatewayRepoPath(session.orgId, repo) : `${owner}/${name}`;
+  return { orgId: session.orgId, identity, repo, src: { branch: repo.defaultBranch, repoPath, caller: { ...identity, iss: deps.issuer() } }, verified };
 }
 
 async function inspectRouteBootstrap<Repo extends BootstrapRouteRepo>(ctx: BootstrapContext<Repo>, deps: BootstrapRouteDeps<Repo>, username?: string): Promise<BootstrapExecutionInspection> {
   const issuerUrl = deps.issuer();
   if (!issuerUrl) throw new BootstrapError("issuer_missing", "OIDC issuer is not configured.");
-  const sha = await deps.tryHeadSha(ctx.src);
-  const [identitiesText, usersText] = sha ? await Promise.all([deps.tryRawText(ctx.src, sha, IDENTITIES_PATH), deps.tryRawText(ctx.src, sha, USERS_PATH)]) : [null, null];
+  const sha = await deps.gatewayHead(ctx.src);
+  const [identitiesText, usersText] = sha ? await Promise.all([deps.readGatewayPolicyFile(ctx.src, sha, IDENTITIES_PATH), deps.readGatewayPolicyFile(ctx.src, sha, USERS_PATH)]) : [null, null];
   const needsAclScan = !!sha && identitiesText === null && usersText === null;
-  const existingAcl = needsAclScan ? await deps.loadAclFilesAt(ctx.src, sha) : null;
+  const existingAcl = needsAclScan ? await deps.readGatewayAcl(ctx.src, sha) : null;
   const joining = !!ctx.verified && !!sha && !needsAclScan;
-  const permissionsText = joining ? await deps.tryRawText(ctx.src, sha, ".permissions") : null;
+  const permissionsText = joining ? await deps.readGatewayPolicyFile(ctx.src, sha, ".permissions") : null;
   return buildBootstrapInspection({
     sha,
     identitiesText,
@@ -825,11 +826,7 @@ export async function handleBootstrapGet<Repo extends BootstrapRouteRepo>(req: R
   }
 }
 
-/**
- * Handles the one direct GitHub write boundary in the web app. This route is intentionally limited
- * to initial onboarding, before `.org/identities.yaml` exists, and keeps the matching folder and
- * reserved-name validation in this module. Every post-bootstrap mutation uses the gateway.
- */
+/** The gateway checks the leased tree before publishing the reviewed bootstrap. */
 export async function handleBootstrapPost<Repo extends BootstrapRouteRepo>(req: Request, id: string, deps: BootstrapRouteDeps<Repo>): Promise<Response> {
   if (!checkOrigin(req.headers.get("origin"), deps.appOrigin(req))) return bootstrapFail(403, "bad_origin");
   const body = (await req.json().catch(() => null)) as { confirm?: unknown; username?: unknown; join?: unknown; digest?: unknown } | null;
@@ -846,10 +843,9 @@ export async function handleBootstrapPost<Repo extends BootstrapRouteRepo>(req: 
     const result = await executeRepoBootstrap(
       {
         inspect: (username) => inspectRouteBootstrap(c, deps, username),
-        tryHeadSha: () => deps.tryHeadSha(c.src),
-        createMultiFileCommit: (parent, files, message, author) => deps.createMultiFileCommit(c.src, parent, files, message, author),
-        seedEmptyRepoFiles: (files, message, author) => deps.seedEmptyRepoFiles(c.src, files, message, author),
-        compareAndSwapBranch: (before, after) => deps.compareAndSwapBranch(c.src, before, after),
+        gatewayHead: () => deps.gatewayHead(c.src),
+        commitBootstrapAtHead: (parent, files, message, author, operation) => deps.commitBootstrapAtHead(c.src, parent, files, message, author, operation),
+        initializeViaGateway: (files, message, author) => deps.initializeViaGateway(c.src, files, message, author),
         statusOf: (err) => deps.statusOf(err),
         digestOf: (i) => deps.reviewDigest(reviewedContent(i)),
       },
@@ -864,10 +860,6 @@ export async function handleBootstrapPost<Repo extends BootstrapRouteRepo>(req: 
       memberName: result.memberName,
     });
   } catch (err) {
-    if (deps.isTokenError(err)) {
-      const f: PushFailure = deps.isNoWriteTokenError(err) ? "no_write" : "unavailable";
-      return bootstrapFail(f === "no_write" ? 403 : 503, f, PUSH_FAILURE_TEXT[f]);
-    }
     console.error("bootstrap POST: unavailable");
     return bootstrapFail(503, "unavailable");
   }

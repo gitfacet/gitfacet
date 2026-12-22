@@ -20,12 +20,10 @@ export const MAX_ATTEMPTS = 3;
 export type SaveDeps = {
   /** Head of the branch and the rights model at that commit. */
   loadHead(): Promise<{ sha: string; model: RepoModel }>;
-  /** Current head sha only (cheap), used to tell a race from a refusal. */
-  headSha(): Promise<string>;
-  createCommit(parent: string, file: { path: string; text: string; message: string; author?: { name: string; email: string } }): Promise<{ sha: string }>;
-  /** Moves the branch from `before` to `after`, failing if it no longer points to `before`. */
-  compareAndSwap(before: string, after: string): Promise<void>;
-  /** Thrown errors that carry an HTTP status from GitHub (0: unreachable). */
+  /** Read the gateway head to distinguish a race from a refusal. */
+  gatewayHead(): Promise<string>;
+  commitAtHead(parent: string, file: { path: string; text: string; message: string; author?: { name: string; email: string } }): Promise<{ sha: string }>;
+  /** Thrown errors that carry an HTTP status from the gateway (0: unreachable). */
   statusOf(err: unknown): number | null;
 };
 
@@ -152,18 +150,17 @@ export async function saveFolderAccess(deps: SaveDeps, req: SaveRequest): Promis
 
     const email = identity.emails[0];
     try {
-      const commit = await deps.createCommit(head.sha, {
+      const commit = await deps.commitAtHead(head.sha, {
         path,
         text,
         message,
         author: email ? { name: me, email } : undefined,
       });
-      await deps.compareAndSwap(head.sha, commit.sha);
       return { ok: true, commitSha: commit.sha, path, attempts: attempt, ...(historyRewriteWarning ? { historyRewriteWarning } : {}) };
     } catch (err) {
       if (deps.statusOf(err) === null) throw err;
-      // updateRefs doesn't document the error for a failed beforeOid: look at the branch instead.
-      const now = await deps.headSha().catch(() => null);
+      // A concurrent push may have changed the leased head.
+      const now = await deps.gatewayHead().catch(() => null);
       if (now && now !== head.sha) continue; // someone pushed in between: check again on the new head
       return fromGitHubError(deps, err);
     }

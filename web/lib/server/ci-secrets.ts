@@ -31,10 +31,10 @@ export async function contextForSecret(req: Request, repoId: string, folder: unk
 
 export async function contextForSecretAs(orgId: string, repoId: string, folder: unknown, caller: { sub: string; emails: string[]; iss?: string }) {
   if (typeof folder !== "string" || folder.length > 1024 || folder.includes("//") || folder.split("/").some((part) => !part || part === "." || part === "..")) return null;
-  let target = await readableRepo(orgId, repoId).catch(() => null);
+  let target = await readableRepo(orgId, repoId, caller).catch(() => null);
   if ((!target || target instanceof Response) && /^[a-z0-9][a-z0-9_.-]{0,99}$/i.test(repoId)) {
     const managed = await findOrgManagedRepo(orgId, repoId).catch(() => null);
-    if (managed) target = await readableRepo(orgId, managed.id).catch(() => null);
+    if (managed) target = await readableRepo(orgId, managed.id, caller).catch(() => null);
   }
   if (!target || target instanceof Response) return null;
   const head = await target.deps.loadHead();
@@ -47,7 +47,7 @@ export async function visibleSecretFolders(repoId: string): Promise<string[] | n
   const session = await currentSession();
   const caller = await currentIdentity();
   if (!session?.orgId || !caller) return null;
-  const target = await readableRepo(session.orgId, repoId).catch(() => null);
+  const target = await readableRepo(session.orgId, repoId, caller).catch(() => null);
   if (!target || target instanceof Response) return null;
   const head = await target.deps.loadHead();
   return Object.keys(head.model.perms).filter((folder) => humanFolderAdmin(head.model, folder, caller)).sort();
@@ -72,8 +72,7 @@ export async function declarationCommitAs(orgId: string, ctx: Awaited<ReturnType
   doc.setIn(["secrets", "ci"], next);
   const text = doc.toString({ lineWidth: 0 });
   if (new TextEncoder().encode(text).length > MAX_PERMISSIONS_BYTES) throw new Error("permissions file exceeds 65536 bytes");
-  const commit = await writable.deps.createCommit(ctx.sha, { files: [{ path, text }], message: "Update CI secret declarations" });
-  await writable.deps.compareAndSwap(ctx.sha, commit.sha);
+  const commit = await writable.deps.commitAtHead(ctx.sha, { files: [{ path, text }], message: "Update CI secret declarations" });
   return commit.sha;
 }
 

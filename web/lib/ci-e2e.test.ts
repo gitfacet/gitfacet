@@ -1,3 +1,7 @@
+import { readFileSync } from "node:fs";
+import { verifiedCiCaller } from "./server/ci-caller.ts";
+import { directoryName } from "./acl.ts";
+import { fixtureGrant } from "./testing/ci-grant.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
@@ -66,27 +70,42 @@ test("end-to-end Foundation 4 lifecycle: no-secret isolation, sealed deposit, OI
       ".org/identities.yaml": [
         "version: 3",
         "identities:",
-        "  alice:\n    type: user\n    sub: user_alice",
+        "  alice:\n    type: user\n    email: pending@example.test",
         "  carole:\n    type: user\n    sub: user_carole",
         "  agent-prod:\n    type: service\n    sub: mch_prod",
       ].join("\n"),
       "app/prod/.permissions": `version: 2\ninherit: false\ngrants:\n  alice: admin\n${caroleReadsProd ? "  carole: read\n" : ""}  agent-prod: read\nsecrets:\n  ci: [${declaredSecrets.join(", ")}]\n`,
     };
-    return buildModel(Object.keys(files).map((p) => ({ path: p, type: "file" as const })), async (p) => files[p]);
+    return buildModel([{ path: "app", type: "dir" }, ...Object.keys(files).map((p) => ({ path: p, type: "file" as const }))], async (p) => files[p]);
   };
 
   // 4. Push:main + PR dispatch (with pr_number preserved) -> immediate push revocation removes LEGACY_TOKEN before GitHub cleanup!
   const modelAtDispatch = await makeRepoModel(["STRIPE_LIVE_KEY", "LEGACY_TOKEN"], true);
   const job = parseCiWorkflow("app/.gitfacet/ci.yaml", workflowText, "app").jobs.deploy;
   const nowMs = 1_760_000_000_000;
+  // Pending members have no sub in the directory. Dispatch and claim both
+  // need the current verified address, which is never stored in the run.
+  let verified = true;
+  const grantForCaller = async (model: typeof modelAtDispatch) => {
+    const caller = await verifiedCiCaller("user_alice", "https://id.test", async () => ({
+      rows: verified ? [{ email: "pending@example.test" }] : [],
+    }));
+    const trigger = directoryName(model.org, caller.sub, caller.emails, caller.iss);
+    if (!trigger) throw new Error("unlisted");
+    return fixtureGrant(model, job, "app", trigger, ["alice"]);
+  };
+  verified = false;
+  await assert.rejects(() => grantForCaller(modelAtDispatch), /unlisted/);
+  verified = true;
   const dispatched = authorizeDispatch({
+    grant: await grantForCaller(modelAtDispatch),
     model: modelAtDispatch,
     job,
     workflowDir: "app",
     workspaceId: wsId,
     repoId,
     ref: "feat/release",
-    headSha: "e".repeat(40),
+    upstreamHead: "e".repeat(40),
     triggerEvent: "pull_request",
     triggerIdentity: "alice",
     unmergedCommits: ["e".repeat(40)],
@@ -96,6 +115,7 @@ test("end-to-end Foundation 4 lifecycle: no-secret isolation, sealed deposit, OI
     now: new Date(nowMs),
   });
   assert.equal(dispatched.dispatched, true);
+  assert.doesNotMatch(JSON.stringify(dispatched.run), /pending@example/);
   assert.equal(dispatched.run.pr_number, 88);
 
   // Before claim, a Git push revokes LEGACY_TOKEN from main's .permissions (still present on GitHub!)
@@ -113,6 +133,7 @@ test("end-to-end Foundation 4 lifecycle: no-secret isolation, sealed deposit, OI
   const claimed = await claimCiJob({
     loadRun: async () => storedRun,
     loadMain: async () => ({
+      grant: await grantForCaller(modelAfterRevocation),
       model: modelAfterRevocation,
       workflowText,
       workflowPath: "app/.gitfacet/ci.yaml",
@@ -191,4 +212,62 @@ test("end-to-end Foundation 4 lifecycle: no-secret isolation, sealed deposit, OI
   await assert.rejects(() => getCiRunLogs(runDeps(modelCaroleRevoked), "carole", storedRun.job_id), CiRunNotFound);
   assert.equal(logCalls, 1);
   assert.equal(createHash("sha256").update(claimed.callback_token).digest("hex"), storedCallbackHash);
+});
+
+// The HTTP gateway test ci_dispatch_and_claim_resolve_subjects_and_pending_members
+// checks these exact caller/grant pairs against the repository in this fixture.
+test("dispatch and claim use the gateway decision with or without a verified email", async t => {
+  const contract = JSON.parse(readFileSync(new URL("../../server/crates/gateway/tests/fixtures/ci-callers.json", import.meta.url), "utf8"));
+  const workflowPath = ".gitfacet/ci.yaml";
+  const workflowText = contract.files[workflowPath];
+  const job = parseCiWorkflow(workflowPath, workflowText).jobs.build;
+  const model = await buildModel([], async () => { throw new Error("no local directory lookup"); });
+  const workspaceId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const repoId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const repoName = deriveNoSecretRunnerRepo(workspaceId, repoId);
+  const now = new Date("2026-01-01T00:00:00Z");
+  const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const key = { ...publicKey.export({ format: "jwk" }), kid: "e2e-k1", alg: "RS256", use: "sig" };
+  resetCiOidcCacheForTests();
+  const token = signOidc(privateKey, {
+    iss: "https://token.actions.githubusercontent.com", aud: "gitfacet-ci", exp: now.getTime() / 1000 + 300,
+    repository: `org/${repoName}`, workflow_ref: `org/${repoName}/.github/workflows/gitfacet-run.yml@refs/heads/main`, run_id: "7002",
+  });
+  assert.deepEqual(contract.cases.map(c => c.name), ["service", "bound", "pending_unverified", "pending_verified"]);
+  for (const scenario of contract.cases) {
+    await t.test(scenario.name, async () => {
+      const decision = async (sub: string) => {
+        const caller = await verifiedCiCaller(sub, "https://id.test", async () => ({
+          rows: scenario.name === "pending_verified" ? [{ email: "pending@example.test" }] : [],
+        }));
+        assert.deepEqual(caller, scenario.caller);
+        return scenario.grant;
+      };
+      const subject = scenario.caller.sub;
+      const grant = await decision(subject);
+      if (scenario.name === "pending_unverified") {
+        assert.equal(grant, null);
+        return;
+      }
+      assert.ok(grant);
+      const { run, dispatched } = authorizeDispatch({
+        grant, job, model, workflowDir: "", workspaceId, repoId, ref: "main", upstreamHead: "a".repeat(40),
+        triggerEvent: "push:main", triggerIdentity: grant.trigger, runner: { provider: "github_byo", org: "org", repoName, installationId: 7 }, now,
+      });
+      assert.equal(dispatched, true);
+      assert.equal(run.trigger_identity, grant.trigger);
+      const claimed = await claimCiJob({
+        loadRun: async () => run,
+        loadMain: async () => ({
+          grant: await decision(subject), model, workflowText, workflowPath, machineId: "mch_build",
+          cloneUrl: "https://gateway.test/org/repo.git", upstreamRepo: "org/repo",
+        }),
+        closeRefused: async () => assert.fail("claim unexpectedly refused"),
+        consume: async () => true,
+        mintJwt: async machine => { assert.equal(machine, "mch_build"); return { token: "scoped" }; },
+        oidc: { jwks: async () => ({ keys: [key] }) }, now: () => now,
+      }, { job_id: run.job_id, oidc_token: token });
+      assert.equal(claimed.token, "scoped");
+    });
+  }
 });

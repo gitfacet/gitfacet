@@ -1,0 +1,104 @@
+{
+  "caller": {
+    "iss": "https://id.test/",
+    "sub": "user_jane",
+    "emails": [
+      "jane@example.test"
+    ]
+  },
+  "username": "jane",
+  "cases": [
+    {
+      "name": "empty",
+      "operation": "commit",
+      "before": {},
+      "files": [
+        {
+          "path": ".org/identities.yaml",
+          "text": "version: 3\nidentities:\n  jane:\n    iss: https://id.test\n    sub: user_jane\n    email: jane@example.test\n"
+        },
+        {
+          "path": ".permissions",
+          "text": "version: 2\ngrants:\n  \"@all\": read\n  jane: admin\n"
+        },
+        {
+          "path": "README.md",
+          "text": "# Memory repository\n\nThis repository is ready for your team memory.\n"
+        }
+      ]
+    },
+    {
+      "name": "plain",
+      "operation": "commit",
+      "before": {
+        "README.md": "Existing README\n"
+      },
+      "files": [
+        {
+          "path": ".org/identities.yaml",
+          "text": "version: 3\nidentities:\n  jane:\n    iss: https://id.test\n    sub: user_jane\n    email: jane@example.test\n"
+        },
+        {
+          "path": ".permissions",
+          "text": "version: 2\ngrants:\n  \"@all\": read\n  jane: admin\n"
+        }
+      ]
+    },
+    {
+      "name": "root_with_comments",
+      "operation": "commit",
+      "before": {
+        ".permissions": "version: 2\n# Keep this policy\ngrants:\n  \"@all\": read # existing readers\n"
+      },
+      "files": [
+        {
+          "path": ".org/identities.yaml",
+          "text": "version: 3\nidentities:\n  jane:\n    iss: https://id.test\n    sub: user_jane\n    email: jane@example.test\n"
+        },
+        {
+          "path": ".permissions",
+          "text": "version: 2\n# Keep this policy\ngrants:\n  \"@all\": read # existing readers\n  \"jane\": admin\n"
+        }
+      ]
+    },
+    {
+      "name": "join_identities",
+      "operation": "join",
+      "before": {
+        ".org/identities.yaml": "# Members\nversion: 3\nidentities:\n  owner:\n    iss: https://id.test\n    sub: user_owner\n    email: owner@example.test\n",
+        ".permissions": "version: 2\ngrants:\n  owner: admin # preserve\n"
+      },
+      "files": [
+        {
+          "path": ".org/identities.yaml",
+          "text": "# Members\nversion: 3\nidentities:\n  owner:\n    iss: https://id.test\n    sub: user_owner\n    email: owner@example.test\n  jane:\n    iss: https://id.test\n    sub: user_jane\n"
+        },
+        {
+          "path": ".permissions",
+          "text": "version: 2\ngrants:\n  owner: admin # preserve\n  \"jane\": admin\n"
+        }
+      ]
+    },
+    {
+      "name": "join_users",
+      "operation": "join",
+      "before": {
+        ".org/users.yaml": "version: 2\nusers:\n  owner:\n    iss: https://id.test\n    sub: user_owner\n    email: owner@example.test\n"
+      },
+      "files": [
+        {
+          "path": ".org/identities.yaml",
+          "text": "version: 3\nidentities:\n  owner:\n    iss: https://id.test\n    sub: user_owner\n    email: owner@example.test\n  jane:\n    iss: https://id.test\n    sub: user_jane\n"
+        },
+        {
+          "path": ".org/users.yaml",
+          "text": null
+        },
+        {
+          "path": ".permissions",
+          "text": "version: 2\ngrants:\n  \"jane\": admin\n"
+        }
+      ]
+    }
+  ]
+}

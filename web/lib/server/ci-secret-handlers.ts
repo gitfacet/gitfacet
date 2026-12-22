@@ -36,7 +36,7 @@ export function secretHandlers(req: Request, workspace: string, repoId: string, 
       if (!orgId) throw new Error("Missing session");
       await declarationCommitAs(orgId, authorized(c), names);
     },
-    async reconcile(c) { await reconcileRepositoryCiSecrets(workspace, c.repoId); },
+    async reconcile(c) { await reconcileRepositoryCiSecrets(workspace, c.repoId, authorized(c).caller); },
     checkOrigin: request => !request.headers.has("origin") || checkOrigin(request.headers.get("origin"), process.env.APP_URL),
   };
 }

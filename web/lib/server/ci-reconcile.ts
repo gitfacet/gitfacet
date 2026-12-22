@@ -1,10 +1,13 @@
 import "server-only";
+import type { FacetCaller } from "@/lib/gateway-facet";
 import { clampReconcileDeletes, clampReconcileWork, reconcileRunnerSecrets, type OrphanRow, type ReconcileBackend, type RunnerTarget } from "@/lib/ci-reconcile";
 import { runnerBackend } from "@/lib/server/ci-runners";
-import { runnerName, type RunnerTarget as ProviderTarget } from "../ci-provider";
+import type { RunnerTarget as ProviderTarget } from "../ci-provider";
 import { RunnerRepoNotFoundError } from "@/lib/ci-runners";
 import { runnerTarget } from "@/lib/server/ci-secrets";
-import { readableRepo } from "@/lib/server/repo-write";
+import { sweepKnownRunners } from "./ci-sweep";
+import { findOrgRepoById } from "./repo-access";
+import { gatewayRepoPath } from "../workspace-paths";
 import { store } from "@/lib/server/store";
 import { query, type Queryable } from "@/lib/server/db";
 
@@ -34,23 +37,31 @@ function isMissingRunner(error: unknown): boolean {
   return typeof error === "object" && error !== null && Number((error as { status?: unknown }).status) === 404;
 }
 
-export async function reconcileRepositoryCiSecrets(workspaceSlug: string, repoId: string, options: Parameters<typeof reconcileRunnerSecrets>[3] = {}) {
+export async function reconcileRepositoryCiSecrets(workspaceSlug: string, repoId: string, caller: FacetCaller, options: Parameters<typeof reconcileRunnerSecrets>[3] = {}) {
   const workspace = await store.getWorkspaceBySlug(workspaceSlug);
   if (!workspace) return { inspected: 0, recorded: 0, deleted: 0, cleared: 0 };
-  const targetRepo = await readableRepo(workspace.orgId, repoId);
-  if (targetRepo instanceof Response) return { inspected: 0, recorded: 0, deleted: 0, cleared: 0 };
-  const head = await targetRepo.deps.loadHead();
-  const orphanStore = createPostgresOrphanStore();
-  const current = await runnerTarget(targetRepo.repo);
+  const repo = await findOrgRepoById(workspace.orgId, repoId);
   let total = { inspected: 0, recorded: 0, deleted: 0, cleared: 0 };
-  const visited = new Set<string>();
+  if (!repo?.enabled || repo.workspaceId !== workspace.id ||
+      (repo.storageProvider === "managed_github" && repo.provisioningState !== "ready")) return total;
+  const current = await runnerTarget(repo);
   const configuredWork = clampReconcileWork(options.maxWork);
   const configuredDeletes = clampReconcileDeletes(options.maxDeletes, configuredWork);
+  // Only ask about runners already provisioned for this installation. Sample
+  // within the per-sweep budget so a large history cannot starve later rows.
+  const { rows } = await query<{ runner_repo: string }>(
+    `SELECT runner_repo FROM ci_runner_repos
+     WHERE repo_id = $1 AND lower(runner_org) = lower($2) AND installation_id = $3
+     ORDER BY random() LIMIT $4`,
+    [repo.id, current.org, String(current.installationId), configuredWork],
+  );
+  if (!rows.length) return total;
+  const names = rows.map(row => row.runner_repo);
+  const orphanStore = createPostgresOrphanStore();
   let remainingWork = configuredWork;
   let remainingDeletes = configuredDeletes;
   const sweep = async (runner: ProviderTarget, declared: string[], historical = false) => {
-    if (visited.has(runner.repoName) || remainingWork <= 0) return;
-    visited.add(runner.repoName);
+    if (remainingWork <= 0) return;
     const client = runnerBackend(runner);
     let missingRunner = false;
     const backend: ReconcileBackend = {
@@ -75,7 +86,7 @@ export async function reconcileRepositoryCiSecrets(workspaceSlug: string, repoId
     remainingDeletes = Math.max(0, remainingDeletes - result.deleted);
     if (historical && (missingRunner || (!result.truncated && result.remaining === 0))) {
       await query("DELETE FROM ci_runner_orphans WHERE runner_repo = $1", [runner.repoName]);
-      await query("DELETE FROM ci_runner_repos WHERE repo_id = $1 AND runner_repo = $2", [targetRepo.repo.id, runner.repoName]);
+      await query("DELETE FROM ci_runner_repos WHERE repo_id = $1 AND runner_repo = $2", [repo.id, runner.repoName]);
     }
     total = {
       inspected: total.inspected + result.inspected,
@@ -84,22 +95,10 @@ export async function reconcileRepositoryCiSecrets(workspaceSlug: string, repoId
       cleared: total.cleared + result.cleared,
     };
   };
-  for (const folder of Object.keys(head.model.perms)) {
-    const perm = head.model.perms[folder];
-    if (!folder || perm.folder.inherit || perm.folder.grants.some((grant) => grant.principal === "@all")) continue;
-    const declared = perm.folder.secrets_ci || [];
-    const runner = { ...current, repoName: runnerName(current.provider, workspace.id, targetRepo.repo.id, folder) };
-    await sweep(runner, declared);
-  }
-  const { rows: oldRunners } = await query<{ runner_repo: string; runner_org: string; installation_id: string }>(
-    "SELECT runner_repo, runner_org, installation_id FROM ci_runner_repos WHERE repo_id = $1",
-    [targetRepo.repo.id],
-  );
-  for (const row of oldRunners) {
-    // Clearing or switching installations revokes background mutations as well.
-    if (row.runner_org.toLowerCase() !== current.org.toLowerCase() || Number(row.installation_id) !== current.installationId) continue;
-    await sweep({ ...current, repoName: row.runner_repo }, [], true);
-  }
+  await sweepKnownRunners({
+    repoPath: gatewayRepoPath(workspace.slug, repo), branch: repo.defaultBranch, caller,
+    workspaceId: workspace.id, repoId: repo.id, names,
+  }, (repoName, declared, historical) => sweep({ ...current, repoName }, declared, historical));
   return total;
 }
 

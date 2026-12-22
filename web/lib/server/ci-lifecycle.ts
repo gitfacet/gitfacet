@@ -5,20 +5,20 @@ import { syncCiCheckRun } from "./ci-check-runs.ts";
 import type { Queryable } from "./db.ts";
 
 // The caller supplies the same transaction for the run, its log and PR check.
-export async function insertCiRun(tx: Queryable, run: CiRun) {
+export async function insertCiRun(tx: Queryable, run: CiRun, triggerSubject: string) {
   await tx.query(
     `INSERT INTO ci_runs(
        job_id,workspace_id,repo_id,trigger_event,ref,head_sha,job_name,workflow_dir,workflow_digest,
        secrets_from,trigger_identity,branch_pushers,agent_identity,runner_repo,runner_org,
        runner_installation_id,log_scope_folders,status,conclusion,reason,claim_deadline,
-       timeout_minutes,ci_minutes_reserved,ci_minutes_used,pr_number,runner_provider
+       timeout_minutes,ci_minutes_reserved,ci_minutes_used,pr_number,runner_provider,trigger_subject
      ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14,$15,$16,$17::jsonb,
-              $18,$19,$20,$21,$22,$23,$24,$25,$26)`,
+              $18,$19,$20,$21,$22,$23,$24,$25,$26,$27)`,
     [run.job_id, run.workspace_id, run.repo_id, run.trigger_event, run.ref, run.head_sha, run.job_name,
       run.workflow_dir, run.workflow_digest, run.secrets_from ?? null, run.trigger_identity, JSON.stringify(run.branch_pushers),
       run.agent_identity, run.runner_repo, run.runner_org, run.runner_installation_id, JSON.stringify(run.log_scope_folders),
       run.status, run.conclusion ?? null, run.reason ?? null, run.claim_deadline, run.timeout_minutes, run.ci_minutes_reserved,
-      run.ci_minutes_used, run.pr_number ?? null, run.runner_provider],
+      run.ci_minutes_used, run.pr_number ?? null, run.runner_provider, triggerSubject],
   );
   await syncCiCheckRun(tx, run);
 }

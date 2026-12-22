@@ -15,13 +15,12 @@ export type IdentityDeps = {
   loadHead(): Promise<{ sha: string; model: RepoModel }>;
   /** Raw text of a file at a commit. */
   readText(sha: string, path: string): Promise<string>;
-  headSha(): Promise<string>;
-  createCommit(
+  gatewayHead(): Promise<string>;
+  commitAtHead(
     parent: string,
     change: { files: { path: string; text: string | null }[]; message: string; author?: { name: string; email: string } },
   ): Promise<{ sha: string }>;
-  compareAndSwap(before: string, after: string): Promise<void>;
-  /** Thrown errors that carry an HTTP status from GitHub (0: unreachable). */
+  /** Thrown errors that carry an HTTP status from the gateway (0: unreachable). */
   statusOf(err: unknown): number | null;
 };
 
@@ -210,12 +209,11 @@ export async function saveIdentityChange(
     }
     const email = req.caller.emails[0];
     try {
-      const commit = await deps.createCommit(head.sha, { ...edit, author: email ? { name: who.me, email } : undefined });
-      await deps.compareAndSwap(head.sha, commit.sha);
+      const commit = await deps.commitAtHead(head.sha, { ...edit, author: email ? { name: who.me, email } : undefined });
       return { ok: true, commitSha: commit.sha, attempts: attempt };
     } catch (err) {
       if (deps.statusOf(err) === null) throw err;
-      const now = await deps.headSha().catch(() => null);
+      const now = await deps.gatewayHead().catch(() => null);
       if (now && now !== head.sha) continue; // someone pushed in between: check again on the new head
       return fromGitHubError(deps, err);
     }

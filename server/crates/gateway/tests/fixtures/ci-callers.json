@@ -1,0 +1,74 @@
+{
+  "files": {
+    ".org/identities.yaml": "version: 3\nidentities:\n  bound: {iss: 'https://id.test', sub: user_bound}\n  pending: {email: pending@example.test}\n  agent-push: {type: service, sub: mch_push}\n  agent-build: {type: service, sub: mch_build}\n",
+    ".permissions": "version: 2\ngrants: {bound: write, pending: write, agent-push: write, agent-build: read}\n",
+    ".gitfacet/ci.yaml": "version: 1\njobs:\n  build:\n    on: push:main\n    as: agent-build\n    run: [echo ok]\n"
+  },
+  "cases": [
+    {
+      "name": "service",
+      "caller": {
+        "sub": "mch_push",
+        "iss": "https://id.test",
+        "emails": []
+      },
+      "grant": {
+        "trigger": "agent-push",
+        "agent": "agent-build",
+        "machine_id": "mch_build",
+        "scope": [
+          ""
+        ],
+        "pushers": [],
+        "digest": "f9468873ed313a9b3e9a7de711e124249c83cca53dc9b3bffcc5a72e2e1ba163"
+      }
+    },
+    {
+      "name": "bound",
+      "caller": {
+        "sub": "user_bound",
+        "iss": "https://id.test",
+        "emails": []
+      },
+      "grant": {
+        "trigger": "bound",
+        "agent": "agent-build",
+        "machine_id": "mch_build",
+        "scope": [
+          ""
+        ],
+        "pushers": [],
+        "digest": "f9468873ed313a9b3e9a7de711e124249c83cca53dc9b3bffcc5a72e2e1ba163"
+      }
+    },
+    {
+      "name": "pending_unverified",
+      "caller": {
+        "sub": "user_unverified",
+        "iss": "https://id.test",
+        "emails": []
+      },
+      "grant": null
+    },
+    {
+      "name": "pending_verified",
+      "caller": {
+        "sub": "user_verified",
+        "iss": "https://id.test",
+        "emails": [
+          "pending@example.test"
+        ]
+      },
+      "grant": {
+        "trigger": "pending",
+        "agent": "agent-build",
+        "machine_id": "mch_build",
+        "scope": [
+          ""
+        ],
+        "pushers": [],
+        "digest": "f9468873ed313a9b3e9a7de711e124249c83cca53dc9b3bffcc5a72e2e1ba163"
+      }
+    }
+  ]
+}

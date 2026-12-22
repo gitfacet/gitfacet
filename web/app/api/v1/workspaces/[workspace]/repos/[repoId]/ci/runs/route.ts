@@ -11,11 +11,11 @@ export async function GET(req: Request, { params }: { params: Promise<{ workspac
   const { workspace: slug, repoId: id } = await params;
   const ws = session?.orgId ? await store.getWorkspaceBySlug(slug).catch(() => null) : null;
   let target: Awaited<ReturnType<typeof readableRepo>> | null = null;
-  if (ws && session?.orgId === ws.orgId) {
-    target = await readableRepo(ws.orgId, id);
+  if (ws && identity && session?.orgId === ws.orgId) {
+    target = await readableRepo(ws.orgId, id, identity);
     if (target instanceof Response) {
       const managed = await findOrgManagedRepo(ws.orgId, id);
-      target = managed ? await readableRepo(ws.orgId, managed.id) : null;
+      target = managed ? await readableRepo(ws.orgId, managed.id, identity) : null;
     }
   }
   const headers = { "Cache-Control": "private, no-store" };

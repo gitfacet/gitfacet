@@ -14,7 +14,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ workspa
   const { workspace: slug, repoId: id, jobId } = await params;
   const ws = session?.orgId ? await store.getWorkspaceBySlug(slug).catch(() => null) : null;
   const repoRecord = ws && session?.orgId === ws.orgId ? await findOrgManagedRepo(ws.orgId, id) : null;
-  const found = ws && session?.orgId === ws.orgId ? await readableRepo(ws.orgId, repoRecord?.id ?? id) : null;
+  const found = ws && identity && session?.orgId === ws.orgId ? await readableRepo(ws.orgId, repoRecord?.id ?? id, identity) : null;
   const headers = { "Cache-Control": "private, no-store" };
   if (!session?.orgId || !identity || !ws || !found || found instanceof Response || found.repo.workspaceId !== ws.id) return Response.json({ error: "not_found", message: "Not found" }, { status: 404, headers });
   try {

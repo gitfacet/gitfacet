@@ -11,7 +11,8 @@ import { rateLimits } from "@/lib/server/rate-limit";
 import { clientIP } from "@/lib/client-ip";
 import { readLimited } from "@/lib/internal-api";
 import { machineClient } from "@/lib/server/session";
-import { readDepsFor } from "@/lib/server/repo-write";
+import { checkServiceAccount } from "@/lib/gateway-facet";
+import { gatewayRepoPath } from "@/lib/workspace-paths";
 import { store } from "@/lib/server/store";
 
 export const dynamic = "force-dynamic";
@@ -43,7 +44,10 @@ export async function POST(req: Request) {
     const out = await exchangeClientCredentials(
       {
         lookup: (clientId) => store.findClientCredential(clientId),
-        repoDeps: readDepsFor,
+        serviceAccount: (record, machineId) => {
+          if (!record.workspaceSlug) throw new Error("workspace slug is unavailable");
+          return checkServiceAccount({ repoPath: gatewayRepoPath(record.workspaceSlug, record.repo), branch: record.repo.defaultBranch, machineId });
+        },
         machines: machineClient(),
         touch: (id) => store.touchClientSecret(id),
         revokeAccount: (record) => store.unregisterServiceAccount({ machineId: record.machineId, workspaceId: record.repo.workspaceId, repoId: record.repo.id }),

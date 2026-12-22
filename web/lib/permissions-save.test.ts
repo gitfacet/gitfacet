@@ -37,20 +37,19 @@ function fakeRepo(states: { sha: string; files: Record<string, string> }[], opts
       branch = st.sha;
       return { sha: st.sha, model: await model(st.files) };
     },
-    async headSha() {
+    async gatewayHead() {
       return branch;
     },
-    async createCommit(parent, file) {
+    async commitAtHead(parent, file) {
       log.push(`commit on ${parent}: ${file.path}`);
-      return { sha: `new-${parent}` };
-    },
-    async compareAndSwap(before, after) {
+      const before = parent, after = `new-${parent}`;
       // Someone pushes right before our swap whenever a later state exists.
       if (loads < states.length) branch = states[loads].sha;
       if (opts.refuse && branch === before) throw opts.refuse;
       if (branch !== before) throw new FakeGitHubError(422, "ref moved");
       log.push(`swap ${before} -> ${after}`);
       branch = after;
+      return { sha: after };
     },
     statusOf: (err) => (err instanceof FakeGitHubError ? err.status : null),
   };

@@ -1,3 +1,4 @@
+import { fixtureGrant } from "./testing/ci-grant.ts";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
@@ -53,7 +54,7 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
   const pg = new PGlite();
   t.after(() => pg.close());
   await pg.exec("CREATE TABLE workspaces(id uuid PRIMARY KEY); CREATE TABLE workspace_repos(id uuid PRIMARY KEY, workspace_id uuid, UNIQUE(id,workspace_id))");
-  for (const migration of ["0011_pull_requests", "0012_ci_runner_settings", "0013_ci_runs", "0015_ci_fly_machines"]) {
+  for (const migration of ["0011_pull_requests", "0012_ci_runner_settings", "0013_ci_runs", "0015_ci_fly_machines", "0017_ci_trigger_subject"]) {
     await pg.exec(readFileSync(new URL("../db/migrations/" + migration + ".sql", import.meta.url), "utf8"));
   }
   await pg.query("INSERT INTO workspace_repos VALUES($1,$2)", [repo, workspace]);
@@ -150,7 +151,7 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
     if (req.url === "/api/internal/ci/claim") {
       const result = await claimCiJob({
         loadRun: id => load("job_id", id),
-        loadMain: async () => ({ model, workflowText, workflowPath: ".gitfacet/ci.yaml", cloneUrl: gitUrl + "/repo", upstreamRepo: "ci/repo", machineId: "mch_ci" }),
+        loadMain: async run => ({ grant: fixtureGrant(model, parseCiWorkflow(".gitfacet/ci.yaml", workflowText, "").jobs[run.job_name], "", "alice", ["alice"]), model, workflowText, workflowPath: ".gitfacet/ci.yaml", cloneUrl: gitUrl + "/repo", upstreamRepo: "ci/repo", machineId: "mch_ci" }),
         closeRefused: async () => assert.fail("claim unexpectedly refused"),
         consume: (...args) => db.withTransaction(tx => consumeCiRun(tx, ...args)),
         mintJwt: async (_, seconds, claims) => {
@@ -244,8 +245,9 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
     const client = createFlyCiClient(cfg);
     const runner = resolveRunnerTarget(workspace, repo, "prod", { org: null, installation_id: null }, env);
     const result = authorizeDispatch({
+      grant: fixtureGrant(model, parseCiWorkflow(".gitfacet/ci.yaml", workflowText, "").jobs[name], "", "alice", ["alice"]),
       model, job: parseCiWorkflow(".gitfacet/ci.yaml", workflowText, "").jobs[name],
-      workflowDir: "", workspaceId: workspace, repoId: repo, ref: "topic", headSha: head,
+      workflowDir: "", workspaceId: workspace, repoId: repo, ref: "topic", upstreamHead: head,
       triggerEvent: "pull_request", triggerIdentity: "alice", runner, pr_number: 1,
       unmergedCommits: [head], branchPushers: [{ commit_sha: head, pusher_identity: "alice" }],
     });
@@ -254,7 +256,8 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
     const revoked = structuredClone(model);
     revoked.perms.prod.folder.secrets_ci = [];
     assert.notEqual(dispatchDigest(parseCiWorkflow(".gitfacet/ci.yaml", workflowText, "").jobs[name], revoked, "fly"), run.workflow_digest);
-    await db.withTransaction(tx => insertCiRun(tx, run));
+    await db.withTransaction(tx => insertCiRun(tx, run, "user_alice"));
+    assert.equal((await db.query("SELECT trigger_subject FROM ci_runs WHERE job_id=$1", [run.job_id])).rows[0].trigger_subject, "user_alice");
     await check("queued");
     await client.ensureApp(runner.repoName, runner.org);
     if (failing) await client.setSecret(app, "SSH_KEY", pem);

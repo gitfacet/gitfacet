@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
@@ -7,7 +8,7 @@ import { GitHubWriteError, seedEmptyRepoFiles, tryHeadSha } from "./github.ts";
 import { reviewDigest } from "./github-state.ts";
 import type { FileDiff } from "./line-diff.ts";
 import { IDENTITIES_PATH } from "./identities.ts";
-import { BootstrapError, buildBootstrapInspection, buildCreateRepoUrl, deriveDirectoryUsername, executeRepoBootstrap, existingAclProblems, handleBootstrapGet, handleBootstrapPost, inspectRepoBootstrap, planBootstrapFiles, validateDirectoryUsername, validateNewRepoName, type BootstrapExecutionInspection, type BootstrapRouteDeps, type ExecuteRepoBootstrapDeps, type ExistingRepoAcl } from "./onboarding-bootstrap.ts";
+import { BootstrapError, buildBootstrapInspection, buildCreateRepoUrl, deriveDirectoryUsername, executeRepoBootstrap, existingAclProblems, handleBootstrapGet, handleBootstrapPost, inspectRepoBootstrap, planBootstrapFiles, planJoinFiles, validateDirectoryUsername, validateNewRepoName, type BootstrapExecutionInspection, type BootstrapRouteDeps, type ExecuteRepoBootstrapDeps, type ExistingRepoAcl } from "./onboarding-bootstrap.ts";
 
 test("derives safe, unique directory names", () => {
   const name = deriveDirectoryUsername("Alice+Team@example.com", ["alice-team"]);
@@ -190,16 +191,13 @@ test("enforces directory isolation: needs_member fails closed with 403 and discl
   const outcome = await executeRepoBootstrap(
     deps({
       inspect: async () => inspection,
-      createMultiFileCommit: async () => {
+      commitBootstrapAtHead: async () => {
         writeCalled = true;
         return { sha: "c".repeat(40) };
       },
-      seedEmptyRepoFiles: async () => {
+      initializeViaGateway: async () => {
         writeCalled = true;
         return { sha: "s".repeat(40) };
-      },
-      compareAndSwapBranch: async () => {
-        writeCalled = true;
       },
     }),
     { identity: { sub: "user_intruder", emails: ["alice@other.example"] }, issuerUrl: "https://issuer.example/" },
@@ -293,7 +291,7 @@ function executionInspection(overrides: Partial<BootstrapExecutionInspection> = 
 }
 
 function deps(overrides: Partial<ExecuteRepoBootstrapDeps> = {}): ExecuteRepoBootstrapDeps {
-  return { inspect: async () => executionInspection(), tryHeadSha: async () => "a".repeat(40), createMultiFileCommit: async () => ({ sha: "c".repeat(40) }), seedEmptyRepoFiles: async () => ({ sha: "s".repeat(40) }), compareAndSwapBranch: async () => {}, statusOf: () => null, ...overrides };
+  return { inspect: async () => executionInspection(), gatewayHead: async () => "a".repeat(40), commitBootstrapAtHead: async () => ({ sha: "c".repeat(40) }), initializeViaGateway: async () => ({ sha: "s".repeat(40) }), statusOf: () => null, ...overrides };
 }
 
 test("executeRepoBootstrap handles statuses, empty repos, concurrent directory race, protection, and write refusal", async () => {
@@ -302,12 +300,12 @@ test("executeRepoBootstrap handles statuses, empty repos, concurrent directory r
   assert.equal((await executeRepoBootstrap(deps({ inspect: async () => executionInspection({ status: "invalid_directory", canDirectCommit: false, proposedFiles: [] }) }), { identity: { sub: "u" }, issuerUrl: "https://issuer", username: "alice" })).status, 422);
 
   let seeded = false;
-  const empty = await executeRepoBootstrap(deps({ inspect: async () => executionInspection({ status: "empty_repo", sha: null }), seedEmptyRepoFiles: async () => { seeded = true; return { sha: "s" }; } }), { identity: { sub: "u" }, issuerUrl: "https://issuer", username: "alice" });
+  const empty = await executeRepoBootstrap(deps({ inspect: async () => executionInspection({ status: "empty_repo", sha: null }), initializeViaGateway: async () => { seeded = true; return { sha: "s" }; } }), { identity: { sub: "u" }, issuerUrl: "https://issuer", username: "alice" });
   assert.equal(empty.ok, true);
   assert.equal(seeded, true);
 
   let attempt = 0;
-  const raced = await executeRepoBootstrap(deps({ inspect: async () => executionInspection({ sha: "a".repeat(40) }), compareAndSwapBranch: async () => { attempt++; if (attempt === 1) throw Object.assign(new Error("ref moved"), { status: 422 }); }, tryHeadSha: async () => attempt === 1 ? "b".repeat(40) : "a".repeat(40), statusOf: (e) => (e as { status: number }).status }), { identity: { sub: "u" }, issuerUrl: "https://issuer", username: "alice" });
+  const raced = await executeRepoBootstrap(deps({ inspect: async () => executionInspection({ sha: "a".repeat(40) }), commitBootstrapAtHead: async () => { attempt++; if (attempt === 1) throw Object.assign(new Error("ref moved"), { status: 422 }); return { sha: "c" }; }, gatewayHead: async () => attempt === 1 ? "b".repeat(40) : "a".repeat(40), statusOf: (e) => (e as { status: number }).status }), { identity: { sub: "u" }, issuerUrl: "https://issuer", username: "alice" });
   assert.equal(raced.ok, true);
 
   // If a concurrent commit adds another user's directory during CAS, retry sees needs_member and refuses with 403.
@@ -319,10 +317,10 @@ test("executeRepoBootstrap handles statuses, empty repos, concurrent directory r
         if (raceAttempt === 1) return executionInspection({ sha: "a".repeat(40) });
         return executionInspection({ status: "needs_member", sha: "b".repeat(40), canDirectCommit: false, proposedFiles: [] });
       },
-      compareAndSwapBranch: async () => {
+      commitBootstrapAtHead: async () => {
         throw Object.assign(new Error("ref moved"), { status: 422 });
       },
-      tryHeadSha: async () => "b".repeat(40),
+      gatewayHead: async () => "b".repeat(40),
       statusOf: (e) => (e as { status: number }).status,
     }),
     { identity: { sub: "u" }, issuerUrl: "https://issuer", username: "alice" },
@@ -333,24 +331,24 @@ test("executeRepoBootstrap handles statuses, empty repos, concurrent directory r
     assert.equal(concurrentDir.error, "forbidden");
   }
 
-  const protectedResult = await executeRepoBootstrap(deps({ compareAndSwapBranch: async () => { throw Object.assign(new Error("Repository rule violations found"), { status: 422 }); }, statusOf: (e) => (e as { status: number }).status }), { identity: { sub: "u" }, issuerUrl: "https://issuer", username: "alice" });
+  const protectedResult = await executeRepoBootstrap(deps({ commitBootstrapAtHead: async () => { throw Object.assign(new Error("Repository rule violations found"), { status: 422 }); }, statusOf: (e) => (e as { status: number }).status }), { identity: { sub: "u" }, issuerUrl: "https://issuer", username: "alice" });
   assert.deepEqual(protectedResult, { ok: false, status: 409, error: "protected", message: "main is protected on GitHub (branch protection or a ruleset), so GitFacet can't commit to it directly. Allow the GitFacet app to bypass the rule, or change the file through a pull request." });
 
-  const conflictResult = await executeRepoBootstrap(deps({ seedEmptyRepoFiles: async () => { throw Object.assign(new Error("sha does not match"), { status: 422 }); }, inspect: async () => executionInspection({ status: "empty_repo", sha: null }), tryHeadSha: async () => null, statusOf: (e) => (e as { status: number }).status }), { identity: { sub: "u" }, issuerUrl: "https://issuer", username: "alice" });
+  const conflictResult = await executeRepoBootstrap(deps({ initializeViaGateway: async () => { throw Object.assign(new Error("sha does not match"), { status: 422 }); }, inspect: async () => executionInspection({ status: "empty_repo", sha: null }), gatewayHead: async () => null, statusOf: (e) => (e as { status: number }).status }), { identity: { sub: "u" }, issuerUrl: "https://issuer", username: "alice" });
   assert.equal(conflictResult.ok, false);
   if (!conflictResult.ok) {
     assert.equal(conflictResult.status, 409);
     assert.equal(conflictResult.error, "conflict");
   }
 
-  const missingBranchResult = await executeRepoBootstrap(deps({ seedEmptyRepoFiles: async () => { throw Object.assign(new Error("Reference does not exist"), { status: 422 }); }, inspect: async () => executionInspection({ status: "empty_repo", sha: null }), tryHeadSha: async () => null, statusOf: (e) => (e as { status: number }).status }), { identity: { sub: "u" }, issuerUrl: "https://issuer", username: "alice" });
+  const missingBranchResult = await executeRepoBootstrap(deps({ initializeViaGateway: async () => { throw Object.assign(new Error("Reference does not exist"), { status: 422 }); }, inspect: async () => executionInspection({ status: "empty_repo", sha: null }), gatewayHead: async () => null, statusOf: (e) => (e as { status: number }).status }), { identity: { sub: "u" }, issuerUrl: "https://issuer", username: "alice" });
   assert.equal(missingBranchResult.ok, false);
   if (!missingBranchResult.ok) {
     assert.equal(missingBranchResult.status, 503);
     assert.equal(missingBranchResult.error, "unavailable");
   }
 
-  const refused = await executeRepoBootstrap(deps({ createMultiFileCommit: async () => { throw Object.assign(new Error("forbidden"), { status: 403 }); }, statusOf: (e) => (e as { status: number }).status }), { identity: { sub: "u" }, issuerUrl: "https://issuer", username: "alice" });
+  const refused = await executeRepoBootstrap(deps({ commitBootstrapAtHead: async () => { throw Object.assign(new Error("forbidden"), { status: 403 }); }, statusOf: (e) => (e as { status: number }).status }), { identity: { sub: "u" }, issuerUrl: "https://issuer", username: "alice" });
   assert.equal(refused.error, "no_write");
 });
 
@@ -441,21 +439,15 @@ function routeDeps(overrides: Partial<BootstrapRouteDeps> = {}): BootstrapRouteD
     currentIdentity: async () => ({ sub: "sub_1", emails: ["alice@example.com"] }),
     verifiedAccess: () => null,
     findOrgRepoById: async () => ({ id: "repo_1", installationId: 100, githubRepo: "acme/brain", defaultBranch: "main", enabled: true }),
-    readToken: async () => "read-tok",
-    repoToken: async () => ({ token: "write-tok" }),
     reviewDigest: (content) => reviewDigest(content, "k".repeat(32)),
     issuer: () => "https://issuer.example",
-    githubApiUrl: () => "https://api.github.com",
     githubWebUrl: () => "https://github.com",
-    tryHeadSha: async () => "a".repeat(40),
-    tryRawText: async () => null,
-    loadAclFilesAt: async () => ({ permFiles: [], groupFiles: [] }),
-    createMultiFileCommit: async () => ({ sha: "c".repeat(40) }),
-    seedEmptyRepoFiles: async () => ({ sha: "s".repeat(40) }),
-    compareAndSwapBranch: async () => {},
+    gatewayHead: async () => "a".repeat(40),
+    readGatewayPolicyFile: async () => null,
+    readGatewayAcl: async () => ({ permFiles: [], groupFiles: [] }),
+    commitBootstrapAtHead: async () => ({ sha: "c".repeat(40) }),
+    initializeViaGateway: async () => ({ sha: "s".repeat(40) }),
     statusOf: (err) => (err instanceof GitHubWriteError ? err.status : null),
-    isTokenError: (err) => (err as { name?: string })?.name === "TokenError",
-    isNoWriteTokenError: (err) => (err as { noWrite?: boolean })?.noWrite === true,
     ...overrides,
   };
 }
@@ -475,14 +467,12 @@ test("bootstrap route enforces authorization, ownership, enabled status, origin,
       body: JSON.stringify(body),
     });
 
-  let githubCalls = 0;
+  let gatewayCalls = 0;
   const counted = routeDeps({
-    readToken: async () => { githubCalls++; return "read-tok"; },
-    repoToken: async () => { githubCalls++; return { token: "write-tok" }; },
-    tryHeadSha: async () => { githubCalls++; return "a".repeat(40); },
+    gatewayHead: async () => { gatewayCalls++; return "a".repeat(40); },
   });
 
-  // Unauthenticated, non-admin member, foreign repo, and disabled repo all get 404 with zero GitHub/token calls.
+  // Unauthenticated, non-admin member, foreign repo, and disabled repo all get 404 with zero gateway calls.
   for (const override of [
     { currentSession: async () => null },
     { isOrgAdmin: async () => false },
@@ -497,7 +487,7 @@ test("bootstrap route enforces authorization, ownership, enabled status, origin,
     assert.equal(p.status, 404);
     assert.deepEqual(await p.json(), { error: "not_found" });
   }
-  assert.equal(githubCalls, 0);
+  assert.equal(gatewayCalls, 0);
 
   // Origin, confirm, and username input checks on POST.
   assert.equal((await handleBootstrapPost(postReq({ confirm: true }, "https://evil.example"), "repo_1", routeDeps())).status, 403);
@@ -512,11 +502,10 @@ test("bootstrap route enforces authorization, ownership, enabled status, origin,
   let wrote = false;
   const existingDir = "version: 3\nidentities:\n  owner:\n    admin: true\n    iss: https://issuer.example\n    sub: sub_owner\n    email: secret-owner@example.com\n";
   const needsMemberDeps = routeDeps({
-    tryRawText: async (_src, _sha, path) => (path === IDENTITIES_PATH ? existingDir : null),
-    loadAclFilesAt: async () => { aclScanned = true; return { permFiles: [], groupFiles: [] }; },
-    createMultiFileCommit: async () => { wrote = true; return { sha: "c".repeat(40) }; },
-    seedEmptyRepoFiles: async () => { wrote = true; return { sha: "s".repeat(40) }; },
-    compareAndSwapBranch: async () => { wrote = true; },
+    readGatewayPolicyFile: async (_src, _sha, path) => (path === IDENTITIES_PATH ? existingDir : null),
+    readGatewayAcl: async () => { aclScanned = true; return { permFiles: [], groupFiles: [] }; },
+    commitBootstrapAtHead: async () => { wrote = true; return { sha: "c".repeat(40) }; },
+    initializeViaGateway: async () => { wrote = true; return { sha: "s".repeat(40) }; },
   });
   const nmGet = await handleBootstrapGet(getReq(), "repo_1", needsMemberDeps);
   assert.equal(nmGet.status, 200);
@@ -537,13 +526,13 @@ test("bootstrap route enforces authorization, ownership, enabled status, origin,
   assert.equal((await nmPost.json() as { error: string }).error, "unverified");
   assert.equal(wrote, false);
 
-  // Missing branch returns 404 on both GET and POST; token refusal returns 403 no_write on POST.
-  const missingDeps = routeDeps({ verifiedAccess: verified, tryHeadSha: async () => { throw new GitHubWriteError(404, "Not Found"); } });
+  // Missing branch returns 404 on both GET and POST; gateway refusal returns 403 no_write on POST.
+  const missingDeps = routeDeps({ verifiedAccess: verified, gatewayHead: async () => { throw new GitHubWriteError(404, "Not Found"); } });
   assert.equal((await handleBootstrapGet(getReq(), "repo_1", missingDeps)).status, 404);
   assert.equal((await handleBootstrapPost(postReq({ confirm: true }), "repo_1", missingDeps)).status, 404);
 
-  const noWriteToken = routeDeps({ verifiedAccess: verified, repoToken: async () => { throw Object.assign(new Error("denied"), { name: "TokenError", noWrite: true }); } });
-  const tokenRes = await handleBootstrapPost(postReq({ confirm: true }), "repo_1", noWriteToken);
+  const noWriteGateway = routeDeps({ verifiedAccess: verified, gatewayHead: async () => { throw new GitHubWriteError(403, "denied"); } });
+  const tokenRes = await handleBootstrapPost(postReq({ confirm: true }), "repo_1", noWriteGateway);
   assert.equal(tokenRes.status, 403);
   assert.equal((await tokenRes.json() as { error: string }).error, "no_write");
 
@@ -578,12 +567,12 @@ function joinRequest(body?: unknown, query = "") {
 }
 
 function joinDeps(files: Record<string, string>, overrides: Partial<BootstrapRouteDeps> = {}) {
-  const commits: { files: { path: string; text: string | null }[]; message: string }[] = [];
+  const commits: { operation: string; files: { path: string; text: string | null }[]; message: string }[] = [];
   const d = routeDeps({
     verifiedAccess: verified,
-    tryRawText: async (_src, _sha, path) => files[path] ?? null,
-    createMultiFileCommit: async (_src, _parent, changed, message) => {
-      commits.push({ files: changed, message });
+    readGatewayPolicyFile: async (_src, _sha, path) => files[path] ?? null,
+    commitBootstrapAtHead: async (_src, _parent, changed, message, _author, operation) => {
+      commits.push({ files: changed, message, operation });
       return { sha: "c".repeat(40) };
     },
     ...overrides,
@@ -592,12 +581,12 @@ function joinDeps(files: Record<string, string>, overrides: Partial<BootstrapRou
 }
 
 test("without a GitHub proof nothing is written, even in a repository without a directory", async () => {
-  let tokens = 0;
-  const d = routeDeps({ repoToken: async () => { tokens++; return { token: "w" }; } });
+  let inspections = 0;
+  const d = routeDeps({ gatewayHead: async () => { inspections++; return null; } });
   const res = await handleBootstrapPost(joinRequest({ confirm: true }), "repo_1", d);
   assert.equal(res.status, 403);
   assert.equal(((await res.json()) as { error: string }).error, "unverified");
-  assert.equal(tokens, 0, "no write token is even requested");
+  assert.equal(inspections, 0, "the gateway is never called");
 });
 
 test("the proof is asked for this person, workspace and repository", async () => {
@@ -620,6 +609,7 @@ test("a verified writer joins an existing directory as repository admin, and see
   const res = await reviewAndCommit(d, { join: true });
   assert.equal(res.status, 200);
   assert.equal(commits.length, 1);
+  assert.equal(commits[0].operation, "join");
   const [directory, permissions] = commits[0].files;
   assert.ok(directory.text!.startsWith("# people\n"));
   const people = (parseDocument(directory.text!).toJS() as { identities: Record<string, unknown> }).identities;
@@ -739,11 +729,37 @@ test("the diff of a join shows the caller's lines only, and counts what it hides
 });
 
 test("without a GitHub proof there is no diff of an existing directory", async () => {
-  const d = routeDeps({ tryRawText: async (_s, _sha, path) => (path === IDENTITIES_PATH ? JOIN_DIRECTORY : null) });
+  const d = routeDeps({ readGatewayPolicyFile: async (_s, _sha, path) => (path === IDENTITIES_PATH ? JOIN_DIRECTORY : null) });
   assert.deepEqual(((await (await handleBootstrapGet(joinRequest(), "repo_1", d)).json()) as { diff: unknown }).diff, []);
 });
 
 test("a root .permissions the app can't rewrite is a conflict, not a crash", () => {
   const existingAcl = { permFiles: [{ path: ".permissions", text: 'version: 2\ngrants:\n  "@all": read\nfiles:\n  "a.md":\n    inherit: false\n    grants: {}\n' }], groupFiles: [] };
   assert.ok(existingAclProblems(existingAcl).some((p) => p.startsWith(".permissions:")));
+});
+
+test("joining preserves the existing root policy version and legacy settings", async () => {
+  const { d, commits } = joinDeps({ [IDENTITIES_PATH]: JOIN_DIRECTORY, ".permissions": "version: 1\npush_mode: direct\ngrants: {owner: write}\n" });
+  assert.equal((await reviewAndCommit(d, { join: true })).status, 200);
+  assert.deepEqual(parseDocument(commits[0].files[1].text!).toJS(), { version: 1, push_mode: "direct", grants: { owner: "write", alice: "admin" } });
+});
+
+test("web onboarding plans match the gateway contract byte for byte", async t => {
+  const fixture = JSON.parse(readFileSync(new URL("../../server/crates/gateway/tests/fixtures/onboarding.json", import.meta.url), "utf8"));
+  const input = { username: fixture.username, issuerUrl: fixture.caller.iss, identity: fixture.caller };
+  assert.deepEqual(fixture.cases.map(c => c.name), ["empty", "plain", "root_with_comments", "join_identities", "join_users"]);
+  for (const { name, operation, before, files } of fixture.cases) {
+    await t.test(name, () => {
+      const directory = [IDENTITIES_PATH, ".org/users.yaml"].find(path => Object.hasOwn(before, path));
+      const root = before[".permissions"];
+      assert.equal(operation, directory ? "join" : "commit");
+      const planned = directory
+        ? planJoinFiles({ ...input, directory: { path: directory, text: before[directory] }, permissionsText: root ?? null }).files
+        : planBootstrapFiles({
+            ...input, isEmptyRepo: !Object.keys(before).length, hasPermissions: root !== undefined,
+            existingAcl: { permFiles: root ? [{ path: ".permissions", text: root }] : [], groupFiles: [] },
+          });
+      assert.deepEqual(planned, files);
+    });
+  }
 });

@@ -567,6 +567,7 @@ export function memoryStore(
         return null;
       return {
         machineId: a.machineId,
+        workspaceSlug: s.workspaces.find((w) => w.id === repo.workspaceId)?.slug,
         repo,
         secrets: s.clientSecrets
           .filter((c) => c.machineId === a.machineId)

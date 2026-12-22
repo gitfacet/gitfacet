@@ -1,3 +1,4 @@
+import { fixtureGrant } from "./testing/ci-grant.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
@@ -89,7 +90,7 @@ test("mutual GitHub OIDC claim verifies JWKS + rotation, binds run_id atomically
     runner_repo: runnerRepo,
     runner_org: "customer-ci",
     runner_installation_id: 9,
-    log_scope_folders: ["", "app/prod"],
+    log_scope_folders: ["", "app", "app/prod"],
     status: "queued",
     claim_deadline: new Date(nowMs + 600_000),
     timeout_minutes: 20,
@@ -121,6 +122,7 @@ test("mutual GitHub OIDC claim verifies JWKS + rotation, binds run_id atomically
   const makeDeps = (overrides: Partial<CiClaimDeps> = {}): CiClaimDeps => ({
     loadRun: async () => storedRun,
     loadMain: async () => ({
+      grant: fixtureGrant(freshModel, parsedJob, "app", "alice", ["alice"]),
       model: freshModel,
       workflowText: WORKFLOW_TEXT,
       workflowPath: "app/.gitfacet/ci.yaml",
@@ -208,6 +210,12 @@ test("mutual GitHub OIDC claim verifies JWKS + rotation, binds run_id atomically
   storedRun = { ...baseRun(), claim_deadline: new Date(nowMs - 1) };
   await assert.rejects(() => claimCiJob(makeDeps(), { job_id: storedRun.job_id, oidc_token: rotatedJwt }), CiClaimRefused);
 
+  storedRun = baseRun();
+  await assert.rejects(() => claimCiJob(makeDeps({
+    loadMain: async run => ({ ...await makeDeps().loadMain(run), grant: undefined! }),
+  }), { job_id: storedRun.job_id, oidc_token: rotatedJwt }), CiClaimRefused);
+  assert.equal(storedRun.status, "refused");
+
   // 5. Post-dispatch workflow digest / secrets_from drift closes run and refuses claim
   storedRun = baseRun();
   closedRefusedCount = 0;
@@ -215,6 +223,7 @@ test("mutual GitHub OIDC claim verifies JWKS + rotation, binds run_id atomically
   await assert.rejects(
     () => claimCiJob(makeDeps({
       loadMain: async () => ({
+        grant: fixtureGrant(freshModel, parsedJob, "app", "alice", ["alice"]),
         model: freshModel,
         workflowText: driftedWorkflow,
         workflowPath: "app/.gitfacet/ci.yaml",
@@ -235,6 +244,7 @@ test("mutual GitHub OIDC claim verifies JWKS + rotation, binds run_id atomically
   await assert.rejects(
     () => claimCiJob(makeDeps({
       loadMain: async () => ({
+        grant: fixtureGrant(revokedModel, parsedJob, "app", "alice", ["alice"]),
         model: revokedModel,
         workflowText: WORKFLOW_TEXT,
         workflowPath: "app/.gitfacet/ci.yaml",
@@ -252,6 +262,26 @@ test("mutual GitHub OIDC claim verifies JWKS + rotation, binds run_id atomically
   storedRun = { ...baseRun(), log_scope_folders: [""] };
   await assert.rejects(() => claimCiJob(makeDeps(), { job_id: storedRun.job_id, oidc_token: rotatedJwt }), CiClaimRefused);
   assert.equal(storedRun.status, "refused");
+
+  // The gateway rechecks the full ACL, including folders absent from the trigger's facet.
+  const grant = {
+    trigger: "alice", agent: "agent-prod", machine_id: "mch_prod",
+    digest: workflowDigest(parsedJob), pushers: ["alice"], scope: ["app", "app/prod"],
+  };
+  const withGrant = (current: typeof grant) => makeDeps({
+    loadMain: async run => ({ ...await makeDeps().loadMain(run), grant: current }),
+  });
+  const scopedRun = () => ({ ...baseRun(), log_scope_folders: [...grant.scope] });
+  for (const change of [{ scope: [...grant.scope, "new"] }, { pushers: [] }, { machine_id: "mch_other" }, { digest: "stale" }]) {
+    storedRun = scopedRun();
+    await assert.rejects(() => claimCiJob(withGrant({ ...grant, ...change }), {
+      job_id: storedRun.job_id, oidc_token: rotatedJwt,
+    }), CiClaimRefused);
+    assert.equal(storedRun.status, "refused");
+  }
+  storedRun = scopedRun();
+  const authorized = await claimCiJob(withGrant(grant), { job_id: storedRun.job_id, oidc_token: rotatedJwt });
+  assert.equal(authorized.token, "jwt_scoped_15m");
 
   // 7. Failing JWT mint never consumes the queued run
   storedRun = baseRun();

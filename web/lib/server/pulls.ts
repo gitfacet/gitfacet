@@ -61,7 +61,7 @@ export async function pullsFor(slug: string, repoKey: string, sub: string, byNam
     const secret = process.env.INTERNAL_API_SECRET;
     if (!secret || secret.length < 32) return;
     const upstreamRepo = repo.storageProvider === "managed_github" ? `${repo.storageOrg}/${repo.storageRepoName}` : repo.githubRepo;
-    const readable = await readableRepo(workspace.orgId, repo.id).catch(() => null);
+    const readable = await readableRepo(workspace.orgId, repo.id, actor).catch(() => null);
     const head = readable && !(readable instanceof Response) ? await readable.deps.loadHead().catch(() => null) : null;
     const triggerIdentity = head ? directoryName(head.model.org, actor.sub, actor.emails, actor.iss) : null;
     if (!triggerIdentity) return;

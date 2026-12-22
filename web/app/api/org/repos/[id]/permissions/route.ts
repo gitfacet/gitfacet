@@ -4,19 +4,16 @@
 // The commit is built on the exact head whose rights were checked and the branch is moved with a
 // compare-and-swap (lib/permissions-save.ts), so a concurrent push can never be overwritten or
 // slip in between the check and the write.
-import { GitHubWriteError, loadRepo, type RepoSource } from "@/lib/github";
-import { InstallationTokenError } from "@/lib/github-app";
 import { reviewedDigest } from "@/lib/commit-preview";
 import { PUSH_FAILURE_TEXT, type PushFailure } from "@/lib/permissions-edit";
 import { previewFolderAccess, saveFolderAccess } from "@/lib/permissions-save";
 import { checkOrigin } from "@/lib/org";
 import { currentIdentity, currentSession } from "@/lib/server/session";
-import { githubApiUrl, githubWebUrl } from "@/lib/server/env";
-import { readTokenForRepo } from "@/lib/server/github-token";
+import { githubWebUrl } from "@/lib/server/env";
 import { findOrgRepoById } from "@/lib/server/repo-access";
 import { store } from "@/lib/server/store";
 import { repoPublicId } from "@/lib/workspace-paths";
-import { writableRepo } from "@/lib/server/repo-write";
+import { readableRepo, writableRepo } from "@/lib/server/repo-write";
 
 export const dynamic = "force-dynamic";
 
@@ -82,33 +79,9 @@ export async function POST(
   };
   try {
     if (preview) {
-      let src: RepoSource;
-      try {
-        const token = await readTokenForRepo(repo);
-        const [owner, name] = repo.githubRepo.split("/");
-        src = {
-          apiUrl: githubApiUrl(),
-          owner,
-          name,
-          branch: repo.defaultBranch,
-          token,
-        };
-      } catch (err) {
-        const f: PushFailure =
-          err instanceof InstallationTokenError && err.failure !== "unavailable"
-            ? "no_write"
-            : "unavailable";
-        console.error("permissions: token unavailable");
-        return fail(f === "no_write" ? 403 : 503, f, PUSH_FAILURE_TEXT[f]);
-      }
-      const out = await previewFolderAccess(
-        {
-          loadHead: () => loadRepo(src),
-          statusOf: (err) =>
-            err instanceof GitHubWriteError ? err.status : null,
-        },
-        request,
-      );
+      const target = await readableRepo(session.orgId, id, identity);
+      if (target instanceof Response) return target;
+      const out = await previewFolderAccess(target.deps, request);
       return out.ok
         ? json({ ...out.preview, branch: repo.defaultBranch })
         : fail(out.status, out.error, out.message);
@@ -117,7 +90,7 @@ export async function POST(
     if (target instanceof Response) return target;
     const deps = {
       ...target.deps,
-      createCommit: (
+      commitAtHead: (
         parent: string,
         file: {
           path: string;
@@ -126,7 +99,7 @@ export async function POST(
           author?: { name: string; email: string };
         },
       ) =>
-        target.deps.createCommit(parent, {
+        target.deps.commitAtHead(parent, {
           files: [{ path: file.path, text: file.text }],
           message: file.message,
           author: file.author,
