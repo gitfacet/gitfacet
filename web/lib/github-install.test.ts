@@ -189,6 +189,46 @@ test("update without state, any other installation: GitHub sign-in first, then a
   assert.equal((await back()).redirect, "/?github_error=already_linked");
 });
 
+test("install with an unusable state: GitHub sign-in first, nothing written, then the chooser", async () => {
+  const alice = { userId: "user_alice", orgId: "org_acme" };
+  const cases: [string, (s: ReturnType<typeof setup>) => [ReturnType<typeof params>, string | null]][] = [
+    ["no state", (s) => [params("", { state: null }), s.nonce]],
+    ["cookie replaced by a second click", (s) => [params(s.state), "another-nonce"]],
+    ["expired", (s) => [params(createInstallState("user_alice", "org_acme", SECRET, NOW - 601, s.nonce).state), s.nonce]],
+  ];
+  for (const [name, make] of cases) {
+    const s = setup({ installations: [ORG_INST] });
+    const [query, nonce] = make(s);
+    const out = await handleCallback(query, alice, { install: nonce }, s.deps);
+    const url = new URL(out.redirect, "https://app.test");
+    assert.equal(url.pathname, "/login/oauth/authorize", name);
+    assert.deepEqual(s.revoked, [], `${name}: the code is never exchanged`);
+    assert.equal(s.store.state.writes, 0, name);
+    const back = await handleCallback({ code: "c0de", state: url.searchParams.get("state"), installation_id: null, setup_action: null }, alice, { install: out.cookies[0].value }, s.deps);
+    assert.equal(back.redirect, "/connect/choose", name);
+
+    const member = await handleCallback(query, alice, { install: nonce }, { ...s.deps, isOrgAdmin: async () => false });
+    assert.equal(member.redirect, "/?github_error=not_admin", name);
+  }
+});
+
+test("install without a code: GitHub sign-in for the organization in state", async () => {
+  const s = setup({ installations: [ORG_INST] });
+  const out = await handleCallback(params(s.state, { code: null }), { userId: "user_alice", orgId: "org_other" }, { install: s.nonce }, s.deps);
+  const url = new URL(out.redirect, "https://app.test");
+  assert.equal(url.pathname, "/login/oauth/authorize");
+  const payload = JSON.parse(Buffer.from(url.searchParams.get("state")!.split(".")[1], "base64url").toString());
+  assert.equal(payload.o, "org_acme");
+  assert.equal(s.store.state.writes, 0);
+});
+
+test("declined GitHub sign-in ends with an error, not another round trip", async () => {
+  const s = setup();
+  const declined = params(s.state, { code: null, installation_id: null, setup_action: null });
+  assert.equal((await handleCallback(declined, { userId: "user_alice", orgId: "org_acme" }, { install: s.nonce }, s.deps)).redirect, "/?github_error=state");
+  assert.equal((await handleCallback(declined, { userId: "user_alice", orgId: "org_acme" }, { install: null }, s.deps)).redirect, "/?github_error=state");
+});
+
 test("setup_action=request -> no writes", async () => {
   const s = setup();
   const out = await handleCallback(params(s.state, { setup_action: "request", installation_id: null, code: null }), { userId: "user_alice" }, { install: s.nonce }, s.deps);
@@ -198,8 +238,15 @@ test("setup_action=request -> no writes", async () => {
 
 test("invalid state, missing session, GitHub down", async () => {
   const s = setup();
-  assert.equal((await handleCallback(params(s.state), { userId: "user_eve" }, { install: s.nonce }, s.deps)).redirect, "/?github_error=state");
-  assert.equal((await handleCallback(params(s.state), { userId: "user_alice" }, { install: null }, s.deps)).redirect, "/?github_error=state");
+  const signIn = params(s.state, { installation_id: null, setup_action: null });
+  assert.equal((await handleCallback(signIn, { userId: "user_eve" }, { install: s.nonce }, s.deps)).redirect, "/?github_error=state");
+  assert.equal((await handleCallback(signIn, { userId: "user_alice" }, { install: null }, s.deps)).redirect, "/?github_error=state");
+  // Someone else's install link: Eve proves her own GitHub accounts, for her own workspace.
+  const eve = new URL((await handleCallback(params(s.state), { userId: "user_eve", orgId: "org_eve" }, { install: s.nonce }, s.deps)).redirect);
+  const payload = JSON.parse(Buffer.from(eve.searchParams.get("state")!.split(".")[1], "base64url").toString());
+  assert.deepEqual([payload.u, payload.o], ["user_eve", "org_eve"]);
+  assert.deepEqual(s.revoked, []);
+  assert.equal(s.store.state.writes, 0);
   assert.equal((await handleCallback(params(s.state), null, { install: s.nonce }, s.deps)).redirect, "/sign-in");
   const down = setup({ failExchange: true });
   assert.equal((await handleCallback(params(down.state), { userId: "user_alice" }, { install: down.nonce }, down.deps)).redirect, "/?github_error=github_unavailable");
