@@ -1174,8 +1174,65 @@ tofu_env_maps_storage_vars() {
     ' _ "$root/infra/scripts/tofu-env.sh"
 }
 check "tofu-env.sh: maps all nine GH_STORAGE_* values" tofu_env_maps_storage_vars
+# shellcheck disable=SC2016 # read the exported variables in the isolated child
+ci_env() {
+  env -i PATH="$PATH" HOME="${HOME:-/tmp}" "$@" bash -c '
+    source "$1"
+    jq -n "{app: (env.TF_VAR_github_ci_app | if . then fromjson else null end), audience: env.TF_VAR_github_ci_oidc_audience}"
+  ' _ "$root/infra/scripts/tofu-env.sh"
+}
+ci_app_values=(GH_CI_APP_ID=123 GH_CI_APP_SLUG=ci GH_CI_APP_PRIVATE_KEY=key GH_CI_APP_CLIENT_ID=client GH_CI_APP_CLIENT_SECRET=secret)
+ci_env_complete() {
+  ci_env "${ci_app_values[@]}" GH_CI_OIDC_AUDIENCE=custom |
+    jq -e '. == {app: {id:"123", slug:"ci", private_key:"key", client_id:"client", client_secret:"secret"}, audience:"custom"}' >/dev/null &&
+    ci_env GITHUB_CI_MODE=github "${ci_app_values[@]/#GH_/GITHUB_}" |
+    jq -e '.app.slug == "ci" and .audience == null' >/dev/null
+}
+check "tofu-env.sh: complete CI App and local GITHUB_CI_* fallback" ci_env_complete
+ci_env_partial() {
+  ci_env GH_CI_MODE=github GH_CI_APP_ID=canary-id GH_CI_APP_PRIVATE_KEY=canary-key GH_CI_OIDC_AUDIENCE=canary-aud \
+    >"$work/ci-partial.json" 2>"$work/ci-partial.err" &&
+    jq -e '.app == null and .audience == null' "$work/ci-partial.json" >/dev/null &&
+    [[ $(wc -l <"$work/ci-partial.err") -eq 1 ]] &&
+    grep -q 'GH_CI_APP_SLUG.*GH_CI_APP_CLIENT_ID.*GH_CI_APP_CLIENT_SECRET' "$work/ci-partial.err" &&
+    ! grep -q 'canary' "$work/ci-partial.err"
+}
+check "tofu-env.sh: partial CI App warns once with missing names only and stays unset" ci_env_partial
+ci_env_disabled() {
+  ci_env GH_CI_MODE=disabled "${ci_app_values[@]}" GH_CI_OIDC_AUDIENCE=custom |
+    jq -e '.app == null and .audience == null' >/dev/null
+}
+check "tofu-env.sh: disabled overrides complete CI App" ci_env_disabled
+ci_env_invalid() {
+  ! ci_env GH_CI_MODE=mock > /dev/null 2>"$work/ci-invalid.err" &&
+    grep -q 'GH_CI_MODE.*github.*disabled' "$work/ci-invalid.err"
+}
+check "tofu-env.sh: invalid CI mode fails with allowed modes" ci_env_invalid
+ci_workflow_env() {
+  python3 - "$1" "$2" <<'PY2'
+import json, subprocess, sys
+try:
+    import yaml
+    wf = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+except ImportError:
+    wf = json.loads(subprocess.check_output(
+        ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))", sys.argv[1]], text=True))
+jobs = {name: job["env"] for name, job in wf["jobs"].items() if "GH_STORAGE_APP_ID" in job.get("env", {})}
+if len(jobs) != int(sys.argv[2]):
+    sys.exit("unexpected number of storage App jobs")
+for job, env in jobs.items():
+    for source, keys in (("secrets", ("APP_ID", "APP_PRIVATE_KEY", "APP_CLIENT_ID", "APP_CLIENT_SECRET")),
+                         ("vars", ("APP_SLUG", "MODE", "OIDC_AUDIENCE"))):
+        for key in keys:
+            name = "GH_CI_" + key
+            if env.get(name) != "${{ %s.%s }}" % (source, name):
+                sys.exit(f"{job}: expected {source}.{name}")
+PY2
+}
+check "cd-saas.yml: each storage job passes all seven CI settings" ci_workflow_env "$wf/cd-saas.yml" 4
+check "infra-ci.yml: each storage job passes all seven CI settings" ci_workflow_env "$wf/infra-ci.yml" 1
 no_forbidden_github_secrets() {
-  ! grep -Eq 'secrets\.(GITHUB_APP_|GITHUB_STORAGE_)|vars\.(GITHUB_APP_|GITHUB_STORAGE_)|set_secret GITHUB_|set_variable GITHUB_' \
+  ! grep -Eq '(secrets|vars)\.(GITHUB_APP_|GITHUB_STORAGE_|GITHUB_CI_)|set_secret GITHUB_|set_variable GITHUB_|gh (secret|variable) set GITHUB_' \
     "$wf/infra-ci.yml" "$wf/cd-saas.yml" "$root/infra/github-app/create-app.sh" "$root/infra/github-app/create-storage-app.sh"
 }
 check "workflows and app helpers: no forbidden GITHUB_* secret or variable names" no_forbidden_github_secrets
@@ -1217,6 +1274,35 @@ create_app_resume_writes() { # positive control: a complete saved response write
     ! grep -Fq 'variable set' "$work/fake-gh.log"
 }
 check "create-app.sh: a complete --from-file writes six secrets (fake gh), then deletes the file" create_app_resume_writes
+
+ci_app_dry_run() {
+  create_app "$1" --ci --dry-run | jq -e --arg name "$2" --arg url "$3" '
+    .name == $name and .public == true and .url == $url and .request_oauth_on_install == true
+    and .callback_urls == [$url + "/api/github/ci/callback"] and (has("setup_url") | not)
+    and .redirect_url == "http://127.0.0.1:8765/created" and .hook_attributes.active == false
+    and (.hook_attributes.url | startswith($url + "/")) and .default_events == []
+    and .default_permissions == {administration:"write", actions:"write", contents:"write", secrets:"write",
+      actions_variables:"write", workflows:"write", metadata:"read", members:"read"}' >/dev/null
+}
+check "create-app.sh --ci: public staging App" ci_app_dry_run staging "GitFacet CI Staging" https://staging.gitfacet.com
+check "create-app.sh --ci: public production App" ci_app_dry_run production "GitFacet CI" https://gitfacet.com
+ci_app_resume() {
+  local f=$work/ci-app.json log=$work/fake-gh.log
+  : >"$log"
+  printf '%s\n' '{"id":1,"slug":"ci","pem":"key","client_id":"c"}' >"$f"
+  ! create_app staging --ci --from-file "$f" 2>/dev/null && [[ -f $f && ! -s $log ]] || return 1
+  printf '%s\n' '{"id":1,"slug":"ci","pem":"key","client_id":"c","client_secret":"s"}' >"$f"
+  ! create_app staging --from-file "$f" 2>/dev/null && [[ -f $f && ! -s $log ]] || return 1
+  create_app staging --ci --from-file "$f" >"$work/ci-app.out" &&
+    [[ ! -e $f && $(grep -c '^secret set ' "$log") == 4 && $(grep -c '^variable set ' "$log") == 1 ]] &&
+    grep -q '^secret set GH_CI_APP_ID --env staging ' "$log" &&
+    grep -q '^secret set GH_CI_APP_PRIVATE_KEY --env staging ' "$log" &&
+    grep -q '^secret set GH_CI_APP_CLIENT_ID --env staging ' "$log" &&
+    grep -q '^secret set GH_CI_APP_CLIENT_SECRET --env staging ' "$log" &&
+    grep -q '^variable set GH_CI_APP_SLUG --body ci --env staging ' "$log" &&
+    grep -q 'cd-saas.*Workspace Settings' "$work/ci-app.out"
+}
+check "create-app.sh --ci: validate before gh, then write four secrets and slug without a webhook secret" ci_app_resume
 
 storage_app() { # <args…>: storage helper with fake gh and throwaway state
   PATH="$fake_bin:$PATH" FAKE_GH_LOG=$work/fake-gh.log XDG_STATE_HOME=$work/xdg-storage \
@@ -2206,13 +2292,35 @@ for env in staging prod; do
   check "$env: extract planned variable names" show_variable_names
   check "$env: planned variable names match what the images require and read" \
     python3 "$root/infra/tests/service-env.py" "$dir/variable-names.json" "$root"
-  # The GitHub CI App is optional. Its exemption applies only when all mode and credential
-  # variables are absent, and must not hide a partially configured App.
-  jq '.web |= map(select(startswith("GITHUB_CI_") | not))' "$dir/variable-names.json" >"$dir/variable-names-ci-disabled.json"
-  check "$env: disabled GitHub CI App variables are exempt" \
-    python3 "$root/infra/tests/service-env.py" "$dir/variable-names-ci-disabled.json" "$root"
+  check "$env: no CI names on web without an App" jq -e \
+    '.web | all(startswith("GITHUB_CI_") | not)' "$dir/variable-names.json"
+  check "$env: web variables remain visible without an App" jq -e \
+    '.resource_changes[] | select(.type == "railway_service" and .name == "web") |
+     .change.after_sensitive.variables != true' "$dir/show.json"
+  ci_plan() {
+    TF_VAR_github_ci_app='{"id":"ci-canary-id","slug":"runner-app","private_key":"ci-canary-key","client_id":"ci-canary-client","client_secret":"ci-canary-secret"}' \
+      TF_VAR_github_ci_oidc_audience=runner-audience \
+      "$tofu_bin" -chdir="$dir" plan -refresh=false -input=false -target=module.railway \
+        -var-file=dry.tfvars.json -out=ci.plan -no-color >"$dir/ci-plan.out" 2>&1 &&
+      "$tofu_bin" -chdir="$dir" show -json ci.plan >"$dir/ci-show.json" 2>>"$work/tofu.log" &&
+      jq '.planned_values.outputs.variable_names.value' "$dir/ci-show.json" >"$dir/variable-names-ci.json"
+  }
+  check "$env: plan with a complete GitHub CI App" ci_plan
+  check "$env: only the seven CI names are added to web" jq -es '
+    .[1] == (.[0] | .web |= (. + ["GITHUB_CI_MODE", "GITHUB_CI_APP_SLUG", "GITHUB_CI_OIDC_AUDIENCE",
+      "GITHUB_CI_APP_ID", "GITHUB_CI_APP_PRIVATE_KEY", "GITHUB_CI_APP_CLIENT_ID", "GITHUB_CI_APP_CLIENT_SECRET"] | sort))' \
+    "$dir/variable-names.json" "$dir/variable-names-ci.json"
+  check "$env: only CI mode, slug and audience are added as plain variables" jq -es '
+    def web: .resource_changes[] | select(.type == "railway_service" and .name == "web") | .change;
+    (.[1] | web | .after_sensitive.variables) == (.[0] | web | .after_sensitive.variables) and
+    (.[1] | web | .after.variables) == ((.[0] | web | .after.variables) +
+      {GITHUB_CI_MODE:"github", GITHUB_CI_APP_SLUG:"runner-app", GITHUB_CI_OIDC_AUDIENCE:"runner-audience"})' \
+    "$dir/show.json" "$dir/ci-show.json"
+  check "$env: GitHub CI variable names pass service-env.py" \
+    python3 "$root/infra/tests/service-env.py" "$dir/variable-names-ci.json" "$root"
+  check "$env: GitHub CI secret canaries are absent from plan text" plan_text_omits "$dir" ci.plan ci-canary-
   for ci_trigger in GITHUB_CI_MODE GITHUB_CI_APP_ID GITHUB_CI_APP_PRIVATE_KEY; do
-    jq --arg name "$ci_trigger" '.web |= (. + [$name])' "$dir/variable-names-ci-disabled.json" >"$dir/variable-names-ci-$ci_trigger.json"
+    jq --arg name "$ci_trigger" '.web |= (. + [$name])' "$dir/variable-names.json" >"$dir/variable-names-ci-$ci_trigger.json"
     ci_rc=0
     python3 "$root/infra/tests/service-env.py" "$dir/variable-names-ci-$ci_trigger.json" "$root" >/dev/null 2>"$dir/service-env-$ci_trigger.err" || ci_rc=$?
     check "$env: partial GitHub CI App setting $ci_trigger is refused (rc=$ci_rc)" \

@@ -39,7 +39,7 @@ export const CI_ORG = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}$/i;
 
 export class CiRunnerNotConfiguredError extends Error {
   constructor() {
-    super("Enable managed Fly Machines or connect a GitHub runner organization in Workspace Settings.");
+    super("No CI runner configured. Ask a workspace admin to connect a GitHub runner organization in Workspace Settings.");
     this.name = "CiRunnerNotConfiguredError";
   }
 }
