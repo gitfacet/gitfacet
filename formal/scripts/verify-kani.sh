@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 SERVER="$ROOT/server"
-TARGET="${CARGO_TARGET_DIR:-$ROOT/formal/rust/target-kani}"
+TARGET="$ROOT/formal/rust/target-kani"
 export CARGO_TARGET_DIR="$TARGET"
 if [[ "${1:-}" == "--clean" ]]; then
   rm -rf "$TARGET"

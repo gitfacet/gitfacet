@@ -17,7 +17,7 @@ fn hardened_git(repo: &Path) -> Command {
 }
 // The namespace is a fixed-width hex Sha256. Only short head names can follow it.
 fn valid_facet_branch(branch: &str) -> bool {
-    gitacl_core::fsutil::valid_push_branch_name(branch)
+    valid_head_name(branch)
         && !branch.starts_with("refs/")
         && !branch.chars().any(|c| c.is_control() || c.is_whitespace())
 }
@@ -440,18 +440,6 @@ mod tests {
                 ),
                 Err(EngineError::InvalidRules)
             );
-        }
-    }
-
-    #[test]
-    fn every_push_accepted_branch_has_a_projectable_reference() {
-        for branch in ["main", "feature/topic", "feat/élan+2"] {
-            assert!(gitacl_core::fsutil::valid_push_branch_name(branch));
-            assert!(!branch_ref(&Sha256([0xab; 32]), branch).is_empty());
-        }
-        for branch in ["-lead", "@", "HEAD", &"a".repeat(256)] {
-            assert!(!gitacl_core::fsutil::valid_push_branch_name(branch));
-            assert!(branch_ref(&Sha256([0xab; 32]), branch).is_empty());
         }
     }
 

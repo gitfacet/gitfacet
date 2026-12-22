@@ -1054,6 +1054,17 @@ where
             }
         }
         let target = format!("{}:{}", if cmd.is_delete() { "" } else { &tip }, cmd.name);
+        // Re-read the authoritative default-branch head immediately before the upstream write.
+        // The admission snapshot may have become stale while the pack was being validated.
+        if is_main {
+            let live_main = match app.current_head(s).await {
+                Ok(head) => head,
+                Err(response) => return Ok(Verdict::Http(response)),
+            };
+            if live_main != head {
+                return refuse(Code::FastForward);
+            }
+        }
         // Condition Git's ref update on `refs/heads/<branch> == H` (catching both prior rollbacks
         // and advances before sending any packfile). Still confirm via read-back below: `(stale
         // info)` settles conflicts cleanly, while a positive read-back (`Tip`/`Descendant`) still

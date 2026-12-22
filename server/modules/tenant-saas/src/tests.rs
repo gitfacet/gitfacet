@@ -905,86 +905,59 @@ async fn concurrent_calls_share_one_request() {
 }
 
 #[tokio::test]
-async fn delayed_grant_started_before_purge_never_resurrects() {
-    let (fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
-    fake.inner.lock().unwrap().delay = Duration::from_millis(250);
-    let resolver = Arc::new(ControlPlaneResolver::new(cfg(&url)).unwrap());
-    let pending = {
-        let resolver = resolver.clone();
-        tokio::spawn(async move { resolve(&resolver, "acme/brain", "user_1").await })
-    };
-    while fake.calls.load(Ordering::SeqCst) == 0 {
-        tokio::task::yield_now().await;
-    }
-    resolver.purge_tenant(WS).await.unwrap();
-    assert!(matches!(
-        pending.await.unwrap(),
-        Err(TenantError::Unavailable(_))
-    ));
-    assert_eq!(resolver.cache_sizes(), (0, 0));
-    fake.inner.lock().unwrap().delay = Duration::ZERO;
-    assert!(resolve(&resolver, "acme/brain", "user_1").await.is_ok());
-    assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
-}
+async fn purge_generation_is_isolated_per_tenant_and_repository() {
+    let (fake, url) = start(200, grant_body(MANAGED_PATH, &in_hours(1))).await;
+    fake.inner.lock().unwrap().delay = Duration::from_millis(200);
+    let r = Arc::new(ControlPlaneResolver::new(cfg(&url)).unwrap());
 
-#[tokio::test]
-async fn delayed_denial_started_before_purge_does_not_poison_new_generation() {
-    let (fake, url) = start(403, serde_json::json!({"error":"forbidden"})).await;
-    fake.inner.lock().unwrap().delay = Duration::from_millis(250);
-    let resolver = Arc::new(ControlPlaneResolver::new(cfg(&url)).unwrap());
-    let pending = {
-        let resolver = resolver.clone();
-        tokio::spawn(async move { resolve(&resolver, "acme/brain", "user_1").await })
+    let in_flight = {
+        let r = r.clone();
+        tokio::spawn(async move { resolve(&r, MANAGED_PATH, "user_1").await })
     };
-    while fake.calls.load(Ordering::SeqCst) == 0 {
-        tokio::task::yield_now().await;
-    }
-    resolver.purge_tenant(WS).await.unwrap();
-    assert!(matches!(
-        pending.await.unwrap(),
-        Err(TenantError::Unavailable(_))
-    ));
-    assert_eq!(resolver.cache_sizes(), (0, 0));
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    let other_workspace = "other-tenant".to_string();
     {
-        let mut state = fake.inner.lock().unwrap();
-        state.status = 200;
-        state.body = grant_body("acme/brain", &in_hours(1));
-        state.delay = Duration::ZERO;
+        let mut c = r.caches.lock().unwrap();
+        c.memberships.insert(
+            ("user_b".into(), MANAGED_PATH.into()),
+            Membership {
+                grant: Some((other_workspace.clone(), MANAGED_PATH.into(), "main".into())),
+                until: Instant::now() + Duration::from_secs(60),
+                at: Instant::now(),
+            },
+        );
+        c.tokens.insert(
+            (other_workspace.clone(), MANAGED_PATH.into()),
+            TokenEntry {
+                token: UpstreamToken {
+                    authorization: Some("Basic tenant-b".into()),
+                },
+                until: Instant::now() + Duration::from_secs(60),
+                at: Instant::now(),
+            },
+        );
+        c.last_upstream.insert(
+            MANAGED_PATH.into(),
+            LastUpstream {
+                workspace_id: other_workspace.clone(),
+                upstream_repo: MANAGED_PATH.into(),
+            },
+        );
     }
-    assert!(resolve(&resolver, "acme/brain", "user_1").await.is_ok());
-    assert_eq!(resolver.cache_sizes(), (1, 1));
-}
 
-#[tokio::test]
-async fn waiters_before_and_after_purge_are_isolated_by_generation() {
-    let (fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
-    fake.inner.lock().unwrap().delay = Duration::from_millis(250);
-    let resolver = Arc::new(ControlPlaneResolver::new(cfg(&url)).unwrap());
-    let mut before = Vec::new();
-    for _ in 0..3 {
-        let resolver = resolver.clone();
-        before.push(tokio::spawn(async move {
-            resolve(&resolver, "acme/brain", "user_1").await
-        }));
-    }
-    while fake.calls.load(Ordering::SeqCst) == 0 {
-        tokio::task::yield_now().await;
-    }
-    resolver.purge_tenant(WS).await.unwrap();
-    fake.inner.lock().unwrap().delay = Duration::ZERO;
-    let after = {
-        let resolver = resolver.clone();
-        tokio::spawn(async move { resolve(&resolver, "acme/brain", "user_1").await })
-    };
-    assert!(after.await.unwrap().is_ok());
-    for waiter in before {
-        assert!(matches!(
-            waiter.await.unwrap(),
-            Err(TenantError::Unavailable(_))
-        ));
-    }
-    assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
-    assert_eq!(resolver.cache_sizes(), (1, 1));
+    r.purge_repo(WS, MANAGED_PATH).await.unwrap();
+    let stale = in_flight.await.unwrap();
+    assert!(matches!(stale, Err(TenantError::Unavailable(_))));
+    assert!(r
+        .cached("user_b", &parse_target(MANAGED_PATH).unwrap())
+        .is_some());
+    assert!(r
+        .caches
+        .lock()
+        .unwrap()
+        .tokens
+        .contains_key(&(other_workspace, MANAGED_PATH.into())));
 }
 
 #[tokio::test]
@@ -1117,9 +1090,10 @@ async fn purge_tenant_evicts_slug_keyed_managed_and_byo_caches() {
                 upstream_repo: "other-org/other-repo".into(),
             },
         );
-        c.refresh.insert(STORAGE_REPO.into());
-        c.refresh.insert("ovrsea/gh/acme/repo".into());
-        c.refresh.insert("other-org/other-repo".into());
+        c.refresh.insert((WS.into(), STORAGE_REPO.into()));
+        c.refresh.insert((WS.into(), "acme/repo".into()));
+        c.refresh
+            .insert((other_ws.into(), "other-org/other-repo".into()));
     }
     r.inflight.lock().unwrap().insert(
         ("user_1".into(), "ovrsea/workspace".into(), 0),
@@ -1151,14 +1125,20 @@ async fn purge_tenant_evicts_slug_keyed_managed_and_byo_caches() {
     assert!(c
         .last_upstream
         .contains_key("other/gh/other-org/other-repo"));
-    assert!(!c.refresh.contains(STORAGE_REPO));
-    assert!(!c.refresh.contains("ovrsea/gh/acme/repo"));
-    assert!(c.refresh.contains("other-org/other-repo"));
+    assert!(!c.refresh.contains(&(WS.into(), STORAGE_REPO.into())));
+    assert!(!c.refresh.contains(&(WS.into(), "acme/repo".into())));
+    assert!(c
+        .refresh
+        .contains(&(other_ws.into(), "other-org/other-repo".into())));
     drop(c);
 
     let inflight = r.inflight.lock().unwrap();
-    assert!(!inflight.contains_key(&("user_1".into(), "ovrsea/workspace".into(), 0)));
-    assert!(inflight.contains_key(&("user_3".into(), "other/gh/other-org/other-repo".into(), 0)));
+    assert!(!inflight
+        .keys()
+        .any(|(subject, target, _)| { subject == "user_1" && target == "ovrsea/workspace" }));
+    assert!(inflight.keys().any(|(subject, target, _)| {
+        subject == "user_3" && target == "other/gh/other-org/other-repo"
+    }));
 }
 
 #[tokio::test]

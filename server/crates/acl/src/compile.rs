@@ -54,7 +54,7 @@ fn safe_path_bytes(bytes: &[u8]) -> bool {
     for i in 0..=bytes.len() {
         if i == bytes.len() || bytes[i] == b'/' {
             let segment = &bytes[start..i];
-            if segment == b"." || segment == b".." {
+            if segment.is_empty() || segment == b"." || segment == b".." {
                 return false;
             }
             start = i.saturating_add(1);
@@ -64,7 +64,11 @@ fn safe_path_bytes(bytes: &[u8]) -> bool {
 }
 
 pub fn check(path: &str) -> Result<(), CompileError> {
-    if safe_path_bytes(path.as_bytes()) {
+    let directory_path = path.strip_suffix('/').filter(|path| !path.is_empty());
+    if path.is_empty()
+        || safe_path_bytes(path.as_bytes())
+        || directory_path.is_some_and(|path| safe_path_bytes(path.as_bytes()))
+    {
         Ok(())
     } else {
         Err(CompileError::UnsafePath(path.to_string()))
@@ -262,14 +266,24 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(8)]
+    #[kani::solver(kissat)]
     fn kani_compile_check_rejects_unsafe_chars_and_dot_segments() {
-        let selector = kani::any::<u8>();
-        kani::cover!(selector % 8 == 3);
-        assert!(safe_path_bytes(b"a/b-_.9"));
-        for path in ["a/./b", "a/../b", "a b", "a?b"] {
-            kani::cover!(path == "a/../b");
-            assert!(!safe_path_bytes(path.as_bytes()));
+        let bytes = kani::any::<[u8; 6]>();
+        let len = kani::any::<usize>() % 7;
+        let path = &bytes[..len];
+        let ok = safe_path_bytes(path);
+        kani::cover!(ok);
+        kani::cover!(!ok);
+        if ok {
+            assert!(!path.is_empty());
+            assert_ne!(path[0], b'/');
+            assert_ne!(*path.last().unwrap(), b'/');
+            assert!(!path.windows(2).any(|w| w == b"//"));
+            assert!(!path.split(|b| *b == b'/').any(|s| s == b"." || s == b".."));
+            assert!(path
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/')));
         }
     }
 }

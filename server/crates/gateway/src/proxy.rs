@@ -86,6 +86,30 @@ fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+fn record_nonce(
+    replays: &mut Bounded<String, Instant>,
+    nonce: String,
+    now: Instant,
+) -> Result<(), StatusCode> {
+    let stale = replays
+        .entries()
+        .into_iter()
+        .filter(|(_, seen)| now.saturating_duration_since(*seen) > INTERNAL_NONCE_TTL)
+        .map(|(key, _)| key)
+        .collect::<Vec<_>>();
+    for key in stale {
+        replays.remove(&key);
+    }
+    if replays.get(&nonce).is_some() {
+        return Err(StatusCode::CONFLICT);
+    }
+    if replays.len() >= INTERNAL_NONCE_CAPACITY {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    replays.insert(nonce, now);
+    Ok(())
+}
+
 fn hex_decode(value: &str) -> Option<Vec<u8>> {
     if !value.len().is_multiple_of(2) {
         return None;
@@ -122,6 +146,8 @@ const UPLOAD_BODY_WAIT: Duration = Duration::from_secs(30);
 const MAX_URI_LEN: usize = 8 * 1024;
 const HEALTH_TTL: Duration = Duration::from_secs(30);
 const ENVELOPE_ALERT_TTL: Duration = Duration::from_secs(60 * 60);
+const INTERNAL_NONCE_CAPACITY: usize = 2048;
+const INTERNAL_NONCE_TTL: Duration = Duration::from_secs(120);
 const MAX_STAGING_BYTES: u64 = 50 << 20;
 const UPLOAD_STAGE_TOO_LARGE: &str =
     "git-acl: multi-want upload exceeds staging limit; fetch one branch at a time";
@@ -270,8 +296,7 @@ pub struct App<T, I, P, F> {
     pub(crate) last_branches: Mutex<Bounded<RepoKey, (BranchSnapshot, Instant)>>,
     /// Caller-scoped visible branch views keyed by the complete immutable snapshot identity.
     visible_branches: Mutex<Bounded<String, Arc<BTreeMap<String, BranchView>>>>,
-    /// Recently accepted internal-request nonces, bounded to 60 requests/sec for 120 seconds.
-    /// 8,192 entries leave headroom for bursts and use under roughly 2 MiB including map overhead.
+    /// Recently accepted purge nonces, bounded to the authentication window.
     internal_replays: Mutex<Bounded<String, Instant>>,
     /// Single-use CI clone handshakes keyed by scoped token JTI.
     ci_tokens: Mutex<BTreeMap<String, (CiFetch, Instant)>>,
@@ -678,7 +703,7 @@ where
             last_head: Mutex::new(Bounded::new(HEADS_KEPT)),
             last_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
             visible_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
-            internal_replays: Mutex::new(Bounded::new(8192)),
+            internal_replays: Mutex::new(Bounded::new(2048)),
             ci_tokens: Mutex::new(BTreeMap::new()),
             readiness: Readiness::default(),
         }
@@ -763,25 +788,14 @@ where
         }
         let mut replays = self.internal_replays.lock().unwrap();
         let now = Instant::now();
-        let stale = replays
-            .entries()
-            .into_iter()
-            .filter(|(_, seen)| now.saturating_duration_since(*seen) > Duration::from_secs(120))
-            .map(|(key, _)| key)
-            .collect::<Vec<_>>();
-        for key in stale {
-            replays.remove(&key);
-        }
-        if replays.get(&nonce).is_some() {
-            return Err(text(StatusCode::CONFLICT, "git-acl: replayed request"));
-        }
-        if replays.len() >= 8192 {
-            return Err(text(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "git-acl: request capacity reached",
-            ));
-        }
-        replays.insert(nonce, now);
+        record_nonce(&mut replays, nonce, now).map_err(|status| {
+            let message = if status == StatusCode::CONFLICT {
+                "git-acl: replayed request"
+            } else {
+                "git-acl: internal replay capacity reached"
+            };
+            text(status, message)
+        })?;
         Ok(body.to_vec())
     }
 
@@ -3218,6 +3232,40 @@ mod tests {
             event.record(&mut Visitor(&mut output));
             output.push('\n');
         }
+    }
+
+    #[test]
+    fn record_nonce_rejects_replays_and_fails_closed_at_capacity() {
+        let now = Instant::now();
+        let mut replays = Bounded::new(INTERNAL_NONCE_CAPACITY);
+        record_nonce(&mut replays, "nonce-000000000000".into(), now).unwrap();
+        assert_eq!(
+            record_nonce(&mut replays, "nonce-000000000000".into(), now),
+            Err(StatusCode::CONFLICT)
+        );
+        for index in 1..INTERNAL_NONCE_CAPACITY {
+            record_nonce(&mut replays, format!("nonce-{index:016}"), now).unwrap();
+        }
+        assert_eq!(replays.len(), INTERNAL_NONCE_CAPACITY);
+        assert_eq!(
+            record_nonce(&mut replays, "nonce-capacity-new".into(), now),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        assert_eq!(replays.len(), INTERNAL_NONCE_CAPACITY);
+    }
+
+    #[test]
+    fn record_nonce_accepts_after_expiry_without_evicting_live_entries() {
+        let now = Instant::now();
+        let mut replays = Bounded::new(INTERNAL_NONCE_CAPACITY);
+        record_nonce(&mut replays, "expired-nonce-000".into(), now).unwrap();
+        let later = now + INTERNAL_NONCE_TTL + Duration::from_millis(1);
+        let live = later - Duration::from_secs(1);
+        record_nonce(&mut replays, "live-nonce-000000".into(), live).unwrap();
+        record_nonce(&mut replays, "new-nonce-0000000".into(), later).unwrap();
+        assert!(replays.get(&"expired-nonce-000".to_string()).is_none());
+        assert_eq!(replays.get(&"live-nonce-000000".to_string()), Some(live));
+        assert_eq!(replays.get(&"new-nonce-0000000".to_string()), Some(later));
     }
 
     #[test]

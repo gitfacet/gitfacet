@@ -164,6 +164,39 @@ impl NativePeriodRule {
     }
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    #[kani::solver(cadical)]
+    fn kani_fresh_child_visibility_is_sound_for_exact_exclusions() {
+        let include_dir = if kani::any::<bool>() {
+            "docs/"
+        } else {
+            "docs/_"
+        };
+        let include_dirs = vec![include_dir.to_string()];
+        let exclude_paths = vec!["docs/_".to_string()];
+        let rule = NativePeriodRule {
+            start_main: None,
+            include_dirs,
+            include_files: Vec::new(),
+            exclude_paths,
+            history_no_splice: false,
+        };
+        let fresh_sibling = rule.matches_path("docs/z");
+        let has_visible_descendant = rule.may_have_visible_descendants("docs");
+        kani::cover!(fresh_sibling);
+        kani::cover!(!fresh_sibling);
+        kani::cover!(fresh_sibling && has_visible_descendant);
+        if fresh_sibling {
+            assert!(has_visible_descendant);
+        }
+    }
+}
+
 /// Native equivalent of [`crate::View`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeView {

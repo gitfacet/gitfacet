@@ -402,3 +402,34 @@ mod kani_proofs {
         assert_eq!(selected, low);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(24)]
+    fn kani_fanout_and_lower_oid_algebraic() {
+        let a_bytes = kani::any::<[u8; 4]>();
+        let b_bytes = kani::any::<[u8; 4]>();
+        let c_bytes = kani::any::<[u8; 4]>();
+        let make = |bytes: [u8; 4]| {
+            let mut out = [0u8; 20];
+            out[..4].copy_from_slice(&bytes);
+            Oid(out)
+        };
+        let a = make(a_bytes);
+        let b = make(b_bytes);
+        let c = make(c_bytes);
+        let ab = lower_oid(a, b);
+        kani::cover!(a == b);
+        kani::cover!(a != b);
+        assert_eq!(lower_oid(a, b), lower_oid(b, a));
+        assert_eq!(lower_oid(lower_oid(a, b), c), lower_oid(a, lower_oid(b, c)));
+        assert_eq!(lower_oid(a, a), a);
+        assert!(ab <= a && ab <= b);
+        let hex = a.to_hex();
+        let (prefix, suffix) = hex.split_at(2);
+        assert_eq!(format!("{prefix}{suffix}"), hex);
+    }
+}

@@ -230,6 +230,13 @@ const GATEWAY_ROUTE_MANIFEST: &[RouteSpec] = &[
         tenant_gate: "resolve",
         acl_gate: "pulls",
     },
+    RouteSpec {
+        path: "/gitfacet/secrets",
+        surface: "git",
+        auth_gate: "basic",
+        tenant_gate: "resolve",
+        acl_gate: "secrets",
+    },
 ];
 
 fn quoted_after(line: &str, marker: &str) -> Option<String> {
@@ -337,6 +344,7 @@ async fn live_router_enforces_manifest_authentication_and_no_store() {
         ("POST", "/org/repo.git/git-receive-pack"),
         ("POST", "/org/repo.git/gitfacet/replay-check"),
         ("POST", "/org/repo.git/gitfacet/pulls"),
+        ("POST", "/org/repo.git/gitfacet/secrets"),
     ];
     for (method, path) in git_routes {
         let response = client
@@ -360,7 +368,7 @@ async fn live_router_enforces_manifest_authentication_and_no_store() {
         );
     }
 
-    for (path, expected) in [("/status", 401), ("/admin", 404)] {
+    for (path, expected) in [("/status", 404), ("/admin", 404)] {
         let response = client
             .get(format!("http://{public}{path}"))
             .send()

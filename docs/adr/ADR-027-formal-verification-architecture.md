@@ -8,6 +8,27 @@ engine and [ADR-024](ADR-024-main-governed-branches.md)'s main-governed branch p
 architecture covers the Rust `acl`, `facet-engine`, gateway and modules surfaces together with
 the Next.js/TypeScript web and MCP surfaces.
 
+## Trusted Computing Base (TCB) & Scope Limitations
+
+The 62 audited Lean 4 theorems hold for the modeled functions under their stated premises.
+Stateright exhaustively checks finite protocol models. Kani proves bounded symbolic properties
+of selected Rust harnesses. The link to the production implementation consists of 40 canonical
+vectors and randomized differential tests against the compiled Lean `eval-oracle`. These tests
+sample inputs and cannot establish general implementation equivalence.
+
+**Shared metadata assumption.** `DagEngine.lean` treats commit messages, author names and
+emails, timestamps and commit DAG topology as shared. The projection guarantee does not
+hide those fields or information a user includes in them.
+
+**Unproven TCB.** The YAML parser (`yaml-serde`), Git object and pack plumbing (`gix` and
+`git` subprocesses), PostgreSQL and Better Auth, runtime caches, Axum HTTP router and TLS,
+HMAC middleware, Next.js `web/` BFF and the GitHub upstream API remain trusted.
+**End-to-end confidentiality is therefore not mathematically proven.**
+
+Kani runs separately via the dedicated GitHub Actions workflow
+`.github/workflows/formal-kani.yml` or locally via `formal/scripts/verify-kani.sh`.
+A result is limited to the harnesses and bounds of that run.
+
 ## Context
 
 GitFacet has security behavior split across a pure permission kernel, Git history and replay,
@@ -39,13 +60,14 @@ grant cuts, invalid-ACL fail-closed behavior, exact rename retention and old-pat
 merge active rule, push replay splicing, and sequential multi-commit push policy. The latter
 includes ADR-024's side-branch policy freeze. Lean proves unbounded theorems for confidentiality
 and non-interference (`projection_noninterference`), existence hiding
-(`hidden_path_never_in_projection`), service-account admin exclusion, ancestor severance from
+(`hidden_path_absent_from_projection`), service-account admin exclusion, ancestor severance from
 `inherit: false`, historical revocation and monotonicity, hidden-subtree preservation during
 replay, push write confinement, no self-elevation across commits, side-branch policy immutability,
 and root-admin liveness.
 
-Lean is the executable verified oracle. It emits canonical JSON vectors under
-`formal/vectors/*.json`; the vector format is versioned, deterministic and checked for zero drift.
+The Lean exporter emits deterministic, versioned JSON vectors under `formal/vectors/*.json`.
+The live NDJSON adapter calls the same kernel functions. Both executables sit outside the
+theorem statements. The verification script checks fixture drift and theorem dependencies.
 
 ### Pillar 2 — Exhaustive protocol and concurrency model checking
 
@@ -54,7 +76,7 @@ Lean is the executable verified oracle. It emits canonical JSON vectors under
 `cargo deny` remain unchanged. The workspace imports the real `acl` and `gitacl-core` crates by
 path and uses small explicit adapters for state-machine actions.
 
-CI exhaustively explores six models.
+Stateright explores six bounded model families.
 
 1. **M1 Freshness and purge.** `FreshnessGate`, revocation fences, the `singleflight` leader,
    atomic reference compare-and-swap, and purge generations cannot serve a stale authorization.
@@ -66,56 +88,40 @@ CI exhaustively explores six models.
 4. **M4 Push races.** Local `push_lock`, `--force-with-lease`, an external upstream writer and
    main-governed feature-branch pushes are explored together. The model records the
    cross-branch external-writer TOCTOU risk and verifies the hardened protocol that closes it.
-5. **M5 SaaS purge and nonce state.** An in-flight membership or token fetch races with
-   `/internal/cache-purge`; HMAC nonce saturation and eviction cannot resurrect invalid state.
+5. **M5 SaaS purge and nonce state.** M5a uses per-tenant, per-repository `purge_gen` values
+   to reject stale fetches while preserving unrelated caches and in-flight generations. M5b
+   checks nonce replay under saturation and eviction.
 6. **M6 Web/MCP coherence.** A tree-then-blob read under concurrent revocation is coherent when
    both reads pin the same `facet_commit`.
 
 ### Pillar 3 — Code-to-proof conformance and differential verification
 
-Lean vectors are checked against both real Rust ACL behavior and the real TypeScript ACL helper.
-`formal/rust/tests/lean_conformance.rs` consumes `formal/vectors/*.json` and exercises
-`server/crates/acl`; `web/lib/acl.formal.test.ts` consumes the same vectors for `web/lib/acl.ts`.
-This follows the existing `person_id_vectors.json` pattern and makes Rust-to-TypeScript parity a
-release check. `formal/rust/tests/proptest_differential.rs` adds `proptest` suites over generated
-trees, policies, histories and pushes, comparing the production Rust crates with the oracle
-normalization and each other.
+Rust consumes all 40 canonical scenarios. TypeScript checks the same five ACL scenarios
+through `web/lib/acl.formal.test.ts`. The remaining vectors cover periods, projections and
+pushes in Rust. `formal/rust/tests/proptest_differential.rs` shares one persistent Lean child
+across four properties with 256 cases each. It checks nested ACL resolution, revocation
+periods, projections with hidden mutations and sequential default/side-branch pushes.
+A missing binary, decoding error or discrepancy fails the test.
 
 ### Pillar 4 — Structural all-paths-covered enforcement
 
 `web/security/route-manifest.json` enumerates every `route.ts`, `page.tsx`, and `"use server"`
 file under `web/app/**`. `web/lib/route-manifest.test.ts` requires each entry to declare the
-applicable authentication, tenant, ACL and origin gates. The same test forbids direct raw
-GitHub/blob calls from `web/app/**`, preventing SEC-29-class regressions by construction.
+applicable authentication, tenant, ACL and origin gates. It inspects the AST for origin checks and direct
+raw GitHub/blob access. The bootstrap route may only inject its existing policy reader into
+onboarding. Manifest coverage alone cannot establish that a declared gate works at runtime.
 
 Rust structural tests enforce local branch validation in `refs.rs`, strict UTF-8 and SHA-1 object
 ID validation in `replay.rs`, group-version validation in `parse.rs`, and a termination guard in
 `periods.rs::cell_of`. The route
 `web/app/api/org/repos/[id]/permissions/route.ts` must call `checkOrigin`.
 
-### Trust boundaries and assumptions
+### Remaining work
 
-Lean proves the mathematical kernel and its stated theorems over the modeled inputs. Stateright
-exhaustively checks the declared finite state spaces and interleavings, including the hardened
-TOCTOU protocol. Differential tests show that the production Rust and TypeScript implementations
-agree with canonical vectors and generated cases. Structural tests show that enumerated web paths
-carry declared gates and that selected Rust invariants remain present.
-
-The assurance boundary excludes Git's binary internals, the OS kernel and filesystem atomicity,
-TLS and OIDC provider honesty, cryptographic primitive correctness, deployment configuration,
-resource exhaustion outside modeled bounds, timing and other side channels, and behavior of
-external GitHub services. These remain operational, dependency or defense-in-depth assumptions.
-
-### Delivery waves
-
-**Wave 1, implemented in this change**, establishes the directory layout, Lean kernel skeleton and
-proof obligations, canonical vector contract, six Stateright model interfaces, Rust and TypeScript
-conformance harnesses, the route manifest contract, structural checks, CI jobs, and this trust
-boundary documentation. It also hardens the listed Rust and web paths.
-
-**Wave 2 and later** add Kani harnesses for bounded Rust kernels, web blob snapshot pinning,
-gateway route-completeness checks, a SaaS purge-generation token, and formal extensions for
-Foundation 3 Filtered Pull Requests and Foundation 4 CI Secrets.
+The bounded models allow testing candidate protocols independently of rollout. Pinning
+Web reads in production, validating deployment behavior and extending proofs to CI secrets
+require separate evidence. The filtered-pull model checks visibility of supplied revision
+images. It assumes correct extraction and reachability information.
 
 ## Consequences
 

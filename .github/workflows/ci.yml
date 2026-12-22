@@ -319,7 +319,8 @@ jobs:
           prebaked_scanners=false
           prebaked_sccache=false
           [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && local_cache=true
-          command -v node >/dev/null 2>&1 && node -v | grep -Eq '^v24\.' && prebaked_node=true
+          command -v node >/dev/null 2>&1 && node -v | grep -E '^v24\.' >/dev/null && prebaked_node=true
+          if command -v rustc >/dev/null 2>&1 && rustc --version | grep -F "$RUST_TOOLCHAIN" >/dev/null && cargo fmt --version >/dev/null 2>&1 && cargo clippy --version >/dev/null 2>&1; then prebaked_rust=true; fi
           if [ -d "$HOME/.elan/bin" ]; then
             export PATH="$HOME/.elan/bin:$PATH"
             echo "$HOME/.elan/bin" >>"$GITHUB_PATH"
@@ -327,10 +328,9 @@ jobs:
           if command -v elan >/dev/null 2>&1 && elan run leanprover/lean4:v4.36.0 lean --version 2>/dev/null | grep -F 'version 4.36.0,' >/dev/null; then
             prebaked_lean=true
           fi
-          if command -v rustc >/dev/null 2>&1 && rustc --version | grep -qF "$RUST_TOOLCHAIN" && cargo fmt --version >/dev/null 2>&1 && cargo clippy --version >/dev/null 2>&1; then prebaked_rust=true; fi
-          if command -v cargo >/dev/null 2>&1 && cargo audit --version 2>/dev/null | grep -qF '0.23.0' && cargo deny --version 2>/dev/null | grep -qF '0.22.1' && cargo cyclonedx --version 2>/dev/null | grep -qF '0.5.10'; then prebaked_cargo_tools=true; fi
-          command -v cargo-cyclonedx >/dev/null 2>&1 && cargo-cyclonedx --version 2>/dev/null | grep -qF '0.5.10' && prebaked_cyclonedx=true
-          command -v trivy >/dev/null 2>&1 && trivy --version 2>/dev/null | grep -qF "Version: $TRIVY_VERSION" && command -v actionlint >/dev/null 2>&1 && actionlint -version 2>&1 | grep -qF "$ACTIONLINT_VERSION" && command -v zizmor >/dev/null 2>&1 && zizmor --version 2>&1 | grep -qF "$ZIZMOR_VERSION" && prebaked_scanners=true
+          if command -v cargo >/dev/null 2>&1 && cargo audit --version 2>/dev/null | grep -F '0.23.0' >/dev/null && cargo deny --version 2>/dev/null | grep -F '0.22.1' >/dev/null && cargo cyclonedx --version 2>/dev/null | grep -F '0.5.10' >/dev/null; then prebaked_cargo_tools=true; fi
+          command -v cargo-cyclonedx >/dev/null 2>&1 && cargo-cyclonedx --version 2>/dev/null | grep -F '0.5.10' >/dev/null && prebaked_cyclonedx=true
+          command -v trivy >/dev/null 2>&1 && trivy --version 2>/dev/null | grep -F "Version: $TRIVY_VERSION" >/dev/null && command -v actionlint >/dev/null 2>&1 && actionlint -version 2>&1 | grep -F "$ACTIONLINT_VERSION" >/dev/null && command -v zizmor >/dev/null 2>&1 && zizmor --version 2>&1 | grep -F "$ZIZMOR_VERSION" >/dev/null && prebaked_scanners=true
           command -v sccache >/dev/null 2>&1 && sccache --version >/dev/null 2>&1 && prebaked_sccache=true
           {
             echo "local_cache=$local_cache"
@@ -371,9 +371,9 @@ jobs:
             tc_bin=$(dirname "$tc_rustc")
             echo "$tc_bin" >>"$GITHUB_PATH"
             echo "RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN" >>"$GITHUB_ENV"
-            "$tc_bin/rustc" --version | grep -qF "$RUST_TOOLCHAIN"
+            "$tc_bin/rustc" --version | grep -F "$RUST_TOOLCHAIN" >/dev/null
           else
-            rustc --version | grep -qF "$RUST_TOOLCHAIN"
+            rustc --version | grep -F "$RUST_TOOLCHAIN" >/dev/null
           fi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.runner_env.outputs.local_cache != 'true'
@@ -434,18 +434,18 @@ jobs:
               exit 1
               ;;
           esac
-          if ! command -v trivy >/dev/null 2>&1 || ! trivy --version 2>/dev/null | grep -qF "Version: $TRIVY_VERSION"; then
+          if ! command -v trivy >/dev/null 2>&1 || ! trivy --version 2>/dev/null | grep -F "Version: $TRIVY_VERSION" >/dev/null; then
             curl -fsSL -o "$RUNNER_TEMP/trivy.tgz" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$trivy_archive"
             printf '%s  %s\n' "$trivy_sha" "$RUNNER_TEMP/trivy.tgz" | sha256sum --strict -c -
           fi
-          if ! command -v actionlint >/dev/null 2>&1 || ! actionlint -version 2>&1 | grep -qF "$ACTIONLINT_VERSION"; then
+          if ! command -v actionlint >/dev/null 2>&1 || ! actionlint -version 2>&1 | grep -F "$ACTIONLINT_VERSION" >/dev/null; then
             curl -fsSL -o "$RUNNER_TEMP/actionlint.tgz" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$actionlint_archive"
             printf '%s  %s\n' "$actionlint_sha" "$RUNNER_TEMP/actionlint.tgz" | sha256sum --strict -c -
           fi
           mkdir -p "$HOME/.local/bin"
-          if ! command -v trivy >/dev/null 2>&1 || ! trivy --version 2>/dev/null | grep -qF "Version: $TRIVY_VERSION"; then tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$HOME/.local/bin" trivy; fi
-          if ! command -v actionlint >/dev/null 2>&1 || ! actionlint -version 2>&1 | grep -qF "$ACTIONLINT_VERSION"; then tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$HOME/.local/bin" actionlint; fi
-          if ! command -v zizmor >/dev/null 2>&1 || ! zizmor --version 2>&1 | grep -qF "$ZIZMOR_VERSION"; then pipx install --force "zizmor==${ZIZMOR_VERSION}"; fi
+          if ! command -v trivy >/dev/null 2>&1 || ! trivy --version 2>/dev/null | grep -F "Version: $TRIVY_VERSION" >/dev/null; then tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$HOME/.local/bin" trivy; fi
+          if ! command -v actionlint >/dev/null 2>&1 || ! actionlint -version 2>&1 | grep -F "$ACTIONLINT_VERSION" >/dev/null; then tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$HOME/.local/bin" actionlint; fi
+          if ! command -v zizmor >/dev/null 2>&1 || ! zizmor --version 2>&1 | grep -F "$ZIZMOR_VERSION" >/dev/null; then pipx install --force "zizmor==${ZIZMOR_VERSION}"; fi
           echo "$HOME/.local/bin" >>"$GITHUB_PATH"
 
       - name: Confirm Turbo cache configuration
