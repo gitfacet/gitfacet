@@ -174,15 +174,6 @@ impl FacetEngine {
     }
 
     fn schedule_maintenance(&self, key: String, facets: Arc<layout::FacetRepository>) {
-        let registered = self
-            .repositories
-            .lock()
-            .expect("repository map poisoned")
-            .get(&key)
-            .is_some_and(|(_, current)| Arc::ptr_eq(current, &facets));
-        if !registered {
-            return;
-        }
         let job = {
             let mut jobs = self
                 .maintenance_jobs
@@ -292,6 +283,15 @@ impl FacetEngine {
                 return Ok(());
             }
         };
+        let registered = self
+            .repositories
+            .lock()
+            .expect("repository map poisoned")
+            .get(key)
+            .is_some_and(|(_, current)| Arc::ptr_eq(current, facets));
+        if !registered {
+            return Ok(());
+        }
         if Self::maintenance_sleep_or_cancel(self.config.maintenance_debounce, job).await {
             return Ok(());
         }
@@ -453,20 +453,6 @@ impl FacetEngine {
                 drop(writer);
                 drop(permit);
                 continue;
-            }
-            let registered = self
-                .repositories
-                .lock()
-                .expect("repository map poisoned")
-                .get(key)
-                .cloned();
-            if registered
-                .as_ref()
-                .is_none_or(|(_, current)| !Arc::ptr_eq(current, facets))
-            {
-                drop(writer);
-                drop(permit);
-                return Ok(());
             }
             let exclusive_started = Instant::now();
             let mut report = maintenance::maintain_facet_repository_locked(
