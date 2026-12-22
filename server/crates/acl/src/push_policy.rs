@@ -687,11 +687,6 @@ fn can_reveal_dir(base_acl: &Acl, acl_before: &Acl, user: &str, dir: &str) -> bo
     base_acl.dir_role(user, dir).is_some() && acl_before.dir_role(user, dir).is_some()
 }
 
-/// Policy files are only accepted on the default branch.
-fn side_branch_policy_path(path: &str) -> bool {
-    needs_text(path)
-}
-
 /// Side branches never participate in policy evaluation. Reject the entire range before
 /// parsing any proposed grant, even when the caller administers the repository.
 pub fn check_branch_push(

@@ -746,6 +746,18 @@
     "originGuardSymbol": "updateWorkspaceSettings"
   },
   {
+    "file": "app/api/org/workspace/pull-protection/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "currentSession",
+    "tenantGuard": "pullProtectionSettings scopes ownership to the active organization",
+    "aclGuard": "ownsWorkspaceRepo before reading or mutating merge protection",
+    "originGuard": "checkOrigin",
+    "contentExposure": "metadata-only",
+    "originGuardFile": "lib/pull-protection-settings.ts",
+    "originGuardSymbol": "pullProtectionSettings"
+  },
+  {
     "file": "app/api/v1/workspaces/[workspace]/repos/[repoId]/ci/runs/[jobId]/logs/route.ts",
     "kind": "api-route",
     "surface": "repo-acl",
@@ -783,9 +795,7 @@
     "tenantGuard": "workspaceMembership + enabled ready repository lookup in workspace",
     "aclGuard": "pullsFor + comparePulls with the session caller identity",
     "originGuard": "checkOrigin",
-    "contentExposure": "filtered-facet-only",
-    "originGuardFile": "lib/server/pulls.ts",
-    "originGuardSymbol": "pullHttp"
+    "contentExposure": "filtered-facet-only"
   },
   {
     "file": "app/api/v1/workspaces/[workspace]/repos/[repoId]/secrets/public-key/route.ts",
