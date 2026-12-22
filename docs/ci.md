@@ -14,6 +14,14 @@ Rust, cargo tools, Trivy, actionlint, and zizmor versions and skips downloads wh
 installed. GitHub Actions cache is used for `.turbo/cache` on the hosted fallback, keyed by
 operating system and architecture.
 
+After caches are restored and before tasks start, CI reports disk usage, removes leftovers from
+cancelled runs (including `incremental/` directories and container-owned `tests/e2e/.work` trees),
+disables Cargo incremental artifacts, prunes dangling images, unused anonymous Docker volumes, and
+transient CI images older than 2 hours, and atomically wipes `server/target`/`cli/target` only when
+free disk remains below 4 GiB. The public export reuses existing debug artifacts only when the
+runner has at least 6 GiB beyond the source size, excludes `incremental/`, and removes its
+run-stamped temporary target and image on every exit path.
+
 - Task commands live in [`tests/ci/tasks.sh`](../tests/ci/tasks.sh).
 - The task graph and strict environment are in [`turbo.json`](../turbo.json).
 - Workflow and graph invariants are checked by [`tests/ci/verify-dist-and-workflows.sh`](../tests/ci/verify-dist-and-workflows.sh)
@@ -105,8 +113,8 @@ npm run test:rust -- --force    # rerun all three tasks and refresh the local re
 The [local graph](../tests/ci/turbo-rust.json) runs ACL unit tests, ACL integration tests and
 Core tests serially. A fixture edit invalidates only ACL integration results. ACL sources, Cargo
 manifests, the lockfile, compiler version and Rust flags affect both ACL tasks. Core exercises Git
-and operating-system processes, so it always runs. CI still checks the full server workspace with
-default features and with `telemetry`, plus the CLI. Edits to `server/README.md` or `cli/README.md`
+and operating-system processes, so it always runs. CI checks the full server workspace with default
+features before compiling and running the `telemetry` suite, plus the CLI. Edits to `server/README.md` or `cli/README.md`
 alone no longer invalidate those two CI tasks.
 
 Only trusted worktrees of the same clone should share results. Turbo stores successful ACL logs in

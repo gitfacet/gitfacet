@@ -13,7 +13,7 @@ pub fn base_name(path: &str) -> &str {
 }
 
 /// Folders from root down to `dir` inclusive: `""`, `a`, `a/b`, …
-fn dir_chain(dir: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn dir_chain(dir: &str) -> impl Iterator<Item = &str> {
     std::iter::once("").chain(
         dir.match_indices('/')
             .map(|(i, _)| &dir[..i])

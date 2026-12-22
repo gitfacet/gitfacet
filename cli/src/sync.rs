@@ -10,7 +10,7 @@ pub(crate) mod status;
 use anyhow::{bail, Context, Result};
 use clap::Args;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -532,7 +532,14 @@ fn commits(root: &Path, base: &str, head: &str) -> Result<Vec<String>> {
 #[derive(PartialEq)]
 struct Changes {
     paths: Vec<String>,
-    operations: Vec<String>,
+    operations: Vec<Operation>,
+}
+
+#[derive(PartialEq)]
+enum Operation {
+    Add(String),
+    Delete(String),
+    Modify(String, String),
 }
 
 fn changed_paths(root: &Path, commit: &str) -> Result<Changes> {
@@ -564,13 +571,17 @@ fn changed_paths(root: &Path, commit: &str) -> Result<Changes> {
             || !matches!(after, "100644" | "100755" | "000000")
             || path.contains('\\')
             || path.chars().any(char::is_control)
-            || acl::is_policy_file(path)
-            || path.starts_with(".org/")
+            || acl::push_policy::is_replay_protected(path)
         {
             bail!("unsupported change");
         }
         changes.paths.push(path.to_owned());
-        changes.operations.push(format!("{before} {after} {op}"));
+        changes.operations.push(match (op, before, after) {
+            ("A", "000000", mode) => Operation::Add(mode.into()),
+            ("D", mode, "000000") => Operation::Delete(mode.into()),
+            ("M", from, to) => Operation::Modify(from.into(), to.into()),
+            _ => bail!("unsupported operation"),
+        });
     }
     if changes.paths.is_empty() {
         bail!("empty change");
@@ -578,9 +589,30 @@ fn changed_paths(root: &Path, commit: &str) -> Result<Changes> {
     Ok(changes)
 }
 
-fn visible(root: &Path, tip: &str, path: &str) -> Result<bool> {
-    let entry = git_bytes(root, &["ls-tree", "-z", tip, "--", path])?;
-    Ok(entry.starts_with(b"100644 blob ") || entry.starts_with(b"100755 blob "))
+/// Check the first operation on each path against the actual replay base.
+/// Later operations see the preceding local patches (e.g. add then edit).
+/// Every commit still goes through replay-check and exact patch verification.
+fn replay_blocker(
+    root: &Path,
+    target: &str,
+    diff: &Changes,
+    touched: &mut BTreeSet<String>,
+) -> Result<Option<&'static str>> {
+    let mut collision = false;
+    for (path, operation) in diff.paths.iter().zip(&diff.operations) {
+        if !touched.insert(path.clone()) {
+            continue;
+        }
+        let entry = git_bytes(root, &["ls-tree", "-z", target, "--", path])?;
+        if matches!(operation, Operation::Add(_)) {
+            // Even identical add/add would silently drop a change during rebase.
+            // Check remaining sources too, regardless of rename path ordering.
+            collision |= !entry.is_empty();
+        } else if !entry.starts_with(b"100644 blob ") && !entry.starts_with(b"100755 blob ") {
+            return Ok(Some("unavailable_path"));
+        }
+    }
+    Ok(collision.then_some("replay_conflict"))
 }
 
 fn metadata(root: &Path, commit: &str) -> Result<Vec<u8>> {
@@ -851,17 +883,15 @@ fn local_child_sync(
         }
     }
     let mut changes = Vec::new();
+    let mut touched = BTreeSet::new();
     for (pos, commit) in originals.iter().enumerate() {
         let Ok(diff) = changed_paths(root, commit) else {
             return pause(pos, "unsupported_change", out);
         };
-        if diff.operations.iter().any(|op| op.ends_with(" A")) {
-            return pause(pos, "new_path", out);
-        }
-        for path in &diff.paths {
-            if !visible(root, p_remote_tip, path).map_err(|_| Stop::Base)? {
-                return pause(pos, "unavailable_path", out);
-            }
+        if let Some(reason) =
+            replay_blocker(root, &p_new, &diff, &mut touched).map_err(|_| Stop::Base)?
+        {
+            return pause(pos, reason, out);
         }
         changes.push(diff);
     }
@@ -1489,6 +1519,7 @@ fn synchronize(
 
     let ahead = !rewrite && !contained && ancestor(root, &new, head)?;
     let mut changes = Vec::new();
+    let mut touched = BTreeSet::new();
     if !ahead || target.local {
         for (pos, c) in originals.iter().enumerate() {
             if ancestor(root, c, &new)? {
@@ -1497,10 +1528,8 @@ fn synchronize(
             let Ok(diff) = changed_paths(root, c) else {
                 return pause(pos, "unsupported_change", out);
             };
-            for path in &diff.paths {
-                if !visible(root, &new, path)? {
-                    return pause(pos, "unavailable_path", out);
-                }
+            if let Some(reason) = replay_blocker(root, &new, &diff, &mut touched)? {
+                return pause(pos, reason, out);
             }
             changes.push(diff);
         }
@@ -1530,14 +1559,6 @@ fn synchronize(
     } else {
         for (pos, diff) in changes.iter().enumerate() {
             check(pos, &diff.paths, out)?;
-        }
-        // A creation is never an automatic replay, even when N happens to
-        // contain a file at the destination of a rename.
-        if let Some(pos) = changes
-            .iter()
-            .position(|diff| diff.operations.iter().any(|op| op.ends_with(" A")))
-        {
-            return pause(pos, "new_path", out);
         }
         if ahead {
             // Already based on the fresh tip. Check local-only changes even

@@ -91,7 +91,7 @@ test("end-to-end Foundation 4 lifecycle: no-secret isolation, sealed deposit, OI
     triggerIdentity: "alice",
     unmergedCommits: ["e".repeat(40)],
     branchPushers: [{ commit_sha: "e".repeat(40), pusher_identity: "alice" }],
-    runner: { repoName: prodRepo, org: "gitfacet-runners", installationId: 1 },
+    runner: { provider: "github_byo", repoName: prodRepo, org: "customer-ci", installationId: 1 },
     pr_number: 88,
     now: new Date(nowMs),
   });
@@ -106,8 +106,8 @@ test("end-to-end Foundation 4 lifecycle: no-secret isolation, sealed deposit, OI
     iss: "https://token.actions.githubusercontent.com",
     aud: "gitfacet-ci",
     exp: Math.floor(nowMs / 1000) + 300,
-    repository: `gitfacet-runners/${prodRepo}`,
-    workflow_ref: `gitfacet-runners/${prodRepo}/.github/workflows/gitfacet-run.yml@refs/heads/main`,
+    repository: `customer-ci/${prodRepo}`,
+    workflow_ref: `customer-ci/${prodRepo}/.github/workflows/gitfacet-run.yml@refs/heads/main`,
     run_id: "7001",
   });
   const claimed = await claimCiJob({
@@ -157,7 +157,7 @@ test("end-to-end Foundation 4 lifecycle: no-secret isolation, sealed deposit, OI
     async recordOrphan(row: OrphanRow) { orphans.set(`${row.runnerRepo}:${row.nameDigest}`, row); },
     async clearOrphan(repo: string, digest: string) { orphans.delete(`${repo}:${digest}`); },
   };
-  const target = { org: "gitfacet-runners", installationId: 1, repoName: prodRepo };
+  const target = { org: "customer-ci", installationId: 1, repoName: prodRepo };
   const day = 86_400_000;
   // Day 0: LEGACY_TOKEN marked orphaned, NOT deleted yet
   const sweep0 = await reconcileRunnerSecrets(orphanBackend, target, ["STRIPE_LIVE_KEY"], { now: nowMs, gracePeriodMs: 7 * day });

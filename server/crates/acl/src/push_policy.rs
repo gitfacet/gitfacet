@@ -423,6 +423,13 @@ pub(crate) fn fold(s: &str) -> String {
     s.nfc().flat_map(char::to_lowercase).nfc().collect()
 }
 
+/// GitHub workflow files are repository-governed regardless of the GitHub App permission set.
+/// The folder entry itself is included so a file cannot shadow the governed directory.
+pub(crate) fn is_github_workflow_path(path: &str) -> bool {
+    let path = fold(path);
+    path == ".github/workflows" || path.starts_with(".github/workflows/")
+}
+
 /// The path and each of its parent folders: `a`, `a/b`, `a/b/c`.
 pub(crate) fn prefixes(path: &str) -> impl Iterator<Item = &str> {
     path.match_indices('/')
@@ -432,6 +439,16 @@ pub(crate) fn prefixes(path: &str) -> impl Iterator<Item = &str> {
 
 pub(crate) fn is_permissions_variant(name: &str) -> bool {
     name != ".permissions" && fold(name) == ".permissions"
+}
+
+/// Names that must never be treated as ordinary files during automatic replay.
+/// Shared by the CLI and the server, including on case-insensitive checkouts.
+pub fn is_replay_protected(path: &str) -> bool {
+    crate::is_policy_file(path)
+        || path.split('/').next().is_some_and(|p| fold(p) == ".org")
+        || is_permissions_variant(base_name(path))
+        || is_workflow_path(path)
+        || is_workflow_variant(path)
 }
 
 /// Readers of a path (`resolution-droits` capability): every directory identity (`@all`),
@@ -483,6 +500,40 @@ pub fn readers(acl: &Acl, universe: &BTreeSet<String>, path: &str) -> Readers {
             .cloned()
             .collect(),
     )
+}
+
+/// Readers of a visible folder or one of its visible files. Unlike `universe`,
+/// this only follows the supplied chain of scopes. For a creation, pass the
+/// visible ancestor and no file, so even a hidden file override is never read.
+pub fn scope_readers(acl: &Acl, dir: &str, file: Option<&str>) -> Readers {
+    let folders =
+        crate::resolve::dir_chain(dir).filter_map(|d| acl.perms.get(d).map(|p| &p.folder));
+    let override_scope = file.and_then(|name| acl.perms.get(dir)?.files.get(name));
+    let mut readers = Readers::Only(BTreeSet::new());
+    for scope in folders.chain(override_scope) {
+        if !scope.inherit {
+            readers = Readers::Only(BTreeSet::new());
+        }
+        // Every role grants read access. An inherited @all remains in effect
+        // until a scope resets inheritance.
+        if let Readers::Only(names) = &mut readers {
+            for principal in scope.grants.keys() {
+                match principal.strip_prefix('@') {
+                    Some(ALL_GROUP) => {
+                        readers = Readers::All;
+                        break;
+                    }
+                    Some(group) => {
+                        names.extend(acl.groups.get(group).into_iter().flatten().cloned())
+                    }
+                    None => {
+                        names.insert(principal.clone());
+                    }
+                }
+            }
+        }
+    }
+    readers
 }
 
 /// Check a single commit's reader boundary using the same universe as push validation.
@@ -667,7 +718,10 @@ pub fn check_branch_push(
             .map(String::as_str)
             .filter(|path| !visible_base.contains(path)),
     );
-    if changes().any(|change| touches_hidden(&hidden, &change.path)) {
+    if changes().any(|change| {
+        touches_hidden(&hidden, &change.path)
+            || (is_github_workflow_path(&change.path) && !ctx.base.is_admin(ctx.user))
+    }) {
         return vec![Refusal::new(branch_ref, Code::Unauthorized)];
     }
     check_push_mode(ctx, commits, false)
@@ -737,7 +791,7 @@ fn check_push_mode(
     // Sequential per-commit validation starting from base commit H.
     const UNSUPPORTED: &str = "unsupported folder name";
     let mut current_acl = base_acl.clone();
-    let mut current_files = base_files;
+    let mut current_files = base_files.clone();
     let mut current_rights: BTreeMap<String, RightsText> = ctx
         .base_rights
         .iter()
@@ -756,6 +810,20 @@ fn check_push_mode(
                     .is_some_and(|hidden| touches_hidden(hidden, p))
         };
 
+        let commit_deleted: BTreeSet<&str> = commit
+            .changes
+            .iter()
+            .filter(|ch| ch.new.is_none())
+            .map(|ch| ch.path.as_str())
+            .collect();
+        let workflow_collision = |p: &str| {
+            let prefix = format!("{p}/");
+            prefixes(p).any(|q| q != p && current_files.contains(q) && !commit_deleted.contains(q))
+                || current_files
+                    .iter()
+                    .any(|q| q.starts_with(&prefix) && !commit_deleted.contains(q))
+        };
+
         // 1. Per-path checks against the effective ACL and file tree produced by the previous commit.
         let mut commit_unauthorized = false;
         let mut unauthorized_paths: BTreeSet<&str> = BTreeSet::new();
@@ -771,7 +839,9 @@ fn check_push_mode(
                         .or_else(|| workflow_variant_dir(p))
                 })
                 .flatten();
-            let allowed = if let Some(dir) = workflow_dir_for_auth.as_deref() {
+            let allowed = if is_github_workflow_path(p) {
+                current_acl.is_admin(user)
+            } else if let Some(dir) = workflow_dir_for_auth.as_deref() {
                 current_acl.dir_role(user, dir) == Some(Role::Admin)
             } else if p.starts_with(".org/") {
                 current_acl.is_admin(user)
@@ -784,6 +854,7 @@ fn check_push_mode(
             };
             let wf_variant = workflow_authority && is_workflow_variant(p);
             let collides = touches_hidden_now(p)
+                || (c.new.is_some() && is_github_workflow_path(p) && workflow_collision(p))
                 || prefixes(p)
                     .filter(|q| {
                         !(variant && *q == p) && !(wf_variant && (*q == p || *q == parent_dir(p)))
@@ -3008,6 +3079,182 @@ mod tests {
     }
 
     #[test]
+    fn github_workflows_require_repository_admin_for_all_changes() {
+        let mut rights = rights();
+        rights.insert(
+            ".github/.permissions".into(),
+            "version: 2\ngrants:\n  bob: write\n  alice: admin\n".into(),
+        );
+        let acl = Acl::from_files(rights.iter().map(|(p, t)| (p.as_str(), t.as_str()))).unwrap();
+        let mut paths: Vec<String> = rights.keys().cloned().collect();
+        paths.extend([".github/README.md", ".github/workflows/ci.yml"].map(String::from));
+        let f = Fx { rights, acl, paths };
+
+        for change in [
+            add_text(".github/workflows/ci.yml", "workflow"),
+            modify(".github/workflows/ci.yml"),
+            del(".github/workflows/ci.yml", "old"),
+        ] {
+            assert_eq!(
+                check(&f, "bob", vec![commit(vec![change])]),
+                one(".github/workflows/ci.yml", Unauthorized)
+            );
+        }
+        // Both sides of a rename are checked, whether it enters or leaves the governed tree.
+        assert_eq!(
+            check(
+                &f,
+                "bob",
+                vec![commit(vec![
+                    del(".github/README.md", "old"),
+                    add_text(".github/workflows/ci.yml", "workflow"),
+                ])]
+            ),
+            one(".github/workflows/ci.yml", Unauthorized)
+        );
+        assert_eq!(
+            check(
+                &f,
+                "bob",
+                vec![commit(vec![
+                    del(".github/workflows/ci.yml", "old"),
+                    add_text(".github/README.md", "readme"),
+                ])]
+            ),
+            one(".github/workflows/ci.yml", Unauthorized)
+        );
+
+        // A folder administrator is still not a repository super-admin.
+        assert_eq!(
+            check(
+                &f,
+                "alice",
+                vec![commit(vec![add_text(
+                    ".github/workflows/ci.yml",
+                    "workflow",
+                )])]
+            ),
+            one(".github/workflows/ci.yml", Unauthorized)
+        );
+        for path in [
+            ".GITHUB/Workflows/ci.yml",
+            ".github/workflows",
+            ".github/workflows/ci.yml",
+        ] {
+            assert_eq!(
+                check(&f, "bob", vec![commit(vec![add_text(path, "workflow")])]),
+                one(path, Unauthorized)
+            );
+        }
+
+        // Repository admins pass this authorization gate, while ordinary format checks remain.
+        assert!(check(
+            &f,
+            "antoine",
+            vec![commit(vec![add_text(
+                ".github/workflows/ci.yml",
+                "workflow",
+            )])]
+        )
+        .is_empty());
+        let mut symlink = add_text(".github/workflows/ci.yml", "workflow");
+        symlink.new.as_mut().unwrap().mode = MODE_SYMLINK;
+        assert_eq!(
+            check(&f, "antoine", vec![commit(vec![symlink])]),
+            one(".github/workflows/ci.yml", Format)
+        );
+        let mut shadowed = f.paths.clone();
+        shadowed.push(".github/workflows".into());
+        let shadowed = Fx {
+            rights: f.rights.clone(),
+            acl: f.acl.clone(),
+            paths: shadowed,
+        };
+        assert_eq!(
+            check(
+                &shadowed,
+                "antoine",
+                vec![commit(vec![add_text(
+                    ".github/workflows/new.yml",
+                    "workflow",
+                )])]
+            ),
+            one(".github/workflows/new.yml", Unauthorized)
+        );
+        // Deleting the shadowing file and adding a workflow in the same commit succeeds.
+        assert!(check(
+            &shadowed,
+            "antoine",
+            vec![commit(vec![
+                del(".github/workflows", "old"),
+                add_text(".github/workflows/new.yml", "workflow"),
+            ])]
+        )
+        .is_empty());
+
+        // A neighboring path retains its ordinary folder ACL.
+        assert!(check(
+            &f,
+            "bob",
+            vec![commit(vec![add_text(".github/README.md", "readme",)])]
+        )
+        .is_empty());
+
+        // Non-workflow file-to-directory swaps remain allowed (deletions precede conflicts in replay).
+        let mut swap_paths = f.paths.clone();
+        swap_paths.push("dev/item".into());
+        let swap_fx = Fx {
+            rights: f.rights.clone(),
+            acl: f.acl.clone(),
+            paths: swap_paths,
+        };
+        assert!(check(
+            &swap_fx,
+            "bob",
+            vec![commit(vec![
+                del("dev/item", "old"),
+                add_text("dev/item/file.md", "new"),
+            ])]
+        )
+        .is_empty());
+
+        // On side branches, non-admins receive the exact same ref-level refusal whether a workflow
+        // path is hidden or absent, preventing an existence oracle.
+        let hidden_ctx = PushContext {
+            user: "bob",
+            base: &f.acl,
+            base_rights: &f.rights,
+            upstream_paths: &f.paths,
+            max_file_bytes: 1024,
+        };
+        let visible_without_workflow: BTreeSet<&str> = f
+            .paths
+            .iter()
+            .map(String::as_str)
+            .filter(|p| !p.starts_with(".github/workflows/"))
+            .collect();
+        let hidden_res = check_branch_push(
+            &hidden_ctx,
+            &[commit(vec![add_text(".github/workflows/ci.yml", "wf")])],
+            "refs/heads/topic",
+            &f.paths,
+            &visible_without_workflow,
+        );
+        let missing_res = check_branch_push(
+            &hidden_ctx,
+            &[commit(vec![add_text(".github/workflows/new.yml", "wf")])],
+            "refs/heads/topic",
+            &f.paths,
+            &visible_without_workflow,
+        );
+        assert_eq!(
+            hidden_res,
+            vec![Refusal::new("refs/heads/topic", Unauthorized)]
+        );
+        assert_eq!(missing_res, hidden_res);
+    }
+
+    #[test]
     fn moves() {
         let f = fx();
         // X01: rename within the same folder.
@@ -3113,6 +3360,30 @@ mod tests {
         );
         assert!(exact_renames(&[del("a", "1"), add("b", "2")]).is_none());
         assert!(exact_renames(&[modify("a")]).is_none());
+    }
+
+    #[test]
+    fn visible_scope_readers_match_push_readers() {
+        let f = fx();
+        let users = universe(&f.acl);
+        for path in &f.paths {
+            let dir = parent_dir(path);
+            assert_eq!(
+                scope_readers(&f.acl, dir, Some(base_name(path))),
+                readers(&f.acl, &users, path),
+                "{path}"
+            );
+            let new = if dir.is_empty() {
+                "new".into()
+            } else {
+                format!("{dir}/new")
+            };
+            assert_eq!(
+                scope_readers(&f.acl, dir, None),
+                readers(&f.acl, &users, &new),
+                "{dir}"
+            );
+        }
     }
 
     #[test]

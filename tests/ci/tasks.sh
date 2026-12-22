@@ -190,12 +190,13 @@ build_image() {
 }
 build_image_unlocked() {
   local tag=$1 ctx=$2 scope=$3 prio=$4 stamp="${CI_IMAGE_STAMP:-}"
+  shift 4
   if [ -n "$stamp" ] && [ -f "$OUT/image-$tag.$stamp" ] && docker image inspect "$tag" >/dev/null 2>&1; then
     echo "image $tag already built in this run"
     return 0
   fi
   echo "Building image $tag from $ctx"
-  docker_build "$prio" "$scope" -t "$tag" -f "$ctx/Dockerfile" "$ctx"
+  docker_build "$prio" "$scope" "$@" -t "$tag" -f "$ctx/Dockerfile" "$ctx"
   if [ -n "$stamp" ]; then : >"$OUT/image-$tag.$stamp"; fi
 }
 
@@ -227,8 +228,8 @@ task_server-rust() {
   compute 4 cargo clippy --all-targets --locked -- -D warnings
   compute 4 cargo clippy --all-targets --features telemetry --locked -- -D warnings
   compute 4 cargo test --locked --no-run
-  compute 4 cargo test --features telemetry --locked --no-run
   cargo test --locked
+  compute 4 cargo test --features telemetry --locked --no-run
   cargo test --features telemetry --locked
 }
 task_cli-rust() {
@@ -284,10 +285,16 @@ task_e2e-oidc() {
 # SaaS image (dist/Dockerfile.saas, identity-dev feature), the same build the suite would run
 # itself: removed afterward.
 task_e2e-multitenant() {
+  local multitenant_img="gitfacet-saas:e2e-${CI_IMAGE_STAMP:-local}"
+  # shellcheck disable=SC2329 # invoked by the EXIT trap
+  cleanup_multitenant_image() {
+    docker image rm -f "gitfacet-saas:e2e-${CI_IMAGE_STAMP:-local}" >/dev/null 2>&1 || true
+  }
+  trap cleanup_multitenant_image EXIT
+  trap 'exit 143' INT TERM HUP
   docker_build 3 gitfacet-saas-e2e -f dist/Dockerfile.saas --build-arg CARGO_FEATURES=identity-dev \
-    -t gitfacet-saas:e2e .
-  MULTITENANT_IMAGE=gitfacet-saas:e2e bash tests/e2e/run-multitenant-e2e.sh
-  docker image rm -f gitfacet-saas:e2e >/dev/null 2>&1 || true
+    --label gitfacet.ci.transient=1 -t "$multitenant_img" .
+  MULTITENANT_IMAGE="$multitenant_img" bash tests/e2e/run-multitenant-e2e.sh
 }
 
 # Distributable image: packaging checks, then the suites that run on it.
@@ -374,43 +381,95 @@ task_sbom() {
 
 # Open-source export to the public repository (dist/public-repo/README.md): assembles and checks
 # what cd-public-pr would propose, without publishing anything.
-# The export's own build directory starts as a copy of the main ones (server/target, cli/target,
-# restored by the Rust cache and filled by server-rust and cli-rust): the dependencies are already
-# compiled, only the export's crates are built. A copy, not the same directory: the export's
-# binaries must not replace the ones the end-to-end suites run. The copy holds cargo's own build
-# lock (target/debug/.cargo-lock, flock), so it never reads a directory that server-rust or
-# cli-rust is writing; a copy taken before their build is only older, and cargo's fingerprints
-# rebuild what changed.
+# When there is enough headroom, the export's own build directory starts as a copy of the main ones
+# (server/target, cli/target, restored by the Rust cache and filled by server-rust and cli-rust):
+# the dependencies are already compiled, only the export's crates are built. A copy, not the same
+# directory: the export's binaries must not replace the ones the end-to-end suites run. The copy
+# holds cargo's own build lock (target/debug/.cargo-lock, flock), so it never reads a directory that
+# server-rust or cli-rust is writing; a copy taken before their build is only older, and cargo's
+# fingerprints rebuild what changed. With low headroom, the export compiles into an empty target.
 # compute runs it as `public_verify … || rc=$?`, where bash ignores `set -e`: the verification's
 # status must be returned explicitly, or a failed check passes once the clean-up succeeds.
-public_verify() {
-  local exp=$1 tgt=$2 c rc=0
+public_verify() (
+  local exp=$1 tgt=$2 c rc=0 source_kb seeded_kb=0 available_kb du_ok=true
+  # shellcheck disable=SC2329 # invoked by the EXIT trap
+  cleanup_public_verify() {
+    rm -rf "$tgt"
+  }
+  trap cleanup_public_verify EXIT
+  trap 'exit 143' INT TERM HUP
   rm -rf "$tgt"
+  mkdir -p "$tgt"
   for c in server cli; do
-    mkdir -p "$tgt/$c"
     if [ -d "$c/target/debug" ]; then
-      if command -v flock >/dev/null 2>&1; then
-        flock "$c/target/debug/.cargo-lock" cp -a "$c/target/debug" "$tgt/$c/"
-      else
-        cp -a "$c/target/debug" "$tgt/$c/"
+      if ! source_kb=$(du -sk "$c/target/debug" 2>/dev/null | awk 'NR == 1 {print $1}'); then
+        du_ok=false
+        break
       fi
+      case "$source_kb" in
+        ''|*[!0-9]*) du_ok=false; break ;;
+      esac
+      seeded_kb=$((seeded_kb + source_kb))
     fi
   done
-  echo "export build directory seeded: $(du -sh "$tgt" | cut -f1), $(df -h "$tgt" | awk 'NR == 2 {print $4}') free"
-  PUBLIC_EXPORT_IMAGE=gitfacet-server-public:ci VERIFY_PUBLIC_TARGET_DIR="$tgt" \
+  available_kb=$(df -Pk "$tgt" | awk 'NR == 2 {print $4}')
+  case "$available_kb" in
+    ''|*[!0-9]*) available_kb=0 ;;
+  esac
+  # Reserve 6 GiB beyond the copied debug tree to cover --all-features clippy/test output
+  # while keeping >= 2 GiB free for gateway capacity checks.
+  if [ "$du_ok" = true ] && [ "$seeded_kb" -gt 0 ] && [ "$available_kb" -ge $((seeded_kb + 6 * 1024 * 1024)) ]; then
+    copy_args=(-a)
+    if cp --help 2>&1 | grep -q -- '--reflink'; then
+      copy_args=(-a --reflink=auto)
+    fi
+    copy_debug_tree() {
+      local src=$1 dst=$2 entry base
+      mkdir -p "$dst"
+      for entry in "$src"/* "$src"/.[!.]* "$src"/..?*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        base=${entry##*/}
+        [ "$base" = incremental ] && continue
+        cp "${copy_args[@]}" "$entry" "$dst/"
+      done
+    }
+    for c in server cli; do
+      if [ -d "$c/target/debug" ]; then
+        if command -v flock >/dev/null 2>&1; then
+          (
+            flock 9
+            copy_debug_tree "$c/target/debug" "$tgt/$c/debug"
+          ) 9>"$c/target/debug/.cargo-lock"
+        else
+          copy_debug_tree "$c/target/debug" "$tgt/$c/debug"
+        fi
+      fi
+    done
+    echo "export build directory seeded: $(du -sh "$tgt" | cut -f1), $(df -h "$tgt" | awk 'NR == 2 {print $4}') free"
+  else
+    echo "export build directory seed skipped: ${available_kb} KiB free, ${seeded_kb} KiB source, 6 GiB headroom required (du_ok=$du_ok)"
+  fi
+  PUBLIC_EXPORT_IMAGE="gitfacet-server-public:ci-${CI_IMAGE_STAMP:-local}" VERIFY_PUBLIC_TARGET_DIR="$tgt" \
     bash tests/ci/verify-public-export.sh "$exp" || rc=$?
-  rm -rf "$tgt"
-  return "$rc"
-}
+  exit "$rc"
+)
 
 task_public-export() {
   local exp="$OUT/public-export" boot="$OUT/public-bootstrap" a b f
+  local public_img="gitfacet-server-public:ci-${CI_IMAGE_STAMP:-local}"
+  # shellcheck disable=SC2329 # invoked by the EXIT trap
+  cleanup_public_export() {
+    rm -rf "$OUT/public-export" "$OUT/public-bootstrap"
+    docker image rm -f "gitfacet-server-public:ci-${CI_IMAGE_STAMP:-local}" >/dev/null 2>&1 || true
+  }
+  trap cleanup_public_export EXIT
+  trap 'exit 143' INT TERM HUP
   sh -n dist/assemble-public.sh
   shellcheck -s sh dist/assemble-public.sh
   shellcheck tests/ci/verify-public-export.sh tests/ci/verify-public-sync.sh tests/ci/test-public-sync.sh
   rm -rf "$exp" "$boot"
   ./dist/assemble-public.sh "$exp"
-  build_image gitfacet-server-public:ci "$exp" gitfacet-server-public 5
+  build_image "$public_img" "$exp" gitfacet-server-public 5 --label gitfacet.ci.transient=1
   # Mostly Rust compilation of the export (fmt, clippy, tests in a separate target directory).
   compute 5 public_verify "$exp" "${RUNNER_TEMP:-$OUT}/public-verify-target"
   # Governance files (initial commit of the public repository).

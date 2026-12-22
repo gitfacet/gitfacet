@@ -62,3 +62,19 @@
 - [x] 5.2 Verify no requirement title in this change collides with any active canonical spec or
   unarchived change.
 - [x] 5.3 Run the strict OpenSpec validator and document the result.
+- [x] 5.4 Verify customer-owned installation selection, strict Bash execution, per-name secret
+  bindings, idempotent upgrades, real shallow Git negotiation and revision-scoped PR checks.
+- [x] 5.5 Document the customer installation and four live smoke tests in the BYO guide.
+
+## 6. Managed Fly Machines and GitHub BYO (decision A2)
+
+- [x] 6.1 Remove server-wide GitHub fallback. Prefer a verified workspace binding, default to
+  configured Fly Machines, and fail closed otherwise. Display both choices in Settings.
+- [x] 6.2 Provision separate Fly Apps, verify organization ownership and bind only explicitly
+  declared process secrets. Skip secrets entirely for no-secret jobs.
+- [x] 6.3 Negotiate Fly Vault or sealed-box deposits across web, gateway and CLI. Keep
+  metadata-only listing, explicit deletion and bounded reconciliation on both providers.
+- [x] 6.4 Migrate historical runs to BYO, persist unique machine IDs, verify exact Fly OIDC
+  identities and keep scrubbed expiring output separate from execution records.
+- [x] 6.5 Exercise strict Bash, multiline SSH key masking, orphan exclusion, PR check visibility
+  and v1-to-v2 image upgrades with Git HTTP, a signed Unix-socket issuer and PostgreSQL.

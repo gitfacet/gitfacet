@@ -85,8 +85,9 @@ test("mutual GitHub OIDC claim verifies JWKS + rotation, binds run_id atomically
     trigger_identity: "alice",
     branch_pushers: ["alice"],
     agent_identity: "agent-prod",
+    runner_provider: "github_byo",
     runner_repo: runnerRepo,
-    runner_org: "gitfacet-runners",
+    runner_org: "customer-ci",
     runner_installation_id: 9,
     log_scope_folders: ["", "app/prod"],
     status: "queued",
@@ -103,8 +104,8 @@ test("mutual GitHub OIDC claim verifies JWKS + rotation, binds run_id atomically
     aud: "gitfacet-ci",
     exp: nowSec + 300,
     nbf: nowSec - 10,
-    repository: `gitfacet-runners/${runnerRepo}`,
-    workflow_ref: `gitfacet-runners/${runnerRepo}/.github/workflows/gitfacet-run.yml@refs/heads/main`,
+    repository: `customer-ci/${runnerRepo}`,
+    workflow_ref: `customer-ci/${runnerRepo}/.github/workflows/gitfacet-run.yml@refs/heads/main`,
     run_id: "987654321",
     ...overrides,
   });
@@ -196,8 +197,8 @@ test("mutual GitHub OIDC claim verifies JWKS + rotation, binds run_id atomically
   // 4. Wrong issuer, repository, workflow_ref or expired deadline refused
   for (const override of [
     { iss: "https://evil.example.com" },
-    { repository: "gitfacet-runners/ci-ffffffffffffffffffffffff" },
-    { workflow_ref: `gitfacet-runners/${runnerRepo}/.github/workflows/gitfacet-run.yml@refs/heads/evil` },
+    { repository: "customer-ci/ci-ffffffffffffffffffffffff" },
+    { workflow_ref: `customer-ci/${runnerRepo}/.github/workflows/gitfacet-run.yml@refs/heads/evil` },
     { exp: nowSec - 1 },
   ]) {
     storedRun = baseRun();
@@ -247,6 +248,11 @@ test("mutual GitHub OIDC claim verifies JWKS + rotation, binds run_id atomically
   assert.equal(closedRefusedCount, 1);
   assert.equal(storedRun.status, "refused");
 
+  // A new readable folder would be absent from the persisted PR and log evidence.
+  storedRun = { ...baseRun(), log_scope_folders: [""] };
+  await assert.rejects(() => claimCiJob(makeDeps(), { job_id: storedRun.job_id, oidc_token: rotatedJwt }), CiClaimRefused);
+  assert.equal(storedRun.status, "refused");
+
   // 7. Failing JWT mint never consumes the queued run
   storedRun = baseRun();
   let consumeCalled = 0;
@@ -277,8 +283,9 @@ test("callback enforces single-use token hash, charges capped minutes, syncs che
     trigger_identity: "alice",
     branch_pushers: ["alice"],
     agent_identity: "agent-prod",
+    runner_provider: "github_byo",
     runner_repo: "ci-0123456789abcdef01234567",
-    runner_org: "gitfacet-runners",
+    runner_org: "customer-ci",
     runner_installation_id: 1,
     log_scope_folders: ["app"],
     status: "running",
@@ -316,4 +323,35 @@ test("callback enforces single-use token hash, charges capped minutes, syncs che
   assert.equal(timedOutCiRun({ ...active!, status: "queued", claim_deadline: new Date(1000) } as CiRun, new Date(2000)), true);
   assert.equal(timedOutCiRun({ ...active!, status: "running", started_at: new Date(0), timeout_minutes: 5 } as CiRun, new Date(11 * 60_000)), true);
   assert.equal(timedOutCiRun({ ...active!, status: "running", started_at: new Date(0), timeout_minutes: 5 } as CiRun, new Date(9 * 60_000)), false);
+});
+
+test("OIDC audience prefers the CI App setting and accepts the legacy fallback", async (t) => {
+  const { verifyCiOidcToken } = await import("./ci-oidc.ts");
+  const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const oidc = { jwks: async () => ({ keys: [{ ...publicKey.export({ format: "jwk" }), kid: "test", alg: "RS256" }] }) };
+  const old = { ...process.env };
+  resetCiOidcCacheForTests();
+  t.after(() => {
+    resetCiOidcCacheForTests();
+    for (const key of ["GITHUB_CI_OIDC_AUDIENCE", "GITFACET_CI_OIDC_AUDIENCE"]) {
+      if (old[key] == null) delete process.env[key]; else process.env[key] = old[key];
+    }
+  });
+  const expected = { runner_org: "acme", runner_repo: "runner", now: 1 };
+  const jwt = (aud: string) => signJwt(privateKey, "test", {
+    iss: "https://token.actions.githubusercontent.com", aud, exp: 50, repository: "Acme/runner",
+    workflow_ref: "Acme/runner/.github/workflows/gitfacet-run.yml@refs/heads/main", run_id: "1",
+  });
+  process.env.GITHUB_CI_OIDC_AUDIENCE = "preferred";
+  process.env.GITFACET_CI_OIDC_AUDIENCE = "legacy";
+  await verifyCiOidcToken(jwt("preferred"), expected, oidc);
+  await assert.rejects(verifyCiOidcToken(jwt("legacy"), expected, oidc));
+  await verifyCiOidcToken(jwt("override"), { ...expected, audience: "override" }, oidc);
+  for (const blank of ["", "  "]) {
+    process.env.GITHUB_CI_OIDC_AUDIENCE = blank;
+    process.env.GITFACET_CI_OIDC_AUDIENCE = " legacy ";
+    await verifyCiOidcToken(jwt("legacy"), { ...expected, audience: " " }, oidc);
+    process.env.GITFACET_CI_OIDC_AUDIENCE = blank;
+    await verifyCiOidcToken(jwt("gitfacet-ci"), expected, oidc);
+  }
 });

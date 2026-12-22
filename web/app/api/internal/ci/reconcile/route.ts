@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { checkInternalSecret, checkRequestSignature, claimInternalNonce, parseSigningRequired, readLimited } from "@/lib/internal-api";
 import { MAX_RECONCILE_WORK } from "@/lib/ci-reconcile";
+import { purgeCiLogs } from "@/lib/server/ci-lifecycle";
 import { getPool } from "@/lib/server/db";
 import { requireEnv } from "@/lib/server/env";
 import { reconcileRepositoryCiSecrets } from "@/lib/server/ci-reconcile";
@@ -27,6 +28,7 @@ export async function POST(req: Request) {
   try { parsed = reconcileSchema.safeParse(JSON.parse(new TextDecoder().decode(raw))); } catch { return Response.json({ error: "invalid_request" }, { status: 400 }); }
   if (!parsed.success) return Response.json({ error: "invalid_request" }, { status: 400 });
   const { workspace, repoId, gracePeriodMs, maxWork, maxDeletes } = parsed.data;
+  await purgeCiLogs(getPool());
   const result = await reconcileRepositoryCiSecrets(workspace, repoId, {
     ...(gracePeriodMs !== undefined ? { gracePeriodMs } : {}),
     ...(maxWork !== undefined ? { maxWork } : {}),

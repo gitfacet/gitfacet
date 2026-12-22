@@ -18,6 +18,10 @@ on:
         description: "Scenarios to run (space separated, empty = all of the profile)"
         type: string
         default: ""
+      campaign:
+        description: "Include P1 peak writer campaign (50 concurrent main/feature pushes)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -25,6 +29,9 @@ permissions:
 concurrency:
   group: load-${{ github.ref }}
   cancel-in-progress: false
+
+env:
+  RUST_TOOLCHAIN: 1.99.0
 
 jobs:
   load:
@@ -57,9 +64,32 @@ jobs:
         env:
           LOAD_PROFILE: ${{ inputs.profile }}
           LOAD_SCENARIOS: ${{ inputs.scenarios }}
+          LOAD_CAMPAIGN: ${{ inputs.campaign && '1' || '0' }}
         run: |
           # shellcheck disable=SC2086 # scenario list split on purpose
           LOAD_IMAGE=git-acl-dist:load bash tests/e2e/run-load.sh $LOAD_SCENARIOS
+      - name: Install Rust for native facet benchmark
+        if: inputs.campaign
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Build native facet benchmark driver
+        if: inputs.campaign
+        run: cargo build --locked --manifest-path server/Cargo.toml -p gitfacet-engine --example facet-bench-driver
+      - name: Native 500-facet benchmark
+        if: inputs.campaign
+        env:
+          LOAD_BENCH_PROFILE: ${{ inputs.profile }}
+        run: |
+          profile=quick
+          if [ "$LOAD_BENCH_PROFILE" = large ]; then profile=month; fi
+          mkdir -p tests/e2e/.work/facet-benchmark
+          tests/facet-engine/run.sh \
+            --profile "$profile" \
+            --mode engine-cli \
+            --engine-bin "$GITHUB_WORKSPACE/server/target/debug/examples/facet-bench-driver" \
+            --out "$GITHUB_WORKSPACE/tests/e2e/.work/facet-benchmark/fixture" \
+            --report-out "$GITHUB_WORKSPACE/tests/e2e/.work/facet-benchmark/benchmark.json"
       - name: Upload measures
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -69,4 +99,7 @@ jobs:
             tests/e2e/.work/load/measures.tsv
             tests/e2e/.work/load/results.md
             tests/e2e/.work/load/gw-*.log
+            tests/e2e/.work/load/c/P1/push-*.out
+            tests/e2e/.work/facet-benchmark/benchmark.json
+            tests/e2e/.work/facet-benchmark/benchmark.md
           if-no-files-found: ignore

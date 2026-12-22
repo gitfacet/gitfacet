@@ -1,4 +1,7 @@
 import "server-only";
+import { parseFlyCiConfig } from "../fly-ci-config";
+import { createFlyCiClient } from "../fly-ci-runners";
+import type { RunnerTarget } from "../ci-provider";
 import { parsePrivateKey } from "@/lib/github-app";
 import { InstallationMutationQueue, type StorageTokenProvider } from "@/lib/github-storage";
 import { parseCiRunnerConfig } from "@/lib/github-ci-config";
@@ -48,7 +51,7 @@ export function ciRunnerClient(): Backend {
 }
 
 export function createCiRunnerClient(input: { apiUrl?: string; fetch?: typeof fetch; tokens: StorageTokenProvider; queue?: InstallationMutationQueue; maxRetries?: number }) {
-  return createBaseCiRunnerClient({ ...input, appUrl, gatewayUrl });
+  return createBaseCiRunnerClient({ ...input, appUrl, gatewayUrl, audience: ciRunnerConfig().audience });
 }
 
 export function createMockCiRunnerBackend() {
@@ -80,12 +83,12 @@ export function createMockCiRunnerBackend() {
       return repo;
     },
     async getRepo(target: CiRunnerTarget) { return get(target); },
-    async provisionRunner(target: CiRunnerTarget, noSecret = false) {
+    async provisionRunner(target: CiRunnerTarget, noSecret = false, declaredSecrets: readonly string[] = []) {
       const repo = await this.createPrivateRepo(target);
       const stored = get(target);
-      const workflow = ciBootstrapperWorkflow({ noSecret });
-      if (stored.files.size === 0) stored.files.set(".github/workflows/gitfacet-run.yml", workflow);
-      if (stored.files.size !== 1 || !stored.files.has(".github/workflows/gitfacet-run.yml") || stored.files.get(".github/workflows/gitfacet-run.yml") !== workflow) throw new Error("CI runner workflow tree verification failed");
+      const workflow = ciBootstrapperWorkflow({ noSecret, declaredSecrets, audience: ciRunnerConfig().audience });
+      if (stored.files.size && (stored.files.size !== 1 || !stored.files.has(".github/workflows/gitfacet-run.yml"))) throw new Error("CI runner workflow tree verification failed");
+      stored.files.set(".github/workflows/gitfacet-run.yml", workflow);
       stored.variables.set("GITFACET_CI_URL", appUrl());
       stored.variables.set("GITFACET_GATEWAY_URL", gatewayUrl());
       return repo;
@@ -105,3 +108,97 @@ export function createMockCiRunnerBackend() {
 }
 
 function mockToken(token: string) { const expiry = new Date(Date.now() + 3_600_000).toISOString(); return { token: `mock-${token}`, expires_at: expiry, expiresAt: expiry }; }
+
+export async function readCiInstallation(orgId: string) {
+  const { rows: [row] } = await query<{ org: string | null; installation_id: string | null }>(
+    "SELECT ci_runner_org AS org, ci_runner_installation_id AS installation_id FROM workspaces WHERE org_id=$1",
+    [orgId],
+  );
+  if (!row) return undefined;
+  return row.org && row.installation_id ? { org: row.org, installationId: Number(row.installation_id) } : null;
+}
+
+// Both adapters use the opaque target resolved from the workspace. A mock never
+// contacts Fly and retains only the names needed by the settings UI.
+const mockApps = new Map<string, Set<string>>();
+export async function recordFlySecretsVersion(app: string, version: number, repoId?: string, target?: RunnerTarget): Promise<void> {
+  if (!Number.isSafeInteger(version) || version < 0) return;
+  if (repoId && target) {
+    await query(
+      `INSERT INTO ci_runner_repos (repo_id, runner_repo, runner_org, installation_id, secrets_version)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (repo_id, runner_repo) DO UPDATE
+       SET runner_org = EXCLUDED.runner_org,
+           installation_id = EXCLUDED.installation_id,
+           secrets_version = GREATEST(COALESCE(ci_runner_repos.secrets_version, 0), EXCLUDED.secrets_version)`,
+      [repoId, target.repoName, target.org, String(target.installationId), String(version)],
+    );
+    return;
+  }
+  await query(
+    "UPDATE ci_runner_repos SET secrets_version = GREATEST(COALESCE(secrets_version, 0), $2) WHERE runner_repo = $1",
+    [app, String(version)],
+  );
+}
+
+export async function readFlySecretsVersion(app: string): Promise<number | undefined> {
+  const { rows: [row] } = await query<{ version: string | null }>(
+    "SELECT MAX(secrets_version)::text AS version FROM ci_runner_repos WHERE runner_repo = $1",
+    [app],
+  );
+  if (!row?.version) return undefined;
+  const parsed = Number(row.version);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+export function runnerBackend(target: RunnerTarget) {
+  if (target.provider === "github_byo") {
+    const github = ciRunnerClient();
+    return {
+      provision: (noSecret: boolean, names: string[]) => github.provisionRunner(target, noSecret, names),
+      list: () => github.listSecrets(target),
+      remove: (name: string) => github.deleteSecret(target, name),
+      async dispatch(jobId: string, _noSecret: boolean, _names: string[]) {
+        await github.dispatchWorkflow(target, jobId);
+        return null;
+      },
+    };
+  }
+  const config = parseFlyCiConfig();
+  if (target.provider !== config.mode || target.org !== config.org) throw new Error("Fly CI configuration changed");
+  const client = createFlyCiClient(config);
+  const app = target.repoName;
+  if (config.mode === "mock") {
+    return {
+      async provision() { if (!mockApps.has(app)) mockApps.set(app, new Set()); },
+      async list() { return [...(mockApps.get(app) ?? [])]; },
+      async remove(name: string) { mockApps.get(app)?.delete(name); },
+      async dispatch(jobId: string) { return { machineId: "mock-" + jobId }; },
+    };
+  }
+  return {
+    provision: () => client.ensureApp(app, target.org),
+    list: () => client.listSecrets(app),
+    async remove(name: string) {
+      const deleted = await client.deleteSecret(app, name);
+      if (deleted.version !== undefined) await recordFlySecretsVersion(app, deleted.version);
+    },
+    async dispatch(jobId: string, noSecret: boolean, allowlist: string[]) {
+      const minSecretsVersion = noSecret ? undefined : await readFlySecretsVersion(app);
+      return client.launchMachine(app, {
+        jobId, noSecret, allowlist, minSecretsVersion, audience: config.audience, ciUrl: appUrl(), image: config.image,
+      });
+    },
+  };
+}
+
+export async function putFlySecret(target: RunnerTarget, name: string, value: string, repoId?: string) {
+  const config = parseFlyCiConfig();
+  if (config.mode !== target.provider || config.org !== target.org) throw new Error("Fly CI configuration changed");
+  if (config.mode === "mock") {
+    mockApps.get(target.repoName)?.add(name);
+    return;
+  }
+  const { version } = await createFlyCiClient(config).setSecret(target.repoName, name, value);
+  await recordFlySecretsVersion(target.repoName, version, repoId, target);
+}

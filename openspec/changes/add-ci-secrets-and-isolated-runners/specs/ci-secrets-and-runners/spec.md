@@ -2,14 +2,38 @@
 
 ## Purpose
 
-Define write-only CI secret custody, deterministic empty runner repositories, main-governed
+Define write-only CI secret custody, deterministic Fly Apps and optional BYO repositories, main-governed
 workflow configuration, isolated execution and caller-scoped CI run records for Foundation 4.
 
 ## ADDED Requirements
 
-### Requirement: Opaque per-folder runner repositories
+### Requirement: Managed Fly Machines by default
 
-Each secret folder SHALL get an empty private repository in `gitfacet-runners` through `gitfacet-ci`. Runner names MUST domain-separate SHA-256 inputs (`"secret\0" + ws + "\0" + repo + "\0" + folder` vs `"nosecret\0" + ws + "\0" + repo`) so no folder path collides with the no-secret runner, matching `^ci-[0-9a-f]{24}$`. Only the pinned bootstrapper is committed; names, source code and caches stay isolated on GitHub Free.
+GitFacet SHALL use a verified GitHub BYO workspace binding when present and otherwise use
+managed Fly Machines. It MUST NOT pool GitHub-hosted Actions in shared `gitfacet-runners`
+repositories or accept a server-wide fallback. Invalid bindings and absent providers fail closed.
+
+#### Scenario: managed execution
+
+- **WHEN** an unbound workspace dispatches with Fly enabled
+- **THEN** a fresh Firecracker machine uses the configured OCI image, auto-destruction and no restart
+- **AND** a later image upgrade on that app requires no YAML or frozen-hash validation
+
+#### Scenario: per-job platform injection
+
+- **WHEN** a secret job starts with declared and orphaned values in its Fly App
+- **THEN** `ignore_app_secrets: true` and explicit `processes[0].secrets` bind only declared names
+- **AND** a no-secret job uses a separate app, `skip_secrets: true` and an empty binding list
+
+#### Scenario: Fly app identity and recovery
+
+- **WHEN** provisioning a folder or no-secret app returns 409 or 422
+- **THEN** verify the existing app's exact organization slug before proceeding
+- **AND** the app name uses `gfct-ci-` with the same domain-separated digest as BYO
+
+### Requirement: Opaque per-folder BYO runner repositories
+
+For GitHub BYO each secret folder SHALL get an empty private repository in the customer-owned organization through `gitfacet-ci`. Runner names MUST domain-separate SHA-256 inputs (`"secret\0" + ws + "\0" + repo + "\0" + folder` vs `"nosecret\0" + ws + "\0" + repo`) so no folder path collides with the no-secret runner, matching `^ci-[0-9a-f]{24}$`. Only the pinned bootstrapper is committed; names, source code and caches stay isolated on GitHub Free.
 
 #### Scenario: deterministic folder isolation
 
@@ -36,9 +60,19 @@ Each secret folder SHALL get an empty private repository in `gitfacet-runners` t
   has `actions/cache` disabled), and its derived name differs from the `"secret"`-prefixed
   repository derived for folder `__nosecrets__`
 
-### Requirement: Sealed-box secret deposits
+### Requirement: Provider-specific write-only secret deposits
 
-Secret key fetch, listing, deposit and removal SHALL require effective human `admin` on the folder at `main`, returning an opaque refusal without calling GitHub for missing, hidden or unauthorized callers. Clients seal values locally with `crypto_box_seal` and send `{name, key_id, encrypted_value}`. GitFacet rechecks human `admin`, validates quota, forwards ciphertext and commits absent names on `main`. Plaintext never enters GitFacet; listing returns names and status only.
+Only a live human `admin` on the closed folder at `main` SHALL be able to manage secrets.
+Return an opaque refusal before any provider call for missing or unauthorized folders.
+Validate quota, commit only names and list only declared names and status. BYO clients MUST
+use local `crypto_box_seal`. Fly Vault deposits MUST transit memory over TLS only. Disable
+caching and body logging. Never persist values or request `show_secrets=true`.
+
+#### Scenario: strict deposit modes
+
+- **WHEN** the server returns `{mode:"fly_vault"}` for a folder
+- **THEN** accept only `{name,value}` for that folder and forward to `POST /v1/apps/{app}/secrets/{name}`
+- **AND** BYO returns `{mode:"sealed_box",key_id,public_key}` and rejects the Fly shape
 
 #### Scenario: administrator deposits without plaintext custody
 
@@ -67,7 +101,7 @@ Secret key fetch, listing, deposit and removal SHALL require effective human `ad
 
 ### Requirement: Declaration-first revocation and reconciliation
 
-The bootstrapper SHALL export only names declared on current `main`. Removing a name therefore blocks exposure immediately. Explicit removal deletes the GitHub secret and declaration. A bounded grace-period sweep removes orphaned GitHub secrets. The protocol does not assume a soft-delete API.
+The bootstrapper SHALL export only names declared on current `main`. Removing a name therefore blocks exposure immediately. Explicit removal deletes the provider secret and declaration. A bounded grace-period sweep removes orphaned provider secrets. The protocol does not assume a soft-delete API.
 
 #### Scenario: push removal blocks immediately
 
@@ -160,7 +194,15 @@ A recognized workflow SHALL be strict YAML 1.2 with `version: 1`, a `jobs` map a
 
 ### Requirement: Mutual OIDC job claim
 
-Dispatch SHALL send only opaque `job_id` via `workflow_dispatch`, leaving `github_run_id` unset until claimed. At `/api/internal/ci/claim`, GitFacet MUST verify GitHub OIDC (`iss`, `aud`, runner repo, default-branch workflow ref, unused `run_id`), deadline, `queued` state, unchanged `as`/`secrets_from`/`workflow_digest` on fresh `main`, and fresh `main` rights for `trigger_identity`, `branch_pushers` and `as`. Valid claims record `github_run_id` and return token, SHA, commands and allowlist.
+Both providers MUST verify issuer, signature, audience, validity, claim deadline, fresh `main`
+workflow digest, job identity and trigger, pusher and service rights before atomically consuming
+a queued job. Fly MUST match the recorded app and machine ID. BYO SHALL dispatch only `job_id`,
+verify the repository and workflow ref, and bind an unused numeric `run_id` at claim.
+
+#### Scenario: wrong machine in the correct Fly App
+
+- **WHEN** an otherwise valid Fly JWT has a different machine ID or the run has no machine ID yet
+- **THEN** refuse the claim without credentials, commands or allowlist
 
 #### Scenario: valid claim is single-use and binds run id
 
@@ -200,7 +242,17 @@ Dispatch SHALL send only opaque `job_id` via `workflow_dispatch`, leaving `githu
 
 ### Requirement: Opaque CI execution records and scoped logs
 
-Postgres SHALL store only non-secret CI metadata in `ci_runs` (including `workflow_digest`, `secrets_from`, `trigger_identity`, `branch_pushers` and CI-minute usage) and `ci_branch_pushers` (durable commit pusher provenance), with no secret names or values. `GET /api/.../ci/runs?sha=...` MUST check live `main` `read+` on every `log_scope_folders` entry and the workflow folder, omitting unauthorized runs; single-run and log lookups return opaque 404.
+`ci_runs` and `ci_branch_pushers` MUST contain no secret names, values or logs. Fly callbacks
+MAY store scrubbed logs separately in `ci_run_logs`, bounded to 1 MiB and seven days. The
+service SHALL require live `main` `read+` on every recorded source and workflow folder before
+returning runs or reading logs. Omit hidden runs from listings and return opaque 404 for
+inaccessible individual runs or logs.
+
+#### Scenario: expired or unauthorized Fly logs
+
+- **WHEN** a caller lacks any recorded scope or the seven-day lifetime has elapsed
+- **THEN** return opaque 404 without returning bytes or consulting GitHub
+- **AND** unauthorized requests issue no log-body query
 
 #### Scenario: authorized log reader
 
@@ -227,3 +279,56 @@ Postgres SHALL store only non-secret CI metadata in `ci_runs` (including `workfl
 - **WHEN** an authorized caller queries visible runs by SHA
 - **THEN** the response contains execution metadata only and no secret names, values, dispatch tokens
   or hidden source paths
+
+### Requirement: Customer-owned Actions installation
+
+Workspace Settings SHALL restrict runner access to organization admins, enforce same-origin
+writes and verify the active CI App installation ID and organization login on GitHub.
+The workspace pair MUST take precedence over managed Fly Machines.
+
+#### Scenario: manual connection requires prior ownership
+
+- **WHEN** a workspace admin enters an organization without an active GitHub organization installation in that workspace
+- **THEN** the request is refused before querying GitHub for the installation ID
+
+#### Scenario: dedicated runner organization
+
+- **WHEN** an admin connects a dedicated organization through the CI App
+- **THEN** GitFacet verifies signed state, session and cookie, user access to the exact installation,
+  active GitHub organization administration and the live CI App account before saving
+
+#### Scenario: installation already in use
+
+- **WHEN** another workspace already owns that installation
+- **THEN** both connection paths refuse the assignment and preserve the original owner
+
+#### Scenario: unconfigured workspace
+
+- **WHEN** neither a workspace pair nor configured Fly Machines exists
+- **THEN** provisioning fails with instructions to configure Workspace Settings
+
+### Requirement: Versioned runner execution and scoped PR checks
+
+BYO provisioning SHALL bind only sorted declared names to the trusted claim step and MUST verify
+the sole workflow blob before updating by SHA. The fresh allowlist MUST narrow these bindings.
+
+#### Scenario: bootstrapper upgrade
+
+- **WHEN** the version or declarations change
+- **THEN** the workflow updates once, repeated provisioning is idempotent and foreign files block dispatch
+
+#### Scenario: multiline secret and failing job
+
+- **WHEN** the job receives a multiline secret and an early command fails
+- **THEN** each nonempty line is masked, bytes are preserved and later commands do not execute
+
+#### Scenario: shallow checkout
+
+- **WHEN** Git requests a shallow boundary before the pack
+- **THEN** the gateway serves the pinned service facet and rejects a second checkout or write
+
+#### Scenario: late PR completion
+
+- **WHEN** a result arrives after the PR head changed
+- **THEN** only the matching revision receives the check and viewers must authorize all original,
+  workflow and service scope images within the manifest limits
