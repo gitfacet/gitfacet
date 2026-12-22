@@ -93,12 +93,7 @@ export function fetchFacetBlob(
     path: request.path,
     ...(request.expectedFacetCommit === undefined ? {} : { expected_facet_commit: request.expectedFacetCommit }),
   };
-  return post<FacetBlobResponse>("/internal/facet/blob", payload, fetchImpl).catch(async (error: unknown) => {
-    if ((error as { status?: number }).status !== 409 || request.expectedFacetCommit === undefined) throw error;
-    const current = await fetchFacetTree({ repoPath: request.repoPath, branch: request.branch, caller: request.caller }, fetchImpl);
-    if (current.status !== "ok" || !current.facet_commit) throw error;
-    return post<FacetBlobResponse>("/internal/facet/blob", { ...payload, expected_facet_commit: current.facet_commit }, fetchImpl);
-  });
+  return post<FacetBlobResponse>("/internal/facet/blob", payload, fetchImpl);
 }
 
 export function fetchFacetBlobs(
@@ -112,12 +107,7 @@ export function fetchFacetBlobs(
     paths: request.paths,
     ...(request.expectedFacetCommit === undefined ? {} : { expected_facet_commit: request.expectedFacetCommit }),
   };
-  return post("/internal/facet/blobs", payload, fetchImpl).catch(async (error: unknown) => {
-    if ((error as { status?: number }).status !== 409 || request.expectedFacetCommit === undefined) throw error;
-    const current = await fetchFacetTree({ repoPath: request.repoPath, branch: request.branch, caller: request.caller }, fetchImpl);
-    if (current.status !== "ok" || !current.facet_commit) throw error;
-    return post("/internal/facet/blobs", { ...payload, expected_facet_commit: current.facet_commit }, fetchImpl);
-  });
+  return post("/internal/facet/blobs", payload, fetchImpl);
 }
 
 export function comparePulls(repoPath: string, caller: FacetCaller, items: unknown[]) {

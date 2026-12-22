@@ -364,6 +364,65 @@ pub fn fresh_gate_for(repo: &FacetRepository) -> FreshnessGate {
     FreshnessGate::new()
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reason(decision: FreshnessDecision) -> NeverServeReason {
+        match decision {
+            FreshnessDecision::NeverServe { reason, .. } => reason,
+            other => panic!("expected a fail-closed decision, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn incompatible_rules_distinguish_revocation_from_retained_move() {
+        assert_eq!(
+            reason(decide_freshness(false, true, true, false, false, true, false)),
+            NeverServeReason::Revoked
+        );
+        assert_eq!(
+            reason(decide_freshness(false, true, true, false, true, true, false)),
+            NeverServeReason::RetainedMove
+        );
+    }
+
+    #[test]
+    fn serving_is_monotone_in_all_required_facts() {
+        for fenced in [false, true] {
+            for periods_match in [false, true] {
+                for metadata_valid in [false, true] {
+                    for rules_compatible in [false, true] {
+                        for head_matches in [false, true] {
+                            for lag_allowed in [false, true] {
+                                let decision = decide_freshness(
+                                    fenced,
+                                    periods_match,
+                                    metadata_valid,
+                                    rules_compatible,
+                                    false,
+                                    head_matches,
+                                    lag_allowed,
+                                );
+                                let can_serve = !fenced
+                                    && periods_match
+                                    && metadata_valid
+                                    && rules_compatible
+                                    && (head_matches || lag_allowed);
+                                assert_eq!(
+                                    matches!(decision, FreshnessDecision::ServeNow { .. }),
+                                    can_serve,
+                                    "facts did not classify monotonically"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;

@@ -62,7 +62,7 @@ cargo clippy --locked --manifest-path formal/rust/Cargo.toml --all-targets -- -D
 cargo fmt --manifest-path formal/rust/Cargo.toml --check
 
 section "Production ACL, core and facet engine"
-cargo test --locked --manifest-path server/Cargo.toml -p acl -p gitacl-core -p gitfacet-engine -p git-acl-gateway --test route_manifest_tests
+cargo test --locked --manifest-path server/Cargo.toml -p git-acl-gateway --test route_manifest_tests
 cargo test --locked --manifest-path server/Cargo.toml -p acl -p gitacl-core -p gitfacet-engine
 
 section "Web conformance, route inventory and permissions origin checks"

@@ -155,7 +155,7 @@ export async function readFile(
   path: string,
 ): Promise<{ text: string; truncated: boolean }> {
   void sha;
-  const blob = await fetchFacetBlob({ ...source, path });
+  const blob = await fetchFacetBlob({ ...source, path, expectedFacetCommit: sha });
   const text = Buffer.from(blob.content_base64, "base64").toString("utf8");
   return text.length > MAX_TEXT
     ? { text: text.slice(0, MAX_TEXT), truncated: true }

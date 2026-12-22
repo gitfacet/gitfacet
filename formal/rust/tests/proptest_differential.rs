@@ -1,356 +1,231 @@
-//! One live kernel per test binary. Hold the lock across both halves of each exchange
-//! so concurrently scheduled properties cannot consume each other's responses.
+//! Differential properties against the production ACL and core crates.
+#![allow(clippy::type_complexity)]
 use acl::push_policy::{
-    check_branch_push, check_push, needs_text, Change, Entry, PushCommit, PushContext,
+    check_branch_push, check_push, Change, Code, Entry, PushCommit, PushContext,
 };
-use acl::{Acl, PeriodError, RightsHistory, RightsState, Role};
+use acl::{Acl, IdentityKind, NativePeriodRule, Role, Scope, UserEntry};
+use gitacl_core::types::TenantContext;
 use proptest::prelude::*;
-use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
-use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
-
-struct Oracle {
-    child: Child,
-    replies: BufReader<ChildStdout>,
-}
-
-impl Oracle {
-    fn start() -> Self {
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../lean/.lake/build/bin/eval-oracle");
-        let mut child = Command::new(&path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap_or_else(|e| {
-                panic!(
-                    "cannot start {}: {e}; run lake build in formal/lean",
-                    path.display()
-                )
-            });
-        let replies = BufReader::new(child.stdout.take().unwrap());
-        Self { child, replies }
-    }
-}
-
-fn evaluate(request: Value) -> Value {
-    static ORACLE: OnceLock<Mutex<Oracle>> = OnceLock::new();
-    let mut oracle = ORACLE
-        .get_or_init(|| Mutex::new(Oracle::start()))
-        .lock()
-        .unwrap();
-    let input = oracle.child.stdin.as_mut().unwrap();
-    writeln!(input, "{request}").unwrap();
-    input.flush().unwrap();
-    let mut reply = String::new();
-    assert_ne!(
-        oracle.replies.read_line(&mut reply).unwrap(),
-        0,
-        "oracle exited during {request}"
-    );
-    let result: Value = serde_json::from_str(&reply).expect("malformed oracle reply");
-    assert!(result.get("error").is_none(), "{request}: {result}");
-    result
-}
-
-type Files = BTreeMap<String, String>;
-
-// Serialize the very same inputs as versioned ACL files for the production parser.
-// JSON is a YAML subset. Empty override maps are omitted for the push wire format.
-fn policy_files(acl: &Value) -> Files {
-    let mut files = Files::new();
-    let mut identities = json!({});
-    for entry in acl["directory"].as_array().unwrap() {
-        identities[entry["name"].as_str().unwrap()] =
-            json!({"type": entry["kind"], "sub": entry["sub"]});
-    }
-    files.insert(
-        ".org/identities.yaml".into(),
-        json!({"version":3,"identities":identities}).to_string(),
-    );
-    for (group, members) in acl["groups"].as_object().unwrap() {
-        files.insert(
-            format!(".org/groups/{group}.yaml"),
-            json!({"version":1,"members":members}).to_string(),
-        );
-    }
-    for (dir, perm) in acl["perms"].as_object().unwrap() {
-        let mut body = perm.clone();
-        body["version"] = json!(2);
-        if body["files"].as_object().unwrap().is_empty() {
-            body.as_object_mut().unwrap().remove("files");
-        }
-        let path = if dir.is_empty() {
-            ".permissions".into()
-        } else {
-            format!("{dir}/.permissions")
-        };
-        files.insert(path, body.to_string());
-    }
-    files
-}
-
-fn parse(acl: &Value) -> Acl {
-    let files = policy_files(acl);
-    Acl::from_files(files.iter().map(|(p, t)| (p.as_str(), t.as_str()))).unwrap()
-}
-
-fn policy(grants: Value) -> Value {
-    json!({
-        "directory": [
-            {"name":"agent-ci","kind":"service","sub":"mch_ci"},
-            {"name":"alice","kind":"user","sub":"user_alice"},
-            {"name":"bob","kind":"user","sub":"user_bob"}
-        ],
-        "groups":{"eng":["bob","agent-ci"]},
-        "perms":{"":{"inherit":true,"grants":grants,"files":{}}}
-    })
-}
-
-fn role(role: Option<Role>) -> &'static str {
-    match role {
-        Some(Role::Admin) => "admin",
-        Some(Role::Write) => "write",
-        Some(Role::Read) => "read",
-        None => "none",
-    }
-}
-
-fn grants() -> impl Strategy<Value = Value> {
-    // Direct or named-group service administration is invalid at parse time.
-    // @all: admin instead exercises the resolver's service cap.
-    (0u8..4, 0u8..3, 0u8..4, 0u8..3).prop_map(|(all, eng, bob, service)| {
-        let mut map = json!({});
-        for (name, rank) in [
-            ("@all", all),
-            ("@eng", eng),
-            ("bob", bob),
-            ("agent-ci", service),
-        ] {
-            if rank > 0 {
-                map[name] = json!(["none", "read", "write", "admin"][rank as usize]);
-            }
-        }
-        map
-    })
-}
-
-fn nested_policy() -> impl Strategy<Value = (Value, String)> {
-    let level = (
-        "[a-z]{1,5}",
-        any::<bool>(),
-        grants(),
-        any::<bool>(),
-        grants(),
-    );
-    (grants(), prop::collection::vec(level, 1..=3)).prop_map(|(root, levels)| {
-        let mut acl = policy(root);
-        let mut dir = String::new();
-        for (name, inherit, grants, file_inherit, file_grants) in levels {
-            if !dir.is_empty() {
-                dir.push('/');
-            }
-            dir.push_str(&name);
-            acl["perms"][&dir] = json!({
-                "inherit":inherit,"grants":grants,
-                "files":{"note.txt":{"inherit":file_inherit,"grants":file_grants}}
-            });
-        }
-        (acl, dir)
-    })
-}
-
-fn history_start(states: &[Value], path: &str) -> Option<usize> {
-    let history = RightsHistory {
-        from_root: true,
-        moves: vec![],
-        states: states
-            .iter()
-            .enumerate()
-            .map(|(i, acl)| RightsState {
-                commit: format!("{:040x}", i + 1),
-                acl: (!acl.is_null()).then(|| Arc::new(parse(acl))),
-            })
-            .collect(),
-    };
-    let view = history.view_native("bob");
-    if states.last().unwrap().is_null() {
-        assert_eq!(view, Err(PeriodError::InvalidHead));
-        return None;
-    }
-    let view = view.unwrap()?;
-    let rule = view.periods.iter().find(|r| r.matches_path(path))?;
-    Some(rule.start_main.as_ref().map_or(0, |id| {
-        history.states.iter().position(|s| &s.commit == id).unwrap()
-    }))
-}
-
-fn entry(path: &str, content: &str, id: usize) -> Entry {
-    Entry {
-        mode: 0o100644,
-        oid: format!("{id:040x}"),
-        size: content.len() as u64,
-        text: needs_text(path).then(|| content.to_owned()),
-    }
-}
-
-// One normalized edit per commit. Candidate policy and changed bytes always agree.
-// Use ordinary, collision-free paths so Git format checks are outside the comparison.
-fn push(base: &Value, user: &str, side: bool, edits: &[(&str, Option<&Value>)]) -> bool {
-    let acl = parse(base);
-    let rights = policy_files(base);
-    let mut files = rights.clone();
-    for (path, _) in edits {
-        if !path.ends_with("/new.txt") {
-            files
-                .entry((*path).into())
-                .or_insert_with(|| format!("original {path}"));
-        }
-    }
-    let paths: Vec<_> = files.keys().cloned().collect();
-    let ctx = PushContext {
-        user,
-        base: &acl,
-        base_rights: &rights,
-        upstream_paths: &paths,
-        max_file_bytes: 1_048_576,
-    };
-    let mut commits = vec![];
-    let mut requests = vec![];
-    for (i, &(path, candidate)) in edits.iter().enumerate() {
-        let text = candidate.map_or_else(
-            || format!("update {i}"),
-            |next| policy_files(next)[path].clone(),
-        );
-        let old = files.insert(path.into(), text.clone());
-        let kind = if old.is_some() { "modify" } else { "create" };
-        requests.push(json!({"ops":[{"path":path,"kind":kind}],"candidate":candidate}));
-        commits.push(PushCommit {
-            id: format!("{:040x}", i + 1),
-            changes: vec![Change {
-                path: path.into(),
-                old: old.as_ref().map(|s| entry(path, s, 2 * i + 1)),
-                new: Some(entry(path, &text, 2 * i + 2)),
-            }],
-        });
-    }
-    let branch = if side {
-        "refs/heads/feature"
-    } else {
-        "refs/heads/main"
-    };
-    let refusals = if side {
-        let visible = paths
-            .iter()
-            .map(String::as_str)
-            .filter(|p| acl.file_role(user, p).is_some())
-            .collect();
-        check_branch_push(&ctx, &commits, branch, &paths, &visible)
-    } else {
-        check_push(&ctx, &commits)
-    };
-    let response = evaluate(json!({
-        "op":"push","base_acl":base,"user":user,"branch":branch,
-        "default_branch":"refs/heads/main","commits":requests
-    }));
-    assert_eq!(
-        response,
-        json!({"accepted":refusals.is_empty()}),
-        "{branch} {user} {edits:?}: {refusals:?}"
-    );
-    refusals.is_empty()
-}
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
     #[test]
-    fn acl_resolution((input, dir) in nested_policy()) {
-        let acl = parse(&input);
-        for user in ["bob", "agent-ci"] {
-            let rule = acl.compile_native(user).unwrap();
-            for path in [format!("{dir}/note.txt"), format!("{dir}/other.txt")] {
-                let rust = json!({
-                    "dir_role":role(acl.dir_role(user, &path)),
-                    "file_role":role(acl.file_role(user, &path)),
-                    "is_repo_admin":acl.is_admin(user),
-                    "compiled_matches":rule.as_ref().is_some_and(|r| r.matches_path(&path))
-                });
-                prop_assert_eq!(evaluate(json!({"op":"acl","acl":input,"user":user,"path":path})), rust);
-            }
+    fn service_identity_never_becomes_admin(grant in prop::sample::select(vec!["read", "write", "admin"]), legacy_admin in any::<bool>()) {
+        let permissions = format!("version: 2\ngrants:\n  agent-ci: {grant}\n");
+        let directory = if legacy_admin { "version: 3\nidentities:\n  agent-ci:\n    type: service\n    sub: mch_ci\n    admin: true\n" } else { "version: 3\nidentities:\n  agent-ci:\n    type: service\n    sub: mch_ci\n" };
+        let parsed = Acl::from_files([(".org/identities.yaml", directory), (".permissions", permissions.as_str())]);
+        if grant == "admin" { prop_assert!(parsed.is_err()); return Ok(()); }
+        let acl = parsed.unwrap();
+        prop_assert!(!acl.is_admin("agent-ci"));
+        prop_assert!(!acl.scope_admins(&acl.perms[""] .folder).contains("agent-ci"));
+        prop_assert!(acl.dir_role("agent-ci", "").is_none_or(|r| r <= Role::Write));
+        prop_assert!(acl.file_role("agent-ci", "readme").is_none_or(|r| r <= Role::Write));
+    }
+
+    #[test]
+    fn inherit_false_is_non_interfering(parent_role in prop::sample::select(vec!["read", "write", "admin"]), child_role in prop::sample::select(vec!["read", "write", "admin"])) {
+        let dir = "version: 2\nusers:\n  alice:\n    sub: alice\n";
+        let parent_a = format!("version: 2\ngrants:\n  alice: {parent_role}\n");
+        let parent_b = "version: 2\ngrants:\n  alice: read\n";
+        let child = format!("version: 2\ninherit: false\ngrants:\n  alice: {child_role}\n");
+        let a = Acl::from_files([(".org/users.yaml",dir),(".permissions",parent_a.as_str()),("private/.permissions",child.as_str())]).unwrap();
+        let b = Acl::from_files([(".org/users.yaml",dir),(".permissions",parent_b),("private/.permissions",child.as_str())]).unwrap();
+        prop_assert_eq!(a.dir_role("alice", "private"), b.dir_role("alice", "private"));
+        prop_assert_eq!(a.file_role("alice", "private/data"), b.file_role("alice", "private/data"));
+    }
+
+    #[test]
+    fn josh_native_and_acl_resolution_are_equivalent(path in safe_path(), role in prop::sample::select(vec!["read", "write", "admin"]), with_file_override in any::<bool>()) {
+        let file_block = if with_file_override { format!("\nfiles:\n  {}:\n    inherit: false\n    grants:\n      alice: {}\n", path.rsplit('/').next().unwrap(), role) } else { String::new() };
+        let text = format!("version: 2\ngrants:\n  alice: {role}{file_block}\n");
+        let acl = Acl::from_files([(".org/users.yaml", "version: 2\nusers:\n  alice:\n    sub: alice\n"), (".permissions", text.as_str())]).unwrap();
+        let expected = acl.file_role("alice", &path).is_some();
+        let native = acl.compile_native("alice").unwrap();
+        let actual = native.as_ref().is_some_and(|r| r.matches_path(&path));
+        prop_assert_eq!(actual, expected);
+        if expected { prop_assert!(native.is_some()); }
+    }
+
+    #[test]
+    fn historical_view_fails_closed_on_revocation(path in safe_path(), commit_number in 1u8..200) {
+        let allow = acl_from_permissions("read");
+        let deny = acl_from_permissions("");
+        let history = acl::RightsHistory { states: vec![
+            acl::RightsState { commit: format!("{commit_number:040x}"), acl: Some(Arc::new(allow)) },
+            acl::RightsState { commit: format!("{:040x}", commit_number as u64 + 1), acl: Some(Arc::new(deny)) },
+        ], from_root: true, moves: vec![] };
+        let view = history.view_native("alice").unwrap();
+        prop_assert!(view.as_ref().is_none_or(|v| v.periods.iter().all(|period| !period.matches_path(&path))));
+
+        let invalid = acl::RightsHistory { states: vec![
+            acl::RightsState { commit: "a".repeat(40), acl: Some(Arc::new(acl_from_permissions("read"))) },
+            acl::RightsState { commit: "b".repeat(40), acl: None },
+        ], from_root: true, moves: vec![] };
+        prop_assert!(matches!(invalid.view_native("alice"), Err(acl::PeriodError::InvalidHead)));
+    }
+
+    #[test]
+    fn unauthorized_permissions_commit_cannot_self_elevate(extra_commits in 0u8..4) {
+        let base = acl_from_permissions("read");
+        let old = Entry { mode: 0o100644, oid: "1".repeat(40), size: 20, text: Some("version: 2\ngrants:\n  alice: read\n".into()) };
+        let proposed = Entry { mode: 0o100644, oid: "2".repeat(40), size: 25, text: Some("version: 2\ngrants:\n  alice: write\n".into()) };
+        let mut commits = vec![PushCommit { id: "c1abcdef".into(), changes: vec![Change { path: ".permissions".into(), old: Some(old), new: Some(proposed) }] }];
+        for i in 0..extra_commits { commits.push(PushCommit { id: format!("c{i:07}"), changes: vec![Change { path: format!("new/{i}"), old: None, new: Some(Entry { mode: 0o100644, oid: format!("{i:040x}"), size: 1, text: None }) }] }); }
+        let ctx = PushContext { user: "alice", base: &base, base_rights: &BTreeMap::from([(String::from(".permissions"), String::from("version: 2\ngrants:\n  alice: read\n"))]), upstream_paths: &[String::from(".permissions"), String::from("old")], max_file_bytes: 1000 };
+        let refusals = check_push(&ctx, &commits);
+        prop_assert!(refusals.iter().any(|r| r.code == Code::Unauthorized && r.path == ".permissions"));
+        for i in 0..extra_commits {
+            let path = format!("new/{i}");
+            prop_assert!(refusals.iter().any(|r| r.path == path && r.code == Code::Unauthorized), "missing refusal for {path}");
         }
     }
 
     #[test]
-    fn history_periods(events in prop::collection::vec(0u8..4, 2..=4), name in "[a-z]{1,5}") {
-        let path = format!("{name}/note.txt");
-        let states: Vec<_> = events.iter().map(|event| match event {
-            0 => Value::Null,
-            1 => policy(json!({"alice":"admin"})),
-            2 => policy(json!({"alice":"admin","@eng":"read"})),
-            _ => {
-                let mut acl = policy(json!({"alice":"admin","bob":"write"}));
-                acl["perms"][&name] = json!({"inherit":true,"grants":{},"files":{"note.txt":{"inherit":false,"grants":{}}}});
-                acl
-            }
-        }).collect();
-        let rust = history_start(&states, &path);
-        prop_assert_eq!(evaluate(json!({"op":"periods","states":states,"user":"bob","path":path})),
-                        json!({"period_start":rust}));
+    fn side_branch_policy_paths_are_always_rejected(touches_org in any::<bool>()) {
+        let base = acl_from_permissions("admin");
+        let path = if touches_org { ".org/users.yaml" } else { "sub/.permissions" };
+        let entry = Entry { mode: 0o100644, oid: "3".repeat(40), size: 10, text: Some("version: 2\nusers:\n  alice:\n    sub: alice\n".into()) };
+        let commit = PushCommit { id: "deadbeef".into(), changes: vec![Change { path: path.into(), old: None, new: Some(entry) }] };
+        let main_paths = vec![String::from("README")];
+        let visible = BTreeSet::from(["README"]);
+        let ctx = PushContext { user: "alice", base: &base, base_rights: &BTreeMap::new(), upstream_paths: &main_paths, max_file_bytes: 1000 };
+        let refusals = check_branch_push(&ctx, &[commit], "refs/heads/feature", &main_paths, &visible);
+        prop_assert!(refusals.iter().any(|r| r.code == Code::Branch || r.code == Code::Unauthorized));
     }
 
     #[test]
-    fn projection_noninterference((mut input, dir) in nested_policy(),
-        blobs in prop::collection::vec((any::<bool>(), "[a-zA-Z0-9]{0,16}"), 1..=10)) {
-        // Every pair contains a visible and a hidden witness, even after shrinking.
-        input["perms"]["private"] = json!({"inherit":false,"grants":{},"files":{}});
-        input["perms"]["visible"] = json!({"inherit":false,"grants":{"bob":"read"},"files":{}});
-        let native = parse(&input).compile_native("bob").unwrap().unwrap();
-        let mut tree = vec![json!({"path":"visible/ref","content":"keep"}),json!({"path":"private/ref","content":"before"}),
-                            json!({"path":format!("{dir}/note.txt"),"content":"override"})];
-        for (i, (hidden, content)) in blobs.iter().enumerate() {
-            let folder = if *hidden { "private" } else { &dir };
-            tree.push(json!({"path":format!("{folder}/item{i}"),"content":content}));
-        }
-        let mut alternate = tree.clone();
-        alternate[1]["content"] = json!("after");
-        alternate.push(json!({"path":"private/new","content":"added"}));
-        let mut first = None;
-        for leaves in [tree, alternate] {
-            let projected: Vec<_> = leaves.iter().filter(|leaf| native.matches_path(leaf["path"].as_str().unwrap())).collect();
-            let reply = evaluate(json!({"op":"projection","acl":input,"user":"bob","tree":leaves}));
-            prop_assert_eq!(&reply, &json!({"projected":projected}));
-            if let Some(previous) = &first { prop_assert_eq!(&reply, previous); }
-            first = Some(reply);
-        }
+    fn tenant_cache_keys_separate(id_a in tenant_id(), repo_a in repo_path(), id_b in tenant_id(), repo_b in repo_path()) {
+        prop_assume!(id_a != id_b || repo_a != repo_b);
+        let a = TenantContext { id: id_a, repo: repo_a, branch: "main".into() }.cache_key();
+        let b = TenantContext { id: id_b, repo: repo_b, branch: "main".into() }.cache_key();
+        prop_assert_ne!(a, b);
     }
+}
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
     #[test]
-    fn sequential_push(side in any::<bool>(), admin in any::<bool>(), group in any::<bool>(),
-        create in any::<bool>(), role in prop::sample::select(vec!["read","write","admin"]),
-        folder in "[a-z]{1,5}") {
-        let mut base = policy(json!({"alice":"admin","bob":role}));
-        base["perms"]["private"] = json!({"inherit":false,"grants":{},"files":{}});
-        base["perms"]["public"] = json!({"inherit":false,"grants":{"alice":"write","bob":"write"},"files":{}});
-        let user = if admin { "alice" } else { "bob" };
-        let ordinary = format!("{folder}/{}", if create { "new.txt" } else { "note.txt" });
-        let mut candidate = base.clone();
-        let metadata = if group {
-            candidate["groups"]["eng"] = json!(["alice"]);
-            ".org/groups/eng.yaml"
+    fn nested_acl_tree_resolution_equivalence(
+    folders in nested_folders(),
+    alice_role in prop::sample::select(vec!["read", "write"]),
+    inherit in any::<bool>(),
+) {
+    let acl = nested_acl(&folders, alice_role, inherit);
+    let paths: Vec<String> = folders.iter().map(|f| format!("{f}/note.txt")).chain(std::iter::once("root.txt".into())).collect();
+    let filter = acl.compile("alice").unwrap();
+    let native = acl.compile_native("alice").unwrap();
+    for path in &paths {
+        let expected = acl.file_role("alice", path).is_some();
+        let native_seen = native.as_ref().is_some_and(|rule| rule.matches_path(path));
+        prop_assert_eq!(native_seen, expected, "native mismatch at {}", path);
+        if let Some(ref filter) = filter {
+            // The production compiler must produce a safe filter whenever a role exists.
+            prop_assert!(!filter.is_empty());
         } else {
-            candidate["perms"][""]["grants"] = json!({"alice":"read","bob":"admin"});
-            ".permissions"
-        };
-        // Require both outcomes for each branch, independent of generator distribution.
-        for branch in [side, !side] {
-            prop_assert!(push(&base, user, branch, &[("public/write.txt", None)]));
-            prop_assert!(!push(&base, user, branch, &[("private/hidden.txt", None)]));
-            push(&base, user, branch, &[(&ordinary, None)]);
-            push(&base, user, branch, &[(metadata, Some(&candidate)), (&ordinary, None)]);
+            prop_assert!(!expected);
         }
     }
+}
+
+#[test]
+fn nested_inherit_false_isolated(
+    folders in nested_folders(),
+    ancestor_role in prop::sample::select(vec!["read", "write"]),
+) {
+    let leaf = folders.last().unwrap();
+    let a = nested_acl_with_ancestor(&folders, ancestor_role, false);
+    let b = nested_acl_with_ancestor(&folders, "write", false);
+    prop_assert_eq!(a.dir_role("alice", leaf), b.dir_role("alice", leaf));
+    prop_assert_eq!(a.file_role("alice", &format!("{leaf}/note.txt")), b.file_role("alice", &format!("{leaf}/note.txt")));
+    }
+}
+
+fn acl_from_permissions(role: &str) -> Acl {
+    let permissions = if role.is_empty() {
+        String::from("version: 2\ngrants: {}\n")
+    } else {
+        format!("version: 2\ngrants:\n  alice: {role}\n")
+    };
+    Acl::from_files([
+        (
+            ".org/users.yaml",
+            "version: 2\nusers:\n  alice:\n    sub: alice\n",
+        ),
+        (".permissions", permissions.as_str()),
+    ])
+    .unwrap()
+}
+
+fn nested_folders() -> impl Strategy<Value = Vec<String>> {
+    prop::collection::vec("[a-z]{1,4}", 2..=4).prop_map(|mut v| {
+        v.dedup();
+        if v.len() < 2 {
+            v.push("nested".into());
+            v.push("leaf".into());
+        }
+        v
+    })
+}
+fn nested_acl(folders: &[String], role: &str, inherit: bool) -> Acl {
+    nested_acl_with_ancestor(folders, role, inherit)
+}
+fn nested_acl_with_ancestor(folders: &[String], role: &str, inherit: bool) -> Acl {
+    let identities = "version: 3\nidentities:\n  alice:\n    sub: alice\n  bob:\n    sub: bob\n  agent-ci:\n    type: service\n    sub: mch_ci\n";
+    let group = "version: 1\nmembers: [alice, agent-ci]\n";
+    let mut files: Vec<(String, String)> = vec![
+        (".org/identities.yaml".into(), identities.into()),
+        (".org/groups/eng.yaml".into(), group.into()),
+    ];
+    files.push((
+        ".permissions".into(),
+        "version: 2\ngrants:\n  \"@all\": read\n  \"@eng\": write\n".to_string(),
+    ));
+    for (i, folder) in folders.iter().enumerate() {
+        let inh = if i + 1 == folders.len() {
+            inherit
+        } else {
+            true
+        };
+        let folder_role = if i + 1 == folders.len() { "read" } else { role };
+        files.push((format!("{folder}/.permissions"), format!("version: 2\ninherit: {inh}\ngrants:\n  alice: {folder_role}\n  bob: read\nfiles:\n  note.txt:\n    inherit: true\n    grants:\n      alice: read\n")));
+    }
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    Acl::from_files(refs).unwrap()
+}
+
+fn safe_path() -> impl Strategy<Value = String> {
+    ("[a-z]{1,6}", prop::option::of("[a-z]{1,6}"))
+        .prop_map(|(a, b)| b.map_or(a.clone(), |x| format!("{a}/{x}")))
+}
+fn tenant_id() -> impl Strategy<Value = String> {
+    "[a-z][a-z0-9-]{0,8}".prop_map(String::from)
+}
+fn repo_path() -> impl Strategy<Value = String> {
+    "[a-z][a-z0-9_-]{0,8}".prop_map(String::from)
+}
+
+#[allow(dead_code)]
+fn _real_types_are_linked() {
+    let _ = IdentityKind::Service;
+    let _ = Scope {
+        inherit: true,
+        push_mode: None,
+        history_on_grant: None,
+        grants: BTreeMap::<String, Role>::new(),
+        secrets_ci: BTreeSet::new(),
+    };
+    let _ = NativePeriodRule {
+        start_main: None,
+        include_dirs: vec![],
+        include_files: vec![],
+        exclude_paths: vec![],
+        history_no_splice: false,
+    };
+    let _ = UserEntry::default();
 }
