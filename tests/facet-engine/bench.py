@@ -147,7 +147,8 @@ def disk_bytes(path, container=None):
                 total += (Path(root) / name).stat().st_size
             except OSError:
                 # Native maintenance can remove a pack between os.walk and stat.
-                continue
+                if (Path(root) / name).exists():
+                    raise
     return total
 
 
