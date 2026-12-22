@@ -461,7 +461,12 @@ struct Caches {
     /// Keep the workspace and last upstream per target path so refresh and tenant purges survive membership expiry.
     last_upstream: HashMap<String, LastUpstream>,
     /// Repositories whose next call will send `"refresh": true` (after `upstream_denied`).
-    refresh: HashSet<String>,
+    refresh: HashSet<(String, String)>,
+    /// Monotonic purge watermark. The maps retain the latest sequence per scope.
+    purge_seq: u64,
+    min_evicted_seq: u64,
+    last_tenant_purge: HashMap<String, u64>,
+    last_repo_purge: HashMap<(String, String), u64>,
 }
 
 /// Shared result of a call to `web` (deduplication of concurrent calls).
@@ -478,13 +483,14 @@ enum Outcome {
 }
 
 type Flight = Arc<OnceCell<Outcome>>;
+type FlightKey = (String, String, u64);
 
 /// SaaS tenant resolver: one request per `(subject, repo)` to `web`, cached.
 pub struct ControlPlaneResolver {
     cfg: SaasConfig,
     http: reqwest::Client,
     caches: Mutex<Caches>,
-    inflight: Mutex<HashMap<(String, String), Flight>>,
+    inflight: Mutex<HashMap<FlightKey, Flight>>,
 }
 
 impl std::fmt::Debug for ControlPlaneResolver {
@@ -556,10 +562,10 @@ impl ControlPlaneResolver {
             None => return Some(Err(TenantError::Unknown)),
             Some(g) => g,
         };
-        if c.refresh.contains(upstream_repo) {
+        let key = (ws.clone(), upstream_repo.clone());
+        if c.refresh.contains(&key) {
             return None;
         }
-        let key = (ws.clone(), upstream_repo.clone());
         let t = c.tokens.get(&key)?;
         if t.until <= now {
             return None;
@@ -567,9 +573,106 @@ impl ControlPlaneResolver {
         Some(Ok(resolution(ws, upstream_repo, branch, &t.token)))
     }
 
+    fn generation_matches_locked(
+        c: &Caches,
+        started_seq: u64,
+        workspace: &str,
+        repository: &str,
+    ) -> bool {
+        started_seq >= c.min_evicted_seq
+            && c.last_tenant_purge
+                .get(workspace)
+                .is_none_or(|sequence| *sequence <= started_seq)
+            && c.last_repo_purge
+                .get(&(workspace.to_string(), repository.to_string()))
+                .is_none_or(|sequence| *sequence <= started_seq)
+    }
+
+    fn generation_matches_target(c: &Caches, key: &str, started_seq: u64) -> bool {
+        started_seq >= c.min_evicted_seq
+            && c.last_upstream.get(key).is_none_or(|entry| {
+                Self::generation_matches_locked(
+                    c,
+                    started_seq,
+                    &entry.workspace_id,
+                    &entry.upstream_repo,
+                )
+            })
+    }
+
+    fn repo_purge_is_newer(
+        c: &Caches,
+        workspace: &str,
+        repository: &str,
+        started_seq: u64,
+    ) -> bool {
+        c.last_repo_purge
+            .get(&(workspace.to_string(), repository.to_string()))
+            .is_some_and(|sequence| *sequence > started_seq)
+    }
+
+    fn response_generation_matches(
+        c: &Caches,
+        started_seq: u64,
+        target: &SaasTarget,
+        workspace: &str,
+        upstream_repo: &str,
+    ) -> bool {
+        Self::generation_matches_locked(c, started_seq, workspace, upstream_repo)
+            && !Self::repo_purge_is_newer(c, workspace, upstream_repo, started_seq)
+            && !Self::repo_purge_is_newer(c, workspace, &target.repo, started_seq)
+            && !Self::repo_purge_is_newer(c, workspace, &target.key(), started_seq)
+    }
+
+    fn next_purge_seq(c: &mut Caches) -> u64 {
+        c.purge_seq = c.purge_seq.saturating_add(1);
+        c.purge_seq
+    }
+
+    fn remember_purge<K: Eq + std::hash::Hash + Clone>(
+        map: &mut HashMap<K, u64>,
+        key: K,
+        sequence: u64,
+    ) -> Option<u64> {
+        map.insert(key, sequence);
+        if map.len() > MAX_MEMBERSHIPS {
+            if let Some((oldest_key, oldest_sequence)) = map
+                .iter()
+                .min_by_key(|(_, sequence)| **sequence)
+                .map(|(key, seq)| (key.clone(), *seq))
+            {
+                map.remove(&oldest_key);
+                return Some(oldest_sequence);
+            }
+        }
+        None
+    }
+
+    fn record_tenant_purge(c: &mut Caches, tenant: &str) {
+        let sequence = Self::next_purge_seq(c);
+        let evicted = Self::remember_purge(&mut c.last_tenant_purge, tenant.to_string(), sequence);
+        if let Some(evicted) = evicted {
+            c.min_evicted_seq = c.min_evicted_seq.max(evicted);
+        }
+    }
+
+    fn record_repo_purge(c: &mut Caches, tenant: &str, repository: &str) {
+        let sequence = Self::next_purge_seq(c);
+        let evicted = Self::remember_purge(
+            &mut c.last_repo_purge,
+            (tenant.to_string(), repository.to_string()),
+            sequence,
+        );
+        if let Some(evicted) = evicted {
+            c.min_evicted_seq = c.min_evicted_seq.max(evicted);
+        }
+    }
+
     /// Single network call at a time for the same key; concurrent callers share its result.
     async fn shared_call(&self, subject: &str, t: &SaasTarget) -> Outcome {
-        let key = (subject.to_string(), t.key());
+        let target = t.key();
+        let started_seq = self.caches.lock().unwrap().purge_seq;
+        let key = (subject.to_string(), target.clone(), started_seq);
         let cell = self
             .inflight
             .lock()
@@ -590,7 +693,7 @@ impl ControlPlaneResolver {
                         },
                     },
                     Some(Err(_)) => Outcome::Unknown,
-                    None => self.call(subject, t).await,
+                    None => self.call(subject, t, started_seq).await,
                 }
             })
             .await
@@ -603,15 +706,21 @@ impl ControlPlaneResolver {
     }
 
     /// `POST /api/internal/repo-token`, then update caches.
-    async fn call(&self, subject: &str, t: &SaasTarget) -> Outcome {
+    async fn call(&self, subject: &str, t: &SaasTarget, started_seq: u64) -> Outcome {
         let repo = t.repo.as_str();
         let key = t.key();
         let refresh = {
             let c = self.caches.lock().unwrap();
-            c.refresh.contains(repo)
-                || c.last_upstream
-                    .get(&key)
-                    .is_some_and(|entry| c.refresh.contains(&entry.upstream_repo))
+            c.memberships
+                .get(&(subject.to_string(), key.clone()))
+                .and_then(|membership| membership.grant.as_ref())
+                .is_some_and(|(workspace, upstream, _)| {
+                    c.refresh.contains(&(workspace.clone(), upstream.clone()))
+                })
+                || c.last_upstream.get(&key).is_some_and(|entry| {
+                    c.refresh
+                        .contains(&(entry.workspace_id.clone(), entry.upstream_repo.clone()))
+                })
         };
         let url = format!("{}/api/internal/repo-token", self.cfg.control_url);
         let body = RepoTokenRequest {
@@ -677,7 +786,13 @@ impl ControlPlaneResolver {
         match status {
             200 => {}
             403 => {
-                self.remember(subject, &key, None);
+                let mut caches = self.caches.lock().unwrap();
+                if !Self::generation_matches_target(&caches, &key, started_seq) {
+                    return Outcome::Unavailable(
+                        "control plane response superseded by purge".into(),
+                    );
+                }
+                self.remember_locked(&mut caches, subject, &key, None);
                 return Outcome::Unknown;
             }
             400 => {
@@ -766,6 +881,15 @@ impl ControlPlaneResolver {
         {
             let now = Instant::now();
             let mut c = self.caches.lock().unwrap();
+            if !Self::response_generation_matches(
+                &c,
+                started_seq,
+                t,
+                &parsed.workspace_id,
+                &upstream_repo,
+            ) {
+                return Outcome::Unavailable("control plane response superseded by purge".into());
+            }
             if c.last_upstream.len() >= MAX_MEMBERSHIPS && !c.last_upstream.contains_key(&key) {
                 if let Some(path) = c.last_upstream.keys().next().cloned() {
                     c.last_upstream.remove(&path);
@@ -779,10 +903,11 @@ impl ControlPlaneResolver {
                 },
             );
             if refresh {
-                c.refresh.remove(repo);
-                c.refresh.remove(&upstream_repo);
+                c.refresh
+                    .remove(&(parsed.workspace_id.clone(), upstream_repo.clone()));
                 if let Some(previous) = previous_upstream {
-                    c.refresh.remove(&previous.upstream_repo);
+                    c.refresh
+                        .remove(&(previous.workspace_id, previous.upstream_repo));
                 }
             }
             let token_key = (parsed.workspace_id.clone(), upstream_repo.clone());
@@ -804,16 +929,17 @@ impl ControlPlaneResolver {
                     },
                 );
             }
+            self.remember_locked(
+                &mut c,
+                subject,
+                &key,
+                Some((
+                    parsed.workspace_id.clone(),
+                    upstream_repo.clone(),
+                    parsed.branch.clone(),
+                )),
+            );
         }
-        self.remember(
-            subject,
-            &key,
-            Some((
-                parsed.workspace_id.clone(),
-                upstream_repo.clone(),
-                parsed.branch.clone(),
-            )),
-        );
         Outcome::Granted {
             workspace_id: parsed.workspace_id,
             upstream_repo,
@@ -823,7 +949,19 @@ impl ControlPlaneResolver {
     }
 
     /// `key` is [`SaasTarget::key`].
+    #[cfg(test)]
     fn remember(&self, subject: &str, key: &str, grant: Option<(String, String, String)>) {
+        let mut c = self.caches.lock().unwrap();
+        self.remember_locked(&mut c, subject, key, grant);
+    }
+
+    fn remember_locked(
+        &self,
+        c: &mut Caches,
+        subject: &str,
+        key: &str,
+        grant: Option<(String, String, String)>,
+    ) {
         let now = Instant::now();
         let ttl = if grant.is_some() {
             self.cfg.membership_ttl
@@ -831,7 +969,6 @@ impl ControlPlaneResolver {
             self.cfg.negative_ttl()
         };
         let key = (subject.to_string(), key.to_string());
-        let mut c = self.caches.lock().unwrap();
         if c.memberships.len() >= MAX_MEMBERSHIPS && !c.memberships.contains_key(&key) {
             c.memberships.retain(|_, m| m.until > now);
             if c.memberships.len() >= MAX_MEMBERSHIPS {
@@ -1120,9 +1257,10 @@ impl TenantResolver for ControlPlaneResolver {
 
     async fn upstream_denied(&self, tenant: &TenantContext) {
         let mut c = self.caches.lock().unwrap();
+        Self::record_repo_purge(&mut c, &tenant.id, &tenant.repo);
         c.tokens.remove(&(tenant.id.clone(), tenant.repo.clone()));
         if c.refresh.len() < MAX_TOKENS {
-            c.refresh.insert(tenant.repo.clone());
+            c.refresh.insert((tenant.id.clone(), tenant.repo.clone()));
         }
         tracing::warn!(
             tenant = %tenant.id,
@@ -1139,6 +1277,7 @@ impl TenantResolver for ControlPlaneResolver {
             .lock()
             .map_err(|_| "tenant cache lock poisoned".to_string())?;
         let requested = repository.to_ascii_lowercase();
+        Self::record_repo_purge(&mut caches, tenant_id, &requested);
         let mut target_keys = caches
             .last_upstream
             .iter()
@@ -1185,14 +1324,14 @@ impl TenantResolver for ControlPlaneResolver {
             !(entry.workspace_id == tenant_id
                 && (target_keys.contains(target) || entry.upstream_repo == requested))
         });
-        caches
-            .refresh
-            .retain(|key| key != &requested && !upstreams.contains(key));
+        caches.refresh.retain(|(workspace, key)| {
+            workspace != tenant_id || (key != &requested && !upstreams.contains(key))
+        });
         drop(caches);
         self.inflight
             .lock()
             .map_err(|_| "tenant inflight lock poisoned".to_string())?
-            .retain(|(subject, target), _| {
+            .retain(|(subject, target, _), _| {
                 let _ = subject;
                 !target_keys.contains(target)
                     && !target.ends_with(&format!("/gh/{requested}"))
@@ -1209,6 +1348,7 @@ impl TenantResolver for ControlPlaneResolver {
             .caches
             .lock()
             .map_err(|_| "tenant cache lock poisoned".to_string())?;
+        Self::record_tenant_purge(&mut caches, tenant_id);
         let mut removed_targets = HashSet::new();
         let mut removed_upstreams = HashSet::new();
         let tenant_prefix = format!("{tenant_id}/");
@@ -1253,12 +1393,12 @@ impl TenantResolver for ControlPlaneResolver {
         });
         caches
             .refresh
-            .retain(|key| !removed_targets.contains(key) && !removed_upstreams.contains(key));
+            .retain(|(workspace, _upstream)| workspace != tenant_id);
         drop(caches);
         self.inflight
             .lock()
             .map_err(|_| "tenant inflight lock poisoned".to_string())?
-            .retain(|(_, target), _| {
+            .retain(|(_, target, _), _| {
                 !removed_targets.contains(target) && !target.starts_with(&tenant_prefix)
             });
         Ok(())

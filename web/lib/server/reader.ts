@@ -155,17 +155,14 @@ export async function readFile(
   path: string,
 ): Promise<{ text: string; truncated: boolean }> {
   void sha;
-  const blob = await fetchFacetBlob({ ...source, path });
+  const blob = await fetchFacetBlob({ ...source, path, expectedFacetCommit: sha });
   const text = Buffer.from(blob.content_base64, "base64").toString("utf8");
   return text.length > MAX_TEXT
     ? { text: text.slice(0, MAX_TEXT), truncated: true }
     : { text, truncated: false };
 }
 
-/**
- * Directory of one repository for the signed-in caller: resolved through the audited reader
- * context so route components under `web/app/**` never invoke `fetchFacetBlob` directly.
- */
+/** Read the team directory only through the signed-in caller's facet. */
 export async function readTeamDirectory(
   repo: RepoRecord,
   workspaceSlug: string,
@@ -180,8 +177,10 @@ export async function readTeamDirectory(
   );
   return resolveTeamDirectory(
     ctx,
-    async (source, path) =>
-      fetchFacetBlob({ ...(source as Parameters<typeof fetchFacetBlob>[0]), path }),
+    async (_, path) => {
+      if (ctx.kind !== "ok") throw new Error("Team directory requires a readable facet");
+      return fetchFacetBlob({ ...ctx.source, path });
+    },
     (key) => store.ownsServiceAccount(key),
   );
 }

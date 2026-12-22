@@ -42,8 +42,8 @@ export async function authenticateMcp(request: Request, workspaceSlug: string) {
 export const callTool = createServerMcpCaller<FacetSource>({
   listWorkspaceRepos: (workspaceId) => store.listWorkspaceRepos(workspaceId),
   loadReaderContext: readerContextCore,
-  readBlob: async (source, path) => {
-    const blob = await fetchFacetBlob({ ...source, path });
+  readBlob: async (source, path, expectedFacetCommit) => {
+    const blob = await fetchFacetBlob({ ...source, path, expectedFacetCommit });
     return Buffer.from(blob.content_base64, "base64").toString("utf8");
   },
   listBranches: async (record, identity, workspace) => {

@@ -164,6 +164,45 @@ impl NativePeriodRule {
     }
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    #[kani::solver(cadical)]
+    fn kani_fresh_child_visibility_is_sound_for_exact_exclusions() {
+        let include_dir = if kani::any::<bool>() {
+            "docs/"
+        } else {
+            "docs/_"
+        };
+        let include_dirs = vec![include_dir.to_string()];
+        let exclude_paths = vec!["docs/_".to_string()];
+        let rule = NativePeriodRule {
+            start_main: None,
+            include_dirs,
+            include_files: Vec::new(),
+            exclude_paths,
+            history_no_splice: false,
+        };
+        assert!(!rule.matches_path("docs/_/item"));
+        assert!(!rule.matches_path("docs/_"));
+        if include_dir == "docs/" {
+            assert!(rule.matches_path("docs/z"));
+            assert!(rule.may_have_visible_descendants("docs"));
+        }
+        let fresh_sibling = rule.matches_path("docs/z");
+        let has_visible_descendant = rule.may_have_visible_descendants("docs");
+        kani::cover!(fresh_sibling);
+        kani::cover!(!fresh_sibling);
+        kani::cover!(fresh_sibling && has_visible_descendant);
+        if fresh_sibling {
+            assert!(has_visible_descendant);
+        }
+    }
+}
+
 /// Native equivalent of [`crate::View`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeView {
@@ -1142,6 +1181,21 @@ mod tests {
         assert!(!raw_prefix.matches_path("a/f/child"));
         assert!(raw_prefix.may_have_visible_descendants("a"));
         assert!(!raw_prefix.may_have_visible_descendants("a/f"));
+    }
+
+    #[test]
+    fn excluded_probe_never_becomes_readable_and_included_directory_is_visible() {
+        let excluded_probe = NativePeriodRule {
+            start_main: None,
+            include_dirs: vec!["docs/".into()],
+            include_files: vec![],
+            exclude_paths: vec!["docs/_".into()],
+            history_no_splice: false,
+        };
+        assert!(!excluded_probe.matches_path("docs/_/item"));
+        assert!(!excluded_probe.matches_path("docs/_"));
+        assert!(excluded_probe.matches_path("docs/z"));
+        assert!(excluded_probe.may_have_visible_descendants("docs"));
     }
 
     #[test]

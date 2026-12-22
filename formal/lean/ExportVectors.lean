@@ -60,8 +60,8 @@ def toYamlFiles (a : Acl) : List (String × String) :=
 open Lean (Json toJson)
 open Lean.Json (mkObj)
 
-/- Build YAML and expectations from the same typed inputs. Only the exporter
-imports Lean's JSON library; the policy kernel does not parse serialized data. -/
+/- Build YAML and expectations from the same typed inputs. The policy
+kernel does not parse serialized data. -/
 
 def filesJson (a : Acl) := mkObj ((toYamlFiles a).map fun (p,t) => (p, toJson t))
 

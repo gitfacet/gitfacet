@@ -406,6 +406,13 @@ test("section and blob caches, source failures, and the call log", async () => {
     readFile: async () => { throw new Error("GitHub down"); },
   });
   assert.equal((await readFails("search", { query: "hello" }, workspace, identity, ORIGIN)).content[0].text, "unavailable, try again");
+  const changed = createToolCaller({
+    listRepos: async () => [record],
+    loadRepo: async (r) => { const m = await modelFor(); return { record: r, source: { owner: "Acme", name: "Brain", branch: "main" }, sha: m.sha, model: m.model, me: m.me, visibility: visibilityMap(m.model, "alice") }; },
+    readFile: async () => { throw Object.assign(new Error("facet changed"), { status: 409 }); },
+  });
+  const changedResult = await changed("fetch", { id: "Acme/Brain:visible/readme.md" }, workspace, identity, ORIGIN);
+  assert.deepEqual([changedResult.isError, changedResult.content[0].text], [true, "repository changed while reading; retry fetch"]);
 
   // One log line per call, with the query or id but never contents, excerpts or results.
   logs.length = 0;
@@ -499,6 +506,7 @@ test("HTTP connector route: auth, membership, workspace repo scoping, MCP SDK JS
   ].join("\n");
 
   const fetchedBlobs: string[] = [];
+  const expectedFacetCommits: string[] = [];
   const observedEmails: string[][] = [];
   let loadCount = 0;
 
@@ -518,6 +526,11 @@ test("HTTP connector route: auth, membership, workspace repo scoping, MCP SDK JS
             p === ".org/users.yaml" ? routeUsersYaml : fs.readFileSync(path.join(fixture, p), "utf8")),
         }),
       });
+    },
+    readBlob: async (_source, blobPath, expectedFacetCommit) => {
+      fetchedBlobs.push(blobPath);
+      expectedFacetCommits.push(expectedFacetCommit ?? "");
+      return fs.readFileSync(path.join(fixture, blobPath), "utf8");
     },
     rawBlobText: async (_source, sha) => {
       fetchedBlobs.push(sha);
@@ -664,6 +677,7 @@ test("HTTP connector route: auth, membership, workspace repo scoping, MCP SDK JS
   assert.equal(aliceSecret.result.isError, undefined);
   assert.match(json(aliceSecret.result).text as string, /secret/);
   assert.equal(json(aliceSecret.result).url, "https://app.gitfacet.test/acme/gh/Acme/Brain/read/visible/secret.md");
+  assert.ok(expectedFacetCommits.includes("c".repeat(40)), "MCP blob reads pin the loaded facet commit");
   const fetchesBeforeMallory = fetchedBlobs.length;
   const mallorySecret = await rpcCall("tok-mallory", "fetch", { id: "Acme/Brain:visible/secret.md" }, 7);
   assert.equal(mallorySecret.result.isError, true);

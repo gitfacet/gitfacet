@@ -30,7 +30,7 @@ type Doc =
   | { kind: "markdown"; file: string; blocks: Block[]; truncated: boolean }
   | { kind: "text"; text: string; truncated: boolean }
   | { kind: "binary" }
-  | { kind: "error" };
+  | { kind: "error"; message?: string };
 
 const decode = (value: string): string => {
   try {
@@ -124,8 +124,13 @@ export default async function ManagedReaderPage({
       } else {
         doc = { kind: "text", text: result.text, truncated: result.truncated };
       }
-    } catch {
-      doc = { kind: "error" };
+    } catch (err) {
+      doc = {
+        kind: "error",
+        message: (err as { status?: number }).status === 409
+          ? "The repository changed while this page was loading. Reload to read the new version."
+          : undefined,
+      };
     }
   }
 
@@ -196,7 +201,7 @@ export default async function ManagedReaderPage({
       {doc?.kind === "markdown" && <Markdown blocks={body} file={doc.file} link={link} />}
       {doc?.kind === "text" && <CodeView text={doc.text} />}
       {doc?.kind === "binary" && <Notice>This file isn't text, so it can't be shown here.</Notice>}
-      {doc?.kind === "error" && <Notice>This page couldn't be read right now. Try again in a moment.</Notice>}
+      {doc?.kind === "error" && <Notice>{doc.message ?? "This page couldn't be read right now. Try again in a moment."}</Notice>}
       {doc && "truncated" in doc && doc.truncated && <Notice>This file is long. Only its first 512 KiB are shown.</Notice>}
       {node.type === "dir" && <SubPages node={node} skip={docNode?.path} link={link} />}
     </Page>

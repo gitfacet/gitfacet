@@ -262,16 +262,32 @@ assert ci_job.get("permissions") == {"contents": "read"}
 assert review_job.get("runs-on") == review_runner and review_job.get("timeout-minutes") == 60
 assert review_job.get("permissions") == {"contents": "read", "pull-requests": "write"}
 assert "github.event_name == 'pull_request'" in str(review_job.get("if") or "")
-for job_id, job in ci_jobs.items():
-    assert job.get("continue-on-error") in (None, False), f"ci.yml:{job_id} continue-on-error"
-    for step in job.get("steps") or []:
-        assert step.get("continue-on-error") in (None, False), f"ci.yml:{job_id}: step continue-on-error"
-        if str(step.get("uses") or "").startswith("actions/checkout"):
-            assert (step.get("with") or {}).get("persist-credentials") is False, f"ci.yml:{job_id}: checkout credentials"
-        assert "${{" not in str(step.get("run") or ""), f"ci.yml:{job_id}: direct interpolation in run"
-        uses = str(step.get("uses") or "")
-        if uses and not uses.startswith(("./", "docker://")):
-            assert SHA.match(uses), f"ci.yml:{job_id}: action not pinned by SHA: {uses}"
+
+# Kani must stay on a hosted runner and report a result even for a docs-only pull request.
+kani_wf = workflows["formal-kani.yml"]
+events = kani_wf.get("on", kani_wf.get(True))
+assert set(events) == {"pull_request", "push", "workflow_dispatch"} and not events["pull_request"]
+assert events["push"] == {"branches": ["main"]}
+assert set(kani_wf["jobs"]) == {"formal-kani"}
+kani_job = kani_wf["jobs"]["formal-kani"]
+assert kani_job["runs-on"] == "ubuntu-latest" and kani_job["timeout-minutes"] == 30
+assert kani_wf["permissions"] == kani_job["permissions"] == {"contents": "read"}
+assert any(s.get("run") == "bash formal/scripts/verify-kani.sh" and not s.get("if") for s in kani_job["steps"])
+for step in kani_job["steps"]:
+    if step.get("uses", "").startswith("actions/cache/save@"):
+        assert "github.event_name == 'push' && github.ref == 'refs/heads/main'" in step.get("if", "")
+
+for workflow, jobs in (("ci.yml", ci_jobs), ("formal-kani.yml", kani_wf["jobs"])):
+    for job_id, job in jobs.items():
+        assert job.get("continue-on-error") in (None, False), f"{workflow}:{job_id} continue-on-error"
+        for step in job.get("steps") or []:
+            assert step.get("continue-on-error") in (None, False), f"{workflow}:{job_id}: step continue-on-error"
+            if str(step.get("uses") or "").startswith("actions/checkout"):
+                assert (step.get("with") or {}).get("persist-credentials") is False, f"{workflow}:{job_id}: checkout credentials"
+            assert "${{" not in str(step.get("run") or ""), f"{workflow}:{job_id}: direct interpolation in run"
+            uses = str(step.get("uses") or "")
+            if uses and not uses.startswith(("./", "docker://")):
+                assert SHA.match(uses), f"{workflow}:{job_id}: action not pinned by SHA: {uses}"
 
 ci_text = json.dumps(ci_job)
 review_text = json.dumps(review_job)
