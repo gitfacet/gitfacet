@@ -428,7 +428,29 @@ async fn non_utf8_history_paths_do_not_fail_rename_scans_or_views() {
     )
     .unwrap();
     let invalid = std::ffi::OsString::from_vec(b"history-\xff.txt".to_vec());
-    std::fs::write(work.join(invalid), b"old").unwrap();
+    let mut blob = Command::new("git")
+        .arg("-C")
+        .arg(&work)
+        .args(["hash-object", "-w", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write as _;
+    blob.stdin.as_mut().unwrap().write_all(b"old").unwrap();
+    let blob = blob.wait_with_output().unwrap();
+    assert!(blob.status.success());
+    let blob_oid = String::from_utf8(blob.stdout).unwrap().trim().to_owned();
+    let mut cacheinfo = std::ffi::OsString::from(format!("100644,{blob_oid},"));
+    cacheinfo.push(invalid);
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&work)
+        .args(["update-index", "--add", "--cacheinfo"])
+        .arg(cacheinfo)
+        .status()
+        .unwrap()
+        .success());
     run_git(&work, &["add", "."]);
     run_git(&work, &["commit", "-m", "non utf8 path"]);
     std::fs::write(work.join("ordinary.txt"), b"new").unwrap();
