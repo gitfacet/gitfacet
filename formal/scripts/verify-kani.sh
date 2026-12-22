@@ -98,10 +98,9 @@ for h in "${light[@]}"; do
   esac
 done
 pids=()
-for group in light_acl light_core light_engine; do
-  ((${#group[@]})) || continue
-  run_serial "${!group}" & pids+=("$!")
-done
+if ((${#light_acl[@]})); then run_serial "${light_acl[@]}" & pids+=("$!"); fi
+if ((${#light_core[@]})); then run_serial "${light_core[@]}" & pids+=("$!"); fi
+if ((${#light_engine[@]})); then run_serial "${light_engine[@]}" & pids+=("$!"); fi
 failed=${failed:-0}
 for p in "${pids[@]}"; do wait "$p" || failed=1; done
 for h in "${heavy[@]}"; do run_one "$h" || failed=1; done
