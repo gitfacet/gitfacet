@@ -107,6 +107,7 @@ run_rounds() {
 # A hermetic round-loop mode is used by the CI regression test. It exercises the exact failure
 # handling above without starting Docker or an upstream repository.
 if [ "${ENDURANCE_TEST_MODE:-0}" = 1 ]; then
+  trap - EXIT
   D() { echo "$WORK/round-$1"; }
   clone() {
     local dir
