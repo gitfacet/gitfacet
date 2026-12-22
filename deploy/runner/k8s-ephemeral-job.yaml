@@ -1,0 +1,135 @@
+# Single-use GitFacet runner: each pod registers, takes one job, then disappears.
+#
+#   kubectl create namespace gitfacet-runners
+#   kubectl -n gitfacet-runners create secret generic gfct-runner-registration --from-file=token=/dev/stdin
+#   kubectl apply -f deploy/runner/k8s-ephemeral-job.yaml
+#
+# Set `image` to your build of deploy/runner/Dockerfile (default target), with your build tools added.
+#
+# Capacity:
+#   - One job: this file as is.
+#   - Warm pool: `parallelism` is the number of waiting runners, and a large `completions` replaces
+#     each finished pod. Remove --poll-timeout-secs and activeDeadlineSeconds in that case.
+#   - KEDA: move `spec` below to `spec.jobTargetRef` of a ScaledJob. Runner Protocol v1 has no
+#     queue-depth endpoint, so scale on a schedule (`cron` trigger) or on a metric of your own.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gitfacet-runners
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+# Upper bound for the whole namespace: a burst of jobs cannot starve the cluster.
+# Each pod below requests 1 CPU and 2 GiB: these values allow ten of them.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: runners
+  namespace: gitfacet-runners
+spec:
+  hard:
+    pods: "10"
+    requests.cpu: "10"
+    requests.memory: 20Gi
+    limits.cpu: "20"
+    limits.memory: 40Gi
+---
+# No incoming traffic, and no access to cloud metadata services. Also exclude your private ranges
+# if jobs must not reach the internal network (keep DNS reachable).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: runners
+  namespace: gitfacet-runners
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [169.254.0.0/16]
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: gfct-runner
+  namespace: gitfacet-runners
+spec:
+  parallelism: 1
+  completions: 1
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 300
+  # 10 minutes of waiting, 60 minutes of job, 5 minutes of margin.
+  activeDeadlineSeconds: 4500
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: gfct-runner
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # Time to stop the current job and report it as cancelled.
+      terminationGracePeriodSeconds: 90
+      # Stronger isolation between jobs and the node, when available:
+      # runtimeClassName: gvisor
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # Only this container sees the registration token: jobs run in the next one.
+        - name: register
+          image: gfct-runner:latest
+          args: ["register", "--ephemeral", "--url", "https://gitfacet.com", "--name", "$(POD_NAME)"]
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: GFCT_RUNNER_CONFIG
+              value: /identity/config.json
+            - name: GFCT_RUNNER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: gfct-runner-registration
+                  key: token
+          securityContext: &hardened
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: { cpu: 100m, memory: 64Mi }
+            limits: { cpu: 500m, memory: 128Mi }
+          volumeMounts:
+            - { name: identity, mountPath: /identity }
+      containers:
+        - name: runner
+          image: gfct-runner:latest
+          args: ["run", "--ephemeral", "--executor", "sandbox-shell", "--poll-timeout-secs", "600"]
+          env:
+            - name: GFCT_RUNNER_CONFIG
+              value: /identity/config.json
+            - name: GFCT_RUNNER_WORK_DIR
+              value: /work
+          securityContext: *hardened
+          resources:
+            requests: { cpu: "1", memory: 2Gi, ephemeral-storage: 5Gi }
+            limits: { cpu: "2", memory: 4Gi, ephemeral-storage: 10Gi }
+          volumeMounts:
+            # The runner deletes its identity before job commands start.
+            - { name: identity, mountPath: /identity }
+            - { name: work, mountPath: /work }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: identity
+          emptyDir: { medium: Memory, sizeLimit: 1Mi }
+        - name: work
+          emptyDir: { sizeLimit: 8Gi }
+        - name: tmp
+          emptyDir: { sizeLimit: 1Gi }

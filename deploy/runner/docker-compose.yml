@@ -1,0 +1,40 @@
+# Long-lived runner that starts one hardened container per job on this Docker host.
+#
+# The runner needs the Docker socket, which is equivalent to root on this machine: dedicate the
+# machine to CI. Jobs never see the socket. See docs/self-hosted-runners.md.
+#
+#   sudo install -d -o 10001 -g 10001 -m 0700 /var/lib/gfct-runner /var/lib/gfct-runner/work
+#   export DOCKER_GID=$(stat -c %g /var/run/docker.sock)
+#   read -rs GFCT_RUNNER_TOKEN && export GFCT_RUNNER_TOKEN
+#   docker compose run --rm -e GFCT_RUNNER_TOKEN runner register --url https://gitfacet.com --name "$(hostname)"
+#   unset GFCT_RUNNER_TOKEN
+#   docker compose up -d
+name: gfct-runner
+
+services:
+  runner:
+    image: ${GFCT_RUNNER_IMAGE:-gfct-runner:docker}
+    build:
+      context: ../../runner
+      dockerfile: ../deploy/runner/Dockerfile
+      target: docker
+    command: ["run", "--executor", "docker"]
+    environment:
+      GFCT_RUNNER_CONFIG: /var/lib/gfct-runner/config.json
+      GFCT_RUNNER_WORK_DIR: /var/lib/gfct-runner/work
+    volumes:
+      # Same path inside and outside: the Docker daemon resolves job mounts on the host.
+      - /var/lib/gfct-runner:/var/lib/gfct-runner
+      - /var/run/docker.sock:/var/run/docker.sock
+    user: "10001:10001"
+    group_add: ["${DOCKER_GID:?set it to the group id of /var/run/docker.sock}"]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    mem_limit: 512m
+    restart: unless-stopped
+    # Time to stop the current job and report it as cancelled.
+    stop_grace_period: 90s
