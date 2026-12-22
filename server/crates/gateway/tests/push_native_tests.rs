@@ -27,7 +27,6 @@ use ring::{digest, hmac};
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 use tower::ServiceExt;
-use tracing_subscriber::layer::SubscriberExt;
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -899,20 +898,61 @@ fn basic_auth(user: &str, password: &str) -> String {
     format!("Basic {encoded}")
 }
 
-#[derive(Clone, Default)]
-struct AdvertiseLogCapture(Arc<Mutex<String>>);
+// Keep callsites enabled across parallel tests. Each current-thread runtime
+// captures only its own events, including those from its spawned HTTP server.
+mod log_capture {
+    use std::cell::RefCell;
+    use std::io::{self, Write};
+    use std::sync::Once;
 
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for AdvertiseLogCapture {
-    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        struct Visitor<'a>(&'a mut String);
-        impl tracing::field::Visit for Visitor<'_> {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                self.0.push_str(&format!("{}={value:?} ", field.name()));
-            }
+    thread_local! {
+        static OUTPUT: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    }
+
+    struct ThreadWriter;
+
+    impl Write for ThreadWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            OUTPUT.with_borrow_mut(|out| {
+                if let Some(buf) = out {
+                    buf.extend_from_slice(data);
+                }
+            });
+            Ok(data.len())
         }
-        let mut output = self.0.lock().unwrap();
-        event.record(&mut Visitor(&mut output));
-        output.push('\n');
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    pub(super) struct CaptureGuard;
+
+    impl CaptureGuard {
+        pub(super) fn start() -> Self {
+            static GLOBAL: Once = Once::new();
+            GLOBAL.call_once(|| {
+                let subscriber = tracing_subscriber::fmt()
+                    .with_env_filter("gitacl_gateway=trace")
+                    .without_time()
+                    .with_ansi(false)
+                    .with_writer(|| ThreadWriter)
+                    .finish();
+                tracing::subscriber::set_global_default(subscriber).unwrap();
+            });
+            assert!(OUTPUT.replace(Some(Vec::new())).is_none());
+            Self
+        }
+
+        pub(super) fn take(&self) -> String {
+            String::from_utf8(OUTPUT.replace(Some(Vec::new())).unwrap()).unwrap()
+        }
+    }
+
+    impl Drop for CaptureGuard {
+        fn drop(&mut self) {
+            OUTPUT.take();
+        }
     }
 }
 
@@ -968,11 +1008,8 @@ async fn receive_advertise_logs_freshness_failure_after_corrupt_facet_ref() {
     let root = TempDir::new("advertise-corrupt-ref");
     let (_seed, bare, _, _) = seed_fixture_upstream(root.path());
     let upstream_addr = start_upstream_http(bare).await;
-    let (gw_addr, app, _) = start_gateway(root.path(), &format!("http://{upstream_addr}")).await;
-    let _ = gw_addr;
-    let logs = AdvertiseLogCapture::default();
-    let subscriber = tracing_subscriber::registry().with(logs.clone());
-    let _capture = tracing::subscriber::set_default(subscriber);
+    let (_, app, _) = start_gateway(root.path(), &format!("http://{upstream_addr}")).await;
+    let logs = log_capture::CaptureGuard::start();
 
     let (status, _) = direct_receive_advertise(app.clone(), "alice").await;
     assert_eq!(status, StatusCode::OK);
@@ -1002,21 +1039,30 @@ async fn receive_advertise_logs_freshness_failure_after_corrupt_facet_ref() {
         std::fs::write(reference, b"not-an-object-id\n").unwrap();
     }
 
-    logs.0.lock().unwrap().clear();
+    logs.take();
     let (status, body) = direct_receive_advertise(app, "alice").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    let body = String::from_utf8_lossy(&body);
-    assert!(!body.contains("no access to this repository"));
-    let output = logs.0.lock().unwrap().clone();
-    assert_eq!(output.matches("step=\"freshness\"").count(), 1, "{output}");
-    assert!(output.contains("error_kind=\"facet_engine_failure\""));
+    assert_eq!(body, b"git-acl: access rules unavailable\n");
+    let output = logs.take();
+    let errors: Vec<_> = output
+        .lines()
+        .filter(|line| line.contains("step=\"freshness\""))
+        .collect();
+    assert_eq!(errors.len(), 1, "{output}");
     assert!(
-        output.contains("engine_error=facet metadata is corrupt")
-            || output.contains("engine_error=internal facet engine error")
-            || output.contains("engine_error=facet engine unavailable"),
+        errors[0].contains("ERROR")
+            && errors[0].contains("error_kind=\"facet_engine_failure\"")
+            && errors[0].contains("engine_error=facet metadata is corrupt"),
         "{output}"
     );
-    for marker in ["alice", "org/repo", "/tmp/"] {
+    for marker in [
+        "alice",
+        "org/repo",
+        "main",
+        "secret/flag.txt",
+        "facets.git",
+        "/tmp/",
+    ] {
         assert!(
             !output.contains(marker),
             "sensitive marker {marker:?} leaked: {output}"
@@ -1039,24 +1085,28 @@ async fn receive_advertise_logs_hashed_user_for_empty_view() {
     git(&seed, &["push", "-q", bare.to_str().unwrap(), "main"]);
     let upstream_addr = start_upstream_http(bare).await;
     let (_gw_addr, app, _) = start_gateway(root.path(), &format!("http://{upstream_addr}")).await;
-    let logs = AdvertiseLogCapture::default();
-    let subscriber = tracing_subscriber::registry().with(logs.clone());
-    let _capture = tracing::subscriber::set_default(subscriber);
+    let logs = log_capture::CaptureGuard::start();
 
     let (status, body) = direct_receive_advertise(app, "member").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body, b"git-acl: no access to this repository\n");
-    let output = logs.0.lock().unwrap().clone();
+    let output = logs.take();
+    let user_id = format!("user_id={}", gitacl_gateway::log_id("member"));
     assert!(
-        output.contains("error_kind=\"empty_view\"")
-            || output.contains("error_kind=\"access_denied\""),
+        output.lines().any(|line| line.contains("INFO")
+            && line.contains("error_kind=\"empty_view\"")
+            && line.contains("step=\"empty_view\"")
+            && line.contains(&user_id)),
         "{output}"
     );
-    assert!(
-        output.contains(&format!("user_id={}", gitacl_gateway::log_id("member"))),
-        "{output}"
-    );
-    for marker in ["member", "org/repo", "/tmp/"] {
+    for marker in [
+        "member",
+        "org/repo",
+        "main",
+        "secret/flag.txt",
+        "facets.git",
+        "/tmp/",
+    ] {
         assert!(
             !output.contains(marker),
             "sensitive marker {marker:?} leaked: {output}"
@@ -2613,7 +2663,6 @@ async fn shallow_push_forged_pushed_commit_shallow_and_non_ff_orphan_refused_fas
 mod replay_check {
     use super::*;
     use serde_json::json;
-    use std::sync::Mutex;
 
     struct Fixture {
         root: TempDir,
@@ -2743,36 +2792,9 @@ mod replay_check {
         }
     }
 
-    #[derive(Clone, Default)]
-    struct Capture(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Capture {
-        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(data);
-            Ok(data.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     #[tokio::test]
     async fn opaque_read_only_and_redacted() {
-        let logs = Capture::default();
-        let writer = logs.clone();
-        // Register once for this test binary so other concurrent tests cannot
-        // disable shared callsites. Only capture this current-thread runtime.
-        let thread = std::thread::current().id();
-        let subscriber = tracing_subscriber::fmt()
-            .with_env_filter("gitacl_gateway=trace")
-            .with_writer(move || {
-                if std::thread::current().id() == thread {
-                    writer.clone()
-                } else {
-                    Capture::default()
-                }
-            })
-            .finish();
-        tracing::subscriber::set_global_default(subscriber).unwrap();
+        let logs = log_capture::CaptureGuard::start();
         let fixture = Fixture::new().await;
         let tip = fixture.tip("alice").await;
         let bob = fixture.tip("bob").await;
@@ -2781,7 +2803,7 @@ mod replay_check {
             gitfacet_engine::maintenance::scan_repository_pairs(&fixture.root.path().join("cache"));
         let previous = git(&pairs[0].1, &["rev-parse", &format!("{tip}^")]);
         let invented = "abcdef0123456789abcdef0123456789abcdef01";
-        logs.0.lock().unwrap().clear();
+        logs.take();
         for other in [&previous, &hidden, &bob, invented] {
             assert_ne!(other, tip);
             assert_eq!(
@@ -2822,7 +2844,7 @@ mod replay_check {
             .post("alice", "revoked-token", "{}".into(), 401)
             .await;
         assert!(!denied.contains("eligible"));
-        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let text = logs.take();
         assert!(text.contains("authenticated request"));
         for marker in [
             &tip[..],

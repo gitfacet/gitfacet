@@ -2652,11 +2652,12 @@ where
             }
         };
         let Some(tip) = tip.map(|tip| tip.to_string()) else {
-            tracing::info!(
-                user_id = %log_id(&identity.person),
-                error_kind = "empty_view",
-                step = "empty_view",
-                "facet freshness returned an empty view"
+            log_view_denial_scoped(
+                identity,
+                "empty_view",
+                "empty_view",
+                "facet freshness returned an empty view",
+                branch == s.tenant.default_branch(),
             );
             return Ok(BranchState::Empty);
         };
@@ -2680,11 +2681,12 @@ where
                 unavailable()
             })?;
         if !has_entries {
-            tracing::info!(
-                user_id = %log_id(&identity.person),
-                error_kind = "empty_view",
-                step = "root_entries",
-                "facet root has no visible entries"
+            log_view_denial_scoped(
+                identity,
+                "empty_view",
+                "root_entries",
+                "facet root has no visible entries",
+                branch == s.tenant.default_branch(),
             );
             return Ok(BranchState::Empty);
         }
