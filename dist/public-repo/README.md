@@ -43,7 +43,7 @@ site, infra, or internal docs does not open one.
 
 **Never exported**: `server/modules/tenant-saas`,
 `server/crates/saas`, `dist/Dockerfile.saas`, `dist/saas`, `web/`, `infra/`, `docs/security/`,
-`docs/design/`, `openspec/`, the generated distribution directory.
+`docs/design/`, and `openspec/`.
 
 `server/Cargo.toml` and `server/Cargo.lock` are rewritten to drop the two private packages.
 `tests/ci/verify-public-export.sh` rejects the export if any private path, package name,

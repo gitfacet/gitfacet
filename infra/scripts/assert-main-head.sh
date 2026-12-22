@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # assert-main-head.sh <sha>
-# Refuses to deploy unless the requested commit is exactly the current main head.
+# Fails unless <sha> is still the exact head of the default branch (main) of $GITHUB_REPOSITORY.
+# Used by cd-saas.yml before production is built or deployed. A re-run of an old workflow must
+# never ship an older commit than the one now on main.
+#
+# Needs `gh` authenticated through GH_TOKEN (contents: read). Exit 0 when accepted, 1 when
+# refused or when main cannot be compared, and 64 on bad usage.
 set -euo pipefail
 if (($# != 1)) || ! [[ $1 =~ ^[0-9a-f]{40}$ ]]; then
   echo "usage: assert-main-head.sh <40-character commit sha>" >&2

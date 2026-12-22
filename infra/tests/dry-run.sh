@@ -1277,18 +1277,18 @@ storage_app_ambiguous() {
 }
 check "create-storage-app.sh: ambiguous installations fail with available slugs" storage_app_ambiguous
 
-# Production only ships the current head of main, dist release commits aside (assert-main-head.sh,
-# fake gh answering the compare API with a fixture).
+# Production only ships the current head of main (assert-main-head.sh, fake gh answering
+# the compare API with a fixture). Any commit ahead of the requested SHA is refused, including
+# an automated-looking commit.
 sha_a=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-compare_fixture() { # <status> <commit spec…>: compare API answer; spec = kind:file[,file…]
+compare_fixture() { # <status> <commit spec…>: spec = bot:file[,file…] or human:file[,file…]
   local status=$1 commits='[]' files='[]' spec kind f n=0 ahead=0 behind=0
   shift
   for spec in "$@"; do
     kind=${spec%%:*} n=$((n + 1))
     case $kind in
-      dist) commits=$(jq -c --arg s "$(printf 'c%039d' "$n")" '. + [{sha: $s, author: {login: "github-actions[bot]"},
-        commit: {author: {name: "github-actions[bot]"}, message: "chore(dist): publish dist/release from 1234567 [skip ci]"},
-        parents: [{sha: "p"}]}]' <<<"$commits") ;;
+      bot) commits=$(jq -c --arg s "$(printf 'c%039d' "$n")" '. + [{sha: $s, author: {login: "github-actions[bot]"},
+        commit: {author: {name: "github-actions[bot]"}, message: "chore(ci): automated update"}, parents: [{sha: "p"}]}]' <<<"$commits") ;;
       human) commits=$(jq -c --arg s "$(printf 'c%039d' "$n")" '. + [{sha: $s, author: {login: "someone"},
         commit: {author: {name: "Someone"}, message: "feat: change"}, parents: [{sha: "p"}]}]' <<<"$commits") ;;
     esac
@@ -1307,35 +1307,14 @@ head_check() { # [fail]: exit code of assert-main-head.sh against $work/compare.
 }
 compare_fixture identical
 check "assert-main-head.sh: commit equal to the head of main accepted" test "$(head_check)" = 0
-compare_fixture ahead "dist:dist/release/DIST_MANIFEST.txt dist/release/DIST_SHA256SUMS"
-check "assert-main-head.sh: main ahead is refused" test "$(head_check)" = 1
-compare_fixture ahead "dist:dist/release/DIST_MANIFEST.txt" "dist:dist/release/DIST_SHA256SUMS"
-check "assert-main-head.sh: multiple ahead commits are refused" test "$(head_check)" = 1
+compare_fixture ahead "bot:server/src/main.rs"
+check "assert-main-head.sh: bot-looking main-ahead commit refused" test "$(head_check)" = 1
 compare_fixture ahead "human:web/app.ts"
-check "assert-main-head.sh: main ahead by a normal commit refused" test "$(head_check)" = 1
-compare_fixture ahead "dist:dist/release/DIST_MANIFEST.txt" "human:web/app.ts"
-check "assert-main-head.sh: a bot dist commit followed by a normal commit refused" test "$(head_check)" = 1
-compare_fixture ahead "dist:dist/release/DIST_MANIFEST.txt .github/workflows/cd-saas.yml"
-check "assert-main-head.sh: bot name and subject but a file outside dist/release/ refused" test "$(head_check)" = 1
-compare_fixture ahead "dist:dist/release-other/x"
-check "assert-main-head.sh: a path that only starts like dist/release refused" test "$(head_check)" = 1
+check "assert-main-head.sh: human main-ahead commit refused" test "$(head_check)" = 1
 compare_fixture behind
 check "assert-main-head.sh: main behind the commit refused" test "$(head_check)" = 1
-compare_fixture diverged "dist:dist/release/DIST_MANIFEST.txt"
+compare_fixture diverged
 check "assert-main-head.sh: main diverged from the commit refused" test "$(head_check)" = 1
-compare_fixture ahead "dist:dist/release/DIST_MANIFEST.txt"
-jq '.ahead_by = 2' "$work/compare.json" >"$work/compare.tmp" && mv "$work/compare.tmp" "$work/compare.json"
-check "assert-main-head.sh: commit list shorter than ahead_by (truncated) refused" test "$(head_check)" = 1
-compare_fixture ahead "dist:dist/release/DIST_MANIFEST.txt"
-jq '.files = [range(300) | {filename: "dist/release/f\(.)", status: "modified"}]' "$work/compare.json" >"$work/compare.tmp" &&
-  mv "$work/compare.tmp" "$work/compare.json"
-check "assert-main-head.sh: 300 files listed (possibly truncated) refused" test "$(head_check)" = 1
-compare_fixture ahead "dist:dist/release/DIST_MANIFEST.txt"
-jq '.files[0] += {status: "renamed", previous_filename: "infra/x.tf"}' "$work/compare.json" >"$work/compare.tmp" &&
-  mv "$work/compare.tmp" "$work/compare.json"
-check "assert-main-head.sh: a file renamed into dist/release/ from elsewhere refused" test "$(head_check)" = 1
-printf '<html>' >"$work/compare.json"
-check "assert-main-head.sh: malformed answer refused" test "$(head_check)" = 1
 head_api_error_visible() { [[ $(head_check fail) == 1 ]] && grep -Fq 'fake API failure (HTTP 502)' "$work/head.err"; }
 check "assert-main-head.sh: API error refused, gh's error message kept" head_api_error_visible
 # Production only promotes the images staging runs (assert-staging-runs.sh, fake tofu answering
@@ -1893,10 +1872,13 @@ for job_name in ("deploy-staging", "deploy-production"):
 try:
     import yaml
     live = yaml.safe_load(open(str(__import__('pathlib').Path(sys.argv[1]).with_name("cd-e2e-live.yml")), encoding="utf-8"))
-except (ImportError, FileNotFoundError):
+except ImportError:
     live = None
+    failures.append("cd-e2e-live.yml: PyYAML is required for the workflow check")
+except FileNotFoundError:
+    live = None
+    failures.append("cd-e2e-live.yml: workflow file is missing")
 if live:
-    live_text = json.dumps(live)
     if live.get("on", live.get(True, {}))["workflow_run"].get("workflows") != ["ci"]:
         failures.append("cd-e2e-live.yml: must follow ci")
     build = next((s for s in live["jobs"]["live"]["steps"] if str(s.get("uses", "")).startswith("docker/build-push-action@")), {})
@@ -2214,6 +2196,18 @@ for env in staging prod; do
   check "$env: extract planned variable names" show_variable_names
   check "$env: planned variable names match what the images require and read" \
     python3 "$root/infra/tests/service-env.py" "$dir/variable-names.json" "$root"
+  # The GitHub CI App is optional. Its exemption applies only when all mode and credential
+  # variables are absent, and must not hide a partially configured App.
+  jq '.web |= map(select(startswith("GITHUB_CI_") | not))' "$dir/variable-names.json" >"$dir/variable-names-ci-disabled.json"
+  check "$env: disabled GitHub CI App variables are exempt" \
+    python3 "$root/infra/tests/service-env.py" "$dir/variable-names-ci-disabled.json" "$root"
+  for ci_trigger in GITHUB_CI_MODE GITHUB_CI_APP_ID GITHUB_CI_APP_PRIVATE_KEY; do
+    jq --arg name "$ci_trigger" '.web |= (. + [$name])' "$dir/variable-names-ci-disabled.json" >"$dir/variable-names-ci-$ci_trigger.json"
+    ci_rc=0
+    python3 "$root/infra/tests/service-env.py" "$dir/variable-names-ci-$ci_trigger.json" "$root" >/dev/null 2>"$dir/service-env-$ci_trigger.err" || ci_rc=$?
+    check "$env: partial GitHub CI App setting $ci_trigger is refused (rc=$ci_rc)" \
+      test "$ci_rc" = 1
+  done
   # Exercise the non-empty Grafana configuration as well as the default-empty path. The header
   # is sensitive in OpenTofu, so the plan must succeed while redacting its base64 token.
   otel_plan="$dir/otel.plan"

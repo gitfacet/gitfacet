@@ -56,7 +56,12 @@ used, so no image tarballs or registry transfers are needed between shards.
 
 ## Task selection and cache behavior
 
-Pull requests and ordinary pushes build the list from `bash tests/ci/tasks.sh list`. A push to `main`, or a manual run with `full_run` enabled, adds `sbom`. The live delivery workflow starts directly from a successful `ci` push run and decides independently whether shipped inputs changed.
+Pull requests and ordinary pushes build the list from `bash tests/ci/tasks.sh list`. A push to
+`main`, or a manual run with `full_run` enabled, adds `sbom`. The live delivery workflow starts
+directly from a successful `ci` push run and decides independently whether shipped inputs changed.
+The SaaS delivery workflow also starts from that successful `ci` run and handles staging and
+production image delivery. The two workflows run in parallel, so live E2E does not gate the SaaS
+workflow and the SaaS workflow does not consume a live artifact.
 The manual `profile` input adds Turborepo's `--profile` flag. `full_run` adds `--force`, and a
 `main` push forces `sbom` so its release artifact is always produced.
 

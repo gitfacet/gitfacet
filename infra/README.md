@@ -2,7 +2,7 @@
 
 OpenTofu describes everything running outside application code: Railway projects, Cloudflare DNS,
 GitHub environments and rulesets. Nothing is applied from a developer laptop:
-real changes go through the `infra-ci.yml` (demo) and `cd-saas.yml` (SaaS) workflows.
+real changes go through the `infra-ci.yml` (apex bridge and read-only inventory) and `cd-saas.yml` (SaaS) workflows.
 
 Design docs: [`docs/design/infra-iac-cicd-blueprint.md`](../docs/design/infra-iac-cicd-blueprint.md)
 (master blueprint), [`docs/design/opus-infra-package.md`](../docs/design/opus-infra-package.md)
@@ -383,7 +383,7 @@ its state has migrated.
 continues to serve its last deployed `ghcr.io/gitfacet/gitfacet-gateway-oss` image. CI no longer
 builds, plans, or deploys this root. The GHCR package remains in use by the stress workflow.
 
-### 4.4 Decommissioning procedure (separate approved change)
+### 5.1 Decommissioning procedure (separate approved change)
 
 After the owner approves a separate pull request, the decommissioning job must:
 
@@ -395,7 +395,14 @@ After the owner approves a separate pull request, the decommissioning job must:
 4. Remove the root, its static checks, and the `DEMO_GITHUB_REPO` variable.
 5. Keep the `gitfacet-gateway-oss` GHCR package.
 
-Read-only inventory remains available through `infra-ci` with `inventory: true`.
+The Railway command-line tool is no longer used. The old secrets `RAILWAY_TOKEN`,
+`RAILWAY_SERVICE_ID`, `RAILWAY_ENVIRONMENT_ID` and `RAILWAY_PROJECT_ID` are read by no workflow.
+Remove them and the old `gitfacet-demo` project only through the approved decommissioning change.
+
+Read-only inventory of the workspace covers projects, services, image or repository sources,
+Railway and custom domains, latest deployments, and volumes. It never reads variables. Run
+`infra-ci` manually with `inventory: true` (`scripts/railway-inventory.sh`) to place the tables in
+the job summary.
 
 ## 6. Local Checks
 

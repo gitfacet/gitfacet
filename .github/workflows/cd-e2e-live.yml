@@ -67,7 +67,7 @@ jobs:
           while IFS=$'\t' read -r artifact_id run_id; do
             [ -n "$artifact_id" ] || continue
             run_json=$(gh api "repos/$REPO/actions/runs/$run_id") || fail_closed "Could not inspect marker run $run_id"
-            if ! jq -e --arg repo "$REPO" '.path == ".github/workflows/cd-e2e-live.yml" and .event as $e | ($e == "workflow_run" or $e == "workflow_dispatch") and .head_branch == "main" and .conclusion == "success" and .repository.full_name == $repo and .head_repository.full_name == $repo' <<<"$run_json" >/dev/null; then
+            if ! jq -e --arg repo "$REPO" '.path == ".github/workflows/cd-e2e-live.yml" and (.event == "workflow_run" or .event == "workflow_dispatch") and .head_branch == "main" and .conclusion == "success" and .repository.full_name == $repo and .head_repository.full_name == $repo' <<<"$run_json" >/dev/null; then
               continue
             fi
             marker_zip=$(mktemp)
@@ -124,6 +124,7 @@ jobs:
     runs-on: ${{ vars.GITFACET_CD_AMD64_RUNNER || vars.GITFACET_CD_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 65
     steps:
+      # A missing token must fail the job. Skipping the live test would let deployment through.
       - name: Require the live E2E token
         env:
           CD_E2E_GITHUB_TOKEN: ${{ secrets.CD_E2E_GITHUB_TOKEN }}
@@ -138,11 +139,15 @@ jobs:
         id: runner_env
         run: |
           set -euo pipefail
+          local_cache=false; [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && local_cache=true
+          rust_prebaked=false; command -v rustc >/dev/null 2>&1 && rustc --version | grep -qF "$RUST_TOOLCHAIN" && rust_prebaked=true
           {
-            echo "local_cache=${GITFACET_LOCAL_CACHE:-0}"
+            echo "local_cache=$local_cache"
             echo "buildkit_addr=${GITFACET_BUILDKIT_ADDR:-}"
-            echo "rust_prebaked=$(command -v rustc >/dev/null 2>&1 && rustc --version | grep -qF "$RUST_TOOLCHAIN" && echo true || echo false)"
-          } >>"$GITHUB_OUTPUT"
+            echo "tofu_prebaked=false"
+            echo "tofu_cache_dir=${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}"
+            echo "rust_prebaked=$rust_prebaked"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Assemble distributable directory
         env:
@@ -159,17 +164,17 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: steps.runner_env.outputs.local_cache != '1'
+        if: steps.runner_env.outputs.local_cache != 'true'
         with:
           workspaces: cli
           save-if: false
       - name: Build gfct
         run: |
           set -euo pipefail
-          if command -v rustup >/dev/null 2>&1; then
-            tc_rustc=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustc 2>/dev/null)
+          if command -v rustup >/dev/null 2>&1 && tc_rustc=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustc 2>/dev/null); then
             tc_bin=$(dirname "$tc_rustc")
-            export PATH="$tc_bin:$PATH" RUSTUP_TOOLCHAIN="$RUST_TOOLCHAIN"
+            export PATH="$tc_bin:$PATH"
+            export RUSTUP_TOOLCHAIN="$RUST_TOOLCHAIN"
           fi
           rustc --version | grep -qF "$RUST_TOOLCHAIN"
           cargo build --release --locked --manifest-path cli/Cargo.toml
@@ -197,9 +202,9 @@ jobs:
           tags: git-acl-release:live
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
           cache-from: |
-            type=gha,scope=git-acl-dist
-            type=gha,scope=gitfacet-gateway-saas
-          cache-to: ${{ steps.runner_env.outputs.local_cache != '1' && 'type=gha,mode=max,scope=git-acl-dist' || '' }}
+            ${{ steps.runner_env.outputs.local_cache != 'true' && 'type=gha,scope=gitfacet-gateway-saas' || '' }}
+            ${{ steps.runner_env.outputs.local_cache != 'true' && 'type=gha,scope=git-acl-dist' || '' }}
+          cache-to: ${{ steps.runner_env.outputs.local_cache != 'true' && 'type=gha,mode=max,scope=git-acl-dist' || '' }}
 
       - name: Verify image architecture
         run: test "$(docker image inspect --format '{{.Architecture}}' git-acl-release:live)" = amd64
@@ -209,11 +214,21 @@ jobs:
           output=$(docker run --rm -e IDENTITY_PROVIDER=dev git-acl-release:live 2>&1)
           rc=$?
           set -e
-          [ "$rc" -ne 0 ]
-          grep -Eq 'GITACL_REPO.*(is required|est obligatoire)' <<<"$output"
+          if [ "$rc" -eq 0 ]; then
+            echo "$output"
+            exit 1
+          fi
+          grep -Eq 'GITACL_REPO.*(is required|est obligatoire)' <<<"$output" || {
+            echo "$output"
+            exit 1
+          }
 
+      # 45 clones and 45 pushes with native integrity checks and pack-count reporting.
+      # This gates delivery rather than pull-request merges.
       - name: e2e endurance (gateway cache pack maintenance, release image)
         run: ENDURANCE_IMAGE=git-acl-release:live bash tests/e2e/run-endurance.sh
+      # Specification: docs/design/infra-iac-cicd-blueprint.md §5.2 and
+      # docs/design/opus-infra-package.md §6.5.
       - name: Live E2E suite against GitHub
         env:
           CD_E2E_GITHUB_TOKEN: ${{ secrets.CD_E2E_GITHUB_TOKEN }}

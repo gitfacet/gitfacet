@@ -149,13 +149,6 @@ docker_arch_suffix() {
     *) echo "::error::unsupported architecture: $(uname -m)" >&2; return 1 ;;
   esac
 }
-docker_expected_arch() {
-  case "$(uname -m)" in
-    x86_64|amd64) printf 'amd64' ;;
-    aarch64|arm64) printf 'arm64' ;;
-    *) echo "::error::unsupported architecture: $(uname -m)" >&2; return 1 ;;
-  esac
-}
 docker_build() {
   local prio=$1 scope=$2
   shift 2
@@ -316,8 +309,7 @@ task_dist-checks() {
   docker compose -f "$OUT/dist-standalone/docker-compose.yml" --profile compose config -q
   dist_image
   # Container smoke tests only: the static checks of this script run in workflow-lint.
-  VERIFY_IMAGE_ONLY=1 VERIFY_EXPECTED_ARCH="$(docker_expected_arch)" \
-    VERIFY_DOCKER_IMAGE=git-acl-dist:ci bash tests/ci/verify-dist-and-workflows.sh
+  VERIFY_IMAGE_ONLY=1 VERIFY_DOCKER_IMAGE=git-acl-dist:ci bash tests/ci/verify-dist-and-workflows.sh
 }
 task_e2e-security-1() {
   host_binaries

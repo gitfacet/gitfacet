@@ -521,6 +521,7 @@ class ReviewEnhancementTests(unittest.TestCase):
         self.assertNotIn("quantizations", review.OpenRouterClient("k", "m", quantizations=[]).provider_preferences())
         self.assertTrue(review.is_generated_or_lock_path("Cargo.lock"))
         self.assertFalse(review.is_generated_or_lock_path("dist/app.js"))
+        self.assertFalse(review.is_generated_or_lock_path("dist/release/app.js"))
         self.assertFalse(review.is_generated_or_lock_path("src/app.py"))
 
     def test_incremental_prompt_renders_delta_summary_and_replies(self):

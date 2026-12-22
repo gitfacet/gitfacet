@@ -869,9 +869,9 @@ jobs:
   # either succeeded or was skipped because STAGING_E2E_ENABLED is not "true" (its prerequisites,
   # infra/README.md section 7, are not met yet). A failed or cancelled E2E blocks production.
   # Only a run triggered by ci on main deploys production: a manual dispatch deploys nothing.
-  # Its first step stops the job when the commit is no longer the head of main, apart from the
-    # otherwise ship an older commit). Before anything is built, it also stops when staging no
-  # longer runs the images deploy-staging deployed in this run (assert-staging-runs.sh).
+  # Its first step stops the job when the commit is no longer the head of main (otherwise it
+  # could ship an older commit). Before anything is built, it also stops when staging no longer
+  # runs the images deploy-staging deployed in this run (assert-staging-runs.sh).
   # No human approval: the GitHub "production" environment has no protection rule (required
   # reviewers are not available for a private repository on the current plan).
   deploy-production:
