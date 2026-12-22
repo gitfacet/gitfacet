@@ -33,7 +33,9 @@ async function read(req: IncomingMessage) {
   return Buffer.concat(chunks);
 }
 
-test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and filtered PR checks", { timeout: 60000 }, async t => {
+// Only a guard against a hang: starting PGlite takes most of the run and can exceed a minute on a
+// busy runner. Each runner process keeps its own 20 s limit below.
+test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and filtered PR checks", { timeout: 180000 }, async t => {
   const root = mkdtempSync(join(tmpdir(), "gfct-"));
   t.after(() => rmSync(root, { force: true, recursive: true }));
   const failures: unknown[] = [];
