@@ -130,7 +130,15 @@ selects the dedicated hosted VM.
 
 ```bash
 gh workflow run load.yml --repo gitfacet/gitfacet --ref t3/load-campaign-gateway-http \
-  -f profile=small -f campaign=true -f scenarios=""
+  -f profile=small -f campaign=true -f part=all -f scenarios=""
+```
+
+That command is a small-profile rehearsal and is not release evidence. The release campaign
+must run from `main` with the large profile.
+
+```bash
+gh workflow run load.yml --repo gitfacet/gitfacet --ref main \
+  -f profile=large -f campaign=true -f part=all -f scenarios=""
 ```
 
 The gateway report contains `grant_timings_by_k` and `revoke_timings_by_k` raw samples. Their

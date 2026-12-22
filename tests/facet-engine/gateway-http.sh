@@ -15,6 +15,7 @@ COMPOSE=(docker compose -p "$PROJECT" "${VERSIONS[@]}" -f "$ROOT_DIR/tests/e2e/l
 CONT="$PROJECT-gateway"
 GW=""
 LOG_PID=""
+EARLY_DIR=""
 AUTO_STORAGE=0
 AUTO_OUT=0
 [ -n "${GATEWAY_HTTP_STORAGE:-}" ] || AUTO_STORAGE=1
@@ -24,6 +25,7 @@ cleanup() {
   set +e
   [ -n "$LOG_PID" ] && kill "$LOG_PID" 2>/dev/null
   [ -n "$LOG_PID" ] && wait "$LOG_PID" 2>/dev/null
+  [ -n "$EARLY_DIR" ] && rm -rf "$EARLY_DIR"
   docker rm -f "$CONT" >/dev/null 2>&1
   "${COMPOSE[@]}" down -v --remove-orphans >/dev/null 2>&1
   if [ "$AUTO_STORAGE" -eq 1 ]; then docker volume rm -f "$STORAGE" >/dev/null 2>&1; fi
@@ -44,9 +46,9 @@ if [ ! -s "$OUT/manifest.json" ] || [ ! -d "$OUT/repo.git" ]; then
   "$ROOT_DIR/tests/facet-engine/run.sh" --profile "$PROFILE" --seed "$SEED" --out "$OUT" --generate-only
 fi
 "${COMPOSE[@]}" up -d --build --quiet-pull upstream
-"${COMPOSE[@]}" exec -T upstream new-repo private depot >/dev/null 2>&1 || true
+"${COMPOSE[@]}" exec -T -u lighttpd upstream new-repo private depot >/dev/null 2>&1
 git --git-dir="$OUT/repo.git" bundle create "$OUT/seed.bundle" main
-"${COMPOSE[@]}" exec -T upstream sh -c 'cat >/tmp/seed.bundle && git -C /srv/private/depot.git fetch -q /tmp/seed.bundle +main:refs/heads/main && rm -f /tmp/seed.bundle' <"$OUT/seed.bundle"
+"${COMPOSE[@]}" exec -T -u lighttpd upstream sh -c 'cat >/tmp/seed.bundle && git -C /srv/private/depot.git fetch -q /tmp/seed.bundle +main:refs/heads/main && rm -f /tmp/seed.bundle' <"$OUT/seed.bundle"
 
 rm -f "$LOG"
 docker run -d --name "$CONT" --label gitfacet.load.gateway=true --read-only \
@@ -70,6 +72,22 @@ for _ in $(seq 1 240); do
 done
 [ "$(curl -s -o /dev/null -m 2 -w '%{http_code}' "$GW/ready")" = 200 ] || { docker logs "$CONT" >&2; exit 1; }
 docker logs -f "$CONT" >"$LOG" 2>&1 & LOG_PID=$!
+
+# Verify the complete writable path before spending time on the security probes and matrix.
+# This catches upstream ownership and service-token failures at the first real write.
+EARLY_DIR="$(mktemp -d)"
+if ! early_error=$(git clone --quiet "http://admin:x@127.0.0.1:$port/private/depot.git" "$EARLY_DIR/repo" 2>&1 \
+  && git -C "$EARLY_DIR/repo" config user.name GatewaySmoke \
+  && git -C "$EARLY_DIR/repo" config user.email gateway-smoke@example.test \
+  && printf 'gateway-http smoke %s\n' "$$" >"$EARLY_DIR/repo/facet-000/gateway-http-smoke-$$.txt" \
+  && git -C "$EARLY_DIR/repo" add . \
+  && git -C "$EARLY_DIR/repo" commit -q -m gateway-http-smoke \
+  && git -C "$EARLY_DIR/repo" push --quiet origin HEAD:main 2>&1); then
+  echo "gateway-http early writable push failed" >&2
+  printf '%s\n' "$early_error" >&2
+  docker logs "$CONT" 2>&1 | grep -Ei 'service token|upstream|push|write' | tail -50 >&2 || true
+  exit 1
+fi
 python3 "$ROOT_DIR/tests/facet-engine/bench.py" --profile "$PROFILE" --mode gateway-http \
   --gateway-url "$GW/private/depot.git" --gateway-storage /tmp/git-acl --gateway-container "$CONT" --gateway-log "$LOG" \
   --out "$OUT" --report-out "$REPORT" --repeats "${GATEWAY_SAMPLES:-3}" \

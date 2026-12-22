@@ -7,8 +7,6 @@ from urllib.parse import urlsplit, urlunsplit
 
 
 PUBLICATION_RE = re.compile(r"push publication\b")
-FIELD_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"]*\"|'[^']*'|[^\s]+)")
-
 _MAINTENANCE_SPEC = importlib.util.spec_from_file_location(
     "load_maintenance", Path(__file__).parent.parent / "e2e" / "load" / "maintenance.py"
 )
@@ -22,22 +20,8 @@ def strip_ansi(text):
     return _MAINTENANCE.clean(text)
 
 
-def parse_log_fields(line):
-    values = {}
-    for key, raw in FIELD_RE.findall(line):
-        raw = raw.strip("\"'")
-        if raw.lower() in ("true", "false"):
-            values[key] = raw.lower() == "true"
-        else:
-            try:
-                values[key] = int(raw)
-            except ValueError:
-                values[key] = raw
-    return values
-
-
 def parse_publication_log(text):
-    return [dict(parse_log_fields(line), event="push publication")
+    return [dict(_MAINTENANCE.fields(line), event="push publication")
             for line in strip_ansi(text).splitlines() if PUBLICATION_RE.search(line)]
 
 
