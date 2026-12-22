@@ -28,7 +28,8 @@ test(
     await local.query("CREATE TABLE workspace_repos(id uuid,workspace_id uuid,primary key(id,workspace_id))");
     await local.query("INSERT INTO workspace_repos VALUES ($1,$3),($2,$3)", [a, b, workspace]);
     await local.query(await readFile(new URL("../db/migrations/0010_web_rate_limits.sql", import.meta.url), "utf8"));
-    await local.query(await readFile(new URL("../db/migrations/0011_pull_requests.sql", import.meta.url), "utf8"));
+    for (const name of ["0011_pull_requests", "0016_pull_merge_protections", "0019_pr_parity_and_rulesets"])
+      await local.query(await readFile(new URL(`../db/migrations/${name}.sql`, import.meta.url), "utf8"));
     const db = {
       query: local.query.bind(local),
       withTransaction: async (fn) => {

@@ -24,6 +24,7 @@ import {
   type McpTokenBackend,
   type McpIdentity,
 } from "./mcp.ts";
+import { pullCommands } from "./pulls.ts";
 import { memoryStore } from "./testing/memory-store.ts";
 import { MCP_INSTRUCTIONS, MCP_TOOL_TEXT } from "./mcp-text.ts";
 import type { RepoRecord } from "./store.ts";
@@ -702,4 +703,61 @@ test("HTTP connector route: auth, membership, workspace repo scoping, MCP SDK JS
   });
   assert.equal(revokedRes.status, 403);
   assert.deepEqual(await revokedRes.json(), { error: "no access" });
+});
+
+test("pull request write tools need pulls:write and forward exact commands", async () => {
+  const revision = "00000000-0000-4000-8000-000000000001";
+  const comment = "00000000-0000-4000-8000-000000000002";
+  const calls: unknown[] = [];
+  const rpc = async (pullWrite: boolean, method: string, params: Record<string, unknown>) => {
+    const response = await handleMcpRequest(
+      new Request("https://web.test/acme/mcp", {
+        method: "POST",
+        headers: { accept: "application/json, text/event-stream", "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      }),
+      "acme",
+      {
+        authenticate: async () => ({ identity: { ...identity, pullWrite }, workspace }),
+        pull: async (repo, number, command) => {
+          calls.push([repo, number, command]);
+          return { content: [{ type: "text", text: "{}" }] };
+        },
+        callTool: async () => assert.fail(),
+      },
+    );
+    return response.json();
+  };
+  const manage = ["pr_ready", "pr_edit", "pr_reviewers", "pr_thread_resolve"];
+  const names = async (pullWrite: boolean) =>
+    ((await rpc(pullWrite, "tools/list", {})).result.tools as { name: string; annotations: { readOnlyHint: boolean } }[]).filter((t) => t.name.startsWith("pr_"));
+  const read = await names(false);
+  assert.ok(read.length && read.every((t) => t.annotations.readOnlyHint && !manage.includes(t.name)));
+  const write = await names(true);
+  for (const name of manage) assert.equal(write.find((t) => t.name === name)?.annotations.readOnlyHint, false, name);
+
+  for (const [name, args, command] of [
+    ["pr_list", { reviewer: "@me", draft: true }, { action: "list", reviewer: "@me", draft: true }],
+    ["pr_create", { source: "topic", title: "T", draft: true }, { action: "create", source: "topic", title: "T", draft: true }],
+    ["pr_comment", { number: 1, revision, body: "B", parent_comment_id: comment }, { action: "comment", revision, body: "B", parent_comment_id: comment }],
+    ["pr_merge", { number: 1, revision, strategy: "squash", operation: comment, delete_source_branch: true }, { action: "merge", revision, strategy: "squash", operation: comment, delete_source_branch: true }],
+    ["pr_ready", { number: 1 }, { action: "ready" }],
+    ["pr_ready", { number: 1, draft: true, revision }, { action: "convert_to_draft", revision }],
+    ["pr_edit", { number: 1, title: "New" }, { action: "edit", title: "New" }],
+    ["pr_reviewers", { number: 1, operation: "add", reviewer: "user_bob" }, { action: "request_reviewer", reviewer: "user_bob" }],
+    ["pr_reviewers", { number: 1, operation: "remove", reviewer: "user_bob" }, { action: "remove_reviewer", reviewer: "user_bob" }],
+    ["pr_thread_resolve", { number: 1, comment_id: comment }, { action: "resolve", comment_id: comment }],
+    ["pr_thread_resolve", { number: 1, comment_id: comment, resolved: false }, { action: "unresolve", comment_id: comment }],
+  ] as [string, Record<string, unknown>, Record<string, unknown>][]) {
+    calls.length = 0;
+    await rpc(true, "tools/call", { name, arguments: { repo: "Acme/Brain", ...args } });
+    assert.deepEqual(calls, [["Acme/Brain", args.number, command]], name);
+    assert.ok(pullCommands.safeParse(command).success, name);
+  }
+  calls.length = 0;
+  for (const name of manage) {
+    const denied = await rpc(false, "tools/call", { name, arguments: { repo: "Acme/Brain", number: 1, title: "x", operation: "add", reviewer: "user_bob", comment_id: comment } });
+    assert.ok(denied.error || denied.result.isError, name);
+  }
+  assert.deepEqual(calls, []);
 });

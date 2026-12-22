@@ -10,19 +10,29 @@ const text = z
   .refine((v) => !v.includes("\0"));
 const branch = z.string().min(1).max(255);
 const revision = z.uuid();
+const title = text.pipe(z.string().max(256));
+const description = z.string().max(32768).refine((v) => !v.includes("\0"));
+const identity = z.string().trim().min(1).max(320).refine((v) => !v.includes("\0"));
+// Metadata does not depend on the reviewed diff: the revision is optional there, checked when sent.
+const metadata = { revision: revision.optional() };
 export const pullCommands = z.discriminatedUnion("action", [
   z.strictObject({
     action: z.literal("create"),
     source: branch,
     target: branch.optional(),
-    title: text.pipe(z.string().max(256)),
-    description: z.string().max(32768).default(""),
+    title,
+    description: description.default(""),
+    draft: z.boolean().default(false),
   }),
   z.strictObject({
     action: z.literal("list"),
     q: z.string().max(256).default(""),
     state: z.enum(["open", "closed", "merged", "pending"]).optional(),
     before: z.coerce.number().int().positive().optional(),
+    author: identity.optional(),
+    reviewer: identity.optional(),
+    // Query strings carry text, the CLI and MCP send booleans.
+    draft: z.union([z.boolean(), z.enum(["true", "false"]).transform((v) => v === "true")]).optional(),
   }),
   z.strictObject({ action: z.enum(["view", "comments", "reviews", "diff", "checks"]) }),
   z.strictObject({
@@ -32,7 +42,12 @@ export const pullCommands = z.discriminatedUnion("action", [
     path: z.string().max(4096).optional(),
     side: z.enum(["old", "new"]).optional(),
     line: z.number().int().positive().optional(),
+    parent_comment_id: z.uuid().optional(),
   }),
+  z.strictObject({ action: z.enum(["resolve", "unresolve"]), comment_id: z.uuid(), ...metadata }),
+  z.strictObject({ action: z.enum(["ready", "convert_to_draft"]), ...metadata }),
+  z.strictObject({ action: z.enum(["request_reviewer", "remove_reviewer"]), reviewer: identity, ...metadata }),
+  z.strictObject({ action: z.literal("edit"), title: title.optional(), description: description.optional(), ...metadata }),
   z.strictObject({
     action: z.literal("review"),
     revision,
@@ -45,11 +60,24 @@ export const pullCommands = z.discriminatedUnion("action", [
     revision,
     strategy: z.enum(["merge", "squash", "rebase"]),
     operation: z.uuid(),
+    delete_source_branch: z.boolean().default(false),
   }),
 ]);
+const readActions = new Set(["list", "view", "comments", "reviews", "diff", "checks"]);
+/** Anything that is not a known read counts as a write (write quota, write scope). */
+export const isPullWrite = (action: unknown) => typeof action !== "string" || !readActions.has(action);
 
 export type Actor = { iss: string; sub: string; emails: string[] };
 type Compare = (items: unknown[]) => Promise<unknown[]>;
+/** Resolves a user ID or a verified email of a workspace member, with comparisons run as that person. */
+export type ReviewerResolver = (identity: string) => Promise<{ sub: string; compare: Compare } | null>;
+export type SourceBranches = {
+  /** The branch tip in the caller's own view, or null when they cannot see it. */
+  tip: (branch: string) => Promise<string | null>;
+  /** Deletes the branch with the caller's rights, only while it is still at `tip`. */
+  remove: (branch: string, tip: string) => Promise<boolean>;
+};
+export type PullCollaboration = { reviewer?: ReviewerResolver; branches?: SourceBranches };
 type Store = ReturnType<typeof pullStore>;
 type Result = Snapshot & { merged?: boolean; intended?: string; outcome?: "refused" | "merged" | "pending"; commits?: string[]; commits_truncated?: boolean };
 const missing = (): never => {
@@ -168,27 +196,47 @@ export const MAX_PROTECTED_PATH_PATTERN_LENGTH = 1024;
 export const protectedPathPatternsSchema = z
   .array(z.string().min(1).max(MAX_PROTECTED_PATH_PATTERN_LENGTH).refine((value) => !value.includes("\0")))
   .max(MAX_PROTECTED_PATH_PATTERNS);
-export type MergeProtectionPolicy = {
-  enabled: boolean;
-  protectedPaths: string[];
-  requireThirdPartyApproval: boolean;
-  requireGreenCi: boolean;
-};
-export const hasProtectedPathWhenEnabled = (value: { enabled: boolean; protectedPaths: string[] }) =>
-  !value.enabled || value.protectedPaths.length > 0;
+export const MAX_REQUIRED_APPROVALS = 5;
+export const MAX_REQUIRED_CHECKS = 20;
+export const requiredChecksSchema = z
+  .array(z.string().regex(/^[a-zA-Z0-9._:/-]{1,64}$/))
+  .max(MAX_REQUIRED_CHECKS)
+  .refine((names) => new Set(names).size === names.length, "duplicate check name");
+// The last four rules cover every pull request of the repository. The approval and CI booleans only
+// cover protected paths. Policies saved before the last four existed parse with them turned off.
 export const mergeProtectionPolicySchema = z.strictObject({
   enabled: z.boolean(),
   protectedPaths: protectedPathPatternsSchema,
   requireThirdPartyApproval: z.boolean(),
   requireGreenCi: z.boolean(),
+  requiredApprovals: z.number().int().min(0).max(MAX_REQUIRED_APPROVALS).default(0),
+  requireResolvedThreads: z.boolean().default(false),
+  requiredChecks: requiredChecksSchema.default([]),
+  requirePullRequestOnDefaultBranch: z.boolean().default(false),
 });
+export type MergeProtectionPolicy = z.infer<typeof mergeProtectionPolicySchema>;
+export type MergeProtectionInput = z.input<typeof mergeProtectionPolicySchema>;
+const hasRepositoryRule = (value: Partial<MergeProtectionPolicy>) =>
+  Boolean(
+    value.requiredApprovals ||
+      value.requireResolvedThreads ||
+      value.requiredChecks?.length ||
+      value.requirePullRequestOnDefaultBranch,
+  );
+/** An enabled policy must protect something: a path, or the whole repository through another rule. */
+export const hasProtectedPathWhenEnabled = (value: Partial<MergeProtectionPolicy> & { enabled: boolean; protectedPaths: string[] }) =>
+  !value.enabled || value.protectedPaths.length > 0 || hasRepositoryRule(value);
 export const DEFAULT_MERGE_PROTECTION_POLICY: MergeProtectionPolicy = {
   enabled: false,
   protectedPaths: [...DEFAULT_PROTECTED_PATH_PATTERNS],
   requireThirdPartyApproval: true,
   requireGreenCi: true,
+  requiredApprovals: 0,
+  requireResolvedThreads: false,
+  requiredChecks: [],
+  requirePullRequestOnDefaultBranch: false,
 };
-export type MergeProtectionResolver = MergeProtectionPolicy | ((p: Pull) => Promise<MergeProtectionPolicy | null>);
+export type MergeProtectionResolver = MergeProtectionInput | ((p: Pull) => Promise<MergeProtectionInput | null>);
 
 const normalizeProtectedPath = (value: string) => {
   if (value.includes("\0")) return null;
@@ -273,39 +321,60 @@ async function enforceMergeProtection(store: Store, p: Pull, resolver: MergeProt
   const policy = parsed.data;
   if (!policy.enabled) return;
   const patch = await store.patch(p);
-  if (!patch.some((file) => matchesProtectedPath(file.path, policy.protectedPaths))) return;
-  if (policy.requireThirdPartyApproval) {
-    const detail = await store.detail(p);
-    const latest = new Map<string, "approve" | "request_changes">();
-    for (const feedback of detail.feedback) {
-      if (feedback.revision !== p.revision || (feedback.opinion !== "approve" && feedback.opinion !== "request_changes")) continue;
-      latest.set(feedback.author, feedback.opinion);
+  const protectedPath = patch.some((file) => matchesProtectedPath(file.path, policy.protectedPaths));
+  const thirdParty = protectedPath && policy.requireThirdPartyApproval;
+  if (thirdParty || policy.requiredApprovals > 0 || policy.requireResolvedThreads) {
+    const { feedback } = await store.detail(p);
+    const { approvals, changesRequested } = currentOpinions(p, feedback);
+    if (thirdParty && (!approvals || changesRequested)) throw new PullError(409, "protected_path_approval_required");
+    if (policy.requiredApprovals > 0) {
+      if (changesRequested) throw new PullError(409, "changes_requested");
+      if (approvals < policy.requiredApprovals) throw new PullError(409, "required_approvals_missing");
     }
-    const hasThirdPartyApproval = Array.from(latest, ([author, opinion]) => author !== p.opener && opinion === "approve").some(Boolean);
-    const hasActiveChanges = Array.from(latest.values()).some((opinion) => opinion === "request_changes");
-    if (!hasThirdPartyApproval || hasActiveChanges) throw new PullError(409, "protected_path_approval_required");
+    // Threads from earlier revisions still count: a new push does not answer a question.
+    if (policy.requireResolvedThreads && feedback.some((f) => f.path && !f.parent_comment_id && !f.resolved_at))
+      throw new PullError(409, "unresolved_threads");
   }
-  if (policy.requireGreenCi) {
-    const parsedEvidence = storedEvidenceSchema.safeParse(p.evidence);
-    if (!parsedEvidence.success || !Object.keys(parsedEvidence.data.images).length) {
-      throw new PullError(409, "protected_path_ci_required");
-    }
-    const current = parsedEvidence.data;
+  const greenCi = protectedPath && policy.requireGreenCi;
+  if (greenCi || policy.requiredChecks.length) {
+    const evidence = storedEvidenceSchema.safeParse(p.evidence);
+    const current = evidence.success && Object.keys(evidence.data.images).length ? evidence.data : null;
     const runs = await store.runs(p);
-    const green =
-      runs.length > 0 &&
-      runs.every(
-        (run) =>
-          run.state === "completed" &&
-          (run.conclusion === "success" || run.conclusion === "skipped") &&
-          runAttestsEvidence(run.inputs, current),
-      ) &&
-      runs.some((run) => run.conclusion === "success");
-    if (!green) throw new PullError(409, "protected_path_ci_required");
+    const attested = (run: (typeof runs)[number]) =>
+      current !== null && run.state === "completed" && runAttestsEvidence(run.inputs, current);
+    if (
+      greenCi &&
+      !(
+        runs.every((run) => attested(run) && (run.conclusion === "success" || run.conclusion === "skipped")) &&
+        runs.some((run) => run.conclusion === "success")
+      )
+    )
+      throw new PullError(409, "protected_path_ci_required");
+    for (const name of policy.requiredChecks) {
+      // Runs come oldest first: a new run of the same check replaces the earlier result.
+      const latest = runs.findLast((run) => run.name === name);
+      if (!latest || !attested(latest) || latest.conclusion !== "success")
+        throw new PullError(409, "required_checks_missing");
+    }
   }
 }
 
-export function pullService(store: Store, actor: Actor, defaultBranch: string, compare: Compare, dispatchCi?: PullCiDispatch, mergeProtection?: MergeProtectionResolver) {
+type Feedback = Awaited<ReturnType<Store["detail"]>>["feedback"][number];
+/** Latest opinion of each person on the current revision. The opener and machines never approve. */
+function currentOpinions(p: Pull, feedback: Feedback[]) {
+  const latest = new Map<string, string>();
+  for (const f of feedback) {
+    if (f.revision === p.revision && (f.opinion === "approve" || f.opinion === "request_changes"))
+      latest.set(f.author, f.opinion);
+  }
+  const opinions = Array.from(latest);
+  return {
+    approvals: opinions.filter(([author, o]) => o === "approve" && author !== p.opener && !author.startsWith("mch_")).length,
+    changesRequested: opinions.some(([, o]) => o === "request_changes"),
+  };
+}
+
+export function pullService(store: Store, actor: Actor, defaultBranch: string, compare: Compare, dispatchCi?: PullCiDispatch, mergeProtection?: MergeProtectionResolver, { reviewer, branches }: PullCollaboration = {}) {
   async function visible() {
     const candidates = await store.candidates();
     const results = await batch(
@@ -347,6 +416,32 @@ export function pullService(store: Store, actor: Actor, defaultBranch: string, c
       typeof authorized[i]?.merged === "boolean" ? [{ name, state, conclusion, created_at }] : [],
     );
   }
+  // A person who cannot read the whole pull request gets the same answer as an unknown one, so a
+  // request never reveals that some affected path is hidden from them.
+  async function readingReviewer(p: Pull, identity: string) {
+    const person = await reviewer?.(identity);
+    const item = comparison(p);
+    const [snap] = person && item ? await batch(person.compare, [item]) : [null];
+    if (!person || !snap?.evidence) throw new PullError(400, "reviewer_unavailable");
+    if (person.sub === p.opener) return invalid();
+    return person.sub;
+  }
+  // Best effort, after a confirmed merge only: no failure here may look like a failed merge.
+  async function deleteSource(p: Pull, tip: string | null) {
+    if (!branches || !tip) return false;
+    try {
+      // Losing the branch would hide another open pull request that still needs it.
+      const used = (await store.candidates()).some(
+        (o) =>
+          o.number !== p.number &&
+          (o.state === "open" || o.state === "pending") &&
+          (o.source === p.source || o.target === p.source),
+      );
+      return !used && (await branches.remove(p.source, tip));
+    } catch {
+      return false;
+    }
+  }
   return async (number: number | undefined, input: unknown) => {
     const parsed = pullCommands.safeParse(input);
     if (!parsed.success) return invalid();
@@ -363,13 +458,18 @@ export function pullService(store: Store, actor: Actor, defaultBranch: string, c
     const allowed = await visible();
     if (cmd.action === "list") {
       if (number !== undefined) return invalid();
+      const self = (value?: string) => (value === "@me" ? actor.sub : value);
       return store.list(
         Array.from(allowed.values(), (v) => v.p),
-        cmd,
+        { ...cmd, author: self(cmd.author), reviewer: self(cmd.reviewer) },
       );
     }
     const { p, writable } = allowed.get(number ?? 0) ?? missing();
-    if ("revision" in cmd && (p.revision !== cmd.revision || p.state !== "open")) stale();
+    if (isPullWrite(cmd.action) && p.state !== "open") stale();
+    if ("revision" in cmd && cmd.revision && p.revision !== cmd.revision) stale();
+    const requireOwner = () => {
+      if (!writable && (actor.sub !== p.opener || actor.iss !== p.issuer)) throw new PullError(403, "forbidden");
+    };
     switch (cmd.action) {
       case "view":
         return { ...(await store.detail(p)), writable, checks: await checks(p) };
@@ -386,7 +486,31 @@ export function pullService(store: Store, actor: Actor, defaultBranch: string, c
           (!cmd.line || !cmd.side || !cmd.path || !anchor(await store.patch(p), cmd.path, cmd.side, cmd.line))
         )
           return invalid();
+        // A reply belongs to its thread's line, it cannot name another one.
+        if (cmd.parent_comment_id && cmd.path) return invalid();
         return store.feedback(p, actor.sub, cmd);
+      case "resolve":
+      case "unresolve":
+        requireOwner();
+        return store.resolve(p, cmd.comment_id, actor.sub, cmd.action === "resolve");
+      case "ready":
+      case "convert_to_draft":
+        requireOwner();
+        return store.setDraft(p, cmd.action === "convert_to_draft");
+      case "edit":
+        requireOwner();
+        if (cmd.title === undefined && cmd.description === undefined) return invalid();
+        return store.edit(p, cmd);
+      case "request_reviewer":
+        requireOwner();
+        return store.requestReviewer(p, await readingReviewer(p, cmd.reviewer), actor.sub);
+      case "remove_reviewer":
+        // An ID is taken as is: the person may have left the workspace since the request.
+        requireOwner();
+        return store.removeReviewer(
+          p,
+          (cmd.reviewer.includes("@") && (await reviewer?.(cmd.reviewer))?.sub) || cmd.reviewer,
+        );
       case "review":
         {
           const feedback = await store.feedback(p, actor.sub, { ...cmd, body: cmd.body ?? "" });
@@ -394,14 +518,19 @@ export function pullService(store: Store, actor: Actor, defaultBranch: string, c
           return feedback;
         }
       case "close":
-        if (!writable && (actor.sub !== p.opener || actor.iss !== p.issuer)) throw new PullError(403, "forbidden");
+        requireOwner();
         return store.close(p);
       case "merge": {
         if (!writable) throw new PullError(403, "forbidden");
+        if (p.draft) throw new PullError(409, "draft_pr");
         await enforceMergeProtection(store, p, mergeProtection);
         const base = comparison(p);
         if (!base) return missing();
         const plan = { ...base, strategy: cmd.strategy };
+        // Read before publication, which refuses a source that moved since the reviewed revision:
+        // after a merge this tip is exactly what was merged, and later commits keep the branch.
+        const removable = cmd.delete_source_branch && p.source !== defaultBranch;
+        const sourceTip = removable ? await (branches?.tip(p.source).catch(() => null) ?? null) : null;
         const [prepared] = await batch(compare, [plan]);
         if (prepared === null) return missing();
         if (!prepared?.intended) throw new PullError(409, "merge_refused");
@@ -418,7 +547,10 @@ export function pullService(store: Store, actor: Actor, defaultBranch: string, c
             await store.finish(p, tip, result.outcome);
             if (result.outcome === "refused") throw new PullError(409, "merge_refused");
             if (!(await visible()).has(p.number)) return missing();
-            return { state: "merged" };
+            return {
+              state: "merged",
+              ...(cmd.delete_source_branch ? { source_branch_deleted: await deleteSource(p, sourceTip) } : {}),
+            };
           }
         } catch (error) {
           if (error instanceof PullError) throw error;

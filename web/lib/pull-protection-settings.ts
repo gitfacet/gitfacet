@@ -1,15 +1,28 @@
 import { z } from "zod";
 import { checkOrigin, isAdmin, type ApiResult, type OrgSession } from "./org.ts";
-import { hasProtectedPathWhenEnabled, mergeProtectionPolicySchema, type MergeProtectionPolicy } from "./pulls.ts";
+import {
+  DEFAULT_MERGE_PROTECTION_POLICY,
+  hasProtectedPathWhenEnabled,
+  mergeProtectionPolicySchema,
+  type MergeProtectionPolicy,
+} from "./pulls.ts";
 
 const repoId = z.uuid();
 export const saveableMergeProtectionPolicySchema = mergeProtectionPolicySchema.refine(
   hasProtectedPathWhenEnabled,
-  "enabled merge protection requires at least one protected path",
+  "enabled merge protection requires at least one protected path or repository rule",
 );
-const saveSchema = z
-  .strictObject({ repoId, ...mergeProtectionPolicySchema.shape })
-  .refine(hasProtectedPathWhenEnabled, "enabled merge protection requires at least one protected path");
+const { requiredApprovals, requireResolvedThreads, requiredChecks, requirePullRequestOnDefaultBranch, ...pathRules } =
+  mergeProtectionPolicySchema.shape;
+// A client that predates these rules omits them. Saving must then keep them, not turn them off.
+const repositoryRules = z.strictObject({
+  requiredApprovals: requiredApprovals.unwrap(),
+  requireResolvedThreads: requireResolvedThreads.unwrap(),
+  requiredChecks: requiredChecks.unwrap(),
+  requirePullRequestOnDefaultBranch: requirePullRequestOnDefaultBranch.unwrap(),
+});
+const ruleNames = Object.keys(repositoryRules.shape) as (keyof typeof repositoryRules.shape)[];
+const saveSchema = z.strictObject({ repoId, ...pathRules, ...repositoryRules.partial().shape });
 const resetSchema = z.strictObject({ repoId });
 
 export type PullProtectionSettingsDeps = {
@@ -51,12 +64,15 @@ export async function pullProtectionSettings(req: Request, deps: PullProtectionS
   const parsed = saveSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return result(400, "invalid_request");
   if (!(await deps.ownsRepo(orgId, parsed.data.repoId))) return result(404, "not_found");
-  const policy = {
-    enabled: parsed.data.enabled,
-    protectedPaths: parsed.data.protectedPaths,
-    requireThirdPartyApproval: parsed.data.requireThirdPartyApproval,
-    requireGreenCi: parsed.data.requireGreenCi,
-  } satisfies MergeProtectionPolicy;
-  await deps.save(orgId, parsed.data.repoId, policy, deps.session.userId);
+  const { repoId: id, ...input } = parsed.data;
+  const omitted = ruleNames.filter((name) => input[name] === undefined);
+  const saved = omitted.length ? ((await deps.read(orgId, id)) ?? DEFAULT_MERGE_PROTECTION_POLICY) : null;
+  const complete = saveableMergeProtectionPolicySchema.safeParse({
+    ...input,
+    ...Object.fromEntries(omitted.map((name) => [name, saved![name]])),
+  });
+  if (!complete.success) return result(400, "invalid_request");
+  const policy = complete.data;
+  await deps.save(orgId, id, policy, deps.session.userId);
   return { status: 200, body: { policy } };
 }

@@ -8,3 +8,5 @@ export async function GET(
   return pullResponse(() => pullHttp(req, workspace, repoId, parts));
 }
 export const POST = GET;
+export const PATCH = GET;
+export const DELETE = GET;

@@ -164,6 +164,7 @@ try {
           CONTENT_TYPE: req.headers["content-type"] ?? "",
           REMOTE_USER: "fixture",
           HTTP_GIT_PROTOCOL: req.headers["git-protocol"] ?? "",
+          HTTP_CONTENT_ENCODING: req.headers["content-encoding"] ?? "",
         },
       });
       const end = out.indexOf("\r\n\r\n");
@@ -237,6 +238,11 @@ try {
         );
         return;
       }
+      // The gateway announces every accepted push to CI, including a branch deletion.
+      if (req.url === "/api/internal/ci/dispatch") {
+        res.end("{}");
+        return;
+      }
       assert.equal(req.url, "/api/internal/pulls");
       const r = await fetch(web + req.url, {
         method: "POST",
@@ -264,6 +270,8 @@ try {
       ["GITFACET_CHECK_KEY_" + repo.replaceAll("-", "").toUpperCase()]: checkKey,
       INTERNAL_API_SECRET: secret,
       GITACL_GATEWAY_INTERNAL_URL: gateway,
+      // Without it, Git requests would go to the hosted gateway.
+      GITACL_PUBLIC_URL: gateway,
       GITHUB_STORAGE_MODE: "disabled",
     },
     web + "/api/health",
@@ -371,6 +379,63 @@ try {
   assert.equal(partial.number, 1, JSON.stringify(partial));
   assert.equal((await (await get(managed + "/1")).json()).opener, "user_bob");
   assert.ok((await (await get("/acme/handbook/pulls")).text()).includes("My handbook"));
+  const send = async (method, path, input, from = origin) => {
+    const r = await fetch(web + path, {
+      method,
+      headers: { cookie, origin: from, ...(input ? { "content-type": "application/json" } : {}) },
+      ...(input ? { body: JSON.stringify(input) } : {}),
+    });
+    return { status: r.status, body: await r.json() };
+  };
+  assert.equal((await send("PATCH", managed + "/1", { title: "Forged" }, "https://wrong.test")).status, 403);
+  assert.equal((await send("DELETE", managed + "/1/reviewers/user_alice", undefined, "https://wrong.test")).status, 403);
+  assert.equal((await send("PATCH", managed + "/1", { title: "Renamed handbook" })).status, 200);
+  assert.equal((await send("POST", managed + "/1/convert-to-draft", {})).body.draft, true);
+  assert.deepEqual((await send("POST", managed + "/1/reviewers", { reviewer: "alice@example.test" })).body, {
+    reviewer: "user_alice",
+    requested: true,
+  });
+  assert.deepEqual(await send("POST", managed + "/1/reviewers", { reviewer: "nobody@example.test" }), {
+    status: 400,
+    body: { error: "reviewer_unavailable" },
+  });
+  const threadRoot = await send("POST", managed + "/1/comments", {
+    revision: partial.revision,
+    body: "Why this word?",
+    path: "eng/doc",
+    side: "new",
+    line: 1,
+  });
+  const threadPath = managed + "/1/comments/" + threadRoot.body.id;
+  assert.equal(
+    (
+      await send("POST", managed + "/1/comments", {
+        revision: partial.revision,
+        body: "It is clearer",
+        parent_comment_id: threadRoot.body.id,
+      })
+    ).status,
+    200,
+  );
+  assert.equal((await send("POST", threadPath + "/resolve", { comment_id: threadRoot.body.id })).status, 400);
+  assert.equal((await send("POST", threadPath + "/resolve", {})).body.resolved_by, "user_bob");
+  assert.equal((await (await get(managed + "?author=@me&draft=true&reviewer=user_alice")).json()).total, 1);
+  const draftPage = await (await get("/acme/handbook/pulls/1")).text();
+  for (const text of ["Renamed handbook", "It is clearer", "Reopen thread", "user_alice", "Ready for review"])
+    assert.ok(draftPage.includes(text), text);
+  assert.equal((await send("DELETE", managed + "/1/reviewers/user_alice")).status, 200);
+  assert.deepEqual((await (await get(managed + "/1")).json()).reviewers, []);
+  assert.equal((await send("POST", managed + "/1/ready", {})).body.draft, false);
+  // Bob cannot learn anything about, or act on, a request that includes a file hidden from him.
+  for (const [method, path, input] of [
+    ["PATCH", "", { title: "Mine" }],
+    ["POST", "/ready", {}],
+    ["POST", "/reviewers", { reviewer: "user_alice" }],
+    ["DELETE", "/reviewers/user_alice"],
+    ["POST", "/comments/" + threadRoot.body.id + "/resolve", {}],
+  ])
+    assert.deepEqual(await send(method, api + "/1" + path, input), await send(method, api + "/999" + path, input));
+  assert.deepEqual(await cli("alice", "reviewer", "add", "1", "bob@example.test"), { error: "reviewer_unavailable" });
   assert.equal((await post(managed + "/1/close", { revision: partial.revision })).status, 200);
   assert.equal((await post(managed + "/1/comments", { revision: partial.revision, body: "late" })).status, 409);
   const managedBare = join(tmp, "org/" + storage + ".git");
@@ -517,7 +582,28 @@ try {
   );
   assert.equal(git(bare, "show", "main:secret/private"), "edited");
   assert.equal((await get(api + "/1")).status, 404);
-  git(seed, "checkout", "-q", "-B", "policy", "HEAD~2");
+  // Merging with a real branch deletion, as an admin, through the gateway.
+  git(seed, "fetch", "-q", bare, "main");
+  git(seed, "checkout", "-q", "-B", "cleanup", "FETCH_HEAD");
+  commit("eng/extra", "extra\n");
+  git(seed, "push", "-q", bare, "HEAD:cleanup");
+  const cleanup = await cli("alice", "create", "--source", "cleanup", "--title", "Clean up", "--draft");
+  const mergeCleanup = () =>
+    cli("alice", "merge", String(cleanup.number), "--revision", cleanup.revision, "--strategy", "squash", "--delete-branch");
+  assert.equal((await mergeCleanup()).error, "draft_pr");
+  assert.equal((await cli("alice", "ready", String(cleanup.number))).draft, false);
+  assert.equal((await cli("alice", "edit", String(cleanup.number), "--title", "Cleaned up")).title, "Cleaned up");
+  await db.query(
+    `INSERT INTO pull_merge_protections(workspace_id,repo_id,enabled,protected_paths,require_third_party_approval,require_green_ci,required_approvals,updated_by)
+     VALUES ($1,$2,true,'[]',false,false,1,'fixture')`,
+    [workspace, repo],
+  );
+  assert.equal((await mergeCleanup()).error, "required_approvals_missing");
+  assert.ok((await cli("bob", "review", String(cleanup.number), "--revision", cleanup.revision, "--opinion", "approve")).id);
+  assert.deepEqual(await mergeCleanup(), { state: "merged", source_branch_deleted: true });
+  assert.equal(git(bare, "show", "main:eng/extra"), "extra");
+  assert.equal(git(bare, "for-each-ref", "refs/heads/cleanup"), "");
+  git(seed, "checkout", "-q", "-B", "policy", "HEAD~1");
   git(seed, "fetch", "-q", bare, "main");
   git(seed, "reset", "-q", "--hard", "FETCH_HEAD");
   commit(".permissions", "version: 2\ngrants:\n  alice: admin\n");

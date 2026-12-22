@@ -23,6 +23,9 @@ enum Command {
         title: String,
         #[arg(long)]
         description: Option<String>,
+        /// Open as a draft, which cannot be merged until `gfct pr ready`.
+        #[arg(long)]
+        draft: bool,
     },
     /// Search visible titles, descriptions and discussion.
     List {
@@ -70,6 +73,27 @@ enum Command {
         #[arg(long)]
         revision: String,
     },
+    /// Mark a draft as ready to merge.
+    Ready {
+        number: u32,
+        /// Convert back to a draft instead.
+        #[arg(long)]
+        undo: bool,
+    },
+    /// Change the title or the description.
+    #[command(group(clap::ArgGroup::new("change").required(true).multiple(true)))]
+    Edit {
+        number: u32,
+        #[arg(long, group = "change")]
+        title: Option<String>,
+        #[arg(long, group = "change")]
+        description: Option<String>,
+    },
+    /// Request a review, or withdraw the request.
+    Reviewer {
+        #[command(subcommand)]
+        command: Reviewer,
+    },
     /// Publish this exact reviewed revision, without retrying on transport failure.
     Merge {
         number: u32,
@@ -77,7 +101,21 @@ enum Command {
         revision: String,
         #[arg(long,value_parser=["squash","rebase","merge"])]
         strategy: String,
+        /// Try to delete the source branch after a confirmed merge.
+        #[arg(long)]
+        delete_branch: bool,
     },
+}
+#[derive(Subcommand)]
+enum Reviewer {
+    /// The person must be able to read the whole pull request.
+    Add {
+        number: u32,
+        /// User ID or verified email of a workspace member.
+        reviewer: String,
+    },
+    #[command(visible_alias = "remove")]
+    Rm { number: u32, reviewer: String },
 }
 
 fn operation() -> Result<String> {
@@ -103,9 +141,10 @@ fn payload(c: Command) -> Result<Value> {
             target,
             title,
             description,
+            draft,
         } => (
             None,
-            json!({"action":"create","source":source,"target":target,"title":title,"description":description}),
+            json!({"action":"create","source":source,"target":target,"title":title,"description":description,"draft":draft.then_some(true)}),
         ),
         List {
             search,
@@ -139,13 +178,33 @@ fn payload(c: Command) -> Result<Value> {
             json!({"action":"review","revision":revision,"opinion":opinion,"body":body}),
         ),
         Close { number, revision } => (Some(number), json!({"action":"close","revision":revision})),
+        Ready { number, undo } => (
+            Some(number),
+            json!({"action": if undo { "convert_to_draft" } else { "ready" }}),
+        ),
+        Edit {
+            number,
+            title,
+            description,
+        } => (
+            Some(number),
+            json!({"action":"edit","title":title,"description":description}),
+        ),
+        Reviewer { command } => {
+            let (action, number, reviewer) = match command {
+                self::Reviewer::Add { number, reviewer } => ("request_reviewer", number, reviewer),
+                self::Reviewer::Rm { number, reviewer } => ("remove_reviewer", number, reviewer),
+            };
+            (Some(number), json!({"action":action,"reviewer":reviewer}))
+        }
         Merge {
             number,
             revision,
             strategy,
+            delete_branch,
         } => (
             Some(number),
-            json!({"action":"merge","revision":revision,"strategy":strategy,"operation":operation()?}),
+            json!({"action":"merge","revision":revision,"strategy":strategy,"operation":operation()?,"delete_source_branch":delete_branch.then_some(true)}),
         ),
     };
     command.as_object_mut().unwrap().retain(|_, v| !v.is_null());
@@ -180,6 +239,14 @@ fn send(url: &str, token: &str, data: &Value) -> Result<(bool, Value)> {
     }
     Ok((status.is_success(), value))
 }
+fn state(item: &Value) -> String {
+    let state = crate::login::sanitize(item["state"].as_str().unwrap_or_default());
+    if item["draft"] == true {
+        state + " (draft)"
+    } else {
+        state
+    }
+}
 pub fn run(args: Args) -> Result<ExitCode> {
     let request = payload(args.command)?;
     let result = crate::sync::pull_endpoint(Path::new("."));
@@ -210,7 +277,7 @@ pub fn run(args: Args) -> Result<ExitCode> {
             println!(
                 "#{}  {}  {}",
                 item["number"],
-                item["state"].as_str().unwrap_or_default(),
+                state(item),
                 crate::login::sanitize(item["title"].as_str().unwrap_or_default())
             );
         }
@@ -239,7 +306,7 @@ pub fn run(args: Args) -> Result<ExitCode> {
     } else if let Some(number) = value["number"].as_u64() {
         let field = |key: &str| crate::login::sanitize(value[key].as_str().unwrap_or_default());
         if value["title"].is_string() {
-            println!("#{number}  {}  {}", field("state"), field("title"));
+            println!("#{number}  {}  {}", state(&value), field("title"));
             println!(
                 "{} -> {}  by {}",
                 field("source"),
@@ -247,10 +314,25 @@ pub fn run(args: Args) -> Result<ExitCode> {
                 field("opener")
             );
             println!("{}", field("description"));
+        } else if value["draft"].is_boolean() {
+            println!(
+                "#{number} is {}",
+                if value["draft"] == true {
+                    "a draft"
+                } else {
+                    "ready to merge"
+                }
+            );
         } else {
             println!("Opened #{number}");
         }
-        println!("Revision {}", field("revision"));
+        if value["revision"].is_string() {
+            println!("Revision {}", field("revision"));
+        }
+        for item in value["reviewers"].as_array().into_iter().flatten() {
+            let reviewer = item["reviewer"].as_str().unwrap_or_default();
+            println!("Review requested from {}", crate::login::sanitize(reviewer));
+        }
         for item in value["feedback"].as_array().into_iter().flatten() {
             let text = |key: &str| crate::login::sanitize(item[key].as_str().unwrap_or_default());
             let outdated = if item["outdated"] == true {
@@ -263,8 +345,18 @@ pub fn run(args: Args) -> Result<ExitCode> {
             } else {
                 String::new()
             };
+            let resolved = if item["resolved_at"].is_string() {
+                " (resolved)"
+            } else {
+                ""
+            };
+            let reply = if item["parent_comment_id"].is_string() {
+                "  > "
+            } else {
+                ""
+            };
             println!(
-                "{}  {}{anchor}{outdated}  {}",
+                "{reply}{}  {}{anchor}{outdated}{resolved}  {}",
                 text("author"),
                 text("opinion"),
                 text("body")
@@ -283,6 +375,9 @@ pub fn run(args: Args) -> Result<ExitCode> {
         }
     } else {
         println!("{}", serde_json::to_string_pretty(&value)?);
+        if value["source_branch_deleted"] == false {
+            eprintln!("Merged. The source branch was kept: it is still in use, has moved, or you cannot delete it.");
+        }
     }
     Ok(if ok {
         ExitCode::SUCCESS
@@ -309,10 +404,61 @@ mod tests {
             number: 7,
             revision: "r".into(),
             strategy: "merge".into(),
+            delete_branch: false,
         })
         .unwrap();
         assert_eq!(p["number"], 7);
         assert_eq!(p["command"]["operation"].as_str().unwrap().len(), 36);
+        // Servers that predate branch deletion refuse the unknown field: send it only on request.
+        assert!(p["command"].get("delete_source_branch").is_none());
+    }
+
+    #[test]
+    fn collaboration_commands_parse_to_their_wire_contract() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: Args,
+        }
+        let parse = |line: &str| {
+            <Cli as clap::Parser>::try_parse_from(line.split(' '))
+                .map(|cli| payload(cli.args.command).unwrap())
+        };
+        for (line, expected) in [
+            (
+                "pr create --source topic --title T --draft",
+                json!({"command":{"action":"create","source":"topic","title":"T","draft":true}}),
+            ),
+            (
+                "pr create --source topic --title T",
+                json!({"command":{"action":"create","source":"topic","title":"T"}}),
+            ),
+            (
+                "pr ready 7",
+                json!({"number":7,"command":{"action":"ready"}}),
+            ),
+            (
+                "pr ready 7 --undo",
+                json!({"number":7,"command":{"action":"convert_to_draft"}}),
+            ),
+            (
+                "pr edit 7 --title New",
+                json!({"number":7,"command":{"action":"edit","title":"New"}}),
+            ),
+            (
+                "pr reviewer add 7 bob@example.test",
+                json!({"number":7,"command":{"action":"request_reviewer","reviewer":"bob@example.test"}}),
+            ),
+            (
+                "pr reviewer rm 7 user_bob",
+                json!({"number":7,"command":{"action":"remove_reviewer","reviewer":"user_bob"}}),
+            ),
+        ] {
+            assert_eq!(parse(line).unwrap(), expected, "{line}");
+        }
+        let merge = parse("pr merge 7 --revision r --strategy squash --delete-branch").unwrap();
+        assert_eq!(merge["command"]["delete_source_branch"], true);
+        assert!(parse("pr edit 7").is_err());
     }
 
     #[test]

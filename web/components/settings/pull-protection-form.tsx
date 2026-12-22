@@ -1,18 +1,22 @@
 "use client";
 
 import { useState } from "react";
-import { DEFAULT_PROTECTED_PATH_PATTERNS, type MergeProtectionPolicy } from "@/lib/pulls";
+import {
+  DEFAULT_MERGE_PROTECTION_POLICY,
+  DEFAULT_PROTECTED_PATH_PATTERNS,
+  hasProtectedPathWhenEnabled,
+  MAX_REQUIRED_APPROVALS,
+  MAX_REQUIRED_CHECKS,
+  requiredChecksSchema,
+  type MergeProtectionPolicy,
+} from "@/lib/pulls";
 import { Button } from "@/components/ui/button";
 
 type Repo = { id: string; name: string; policy: MergeProtectionPolicy | null };
-const defaults: MergeProtectionPolicy = {
-  enabled: false,
-  protectedPaths: [...DEFAULT_PROTECTED_PATH_PATTERNS],
-  requireThirdPartyApproval: true,
-  requireGreenCi: true,
-};
+const defaults = DEFAULT_MERGE_PROTECTION_POLICY;
+const checkName = requiredChecksSchema.element;
 const errors: Record<string, string> = {
-  invalid_request: "Enter valid protected paths and policy settings.",
+  invalid_request: "Enter valid protected paths, check names and policy settings.",
   not_admin: "Only workspace admins can manage merge protections.",
   bad_origin: "Request refused. Reload Workspace Settings and try again.",
   not_found: "That repository is no longer available.",
@@ -25,17 +29,23 @@ export function PullProtectionForm({ initial }: { initial: Repo[] }) {
   const [selected, setSelected] = useState(initial[0]?.id ?? "");
   const [policy, setPolicy] = useState<MergeProtectionPolicy>(initial[0]?.policy ?? defaults);
   const [paths, setPaths] = useState((initial[0]?.policy ?? defaults).protectedPaths.join("\n"));
+  const [checks, setChecks] = useState((initial[0]?.policy ?? defaults).requiredChecks.join("\n"));
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const current = repos.find((repo) => repo.id === selected);
+
+  function show(next: MergeProtectionPolicy) {
+    setPolicy(next);
+    setPaths(next.protectedPaths.join("\n"));
+    setChecks(next.requiredChecks.join("\n"));
+  }
 
   function choose(id: string) {
     const repo = repos.find((item) => item.id === id);
     if (!repo) return;
     const next = repo.policy ?? defaults;
     setSelected(id);
-    setPolicy(next);
-    setPaths(next.protectedPaths.join("\n"));
+    show(next);
     setMessage("");
   }
 
@@ -54,8 +64,7 @@ export function PullProtectionForm({ initial }: { initial: Repo[] }) {
         return;
       }
       const saved = data.policy as MergeProtectionPolicy;
-      setPolicy(saved);
-      setPaths(saved.protectedPaths.join("\n"));
+      show(saved);
       setRepos((items) => items.map((repo) => repo.id === selected ? { ...repo, policy: saved } : repo));
       setMessage("Merge protection settings saved.");
     } catch {
@@ -79,8 +88,7 @@ export function PullProtectionForm({ initial }: { initial: Repo[] }) {
         setMessage(errors[data.error] ?? errors.unavailable);
         return;
       }
-      setPolicy(defaults);
-      setPaths(defaults.protectedPaths.join("\n"));
+      show(defaults);
       setRepos((items) => items.map((repo) => repo.id === selected ? { ...repo, policy: null } : repo));
       setMessage("Merge protection settings reset to defaults.");
     } catch {
@@ -98,11 +106,34 @@ export function PullProtectionForm({ initial }: { initial: Repo[] }) {
           {repos.map((repo) => <option key={repo.id} value={repo.id}>{repo.name}</option>)}
         </select>
       </label>
-      <p className="text-muted-foreground">Protected-path merge checks are disabled by default for every repository.</p>
+      <p className="text-muted-foreground">Merge rules are disabled by default for every repository.</p>
       <label className="flex items-center gap-2">
         <input type="checkbox" checked={policy.enabled} disabled={busy} onChange={(event) => setPolicy({ ...policy, enabled: event.target.checked })} />
-        Require approval and green CI for protected paths
+        Enforce these rules when merging pull requests
       </label>
+      <h3 className="font-medium">Every pull request</h3>
+      <div className="space-y-2">
+        <label className="flex items-center gap-2">
+          <select className="h-9 rounded-lg border px-3" value={policy.requiredApprovals} disabled={busy}
+            onChange={(event) => setPolicy({ ...policy, requiredApprovals: Number(event.target.value) })}>
+            {Array.from({ length: MAX_REQUIRED_APPROVALS + 1 }, (_, n) => <option key={n} value={n}>{n}</option>)}
+          </select>
+          Required approvals from people other than the author, on the latest revision
+        </label>
+        <label className="flex items-center gap-2"><input type="checkbox" checked={policy.requireResolvedThreads} disabled={busy}
+          onChange={(event) => setPolicy({ ...policy, requireResolvedThreads: event.target.checked })} /> Require every inline discussion to be resolved</label>
+        <label className="flex items-center gap-2"><input type="checkbox" checked={policy.requirePullRequestOnDefaultBranch} disabled={busy}
+          onChange={(event) => setPolicy({ ...policy, requirePullRequestOnDefaultBranch: event.target.checked })} /> Require a pull request for the default branch</label>
+        {policy.requirePullRequestOnDefaultBranch && (
+          <p className="text-muted-foreground">Recorded as policy only. Direct pushes to the default branch are not blocked yet.</p>
+        )}
+      </div>
+      <label className="grid max-w-xl gap-1.5">Required checks
+        <textarea className="min-h-20 rounded-lg border px-3 py-2 font-mono text-xs" value={checks} disabled={busy}
+          onChange={(event) => setChecks(event.target.value)} />
+      </label>
+      <p className="text-muted-foreground">One check name per line, at most {MAX_REQUIRED_CHECKS}. The latest run of each must succeed on the latest revision.</p>
+      <h3 className="font-medium">Changes to protected paths</h3>
       <label className="grid max-w-xl gap-1.5">Protected paths
         <textarea className="min-h-36 rounded-lg border px-3 py-2 font-mono text-xs" value={paths} disabled={busy}
           onChange={(event) => setPaths(event.target.value)} aria-label="Protected paths" />
@@ -117,11 +148,19 @@ export function PullProtectionForm({ initial }: { initial: Repo[] }) {
       <div className="flex items-center gap-3">
         <Button type="button" disabled={busy || !current} onClick={() => {
           const parsedPaths = paths.split("\n").map((path) => path.trim()).filter(Boolean);
-          if (policy.enabled && parsedPaths.length === 0) {
-            setMessage("Add at least one protected path pattern before enabling protection.");
+          const requiredChecks = [...new Set(checks.split("\n").map((name) => name.trim()).filter(Boolean))];
+          const invalid = requiredChecks.find((name) => !checkName.safeParse(name).success);
+          if (invalid !== undefined || requiredChecks.length > MAX_REQUIRED_CHECKS) {
+            setMessage(invalid === undefined ? `List at most ${MAX_REQUIRED_CHECKS} required checks.`
+              : `"${invalid}" is not a valid check name. Use up to 64 letters, digits and . _ : / -`);
             return;
           }
-          void save({ ...policy, protectedPaths: parsedPaths });
+          const next = { ...policy, protectedPaths: parsedPaths, requiredChecks };
+          if (!hasProtectedPathWhenEnabled(next)) {
+            setMessage("Add a protected path or another rule before enabling protection.");
+            return;
+          }
+          void save(next);
         }}>Save protection</Button>
         <Button type="button" variant="outline" disabled={busy || !current} onClick={() => void reset()}>Reset to defaults</Button>
       </div>

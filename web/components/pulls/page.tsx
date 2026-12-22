@@ -10,7 +10,14 @@ import { PullBoard, type PullDetail, type PullList } from "./pull-board";
 
 export type PullPageProps = {
   params: Promise<{ workspace: string; repo: string; owner?: string; parts?: string[] }>;
-  searchParams: Promise<{ q?: string; state?: string; before?: string }>;
+  searchParams: Promise<{
+    q?: string;
+    state?: string;
+    before?: string;
+    author?: string;
+    reviewer?: string;
+    draft?: string;
+  }>;
 };
 
 export async function PullPage({ params, searchParams }: PullPageProps) {
@@ -26,7 +33,8 @@ export async function PullPage({ params, searchParams }: PullPageProps) {
   if (!record?.enabled || Boolean(owner) === (record.storageProvider === "managed_github")) notFound();
   const root = repoWebPath(workspace.slug, record);
   const number = parts.length ? Number(parts[0]) : undefined;
-  const { q, state, before } = await searchParams;
+  const { q, state, before, author, reviewer, draft } = await searchParams;
+  const filters = Object.fromEntries(Object.entries({ author, reviewer, draft }).filter(([, value]) => value));
   try {
     const call = await pullsFor(slug, record.id, identity.sub);
     const props = {
@@ -43,13 +51,28 @@ export async function PullPage({ params, searchParams }: PullPageProps) {
         <PullBoard
           {...props}
           detail={{ ...detail, files: diff.files }}
-          canClose={detail.opener === identity.sub || detail.writable}
+          canManage={detail.opener === identity.sub || detail.writable}
         />
       );
     }
-    const list = (await call(undefined, { action: "list", q, state: state || undefined, before })) as PullList;
+    const list = (await call(undefined, {
+      action: "list",
+      q,
+      state: state || undefined,
+      before,
+      ...filters,
+    })) as PullList;
     const visible = await fetchFacetBranches({ repoPath: root.slice(1), caller: identity });
-    return <PullBoard {...props} list={list} branches={visible.branches.map((b) => b.name)} query={q} state={state} />;
+    return (
+      <PullBoard
+        {...props}
+        list={list}
+        branches={visible.branches.map((b) => b.name)}
+        query={q}
+        state={state}
+        filters={filters as Record<string, string>}
+      />
+    );
   } catch (error) {
     if (error instanceof PullError && [400, 404].includes(error.status)) notFound();
     return (
