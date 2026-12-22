@@ -1,9 +1,6 @@
 //! Protected facet references and validation.
 use crate::{mapping, periods_codec, EngineError};
-use gitacl_core::{
-    fsutil::{valid_head_name, valid_push_branch_name},
-    Oid, Sha256,
-};
+use gitacl_core::{fsutil::valid_head_name, Oid, Sha256};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
@@ -18,9 +15,9 @@ fn hardened_git(repo: &Path) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0");
     command
 }
-// The namespace is a fixed-width hex Sha256. Only short head names can follow it.
+// Facets mirror every valid Git head. Push admission may apply a stricter policy.
 fn valid_facet_branch(branch: &str) -> bool {
-    valid_push_branch_name(branch)
+    valid_head_name(branch)
 }
 
 /// Invalid input yields an empty (unresolvable) ref for existing string-based readers.
@@ -415,7 +412,6 @@ mod tests {
             "a\0b",
             "a\tb",
             "a b",
-            "a\u{a0}b",
             "a..b",
             "a@{b",
             "/main",
@@ -424,9 +420,6 @@ mod tests {
             "a/.hidden",
             "a.lock/b",
             "main.",
-            "refs/facets-meta/other/f2m",
-            "refs/heads/main",
-            "refs/namespaces/other",
         ] {
             assert!(branch_ref(&hash, branch).is_empty(), "{branch:?}");
             assert!(upstream_ref(&hash, branch).is_empty(), "{branch:?}");
@@ -445,6 +438,42 @@ mod tests {
     }
 
     #[test]
+    fn every_push_accepted_branch_has_a_projectable_reference() {
+        for branch in ["main", "feature/topic", "feat/élan+2"] {
+            assert!(gitacl_core::fsutil::valid_push_branch_name(branch));
+            assert!(!branch_ref(&Sha256([0xab; 32]), branch).is_empty());
+        }
+        for branch in ["-lead", "@", "HEAD", &"a".repeat(256)] {
+            assert!(!gitacl_core::fsutil::valid_push_branch_name(branch));
+            assert!(branch_ref(&Sha256([0xab; 32]), branch).is_empty());
+        }
+    }
+
+    #[test]
+    fn every_valid_head_has_a_projectable_reference() {
+        let hash = Sha256([0xab; 32]);
+        for branch in [
+            "a\u{a0}b",
+            "refs/facets-meta/other/f2m",
+            "refs/heads/main",
+            "refs/namespaces/other",
+            "-lead",
+            "@",
+            "HEAD",
+            &"a".repeat(256),
+        ] {
+            assert!(valid_head_name(branch));
+            let prefix = format!("refs/namespaces/facets/refs/namespaces/{hash}/refs/heads/");
+            assert_eq!(branch_ref(&hash, branch), format!("{prefix}{branch}"));
+            assert_eq!(
+                upstream_ref(&hash, branch),
+                format!("refs/facets-meta/{hash}/upstream/{branch}")
+            );
+        }
+        assert!(!branch_ref(&hash, "refs/facets-meta/other/f2m").contains("f2m_ref"));
+    }
+
+    #[test]
     fn nested_heads_stay_in_their_typed_namespace() {
         let hash = Sha256([0xab; 32]);
         let (head, upstream) = transaction_refs(&hash, "feature/café-v1.2").unwrap();
@@ -456,17 +485,5 @@ mod tests {
             upstream,
             format!("refs/facets-meta/{hash}/upstream/feature/café-v1.2")
         );
-    }
-
-    #[test]
-    fn every_push_accepted_branch_has_a_projectable_reference() {
-        for branch in ["main", "feature/topic", "feat/élan+2"] {
-            assert!(gitacl_core::fsutil::valid_push_branch_name(branch));
-            assert!(!branch_ref(&Sha256([0xab; 32]), branch).is_empty());
-        }
-        for branch in ["-lead", "@", "HEAD", &"a".repeat(256)] {
-            assert!(!gitacl_core::fsutil::valid_push_branch_name(branch));
-            assert!(branch_ref(&Sha256([0xab; 32]), branch).is_empty());
-        }
     }
 }
