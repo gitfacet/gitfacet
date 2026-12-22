@@ -75,8 +75,6 @@ fn failed_step(e: &anyhow::Error) -> &'static str {
 /// Declared length of Git's pre-flight request (body `0000`).
 const PREFLIGHT_LEN: u64 = 4;
 const ZERO_ID: &str = "0000000000000000000000000000000000000000";
-/// Explicit bound for branch names accepted by receive-pack. Git permits longer refnames,
-/// while the gateway keeps names bounded before they enter URLs, logs, or CAS arguments.
 /// Slack for ref commands beyond the maximum packfile size.
 const COMMANDS_SLACK: usize = 1 << 20;
 /// `ng` reason displayed by git (`! [remote rejected] main -> main (…)`).

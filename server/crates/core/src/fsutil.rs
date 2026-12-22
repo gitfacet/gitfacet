@@ -68,7 +68,7 @@ pub fn valid_head_name(name: &str) -> bool {
             .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
-/// Branch names accepted by receive-pack and safe to project into facet refs.
+/// Branch names accepted by receive-pack. Facet projection accepts the broader `valid_head_name`.
 /// Keep this predicate shared by the push admission gate and the facet reference builder.
 pub const MAX_BRANCH_NAME_BYTES: usize = 255;
 pub fn valid_push_branch_name(name: &str) -> bool {
