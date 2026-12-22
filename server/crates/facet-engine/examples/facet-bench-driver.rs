@@ -30,7 +30,7 @@ fn git_oid(repo: &PathBuf, branch: &str) -> Result<Oid, String> {
     Oid::from_hex(String::from_utf8_lossy(&out.stdout).trim()).map_err(|e| e.to_string())
 }
 fn usage() -> ! {
-    eprintln!("usage: facet-bench-driver <project|sync|push|upload-pack> ...");
+    eprintln!("usage: facet-bench-driver <project|prepare-policy|sync|push|upload-pack> ...");
     std::process::exit(2)
 }
 
@@ -385,10 +385,44 @@ fn project_command(args: &[String]) -> Result<(), String> {
     let outcome = project::project_facet(&EngineConfig::default(), &main, &facets, request)
         .map_err(|e| e.to_string())?;
     println!(
-        "{} {}",
+        "{} {} rebuilt={}",
         computed.to_hex(),
-        outcome.facet_tip.map(|v| v.to_hex()).unwrap_or_default()
+        outcome.facet_tip.map(|v| v.to_hex()).unwrap_or_default(),
+        outcome.rebuilt
     );
+    Ok(())
+}
+
+fn prepare_policy_command(args: &[String]) -> Result<(), String> {
+    let repo = PathBuf::from(value(args, "--repo")?);
+    let branch = value(args, "--head")?;
+    let target = git_oid(&repo, &branch)?;
+    let manifest_path = repo
+        .parent()
+        .ok_or("repository has no parent")?
+        .join("manifest.json");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    let people = manifest
+        .get("facets")
+        .and_then(|facets| facets.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|facet| facet.get("person").and_then(|value| value.as_str()))
+        .map(str::to_owned)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let main = MainRepository::from_existing(&repo).map_err(|e| e.to_string())?;
+    let main_gix = main.open().map_err(|e| e.to_string())?;
+    let periods = cached_periods(
+        &main_gix,
+        target,
+        repo.parent().ok_or("repository has no parent")?,
+        &people,
+    )?;
+    println!("{}", periods.len());
     Ok(())
 }
 
@@ -418,6 +452,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let result = match args.get(1).map(String::as_str) {
         Some("project") => project_command(&args[2..]),
+        Some("prepare-policy") => prepare_policy_command(&args[2..]),
         Some("sync") => sync_command(&args[2..]),
         Some("push") | Some("upload-pack") => Ok(()),
         _ => usage(),

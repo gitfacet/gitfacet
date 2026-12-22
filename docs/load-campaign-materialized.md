@@ -149,15 +149,19 @@ gc, prune, or another mutating Git command. Any fsck error, slotmap/corruption l
 use above 12 GiB is a failure reason.
 
 The cold report labels three interpretations. `one_facet_wall_seconds` is one facet over the full
-history. `all_facets_wall_seconds` is the wall time for all 500 jobs and includes
-`all_facets_jobs`. `gateway_first_successful_read_seconds` is the first successful read after an
-empty gateway cache. Incremental rows are independent per `(head advance, K)`, bring each selected
-cohort to a baseline before timing, assert the projection count, and report sequential and fan-out
-wall times, process-startup probe time, objects, bytes, in-scope commits, out-of-scope commits,
-and facet-specific visibility.
+history. `facet_count`, `workers`, `graph_write_seconds`, `policy_history_seconds`,
+`projection_wall_seconds`, and `total_wall_seconds` separate the all-facet work and identify the
+wall time compared with the 300-second ceiling. `gateway_first_successful_read_seconds` is the
+first successful read after an empty gateway cache. Incremental rows are independent per
+`(head advance, K)`, advance one main branch, assert checkpoint reuse, and report separate
+in-scope and out-of-scope series with sequential and fan-out wall times, policy-history time,
+process-startup probe time, objects, bytes, and measured path counts.
 
 Expected large-profile planning bounds are approximately 150 minutes and 10--14 GiB peak workspace
 for P1/scenarios, 180 minutes and 14--18 GiB for the release engine benchmark, and 180 minutes and
-14--18 GiB for gateway-http. The large P1 gateway limit is 6 GiB with 512 pids and a 3 GiB tmpfs.
+14--18 GiB for gateway-http. The small P1 uses a 3 GiB tmpfs, so its cache-volume check does not
+prove the persistent 12 GiB capacity gate. Only the large P1 profile uses a volume for that gate.
+The large P1 gateway limit is 6 GiB with 512 pids and a Docker volume. The gateway-http runner uses
+4 GiB with 512 pids and a 3 GiB tmpfs.
 The gateway-http runner uses 4 GiB by default with the same pids and tmpfs limits. These are
 planning bounds. The 12 GiB cache limit remains a release gate, so exceeding it is a NO-GO.

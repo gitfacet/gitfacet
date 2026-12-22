@@ -80,9 +80,11 @@ class BenchParsingTests(unittest.TestCase):
         self.assertEqual(records[0]["total_ms"], 9)
 
     def test_cold_rebuild_metrics_keep_three_labels(self):
-        result = bench.cold_rebuild_metrics(1.2, 8.4, 500, 0.7)
+        result = bench.cold_rebuild_metrics(1.2, 500, 8, 0.2, 0.3, 7.9, 8.4, 0.7)
         self.assertEqual(result["one_facet_wall_seconds"], 1.2)
-        self.assertEqual(result["all_facets_jobs"], 500)
+        self.assertEqual(result["facet_count"], 500)
+        self.assertEqual(result["workers"], 8)
+        self.assertEqual(result["projection_wall_seconds"], 7.9)
         self.assertEqual(result["gateway_first_successful_read_seconds"], 0.7)
 
 

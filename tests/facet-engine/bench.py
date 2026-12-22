@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
 """Git-only benchmark and authorization harness for the synthetic facet fixture."""
 from __future__ import annotations
-import argparse, concurrent.futures, json, os, re, resource, shutil, subprocess, tempfile, time
+import argparse, concurrent.futures, importlib.util, json, os, re, resource, shutil, subprocess, tempfile, time
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 
-ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 PUBLICATION_RE = re.compile(r"push publication\b")
 FIELD_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"]*\"|'[^']*'|[^\s]+)")
 
+_MAINTENANCE_SPEC = importlib.util.spec_from_file_location(
+    "load_maintenance", Path(__file__).parent.parent / "e2e" / "load" / "maintenance.py"
+)
+_MAINTENANCE = importlib.util.module_from_spec(_MAINTENANCE_SPEC)
+_MAINTENANCE_SPEC.loader.exec_module(_MAINTENANCE)
+parse_maintenance_log = _MAINTENANCE.parse_maintenance
+aggregate_maintenance = _MAINTENANCE.aggregate_maintenance
+
 
 def strip_ansi(text):
-    return ANSI_RE.sub("", text)
+    return _MAINTENANCE.clean(text)
 
 
 def parse_log_fields(line):
@@ -27,45 +34,6 @@ def parse_log_fields(line):
             except ValueError:
                 values[key] = raw
     return values
-
-
-def parse_maintenance_log(text):
-    """Return native maintenance events, tolerating ANSI log decoration."""
-    events = []
-    pattern = re.compile(r"facet maintenance (completed|deferred|failed|skipped)\b")
-    for line in strip_ansi(text).splitlines():
-        match = pattern.search(line)
-        if match:
-            event = parse_log_fields(line)
-            event["event"] = match.group(1)
-            events.append(event)
-        elif "repack deferred while readers hold pack descriptors" in line:
-            events.append({"event": "deferred", "reason": "active_readers"})
-        elif "maintenance fell back" in line:
-            events.append({"event": "failed", "reason": "fallback"})
-    return events
-
-
-def aggregate_maintenance(events_or_text):
-    events = parse_maintenance_log(events_or_text) if isinstance(events_or_text, str) else events_or_text
-    completed = [e for e in events if e.get("event") == "completed"]
-    deferred = [e for e in events if e.get("event") == "deferred"]
-    failed = [e for e in events if e.get("event") == "failed"]
-    skipped = [e for e in events if e.get("event") == "skipped"]
-    reasons = {}
-    for event in deferred:
-        reason = str(event.get("reason", "unknown"))
-        reasons[reason] = reasons.get(reason, 0) + 1
-    return {
-        "runs": len(completed),
-        "deferred": len(deferred),
-        "deferrals_by_reason": dict(sorted(reasons.items())),
-        "failures": len(failed),
-        "skipped": len(skipped),
-        "max_exclusive_ms": max((int(e.get("exclusive_ms", 0)) for e in completed), default=0),
-        "max_duration_ms": max((int(e.get("duration_ms", 0)) for e in completed), default=0),
-        "records": events,
-    }
 
 
 def parse_publication_log(text):
@@ -100,13 +68,19 @@ def summarize_k_timings(timings):
     return summary
 
 
-def cold_rebuild_metrics(one_facet_wall_seconds=None, all_facets_wall_seconds=None,
-                         all_facets_jobs=0, gateway_first_successful_read_seconds=None):
+def cold_rebuild_metrics(one_facet_wall_seconds=None, facet_count=0, workers=0,
+                         graph_write_seconds=0.0, policy_history_seconds=0.0,
+                         projection_wall_seconds=0.0, total_wall_seconds=0.0,
+                         gateway_first_successful_read_seconds=None):
     """Keep the three cold-rebuild interpretations explicit in reports."""
     return {
         "one_facet_wall_seconds": one_facet_wall_seconds,
-        "all_facets_wall_seconds": all_facets_wall_seconds,
-        "all_facets_jobs": all_facets_jobs,
+        "facet_count": facet_count,
+        "workers": workers,
+        "graph_write_seconds": graph_write_seconds,
+        "policy_history_seconds": policy_history_seconds,
+        "projection_wall_seconds": projection_wall_seconds,
+        "total_wall_seconds": total_wall_seconds,
         "gateway_first_successful_read_seconds": gateway_first_successful_read_seconds,
     }
 
@@ -136,7 +110,34 @@ def engine(engine_bin, command, repo, **kwargs):
     return proc.returncode, proc.stdout, proc.stderr, time.perf_counter() - started
 
 
-def disk_bytes(path):
+def docker_exec(container, *command):
+    proc = subprocess.run(["docker", "exec", container, *command], text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode:
+        raise RuntimeError(f"docker exec failed: {proc.stderr.strip()}")
+    return proc.stdout
+
+
+def store_exists(path, container=None):
+    if container:
+        try:
+            docker_exec(container, "sh", "-c", f"test -d {shlex_quote(str(path))}")
+            return True
+        except RuntimeError:
+            return False
+    return Path(path).is_dir()
+
+
+def shlex_quote(value):
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def disk_bytes(path, container=None):
+    if container:
+        output = docker_exec(container, "du", "-sk", str(path)).split()
+        if not output:
+            raise RuntimeError(f"store path is missing: {path}")
+        return int(output[0]) * 1024
     if not Path(path).exists():
         raise RuntimeError(f"store path is missing: {path}")
     total = 0
@@ -144,12 +145,17 @@ def disk_bytes(path):
         for name in files:
             try:
                 total += (Path(root) / name).stat().st_size
-            except OSError as exc:
-                raise RuntimeError(f"cannot read store file {Path(root) / name}: {exc}") from exc
+            except OSError:
+                # Native maintenance can remove a pack between os.walk and stat.
+                continue
     return total
 
 
-def pack_count(repo):
+def pack_count(repo, container=None):
+    if container:
+        stats = docker_exec(container, "git", f"--git-dir={repo}", "count-objects", "-v")
+        return next((int(line.split(":", 1)[1].strip()) for line in stats.splitlines()
+                     if line.startswith("packs:")), 0)
     pack = repo / "objects" / "pack"
     return len(list(pack.glob("*.pack"))) if pack.exists() else 0
 
@@ -479,9 +485,10 @@ def push_with_publication(remote, event, work, k, action, sample, cold, gateway_
         else:
             result["transition_valid"] = True
     else:
-        # Alternating GRANT/REVOKE bodies are a policy-level transition even when an older
-        # gateway has not yet emitted structured publication counters.
-        result["transition_valid"] = result["returncode"] == 0
+        # A gateway log was requested, so a successful push without its publication record is
+        # missing evidence and must fail the gate. Without a log, alternating policy bodies are
+        # still a valid transition-level fallback for local fixture runs.
+        result["transition_valid"] = result["returncode"] == 0 and not gateway_log
     return result
 
 
@@ -548,7 +555,18 @@ def resolve_gateway_store(root, name):
     return matches[0] if matches else direct
 
 
-def object_count(repo):
+def object_count(repo, container=None):
+    if container:
+        stats = docker_exec(container, "git", f"--git-dir={repo}", "count-objects", "-v")
+        values = {}
+        for line in stats.splitlines():
+            key, _, value = line.partition(":")
+            try:
+                values[key.strip()] = int(value.strip())
+            except ValueError:
+                pass
+        return values.get("count", 0) + values.get("in-pack", 0)
+    repo = Path(repo)
     if not repo.is_dir():
         raise RuntimeError(f"object store is missing: {repo}")
     code, stdout, _, _ = git(["--git-dir", str(repo), "count-objects", "-v"])
@@ -564,27 +582,26 @@ def object_count(repo):
     return values.get("count", 0) + values.get("in-pack", 0)
 
 
-def create_incremental_commits(repo, work, delta, label, branch):
-    """Advance a local bare fixture with visible and out-of-scope commits."""
-    clone = work / f"incremental-{label}"
-    shutil.rmtree(clone, ignore_errors=True)
-    code, _, error, _ = git(["clone", "--quiet", str(repo), str(clone)], timeout=600)
+def create_incremental_commits(repo, clone, delta, label, scope):
+    """Advance the single main branch with commits for one measured scope."""
+    code, _, error, _ = git(["fetch", "--quiet", "origin", "main"], cwd=clone, timeout=600)
     if code:
-        raise RuntimeError(f"incremental clone failed: {error.strip()}")
-    code, _, error, _ = git(["switch", "--quiet", "-c", branch, f"origin/{branch}"], cwd=clone)
+        raise RuntimeError(f"incremental fetch failed: {error.strip()}")
+    code, _, error, _ = git(["switch", "--quiet", "main"], cwd=clone)
     if code:
         raise RuntimeError(f"incremental branch checkout failed: {error.strip()}")
+    code, _, error, _ = git(["reset", "--quiet", "--hard", "origin/main"], cwd=clone)
+    if code:
+        raise RuntimeError(f"incremental reset failed: {error.strip()}")
+    code, old_head, error, _ = git(["rev-parse", "HEAD"], cwd=clone)
+    if code:
+        raise RuntimeError(f"incremental old head lookup failed: {error.strip()}")
     for index in range(delta):
-        visible = clone / "shared-500" / f"incremental-{label}-{index}.txt"
-        facet_specific = clone / "facet-000" / f"incremental-{label}-{index}.txt"
-        outside = clone / "hidden-only" / f"incremental-{label}-{index}.txt"
-        visible.parent.mkdir(parents=True, exist_ok=True)
-        facet_specific.parent.mkdir(parents=True, exist_ok=True)
-        outside.parent.mkdir(parents=True, exist_ok=True)
-        visible.write_text(f"in-scope incremental commit {label}-{index}\n")
-        facet_specific.write_text(f"facet-specific incremental commit {label}-{index}\n")
-        outside.write_text(f"outside facet scope {label}-{index}\n")
-        code, _, error, _ = git(["add", str(visible), str(facet_specific), str(outside)], cwd=clone)
+        folder = "shared-500" if scope == "in_scope" else "hidden-only"
+        changed = clone / folder / f"incremental-{label}-{index}.txt"
+        changed.parent.mkdir(parents=True, exist_ok=True)
+        changed.write_text(f"{scope} incremental commit {label}-{index}\n")
+        code, _, error, _ = git(["add", str(changed)], cwd=clone)
         if code:
             raise RuntimeError(f"incremental git add failed: {error.strip()}")
         code, _, error, _ = git([
@@ -593,13 +610,22 @@ def create_incremental_commits(repo, work, delta, label, branch):
         ], cwd=clone)
         if code:
             raise RuntimeError(f"incremental commit failed: {error.strip()}")
-    code, _, error, _ = git(["push", "--quiet", "origin", f"HEAD:refs/heads/{branch}"], cwd=clone, timeout=600)
+    code, _, error, _ = git(["push", "--quiet", "origin", "HEAD:refs/heads/main"], cwd=clone, timeout=600)
     if code:
         raise RuntimeError(f"incremental push failed: {error.strip()}")
     code, stdout, error, _ = git(["rev-parse", "HEAD"], cwd=clone)
     if code:
         raise RuntimeError(f"incremental head lookup failed: {error.strip()}")
-    return stdout.strip()
+    return old_head.strip(), stdout.strip()
+
+
+def commit_path_count(repo, old_head, new_head, paths):
+    code, stdout, error, _ = git([
+        "--git-dir", str(repo), "rev-list", "--count", f"{old_head}..{new_head}", "--", *paths,
+    ])
+    if code:
+        raise RuntimeError(f"incremental path count failed: {error.strip()}")
+    return int(stdout.strip() or 0)
 
 
 def run_incremental_projection(args, out, work, manifest):
@@ -608,63 +634,86 @@ def run_incremental_projection(args, out, work, manifest):
     repo = out / "repo.git"
     facets = out / "facets.git"
     rows = []
-    base_head = git(["--git-dir", str(repo), "rev-parse", "refs/heads/main"])[1].strip()
+    clone = work / "incremental-source"
+    code, _, error, _ = git(["clone", "--quiet", str(repo), str(clone)], timeout=600)
+    if code:
+        raise RuntimeError(f"incremental clone failed: {error.strip()}")
     for delta in (1, 10, 100):
         for k in (1, 10, 100, 500):
             selected = manifest["facets"][:k]
             visible_facets = sum(spec.get("target_folder") == "facet-000" for spec in selected)
-            for mode in ("sequential", "fanout"):
-                branch = f"bench-inc-{delta}-{k}-{mode}"
-                git(["--git-dir", str(repo), "update-ref", f"refs/heads/{branch}", base_head])
-                # Bring exactly this cohort to the baseline head before timing the advance.
-                for spec in selected:
-                    code, _, stderr, _ = engine(
-                        args.engine_bin, "project", repo, facet=spec["filter_hash"], head=branch,
-                        branch=branch, mode="incremental"
+            for scope in ("in_scope", "out_of_scope"):
+                for mode in ("sequential", "fanout"):
+                    old_head, new_head = create_incremental_commits(
+                        repo, clone, delta, f"plus-{delta}-k{k}-{scope}-{mode}", scope
                     )
+                    policy_started = time.perf_counter()
+                    code, _, stderr, _ = engine(args.engine_bin, "prepare-policy", repo, head="main")
                     if code:
-                        raise RuntimeError(f"incremental baseline failed for K={k}: {stderr.strip()}")
-                create_incremental_commits(repo, work, delta, f"plus-{delta}-k{k}-{mode}", branch)
-                before_bytes = disk_bytes(facets)
-                before_objects = object_count(facets)
-                started = time.perf_counter()
-                if mode == "sequential":
-                    results = [engine(
-                        args.engine_bin, "project", repo, facet=spec["filter_hash"], head=branch,
-                        branch=branch, mode="incremental"
-                    ) for spec in selected]
-                else:
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(args.jobs, 8))) as pool:
-                        results = list(pool.map(lambda spec: engine(
-                            args.engine_bin, "project", repo, facet=spec["filter_hash"], head=branch,
-                            branch=branch, mode="incremental"), selected))
-                elapsed = time.perf_counter() - started
-                if any(result[0] for result in results):
-                    raise RuntimeError(f"{mode} incremental projection failed for K={k}")
-                after_bytes = disk_bytes(facets)
-                after_objects = object_count(facets)
-                row = {
-                    "head_advance": delta, "k": k, "projection_mode": mode,
-                    "projection_count": len(selected), "wall_seconds": elapsed,
-                    "objects_written": max(0, after_objects - before_objects),
-                    "bytes_written": max(0, after_bytes - before_bytes), "in_scope_commits": delta,
-                    "out_of_scope_commits": delta,
-                    "facet_specific_visible_commits": delta if visible_facets else 0,
-                    "visible_scope_facets": visible_facets, "outside_scope_facets": k - visible_facets,
-                    "head": branch,
-                }
-                if mode == "sequential":
-                    startup_started = time.perf_counter()
-                    code, _, stderr, _ = engine(
-                        args.engine_bin, "project", repo, facet=selected[0]["filter_hash"], head=branch,
-                        branch=branch, mode="incremental"
-                    )
-                    if code:
-                        raise RuntimeError(f"incremental startup probe failed: {stderr.strip()}")
-                    row["process_startup_probe_seconds"] = time.perf_counter() - startup_started
-                if mode == "fanout":
-                    row["jobs"] = max(1, min(args.jobs, 8))
-                rows.append(row)
+                        raise RuntimeError(f"incremental policy preparation failed: {stderr.strip()}")
+                    policy_seconds = time.perf_counter() - policy_started
+                    before_bytes = disk_bytes(facets)
+                    before_objects = object_count(facets)
+                    started = time.perf_counter()
+                    if mode == "sequential":
+                        results = [engine(
+                            args.engine_bin, "project", repo, facet=spec["filter_hash"], head="main",
+                            branch="main", mode="incremental"
+                        ) for spec in selected]
+                    else:
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(args.jobs, 8))) as pool:
+                            results = list(pool.map(lambda spec: engine(
+                                args.engine_bin, "project", repo, facet=spec["filter_hash"], head="main",
+                                branch="main", mode="incremental"), selected))
+                    elapsed = time.perf_counter() - started
+                    if any(result[0] for result in results):
+                        raise RuntimeError(f"{mode} incremental projection failed for K={k}")
+                    if any("rebuilt=false" not in result[1] for result in results):
+                        raise RuntimeError(f"{mode} incremental projection did not reuse a checkpoint for K={k}")
+                    after_bytes = disk_bytes(facets)
+                    after_objects = object_count(facets)
+                    visible_paths = ["shared-500"] if scope == "in_scope" else []
+                    outside_paths = ["hidden-only"]
+                    row = {
+                        "head_advance": delta,
+                        "k": k,
+                        "scope_series": scope,
+                        "projection_mode": mode,
+                        "projection_count": len(selected),
+                        "wall_seconds": elapsed,
+                        "policy_history_seconds": policy_seconds,
+                        "objects_written": max(0, after_objects - before_objects),
+                        "bytes_written": max(0, after_bytes - before_bytes),
+                        "in_scope_commits": commit_path_count(repo, old_head, new_head, visible_paths) if visible_paths else 0,
+                        "out_of_scope_commits": commit_path_count(repo, old_head, new_head, outside_paths),
+                        "facet_specific_visible_commits": 0,
+                        "visible_scope_facets": visible_facets,
+                        "outside_scope_facets": k - visible_facets,
+                        "head": new_head,
+                    }
+                    if mode == "sequential":
+                        startup_started = time.perf_counter()
+                        code, stdout, stderr, _ = engine(
+                            args.engine_bin, "project", repo, facet=selected[0]["filter_hash"], head="main",
+                            branch="main", mode="incremental"
+                        )
+                        if code:
+                            raise RuntimeError(f"incremental startup probe failed: {stderr.strip()}")
+                        if "rebuilt=false" not in stdout:
+                            raise RuntimeError("incremental startup probe did not reuse a checkpoint")
+                        row["process_startup_probe_seconds"] = time.perf_counter() - startup_started
+                    else:
+                        row["jobs"] = max(1, min(args.jobs, 8))
+                    rows.append(row)
+                    # The next cell starts with every facet at the current main head. These
+                    # projections are deliberately outside the timed cohort.
+                    for spec in manifest["facets"][k:]:
+                        code, stdout, stderr, _ = engine(
+                            args.engine_bin, "project", repo, facet=spec["filter_hash"], head="main",
+                            branch="main", mode="incremental"
+                        )
+                        if code or "rebuilt=false" not in stdout:
+                            raise RuntimeError(f"untimed incremental catch-up failed for K={k}: {stderr.strip()}")
     return rows
 
 
@@ -681,11 +730,36 @@ def run(args):
     clone_reports = []
     incremental_projection = None
     cold_rebuild = cold_rebuild_metrics()
+    graph_seconds = 0.0
     publication_evidence = {"records": 0, "matched": 0, "status": "not-provided"}
+    maintenance_summary = aggregate_maintenance([])
     push_sequence = []
     grant_timings = {str(k): [] for k in (1, 10, 100, 500)}
     revoke_timings = {str(k): [] for k in (1, 10, 100, 500)}
     probes = collect_hidden_probes(out / "repo.git", manifest)
+
+    def write_partial(status, error=None):
+        payload = {
+            "seed": manifest.get("seed"), "profile": args.profile, "mode": args.mode,
+            "phase_status": status,
+            "error": error,
+            "metrics": {
+                "mode_status": mode_status,
+                "cold_rebuild": cold_rebuild,
+                "incremental_projection": incremental_projection,
+                "grant_timings_by_k": grant_timings,
+                "revoke_timings_by_k": revoke_timings,
+                "publication_evidence": publication_evidence,
+                "maintenance": maintenance_summary,
+            },
+        }
+        dest = Path(args.report_out)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        temporary = dest.with_suffix(dest.suffix + ".partial")
+        temporary.write_text(json.dumps(payload, indent=2) + "\n")
+        temporary.replace(dest)
+
+    write_partial("started")
     try:
         if args.mode == "engine-cli" and args.engine_bin:
             mode_status = "LIVE_ENGINE"
@@ -699,6 +773,12 @@ def run(args):
                 raise RuntimeError(f"fixture commit graph failed: {error.strip()}")
             projected_hashes = {}
             workers = max(1, args.jobs)
+            policy_started = time.perf_counter()
+            code, _, error, _ = engine(args.engine_bin, "prepare-policy", out / "repo.git", head="main")
+            if code:
+                raise RuntimeError(f"policy history preparation failed: {error.strip()}")
+            policy_seconds = time.perf_counter() - policy_started
+            projection_started = time.perf_counter()
 
             def project_one(spec):
                 code, stdout, stderr, elapsed = engine(
@@ -719,8 +799,16 @@ def run(args):
                     for name, real_hash, elapsed in pool.map(project_one, manifest["facets"][1:]):
                         projected_hashes[name] = real_hash
                         engine_timings.append(elapsed)
-            cold_rebuild["all_facets_wall_seconds"] = time.perf_counter() - rebuild_started
-            cold_rebuild["all_facets_jobs"] = len(manifest["facets"])
+            projection_seconds = time.perf_counter() - projection_started
+            total_seconds = time.perf_counter() - rebuild_started
+            cold_rebuild.update({
+                "facet_count": len(manifest["facets"]),
+                "workers": workers,
+                "graph_write_seconds": graph_seconds,
+                "policy_history_seconds": policy_seconds,
+                "projection_wall_seconds": projection_seconds,
+                "total_wall_seconds": total_seconds,
+            })
             code, _, stderr, elapsed = engine(args.engine_bin, "sync", out / "repo.git", profile=args.profile)
             if code:
                 raise RuntimeError(f"engine-bin sync hook failed: {stderr.strip()}")
@@ -742,6 +830,7 @@ def run(args):
                     namespace_leak_count += leaks
                     namespace_objects += objects
             incremental_projection = run_incremental_projection(args, out, work, manifest)
+            write_partial("engine_complete")
         if args.mode == "gateway-http":
             mode_status = "LIVE_GATEWAY"
             timings, gateway_leaks, clone_reports, grant_timings, revoke_timings, push_sequence = live_gateway_matrix(
@@ -752,13 +841,21 @@ def run(args):
                 if report.get("timings"):
                     cold_rebuild["gateway_first_successful_read_seconds"] = report["timings"][0]
                     break
-            publication_records = [record for record in push_sequence if record.get("publication")]
+            accepted_pushes = [record for record in push_sequence if record.get("returncode") == 0]
+            publication_records = [record for record in accepted_pushes if record.get("publication")]
             publication_evidence = {
                 "records": len(publication_records),
                 "pushes": len(push_sequence),
                 "matched": len(publication_records),
-                "status": "matched-per-push" if publication_records else "no-structured-records",
+                "accepted_pushes": len(accepted_pushes),
+                "missing": len(accepted_pushes) - len(publication_records),
+                "status": "matched-per-push" if len(publication_records) == len(accepted_pushes)
+                else "missing-per-push",
             }
+            if args.gateway_log and Path(args.gateway_log).is_file():
+                maintenance_summary = aggregate_maintenance(
+                    Path(args.gateway_log).read_text(errors="replace")
+                )
         else:
             remote = str(out / "repo.git")
             clone, timings, error = clone_and_measure(remote, work, "fixture", args.repeats)
@@ -786,15 +883,22 @@ def run(args):
             }
         # An HTTP fixture and the gateway's actual object stores are separate.
         cache = Path(args.gateway_storage) if args.gateway_storage else None
-        main = cache / "main.git" if cache else out / "repo.git"
-        facets = cache / "facets.git" if cache else out / "facets.git"
-        if cache and not (main.is_dir() and facets.is_dir()):
-            main = resolve_gateway_store(cache, "main.git")
-            facets = resolve_gateway_store(cache, "facets.git")
-        if cache and not (main.is_dir() and facets.is_dir()):
-            raise RuntimeError("gateway storage must contain main.git and facets.git")
-        main_bytes = disk_bytes(main)
-        facets_bytes = disk_bytes(facets) if facets.exists() else 0
+        store_container = args.gateway_container or None
+        if store_container:
+            main = Path(args.gateway_storage or "/tmp/git-acl") / "main.git"
+            facets = Path(args.gateway_storage or "/tmp/git-acl") / "facets.git"
+            if not (store_exists(main, store_container) and store_exists(facets, store_container)):
+                raise RuntimeError("gateway container storage must contain main.git and facets.git")
+        else:
+            main = cache / "main.git" if cache else out / "repo.git"
+            facets = cache / "facets.git" if cache else out / "facets.git"
+            if cache and not (main.is_dir() and facets.is_dir()):
+                main = resolve_gateway_store(cache, "main.git")
+                facets = resolve_gateway_store(cache, "facets.git")
+            if cache and not (main.is_dir() and facets.is_dir()):
+                raise RuntimeError("gateway storage must contain main.git and facets.git")
+        main_bytes = disk_bytes(main, store_container)
+        facets_bytes = disk_bytes(facets, store_container) if store_exists(facets, store_container) else 0
         info = main / "objects" / "info"
         metrics = {
             "p50_latency_seconds": percentile(timings, .50),
@@ -805,11 +909,13 @@ def run(args):
             "cpu_seconds": resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime,
             "main_git_bytes": main_bytes,
             "facets_git_bytes": facets_bytes,
-            "alternate_bytes": disk_bytes(facets / "objects" / "info") if (facets / "objects" / "info").exists() else 0,
-            "graph_bytes": (disk_bytes(info / "commit-graphs") if (info / "commit-graphs").exists() else 0)
-            + ((info / "commit-graph").stat().st_size if (info / "commit-graph").is_file() else 0),
-            "packfile_count": pack_count(main),
-            "facets_packfile_count": pack_count(facets) if facets.exists() else 0,
+            "alternate_bytes": disk_bytes(facets / "objects" / "info", store_container)
+            if store_exists(facets / "objects" / "info", store_container) else 0,
+            "graph_bytes": (disk_bytes(info / "commit-graphs", store_container)
+                            if store_exists(info / "commit-graphs", store_container) else 0),
+            "packfile_count": pack_count(main, store_container),
+            "facets_packfile_count": pack_count(facets, store_container)
+            if store_exists(facets, store_container) else 0,
             "singleflight_queue_depth": 0,
             "projected_commits": manifest["total_commits"],
             "hidden_probe_budget": min(args.probe_count, 100000),
@@ -829,8 +935,9 @@ def run(args):
             "cold_rebuild": cold_rebuild,
             "incremental_projection": incremental_projection,
             "publication_evidence": publication_evidence,
-            "invisible_advance_cmd_old_preserved": None if mode_status == "FIXTURE_ONLY" else True,
-            "stale_parent_refused": None if mode_status == "FIXTURE_ONLY" else True,
+            "maintenance": maintenance_summary,
+            "invisible_advance_cmd_old_preserved": None,
+            "stale_parent_refused": None,
             "mode_status": mode_status,
         }
         gates = {
@@ -845,7 +952,7 @@ def run(args):
                 for bucket in (*grant_timings.values(), *revoke_timings.values()) for e in bucket
             ),
             "500_facets": len(manifest["facets"]) == 500,
-            "facets_repository_present": mode_status != "LIVE_ENGINE" or facets.exists(),
+            "facets_repository_present": mode_status != "LIVE_ENGINE" or store_exists(facets, store_container),
             "facets_non_empty": mode_status != "LIVE_ENGINE" or namespace_objects > 0,
             "commit_count": manifest["total_commits"] >= (2000 if args.profile == "quick" else 200000 if args.profile == "month" else 2000000),
             "v1_fanout_targets": sorted({e["k"] for e in manifest["grant_revoke_events"]}) == [1, 10, 100, 500],
@@ -853,8 +960,13 @@ def run(args):
         }
         metrics["gates"] = gates
         metrics["go_no_go"] = "FIXTURE_ONLY" if mode_status == "FIXTURE_ONLY" else ("GO" if all(gates.values()) else "NO-GO")
-        return {"seed": manifest["seed"], "profile": args.profile, "mode": args.mode,
-                "manifest": str(out / "manifest.json"), "metrics": metrics}
+        report = {"seed": manifest["seed"], "profile": args.profile, "mode": args.mode,
+                  "manifest": str(out / "manifest.json"), "phase_status": "complete", "metrics": metrics}
+        write_partial("complete")
+        return report
+    except Exception as exc:
+        write_partial("failed", str(exc))
+        raise
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -866,6 +978,7 @@ def main():
     p.add_argument("--mode", choices=("engine-cli", "gateway-http"), default="engine-cli")
     p.add_argument("--engine-bin")
     p.add_argument("--gateway-storage", help="gateway directory containing main.git and facets.git")
+    p.add_argument("--gateway-container", help="container that owns --gateway-storage")
     p.add_argument("--gateway-log", help="gateway log captured during a gateway-http run")
     p.add_argument("--gateway-url", "--gateway-base", dest="gateway_url")
     p.add_argument("--report-out", required=True)
