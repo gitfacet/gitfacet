@@ -41,7 +41,7 @@ fn not_found() -> Response<Body> {
         .unwrap()
 }
 
-fn caller(value: &Value) -> Result<AuthenticatedIdentity, &'static str> {
+pub(crate) fn caller(value: &Value) -> Result<AuthenticatedIdentity, &'static str> {
     let c = value.get("caller").ok_or("invalid_caller")?;
     let sub = c
         .get("sub")
@@ -102,6 +102,114 @@ fn request_fields(value: &Value) -> Result<(&str, &str, AuthenticatedIdentity), 
 
 fn policy_path(path: &str) -> bool {
     path == ".permissions" || path.ends_with("/.permissions") || path.starts_with(".org/")
+}
+
+/// The signed caller supplies only runner names already recorded for this repository.
+/// An explicit null distinguishes an obsolete runner from an incomplete response.
+fn runner_declarations(
+    query: &Value,
+    workspace: &str,
+    head: &str,
+    acl: &acl::Acl,
+) -> Response<Body> {
+    let invalid = || bad_request("invalid_runner_query");
+    let Some(repo) = query["repo_id"]
+        .as_str()
+        .filter(|s| gitacl_core::is_external_subject(s))
+    else {
+        return invalid();
+    };
+    let Some(names) = query["names"]
+        .as_array()
+        .filter(|a| !a.is_empty() && a.len() <= 512)
+    else {
+        return invalid();
+    };
+    if query["workspace_id"] != workspace {
+        return invalid();
+    }
+    let mut declarations = BTreeMap::new();
+    for name in names {
+        let Some(name) = name.as_str() else {
+            return invalid();
+        };
+        let canonical = name.strip_prefix("gfct-").unwrap_or(name);
+        if !canonical.strip_prefix("ci-").is_some_and(|hash| {
+            hash.len() == 24
+                && hash
+                    .bytes()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        }) || declarations.insert(name, Value::Null).is_some()
+        {
+            return invalid();
+        }
+    }
+    for (folder, perm) in &acl.perms {
+        if folder.is_empty() || perm.folder.inherit || perm.folder.grants.contains_key("@all") {
+            continue;
+        }
+        let runner = acl::derive_secret_runner_repo(workspace, repo, folder);
+        for name in [&runner, &format!("gfct-{runner}")] {
+            if let Some(entry) = declarations.get_mut(name.as_str()) {
+                *entry = json!(perm.folder.secrets_ci);
+            }
+        }
+    }
+    json_response(json!({"upstream_head":head, "declarations":declarations}))
+}
+
+// A partial reader cannot check an agent's whole scope from the visible policy
+// files. Validate visible jobs against the full ACL, without returning hidden rules.
+fn ci_grants(
+    acl: &acl::Acl,
+    trigger: &str,
+    pushers: &[String],
+    files: &BTreeMap<String, String>,
+) -> Value {
+    use acl::workflow::{
+        can_identities_dispatch_job, job_log_scope_folders, parse_workflow, workflow_digest,
+        workflow_dir_or_root,
+    };
+    let mut identities = pushers.to_vec();
+    identities.push(trigger.to_owned());
+    let mut grants = json!({});
+    if identities.iter().any(|name| !acl.users.contains_key(name)) {
+        return grants;
+    }
+    for (path, text) in files {
+        let Some(dir) = workflow_dir_or_root(path) else {
+            continue;
+        };
+        let Ok(workflow) = parse_workflow(path, text, dir, acl) else {
+            continue;
+        };
+        for (name, job) in workflow.jobs {
+            if !can_identities_dispatch_job(acl, dir, &job, &identities) {
+                continue;
+            }
+            let Some(machine) = acl
+                .users
+                .get(&job.as_identity)
+                .and_then(|u| u.sub.as_deref())
+            else {
+                continue;
+            };
+            let scope = job_log_scope_folders(acl, dir, &job);
+            // A secret declaration itself must also be in the caller's facet.
+            if job
+                .secrets_from
+                .as_ref()
+                .is_some_and(|folder| !files.contains_key(&format!("{folder}/.permissions")))
+            {
+                continue;
+            }
+            grants[path][name] = json!({
+                "trigger":trigger, "agent":job.as_identity, "machine_id":machine,
+                "digest":workflow_digest(&job), "scope":scope, "pushers":pushers,
+            });
+        }
+    }
+    grants
 }
 
 fn valid_blob_path(path: &str) -> bool {
@@ -201,6 +309,15 @@ where
             .and_then(Value::as_str)
             .ok_or_else(|| bad_request("invalid_repo_path"))?;
         let identity = caller(value).map_err(bad_request)?;
+        let session = self.internal_session(repo_path, &identity).await?;
+        Ok((session, identity))
+    }
+
+    pub(crate) async fn internal_session(
+        &self,
+        repo_path: &str,
+        identity: &AuthenticatedIdentity,
+    ) -> Result<RepoSession, Response<Body>> {
         let repo = RepoPath::parse(repo_path).ok_or_else(|| bad_request("invalid_repo_path"))?;
         let target = RequestTarget {
             host: "internal",
@@ -209,7 +326,7 @@ where
         let resolution = self
             .gw
             .tenants
-            .resolve(&target, &identity)
+            .resolve(&target, identity)
             .await
             .map_err(|error| match error {
                 TenantError::Unknown => not_found(),
@@ -223,7 +340,7 @@ where
             resolution.upstream,
             self.gw.cfg.upstream_url.clone(),
         );
-        Ok((session, identity))
+        Ok(session)
     }
 
     async fn facet_branches_response(&self, value: Value) -> Response<Body> {
@@ -301,23 +418,58 @@ where
         }))
     }
 
-    async fn facet_tree_response(&self, value: Value) -> Response<Body> {
-        let (session, identity, branch) = match self.facet_session(&value).await {
+    async fn facet_tree_response(&self, value: Value, policy_only: bool) -> Response<Body> {
+        let (session, identity, branch) = match if policy_only {
+            self.facet_branches_session(&value)
+                .await
+                .map(|(session, identity)| {
+                    let branch = session.tenant.default_branch().to_string();
+                    (session, identity, branch)
+                })
+        } else {
+            self.facet_session(&value).await
+        } {
             Ok(v) => v,
             Err(response) => return response,
         };
-        let include_policy_texts = value
-            .get("include_policy_texts")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+        if policy_only
+            && self.gw.identity.name() == "oidc"
+            && identity
+                .issuer
+                .as_deref()
+                .is_none_or(|iss| iss.trim().is_empty())
+        {
+            return text(StatusCode::FORBIDDEN, "git-acl: issuer required");
+        }
+        if policy_only
+            && value
+                .get("branch")
+                .is_some_and(|b| b.as_str() != Some(&branch))
+        {
+            return bad_request("invalid_branch");
+        }
+        let empty_policy = |status: &str| {
+            json_response(json!({
+                "status":status, "default_branch":branch, "upstream_head":null, "entries":[], "policy_files":{}
+            }))
+        };
+        let include_policy_texts = policy_only
+            || value
+                .get("include_policy_texts")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
         let snapshot = match self.gw.policy.branches(&session).await {
             Ok(snapshot) => {
                 self.remember_branches(&session, snapshot.clone());
                 snapshot
             }
             Err(gitacl_core::RulesError::Unavailable(message))
-                if message.contains("default branch missing") =>
+                if message.contains("default branch missing")
+                    || message.contains("default branch is missing") =>
             {
+                if policy_only {
+                    return empty_policy("empty_repo");
+                }
                 return json_response(
                     json!({"status":"empty_repo","me":null,"caller_groups":[],"is_repo_admin":false,"facet_commit":null,"entries":[],"policy_files":{},"roles":{},"directory_summary":null}),
                 );
@@ -340,6 +492,9 @@ where
             Ok(policy) => policy,
             Err(response) => return response,
         }) else {
+            if policy_only {
+                return empty_policy("unlisted");
+            }
             return json_response(
                 json!({"status":"unlisted","me":null,"caller_groups":[],"is_repo_admin":false,"facet_commit":null,"entries":[],"policy_files":{},"roles":{},"directory_summary":null}),
             );
@@ -350,12 +505,18 @@ where
         // directory identity and must receive the same empty, non-disclosing facet as an unknown
         // caller.
         if !acl.users.contains_key(&me) {
+            if policy_only {
+                return empty_policy("unlisted");
+            }
             return json_response(
                 json!({"status":"unlisted","me":null,"caller_groups":[],"is_repo_admin":false,"facet_commit":null,"entries":[],"policy_files":{},"roles":{},"directory_summary":null}),
             );
         }
         let state = if branch == session.tenant.default_branch() {
             let Some(head) = snapshot.heads.get(&branch) else {
+                if policy_only {
+                    return empty_policy("empty_repo");
+                }
                 return json_response(
                     json!({"status":"empty_repo","me":null,"caller_groups":[],"is_repo_admin":false,"facet_commit":null,"entries":[],"policy_files":{},"roles":{},"directory_summary":null}),
                 );
@@ -395,6 +556,10 @@ where
                 return not_found();
             }
             let empty = matches!(state, BranchState::Empty);
+            if policy_only {
+                // A listed member with no grants must not even learn the upstream tip.
+                return empty_policy("unlisted");
+            }
             let caller_groups = if empty {
                 acl.groups
                     .iter()
@@ -440,9 +605,48 @@ where
                 )
             }
         };
+        if policy_only {
+            if let Some(query) = value.get("runner_query") {
+                return runner_declarations(query, &session.tenant.id, &policy.main_head, &acl);
+            }
+        }
+        // Never expand a partial facet to satisfy a complete-policy request.
+        let ci_pushers = match value.get("ci_pushers") {
+            Some(v) if policy_only => match serde_json::from_value::<Vec<String>>(v.clone()) {
+                Ok(names) if names.len() <= 512 => Some(names),
+                _ => return bad_request("invalid_ci_pushers"),
+            },
+            _ => None,
+        };
+        let complete = policy_only && value["require_complete_policy"] == true;
+        if complete {
+            let Ok(rights) = self
+                .gw
+                .policy
+                .rights_files_at(&session, &policy.main_head)
+                .await
+            else {
+                return text(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "git-acl: access rules unavailable",
+                );
+            };
+            let visible: std::collections::BTreeSet<_> = tree
+                .entries
+                .iter()
+                .filter(|entry| !entry.is_dir)
+                .map(|entry| entry.path.as_str())
+                .collect();
+            if rights.keys().any(|path| !visible.contains(path.as_str())) {
+                return empty_policy("unlisted");
+            }
+        }
         let mut policy_files = BTreeMap::new();
         for entry in tree.entries.iter().filter(|entry| {
-            branch == session.tenant.default_branch() && !entry.is_dir && policy_path(&entry.path)
+            branch == session.tenant.default_branch()
+                && !entry.is_dir
+                && (policy_path(&entry.path)
+                    || (ci_pushers.is_some() && acl::workflow::is_workflow_path(&entry.path)))
         }) {
             let Some(blob) = self
                 .gw
@@ -452,6 +656,12 @@ where
                 .ok()
                 .flatten()
             else {
+                if policy_only {
+                    return text(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "git-acl: missing rights file",
+                    );
+                }
                 continue;
             };
             if blob.bytes.len() > MAX_RIGHTS_FILE_BYTES {
@@ -473,6 +683,16 @@ where
                 );
             };
             policy_files.insert(entry.path.clone(), text_value);
+        }
+        if policy_only {
+            let mut response = json!({
+                "status":"ok","default_branch":branch,"upstream_head":policy.main_head,
+                "entries":tree_json(&tree),"policy_files":policy_files
+            });
+            if let Some(pushers) = ci_pushers {
+                response["ci_jobs"] = ci_grants(&acl, &me, &pushers, &policy_files);
+            }
+            return json_response(response);
         }
         let is_repo_admin = acl.is_admin(&me);
         let caller_groups = acl
@@ -735,7 +955,104 @@ where
             Ok(value) => value,
             Err(_) => return bad_request("invalid_json"),
         };
-        self.facet_tree_response(value).await
+        self.facet_tree_response(value, false).await
+    }
+
+    /// Immutable caller-scoped policy snapshot used by the web control plane. The upstream head
+    /// is returned alongside the projected tree so callers can bind review and writes to one CAS.
+    pub(crate) async fn internal_facet_policy(&self, request: Request<Body>) -> Response<Body> {
+        let body = match self
+            .verify_internal_request(request, "/internal/facet/policy", INTERNAL_FACET_TREE_MAX)
+            .await
+        {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        match serde_json::from_slice(&body) {
+            Ok(value) => self.facet_tree_response(value, true).await,
+            Err(_) => bad_request("invalid_json"),
+        }
+    }
+
+    pub(crate) async fn internal_facet_service_account(
+        &self,
+        request: Request<Body>,
+    ) -> Response<Body> {
+        let body = match self
+            .verify_internal_request(
+                request,
+                "/internal/facet/service-account",
+                INTERNAL_FACET_TREE_MAX,
+            )
+            .await
+        {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let value: Value = match serde_json::from_slice(&body) {
+            Ok(value) => value,
+            Err(_) => return bad_request("invalid_json"),
+        };
+        let Some(repo_path) = value.get("repo_path").and_then(Value::as_str) else {
+            return bad_request("invalid_repo_path");
+        };
+        let Some(machine_id) = value.get("machine_id").and_then(Value::as_str) else {
+            return bad_request("invalid_machine_id");
+        };
+        if value.get("branch").is_some_and(|branch| {
+            branch
+                .as_str()
+                .is_none_or(|branch| !gitacl_core::valid_branch(branch))
+        }) {
+            return bad_request("invalid_branch");
+        }
+        if !gitacl_core::is_external_subject(machine_id) || !machine_id.starts_with("mch_") {
+            return bad_request("invalid_machine_id");
+        }
+        let identity = AuthenticatedIdentity {
+            person: "member".to_string(),
+            external_subject: machine_id.to_string(),
+            issuer: None,
+            email: None,
+            machine: true,
+            secret_id: None,
+            ci_scope: None,
+        };
+        let unavailable = || {
+            text(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "git-acl: access rules unavailable",
+            )
+        };
+        let session = match self.internal_session(repo_path, &identity).await {
+            Ok(session) => session,
+            Err(response) => return response,
+        };
+        let branch = session.tenant.default_branch();
+        if value
+            .get("branch")
+            .is_some_and(|b| b.as_str() != Some(branch))
+        {
+            return bad_request("invalid_branch");
+        }
+        let snapshot = match self.gw.policy.branches(&session).await {
+            Ok(snapshot) => snapshot,
+            Err(gitacl_core::RulesError::UpstreamDenied(_)) => {
+                self.gw.tenants.upstream_denied(&session.tenant).await;
+                return bad_gateway();
+            }
+            Err(_) => return unavailable(),
+        };
+        let Some(head) = snapshot.default_head(branch) else {
+            return unavailable();
+        };
+        let Ok(acl) = self.gw.policy.rules_at(&session, head).await else {
+            return unavailable();
+        };
+        let declared = acl.users.values().any(|entry| {
+            entry.kind == acl::IdentityKind::Service && entry.sub.as_deref() == Some(machine_id)
+        });
+        json_response(json!({"declared":declared,"upstream_head":head}))
     }
 
     pub(crate) async fn internal_facet_branches(&self, request: Request<Body>) -> Response<Body> {

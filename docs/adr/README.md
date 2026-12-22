@@ -36,6 +36,7 @@ This index was audited against the repository at **December 13, 2026**. The cano
 | [ADR-025](ADR-025-filtered-pull-requests.md) | Native pull requests with whole-request visibility | Proposed | December 21, 2026 |
 | [ADR-026](ADR-026-ci-secrets-and-isolated-runners.md) | Write-only CI secrets in `.permissions` and isolated Fly Machines with optional GitHub BYO | Accepted | December 22, 2026 |
 | [ADR-027](ADR-027-formal-verification-architecture.md) | Formal verification architecture, trusted computing base and scope limitations | Proposed | December 21, 2026 |
+| [ADR-028](ADR-028-rust-github-app-control-plane.md) | Rust GitHub App control plane and zero-GitHub-data-plane web boundary | Proposed | December 21, 2026 |
 | [ADR-029](ADR-029-intra-facet-symlinks.md) | Opt-in strictly intra-facet symbolic links | Proposed; current gateway remains fail-closed | December 21, 2026 |
 
 ADR-022 is reserved by [the external repository proposal](https://github.com/gitfacet/gitfacet/pull/274).

@@ -102,6 +102,20 @@ const REFUSAL_READ_GAP: Duration = Duration::from_secs(1);
 /// Commits at most between H and a newer upstream tip to relate it to the written commit (#83);
 /// beyond it, the outcome is unknown.
 const ANCESTRY_MAX_COMMITS: usize = 100;
+/// Both Smart HTTP and signed web commits report the actual published diff.
+pub(crate) fn ci_push_notification(
+    s: &RepoSession,
+    identity: &AuthenticatedIdentity,
+    target_branch: &str,
+    tip: &str,
+    changed_paths: Vec<String>,
+    unmerged_commits: Vec<String>,
+    unmerged_commits_truncated: bool,
+) -> Vec<u8> {
+    let is_main = target_branch == s.tenant.default_branch();
+    serde_json::to_vec(&json!({"trigger_event": if is_main { "push:main" } else { "push:branch" }, "repo_id": s.tenant.repo, "ref": target_branch, "head_sha": tip, "trigger_identity": identity.person, "changed_paths": changed_paths, "unmerged_commits": unmerged_commits, "unmerged_commits_truncated": unmerged_commits_truncated, "permissions_changed": is_main && changed_paths.iter().any(|path| path == ".permissions" || path.ends_with("/.permissions"))})).unwrap_or_default()
+}
+
 /// Bytes at most written by the ancestry fetch (#83): file size limit set on the git process
 /// and its children (`RLIMIT_FSIZE`), objects kept in a single pack (`fetch.unpackLimit=1`),
 /// so the limit bounds the whole download. Beyond it, git is stopped and the outcome is unknown.
@@ -133,7 +147,7 @@ where
         }
     }
 
-    async fn release_write_guard_and_notify_ci(
+    pub(crate) async fn release_write_guard_and_notify_ci(
         &self,
         write_guard: tokio::sync::OwnedMutexGuard<()>,
         tenant: &TenantContext,
@@ -1257,7 +1271,15 @@ where
                     .iter()
                     .flat_map(|c| c.changes.iter().map(|change| change.path.clone()))
                     .collect();
-                let notify = serde_json::to_vec(&json!({"trigger_event": if is_main { "push:main" } else { "push:branch" }, "repo_id": s.tenant.repo, "ref": target_branch, "head_sha": tip, "trigger_identity": identity.person, "changed_paths": changed_paths, "unmerged_commits": unmerged_commits, "unmerged_commits_truncated": unmerged_commits_truncated, "permissions_changed": is_main && changed_paths.iter().any(|path| path == ".permissions" || path.ends_with("/.permissions"))})).unwrap_or_default();
+                let notify = ci_push_notification(
+                    s,
+                    identity,
+                    target_branch,
+                    &tip,
+                    changed_paths,
+                    unmerged_commits,
+                    unmerged_commits_truncated,
+                );
                 let refreshed = match app.gw.policy.branches_locked(s).await {
                     Ok(snapshot) => {
                         app.remember_branches(s, snapshot.clone());
@@ -1700,7 +1722,7 @@ async fn relate_read_back_tip_mode<P: PolicyStore + 'static>(
 }
 
 /// Session upstream access as a secret value (never passed in git CLI arguments).
-fn upstream_secret(s: &RepoSession) -> Option<Secret> {
+pub(crate) fn upstream_secret(s: &RepoSession) -> Option<Secret> {
     s.upstream.authorization.clone().map(Secret::new)
 }
 
@@ -2567,7 +2589,7 @@ fn lease_refusal(stdout: &str, branch: &str) -> bool {
     })
 }
 
-fn force_with_lease(branch: &str, head: &str) -> String {
+pub(crate) fn force_with_lease(branch: &str, head: &str) -> String {
     format!("--force-with-lease=refs/heads/{branch}:{head}")
 }
 
@@ -2829,7 +2851,7 @@ pub(crate) fn git_url(url: &str) -> String {
 static WORK_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Temporary bare repository for a push, removed on drop.
-struct Work {
+pub(crate) struct Work {
     dir: PathBuf,
     upstream_auth: Option<Secret>,
     reader_guard: Option<Arc<dyn Send + Sync>>,
@@ -2842,7 +2864,7 @@ impl Drop for Work {
 }
 
 impl Work {
-    async fn new(state_dir: &Path, upstream_auth: Option<Secret>) -> Result<Self> {
+    pub(crate) async fn new(state_dir: &Path, upstream_auth: Option<Secret>) -> Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
         let root = state_dir.join("pushes");
         private_dir(&root)?;
@@ -2879,8 +2901,20 @@ impl Work {
         gitcmd::git_command(&self.dir, self.upstream_auth.as_ref())
     }
 
-    async fn run(&self, args: &[&str]) -> Result<String> {
+    pub(crate) async fn run(&self, args: &[&str]) -> Result<String> {
         let out = gitcmd::run(self.git().args(args), Input::None).await?;
+        String::from_utf8(out).context("non-UTF-8 git output")
+    }
+
+    pub(crate) async fn commit_as(&self, args: &[&str], name: &str, email: &str) -> Result<String> {
+        let mut command = self.git();
+        command
+            .env("GIT_AUTHOR_NAME", name)
+            .env("GIT_AUTHOR_EMAIL", email)
+            .env("GIT_COMMITTER_NAME", name)
+            .env("GIT_COMMITTER_EMAIL", email)
+            .args(args);
+        let out = gitcmd::run(&mut command, Input::None).await?;
         String::from_utf8(out).context("non-UTF-8 git output")
     }
 
@@ -2895,7 +2929,7 @@ impl Work {
     }
 
     /// Like [`Self::run`], returning exit status and full stderr.
-    async fn output_with_auth(
+    pub(crate) async fn output_with_auth(
         &self,
         args: &[&str],
         auth: Option<Secret>,
@@ -2944,7 +2978,7 @@ impl Work {
         Ok(())
     }
 
-    async fn run_bytes(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+    pub(crate) async fn run_bytes(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
         gitcmd::run(self.git().args(args), Input::Bytes(input)).await
     }
 
@@ -2985,7 +3019,7 @@ impl Work {
     }
 
     /// `git` using the temporary replay index.
-    async fn run_index(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+    pub(crate) async fn run_index(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
         let mut cmd = self.git();
         cmd.env("GIT_INDEX_FILE", self.dir.join("index-replay"))
             .args(args);
@@ -3299,7 +3333,7 @@ impl Work {
     }
 
     /// Changes in `commit` relative to `parent` (or the empty tree).
-    async fn changes(&self, parent: Option<&str>, commit: &str) -> Result<Vec<Change>> {
+    pub(crate) async fn changes(&self, parent: Option<&str>, commit: &str) -> Result<Vec<Change>> {
         let mut args = vec![
             "diff-tree",
             "-r",
