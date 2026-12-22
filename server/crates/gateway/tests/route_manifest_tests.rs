@@ -203,6 +203,34 @@ const GATEWAY_ROUTE_MANIFEST: &[RouteSpec] = &[
         acl_gate: "blobs",
     },
     RouteSpec {
+        path: "/internal/facet/policy",
+        surface: "internal",
+        auth_gate: "hmac",
+        tenant_gate: "resolve",
+        acl_gate: "policy",
+    },
+    RouteSpec {
+        path: "/internal/facet/service-account",
+        surface: "internal",
+        auth_gate: "hmac",
+        tenant_gate: "resolve",
+        acl_gate: "service-account",
+    },
+    RouteSpec {
+        path: "/internal/repo/commit",
+        surface: "internal",
+        auth_gate: "hmac",
+        tenant_gate: "resolve",
+        acl_gate: "push",
+    },
+    RouteSpec {
+        path: "/internal/repo/bootstrap",
+        surface: "internal",
+        auth_gate: "hmac",
+        tenant_gate: "resolve",
+        acl_gate: "bootstrap",
+    },
+    RouteSpec {
         path: "/info/refs",
         surface: "git",
         auth_gate: "basic",
@@ -408,16 +436,12 @@ async fn live_router_enforces_manifest_authentication_and_no_store() {
         );
     }
 
-    let internal_routes = [
-        "/internal/cache-purge",
-        "/internal/facet/pulls",
-        "/internal/facet/tree",
-        "/internal/facet/branches",
-        "/internal/facet/tags",
-        "/internal/facet/blob",
-        "/internal/facet/blobs",
-    ];
-    for path in internal_routes {
+    for route in GATEWAY_ROUTE_MANIFEST
+        .iter()
+        .filter(|route| route.surface == "internal")
+    {
+        assert_eq!(route.auth_gate, "hmac");
+        let path = route.path;
         let public_response = client
             .post(format!("http://{public}{path}"))
             .header("content-type", "application/json")
