@@ -76,13 +76,27 @@ The machine needs `git`, and Docker or Podman for the container executors.
 
 ```bash
 read -rs GFCT_RUNNER_TOKEN && export GFCT_RUNNER_TOKEN
-gfct-runner register --url https://gitfacet.com --name my-laptop --labels test
+gfct-runner register --url https://gitfacet.com --name my-laptop
 unset GFCT_RUNNER_TOKEN
 gfct-runner run --once
 ```
 
+This runner takes any job sent to its pool. See [labels](#labels) to restrict it.
+
 On macOS, Docker often cannot mount the default temporary directory. Add a directory under your home
 with `--work-dir`.
+
+### Labels
+
+The labels in a job's `runs_on` choose a pool, and an administrator sets the labels of each pool in
+GitFacet. Inside the pool, `--labels` can only restrict what a runner takes:
+
+- **Without `--labels`**, the runner takes any job sent to its pool. This is the usual choice.
+- **With `--labels`**, the runner takes a job only if it has **all** the labels in `runs_on`. For
+  example, a runner with `--labels linux,gpu` takes `runs_on: gpu` and `runs_on: [linux, gpu]`, but not
+  `runs_on: [linux, arm64]`.
+
+A label that the pool does not have attracts no job. To change a runner's labels, register it again.
 
 ### One encryption key per pool
 
@@ -168,7 +182,8 @@ waiting jobs, so an autoscaler needs a schedule or a metric of your own.
 | Option | Meaning |
 |---|---|
 | `--url` | GitFacet origin. Must be HTTPS, except for `localhost` and loopback addresses |
-| `--name`, `--labels a,b` | How the runner appears in its pool |
+| `--name` | How the runner appears in its pool |
+| `--labels a,b` | Take only the jobs whose `runs_on` labels are all in this list. Default: any job sent to the pool. See [labels](#labels) |
 | `--token` | Registration token. Prefer `GFCT_RUNNER_TOKEN` |
 | `--ephemeral` | Single-use runner |
 | `--encryption-key-file` | Private key [shared by the pool](#one-encryption-key-per-pool). Default: a new key for this runner |
@@ -281,7 +296,7 @@ Everything a third-party runner needs. "Must" marks a requirement for compatibil
 | `ephemeral` | boolean | `true`: the runner can claim one job |
 | `signing_public_key_b64` | string | Raw 32-byte Ed25519 public key |
 | `encryption_public_key_b64` | string, optional | Raw 32-byte X25519 public key. The runner receives jobs with secrets only if it equals the pool's key |
-| `labels` | string[], optional | |
+| `labels` | string[], optional | Missing or empty: the runner takes any job of its pool. Otherwise it takes only jobs whose `runs_on` labels are all listed here |
 
 Response `200`:
 

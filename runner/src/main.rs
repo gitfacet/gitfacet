@@ -42,6 +42,7 @@ struct Register {
     /// Single-use runner: it takes one job, then its identity is gone.
     #[arg(long)]
     ephemeral: bool,
+    /// Take only the jobs whose `runs_on` labels are all in this list [default: any job of the pool].
     #[arg(long, value_delimiter = ',')]
     labels: Vec<String>,
     /// Private key shared by the pool, made by `keygen-encryption`. Needed by every runner that must
