@@ -43,11 +43,32 @@ pub(crate) struct Item {
 
 /// Reject rather than escape: a botched escape could widen the view.
 /// Public: push validation applies the same allowlist (SEC-14).
+fn safe_path_bytes(bytes: &[u8]) -> bool {
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+    {
+        return false;
+    }
+    let mut start = 0;
+    for i in 0..=bytes.len() {
+        if i == bytes.len() || bytes[i] == b'/' {
+            let segment = &bytes[start..i];
+            if segment.is_empty() || segment == b"." || segment == b".." {
+                return false;
+            }
+            start = i.saturating_add(1);
+        }
+    }
+    true
+}
+
 pub fn check(path: &str) -> Result<(), CompileError> {
-    let ok = path
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'));
-    if ok && !path.split('/').any(|s| s == "." || s == "..") {
+    let directory_path = path.strip_suffix('/').filter(|path| !path.is_empty());
+    if path.is_empty()
+        || safe_path_bytes(path.as_bytes())
+        || directory_path.is_some_and(|path| safe_path_bytes(path.as_bytes()))
+    {
         Ok(())
     } else {
         Err(CompileError::UnsafePath(path.to_string()))
@@ -237,5 +258,32 @@ pub(crate) fn render(items: &[Item]) -> Option<String> {
         0 => None,
         1 => parts.into_iter().next(),
         _ => Some(format!(":[{}]", parts.join(","))),
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    #[kani::solver(kissat)]
+    fn kani_compile_check_rejects_unsafe_chars_and_dot_segments() {
+        let bytes = kani::any::<[u8; 6]>();
+        let len = kani::any::<usize>() % 7;
+        let path = &bytes[..len];
+        let ok = safe_path_bytes(path);
+        kani::cover!(ok);
+        kani::cover!(!ok);
+        if ok {
+            assert!(!path.is_empty());
+            assert_ne!(path[0], b'/');
+            assert_ne!(*path.last().unwrap(), b'/');
+            assert!(!path.windows(2).any(|w| w == b"//"));
+            assert!(!path.split(|b| *b == b'/').any(|s| s == b"." || s == b".."));
+            assert!(path
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/')));
+        }
     }
 }

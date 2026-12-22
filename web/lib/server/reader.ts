@@ -4,6 +4,7 @@ import { cache } from "react";
 import { fetchFacetBlob, fetchFacetBranches, fetchFacetTree, type FacetBranch, type FacetSource as GatewayFacetSource } from "@/lib/gateway-facet";
 import { resolveReaderCore, type ReaderCoreContext } from "@/lib/reader";
 import { buildFacetRepoFromTree } from "@/lib/facet-model";
+import { resolveTeamDirectory, type TeamDirectory } from "@/lib/team-directory";
 import { readableRepos } from "@/lib/member-home";
 import type { RepoRecord } from "@/lib/store";
 import { isValidRepo } from "@/lib/repo-token";
@@ -159,6 +160,29 @@ export async function readFile(
   return text.length > MAX_TEXT
     ? { text: text.slice(0, MAX_TEXT), truncated: true }
     : { text, truncated: false };
+}
+
+/** Read the team directory only through the signed-in caller's facet. */
+export async function readTeamDirectory(
+  repo: RepoRecord,
+  workspaceSlug: string,
+): Promise<TeamDirectory> {
+  const caller = await currentIdentity();
+  if (!caller) return { kind: "hidden" };
+  const ctx = await readerContextCore(
+    caller,
+    workspaceSlug,
+    repoPublicId(workspaceSlug, repo),
+    { workspace: { slug: workspaceSlug, name: workspaceSlug }, record: repo },
+  );
+  return resolveTeamDirectory(
+    ctx,
+    async (_, path) => {
+      if (ctx.kind !== "ok") throw new Error("Team directory requires a readable facet");
+      return fetchFacetBlob({ ...ctx.source, path });
+    },
+    (key) => store.ownsServiceAccount(key),
+  );
 }
 
 async function loadFacetRepo(source: FacetSource): Promise<Awaited<ReturnType<typeof buildFacetRepoFromTree>>> {

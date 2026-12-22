@@ -32,17 +32,28 @@ pub enum ReplayCheckError {
 
 /// Validate a repository-relative path without normalizing it.  Normalization would let a
 /// caller ask about a different name than the one the server authorizes.
+fn valid_path_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 4096 || bytes[0] == b'/' || bytes[bytes.len() - 1] == b'/'
+    {
+        return false;
+    }
+    let mut start = 0;
+    for i in 0..=bytes.len() {
+        if i == bytes.len() || bytes[i] == b'/' {
+            let segment = &bytes[start..i];
+            if segment.is_empty() || segment == b"." || segment == b".." {
+                return false;
+            }
+            start = i.saturating_add(1);
+        }
+    }
+    bytes
+        .iter()
+        .all(|byte| *byte >= 0x20 && *byte != 0x7f && *byte != b'\\')
+}
+
 pub fn valid_path(path: &str) -> bool {
-    !path.is_empty()
-        && path.len() <= 4096
-        && !path.starts_with('/')
-        && !path.ends_with('/')
-        && !path.contains("//")
-        && !path.contains('\\')
-        && !path
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
-        && path.bytes().all(|byte| byte >= 0x20 && byte != 0x7f)
+    valid_path_bytes(path.as_bytes())
 }
 
 /// Validate paths and the request's bounded cardinality.
@@ -105,5 +116,30 @@ mod tests {
             validate_paths(&too_many),
             Err(ReplayCheckError::TooManyPaths)
         );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_replay_check_path_validation_rejects_escape() {
+        let bytes = kani::any::<[u8; 6]>();
+        let len = kani::any::<usize>() % 7;
+        let path = &bytes[..len];
+        let valid = valid_path_bytes(path);
+        kani::cover!(valid);
+        kani::cover!(!valid);
+        if valid {
+            assert!(!path.is_empty());
+            assert_ne!(path[0], b'/');
+            assert_ne!(*path.last().unwrap(), b'/');
+            assert!(!path.windows(2).any(|w| w == b"//"));
+            assert!(!path.contains(&b'\\'));
+            assert!(!path.contains(&0));
+            assert!(!path.split(|b| *b == b'/').any(|s| s == b"." || s == b".."));
+        }
     }
 }

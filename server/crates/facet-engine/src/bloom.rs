@@ -78,8 +78,25 @@ impl Layer {
 
     fn excludes(&self, commit: Oid, paths: &Paths) -> Option<bool> {
         let i = self.oids.binary_search(&commit.0).ok()?;
+        if self.hashes == 0 || i >= self.ends.len() {
+            return None;
+        }
+        // A chain with an out-of-order or out-of-bounds cumulative end is malformed even when
+        // the queried OID happens to use an earlier valid entry.
+        if self.ends.windows(2).any(|pair| pair[0] > pair[1])
+            || self.ends.iter().any(|end| *end > self.bits.len())
+        {
+            return None;
+        }
         let start = if i == 0 { 0 } else { self.ends[i - 1] };
-        let filter = self.bits.get(start..self.ends[i])?;
+        let end = self.ends[i];
+        if start > end || end > self.bits.len() {
+            return None;
+        }
+        let filter = self
+            .bits
+            .get(start..end)
+            .filter(|filter| !filter.is_empty())?;
         if matches!(filter, [] | [0] | [255]) {
             return Some(false);
         }
@@ -255,5 +272,35 @@ mod tests {
         std::fs::remove_file(&graph).unwrap();
         std::fs::write(graph, bytes).unwrap();
         assert!(!Filters::load(&repo).excludes(edit, &hidden));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(24)]
+    fn kani_bloom_indices_in_bounds_and_conservative_on_malformed() {
+        let bit_len = 1 + kani::any::<usize>() % 8;
+        let hashes = kani::any::<u8>() % 5;
+        let h1 = kani::any::<u64>();
+        let h2 = kani::any::<u64>();
+        let end_a = kani::any::<usize>();
+        let end_b = kani::any::<usize>();
+        let paths = Paths(vec![(h1 as u32, h2 as u32)]);
+        let layer = Layer {
+            oids: vec![[0; 20]],
+            ends: vec![end_a, end_b],
+            bits: vec![0; bit_len],
+            hashes: hashes as u32,
+        };
+        let result = layer.excludes(Oid::ZERO, &paths);
+        let malformed = hashes == 0 || end_a > end_b || end_b > bit_len;
+        kani::cover!(malformed);
+        kani::cover!(!malformed);
+        if malformed {
+            assert!(result.is_none());
+        }
     }
 }

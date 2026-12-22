@@ -1,0 +1,252 @@
+{"schema_version": 1,
+ "scenarios":
+ [{"user": "bob",
+   "id": "authorized_modify",
+   "expected_accepted": true,
+   "commits":
+   [{"ops":
+     [{"path": "docs/guide.md", "kind": "modify", "content": "updated"}]}],
+   "branch": "default",
+   "base_files":
+   {"secret/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  alice: admin\n",
+    "readonly/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  bob: read\n",
+    "docs/.permissions":
+    "version: 2\ninherit: true\ngrants:\n  bob: write\n  carol: admin\n",
+    ".permissions":
+    "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: write\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    sub: user_bob\n    email: bob@example.test\n  carol:\n    type: user\n    iss: https://idp.example.test\n    sub: user_carol\n    email: carol@example.test\n"}},
+  {"user": "bob",
+   "id": "authorized_create_parent_write",
+   "expected_accepted": true,
+   "commits":
+   [{"ops": [{"path": "docs/new.md", "kind": "create", "content": "new"}]}],
+   "branch": "default",
+   "base_files":
+   {"secret/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  alice: admin\n",
+    "readonly/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  bob: read\n",
+    "docs/.permissions":
+    "version: 2\ninherit: true\ngrants:\n  bob: write\n  carol: admin\n",
+    ".permissions":
+    "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: write\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    sub: user_bob\n    email: bob@example.test\n  carol:\n    type: user\n    iss: https://idp.example.test\n    sub: user_carol\n    email: carol@example.test\n"}},
+  {"user": "bob",
+   "id": "unauthorized_create_parent_read_only",
+   "expected_accepted": false,
+   "commits":
+   [{"ops": [{"path": "readonly/new.md", "kind": "create", "content": "new"}]}],
+   "branch": "default",
+   "base_files":
+   {"secret/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  alice: admin\n",
+    "readonly/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  bob: read\nfiles:\n  new.md:\n    inherit: true\n    grants:\n      bob: write\n",
+    "docs/.permissions":
+    "version: 2\ninherit: true\ngrants:\n  bob: write\n  carol: admin\n",
+    ".permissions":
+    "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: write\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    sub: user_bob\n    email: bob@example.test\n  carol:\n    type: user\n    iss: https://idp.example.test\n    sub: user_carol\n    email: carol@example.test\n"}},
+  {"user": "bob",
+   "id": "unauthorized_hidden_modify",
+   "expected_accepted": false,
+   "commits":
+   [{"ops":
+     [{"path": "secret/hidden.md", "kind": "modify", "content": "leak"}]}],
+   "branch": "default",
+   "base_files":
+   {"secret/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  alice: admin\n",
+    "readonly/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  bob: read\n",
+    "docs/.permissions":
+    "version: 2\ninherit: true\ngrants:\n  bob: write\n  carol: admin\n",
+    ".permissions":
+    "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: write\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    sub: user_bob\n    email: bob@example.test\n  carol:\n    type: user\n    iss: https://idp.example.test\n    sub: user_carol\n    email: carol@example.test\n"}},
+  {"user": "carol",
+   "id": "folder_admin_nested_permissions",
+   "expected_accepted": true,
+   "commits":
+   [{"ops":
+     [{"path": "docs/.permissions",
+       "kind": "modify",
+       "content": "version: 2\ninherit: true\ngrants:\n  bob: write\n"}]}],
+   "branch": "default",
+   "base_files":
+   {"secret/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  alice: admin\n",
+    "readonly/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  bob: read\n",
+    "docs/.permissions":
+    "version: 2\ninherit: true\ngrants:\n  bob: write\n  carol: admin\n",
+    ".permissions":
+    "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: write\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    sub: user_bob\n    email: bob@example.test\n  carol:\n    type: user\n    iss: https://idp.example.test\n    sub: user_carol\n    email: carol@example.test\n"}},
+  {"user": "bob",
+   "id": "non_admin_permissions_edit",
+   "expected_accepted": false,
+   "commits":
+   [{"ops":
+     [{"path": "docs/.permissions",
+       "kind": "modify",
+       "content": "version: 2\ninherit: true\ngrants:\n  bob: admin\n"}]}],
+   "branch": "default",
+   "base_files":
+   {"secret/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  alice: admin\n",
+    "readonly/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  bob: read\n",
+    "docs/.permissions":
+    "version: 2\ninherit: true\ngrants:\n  bob: write\n  carol: admin\n",
+    ".permissions":
+    "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: write\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    sub: user_bob\n    email: bob@example.test\n  carol:\n    type: user\n    iss: https://idp.example.test\n    sub: user_carol\n    email: carol@example.test\n"}},
+  {"user": "alice",
+   "id": "repo_admin_org_group_edit",
+   "expected_accepted": true,
+   "commits":
+   [{"ops":
+     [{"path": ".org/groups/eng.yaml",
+       "kind": "modify",
+       "content": "version: 1\nmembers:\n  - bob\n"}]}],
+   "branch": "default",
+   "base_files":
+   {"secret/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  alice: admin\n",
+    "readonly/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  bob: read\n",
+    "docs/.permissions":
+    "version: 2\ninherit: true\ngrants:\n  bob: write\n  carol: admin\n",
+    ".permissions":
+    "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: write\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    sub: user_bob\n    email: bob@example.test\n  carol:\n    type: user\n    iss: https://idp.example.test\n    sub: user_carol\n    email: carol@example.test\n",
+    ".org/groups/eng.yaml": "version: 1\nmembers:\n  - alice\n"}},
+  {"user": "carol",
+   "id": "folder_only_admin_org_edit",
+   "expected_accepted": false,
+   "commits":
+   [{"ops":
+     [{"path": ".org/groups/eng.yaml",
+       "kind": "modify",
+       "content": "version: 1\nmembers:\n  - bob\n"}]}],
+   "branch": "default",
+   "base_files":
+   {"secret/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  alice: admin\n",
+    "readonly/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  bob: read\n",
+    "docs/.permissions":
+    "version: 2\ninherit: true\ngrants:\n  bob: write\n  carol: admin\n",
+    ".permissions":
+    "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: write\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    sub: user_bob\n    email: bob@example.test\n  carol:\n    type: user\n    iss: https://idp.example.test\n    sub: user_carol\n    email: carol@example.test\n",
+    ".org/groups/eng.yaml": "version: 1\nmembers:\n  - alice\n"}},
+  {"user": "bob",
+   "id": "multi_commit_self_elevation",
+   "expected_accepted": false,
+   "commits":
+   [{"ops":
+     [{"path": "docs/.permissions",
+       "kind": "modify",
+       "content": "version: 2\ninherit: true\ngrants:\n  bob: write\n"}]},
+    {"ops":
+     [{"path": "docs/guide.md", "kind": "modify", "content": "second"}]}],
+   "branch": "default",
+   "base_files":
+   {"secret/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  alice: admin\n",
+    "readonly/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  bob: read\n",
+    "docs/.permissions": "version: 2\ninherit: true\ngrants:\n  carol: admin\n",
+    ".permissions": "version: 2\ninherit: true\ngrants:\n  alice: admin\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    sub: user_bob\n    email: bob@example.test\n  carol:\n    type: user\n    iss: https://idp.example.test\n    sub: user_carol\n    email: carol@example.test\n"}},
+  {"user": "bob",
+   "id": "side_authorized_ordinary_write",
+   "expected_accepted": true,
+   "commits":
+   [{"ops":
+     [{"path": "docs/guide.md", "kind": "modify", "content": "side update"}]}],
+   "branch": "side",
+   "base_files":
+   {"secret/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  alice: admin\n",
+    "readonly/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  bob: read\n",
+    "docs/.permissions":
+    "version: 2\ninherit: true\ngrants:\n  bob: write\n  carol: admin\n",
+    ".permissions":
+    "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: write\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    sub: user_bob\n    email: bob@example.test\n  carol:\n    type: user\n    iss: https://idp.example.test\n    sub: user_carol\n    email: carol@example.test\n"}},
+  {"user": "alice",
+   "id": "side_admin_permissions_refused",
+   "expected_accepted": false,
+   "commits":
+   [{"ops":
+     [{"path": "docs/.permissions",
+       "kind": "modify",
+       "content": "version: 2\ninherit: true\ngrants:\n  alice: admin\n"}]}],
+   "branch": "side",
+   "base_files":
+   {"secret/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  alice: admin\n",
+    "readonly/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  bob: read\n",
+    "docs/.permissions":
+    "version: 2\ninherit: true\ngrants:\n  bob: write\n  carol: admin\n",
+    ".permissions":
+    "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: write\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    sub: user_bob\n    email: bob@example.test\n  carol:\n    type: user\n    iss: https://idp.example.test\n    sub: user_carol\n    email: carol@example.test\n"}},
+  {"user": "alice",
+   "id": "side_repo_admin_org_refused",
+   "expected_accepted": false,
+   "commits":
+   [{"ops":
+     [{"path": ".org/identities.yaml",
+       "kind": "modify",
+       "content": "version: 3\nidentities: {}\n"}]}],
+   "branch": "side",
+   "base_files":
+   {"secret/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  alice: admin\n",
+    "readonly/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  bob: read\n",
+    "docs/.permissions":
+    "version: 2\ninherit: true\ngrants:\n  bob: write\n  carol: admin\n",
+    ".permissions":
+    "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: write\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    sub: user_bob\n    email: bob@example.test\n  carol:\n    type: user\n    iss: https://idp.example.test\n    sub: user_carol\n    email: carol@example.test\n"}},
+  {"user": "alice",
+   "id": "root_permissions_remove_human_admins",
+   "expected_accepted": false,
+   "commits":
+   [{"ops":
+     [{"path": ".permissions",
+       "kind": "modify",
+       "content": "version: 2\ninherit: true\ngrants: {}\n"}]}],
+   "branch": "default",
+   "base_files":
+   {"secret/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  alice: admin\n",
+    "readonly/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  bob: read\n",
+    "docs/.permissions":
+    "version: 2\ninherit: true\ngrants:\n  bob: write\n  carol: admin\n",
+    ".permissions":
+    "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: write\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    sub: user_bob\n    email: bob@example.test\n  carol:\n    type: user\n    iss: https://idp.example.test\n    sub: user_carol\n    email: carol@example.test\n"}}]}

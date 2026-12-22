@@ -226,7 +226,11 @@ impl TenantContext {
 
     /// Key for all core caches: `<id>\0<repo>`.
     pub fn cache_key(&self) -> RepoKey {
-        RepoKey(Arc::from(format!("{}\u{0}{}", self.id, self.repo)))
+        let mut key = String::with_capacity(self.id.len() + 1 + self.repo.len());
+        key.push_str(&self.id);
+        key.push('\0');
+        key.push_str(&self.repo);
+        RepoKey(Arc::from(key))
     }
 }
 
@@ -517,6 +521,62 @@ mod tests {
         ] {
             let name = person_id_from_email_local(raw);
             assert!(is_person_id(&name), "{raw:?} → {name}");
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::solver(cadical)]
+    fn kani_cache_key_injective_across_tenants_and_repos() {
+        let id_a_bytes = kani::any::<[u8; 4]>();
+        let id_b_bytes = kani::any::<[u8; 4]>();
+        let repo_a_bytes = kani::any::<[u8; 4]>();
+        let repo_b_bytes = kani::any::<[u8; 4]>();
+        let id_a_len = 1 + kani::any::<usize>() % 4;
+        let id_b_len = 1 + kani::any::<usize>() % 4;
+        let repo_a_len = 1 + kani::any::<usize>() % 4;
+        let repo_b_len = 1 + kani::any::<usize>() % 4;
+        let make_id = |bytes: [u8; 4], len: usize| {
+            let mut buf = [b'a'; 4];
+            for index in 0..4 {
+                buf[index] = if bytes[index] % 2 == 0 { b'a' } else { b'-' };
+            }
+            buf[0] = b'a';
+            std::str::from_utf8(&buf[..len]).unwrap().to_owned()
+        };
+        let make_repo = |bytes: [u8; 4], len: usize| {
+            let mut buf = [b'a'; 4];
+            for index in 0..4 {
+                buf[index] = match bytes[index] % 2 {
+                    0 => b'a',
+                    _ => b'/',
+                };
+            }
+            std::str::from_utf8(&buf[..len]).unwrap().to_owned()
+        };
+        let a = TenantContext {
+            id: make_id(id_a_bytes, id_a_len),
+            repo: make_repo(repo_a_bytes, repo_a_len),
+            branch: "m".into(),
+        };
+        let b = TenantContext {
+            id: make_id(id_b_bytes, id_b_len),
+            repo: make_repo(repo_b_bytes, repo_b_len),
+            branch: "m".into(),
+        };
+        let ka = a.cache_key();
+        let kb = b.cache_key();
+        kani::cover!(a.id == b.id && a.repo == b.repo);
+        kani::cover!(ka != kb);
+        if a.id != b.id || a.repo != b.repo {
+            assert_ne!(ka, kb);
+        } else {
+            assert_eq!(ka, kb);
         }
     }
 }

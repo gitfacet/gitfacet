@@ -1,0 +1,14 @@
+name = "gitfacet"
+version = "0.1.0"
+defaultTargets = ["GitFacet", "export-vectors", "eval-oracle"]
+
+[[lean_lib]]
+name = "GitFacet"
+
+[[lean_exe]]
+name = "export-vectors"
+root = "ExportVectors"
+
+[[lean_exe]]
+name = "eval-oracle"
+root = "EvalOracle"

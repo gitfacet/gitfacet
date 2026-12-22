@@ -905,6 +905,62 @@ async fn concurrent_calls_share_one_request() {
 }
 
 #[tokio::test]
+async fn purge_generation_is_isolated_per_tenant_and_repository() {
+    let (fake, url) = start(200, grant_body(MANAGED_PATH, &in_hours(1))).await;
+    fake.inner.lock().unwrap().delay = Duration::from_millis(200);
+    let r = Arc::new(ControlPlaneResolver::new(cfg(&url)).unwrap());
+
+    let in_flight = {
+        let r = r.clone();
+        tokio::spawn(async move { resolve(&r, MANAGED_PATH, "user_1").await })
+    };
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    let other_workspace = "other-tenant".to_string();
+    {
+        let mut c = r.caches.lock().unwrap();
+        c.memberships.insert(
+            ("user_b".into(), MANAGED_PATH.into()),
+            Membership {
+                grant: Some((other_workspace.clone(), MANAGED_PATH.into(), "main".into())),
+                until: Instant::now() + Duration::from_secs(60),
+                at: Instant::now(),
+            },
+        );
+        c.tokens.insert(
+            (other_workspace.clone(), MANAGED_PATH.into()),
+            TokenEntry {
+                token: UpstreamToken {
+                    authorization: Some("Basic tenant-b".into()),
+                },
+                until: Instant::now() + Duration::from_secs(60),
+                at: Instant::now(),
+            },
+        );
+        c.last_upstream.insert(
+            MANAGED_PATH.into(),
+            LastUpstream {
+                workspace_id: other_workspace.clone(),
+                upstream_repo: MANAGED_PATH.into(),
+            },
+        );
+    }
+
+    r.purge_repo(WS, MANAGED_PATH).await.unwrap();
+    let stale = in_flight.await.unwrap();
+    assert!(matches!(stale, Err(TenantError::Unavailable(_))));
+    assert!(r
+        .cached("user_b", &parse_target(MANAGED_PATH).unwrap())
+        .is_some());
+    assert!(r
+        .caches
+        .lock()
+        .unwrap()
+        .tokens
+        .contains_key(&(other_workspace, MANAGED_PATH.into())));
+}
+
+#[tokio::test]
 async fn token_never_cached_more_than_45_minutes() {
     // Far expiry: capped at 45 min.
     let (_f, url) = start(200, grant_body("acme/brain", &in_hours(10))).await;
@@ -1034,16 +1090,17 @@ async fn purge_tenant_evicts_slug_keyed_managed_and_byo_caches() {
                 upstream_repo: "other-org/other-repo".into(),
             },
         );
-        c.refresh.insert(STORAGE_REPO.into());
-        c.refresh.insert("ovrsea/gh/acme/repo".into());
-        c.refresh.insert("other-org/other-repo".into());
+        c.refresh.insert((WS.into(), STORAGE_REPO.into()));
+        c.refresh.insert((WS.into(), "acme/repo".into()));
+        c.refresh
+            .insert((other_ws.into(), "other-org/other-repo".into()));
     }
-    r.inflight
-        .lock()
-        .unwrap()
-        .insert(("user_1".into(), "ovrsea/workspace".into()), Arc::default());
     r.inflight.lock().unwrap().insert(
-        ("user_3".into(), "other/gh/other-org/other-repo".into()),
+        ("user_1".into(), "ovrsea/workspace".into(), 0),
+        Arc::default(),
+    );
+    r.inflight.lock().unwrap().insert(
+        ("user_3".into(), "other/gh/other-org/other-repo".into(), 0),
         Arc::default(),
     );
 
@@ -1068,14 +1125,20 @@ async fn purge_tenant_evicts_slug_keyed_managed_and_byo_caches() {
     assert!(c
         .last_upstream
         .contains_key("other/gh/other-org/other-repo"));
-    assert!(!c.refresh.contains(STORAGE_REPO));
-    assert!(!c.refresh.contains("ovrsea/gh/acme/repo"));
-    assert!(c.refresh.contains("other-org/other-repo"));
+    assert!(!c.refresh.contains(&(WS.into(), STORAGE_REPO.into())));
+    assert!(!c.refresh.contains(&(WS.into(), "acme/repo".into())));
+    assert!(c
+        .refresh
+        .contains(&(other_ws.into(), "other-org/other-repo".into())));
     drop(c);
 
     let inflight = r.inflight.lock().unwrap();
-    assert!(!inflight.contains_key(&("user_1".into(), "ovrsea/workspace".into())));
-    assert!(inflight.contains_key(&("user_3".into(), "other/gh/other-org/other-repo".into())));
+    assert!(!inflight
+        .keys()
+        .any(|(subject, target, _)| { subject == "user_1" && target == "ovrsea/workspace" }));
+    assert!(inflight.keys().any(|(subject, target, _)| {
+        subject == "user_3" && target == "other/gh/other-org/other-repo"
+    }));
 }
 
 #[tokio::test]

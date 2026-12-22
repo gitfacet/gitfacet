@@ -13,6 +13,7 @@ import { rateLimits } from "./rate-limit";
 import { store } from "./store";
 import { workspaceMembership } from "./workspace";
 import { currentIdentity } from "./session";
+import { checkOrigin } from "@/lib/org";
 import { directoryName } from "@/lib/acl";
 import { readableRepo } from "./repo-write";
 
@@ -110,12 +111,10 @@ export async function pullHttp(req: Request, slug: string, repoId: string, parts
   const identity = await currentIdentity();
   if (!identity) throw new PullError(401, "unauthorized");
   const write = req.method === "POST";
-  if (
-    write &&
-    (req.headers.get("origin") !== new URL(appUrl()).origin ||
-      req.headers.get("content-type")?.split(";")[0] !== "application/json")
-  )
-    throw new PullError(403, "forbidden");
+  if (write) {
+    if (!checkOrigin(req.headers.get("origin"), appUrl())) throw new PullError(403, "forbidden");
+    if (req.headers.get("content-type")?.split(";")[0] !== "application/json") throw new PullError(403, "forbidden");
+  }
   const number = parts.length ? Number(parts[0]) : undefined;
   const child = parts[1] ?? "";
   if (parts.length > 2 || (parts.length && !/^[1-9]\d{0,9}$/.test(parts[0]))) throw new PullError();

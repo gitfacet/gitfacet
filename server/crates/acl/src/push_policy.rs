@@ -61,6 +61,64 @@ pub enum Code {
     EmptyCommit,
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    #[kani::solver(kissat)]
+    fn kani_side_branch_rejects_policy_paths() {
+        // The segment selector remains symbolic. Static path literals keep this small proof from
+        // pulling in the full `String` allocator model.
+        let segment = kani::any::<u8>() % 2;
+        let mode = kani::any::<u8>() % 4;
+        let path = match (mode, segment) {
+            (0, _) => ".permissions",
+            (1, 0) => "a/.permissions",
+            (1, _) => "b/.permissions",
+            (2, 0) => ".org/a",
+            (2, _) => ".org/b",
+            (3, 0) => "a/b",
+            _ => "b/a",
+        };
+        let policy = mode < 3;
+        kani::cover!(policy);
+        kani::cover!(!policy);
+        assert_eq!(side_branch_policy_path(&path), policy);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    #[kani::solver(cadical)]
+    fn kani_touches_hidden_protects_hidden_paths() {
+        let hidden_choice = kani::any::<u8>() % 2;
+        let candidate_choice = kani::any::<u8>() % 4;
+        let hidden_path = match hidden_choice {
+            0 => "sec",
+            _ => "sec/a",
+        };
+        // Each candidate is selected relative to the symbolic hidden path. The final two cases
+        // are disjoint sibling-prefix checks.
+        let candidate = match (hidden_choice, candidate_choice) {
+            (0, 0) => "sec",
+            (0, 1) => "sec/x",
+            (0, 2) => "sec",
+            (0, _) => "secret/x",
+            (1, 0) => "sec/a",
+            (1, 1) => "sec/a/x",
+            (1, 2) => "sec",
+            (1, _) => "pub/x",
+            (_, _) => "pub/x",
+        };
+        let hidden = BTreeSet::from([hidden_path.to_string()]);
+        let relation = candidate_choice < 3;
+        kani::cover!(relation);
+        kani::cover!(!relation);
+        assert_eq!(touches_hidden(&hidden, &candidate), relation);
+    }
+}
+
 impl Code {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -554,17 +612,22 @@ fn hidden_paths_for<'a>(acl: &Acl, user: &str, files: &BTreeSet<&'a str>) -> BTr
 }
 
 /// True if `p` or one of its parents is in `hidden`, or a path in `hidden` lies beneath `p`.
-fn touches_hidden(hidden: &BTreeSet<&str>, p: &str) -> bool {
-    let lo = format!("{p}/");
-    let hi = format!("{p}0"); // '0' follows '/' in byte order
-    prefixes(p).any(|q| hidden.contains(q))
-        || hidden
-            .range::<str, _>((
-                std::ops::Bound::Included(lo.as_str()),
-                std::ops::Bound::Excluded(hi.as_str()),
-            ))
-            .next()
-            .is_some()
+fn touches_hidden<T>(hidden: &BTreeSet<T>, p: &str) -> bool
+where
+    T: Ord + AsRef<str>,
+{
+    if hidden.is_empty() {
+        return false;
+    }
+    prefixes(p).any(|q| hidden.iter().any(|h| h.as_ref() == q))
+        || hidden.iter().any(|h| {
+            let h = h.as_ref();
+            h.len() > p.len() && h.starts_with(p) && h.as_bytes().get(p.len()) == Some(&b'/')
+        })
+}
+
+fn side_branch_policy_path(path: &str) -> bool {
+    path == ".permissions" || path.ends_with("/.permissions") || path.starts_with(".org/")
 }
 
 /// True if `dir` is readable by `user` under both base commit H and the pre-commit ACL.
@@ -584,7 +647,7 @@ pub fn check_branch_push(
 ) -> Vec<Refusal> {
     let changes = || commits.iter().flat_map(|commit| &commit.changes);
     if changes().any(|change| {
-        needs_text(&change.path)
+        side_branch_policy_path(&change.path)
             && !is_workflow_path(&change.path)
             && !is_workflow_variant(&change.path)
     }) {
