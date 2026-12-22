@@ -576,9 +576,6 @@ impl Acl {
                     continue;
                 }
                 match from_str_strict::<RawGroup>(text) {
-                    Ok(g) if g.version != 1 => {
-                        errors.push(format!("{path}: version must be 1 (found {})", g.version));
-                    }
                     Ok(g) => {
                         if g.version != 1 {
                             errors.push(format!(
