@@ -18,6 +18,21 @@ mod shared {
             head
         }
 
+        pub fn saturate_push_pool(&self) -> impl Sized {
+            let key = TenantContext {
+                id: "default".into(),
+                repo: "org/repo".into(),
+                branch: "main".into(),
+            }
+            .cache_key();
+            std::iter::from_fn(|| self.app.limits.try_push_for_repo(key.as_str()))
+                .collect::<Vec<_>>()
+        }
+        pub fn exhaust_rate(&self) {
+            for _ in 0..self.app.limits.cfg.pushes_per_minute {
+                self.app.limits.allow_push("default\0\0user_alice").unwrap();
+            }
+        }
         pub fn deny_upstream(&self) {
             std::fs::write(self._root.path().join("upstream.git/deny"), "").unwrap();
         }
@@ -596,7 +611,7 @@ async fn folder_admin_can_reconcile_only_known_runners() {
     let runner = |dir| acl::workflow::derive_secret_runner_repo("default", "repo-id", dir);
     let known = runner("secret");
     let old = runner("old");
-    let request = json!({"repo_path":"org/repo","caller":caller("dave"),"runner_query":{"workspace_id":"default","repo_id":"repo-id","names":[known,old]}});
+    let request = json!({"repo_path":"org/repo","caller":caller("alice"),"runner_query":{"workspace_id":"default","repo_id":"repo-id","names":[known,old]}});
     let (status, reply) = post_signed(
         f.address,
         "/internal/facet/policy",
@@ -802,5 +817,59 @@ async fn ci_dispatch_and_claim_match_pending_email_only() {
                 "{reply}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn web_writes_respect_shared_push_permits() {
+    let f = start_fixture(false).await;
+    let permits = f.saturate_push_pool();
+    assert_eq!(revoke_carol(&f).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(f.upstream_head(), f.head);
+    drop(permits);
+    assert_eq!(
+        policy_for(&f, "alice", "pool-released-read").await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn web_writes_respect_shared_push_rate() {
+    let f = start_fixture(false).await;
+    f.exhaust_rate();
+    assert_eq!(revoke_carol(&f).await.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(f.upstream_head(), f.head);
+}
+
+#[tokio::test]
+async fn partial_runner_queries_hide_unrelated_and_missing_folders_identically() {
+    let f = start_fixture(false).await;
+    let head=f.push_files(&[
+        ("secret/.permissions","version: 2\ninherit: false\ngrants: {alice: admin}\nsecrets: {ci: [HIDDEN]}\n"),
+        ("eng/.permissions","version: 2\ninherit: false\ngrants: {alice: admin, dave: admin, bob: read}\nsecrets: {ci: [KEEP]}\n"),
+    ]);
+    let runner = |dir| acl::derive_secret_runner_repo("default", "repo-id", dir);
+    let known = runner("eng");
+    let hidden = runner("secret");
+    let missing = runner("missing");
+    for user in ["dave", "bob"] {
+        let request = json!({"repo_path":"org/repo","caller":caller(user),"runner_query":{"workspace_id":"default","repo_id":"repo-id","names":[known,hidden,missing]}});
+        let (status, reply) = post_signed(
+            f.address,
+            "/internal/facet/policy",
+            request,
+            &format!("runner-privacy-{user}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let visible = if user == "dave" {
+            json!(["KEEP"])
+        } else {
+            json!("skip")
+        };
+        assert_eq!(
+            reply,
+            json!({"upstream_head":head,"declarations":{known.as_str():visible,hidden.as_str():"skip",missing.as_str():"skip"}})
+        );
     }
 }

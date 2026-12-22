@@ -105,12 +105,17 @@ fn policy_path(path: &str) -> bool {
 }
 
 /// The signed caller supplies only runner names already recorded for this repository.
-/// An explicit null distinguishes an obsolete runner from an incomplete response.
+/// Only a repository admin with all policy files can prove an unknown runner
+/// obsolete. Partial callers receive the same non-actionable decision for absent
+/// and hidden folders, even when they can guess a runner name.
 fn runner_declarations(
     query: &Value,
     workspace: &str,
     head: &str,
     acl: &acl::Acl,
+    me: &str,
+    visible: &std::collections::BTreeSet<&str>,
+    complete: bool,
 ) -> Response<Body> {
     let invalid = || bad_request("invalid_runner_query");
     let Some(repo) = query["repo_id"]
@@ -128,6 +133,11 @@ fn runner_declarations(
     if query["workspace_id"] != workspace {
         return invalid();
     }
+    let missing = if complete && acl.is_admin(me) {
+        Value::Null
+    } else {
+        json!("skip")
+    };
     let mut declarations = BTreeMap::new();
     for name in names {
         let Some(name) = name.as_str() else {
@@ -139,19 +149,27 @@ fn runner_declarations(
                 && hash
                     .bytes()
                     .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-        }) || declarations.insert(name, Value::Null).is_some()
+        }) || declarations.insert(name, missing.clone()).is_some()
         {
             return invalid();
         }
     }
     for (folder, perm) in &acl.perms {
-        if folder.is_empty() || perm.folder.inherit || perm.folder.grants.contains_key("@all") {
+        if folder.is_empty() {
             continue;
         }
         let runner = acl::derive_secret_runner_repo(workspace, repo, folder);
         for name in [&runner, &format!("gfct-{runner}")] {
             if let Some(entry) = declarations.get_mut(name.as_str()) {
-                *entry = json!(perm.folder.secrets_ci);
+                *entry = if acl.dir_role(me, folder) != Some(acl::Role::Admin)
+                    || !visible.contains(format!("{folder}/.permissions").as_str())
+                {
+                    json!("skip")
+                } else if perm.folder.inherit || perm.folder.grants.contains_key("@all") {
+                    Value::Null
+                } else {
+                    json!(perm.folder.secrets_ci)
+                };
             }
         }
     }
@@ -605,11 +623,6 @@ where
                 )
             }
         };
-        if policy_only {
-            if let Some(query) = value.get("runner_query") {
-                return runner_declarations(query, &session.tenant.id, &policy.main_head, &acl);
-            }
-        }
         // Never expand a partial facet to satisfy a complete-policy request.
         let ci_pushers = match value.get("ci_pushers") {
             Some(v) if policy_only => match serde_json::from_value::<Vec<String>>(v.clone()) {
@@ -619,7 +632,8 @@ where
             _ => None,
         };
         let complete = policy_only && value["require_complete_policy"] == true;
-        if complete {
+        let runner_query = value.get("runner_query").filter(|_| policy_only);
+        if complete || runner_query.is_some() {
             let Ok(rights) = self
                 .gw
                 .policy
@@ -637,8 +651,20 @@ where
                 .filter(|entry| !entry.is_dir)
                 .map(|entry| entry.path.as_str())
                 .collect();
-            if rights.keys().any(|path| !visible.contains(path.as_str())) {
+            let all_visible = rights.keys().all(|path| visible.contains(path.as_str()));
+            if complete && !all_visible {
                 return empty_policy("unlisted");
+            }
+            if let Some(query) = runner_query {
+                return runner_declarations(
+                    query,
+                    &session.tenant.id,
+                    &policy.main_head,
+                    &acl,
+                    &me,
+                    &visible,
+                    all_visible,
+                );
             }
         }
         let mut policy_files = BTreeMap::new();
