@@ -112,6 +112,10 @@ changed-path Bloom filters, MIDX, repack and grace-period prune. Readers MAY con
 files while a private replacement pack set is prepared. Pruning MUST retain objects reachable from
 main branches, facet branches, metadata refs and active staging repositories.
 
+Packing and merging SHALL run in bounded steps while readers and projections continue. Only the
+deletion of objects that a new pack also holds MUST exclude readers and projections, in bounded
+intervals.
+
 There MUST be no Josh 32-pack ceiling. `MAX_HISTORY_COMMITS`, `MAX_RULE_BYTES`, `MAX_PERIODS`,
 `MAX_REBUILD_WALL_TIME`, ancestry and memory limits MUST be explicit configuration. Exceeding a
 budget SHALL produce a bounded failure or rebuild queue, never a wider view.
@@ -121,6 +125,13 @@ budget SHALL produce a bounded failure or rebuild queue, never a wider view.
 - **GIVEN** a commit graph or Bloom file is missing or corrupt
 - **WHEN** projection runs
 - **THEN** bounded object traversal is used, a fallback metric is emitted and visibility is unchanged
+
+#### Scenario: backlog of a full rebuild
+
+- **GIVEN** a rebuild left more loose objects than one maintenance command can pack in time
+- **WHEN** maintenance runs while readers are active
+- **THEN** the objects are packed step by step, their loose copies stay until no reader is active, and
+  a step that fails keeps the result of the earlier ones
 
 ### Requirement: Deterministic filtered trees
 

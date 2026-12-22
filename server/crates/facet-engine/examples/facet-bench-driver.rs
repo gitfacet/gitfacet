@@ -469,6 +469,12 @@ async fn sync_command(args: &[String]) -> Result<(), String> {
         .ok_or("repository has no parent")?
         .join("facets.git");
     let facets = FacetRepository::from_existing(&main, facet_path).map_err(|e| e.to_string())?;
+    let report =
+        gitfacet_engine::maintenance::maintain_report(facets.path(), facets.active_readers()).await;
+    if !report.repack_ok {
+        return Err("facet repack failed".into());
+    }
+    // After the packing: validation reads every mapping tree, and packed ones read faster.
     let invalid = gitfacet_engine::refs::scan_and_validate_namespaces(
         main.path(),
         facets.path(),
@@ -478,11 +484,6 @@ async fn sync_command(args: &[String]) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     if !invalid.is_empty() {
         return Err(format!("invalid namespaces: {}", invalid.join(",")));
-    }
-    let report =
-        gitfacet_engine::maintenance::maintain_report(facets.path(), facets.active_readers()).await;
-    if !report.repack_ok {
-        return Err("facet repack failed".into());
     }
     Ok(())
 }

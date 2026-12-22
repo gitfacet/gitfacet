@@ -3967,7 +3967,7 @@ mod push_maintenance {
                 cfg,
                 EngineConfig {
                     maintenance_loose_threshold: if enabled { 1 } else { usize::MAX },
-                    maintenance_pack_threshold: usize::MAX,
+                    maintenance_pack_threshold: if enabled { 2 } else { usize::MAX },
                     maintenance_debounce: Duration::from_millis(20),
                     ..Default::default()
                 },
@@ -4060,24 +4060,20 @@ mod push_maintenance {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn real_pushes_trigger_geometric_consolidation() {
+    async fn real_pushes_trigger_pack_merges() {
         let f = Fixture::new(true, &[]).await;
-        let mut packs = measure_repository(&f.facets).packs;
-        // The first pass packs loose projections. Later passes consolidate
-        // small packs once they no longer form a geometric sequence.
-        for n in 1..=10 {
+        for n in 1..=3 {
             let before = f.engine.maintenance_stats().runs_total;
             push(f.client("main"), "main", format!("pack {n}")).await;
             f.wait_run(before).await;
-            let after = measure_repository(&f.facets).packs;
-            eprintln!("push {n}: packs {packs} -> {after}");
-            if after < packs {
-                f.check();
-                return;
-            }
-            packs = after;
         }
-        panic!("no push reduced the pack count");
+        // Each push adds a pack, so a single one is left only after a merge.
+        until(|| {
+            let store = measure_repository(&f.facets);
+            (store.packs, store.loose) == (1, 0)
+        })
+        .await;
+        f.check();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

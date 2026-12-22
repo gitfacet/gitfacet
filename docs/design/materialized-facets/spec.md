@@ -318,20 +318,33 @@ Native maintenance is independent for `main.git` and `facets.git`:
 
 ```text
 git commit-graph write --reachable --split --changed-paths
-git multi-pack-index write --bitmap
-git repack -Ad --write-bitmap-index --cruft        # repository-specific policy
-git prune --expire=<configured grace>
+git pack-objects --incremental --non-empty          # one slice of the loose objects
+git multi-pack-index write
+git multi-pack-index repack --batch-size=<bytes>    # copies small packs into a larger one
+git multi-pack-index expire                         # deletes the packs that were copied
 ```
 
 `gix` reads commit-graph generation numbers and changed-path Bloom filters. If a graph or Bloom file
 is absent, corrupt, or unsupported, the engine falls back to bounded object traversal. A fallback is
 slower, never wider in visibility, and emits a metric.
 
-Repack runs in a private temporary pack set and publishes the MIDX/pack files atomically. Readers
-open the old pack set while the new set is prepared. Ref updates and object pruning are serialized
-with the repository Writer lock. A Git upload-pack process can continue while old packs are retained
-until its file descriptors close. Never prune an object reachable from any main branch, facet branch,
-metadata ref, or active staging repository.
+The first rebuild of 500 facets over 200,000 commits writes about 850,000 loose objects. One command
+over all of them would take tens of minutes, so no step grows with the store:
+
+1. **Pack, without a lock.** Each command packs at most 10,000 loose objects. A command that times out
+   loses its own slice only, and the next pass skips what the earlier slices packed.
+2. **Merge, without a lock.** From 50 packs on, Git copies about 256 MiB of small packs into one new
+   pack. Larger packs stay as they are.
+3. **Delete, under the Writer lock.** Once no reader is active, the engine deletes the merged packs,
+   then the loose copies of packed objects. It lets projections through every second, and it stops as
+   soon as a reader arrives.
+
+The lock is needed for loose files too. `gix` looks a loose file up twice, and reports a missing object
+when the file disappears in between, even though a pack holds the object.
+
+While readers stay active, for example during a rebuild, steps 1 and 2 continue and the store holds each
+packed object twice. Never delete an object reachable from any main branch, facet branch, metadata ref,
+or active staging repository.
 
 Purge orphaned facets by comparing active person/filter records derived from `.org/` and
 `.permissions` in `main.git` at the current heads with namespace and metadata refs in `facets.git`.
