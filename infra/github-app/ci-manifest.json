@@ -1,0 +1,23 @@
+{
+  "name": "GitFacet CI",
+  "url": "https://gitfacet.com",
+  "description": "GitFacet runs CI jobs in private GitHub Actions runner repositories in your organization.",
+  "hook_attributes": {
+    "url": "https://gitfacet.com/api/github/webhook",
+    "active": false
+  },
+  "callback_urls": ["https://gitfacet.com/api/github/ci/callback"],
+  "request_oauth_on_install": true,
+  "public": true,
+  "default_permissions": {
+    "administration": "write",
+    "actions": "write",
+    "contents": "write",
+    "secrets": "write",
+    "actions_variables": "write",
+    "workflows": "write",
+    "metadata": "read",
+    "members": "read"
+  },
+  "default_events": []
+}

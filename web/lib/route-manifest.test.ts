@@ -2,17 +2,19 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
 import { test } from "node:test";
-import { parse } from "@babel/parser";
-import { traverseFast, type Node } from "@babel/types";
+import { parse, parseExpression } from "@babel/parser";
+import { isNodesEquivalent, traverseFast, type Node } from "@babel/types";
 import manifest from "../security/route-manifest.json" with { type: "json" };
 
 const root = resolve(import.meta.dirname, "..");
 const read = (file: string) => readFileSync(resolve(root, file), "utf8");
 const sources = new Map<string, string>();
+const modules = new Map<string, ReturnType<typeof parseModule>>();
 for (const item of readdirSync(resolve(root, "app"), { recursive: true, withFileTypes: true })) {
   if (!item.isFile()) continue;
   const file = relative(root, resolve(item.parentPath, item.name)).split(sep).join("/");
   sources.set(file, read(file));
+  if (/\.[cm]?[jt]sx?$/.test(file)) modules.set(file, parseModule(file));
 }
 
 function parseModule(file: string, source = read(file)) {
@@ -23,9 +25,6 @@ function parseModule(file: string, source = read(file)) {
   }).program;
 }
 
-const modules = new Map([...sources].filter(([file]) => /\.[cm]?[jt]sx?$/.test(file))
-  .map(([file, source]) => [file, parseModule(file, source)] as const));
-
 function nodes<T extends Node["type"]>(root: Node, type: T) {
   const found: Extract<Node, { type: T }>[] = [];
   traverseFast(root, (node) => {
@@ -34,24 +33,22 @@ function nodes<T extends Node["type"]>(root: Node, type: T) {
   return found;
 }
 
-function hasServerAction(file: string, source: string) {
-  const program = modules.get(file);
-  return program ? nodes(program, "Directive").some((d) => d.value.value === "use server")
-    : /["']use server["']/.test(source);
+function hasServerAction(program: Node) {
+  return nodes(program, "Directive").some((d) => d.value.value === "use server");
 }
 
 const surfaces = [
   "public", "auth", "workspace-member", "workspace-admin", "repo-acl",
-  "mcp", "internal-hmac", "webhook", "platform-admin", "redirect",
+  "mcp", "internal-hmac", "internal-ci", "webhook", "platform-admin", "redirect",
 ];
 
 test("every app route, page and server action has exactly one current security declaration", () => {
   const discovered = new Map<string, string>();
-  for (const [file, source] of sources) {
+  for (const [file, program] of modules) {
     // A page can also have inline actions. Keep a single file entry and check its origin policy below.
-    if (file.endsWith("/route.ts")) discovered.set(file, "api-route");
-    else if (file.endsWith("/page.tsx")) discovered.set(file, "page");
-    else if (hasServerAction(file, source)) discovered.set(file, "server-action");
+    if (/\/route\.[jt]sx?$/.test(file)) discovered.set(file, "api-route");
+    else if (/\/page\.[jt]sx?$/.test(file)) discovered.set(file, "page");
+    else if (hasServerAction(program)) discovered.set(file, "server-action");
   }
   assert.deepEqual(manifest.map((row) => row.file).sort(), [...discovered.keys()].sort(),
     "Missing, duplicate or stale security/route-manifest.json entries");
@@ -62,10 +59,12 @@ test("every app route, page and server action has exactly one current security d
     for (const value of [auth, tenantGuard, aclGuard]) {
       assert.ok(typeof value === "string" && value.trim(), file);
     }
-    assert.ok(["none", "metadata-only", "filtered-facet-only"].includes(contentExposure), file);
-    if (contentExposure === "filtered-facet-only") assert.notEqual(aclGuard, "n/a", file);
+    assert.ok(["none", "metadata-only", "filtered-facet-only", "authorized-ci-logs", "ci-job-credentials"].includes(contentExposure), file);
+    if (["filtered-facet-only", "authorized-ci-logs", "ci-job-credentials"].includes(contentExposure)) {
+      assert.notEqual(aclGuard, "n/a", file);
+    }
     if (kind !== "api-route") {
-      assert.equal(originGuard, hasServerAction(file, sources.get(file)!) ? "exempt-server-action" : "exempt-read-only", file);
+      assert.equal(originGuard, hasServerAction(modules.get(file)!) ? "exempt-server-action" : "exempt-read-only", file);
     }
     if (row.originGuardFile || row.originGuardSymbol) {
       assert.equal(originGuard, "checkOrigin", file);
@@ -81,6 +80,12 @@ const exemptions = new Map([
   ["app/api/auth/[...all]/route.ts", "exempt-better-auth"],
   ["app/api/forms/route.ts", "exempt-public-form"],
   ["app/api/internal/repo-token/route.ts", "exempt-hmac"],
+  ["app/api/internal/ci/dispatch/route.ts", "exempt-hmac"],
+  ["app/api/internal/ci/branch-pushers/route.ts", "exempt-hmac"],
+  ["app/api/internal/ci/reconcile/route.ts", "exempt-hmac"],
+  ["app/api/internal/ci/claim/route.ts", "exempt-runner-oidc"],
+  ["app/api/internal/ci/callback/route.ts", "exempt-callback-token"],
+  ["app/api/internal/secrets/route.ts", "exempt-hmac"],
   ["app/api/internal/pulls/route.ts", "exempt-hmac"],
   ["app/api/internal/check-runs/[repoId]/route.ts", "exempt-hmac"],
   ["app/api/github/webhook/route.ts", "exempt-webhook-hmac"],
@@ -116,6 +121,10 @@ function exportedHandlers(program: Node) {
       handlers.set(name, spec.type === "ExportSpecifier" ? lookup(program, spec.local.name) ?? spec : spec);
     }
   }
+  // Next.js permits aliases such as an exported POST bound to the GET handler.
+  for (const [name, handler] of handlers) {
+    if (handler.type === "Identifier") handlers.set(name, lookup(program, handler.name) ?? handler);
+  }
   return handlers;
 }
 
@@ -143,8 +152,48 @@ function checksOrigin(program: Node, handler: Node) {
     const origin = call.arguments[0];
     return (readsOrigin(origin) || (origin.type === "MemberExpression" &&
       origin.property.type === "Identifier" && origin.property.name === "origin")) &&
-      nodes(consequent, "ReturnStatement").some((ret) => nodes(ret, "NumericLiteral").some((n) => n.value === 403));
+      rejectsForbidden(consequent);
   });
+}
+
+function rejectsForbidden(body: Node) {
+  return [...nodes(body, "ReturnStatement"), ...nodes(body, "ThrowStatement")]
+    .some((exit) => nodes(exit, "NumericLiteral").some((n) => n.value === 403));
+}
+
+// The secrets API also serves non-browser clients. An absent header is allowed.
+// Assert both the actual callback wired by this route and its use by each service.
+function checkSecretsOrigin(program: Node, handler: Node, method: string) {
+  assert.ok(method === "PUT" || method === "DELETE");
+  const symbol = method === "PUT" ? "handleSecretsPut" : "handleSecretsDelete";
+  assert.ok(imports(program, symbol, "@/lib/ci-secrets-service"));
+  assert.ok(imports(program, "secretHandlers", "@/lib/server/ci-secret-handlers"));
+  const delegated = calls(handler, symbol);
+  assert.equal(delegated.length, 1);
+  assert.ok(isNodesEquivalent(delegated[0], parseExpression(
+    `${symbol}(req, secretHandlers(req, workspace, repoId))`,
+  )));
+
+  const helper = parseModule("lib/server/ci-secret-handlers.ts");
+  assert.ok(imports(helper, "checkOrigin", "../org") || imports(helper, "checkOrigin", "@/lib/org"));
+  const fn = lookup(helper, "secretHandlers");
+  assert.ok(fn?.type === "FunctionDeclaration");
+  const returned = fn.body.body.find((stmt) => stmt.type === "ReturnStatement");
+  assert.ok(returned?.argument?.type === "ObjectExpression");
+  const guard = returned.argument.properties.find((p) =>
+    p.type === "ObjectProperty" && p.key.type === "Identifier" && p.key.name === "checkOrigin");
+  assert.ok(guard?.type === "ObjectProperty" && isNodesEquivalent(guard.value, parseExpression(
+    'request => !request.headers.has("origin") || checkOrigin(request.headers.get("origin"), process.env.APP_URL)',
+  )));
+  const service = lookup(parseModule("lib/ci-secrets-service.ts"), symbol)!;
+  const first = service.type === "FunctionDeclaration" && service.body.body[0];
+  assert.ok(first && first.type === "IfStatement" && isNodesEquivalent(
+    first.test, parseExpression("deps.checkOrigin && !deps.checkOrigin(request)"),
+  ));
+  const rejection = first.consequent;
+  assert.ok(rejection.type === "ReturnStatement" && rejection.argument?.type === "CallExpression" &&
+    rejection.argument.callee.type === "Identifier" && rejection.argument.callee.name === "noStore" &&
+    isNodesEquivalent(rejection.argument.arguments[1], parseExpression("({ status: 403 })")));
 }
 
 test("every mutating handler enforces the declared origin check or a reviewed exemption", () => {
@@ -175,9 +224,14 @@ test("every mutating handler enforces the declared origin check or a reviewed ex
           only.argument.arguments.length === 0, label);
         continue;
       }
+      if (file === "app/api/v1/workspaces/[workspace]/repos/[repoId]/secrets/route.ts") {
+        assert.equal(originGuard, "checkOrigin-if-present", label);
+        checkSecretsOrigin(program, handler, method);
+        continue;
+      }
       assert.equal(originGuard, "checkOrigin", label);
       if (originGuardFile && originGuardSymbol) {
-        assert.match(originGuardFile, /^lib\/[\w-]+\.ts$/, label);
+        assert.match(originGuardFile, /^lib\/(?:server\/)?[\w-]+\.ts$/, label);
         assert.ok(imports(program, originGuardSymbol, "@/" + originGuardFile.slice(0, -3)), label);
         const delegated = calls(handler, originGuardSymbol);
         assert.ok(delegated.length, label + " must call " + originGuardSymbol);
@@ -189,7 +243,7 @@ test("every mutating handler enforces the declared origin check or a reviewed ex
               readsOrigin(p.value))), label + " must forward the request origin");
         }
         const helper = parseModule(originGuardFile);
-        assert.ok(originGuardFile === "lib/org.ts" || imports(helper, "checkOrigin", "./org.ts"), label);
+        assert.ok(originGuardFile === "lib/org.ts" || imports(helper, "checkOrigin", "./org.ts") || imports(helper, "checkOrigin", "@/lib/org"), label);
         const target = lookup(helper, originGuardSymbol);
         assert.ok(target && checksOrigin(helper, target), label + " must enforce checkOrigin in " + originGuardFile);
       } else {
@@ -200,31 +254,55 @@ test("every mutating handler enforces the declared origin check or a reviewed ex
   }
 });
 
-test("SEC-29: app code cannot read raw repository content or bypass the server facet reader", () => {
-  for (const [file, source] of sources) {
-    const program = modules.get(file);
-    // Inspect names before aliasing, including property access and dynamic imports.
-    if (program) {
-      const literals = nodes(program, "StringLiteral").map((n) => n.value)
-        .concat(nodes(program, "TemplateElement").map((n) => n.value.cooked ?? n.value.raw));
-      const names = new Set([...nodes(program, "Identifier").map((n) => n.name), ...literals]);
-      for (const name of ["rawText", "rawBlobText", "fetchFacetBlob", "tryRawText"]) {
-        assert.ok(!names.has(name), file + " must not use " + name);
-      }
-      const github = names.has("githubApiUrl") || literals.some((s) => /api\.github\.com|\/repos\//.test(s));
-      for (const literal of literals) {
-        assert.doesNotMatch(literal, /\/git\/blobs\b/, file);
-        if (github) assert.doesNotMatch(literal, /\/contents\b/, file);
-      }
-    } else {
-      assert.doesNotMatch(source, /\b(?:rawText|rawBlobText|tryRawText|fetchFacetBlob)\b/, file);
-    }
-    assert.doesNotMatch(source, /\/repos\/[^\s"'`]*?\/contents\b|\/git\/blobs\b/, file);
+// Fold literal fragments before inspecting endpoint paths or computed property names.
+function stringShape(node: Node): string {
+  if (node.type === "StringLiteral") return node.value;
+  if (node.type === "BinaryExpression" && node.operator === "+") {
+    return stringShape(node.left) + stringShape(node.right);
   }
+  if (node.type === "TemplateLiteral") {
+    return node.quasis.map((q, i) => (q.value.cooked ?? q.value.raw) +
+      (i < node.expressions.length ? stringShape(node.expressions[i]) : "")).join("");
+  }
+  return "{dynamic}";
+}
+
+function checkReaderBoundary(file: string, program: Node) {
+  const forbidden = new Set(["rawText", "rawBlobText", "fetchFacetBlob", "tryRawText"]);
+  const ids = nodes(program, "Identifier");
+  for (const id of ids) {
+    assert.ok(!forbidden.has(id.name), file + " must not use " + id.name);
+  }
+  const strings = [...nodes(program, "StringLiteral"), ...nodes(program, "TemplateLiteral"),
+    ...nodes(program, "BinaryExpression")].map(stringShape);
+  const github = ids.some((id) => id.name === "githubApiUrl") ||
+    strings.some((s) => s.includes("api.github.com") || s.includes("/repos/"));
+  for (const value of strings) {
+    assert.ok(!forbidden.has(value), file + " must not use " + value);
+    const parts = value.split(/[/?#]/);
+    assert.ok(!parts.some((part, i) => part === "git" && parts[i + 1] === "blobs"), file);
+    if (github) assert.ok(!parts.includes("contents"), file);
+  }
+}
+
+test("SEC-29: app code cannot bypass the server facet reader", () => {
+  for (const [file, program] of modules) checkReaderBoundary(file, program);
+});
+
+test("reader boundary detects aliases and computed names without scanning comments", () => {
+  const check = (source: string) => checkReaderBoundary("sample.ts", parseModule("sample.ts", source));
+  check("// fetchFacetBlob");
+  assert.throws(() => check('import { fetchFacetBlob as read } from "@/lib/gateway-facet"'));
+  assert.throws(() => check('gateway["fetchFacet" + "Blob"](input)'));
+  assert.throws(() => check('fetch(`/repos/${repo}/contents/${path}`)'));
 });
 
 test("SEC-29: web routes and repository writer contain no direct GitHub content or ACL calls", () => {
   const forbidden = /(?:@\/lib\/github(?:["']|$)|loadRepo|rawText|headSha|createMultiFileCommit|seedEmptyRepoFiles|compareAndSwapBranch|readTokenForRepo|writeTokenForRepo)/;
-  for (const [file, source] of sources) assert.doesNotMatch(source, forbidden, file);
+  for (const [file, source] of sources) {
+    assert.doesNotMatch(source, forbidden, file);
+    assert.doesNotMatch(source, /\/repos\/[^\s"'`]*?\/contents\b|\/git\/blobs\b/, file);
+    if (!modules.has(file)) assert.doesNotMatch(source, /\b(?:rawText|rawBlobText|tryRawText|fetchFacetBlob)\b/, file);
+  }
   assert.doesNotMatch(read("lib/server/repo-write.ts"), forbidden, "lib/server/repo-write.ts");
 });

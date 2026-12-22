@@ -63,7 +63,7 @@ async function post<T>(path: string, payload: unknown, fetchImpl: typeof fetch =
   const body = JSON.stringify(payload);
   const response = await fetchImpl(endpoint(path), { method: "POST", headers: signed(path, body), body, cache: "no-store" });
   if (!response.ok) {
-    const error = new Error(`facet gateway returned ${response.status}`) as Error & { status?: number; body?: unknown };
+    const error = new Error(`facet gateway returned ${response.status}`) as Error & { status: number; body?: unknown };
     error.status = response.status;
     error.body = await response.json().catch(() => undefined);
     throw error;
@@ -97,26 +97,28 @@ export function fetchFacetBlob(
   request: { repoPath: string; branch: string; caller: FacetCaller; path: string; expectedFacetCommit?: string },
   fetchImpl: typeof fetch = fetch,
 ): Promise<FacetBlobResponse> {
-  return post<FacetBlobResponse>("/internal/facet/blob", {
+  const payload = {
     repo_path: request.repoPath,
     branch: request.branch,
     caller: request.caller,
     path: request.path,
     ...(request.expectedFacetCommit === undefined ? {} : { expected_facet_commit: request.expectedFacetCommit }),
-  }, fetchImpl);
+  };
+  return post<FacetBlobResponse>("/internal/facet/blob", payload, fetchImpl);
 }
 
 export function fetchFacetBlobs(
   request: { repoPath: string; branch: string; caller: FacetCaller; paths: string[]; expectedFacetCommit?: string },
   fetchImpl: typeof fetch = fetch,
 ): Promise<{ facet_commit: string; blobs: Record<string, FacetBlobResponse | null> }> {
-  return post("/internal/facet/blobs", {
+  const payload = {
     repo_path: request.repoPath,
     branch: request.branch,
     caller: request.caller,
     paths: request.paths,
     ...(request.expectedFacetCommit === undefined ? {} : { expected_facet_commit: request.expectedFacetCommit }),
-  }, fetchImpl);
+  };
+  return post("/internal/facet/blobs", payload, fetchImpl);
 }
 
 export function comparePulls(repoPath: string, caller: FacetCaller, items: unknown[]) {
@@ -124,10 +126,11 @@ export function comparePulls(repoPath: string, caller: FacetCaller, items: unkno
 }
 
 export function fetchFacetPolicy(
-  request: { repoPath: string; branch?: string; caller: FacetCaller },
+  request: { repoPath: string; branch?: string; caller: FacetCaller; requireCompletePolicy?: boolean },
   fetchImpl: typeof fetch = fetch,
 ): Promise<FacetPolicyResponse> {
   return post("/internal/facet/policy", {
+    ...(request.requireCompletePolicy ? { require_complete_policy: true } : {}),
     repo_path: request.repoPath,
     ...(request.branch ? { branch: request.branch } : {}),
     caller: request.caller,

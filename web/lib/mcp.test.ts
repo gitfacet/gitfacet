@@ -406,6 +406,13 @@ test("section and blob caches, source failures, and the call log", async () => {
     readFile: async () => { throw new Error("GitHub down"); },
   });
   assert.equal((await readFails("search", { query: "hello" }, workspace, identity, ORIGIN)).content[0].text, "unavailable, try again");
+  const changed = createToolCaller({
+    listRepos: async () => [record],
+    loadRepo: async (r) => { const m = await modelFor(); return { record: r, source: { owner: "Acme", name: "Brain", branch: "main" }, sha: m.sha, model: m.model, me: m.me, visibility: visibilityMap(m.model, "alice") }; },
+    readFile: async () => { throw Object.assign(new Error("facet changed"), { status: 409 }); },
+  });
+  const changedResult = await changed("fetch", { id: "Acme/Brain:visible/readme.md" }, workspace, identity, ORIGIN);
+  assert.deepEqual([changedResult.isError, changedResult.content[0].text], [true, "repository changed while reading; retry fetch"]);
 
   // One log line per call, with the query or id but never contents, excerpts or results.
   logs.length = 0;

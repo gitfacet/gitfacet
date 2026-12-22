@@ -42,6 +42,31 @@ the current default branch as the sole policy authority.
    and access to every input exposed to the run, including any wider checkout.
    This applies even to the check's existence, status and logs.
 
+6. Path-based merge protection is available as an explicit opt-in to the pull
+   service. Its default protected-path preset covers `.github/**`, `.org/**`,
+   `AGENTS.md`, `CLAUDE.md`, `.claude/**`, `skills/**`, `.agents/skills/**`,
+   `SKILL.md`, and their recursive forms (`**/AGENTS.md`, `**/CLAUDE.md`,
+   `**/.claude/**`, `**/skills/**`, `**/.agents/skills/**`, `**/SKILL.md`),
+   with NFC normalization and case-insensitive matching. Unclassifiable paths
+   (empty, containing NUL or `..`, or longer than 4,096 characters) fail closed
+   as protected. An invalid supplied policy fails closed with HTTP 500
+   `merge_protection_invalid`. A protected-path merge can require a
+   current-revision approval from a reviewer other than the opener and green
+   CI. The latest opinion from each reviewer is used, plain comments do not
+   replace decisions, and active change requests block the merge. Green CI
+   requires at least one completed `success` run, with no pending, failed,
+   cancelled, or inconclusive run, and every run must carry an evidence
+   manifest matching the current `base`, `head`, `target`, and all paths in
+   `evidence.images`. Refusals use the opaque `protected_path_approval_required`
+   and `protected_path_ci_required` error codes and never disclose paths or
+   check names. The gate reads revision-scoped `check_runs` directly, so hidden
+   checks and unattested legacy `{job_id, head_sha}` rows fail closed and block
+   a merge. `ci_runs` is separate execution metadata. CI callback and timeout
+   integrations may synchronize its outcome into `check_runs`, but `ci_runs`
+   itself is not treated as a check run unless it supplies a full evidence
+   manifest. Direct pushes remain separate and continue to be governed by ACLs
+   and gateway rules.
+
 ## Consequences
 
 A PR may disappear after a push or revocation. Closed and merged conversations

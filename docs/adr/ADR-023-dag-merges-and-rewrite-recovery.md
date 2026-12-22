@@ -39,8 +39,10 @@ could publish old content. Discarding everything could destroy the only copy of 
    or prove an exact push round trip across hidden changes. No change to host write protection.
 4. **Detect rewrites with Git ancestry.** The current authorized tip is the only version
    signal a client needs. Keep the same stale-push response for all causes. Add a read-only,
-   authenticated check of write eligibility for already visible tracked files. It reveals
-   neither hidden names nor why a path or a tip is unavailable. It never authorizes a push.
+   authenticated replay check using exact rights on visible files. For additions and
+   rename destinations, use only the nearest visible directory's rights and readers.
+   A hidden destination and an absent one yield the same answer. Push authorization
+   still checks the full upstream tree.
 5. **Recover with local evidence.** `gfct sync` snapshots the old tracking tip, verifies
    reflog evidence when necessary, and protects the original history before changing it.
    Replay only proven local commits in isolation. If a commit cannot be safely carried

@@ -30,6 +30,24 @@ locals {
     for k, v in { GITFACET_ADMIN_ORG_ID = var.gitfacet_admin_org_id } : k => v if v != ""
   }
 
+  # Only the activation flag and public slug may leave the sensitive App object.
+  github_ci_enabled = nonsensitive(var.github_ci_app == null ? false : alltrue([
+    for value in var.github_ci_app : value != null && value != ""
+  ]))
+  web_ci_variables = local.github_ci_enabled ? {
+    for k, v in {
+      GITHUB_CI_MODE          = "github"
+      GITHUB_CI_APP_SLUG      = nonsensitive(var.github_ci_app.slug)
+      GITHUB_CI_OIDC_AUDIENCE = var.github_ci_oidc_audience
+    } : k => v if v != ""
+  } : {}
+  web_ci_secrets = local.github_ci_enabled ? {
+    GITHUB_CI_APP_ID            = var.github_ci_app.id
+    GITHUB_CI_APP_PRIVATE_KEY   = var.github_ci_app.private_key
+    GITHUB_CI_APP_CLIENT_ID     = var.github_ci_app.client_id
+    GITHUB_CI_APP_CLIENT_SECRET = var.github_ci_app.client_secret
+  } : {}
+
   web_storage_variables = {
     for k, v in {
       GITHUB_STORAGE_MODE                     = var.github_storage_mode
@@ -94,7 +112,7 @@ module "railway" {
     GITHUB_APP_SLUG        = var.github_app.slug
     GOOGLE_CLIENT_ID       = var.google_client_id
     GITHUB_OAUTH_CLIENT_ID = var.github_oauth_client_id
-  }, local.web_email_variables, local.web_admin_variables, local.web_storage_variables)
+  }, local.web_email_variables, local.web_admin_variables, local.web_storage_variables, local.web_ci_variables)
   web_secret_variables = merge({
     BETTER_AUTH_SECRET         = var.better_auth_secret
     GOOGLE_CLIENT_SECRET       = var.google_client_secret
@@ -104,7 +122,7 @@ module "railway" {
     GITHUB_WEBHOOK_SECRET      = var.github_app.webhook_secret
     GITHUB_APP_CLIENT_ID       = var.github_app.client_id
     GITHUB_APP_CLIENT_SECRET   = var.github_app.client_secret
-  }, local.web_optional_secrets)
+  }, local.web_optional_secrets, local.web_ci_secrets)
 }
 
 # Public names: git.gitfacet.com serves the Railway gateway with DNS-only records, and the

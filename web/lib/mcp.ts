@@ -595,9 +595,11 @@ export function createToolCaller(deps: McpDeps) {
       }
 
       return done(textResult("unknown tool", true));
-    } catch {
+    } catch (error) {
       logCall(identity, workspace.slug, tool, target, repoName, sha, "unavailable", deps);
-      return errorUnavailable();
+      return (error as { status?: number }).status === 409
+        ? textResult("repository changed while reading; retry fetch", true)
+        : errorUnavailable();
     }
   };
 }

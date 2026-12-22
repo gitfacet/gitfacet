@@ -100,7 +100,35 @@ impl IdentityProvider for TestIdentity {
         "facet-read-tests"
     }
 
-    async fn identify(&self, person: &str, _secret: &str) -> Verdict {
+    async fn identify(&self, person: &str, secret: &str) -> Verdict {
+        if let ("gfct", Some((head, jti))) = (person, secret.split_once(':')) {
+            return Verdict::Person(AuthenticatedIdentity {
+                person: "agent-ci".into(),
+                external_subject: "mch_ci".into(),
+                issuer: Some("https://auth.example.test".into()),
+                email: None,
+                machine: true,
+                secret_id: None,
+                ci_scope: Some(gitacl_core::CiTokenScope {
+                    job_id: "job".into(),
+                    head_sha: head.into(),
+                    workspace_id: if jti == "wrong-ws" {
+                        "other"
+                    } else {
+                        "default"
+                    }
+                    .into(),
+                    repo: if jti == "wrong-repo" {
+                        "org/other"
+                    } else {
+                        "org/repo"
+                    }
+                    .into(),
+                    jti: jti.into(),
+                    single_use: true,
+                }),
+            });
+        }
         Verdict::Person(AuthenticatedIdentity {
             person: person.to_owned(),
             external_subject: person.to_owned(),
@@ -108,6 +136,7 @@ impl IdentityProvider for TestIdentity {
             email: None,
             machine: false,
             secret_id: None,
+            ci_scope: None,
         })
     }
 
@@ -1066,7 +1095,7 @@ async fn facet_blob_expected_commit_pins_are_atomic_and_hide_unauthorized_resour
         "pin-hidden-0000001",
     )
     .await;
-    assert_eq!(hidden, StatusCode::NOT_FOUND);
+    assert_eq!(hidden, StatusCode::CONFLICT);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1307,6 +1336,57 @@ async fn non_default_branch_reads_enforce_main_policy_and_missing_hidden_equival
     assert_eq!(hidden_blob_body, missing_blob_body);
     assert_eq!(orphan_blob_body, missing_blob_body);
 
+    // Pin validation happens before path lookup, so a hidden and an absent path have the same
+    // response for a stale pin. With a current pin, the single-path endpoint remains a uniform
+    // 404 while the batch endpoint represents each missing value as JSON null.
+    let stale_pin = "0".repeat(40);
+    let (stale_hidden_st, stale_hidden_body) = post_signed(
+        addr,
+        "/internal/facet/blob",
+        json!({ "repo_path": "org/repo", "branch": "feature/eng", "caller": caller("bob"), "path": "secret/flag.txt", "expected_facet_commit": stale_pin }),
+        "bob-stale-hidden-1",
+    )
+    .await;
+    let (stale_absent_st, stale_absent_body) = post_signed(
+        addr,
+        "/internal/facet/blob",
+        json!({ "repo_path": "org/repo", "branch": "feature/eng", "caller": caller("bob"), "path": "missing.txt", "expected_facet_commit": "0".repeat(40) }),
+        "bob-stale-absent-1",
+    )
+    .await;
+    assert_eq!(stale_hidden_st, StatusCode::CONFLICT);
+    assert_eq!(stale_absent_st, stale_hidden_st);
+    assert_eq!(stale_absent_body, stale_hidden_body);
+
+    let (current_hidden_st, current_hidden_body) = post_signed(
+        addr,
+        "/internal/facet/blob",
+        json!({ "repo_path": "org/repo", "branch": "feature/eng", "caller": caller("bob"), "path": "secret/flag.txt" }),
+        "bob-current-hidden-1",
+    )
+    .await;
+    let (current_absent_st, current_absent_body) = post_signed(
+        addr,
+        "/internal/facet/blob",
+        json!({ "repo_path": "org/repo", "branch": "feature/eng", "caller": caller("bob"), "path": "missing.txt" }),
+        "bob-current-absent-1",
+    )
+    .await;
+    assert_eq!(current_hidden_st, StatusCode::NOT_FOUND);
+    assert_eq!(current_absent_st, current_hidden_st);
+    assert_eq!(current_absent_body, current_hidden_body);
+
+    let (grouped_st, grouped_body) = post_signed(
+        addr,
+        "/internal/facet/blobs",
+        json!({ "repo_path": "org/repo", "branch": "feature/eng", "caller": caller("bob"), "paths": ["secret/flag.txt", "missing.txt"] }),
+        "bob-grouped-null-1",
+    )
+    .await;
+    assert_eq!(grouped_st, StatusCode::OK);
+    assert!(grouped_body["blobs"]["secret/flag.txt"].is_null());
+    assert!(grouped_body["blobs"]["missing.txt"].is_null());
+
     // Zero-access listed member Eve receives identical 404 on feature/eng and absent branch
     let (eve_feat_st, eve_feat_body) = post_signed(
         addr,
@@ -1353,6 +1433,19 @@ async fn pull_visibility_uses_all_edges_and_retained_scope() {
     let query = json!({"source":"topic","target":"main"});
     let first = pr(&f, "bob", query.clone()).await;
     assert_eq!(first["patch"][0]["path"], "eng/doc.md", "{first}");
+    // A CI check can read folders outside the diff. Its additional images use
+    // file paths so the gateway checks the folder itself, including history.
+    let mut check = first["evidence"].clone();
+    check["images"][&f.head] = json!(["eng/doc.md", "eng/.permissions", "eng/.gitfacet/ci.yaml"]);
+    let frozen_check =
+        |inputs: &Value| json!({"source":"topic","target":"main","history":[inputs],"frozen":true});
+    assert!(pr(&f, "bob", frozen_check(&check)).await.is_object());
+    check["images"][&f.head]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("secret/.permissions"));
+    assert!(pr(&f, "bob", frozen_check(&check)).await.is_null());
+    assert!(pr(&f, "alice", frozen_check(&check)).await.is_object());
     commit_files(&seed, &[("secret/flag.txt", "classified")], "restricted");
     git(&seed, &["push", "-q", bare.to_str().unwrap(), "HEAD:topic"]);
     let mixed = pr(&f, "alice", query.clone()).await;
@@ -1604,4 +1697,142 @@ async fn pull_requires_a_unique_base_and_a_bounded_range() {
     assert!(pr(&f, "alice", json!({"source":"large","target":"main"}))
         .await
         .is_null());
+}
+
+#[tokio::test]
+async fn ci_shallow_fetch_is_pinned_filtered_and_single_use() {
+    let f = start_fixture(false).await;
+    let root = f._root.path();
+    let seed = root.join("seed");
+    let ids = std::fs::read_to_string(seed.join(".org/identities.yaml")).unwrap();
+    commit_files(&seed, &[
+        (".org/identities.yaml", &format!("{ids}  agent-ci:\n    type: service\n    owner: alice\n    sub: mch_ci\n    iss: https://auth.example.test\n")),
+        ("eng/.permissions", "version: 2\ninherit: false\ngrants:\n  alice: admin\n  agent-ci: read\n"),
+    ], "grant the CI machine engineering access");
+    git(&seed, &["checkout", "-qb", "topic"]);
+    let pin = commit_files(&seed, &[("eng/doc.md", "pinned\n")], "CI input");
+    git(&seed, &["checkout", "-q", "main"]);
+    commit_files(&seed, &[("eng/doc.md", "later\n")], "main advanced");
+    git(&seed, &["push", "../upstream.git", "main", "topic"]);
+    let url = format!("http://{}/org/repo.git", f.address);
+    let auth = base64::engine::general_purpose::STANDARD.encode(format!("gfct:{pin}:fetch"));
+    let shell = |cwd: &Path, script: &str| {
+        let mut cmd = tokio::process::Command::new("bash");
+        cmd.current_dir(cwd)
+            .env("auth", &auth)
+            .env("CLONE_URL", &url)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_TRACE_CURL", "1")
+            .args(["-euo", "pipefail", "-c", script]);
+        cmd
+    };
+    let fetch = r#"git init source && cd source && git -c http.extraHeader="Authorization: Basic ${auth}" fetch --depth=1 "${CLONE_URL}" HEAD && git checkout --detach FETCH_HEAD"#;
+    let result = shell(root, fetch).output().await.unwrap();
+    let trace = String::from_utf8_lossy(&result.stderr);
+    let requests: Vec<_> = trace
+        .lines()
+        .filter(|l| l.contains("=> Send header: GET ") || l.contains("=> Send header: POST "))
+        .collect();
+    eprintln!("{requests:#?}");
+    assert!(result.status.success(), "{trace}");
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|l| l.contains("GET /org/repo.git/info/refs?service=git-upload-pack"))
+            .count(),
+        1
+    );
+    assert!((1..=2).contains(
+        &requests
+            .iter()
+            .filter(|l| l.contains("POST /org/repo.git/git-upload-pack"))
+            .count()
+    ));
+    let source = root.join("source");
+    assert_eq!(git(&source, &["show", "HEAD:eng/doc.md"]), "pinned");
+    assert_eq!(git(&source, &["rev-list", "--count", "HEAD"]), "1");
+    assert!(!source.join("secret").exists());
+    assert!(!source.join("README.md").exists());
+    let retry = root.join("retry");
+    std::fs::create_dir(&retry).unwrap();
+    for (cwd, script) in [
+        (&retry, fetch),
+        (
+            &source,
+            r#"git -c http.extraHeader="Authorization: Basic ${auth}" push "${CLONE_URL}" HEAD:main"#,
+        ),
+    ] {
+        let out = shell(cwd, script).output().await.unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("403"));
+    }
+    let client = reqwest::Client::new();
+    let advertise = |key: &str| {
+        client
+            .get(format!("{url}/info/refs?service=git-upload-pack"))
+            .basic_auth("gfct", Some(format!("{pin}:{key}")))
+    };
+    for key in ["wrong-ws", "wrong-repo", "fetch"] {
+        assert_eq!(advertise(key).send().await.unwrap().status(), 403);
+    }
+    for path in [
+        "git-receive-pack",
+        "gitfacet/pulls",
+        "gitfacet/secrets",
+        "gitfacet/replay-check",
+    ] {
+        assert_eq!(
+            client
+                .post(format!("{url}/{path}"))
+                .basic_auth("gfct", Some(format!("{pin}:write")))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+    }
+    // A client sending "done" immediately gets one pack, never a second.
+    assert_eq!(advertise("single").send().await.unwrap().status(), 200);
+    let mut single = Vec::new();
+    let tip = git(&source, &["rev-parse", "HEAD"]);
+    pktline::push_data(&mut single, format!("want {tip}\n").as_bytes());
+    pktline::push_flush(&mut single);
+    pktline::push_data(&mut single, b"done\n");
+    for status in [200, 403] {
+        let response = client
+            .post(format!("{url}/git-upload-pack"))
+            .basic_auth("gfct", Some(format!("{pin}:single")))
+            .body(single.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        if status == 200 {
+            assert!(response
+                .bytes()
+                .await
+                .unwrap()
+                .windows(4)
+                .any(|s| s == b"PACK"));
+        }
+    }
+    assert_eq!(advertise("bad-want").send().await.unwrap().status(), 200);
+    let mut body = Vec::new();
+    pktline::push_data(&mut body, format!("want {pin}\n").as_bytes());
+    pktline::push_flush(&mut body);
+    pktline::push_data(&mut body, b"done\n");
+    assert_eq!(
+        client
+            .post(format!("{url}/git-upload-pack"))
+            .basic_auth("gfct", Some(format!("{pin}:bad-want")))
+            .body(body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
 }

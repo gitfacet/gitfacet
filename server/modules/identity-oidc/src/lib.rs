@@ -303,6 +303,7 @@ pub fn check_claims(
             email: None,
             machine: true,
             secret_id: c.secret_id.clone(),
+            ci_scope: ci_scope(c)?,
         });
     }
     // Single audience, among the expected ones (check 7).
@@ -340,6 +341,7 @@ pub fn check_claims(
                 email: verified_email(c),
                 machine: false,
                 secret_id: None,
+                ci_scope: None,
             });
         }
     }
@@ -394,10 +396,44 @@ pub fn check_claims(
         email: Some(email),
         machine: false,
         secret_id: None,
+        ci_scope: None,
     })
 }
 
 /// Lowercase email, only if verified.
+fn ci_scope(c: &Claims) -> Result<Option<gitacl_core::CiTokenScope>, String> {
+    let get = |name: &str| c.other.get(name).and_then(|v| v.as_str());
+    let Some(job_id) = get("ci_job_id") else {
+        return Ok(None);
+    };
+    let head_sha = get("ci_head_sha").ok_or("ci_head_sha missing")?;
+    let workspace_id = get("ci_workspace_id").ok_or("ci_workspace_id missing")?;
+    let repo = get("ci_repo").ok_or("ci_repo missing")?;
+    let jti = get("jti").ok_or("jti missing")?;
+    let single_use = c
+        .other
+        .get("ci_single_use")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !single_use
+        || !is_external_subject(job_id)
+        || !is_external_subject(head_sha)
+        || !is_external_subject(workspace_id)
+        || !is_external_subject(repo)
+        || !is_external_subject(jti)
+    {
+        return Err("invalid CI token scope".into());
+    }
+    Ok(Some(gitacl_core::CiTokenScope {
+        job_id: job_id.into(),
+        head_sha: head_sha.into(),
+        workspace_id: workspace_id.into(),
+        repo: repo.into(),
+        jti: jti.into(),
+        single_use,
+    }))
+}
+
 fn verified_email(c: &Claims) -> Option<String> {
     let verified = matches!(&c.email_verified, Some(serde_json::Value::Bool(true)))
         || matches!(&c.email_verified, Some(serde_json::Value::String(s)) if s == "true");
@@ -915,6 +951,7 @@ mod tests {
             email: None,
             machine: false,
             secret_id: None,
+            ci_scope: None,
         })
     }
 

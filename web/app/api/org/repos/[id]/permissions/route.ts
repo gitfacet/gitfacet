@@ -5,9 +5,9 @@
 // compare-and-swap (lib/permissions-save.ts), so a concurrent push can never be overwritten or
 // slip in between the check and the write.
 import { reviewedDigest } from "@/lib/commit-preview";
-import { checkOrigin } from "@/lib/org";
 import { PUSH_FAILURE_TEXT, type PushFailure } from "@/lib/permissions-edit";
 import { previewFolderAccess, saveFolderAccess } from "@/lib/permissions-save";
+import { checkOrigin } from "@/lib/org";
 import { currentIdentity, currentSession } from "@/lib/server/session";
 import { githubWebUrl } from "@/lib/server/env";
 import { findOrgRepoById } from "@/lib/server/repo-access";
@@ -39,7 +39,9 @@ export async function POST(
   req: Request,
   ctx: { params: Promise<{ id: string }> },
 ) {
-  if (!checkOrigin(req.headers.get("origin"), process.env.APP_URL)) return fail(403, "bad_origin", "Request refused (unexpected origin).");
+  if (!checkOrigin(req.headers.get("origin"), process.env.APP_URL)) {
+    return fail(403, "bad_origin", "Invalid origin");
+  }
   const { id } = await ctx.params;
   const body = (await req.json().catch(() => null)) as {
     dir?: unknown;

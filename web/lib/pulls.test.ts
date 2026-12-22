@@ -3,7 +3,7 @@ import { createHash, createHmac, randomUUID } from "node:crypto";
 import test from "node:test";
 import { checkRequestSignature, claimInternalNonce, resetInternalWarning } from "./internal-api.ts";
 import { type Pull, type pullStore } from "./pull-store.ts";
-import { pullService, recordCheck } from "./pulls.ts";
+import { DEFAULT_PROTECTED_PATH_PATTERNS, matchesProtectedPath, pullService, recordCheck } from "./pulls.ts";
 import { createRateLimiter } from "./rate-limit.ts";
 
 const oid = (index: number) => index.toString(16).padStart(40, "0");
@@ -246,4 +246,150 @@ test("incomplete stored evidence hides only the affected pull request or check r
       { status: 409, message: "revision_conflict" },
     );
   }
+});
+
+test("the default protected path preset normalizes case and Unicode safely", () => {
+  const protectedPaths = [
+    ".github/workflows/ci.yml",
+    ".org/users.yaml",
+    "AGENTS.md",
+    "apps/x/CLAUDE.md",
+    ".claude/settings.json",
+    "skills/foo/SKILL.md",
+    ".agents/skills/x/run.sh",
+    "Agents.md",
+    ".GITHUB/x.yml",
+    "apps/x/claude.md",
+    "foo/Skills/bar/SKILL.md",
+  ];
+  for (const path of protectedPaths) assert.equal(matchesProtectedPath(path), true, path);
+  assert.equal(matchesProtectedPath("./.GITHUB/x.yml"), true);
+  assert.equal(matchesProtectedPath(".github//workflows/ci.yml"), true);
+  assert.equal(matchesProtectedPath(".github/./workflows/ci.yml"), true);
+  assert.equal(matchesProtectedPath("/apps/e\u0301/CLAUDE.md"), true);
+  assert.equal(matchesProtectedPath("apps/é/CLAUDE.md"), true);
+  assert.equal(matchesProtectedPath("docs/notes.md"), false);
+  assert.equal(matchesProtectedPath("docs/../secrets.txt"), true);
+  assert.equal(matchesProtectedPath("bad\0path"), true);
+  assert.equal(matchesProtectedPath(".github/" + "a/".repeat(2100) + "ci.yml"), true);
+  assert.equal(matchesProtectedPath(""), true);
+  assert.ok(DEFAULT_PROTECTED_PATH_PATTERNS.includes(".github/**"));
+});
+
+test("enabled protected-path merges enforce opaque approval and green-CI gates before claim", async (t) => {
+  const actor = { iss: "issuer", sub: "alice", emails: [] };
+  const evidence = { base: oid(0), head: oid(1), target: oid(2), images: { [oid(0)]: [".github/workflows/ci.yml"] } };
+  const pull: Pull = { number: 1, source: "topic", target: "main", opener: "alice", issuer: "issuer", state: "open", revision: randomUUID(), evidence, history: [evidence] };
+  const makeService = (feedback: Array<Record<string, unknown>>, runs: Array<Record<string, unknown>>, path = ".github/workflows/ci.yml") => {
+    let claims = 0;
+    const store = {
+      async candidates() { return [pull]; },
+      async detail() { return { number: 1, feedback }; },
+      async patch() { return [{ path, diff: "+protected" }]; },
+      async runs() { return runs; },
+      async claim() { claims++; },
+      async finish() {},
+    } as unknown as ReturnType<typeof pullStore>;
+    const service = pullService(store, actor, "main", async (items) => items.map((item) => {
+      const value = item as { strategy?: string; publish?: string };
+      if (value.publish) return { outcome: "merged" };
+      if (value.strategy) return { intended: "tip" };
+      return { evidence, patch: [], writable: true };
+    }), undefined, {
+      enabled: true,
+      protectedPaths: [...DEFAULT_PROTECTED_PATH_PATTERNS],
+      requireThirdPartyApproval: true,
+      requireGreenCi: true,
+    });
+    return { service, claims: () => claims };
+  };
+  const merge = { action: "merge", revision: pull.revision, strategy: "merge", operation: randomUUID() } as const;
+  const run = { state: "completed", conclusion: "success", inputs: evidence };
+  const olderHeadEvidence = { ...evidence, head: oid(9) };
+  const missingPathEvidence = { ...evidence, images: { [oid(0)]: ["docs/other.md"] } };
+  for (const [name, feedback, runs, code] of [
+    ["self approval", [{ author: "alice", opinion: "approve", revision: pull.revision }], [run], "protected_path_approval_required"],
+    ["outdated approval", [{ author: "bob", opinion: "approve", revision: randomUUID() }], [run], "protected_path_approval_required"],
+    ["missing CI", [{ author: "bob", opinion: "approve", revision: pull.revision }], [], "protected_path_ci_required"],
+    ["pending CI", [{ author: "bob", opinion: "approve", revision: pull.revision }], [{ state: "running", inputs: evidence }], "protected_path_ci_required"],
+    ["failed CI", [{ author: "bob", opinion: "approve", revision: pull.revision }], [{ state: "completed", conclusion: "failure", inputs: evidence }], "protected_path_ci_required"],
+    ["null CI conclusion", [{ author: "bob", opinion: "approve", revision: pull.revision }], [run, { state: "completed", conclusion: null, inputs: evidence }], "protected_path_ci_required"],
+    ["skipped only", [{ author: "bob", opinion: "approve", revision: pull.revision }], [{ state: "completed", conclusion: "skipped", inputs: evidence }], "protected_path_ci_required"],
+    ["unattested legacy CI inputs", [{ author: "bob", opinion: "approve", revision: pull.revision }], [{ state: "completed", conclusion: "success", inputs: { job_id: "job-1", head_sha: evidence.head } }], "protected_path_ci_required"],
+    ["CI for older head", [{ author: "bob", opinion: "approve", revision: pull.revision }], [{ state: "completed", conclusion: "success", inputs: olderHeadEvidence }], "protected_path_ci_required"],
+    ["CI missing PR path", [{ author: "bob", opinion: "approve", revision: pull.revision }], [{ state: "completed", conclusion: "success", inputs: missingPathEvidence }], "protected_path_ci_required"],
+    ["another reviewer requests changes", [{ author: "bob", opinion: "approve", revision: pull.revision }, { author: "carol", opinion: "request_changes", revision: pull.revision }], [run], "protected_path_approval_required"],
+  ] as const) {
+    await t.test(name, async () => {
+      const fixture = makeService(feedback, runs);
+      await assert.rejects(fixture.service(1, merge), { status: 409, message: code });
+      assert.equal(fixture.claims(), 0);
+    });
+  }
+  const oversized = makeService([], [], ".github/" + "a/".repeat(2100) + "ci.yml");
+  await assert.rejects(oversized.service(1, merge), { status: 409, message: "protected_path_approval_required" });
+  assert.equal(oversized.claims(), 0);
+
+  const succeeds = makeService(
+    [
+      { author: "bob", opinion: "request_changes", revision: pull.revision },
+      { author: "bob", opinion: "approve", revision: pull.revision },
+      { author: "bob", opinion: "comment", revision: pull.revision },
+    ],
+    [
+      { state: "completed", conclusion: "success", inputs: evidence },
+      { state: "completed", conclusion: "skipped", inputs: evidence },
+    ],
+  );
+  assert.deepEqual(await succeeds.service(1, merge), { state: "merged" });
+  assert.equal(succeeds.claims(), 1);
+
+  const hiddenFailed = makeService(
+    [{ author: "bob", opinion: "approve", revision: pull.revision }],
+    [{ state: "completed", conclusion: "failure", name: "hidden-private-check", inputs: evidence }],
+  );
+  await assert.rejects(hiddenFailed.service(1, merge), { status: 409, message: "protected_path_ci_required" });
+  assert.equal(hiddenFailed.claims(), 0);
+});
+
+test("disabled protection and unprotected paths preserve merge behavior", async () => {
+  const actor = { iss: "issuer", sub: "alice", emails: [] };
+  const evidence = { base: oid(0), head: oid(1), target: oid(2), images: { [oid(0)]: ["docs/notes.md"] } };
+  const pull: Pull = { number: 1, source: "topic", target: "main", opener: "alice", issuer: "issuer", state: "open", revision: randomUUID(), evidence, history: [evidence] };
+  let claims = 0;
+  const store = {
+    async candidates() { return [pull]; },
+    async patch() { return [{ path: "docs/notes.md", diff: "+notes" }]; },
+    async claim() { claims++; },
+    async finish() {},
+  } as unknown as ReturnType<typeof pullStore>;
+  const service = pullService(store, actor, "main", async (items) => items.map((item) => {
+    const value = item as { strategy?: string; publish?: string };
+    if (value.publish) return { outcome: "merged" };
+    if (value.strategy) return { intended: "tip" };
+    return { evidence, patch: [], writable: true };
+  }), undefined, { enabled: true, protectedPaths: [...DEFAULT_PROTECTED_PATH_PATTERNS], requireThirdPartyApproval: true, requireGreenCi: true });
+  assert.deepEqual(await service(1, { action: "merge", revision: pull.revision, strategy: "merge", operation: randomUUID() }), { state: "merged" });
+  assert.equal(claims, 1);
+
+  const defaultService = pullService(store, actor, "main", async (items) => items.map((item) => {
+    const value = item as { strategy?: string; publish?: string };
+    if (value.publish) return { outcome: "merged" };
+    if (value.strategy) return { intended: "tip" };
+    return { evidence, patch: [], writable: true };
+  }));
+  assert.deepEqual(await defaultService(1, { action: "merge", revision: pull.revision, strategy: "merge", operation: randomUUID() }), { state: "merged" });
+  assert.equal(claims, 2);
+
+  const emptyEnabledService = pullService(store, actor, "main", async (items) => items.map(() => ({ evidence, patch: [], writable: true })), undefined, {
+    enabled: true,
+    protectedPaths: [],
+    requireThirdPartyApproval: true,
+    requireGreenCi: true,
+  });
+  await assert.rejects(
+    emptyEnabledService(1, { action: "merge", revision: pull.revision, strategy: "merge", operation: randomUUID() }),
+    { status: 500, message: "merge_protection_invalid" },
+  );
+  assert.equal(claims, 2);
 });

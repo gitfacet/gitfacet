@@ -144,22 +144,23 @@ export async function readableRepo(
   orgId: string,
   id: string,
   caller: FacetCaller,
+  requireCompletePolicy = false,
 ): Promise<{ repo: RepoRecord; deps: IdentityReadDeps } | Response> {
   const repo = await findOrgRepoById(orgId, id).catch(() => null);
   if (!repo || !repo.enabled || (repo.storageProvider === "managed_github" && repo.provisioningState !== "ready")) return fail(404, "not_found", "Not found");
   try {
     const workspace = await store.getWorkspaceByOrg(orgId);
     if (!workspace) return fail(404, "not_found", "Not found");
-    return { repo, deps: await readDepsFor(repo, caller, gatewayRepoPath(workspace.slug, repo)) };
+    return { repo, deps: await readDepsFor(repo, caller, gatewayRepoPath(workspace.slug, repo), requireCompletePolicy) };
   } catch (err) {
     console.error("repo read: token unavailable");
     return fail(503, "unavailable", PUSH_FAILURE_TEXT.unavailable);
   }
 }
 
-/** Read-only GitHub access to a repository the caller has already been checked against. */
-export async function readDepsFor(repo: RepoRecord, caller: FacetCaller, repoPath = repo.githubRepo): Promise<IdentityReadDeps> {
-  const snapshot = () => fetchFacetPolicy({ repoPath, branch: repo.defaultBranch, caller });
+/** Read a caller-scoped gateway snapshot. CI must never infer absence from a partial policy. */
+export async function readDepsFor(repo: RepoRecord, caller: FacetCaller, repoPath = repo.githubRepo, requireCompletePolicy = false): Promise<IdentityReadDeps> {
+  const snapshot = () => fetchFacetPolicy({ repoPath, branch: repo.defaultBranch, caller, requireCompletePolicy });
   return {
     loadHead: async () => {
       const current = await snapshot();
@@ -171,8 +172,9 @@ export async function readDepsFor(repo: RepoRecord, caller: FacetCaller, repoPat
       if (!current.upstream_head) throw Object.assign(new Error("Repository has no commit"), { status: 409 });
       return { sha: current.upstream_head, model };
     },
-    readText: async (_sha, path) => {
+    readText: async (sha, path) => {
       const current = await snapshot();
+      if (current.upstream_head !== sha) throw new GatewayWriteError(409, "Repository changed");
       const text = current.policy_files[path];
       if (text === undefined) throw new Error(`Unable to read ${path}`);
       return text;

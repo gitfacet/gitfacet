@@ -148,6 +148,7 @@ where
                 email: None,
                 machine: false,
                 secret_id: None,
+                ci_scope: None,
             }
         } else {
             caller(&value).map_err(bad)?

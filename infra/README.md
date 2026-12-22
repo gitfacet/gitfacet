@@ -2,7 +2,7 @@
 
 OpenTofu describes everything running outside application code: Railway projects, Cloudflare DNS,
 GitHub environments and rulesets. Nothing is applied from a developer laptop:
-real changes go through the `infra-ci.yml` (demo) and `cd-saas.yml` (SaaS) workflows.
+real changes go through the `infra-ci.yml` (apex bridge and read-only inventory) and `cd-saas.yml` (SaaS) workflows.
 
 Design docs: [`docs/design/infra-iac-cicd-blueprint.md`](../docs/design/infra-iac-cicd-blueprint.md)
 (master blueprint), [`docs/design/opus-infra-package.md`](../docs/design/opus-infra-package.md)
@@ -29,7 +29,7 @@ registry of what OpenTofu has created); a **digest** is the `sha256:…` identif
 | `envs/staging`, `envs/prod` | SaaS staging (`gitfacet-saas`) and production (`gitfacet-saas-prod`) |
 | `envs/stress` | Load-test environment `gitfacet-stress`: ephemeral OIDC service and gateway during a `stress.yml` run (§9) |
 | `scripts/` | Railway and authentication checks that providers do not support natively |
-| `github-app/` | GitHub App manifest (locked) and creation script |
+| `github-app/` | GitHub App manifests and creation scripts |
 | `tests/` | Mock services and dry run (`dry-run.sh`) |
 
 The web app image and its Postgres migrations belong to the web package: `web/Dockerfile` and
@@ -78,13 +78,16 @@ bash infra/bootstrap/create-tfstate-db.sh --print-only --print   # connection st
 | `CLOUDFLARE_ACCOUNT_ID` (repository variable) | `TF_VAR_cloudflare_account_id`, set directly by `infra-ci.yml` (`envs/apex-bridge` only) |
 | `INFRA_GITHUB_TOKEN` | `GITHUB_TOKEN` (GitHub provider); absent → `TF_VAR_manage_github=false` |
 | `GHCR_PULL_TOKEN`, `GHCR_PULL_USERNAME` (variable) | `TF_VAR_ghcr_pull_token`, `TF_VAR_ghcr_pull_username` |
-| `DEMO_GITHUB_TOKEN` (optional secret) | `TF_VAR_demo_github_token`, set directly by `infra-ci.yml` and `cd-demo.yml` (`envs/oss-demo` only): the demo's `GITHUB_TOKEN`; absent → the value set in Railway is kept |
+| `DEMO_GITHUB_TOKEN` (legacy) | Retained only for the frozen demo state until the separate decommissioning procedure |
 | `GH_APP_ID`, `GH_APP_SLUG`, `…_PRIVATE_KEY`, `…_WEBHOOK_SECRET`, `…_CLIENT_ID`, `…_CLIENT_SECRET` (environment secrets; GitHub Actions forbids secret names starting with `GITHUB_`) | `TF_VAR_github_app` (JSON object) |
+| `GH_CI_APP_ID`, `GH_CI_APP_PRIVATE_KEY`, `GH_CI_APP_CLIENT_ID`, `GH_CI_APP_CLIENT_SECRET` (environment secrets) | Sensitive `TF_VAR_github_ci_app` object → corresponding `GITHUB_CI_APP_*` secrets on `web` |
+| `GH_CI_APP_SLUG` (environment variable) | `TF_VAR_github_ci_app.slug` → public `GITHUB_CI_APP_SLUG` on `web` |
+| `GH_CI_MODE`, `GH_CI_OIDC_AUDIENCE` (optional environment variables) | App activation switch → `GITHUB_CI_MODE=github` when enabled, `TF_VAR_github_ci_oidc_audience` → `GITHUB_CI_OIDC_AUDIENCE` if set |
 | `GH_STORAGE_MODE`, `GH_STORAGE_ORG`, `GH_STORAGE_INSTALLATION_ID`, `GH_STORAGE_POOL`, `GH_STORAGE_MUTATION_CONCURRENCY`, `GH_STORAGE_MUTATION_MIN_INTERVAL_MS`, `GH_STORAGE_MAX_RETRIES` (environment variables) | `TF_VAR_github_storage_*` → the corresponding `GITHUB_STORAGE_*` variables of `web` |
 | `GH_STORAGE_APP_ID`, `GH_STORAGE_APP_PRIVATE_KEY` (environment secrets) | `TF_VAR_github_storage_app_id` / `TF_VAR_github_storage_app_private_key` → `GITHUB_STORAGE_APP_ID` / `GITHUB_STORAGE_APP_PRIVATE_KEY` of `web` |
 
-`infra/github-app/create-app.sh <staging|production>` creates the GitHub App and writes these six
-secrets. It does not open a browser: it prints `http://127.0.0.1:8765/` and waits up to 10 minutes
+`infra/github-app/create-app.sh <staging|production>` creates the main GitHub App and writes the six
+`GH_APP_*` secrets. It does not open a browser: it prints `http://127.0.0.1:8765/` and waits up to 10 minutes
 (override with `GITHUB_APP_LISTEN_TIMEOUT`, in seconds) for the "Create GitHub App" click. Right
 after GitHub returns the one-time credentials, it saves the raw response to
 `${XDG_STATE_HOME:-~/.local/state}/gitfacet/github-app-<env>.json` (mode 600) before writing
@@ -98,6 +101,24 @@ Repository variables read by workflows: `SAAS_CD_ENABLED` (`cd-saas` feature swi
 (allows the prod plan in `infra-ci` and the production jobs of `cd-saas`, see §7),
 `GATEWAY_SAAS_DOCKERFILE` (SaaS gateway Dockerfile), `DEMO_GITHUB_REPO` (repository served by the
 demo, decision D5), The repository membership is controlled by `.org/users.yaml`.
+
+### GitHub CI App
+
+Run `infra/github-app/create-app.sh staging --ci` for staging and
+`infra/github-app/create-app.sh production --ci` for production. For each, open the printed
+local URL and click **Create GitHub App**. The public CI App can be installed on customer
+organizations. The helper uses a separate `github-ci-app-<env>.json` recovery file in the
+same state directory as the main App. If a write fails, retry with `--ci --from-file <path>`.
+
+Rerun `cd-saas`, then [connect the organization](../docs/ci-byo-runners.md#connect-a-workspace)
+in **Workspace Settings → CI runners**. Initial activation adds new secret names and needs
+no version bump. When rotating an existing secret, update it in that GitHub environment,
+bump `secrets_version` in the matching staging or prod root and rerun `cd-saas`.
+
+Leave `GH_CI_MODE` empty or set it to `github` for automatic activation when all four secrets
+and the slug are present. A partial set produces a warning and omits all CI settings.
+To switch off, set `GH_CI_MODE=disabled` and rerun `cd-saas`. Other modes fail validation.
+Without the App, the Railway plan stays unchanged. Managed Fly Machines stays off.
 
 ### Managed GitHub Storage App
 
@@ -379,30 +400,30 @@ its state has migrated.
 
 ## 5. Open-source demo deployment
 
-`envs/oss-demo` describes the whole demo (`gitfacet-oss-demo`, `demo.gitfacet.com`). Its gateway
-runs the private image `ghcr.io/gitfacet/gitfacet-gateway-oss`, built from `dist/release/`:
+`envs/oss-demo` describes the frozen `gitfacet-oss-demo` workspace and `demo.gitfacet.com`. It
+continues to serve its last deployed `ghcr.io/gitfacet/gitfacet-gateway-oss` image. CI no longer
+builds, plans, or deploys this root. The GHCR package remains in use by the stress workflow.
 
-1. `cd-demo.yml` (after `cd-e2e-live` on `main`, or a manual run on `main`) builds the image,
-   pushes it, checks that an anonymous pull is refused (`scripts/ghcr-assert-private.sh`), then runs
-   `tofu apply -var gateway_image=<image by digest>` on `envs/oss-demo`. OpenTofu waits for the
-   Railway deployment to answer `/ready` (`wait_for_deployment`) and fails the job otherwise; the
-   previous deployment keeps serving.
-2. `infra-ci` plans and applies (`apply: oss-demo`) with the image last applied, read from the
-   state output `deployed_image` (a `:bootstrap` placeholder in the plan before the first
-   deployment). A manual apply never changes the image, and only works once `cd-demo` has
-   deployed the demo once (it reads `deployed_image`).
-3. `GITHUB_TOKEN` of the demo: while the `DEMO_GITHUB_TOKEN` secret is absent, the value set in
-   Railway is kept (`preserve_variables`); once it exists, OpenTofu sends it as a write-only secret
-   variable and preserves nothing.
+### 5.1 Decommissioning procedure (separate approved change)
+
+After the owner approves a separate pull request, the decommissioning job must:
+
+1. Remove `prevent_destroy` in `infra/envs/oss-demo` and add a one-off manually approved CI job.
+2. Run `tofu state list` and verify that `module.github` and the `main-protection` ruleset are not
+   in this root's state. Remove them from the plan first if they are present.
+3. Review `tofu plan -destroy`. It may contain only the Railway project, service, custom domain,
+   and the two Cloudflare DNS records for `demo.gitfacet.com`. Then destroy those resources.
+4. Remove the root, its static checks, and the `DEMO_GITHUB_REPO` variable.
+5. Keep the `gitfacet-gateway-oss` GHCR package.
 
 The Railway command-line tool is no longer used. The old secrets `RAILWAY_TOKEN`,
-`RAILWAY_SERVICE_ID`, `RAILWAY_ENVIRONMENT_ID` and `RAILWAY_PROJECT_ID` are read by no workflow;
-deleting them and the old `gitfacet-demo` project follows §4.4 of the master
-blueprint.
+`RAILWAY_SERVICE_ID`, `RAILWAY_ENVIRONMENT_ID` and `RAILWAY_PROJECT_ID` are read by no workflow.
+Remove them and the old `gitfacet-demo` project only through the approved decommissioning change.
 
-Read-only inventory of the workspace (projects, services, image or repository sources, Railway and
-custom domains, latest deployment, volumes; never a variable): run `infra-ci` manually with
-`inventory: true` (`scripts/railway-inventory.sh`); the tables land in the job summary.
+Read-only inventory of the workspace covers projects, services, image or repository sources,
+Railway and custom domains, latest deployments, and volumes. It never reads variables. Run
+`infra-ci` manually with `inventory: true` (`scripts/railway-inventory.sh`) to place the tables in
+the job summary.
 
 ## 6. Local Checks
 

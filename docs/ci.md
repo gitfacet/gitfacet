@@ -10,9 +10,17 @@ The heavy runner is selected with `GITFACET_CI_HEAVY_RUNNER`, then `GITFACET_CI_
 `ubuntu-latest`, keeping it off the PR-code runner. An Apple-silicon M1 runner can set
 `GITFACET_LOCAL_CACHE=1` and use persistent `/ci-cache/turbo`, BuildKit's `buildkitd` endpoint
 through `GITFACET_BUILDKIT_ADDR`, and a prewarmed `sccache`. The workflow detects matching Node,
-Rust, cargo tools, Trivy, actionlint, and zizmor versions and skips downloads when they are already
+Rust, Lean, cargo tools, Trivy, actionlint, and zizmor versions and skips downloads when they are already
 installed. GitHub Actions cache is used for `.turbo/cache` on the hosted fallback, keyed by
 operating system and architecture.
+
+After caches are restored and before tasks start, CI reports disk usage, removes leftovers from
+cancelled runs (including `incremental/` directories and container-owned `tests/e2e/.work` trees),
+disables Cargo incremental artifacts, prunes dangling images, unused anonymous Docker volumes, and
+transient CI images older than 2 hours, and deletes `server/target`/`cli/target` only when
+free disk remains below 4 GiB. The public export reuses existing debug artifacts only when the
+runner has at least 6 GiB beyond the source size, excludes `incremental/`, and removes its
+run-stamped temporary target and image on every exit path.
 
 - Task commands live in [`tests/ci/tasks.sh`](../tests/ci/tasks.sh).
 - The task graph and strict environment are in [`turbo.json`](../turbo.json).
@@ -23,6 +31,7 @@ and [`tests/ci/verify-task-graph.sh`](../tests/ci/verify-task-graph.sh).
 
 | task | what it checks |
 |---|---|
+| `formal` | Lean proofs and exported vectors, Rust model and production tests, web conformance and route guards |
 | `server-rust` | `server/`: fmt, clippy, tests |
 | `cli-rust` | `cli/`: fmt and tests |
 | `rust-deps` | cargo-audit and cargo-deny |
@@ -46,11 +55,28 @@ locks and a priority queue for CPU-heavy Rust and image work, while isolated Doc
 suites run concurrently on the same host. A single Docker daemon and shared `server/target/` are
 used, so no image tarballs or registry transfers are needed between shards.
 
+## Formal verification
+
+Run `npm run formal` with Rust, Node 24 and Lean 4.36.0 installed. CI reuses the pinned Lean
+toolchain when available or installs it using checksum-verified Elan 4.5.0 on Linux x86-64 or
+ARM64. The blocking task shares the web dependency lock and runs
+[`verify.sh`](../formal/scripts/verify.sh) in the compute queue with `SKIP_KANI=1`.
+Changing the Lean model invalidates `formal`. Changing the exported vectors also invalidates `web`.
+
+The separate [`formal-kani` workflow](../.github/workflows/formal-kani.yml) runs
+[`verify-kani.sh`](../formal/scripts/verify-kani.sh) on every pull request, push to `main` and
+manual dispatch. An ephemeral `ubuntu-latest` runner keeps the Kani build directory off the
+self-hosted runner. The job verifies the Kani 0.68.0 bundle checksum on installation and restores
+the matching Rust nightly on cache hits. Only pushes to `main` can save the verifier cache.
+
 ## Task selection and cache behavior
 
 Pull requests and ordinary pushes build the list from `bash tests/ci/tasks.sh list`. A push to
-`main`, or a manual run with `full_run` enabled, adds `sbom`. `GITFACET_DIST_RELEASE_EDIT` is set
-from `tasks.sh dist-release-edit` for pull requests, preserving the distribution-release behavior.
+`main`, or a manual run with `full_run` enabled, adds `sbom`. The live delivery workflow starts
+directly from a successful `ci` push run and decides independently whether shipped inputs changed.
+The SaaS delivery workflow also starts from that successful `ci` run and handles staging and
+production image delivery. The two workflows run in parallel, so live E2E does not gate the SaaS
+workflow and the SaaS workflow does not consume a live artifact.
 The manual `profile` input adds Turborepo's `--profile` flag. `full_run` adds `--force`, and a
 `main` push forces `sbom` so its release artifact is always produced.
 
@@ -105,8 +131,8 @@ npm run test:rust -- --force    # rerun all three tasks and refresh the local re
 The [local graph](../tests/ci/turbo-rust.json) runs ACL unit tests, ACL integration tests and
 Core tests serially. A fixture edit invalidates only ACL integration results. ACL sources, Cargo
 manifests, the lockfile, compiler version and Rust flags affect both ACL tasks. Core exercises Git
-and operating-system processes, so it always runs. CI still checks the full server workspace with
-default features and with `telemetry`, plus the CLI. Edits to `server/README.md` or `cli/README.md`
+and operating-system processes, so it always runs. CI checks the full server workspace with default
+features before compiling and running the `telemetry` suite, plus the CLI. Edits to `server/README.md` or `cli/README.md`
 alone no longer invalidate those two CI tasks.
 
 Only trusted worktrees of the same clone should share results. Turbo stores successful ACL logs in

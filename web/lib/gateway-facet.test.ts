@@ -45,6 +45,36 @@ test("blob requests transmit the expected facet commit pin", async () => {
   assert.equal(JSON.parse(batch).expected_facet_commit, "c".repeat(40));
 });
 
+test("a concurrent facet update fails once without rereading or retrying", async () => {
+  let calls = 0;
+  await assert.rejects(() => fetchFacetBlob({
+    repoPath: "ws/gh/acme/repo",
+    branch: "main",
+    caller: { sub: "user_1", emails: [] },
+    path: "README.md",
+    expectedFacetCommit: "a".repeat(40),
+  }, async () => {
+    calls++;
+    return new Response("changed", { status: 409 });
+  }), (error: { status?: number }) => error.status === 409);
+  assert.equal(calls, 1);
+});
+
+test("a concurrent facet update fails once for batch reads too", async () => {
+  let calls = 0;
+  await assert.rejects(() => fetchFacetBlobs({
+    repoPath: "ws/gh/acme/repo",
+    branch: "main",
+    caller: { sub: "user_1", emails: [] },
+    paths: ["README.md"],
+    expectedFacetCommit: "a".repeat(40),
+  }, async () => {
+    calls++;
+    return new Response("changed", { status: 409 });
+  }), (error: { status?: number }) => error.status === 409);
+  assert.equal(calls, 1);
+});
+
 test("branch facet requests use the same HMAC protocol and parse visible branches", async () => {
   let captured: { url: string; init: RequestInit } | undefined;
   await fetchFacetBranches({ repoPath: "ws/gh/acme/repo", caller: { sub: "user_1", emails: ["a@example.com"] } }, async (url, init) => {

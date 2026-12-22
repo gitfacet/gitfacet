@@ -56,7 +56,11 @@ it selects the closest ancestor `P` minimizing commits in `P..B`, breaking ties 
 default, then lexical order. Parent branches run first. A successful parent transition from `P_old`
 to `P_new` against fresh remote tip `N` lets the child replay only `P_old..B_old` onto `P_new` in
 an isolated detached worktree, running `replay-check` against `N`, `verified_candidate` and full
-quarantine checks. A failed parent leaves the child unchanged with `skipped_parent` (exit 2,
+quarantine checks. Check additions for collisions and edit/delete sources for presence
+against `P_new`, which may include files just created by the parent. Send both sides of
+renames together to the gateway using only the published tip `N`. Absent destinations
+use the nearest visible directory's rights and readers as in Foundation 1.
+A failed parent leaves the child unchanged with `skipped_parent` (exit 2,
 `action: "fix_parent"`). With no local ancestor, `<common>/gitfacet/rewrites.json` remains the
 fallback against the default branch.
 

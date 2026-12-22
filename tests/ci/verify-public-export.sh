@@ -332,7 +332,34 @@ scan_forbidden "private secret name" 'INTERNAL_API_SECRET|RAILWAY_API_TOKEN|GODA
 scan_forbidden "private infrastructure ID" 'glorious-leech|living-terrapin|0bd3c23c-5f19-401e-9671-801c378e8e30|8ebdb5e2be19808423dc54cfbbab8897|e98a61ae65bacdfce6af85289e7dd661|7db7c9fa-e010-41ec-963d-197660d48757|9009c53b-a6b1-4127-bd7f-24f7bd3f6a22|992cff42-b031-475d-b64e-2f5978b6030b|3aaa4c54-492a-445b-b1ff-e7d0cb9bcda3'
 scan_forbidden "private Railway hostname" '[A-Za-z0-9.-]+\.up\.railway\.app'
 scan_forbidden "private repo or account" '(^|[^[:alnum:]_-])(asauvage|ovrsea|eltonio450|etdej)([^[:alnum:]_-]|$)|git-acl-cd-e2e|gitfacet/gitfacet([^a-zA-Z0-9_-]|$)'
-scan_forbidden "reference to private directory" '(^|[^[:alnum:]_.-])(web|infra|openspec)/|docs/(security|design)/|\.github'
+scan_sequence=$((scan_sequence + 1))
+hits="$WORK/forbidden-$scan_sequence"
+python3 - "$EXPORT_DIR" >"$hits" <<'PY'
+import pathlib, re, sys
+
+root = pathlib.Path(sys.argv[1])
+pattern = re.compile(r"(^|[^A-Za-z0-9_.-])(web|infra|openspec)/|docs/(security|design)/|\.github")
+# Feature code in push_policy.rs legitimately names customer GitHub workflow paths.
+policy_rel = "server/crates/acl/src/push_policy.rs"
+policy_literal = re.compile(r"\.github/(workflows|\.permissions|README\.md)\b")
+
+for path in sorted(root.rglob("*")):
+    if not path.is_file():
+        continue
+    rel = path.relative_to(root).as_posix()
+    text = path.read_text(encoding="utf-8", errors="ignore")
+    for lineno, line in enumerate(text.splitlines(), 1):
+        candidate = policy_literal.sub("", line) if rel == policy_rel else line
+        if pattern.search(candidate):
+            print(f"{path}:{lineno}:{line}")
+PY
+if [ -s "$hits" ]; then
+  count=$(wc -l <"$hits" | tr -d ' ')
+  files=$(cut -d: -f1 "$hits" | sort -u | sed "s#^$EXPORT_DIR/##" | paste -sd, -)
+  printf 'verify-public-export: forbidden content label=reference to private directory matches=%s files=%s\n' \
+    "$count" "$files" >&2
+  fail "forbidden content in export (reference to private directory)"
+fi
 scan_forbidden "GitHub token" 'gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}'
 scan_forbidden "secret key sk_test_ / sk_live_" 'sk_(test|live)_[A-Za-z0-9]{8,}'
 scan_forbidden "publishable key pk_test_ / pk_live_" 'pk_(test|live)_[A-Za-z0-9]{8,}'

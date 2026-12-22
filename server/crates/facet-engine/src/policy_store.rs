@@ -306,8 +306,7 @@ impl NativePolicyStore {
                 return Err("facet metadata enumeration failed".to_string());
             }
             Ok::<_, String>(
-                String::from_utf8(output.stdout)
-                    .map_err(|error| error.to_string())?
+                String::from_utf8_lossy(&output.stdout)
                     .lines()
                     .filter_map(|reference| {
                         reference
@@ -546,9 +545,9 @@ fn is_policy_path(path: &[u8]) -> bool {
     path == b".permissions" || path.ends_with(b"/.permissions") || path.starts_with(b".org/")
 }
 
-/// Historical ordinary filenames may contain arbitrary bytes. Interfaces that expose paths use
-/// UTF-8 strings, so skip only ordinary entries that cannot be represented without replacement
-/// characters. Policy paths remain strict and fail closed.
+/// Convert a historical tree path without manufacturing replacement characters. Ordinary
+/// non-UTF-8 paths are ignored by string-based history views, while malformed policy paths fail
+/// closed because they cannot be parsed safely as ACL files.
 fn utf8_historical_path(path: &[u8]) -> Result<Option<String>> {
     match std::str::from_utf8(path) {
         Ok(path) => Ok(Some(path.to_owned())),
@@ -1375,9 +1374,24 @@ impl PolicyStore for NativePolicyStore {
                 s,
                 &["diff-tree", "--no-commit-id", "--name-only", "-r", &a, &b],
             )?;
-            Ok(String::from_utf8(out)?
+            let paths: Vec<String> = String::from_utf8(out)?
                 .lines()
-                .any(|p| is_policy_path(p.as_bytes())))
+                .map(str::to_string)
+                .collect();
+            match classify_policy_diff(&paths) {
+                PolicyDiff::NoPolicyChanges => return Ok(false),
+                PolicyDiff::OrgChanged => return Ok(true),
+                PolicyDiff::PermissionsOnly => {}
+            }
+            let before_acl = me.rules_files(s, &a).await.ok().and_then(|(_, files)| {
+                acl::Acl::from_files(files.iter().map(|(p, t)| (p.as_str(), t.as_str()))).ok()
+            });
+            let after_acl = me.rules_files(s, &b).await.ok().and_then(|(_, files)| {
+                acl::Acl::from_files(files.iter().map(|(p, t)| (p.as_str(), t.as_str()))).ok()
+            });
+            Ok(
+                !matches!((before_acl, after_acl), (Some(left), Some(right)) if left.visibility_eq(&right)),
+            )
         }
     }
     fn push_lock(&self, s: &RepoSession) -> Arc<tokio::sync::Mutex<()>> {
@@ -1455,9 +1469,34 @@ impl PolicyStore for NativePolicyStore {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolicyDiff {
+    NoPolicyChanges,
+    OrgChanged,
+    PermissionsOnly,
+}
+
+fn classify_policy_diff(paths: &[String]) -> PolicyDiff {
+    let mut saw_permissions = false;
+    for p in paths {
+        if !is_policy_path(p.as_bytes()) {
+            continue;
+        }
+        if p.starts_with(".org/") {
+            return PolicyDiff::OrgChanged;
+        }
+        saw_permissions = true;
+    }
+    if saw_permissions {
+        PolicyDiff::PermissionsOnly
+    } else {
+        PolicyDiff::NoPolicyChanges
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{native_period_rule, utf8_historical_path};
+    use super::{classify_policy_diff, native_period_rule, utf8_historical_path, PolicyDiff};
     use gitacl_core::{PeriodRule, Sha256};
 
     #[test]
@@ -1477,11 +1516,33 @@ mod tests {
     }
 
     #[test]
-    fn non_utf8_tree_paths_are_rejected_without_lossy_conversion() {
-        assert!(utf8_historical_path(b"a-\xfe.txt").unwrap().is_none());
-        assert!(utf8_historical_path(b"a-\xff.txt").unwrap().is_none());
+    fn mixed_content_and_permissions_commit_stays_permissions_only() {
+        let paths = vec![
+            "app/README.md".to_string(),
+            "app/prod/.permissions".to_string(),
+            "app/src/main.rs".to_string(),
+        ];
+        assert_eq!(classify_policy_diff(&paths), PolicyDiff::PermissionsOnly);
+        assert_eq!(
+            classify_policy_diff(&["app/README.md".to_string()]),
+            PolicyDiff::NoPolicyChanges
+        );
+        assert_eq!(
+            classify_policy_diff(&[
+                "app/prod/.permissions".to_string(),
+                ".org/identities.yaml".to_string(),
+            ]),
+            PolicyDiff::OrgChanged
+        );
+    }
+
+    #[test]
+    fn non_utf8_history_paths_are_skipped_except_policy_paths() {
+        assert!(utf8_historical_path(b"ordinary-\xff.bin")
+            .unwrap()
+            .is_none());
         let error = utf8_historical_path(b"dir-\xff/.permissions")
-            .expect_err("invalid policy path must fail");
+            .expect_err("non-UTF-8 policy paths must fail closed");
         assert!(error
             .downcast_ref::<gitacl_core::InvalidPolicyFile>()
             .is_some());

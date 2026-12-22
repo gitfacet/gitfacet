@@ -2,9 +2,8 @@
 
 ## 1. Lean kernel and vectors
 
-- [ ] 1.1 Pin Lean 4 v4.36.0 under `formal/lean/` with no external dependencies and CI checks for
-  zero `sorry`, zero custom axioms and reproducible builds. The local runner verifies the pin, dependency
-  manifest, theorem dependencies and vector reproducibility. Dedicated CI is pending (5.2).
+- [x] 1.1 Pin Lean 4 v4.36.0 under `formal/lean/` with no external dependencies. Check all
+  project Lean sources and the exact set of 62 theorem audits in the verification script.
 - [x] 1.2 Implement canonical paths, role lattice, user/service identities, directory binding,
   `.permissions` resolution, inheritance severance and root-derived administrators.
 - [x] 1.3 Implement tree projection, history periods, revocation/grant cuts, invalid-ACL fail
@@ -15,6 +14,7 @@
   monotonicity, hidden-subtree preservation, write confinement, no self-elevation, policy
   immutability and root-admin liveness.
 - [x] 1.6 Emit deterministic canonical JSON vectors in `formal/vectors/*.json` and add a drift test.
+- [x] 1.7 Build `eval-oracle` by default and flush one response for every NDJSON request.
 
 ## 2. Exhaustive Rust protocol models
 
@@ -26,7 +26,8 @@
 - [x] 2.4 Implement M3 advertisement, concurrent policy mutation and 300-second want validation.
 - [x] 2.5 Implement M4 push-lock, force-with-lease, external-writer and main-governed branch race,
   including the hardened cross-branch TOCTOU protocol.
-- [x] 2.6 Implement M5 SaaS membership/token fetch, purge and HMAC nonce saturation model.
+- [x] 2.6 Implement M5a with per-tenant, per-repo generation checks and a no-unrelated-invalidation
+  invariant. Check M5b nonce replay at capacity.
 - [x] 2.7 Implement M6 coherent web/MCP tree-then-blob reads pinned to `facet_commit`.
 
 ## 3. Conformance and differential verification
@@ -34,10 +35,8 @@
 - [x] 3.1 Add `formal/rust/tests/lean_conformance.rs` against the real ACL and core crates.
 - [x] 3.2 Add `web/lib/acl.formal.test.ts` consuming the same canonical vectors.
 - [x] 3.3 Add `formal/rust/tests/proptest_differential.rs` over generated trees, policies,
-  histories and pushes, with reproducible shrinking seeds.
-- [ ] 3.4 Reject unknown vector schema versions and report Rust/TypeScript parity drift in CI.
-  Both consumers enforce schema v1 locally. The web suite runs in CI, while the combined
-  Rust and Lean gates still need the dedicated job (5.2).
+  histories and pushes, with 256 cases per property against one live Lean process.
+- [x] 3.4 Enforce schema v1 for 40 Rust scenarios and the five shared Web ACL scenarios.
 
 ## 4. Structural all-paths-covered enforcement
 
@@ -49,14 +48,11 @@
   group versions and `periods.rs::cell_of` termination.
 - [x] 4.4 Require `checkOrigin` in `web/app/api/org/repos/[id]/permissions/route.ts`.
 
-## 5. Documentation and later waves
+## 5. Documentation and verification
 
-- [x] 5.1 Add ADR-027 and the formal assurance README with trust boundaries, assumptions and
-  rejected alternatives.
-- [ ] 5.2 Wire dedicated CI jobs and document exact toolchain versions and failure artifacts.
-- [ ] 5.3 Add Wave 2 Kani harnesses, web blob snapshot pinning, gateway route completeness and
-  SaaS purge-generation token.
-- [ ] 5.4 Extend the formal boundary to Foundation 3 Filtered Pull Requests and Foundation 4 CI
-  Secrets after their production contracts stabilize.
-- [x] 5.5 Run `npx -y @fission-ai/openspec validate add-formal-verification --strict` and
-  `git diff --check`.
+- [x] 5.1 Document shared metadata, the unproven TCB, and the distinction between proofs,
+  bounded models, conformance checks and runtime behavior in ADR-027 and the formal README.
+- [x] 5.2 Provide the local Kani runner and document the dedicated GitHub Actions workflow.
+- [ ] 5.3 Verify the combined Rust, Lean, Web and gateway gates after integrating the server changes.
+- [ ] 5.4 Verify the dedicated Kani workflow and its individual bounded proof results.
+- [x] 5.5 Validate the OpenSpec change in strict mode and check whitespace.

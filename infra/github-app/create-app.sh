@@ -1,19 +1,17 @@
 #!/usr/bin/env bash
-# create-app.sh <staging|production> [--dry-run | --from-file <path>]
+# create-app.sh <staging|production> [--ci] [--dry-run | --from-file <path>]
 #
-# Creates the GitHub App for an environment from infra/github-app/manifest.json (read-only, never
-# modified), in one action:
-#   1. prepares the manifest (production: as-is; staging: "GitFacet Staging",
-#      staging.gitfacet.com URLs, private) and adds redirect_url;
+# Creates the GitHub App for an environment from manifest.json or, with --ci, ci-manifest.json:
+#   1. prepares the manifest (staging name and URLs, private except for CI) and adds redirect_url;
 #   2. serves a local page (127.0.0.1:8765, never opened automatically) that posts the manifest
 #      to GitHub;
 #   3. after clicking "Create GitHub App", verifies `state` and exchanges the code;
 #   4. saves the raw conversion response (mode 600, outside the repository) BEFORE anything else,
 #      so a later failure never loses the one-time credentials;
-#   5. writes the six values into the GitHub environment secrets without printing them, then
+#   5. writes the environment secrets (and the CI slug variable with --ci), then
 #      deletes the saved response.
 # --dry-run: prints the manifest that would be submitted and exits.
-# --from-file <path>: skips the browser flow and writes the six secrets from a conversion
+# --from-file <path>: skips the browser flow and writes the settings from a conversion
 #   response saved by step 4 (resume after a failed secret write; no new click needed).
 #
 # Environment overrides: GITHUB_APP_REPO (default gitfacet/gitfacet), GITHUB_APP_ORG (default
@@ -23,7 +21,7 @@
 # local page waits for the click; default 600).
 #
 # Requires: curl, jq, python3; outside --dry-run, `gh` authenticated with permission to write
-# repository environment secrets.
+# repository environment secrets and, with --ci, variables.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 manifest_file=$here/manifest.json
@@ -32,12 +30,13 @@ org=${GITHUB_APP_ORG:-gitfacet}
 port=8765
 listen_timeout=${GITHUB_APP_LISTEN_TIMEOUT:-600}
 redirect_url="http://127.0.0.1:$port/created"
-usage="usage: create-app.sh <staging|production> [--dry-run | --from-file <path>]"
+usage="usage: create-app.sh <staging|production> [--ci] [--dry-run | --from-file <path>]"
 
-env_name='' dry_run=0 from_file=''
+env_name='' dry_run=0 from_file='' ci=0
 while (($#)); do
   case $1 in
     staging | production) env_name=$1 ;;
+    --ci) ci=1 ;;
     --dry-run) dry_run=1 ;;
     --from-file) [[ $# -ge 2 && -n $2 ]] || { echo "$usage" >&2; exit 64; }; from_file=$2; shift ;;
     *) echo "$usage" >&2; exit 64 ;;
@@ -49,31 +48,38 @@ done
 for cmd in curl jq python3; do command -v "$cmd" >/dev/null || { echo "create-app: $cmd not found" >&2; exit 2; }; done
 [[ $listen_timeout =~ ^[1-9][0-9]*$ ]] || { echo "create-app: GITHUB_APP_LISTEN_TIMEOUT must be a positive number of seconds" >&2; exit 64; }
 secrets_env=${GITHUB_APP_SECRETS_ENV:-$env_name}
-saved_file=${XDG_STATE_HOME:-$HOME/.local/state}/gitfacet/github-app-$secrets_env.json
+state_dir=${XDG_STATE_HOME:-$HOME/.local/state}/gitfacet
+saved_file=$state_dir/github-app-$secrets_env.json
+resume_args=$env_name
+fields="id, slug, pem, webhook_secret, client_id, client_secret"
+if ((ci)); then
+  manifest_file=$here/ci-manifest.json
+  saved_file=$state_dir/github-ci-app-$secrets_env.json
+  resume_args+=" --ci"
+  fields="id, slug, pem, client_id, client_secret"
+fi
 
-# The six fields the secrets are written from; all must be non-empty strings or numbers.
 valid_conversion() { # <file>
-  jq -e 'all(.id, .slug, .pem, .webhook_secret, .client_id, .client_secret;
+  jq -e --arg fields "$fields" '. as $response | all($fields | split(", ")[]; $response[.] |
     (type == "string" and length > 0) or type == "number")' "$1" >/dev/null 2>&1
 }
 
 if [[ -n $from_file ]]; then
   [[ -r $from_file ]] || { echo "create-app: cannot read $from_file" >&2; exit 2; }
   valid_conversion "$from_file" || {
-    echo "create-app: $from_file is not a complete conversion response (id, slug, pem, webhook_secret, client_id, client_secret)" >&2
+    echo "create-app: $from_file is not a complete conversion response ($fields)" >&2
     exit 2
   }
   saved_file=$from_file
 else
   if [[ $env_name == staging ]]; then
-    manifest=$(jq --arg r "$redirect_url" '
+    manifest=$(jq --arg r "$redirect_url" --argjson ci "$ci" '
       def stg: sub("^https://gitfacet\\.com"; "https://staging.gitfacet.com");
-      .name = "GitFacet Staging"
+      .name += " Staging"
       | .url |= stg
       | .hook_attributes.url |= stg
       | .callback_urls |= map(stg)
-      | .setup_url |= stg
-      | .public = false
+      | if $ci == 1 then . else (.setup_url |= stg | .public = false) end
       | .redirect_url = $r' "$manifest_file")
   else
     manifest=$(jq --arg r "$redirect_url" '.redirect_url = $r' "$manifest_file")
@@ -88,7 +94,7 @@ else
   fi
   if [[ -e $saved_file ]]; then
     echo "create-app: a saved conversion response already exists: $saved_file" >&2
-    echo "  resume with: $0 $env_name --from-file $saved_file (or delete it if that App is gone)" >&2
+    echo "  resume with: $0 $resume_args --from-file $saved_file (or delete it if that App is gone)" >&2
     exit 1
   fi
 fi
@@ -197,10 +203,27 @@ fi
 set_secret() { # <name> <jq filter>
   jq -ej "$2" "$saved_file" | gh secret set "$1" --env "$secrets_env" --repo "$repo" || {
     echo "create-app: writing secret $1 failed; credentials kept in $saved_file" >&2
-    echo "  retry without a new click: $0 $env_name --from-file $saved_file" >&2
+    echo "  retry without a new click: $0 $resume_args --from-file $saved_file" >&2
     exit 1
   }
 }
+slug=$(jq -r '.slug' "$saved_file")
+if ((ci)); then
+  set_secret GH_CI_APP_ID '.id | tostring'
+  set_secret GH_CI_APP_PRIVATE_KEY '.pem'
+  set_secret GH_CI_APP_CLIENT_ID '.client_id'
+  set_secret GH_CI_APP_CLIENT_SECRET '.client_secret'
+  gh variable set GH_CI_APP_SLUG --body "$slug" --env "$secrets_env" --repo "$repo" || {
+    echo "create-app: writing GH_CI_APP_SLUG failed; credentials kept in $saved_file" >&2
+    echo "  retry without a new click: $0 $resume_args --from-file $saved_file" >&2
+    exit 1
+  }
+  rm -f "$saved_file"
+  echo "CI App secrets and slug written to environment '$secrets_env' of $repo; saved response deleted."
+  echo "Rerun cd-saas, then connect a GitHub runner organization from Workspace Settings → CI runners."
+  exit 0
+fi
+
 # GitHub Actions forbids secret names starting with GITHUB_ (HTTP 422), hence the GH_APP_ prefix.
 set_secret GH_APP_ID '.id | tostring'
 set_secret GH_APP_SLUG '.slug'
@@ -210,7 +233,6 @@ set_secret GH_APP_CLIENT_ID '.client_id'
 set_secret GH_APP_CLIENT_SECRET '.client_secret'
 
 app_id=$(jq -r '.id' "$saved_file")
-slug=$(jq -r '.slug' "$saved_file")
 rm -f "$saved_file"
 echo "App created: id $app_id, slug $slug"
 echo "Secrets written to environment '$secrets_env' of $repo; saved response deleted."

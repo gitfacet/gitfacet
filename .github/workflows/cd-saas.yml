@@ -15,7 +15,7 @@
 #   after smoke-staging SUCCEEDED in the same run and e2e-staging either SUCCEEDED or was skipped
 #   because STAGING_E2E_ENABLED != "true" (a failed or cancelled E2E blocks it). infra-ci.yml reads
 #   the same variable to allow the prod plan. deploy-production also refuses a commit that is no
-#   longer the head of main, dist release commits aside (re-run of an old run), and images that
+#   longer the head of main (a re-run of an old run), and images that
 #   staging no longer runs (re-run of failed jobs after rollback-staging). Before applying,
 #   deploy-staging and deploy-production run assert-auth-config.sh: the Better Auth secrets
 #   (production: and its own GitHub App) must be set, because a value missing from a GitHub
@@ -206,7 +206,7 @@ jobs:
               while IFS= read -r file; do
                 [[ -n "$file" ]] || continue
                 case "$file" in
-                  docs/*|openspec/*|dist/release/*|README.md|CLAUDE.md|LICENSE|SECURITY.md|CONTRIBUTING.md|CHANGELOG.md|.agents/*|.claude/*)
+                  docs/*|openspec/*|README.md|CLAUDE.md|LICENSE|SECURITY.md|CONTRIBUTING.md|CHANGELOG.md|.agents/*|.claude/*)
                     continue
                     ;;
                   *)
@@ -467,6 +467,13 @@ jobs:
       GH_APP_WEBHOOK_SECRET: ${{ secrets.GH_APP_WEBHOOK_SECRET }}
       GH_APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
       GH_APP_CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
+      GH_CI_APP_ID: ${{ secrets.GH_CI_APP_ID }}
+      GH_CI_APP_PRIVATE_KEY: ${{ secrets.GH_CI_APP_PRIVATE_KEY }}
+      GH_CI_APP_CLIENT_ID: ${{ secrets.GH_CI_APP_CLIENT_ID }}
+      GH_CI_APP_CLIENT_SECRET: ${{ secrets.GH_CI_APP_CLIENT_SECRET }}
+      GH_CI_APP_SLUG: ${{ vars.GH_CI_APP_SLUG }}
+      GH_CI_MODE: ${{ vars.GH_CI_MODE }}
+      GH_CI_OIDC_AUDIENCE: ${{ vars.GH_CI_OIDC_AUDIENCE }}
       GH_STORAGE_MODE: ${{ vars.GH_STORAGE_MODE }}
       GH_STORAGE_APP_ID: ${{ secrets.GH_STORAGE_APP_ID }}
       GH_STORAGE_APP_PRIVATE_KEY: ${{ secrets.GH_STORAGE_APP_PRIVATE_KEY }}
@@ -793,6 +800,13 @@ jobs:
       GH_APP_WEBHOOK_SECRET: ${{ secrets.GH_APP_WEBHOOK_SECRET }}
       GH_APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
       GH_APP_CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
+      GH_CI_APP_ID: ${{ secrets.GH_CI_APP_ID }}
+      GH_CI_APP_PRIVATE_KEY: ${{ secrets.GH_CI_APP_PRIVATE_KEY }}
+      GH_CI_APP_CLIENT_ID: ${{ secrets.GH_CI_APP_CLIENT_ID }}
+      GH_CI_APP_CLIENT_SECRET: ${{ secrets.GH_CI_APP_CLIENT_SECRET }}
+      GH_CI_APP_SLUG: ${{ vars.GH_CI_APP_SLUG }}
+      GH_CI_MODE: ${{ vars.GH_CI_MODE }}
+      GH_CI_OIDC_AUDIENCE: ${{ vars.GH_CI_OIDC_AUDIENCE }}
       GH_STORAGE_MODE: ${{ vars.GH_STORAGE_MODE }}
       GH_STORAGE_APP_ID: ${{ secrets.GH_STORAGE_APP_ID }}
       GH_STORAGE_APP_PRIVATE_KEY: ${{ secrets.GH_STORAGE_APP_PRIVATE_KEY }}
@@ -869,10 +883,9 @@ jobs:
   # either succeeded or was skipped because STAGING_E2E_ENABLED is not "true" (its prerequisites,
   # infra/README.md section 7, are not met yet). A failed or cancelled E2E blocks production.
   # Only a run triggered by ci on main deploys production: a manual dispatch deploys nothing.
-  # Its first step stops the job when the commit is no longer the head of main, apart from the
-  # dist release commits cd-dist.yml pushes (a re-run of an old run, possible for 30 days, would
-  # otherwise ship an older commit). Before anything is built, it also stops when staging no
-  # longer runs the images deploy-staging deployed in this run (assert-staging-runs.sh).
+  # Its first step stops the job when the commit is no longer the head of main (otherwise it
+  # could ship an older commit). Before anything is built, it also stops when staging no longer
+  # runs the images deploy-staging deployed in this run (assert-staging-runs.sh).
   # No human approval: the GitHub "production" environment has no protection rule (required
   # reviewers are not available for a private repository on the current plan).
   deploy-production:
@@ -927,6 +940,13 @@ jobs:
       GH_APP_WEBHOOK_SECRET: ${{ secrets.GH_APP_WEBHOOK_SECRET }}
       GH_APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
       GH_APP_CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
+      GH_CI_APP_ID: ${{ secrets.GH_CI_APP_ID }}
+      GH_CI_APP_PRIVATE_KEY: ${{ secrets.GH_CI_APP_PRIVATE_KEY }}
+      GH_CI_APP_CLIENT_ID: ${{ secrets.GH_CI_APP_CLIENT_ID }}
+      GH_CI_APP_CLIENT_SECRET: ${{ secrets.GH_CI_APP_CLIENT_SECRET }}
+      GH_CI_APP_SLUG: ${{ vars.GH_CI_APP_SLUG }}
+      GH_CI_MODE: ${{ vars.GH_CI_MODE }}
+      GH_CI_OIDC_AUDIENCE: ${{ vars.GH_CI_OIDC_AUDIENCE }}
       GH_STORAGE_MODE: ${{ vars.GH_STORAGE_MODE }}
       GH_STORAGE_APP_ID: ${{ secrets.GH_STORAGE_APP_ID }}
       GH_STORAGE_APP_PRIVATE_KEY: ${{ secrets.GH_STORAGE_APP_PRIVATE_KEY }}
@@ -1203,6 +1223,13 @@ jobs:
       GH_APP_WEBHOOK_SECRET: ${{ secrets.GH_APP_WEBHOOK_SECRET }}
       GH_APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
       GH_APP_CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
+      GH_CI_APP_ID: ${{ secrets.GH_CI_APP_ID }}
+      GH_CI_APP_PRIVATE_KEY: ${{ secrets.GH_CI_APP_PRIVATE_KEY }}
+      GH_CI_APP_CLIENT_ID: ${{ secrets.GH_CI_APP_CLIENT_ID }}
+      GH_CI_APP_CLIENT_SECRET: ${{ secrets.GH_CI_APP_CLIENT_SECRET }}
+      GH_CI_APP_SLUG: ${{ vars.GH_CI_APP_SLUG }}
+      GH_CI_MODE: ${{ vars.GH_CI_MODE }}
+      GH_CI_OIDC_AUDIENCE: ${{ vars.GH_CI_OIDC_AUDIENCE }}
       GH_STORAGE_MODE: ${{ vars.GH_STORAGE_MODE }}
       GH_STORAGE_APP_ID: ${{ secrets.GH_STORAGE_APP_ID }}
       GH_STORAGE_APP_PRIVATE_KEY: ${{ secrets.GH_STORAGE_APP_PRIVATE_KEY }}

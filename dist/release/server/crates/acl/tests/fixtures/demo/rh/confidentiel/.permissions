@@ -1,5 +1,0 @@
-version: 2
-# Invisible subfolder: even its name is hidden from @rh members.
-inherit: false
-grants:
-  "@rh-directors": admin

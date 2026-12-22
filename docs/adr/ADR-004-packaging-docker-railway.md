@@ -27,3 +27,6 @@ The gateway must run next to hardened josh-proxy, in front of the company's GitH
 - **Public image** (Docker Hub, public GitHub registry): would expose a private project.
 - **E2E suite on the Railway instance**: would depend on the network and on secrets, not reproducible.
 - **Cloud Run or Fly without disk**: costly cold start for josh (repository cache), not measured outside a local workstation.
+
+
+**2026-12-22 note.** The generated `dist/release` tree and the `cd-dist`/`cd-demo` chain were removed. `cd-e2e-live` assembles an ephemeral directory, tests one image, and the SaaS workflow remains the delivery path.

@@ -34,11 +34,19 @@ This index was audited against the repository at **December 13, 2026**. The cano
 | [ADR-023](ADR-023-dag-merges-and-rewrite-recovery.md) | Deterministic projection of upstream merges and safe recovery of rewritten facets | Proposed | December 19, 2026 |
 | [ADR-024](ADR-024-main-governed-branches.md) | Main-governed multi-branch support | Proposed | December 20, 2026 |
 | [ADR-025](ADR-025-filtered-pull-requests.md) | Native pull requests with whole-request visibility | Proposed | December 21, 2026 |
-| [ADR-026](ADR-026-ci-secrets-and-isolated-runners.md) | Write-only CI secrets in `.permissions` and isolated GitHub runners | Proposed | December 21, 2026 |
-| [ADR-027](ADR-027-formal-verification-architecture.md) | Four-pillar formal assurance architecture across the kernel, protocols, implementations and routes | Proposed | December 21, 2026 |
+| [ADR-026](ADR-026-ci-secrets-and-isolated-runners.md) | Write-only CI secrets in `.permissions` and isolated Fly Machines with optional GitHub BYO | Accepted | December 22, 2026 |
+| [ADR-027](ADR-027-formal-verification-architecture.md) | Formal verification architecture, trusted computing base and scope limitations | Proposed | December 21, 2026 |
 | [ADR-028](ADR-028-rust-github-app-control-plane.md) | Rust GitHub App control plane and zero-GitHub-data-plane web boundary | Proposed | December 21, 2026 |
+| [ADR-029](ADR-029-intra-facet-symlinks.md) | Opt-in strictly intra-facet symbolic links | Proposed; current gateway remains fail-closed | December 21, 2026 |
 
 ADR-022 is reserved by [the external repository proposal](https://github.com/gitfacet/gitfacet/pull/274).
+
+### Trusted Computing Base (TCB) & Scope Limitations
+
+[ADR-027](ADR-027-formal-verification-architecture.md) separates 62 Lean model theorems,
+bounded Stateright and Kani checks, and implementation evidence from 40 vectors and live
+differential testing. Commit metadata and DAG topology are shared. The production TCB
+remains unproven. End-to-end confidentiality is therefore not mathematically proven.
 
 ### Runtime Josh notes
 
@@ -57,7 +65,7 @@ Status as of **December 13, 2026**. The detailed evidence, defaults and human ac
 4. **Issue #68 is superseded by ADR-021.** The single-tenant OSS gateway and image use native `FacetEngine` materialized facets. Historical JoshPool code may remain only in the oracle test toolchain and is not a production dependency.
 5. **Google Workspace service-account support needs a code-level gate.** The current OIDC implementation validates `ORG_DOMAIN` against every email and therefore cannot yet accept a `*.gserviceaccount.com` email while `ORG_DOMAIN` is the Workspace domain. Issue #14 must not be declared deployed until the service-account branch and live Google smoke test pass.
 
-The following points are confirmed in code or documentation and are no longer open decisions: the `gfct` login flow, O1's directory-backed (`iss`, `sub`) identity model, O2's administrator-only repository connection, O3's inclusion of SaaS modules in the private `dist/release/` tree, V3's removal of the forwarded-header check, and V4's `su-exec` privilege drop. O4 (josh port reachability on a shared Railway private network), O5 (cache deletion after an App uninstall), and V5 (long-run pack-count behavior in staging) remain operational trade-offs or observations.
+The following points are confirmed in code or documentation and are no longer open decisions: the `gfct` login flow, O1's directory-backed (`iss`, `sub`) identity model, O2's administrator-only repository connection, O3's inclusion of SaaS modules in the generated distribution tree, V3's removal of the forwarded-header check, and V4's `su-exec` privilege drop. O4 (josh port reachability on a shared Railway private network), O5 (cache deletion after an App uninstall), and V5 (long-run pack-count behavior in staging) remain operational trade-offs or observations.
 
 ## Writing a record
 

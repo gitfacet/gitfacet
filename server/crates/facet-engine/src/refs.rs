@@ -15,11 +15,9 @@ fn hardened_git(repo: &Path) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0");
     command
 }
-// The namespace is a fixed-width hex Sha256. Only short head names can follow it.
+// Facets mirror every valid Git head. Push admission may apply a stricter policy.
 fn valid_facet_branch(branch: &str) -> bool {
     valid_head_name(branch)
-        && !branch.starts_with("refs/")
-        && !branch.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 /// Invalid input yields an empty (unresolvable) ref for existing string-based readers.
@@ -414,7 +412,6 @@ mod tests {
             "a\0b",
             "a\tb",
             "a b",
-            "a\u{a0}b",
             "a..b",
             "a@{b",
             "/main",
@@ -423,9 +420,6 @@ mod tests {
             "a/.hidden",
             "a.lock/b",
             "main.",
-            "refs/facets-meta/other/f2m",
-            "refs/heads/main",
-            "refs/namespaces/other",
         ] {
             assert!(branch_ref(&hash, branch).is_empty(), "{branch:?}");
             assert!(upstream_ref(&hash, branch).is_empty(), "{branch:?}");
@@ -441,6 +435,51 @@ mod tests {
                 Err(EngineError::InvalidRules)
             );
         }
+    }
+
+    #[test]
+    fn every_push_accepted_branch_has_a_projectable_reference() {
+        for branch in [
+            "main",
+            "feature/topic",
+            "feat/élan+2",
+            "a\u{a0}b",
+            "refs/heads/main",
+            &"a".repeat(255),
+        ] {
+            assert!(gitacl_core::fsutil::valid_push_branch_name(branch));
+            assert!(!branch_ref(&Sha256([0xab; 32]), branch).is_empty());
+        }
+        for branch in ["-lead", "@", "HEAD", &"a".repeat(256)] {
+            assert!(!gitacl_core::fsutil::valid_push_branch_name(branch));
+        }
+    }
+
+    #[test]
+    fn every_valid_head_has_a_projectable_reference() {
+        let hash = Sha256([0xab; 32]);
+        for branch in [
+            "a\u{a0}b",
+            "refs/facets-meta/other/f2m",
+            "refs/heads/main",
+            "refs/namespaces/other",
+            "-lead",
+            "@",
+            "HEAD",
+            &"a".repeat(256),
+        ] {
+            assert!(valid_head_name(branch));
+            let prefix = format!("refs/namespaces/facets/refs/namespaces/{hash}/refs/heads/");
+            assert_eq!(branch_ref(&hash, branch), format!("{prefix}{branch}"));
+            assert_eq!(
+                upstream_ref(&hash, branch),
+                format!("refs/facets-meta/{hash}/upstream/{branch}")
+            );
+        }
+        let other = Sha256([0xcd; 32]);
+        let other_f2m = f2m_ref(&other);
+        assert_ne!(branch_ref(&hash, "refs/facets-meta/other/f2m"), other_f2m);
+        assert_ne!(upstream_ref(&hash, "refs/facets-meta/other/f2m"), other_f2m);
     }
 
     #[test]

@@ -46,6 +46,7 @@ use gitacl_core::{
     FanoutRequest, FanoutTarget, IdentityProvider, Oid, PolicyStore, ProjectRequest,
     ProjectionMode, RepoSession, Secret, TenantContext, TenantResolver,
 };
+use serde_json::json;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
@@ -74,9 +75,6 @@ fn failed_step(e: &anyhow::Error) -> &'static str {
 /// Declared length of Git's pre-flight request (body `0000`).
 const PREFLIGHT_LEN: u64 = 4;
 const ZERO_ID: &str = "0000000000000000000000000000000000000000";
-/// Explicit bound for branch names accepted by receive-pack. Git permits longer refnames,
-/// while the gateway keeps names bounded before they enter URLs, logs, or CAS arguments.
-const MAX_BRANCH_NAME_BYTES: usize = 255;
 /// Slack for ref commands beyond the maximum packfile size.
 const COMMANDS_SLACK: usize = 1 << 20;
 /// `ng` reason displayed by git (`! [remote rejected] main -> main (…)`).
@@ -108,6 +106,61 @@ const ANCESTRY_MAX_COMMITS: usize = 100;
 /// and its children (`RLIMIT_FSIZE`), objects kept in a single pack (`fetch.unpackLimit=1`),
 /// so the limit bounds the whole download. Beyond it, git is stopped and the outcome is unknown.
 const ANCESTRY_MAX_BYTES: u64 = 50 << 20;
+impl<T, I, P, F> App<T, I, P, F>
+where
+    T: TenantResolver + 'static,
+    I: IdentityProvider + 'static,
+    P: PolicyStore + 'static,
+    F: FacetStore + 'static,
+{
+    pub(crate) async fn notify_ci_push_unlocked(
+        &self,
+        tenant: &TenantContext,
+        identity: &AuthenticatedIdentity,
+        body: Vec<u8>,
+    ) {
+        if self
+            .gw
+            .tenants
+            .notify_ci_push(tenant, identity, &body)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                error_kind = "ci_dispatch_unavailable",
+                "CI notification unavailable after accepted push"
+            );
+        }
+    }
+
+    async fn release_write_guard_and_notify_ci(
+        &self,
+        write_guard: tokio::sync::OwnedMutexGuard<()>,
+        tenant: &TenantContext,
+        identity: &AuthenticatedIdentity,
+        body: Vec<u8>,
+    ) {
+        drop(write_guard);
+        self.notify_ci_push_unlocked(tenant, identity, body).await;
+    }
+
+    async fn rollback_inserted_provenance(
+        &self,
+        session: &RepoSession,
+        identity: &AuthenticatedIdentity,
+        inserted: &[String],
+        person: &str,
+    ) {
+        if inserted.is_empty() {
+            return;
+        }
+        let _ = self
+            .gw
+            .tenants
+            .rollback_branch_pushers(&session.tenant, identity, inserted, person)
+            .await;
+    }
+}
 
 impl<T, I, P, F> App<T, I, P, F>
 where
@@ -963,7 +1016,70 @@ where
             .context(PushStep("replay"))?
         };
         let replay_ms = replay_started.elapsed().as_millis() as u64;
+        // Branch provenance is durable and fail-closed. It must be recorded before any upstream write.
+        let mut unmerged_commits = Vec::<String>::new();
+        let mut unmerged_commits_truncated = false;
+        let mut inserted_provenance = Vec::<String>::new();
+        if !is_main && !cmd.is_delete() {
+            let range = format!("{replay_parent}..{tip}");
+            let provenance = work.output(&["rev-list", &range]).await?;
+            if !provenance.status.success() {
+                return Ok(Verdict::Http(unavailable()));
+            }
+            let commits: Vec<String> = String::from_utf8_lossy(&provenance.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|sha| is_commit_id(sha))
+                .map(str::to_string)
+                .collect();
+            let unmerged_range = format!("{}..{tip}", policy.main_head);
+            let unmerged = work
+                .output(&["rev-list", "--max-count=513", &unmerged_range])
+                .await?;
+            if unmerged.status.success() {
+                let mut list: Vec<String> = String::from_utf8_lossy(&unmerged.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|sha| is_commit_id(sha))
+                    .map(str::to_string)
+                    .collect();
+                if list.len() > 512 {
+                    list.truncate(512);
+                    unmerged_commits_truncated = true;
+                }
+                unmerged_commits = list;
+            } else {
+                unmerged_commits = commits.iter().take(512).cloned().collect();
+                unmerged_commits_truncated = commits.len() > 512;
+            }
+            match app
+                .gw
+                .tenants
+                .record_branch_pushers(&s.tenant, identity, &commits, branch_user)
+                .await
+            {
+                Ok(inserted) => inserted_provenance = inserted,
+                Err(_) => {
+                    tracing::warn!(
+                        error_kind = "ci_branch_provenance_unavailable",
+                        "branch push refused before upstream write"
+                    );
+                    return Ok(Verdict::Http(unavailable()));
+                }
+            }
+        }
         let target = format!("{}:{}", if cmd.is_delete() { "" } else { &tip }, cmd.name);
+        // Re-read the authoritative default-branch head immediately before the upstream write.
+        // The admission snapshot may have become stale while the pack was being validated.
+        if is_main {
+            let live_main = match app.current_head(s).await {
+                Ok(head) => head,
+                Err(response) => return Ok(Verdict::Http(response)),
+            };
+            if live_main != head {
+                return refuse(Code::FastForward);
+            }
+        }
         // Condition Git's ref update on `refs/heads/<branch> == H` (catching both prior rollbacks
         // and advances before sending any packfile). Still confirm via read-back below: `(stale
         // info)` settles conflicts cleanly, while a positive read-back (`Tip`/`Descendant`) still
@@ -976,6 +1092,8 @@ where
         // whose response was dropped just before stops here, nothing written: its task is being
         // aborted, which takes effect at this await (nothing recorded, as for any cancellation).
         if !write_starting() {
+            app.rollback_inserted_provenance(s, identity, &inserted_provenance, branch_user)
+                .await;
             tracing::info!(user_id = %log_id(user), "push cancelled before the upstream write: nothing written");
             return std::future::pending().await;
         }
@@ -985,9 +1103,20 @@ where
             // window. The lease below still protects the pushed branch itself.
             let fresh_main = match app.gw.policy.branches_only(s).await {
                 Ok(snapshot) => snapshot,
-                Err(error) => return Ok(Verdict::Http(app.rules_failure(s, user, &error).await)),
+                Err(error) => {
+                    app.rollback_inserted_provenance(
+                        s,
+                        identity,
+                        &inserted_provenance,
+                        branch_user,
+                    )
+                    .await;
+                    return Ok(Verdict::Http(app.rules_failure(s, user, &error).await));
+                }
             };
             if fresh_main.heads.get(default) != Some(&policy.main_head) {
+                app.rollback_inserted_provenance(s, identity, &inserted_provenance, branch_user)
+                    .await;
                 return refuse(Code::FastForward);
             }
         }
@@ -1124,6 +1253,11 @@ where
                 if done.seen == Observed::Descendant {
                     tracing::info!(user_id = %log_id(user), "replayed commit already below a newer upstream tip");
                 }
+                let changed_paths: Vec<String> = pushed
+                    .iter()
+                    .flat_map(|c| c.changes.iter().map(|change| change.path.clone()))
+                    .collect();
+                let notify = serde_json::to_vec(&json!({"trigger_event": if is_main { "push:main" } else { "push:branch" }, "repo_id": s.tenant.repo, "ref": target_branch, "head_sha": tip, "trigger_identity": identity.person, "changed_paths": changed_paths, "unmerged_commits": unmerged_commits, "unmerged_commits_truncated": unmerged_commits_truncated, "permissions_changed": is_main && changed_paths.iter().any(|path| path == ".permissions" || path.ends_with("/.permissions"))})).unwrap_or_default();
                 let refreshed = match app.gw.policy.branches_locked(s).await {
                     Ok(snapshot) => {
                         app.remember_branches(s, snapshot.clone());
@@ -1164,6 +1298,13 @@ where
                             }
                         }
                     }
+                    app.release_write_guard_and_notify_ci(
+                        _write_guard,
+                        &s.tenant,
+                        identity,
+                        notify,
+                    )
+                    .await;
                     return Ok(Verdict::Accepted {
                         head,
                         new: cmd.new.clone(),
@@ -1262,7 +1403,13 @@ where
                                     .await;
                             }
                         }
-                        drop(_write_guard);
+                        app.release_write_guard_and_notify_ci(
+                            _write_guard,
+                            &s.tenant,
+                            identity,
+                            notify,
+                        )
+                        .await;
                         let author_ms = publication.elapsed().as_millis();
                         let mut obsolete = Vec::new();
                         if perms_changed {
@@ -1360,10 +1507,22 @@ where
                             "push publication"
                         );
                     } else {
-                        drop(_write_guard);
+                        app.release_write_guard_and_notify_ci(
+                            _write_guard,
+                            &s.tenant,
+                            identity,
+                            notify,
+                        )
+                        .await;
                     }
                 } else {
-                    drop(_write_guard);
+                    app.release_write_guard_and_notify_ci(
+                        _write_guard,
+                        &s.tenant,
+                        identity,
+                        notify,
+                    )
+                    .await;
                 }
                 let rights_changed = app
                     .gw
@@ -1391,6 +1550,15 @@ where
             }
             PushOutcome::Unknown => Ok(Verdict::Unknown),
             PushOutcome::Refused { .. } => {
+                if !is_main {
+                    app.rollback_inserted_provenance(
+                        s,
+                        identity,
+                        &inserted_provenance,
+                        branch_user,
+                    )
+                    .await;
+                }
                 if done.failure == UpstreamFailure::Conflict {
                     if let Ok(snapshot) = app.gw.policy.branches_locked(s).await {
                         app.remember_branches(s, snapshot);
@@ -2189,11 +2357,7 @@ fn too_big(branch_ref: &str) -> Response<Body> {
 /// This mirrors `git check-ref-format --branch` for the refname grammar used by the gateway.
 fn command_branch(name: &str) -> Option<&str> {
     let branch = name.strip_prefix("refs/heads/")?;
-    (gitacl_core::fsutil::valid_head_name(branch)
-        && branch.len() <= MAX_BRANCH_NAME_BYTES
-        && !branch.starts_with('-')
-        && !matches!(branch, "@" | "HEAD"))
-    .then_some(branch)
+    gitacl_core::fsutil::valid_push_branch_name(branch).then_some(branch)
 }
 
 fn create_refusal(name: &str) -> Verdict {
@@ -2948,8 +3112,7 @@ impl Work {
         let listing = self.run_index(&["ls-files", "-z"], b"").await?;
         let mut tree = PathSet::default();
         for path in listing.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-            let path = std::str::from_utf8(path).context("replay: non-UTF-8 tree path")?;
-            tree.insert(path);
+            tree.insert(&String::from_utf8_lossy(path));
         }
         let mut parent = head.to_string();
         for c in pushed {
@@ -3181,7 +3344,9 @@ impl Work {
         let sizes = self.sizes(&oids).await?;
         let mut changes = Vec::with_capacity(raw.len());
         for d in raw {
-            let old = self.entry(d.old_mode, &d.old_oid, &sizes, None).await?;
+            let old = self
+                .entry(d.old_mode, &d.old_oid, &sizes, Some(&d.path))
+                .await?;
             let new = self
                 .entry(d.new_mode, &d.new_oid, &sizes, Some(&d.path))
                 .await?;
@@ -3369,6 +3534,7 @@ fn parse_raw_diff(out: &[u8]) -> Result<Vec<RawDiff>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gitacl_core::MAX_BRANCH_NAME_BYTES;
 
     const BASE: &str = "1111111111111111111111111111111111111111";
     const TIP: &str = "2222222222222222222222222222222222222222";
@@ -5163,6 +5329,11 @@ Done\n";
         assert_eq!(d[1].new_mode, 0);
         assert_eq!(d[2].new_mode, MODE_GITLINK);
         assert!(parse_raw_diff(b"garbage\0x\0").is_err());
+        assert!(parse_raw_diff(
+            b":000000 100644 0000000000000000000000000000000000000000 \
+1111111111111111111111111111111111111111 A\0x/\xffsecret\0"
+        )
+        .is_err());
         assert!(parse_raw_diff(b"").unwrap().is_empty());
     }
 
@@ -5180,21 +5351,25 @@ Done\n";
                 String::from_utf8(id).unwrap().trim().to_string()
             }
         };
-        let (secret, notes, new_notes, extra) = (
+        let (secret, notes, new_notes, extra, weird_secret) = (
             blob("secret").await,
             blob("notes").await,
             blob("notes v2").await,
             blob("new").await,
+            blob("non-utf8 secret").await,
         );
-        // H: a hidden folder (rh/direction/) and a visible file.
-        let index =
-            format!("100644 {secret}\trh/direction/grille.md\0100644 {notes}\tdev/notes.md\0");
-        work.run_index(
-            &["update-index", "-z", "--add", "--index-info"],
-            index.as_bytes(),
-        )
-        .await
-        .unwrap();
+        // H: a hidden folder (rh/direction/), a visible file, and an old path with non-UTF-8
+        // bytes. The latter must remain in the collision set without making an untouched push
+        // fail.
+        let mut index =
+            format!("100644 {secret}\trh/direction/grille.md\0100644 {notes}\tdev/notes.md\0")
+                .into_bytes();
+        index.extend_from_slice(format!("100644 {weird_secret}\tx/").as_bytes());
+        index.push(0xff);
+        index.extend_from_slice(b"secret\0");
+        work.run_index(&["update-index", "-z", "--add", "--index-info"], &index)
+            .await
+            .unwrap();
         let tree = String::from_utf8(work.run_index(&["write-tree"], b"").await.unwrap()).unwrap();
         let commit = |tree: &str, msg: &str| {
             format!(
@@ -5242,10 +5417,22 @@ Done\n";
         let parent = work.run(&["rev-parse", &format!("{tip}^")]).await.unwrap();
         assert_eq!(parent.trim(), head);
         let files = work
-            .run(&["ls-tree", "-r", "--name-only", &tip])
+            .run_bytes(
+                &[
+                    "-c",
+                    "core.quotePath=false",
+                    "ls-tree",
+                    "-r",
+                    "--name-only",
+                    &tip,
+                ],
+                b"",
+            )
             .await
             .unwrap();
-        assert_eq!(files, "dev/a.md\ndev/notes.md\nrh/direction/grille.md\n");
+        assert!(files
+            .windows(b"x/\xffsecret\n".len())
+            .any(|w| w == b"x/\xffsecret\n"));
         let msg = work
             .run(&["log", "-1", "--format=%an|%s", &tip])
             .await
@@ -5253,10 +5440,15 @@ Done\n";
         assert_eq!(msg.trim(), "A|push");
         // A file replacing the hidden folder: replay fails, nothing is overwritten.
         let collide = vec![PushCommit {
-            id: pushed_c,
+            id: pushed_c.clone(),
             changes: vec![change("rh/direction", entry(&extra))],
         }];
         assert!(work.replay_on(&head, &collide).await.is_err());
+        let non_utf8_collision = vec![PushCommit {
+            id: pushed_c.clone(),
+            changes: vec![change("x", entry(&extra))],
+        }];
+        assert!(work.replay_on(&head, &non_utf8_collision).await.is_err());
         drop(work);
         let _ = std::fs::remove_dir_all(&state);
     }

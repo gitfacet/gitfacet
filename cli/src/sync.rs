@@ -10,7 +10,7 @@ pub(crate) mod status;
 use anyhow::{bail, Context, Result};
 use clap::Args;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -109,7 +109,7 @@ pub fn run(args: SyncArgs) -> Result<std::process::ExitCode> {
 }
 
 fn command(root: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::gitcmd::command();
     cmd.arg("-C")
         .arg(root)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -120,7 +120,6 @@ fn command(root: &Path) -> Command {
         .stdin(Stdio::null())
         .stderr(Stdio::null());
     for setting in [
-        "core.hooksPath=/dev/null",
         "maintenance.auto=false",
         "gc.auto=0",
         "rebase.autoStash=false",
@@ -129,7 +128,6 @@ fn command(root: &Path) -> Command {
         "rerere.enabled=false",
         "merge.renames=false",
         "commit.gpgSign=false",
-        "http.followRedirects=false",
         "http.lowSpeedLimit=1",
         "http.lowSpeedTime=30",
     ] {
@@ -532,7 +530,14 @@ fn commits(root: &Path, base: &str, head: &str) -> Result<Vec<String>> {
 #[derive(PartialEq)]
 struct Changes {
     paths: Vec<String>,
-    operations: Vec<String>,
+    operations: Vec<Operation>,
+}
+
+#[derive(PartialEq)]
+enum Operation {
+    Add(String),
+    Delete(String),
+    Modify(String, String),
 }
 
 fn changed_paths(root: &Path, commit: &str) -> Result<Changes> {
@@ -564,13 +569,17 @@ fn changed_paths(root: &Path, commit: &str) -> Result<Changes> {
             || !matches!(after, "100644" | "100755" | "000000")
             || path.contains('\\')
             || path.chars().any(char::is_control)
-            || acl::is_policy_file(path)
-            || path.starts_with(".org/")
+            || acl::push_policy::is_replay_protected(path)
         {
             bail!("unsupported change");
         }
         changes.paths.push(path.to_owned());
-        changes.operations.push(format!("{before} {after} {op}"));
+        changes.operations.push(match (op, before, after) {
+            ("A", "000000", mode) => Operation::Add(mode.into()),
+            ("D", mode, "000000") => Operation::Delete(mode.into()),
+            ("M", from, to) => Operation::Modify(from.into(), to.into()),
+            _ => bail!("unsupported operation"),
+        });
     }
     if changes.paths.is_empty() {
         bail!("empty change");
@@ -578,9 +587,30 @@ fn changed_paths(root: &Path, commit: &str) -> Result<Changes> {
     Ok(changes)
 }
 
-fn visible(root: &Path, tip: &str, path: &str) -> Result<bool> {
-    let entry = git_bytes(root, &["ls-tree", "-z", tip, "--", path])?;
-    Ok(entry.starts_with(b"100644 blob ") || entry.starts_with(b"100755 blob "))
+/// Check the first operation on each path against the actual replay base.
+/// Later operations see the preceding local patches (e.g. add then edit).
+/// Every commit still goes through replay-check and exact patch verification.
+fn replay_blocker(
+    root: &Path,
+    target: &str,
+    diff: &Changes,
+    touched: &mut BTreeSet<String>,
+) -> Result<Option<&'static str>> {
+    let mut collision = false;
+    for (path, operation) in diff.paths.iter().zip(&diff.operations) {
+        if !touched.insert(path.clone()) {
+            continue;
+        }
+        let entry = git_bytes(root, &["ls-tree", "-z", target, "--", path])?;
+        if matches!(operation, Operation::Add(_)) {
+            // Even identical add/add would silently drop a change during rebase.
+            // Check remaining sources too, regardless of rename path ordering.
+            collision |= !entry.is_empty();
+        } else if !entry.starts_with(b"100644 blob ") && !entry.starts_with(b"100755 blob ") {
+            return Ok(Some("unavailable_path"));
+        }
+    }
+    Ok(collision.then_some("replay_conflict"))
 }
 
 fn metadata(root: &Path, commit: &str) -> Result<Vec<u8>> {
@@ -851,17 +881,15 @@ fn local_child_sync(
         }
     }
     let mut changes = Vec::new();
+    let mut touched = BTreeSet::new();
     for (pos, commit) in originals.iter().enumerate() {
         let Ok(diff) = changed_paths(root, commit) else {
             return pause(pos, "unsupported_change", out);
         };
-        if diff.operations.iter().any(|op| op.ends_with(" A")) {
-            return pause(pos, "new_path", out);
-        }
-        for path in &diff.paths {
-            if !visible(root, p_remote_tip, path).map_err(|_| Stop::Base)? {
-                return pause(pos, "unavailable_path", out);
-            }
+        if let Some(reason) =
+            replay_blocker(root, &p_new, &diff, &mut touched).map_err(|_| Stop::Base)?
+        {
+            return pause(pos, reason, out);
         }
         changes.push(diff);
     }
@@ -1276,7 +1304,9 @@ fn sync_branch(
 fn fetch_tracked(root: &Path, host: &Binding, merge_ref: &str, track: &str) -> SyncResult<()> {
     // Disable opportunistic updates through remote.origin.fetch. Inspect only
     // Git's own C-locale diagnostics from this fetch, never a later snapshot.
-    let fetch = command(root)
+    let mut cmd = command(root);
+    crate::gitcmd::remote_options(&mut cmd, root)?;
+    let fetch = cmd
         .env("LC_ALL", "C")
         .args([
             "fetch",
@@ -1489,6 +1519,7 @@ fn synchronize(
 
     let ahead = !rewrite && !contained && ancestor(root, &new, head)?;
     let mut changes = Vec::new();
+    let mut touched = BTreeSet::new();
     if !ahead || target.local {
         for (pos, c) in originals.iter().enumerate() {
             if ancestor(root, c, &new)? {
@@ -1497,10 +1528,8 @@ fn synchronize(
             let Ok(diff) = changed_paths(root, c) else {
                 return pause(pos, "unsupported_change", out);
             };
-            for path in &diff.paths {
-                if !visible(root, &new, path)? {
-                    return pause(pos, "unavailable_path", out);
-                }
+            if let Some(reason) = replay_blocker(root, &new, &diff, &mut touched)? {
+                return pause(pos, reason, out);
             }
             changes.push(diff);
         }
@@ -1530,14 +1559,6 @@ fn synchronize(
     } else {
         for (pos, diff) in changes.iter().enumerate() {
             check(pos, &diff.paths, out)?;
-        }
-        // A creation is never an automatic replay, even when N happens to
-        // contain a file at the destination of a rename.
-        if let Some(pos) = changes
-            .iter()
-            .position(|diff| diff.operations.iter().any(|op| op.ends_with(" A")))
-        {
-            return pause(pos, "new_path", out);
         }
         if ahead {
             // Already based on the fresh tip. Check local-only changes even
@@ -1686,9 +1707,41 @@ pub(crate) fn pull_endpoint(root: &Path) -> Result<(String, String)> {
     ))
 }
 
+/// Resolve the authenticated secrets endpoint under the exact clone binding.
+pub(crate) fn secret_endpoint(root: &Path) -> Result<(String, String)> {
+    let binding = Binding::load(root, &Store::load()?)
+        .context("sign in to this repository's origin first")?;
+    if !binding.path.ends_with(".git") || binding.service {
+        bail!("a GitFacet repository and user profile are required");
+    }
+    Ok((
+        format!("{}{}/gitfacet/secrets", binding.origin, binding.path),
+        binding.token(root)?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::fetch_stderr_indicates_access_unavailable;
+
+    #[test]
+    fn sync_never_uses_file_or_ext_even_with_permissive_config() {
+        let root = std::env::current_dir().unwrap();
+        for (protocol, url) in [("file", "file:///nonexistent"), ("ext", "ext::false")] {
+            let out = super::command(&root)
+                .env("LC_ALL", "C")
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", format!("protocol.{protocol}.allow"))
+                .env("GIT_CONFIG_VALUE_0", "always")
+                .args(["ls-remote", url])
+                .stderr(std::process::Stdio::piped())
+                .output()
+                .unwrap();
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr)
+                .contains(&format!("transport '{protocol}' not allowed")));
+        }
+    }
 
     #[test]
     fn fetch_stderr_classifies_missing_ref_and_auth_failures_as_access_unavailable() {

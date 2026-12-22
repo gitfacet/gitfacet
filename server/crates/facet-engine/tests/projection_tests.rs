@@ -254,6 +254,42 @@ fn project_preserves_gitlink_symlink_and_executable_modes() {
 }
 
 #[test]
+fn project_keeps_readable_sibling_next_to_excluded_underscore_directory() {
+    let fixture = Fixture::new();
+    std::fs::create_dir_all(fixture.work.join("docs/_")).unwrap();
+    std::fs::write(fixture.work.join("docs/_/secret"), b"hidden").unwrap();
+    std::fs::write(fixture.work.join("docs/item"), b"visible").unwrap();
+    std::fs::write(fixture.work.join("root"), b"visible").unwrap();
+    let head = fixture.commit("underscore exclusion");
+
+    let mut native_rule = rule(&[""], &[]);
+    native_rule.exclude_paths = vec!["docs/_".into()];
+    let outcome = project_request(
+        &fixture,
+        head,
+        with_rules(vec![native_rule]),
+        ProjectionMode::Rebuild,
+        None,
+    );
+    let tip = outcome
+        .facet_tip
+        .expect("projection should contain visible files");
+    let tree = Command::new("git")
+        .arg("-C")
+        .arg(fixture.facets.path())
+        .args(["ls-tree", "-r", "--name-only", &tip.to_hex()])
+        .output()
+        .unwrap();
+    assert!(tree.status.success());
+    let paths = String::from_utf8(tree.stdout).unwrap();
+    let paths: Vec<_> = paths.lines().collect();
+    assert!(paths.contains(&"docs/item"));
+    assert!(paths.contains(&"root"));
+    assert!(!paths.contains(&"docs/_"));
+    assert!(!paths.contains(&"docs/_/secret"));
+}
+
+#[test]
 fn project_handles_linear_merge_and_redundant_ancestors() {
     let fixture = Fixture::new();
     std::fs::write(fixture.work.join("visible"), b"one").unwrap();
@@ -511,6 +547,20 @@ fn freshness_gate_reports_serve_update_corruption_fence_and_identity() {
     assert!(matches!(
         gate.check(fixture.main.path(), fixture.facets.path(), &request, &EngineConfig::default()).unwrap(),
         FreshnessDecision::ServeNow { facet_tip, .. } if facet_tip == outcome.facet_tip
+    ));
+    let mut invalid_rules = request.clone();
+    invalid_rules.key.filter_hash = Sha256([9; 32]);
+    assert!(matches!(
+        gate.check(
+            fixture.main.path(),
+            fixture.facets.path(),
+            &invalid_rules,
+            &EngineConfig::default()
+        ),
+        Ok(FreshnessDecision::NeverServe {
+            reason: NeverServeReason::InvalidRules,
+            ..
+        })
     ));
     let mut update = request.clone();
     update.remote_head = newer_head;

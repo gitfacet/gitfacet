@@ -11,16 +11,18 @@ TypeScript policy helper and the web route surface exposed to parity drift.
 ## What changes
 
 - Add a dependency-free Lean 4 v4.36.0 kernel under `formal/lean/` with zero `sorry` and zero
-  custom axioms. It models the complete pure security kernel, proves the listed unbounded
-  confidentiality, history and push theorems, and emits canonical JSON vectors.
+  custom axioms. Freeze the 62 audited model theorems, emit 40 canonical JSON scenarios
+  and build a persistent NDJSON executable for live policy evaluation.
 - Add a standalone Stateright Cargo workspace under `formal/rust/`, importing the real ACL and
   core crates by path while leaving the production Cargo workspace and public-export checks
   untouched. It exhaustively explores six protocol and concurrency models.
 - Add Lean-to-Rust and Lean-to-TypeScript conformance tests plus generated `proptest` differential
-  suites over trees, policies, histories and pushes.
+  suites over trees, policies, histories and pushes against the compiled Lean oracle.
+- Run bounded symbolic Rust harnesses through `formal/scripts/verify-kani.sh` and the
+  dedicated `.github/workflows/formal-kani.yml` workflow.
 - Add a web route manifest and structural tests for all `web/app/**` route, page and server-action
   paths, and structural Rust/web hardening checks for the listed invariants.
-- Record trust boundaries, assumptions, rejected methods and a Wave 1 versus Wave 2+ roadmap in
+- Record trust boundaries, assumptions, rejected methods and remaining work in
   ADR-027 and the formal verification documentation.
 
 ## Capabilities
@@ -38,10 +40,14 @@ assembly and `server/Cargo.lock` remain unchanged because `formal/rust/` is a se
 The manifest makes a missing web gate a test failure and therefore requires a manifest update when a
 new application path is intentional.
 
-## Out of scope
+## Trusted Computing Base (TCB) & Scope Limitations
 
-- Proof of Git's binary implementation, the OS kernel, filesystem atomicity, TLS, OIDC provider
-  honesty, cryptographic primitive correctness or external GitHub behavior.
-- A replacement for integration, end-to-end, fuzz, load or deployment tests.
-- Formal verification of all future Foundation 3 or Foundation 4 behavior in Wave 1. Those are
-  extension points for later waves.
+Lean proves properties of the mathematical model. Stateright explores bounded interleavings
+and Kani checks bounded Rust harnesses. Canonical vectors and live differential testing are
+evidence of agreement on specific inputs. `DagEngine.lean` treats commit messages, author
+names and emails, timestamps and commit DAG topology as shared.
+
+The unproven TCB includes the YAML parser (`yaml-serde`), Git object and pack plumbing
+(`gix` and `git` subprocesses), PostgreSQL, Better Auth, runtime caches, Axum HTTP router
+and TLS, HMAC middleware, the Next.js `web/` BFF and the GitHub upstream API.
+**End-to-end confidentiality is therefore not mathematically proven.**

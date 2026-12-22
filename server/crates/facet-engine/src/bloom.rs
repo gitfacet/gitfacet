@@ -17,6 +17,11 @@ fn number(bytes: &[u8]) -> Option<u32> {
     Some(u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?))
 }
 
+/// Bit read by hash `i` in a filter of `len` bytes. `len` is not zero.
+fn bit_position(a: u32, b: u32, i: u32, len: usize) -> usize {
+    a.wrapping_add(i.wrapping_mul(b)) as usize % (8 * len)
+}
+
 impl Layer {
     fn read(path: &Path) -> Option<Self> {
         // Keep the optional accelerator bounded even for untrusted graph sizes.
@@ -64,10 +69,24 @@ impl Layer {
             .iter()
             .map(|&v| u32::from_be_bytes(v) as usize)
             .collect();
-        if ends.last().copied()? != bits.len() || !ends.is_sorted() {
+        let oids = ids.as_chunks::<20>().0.to_vec();
+        Self::from_parts(oids, ends, bits, hashes)
+    }
+
+    fn from_parts(
+        oids: Vec<[u8; 20]>,
+        ends: Vec<usize>,
+        bits: Vec<u8>,
+        hashes: u32,
+    ) -> Option<Self> {
+        if oids.len() != ends.len()
+            || !(1..=16).contains(&hashes)
+            || ends.last().copied()? != bits.len()
+            || !ends.is_sorted()
+            || ends.iter().any(|end| *end > bits.len())
+        {
             return None;
         }
-        let oids = ids.as_chunks::<20>().0.to_vec();
         Some(Self {
             oids,
             ends,
@@ -78,14 +97,24 @@ impl Layer {
 
     fn excludes(&self, commit: Oid, paths: &Paths) -> Option<bool> {
         let i = self.oids.binary_search(&commit.0).ok()?;
+        if self.hashes == 0 || i >= self.ends.len() {
+            return None;
+        }
         let start = if i == 0 { 0 } else { self.ends[i - 1] };
-        let filter = self.bits.get(start..self.ends[i])?;
+        let end = self.ends[i];
+        if start > end || end > self.bits.len() {
+            return None;
+        }
+        let filter = self
+            .bits
+            .get(start..end)
+            .filter(|filter| !filter.is_empty())?;
         if matches!(filter, [] | [0] | [255]) {
             return Some(false);
         }
         Some(paths.0.iter().all(|&(a, b)| {
             (0..self.hashes).any(|i| {
-                let bit = a.wrapping_add(i.wrapping_mul(b)) as usize % (8 * filter.len());
+                let bit = bit_position(a, b, i, filter.len());
                 filter[bit / 8] & (1 << (bit % 8)) == 0
             })
         }))
@@ -263,26 +292,40 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(24)]
     fn kani_bloom_indices_in_bounds_and_conservative_on_malformed() {
-        let paths = Paths(vec![(0, 0)]);
-        let layer = Layer {
-            oids: vec![],
-            ends: vec![],
-            bits: vec![],
-            hashes: 1,
-        };
-        kani::cover!(layer.excludes(Oid::ZERO, &paths).is_none());
-        assert!(layer.excludes(Oid::ZERO, &paths).is_none());
+        let bit_len = 1 + kani::any::<usize>() % 8;
+        let hashes = kani::any::<u8>() % 5;
+        let h1 = kani::any::<u64>();
+        let h2 = kani::any::<u64>();
+        let end_a = kani::any::<usize>();
+        let end_b = kani::any::<usize>();
+        let paths = Paths(vec![(h1 as u32, h2 as u32)]);
+        let mut bits = vec![0; 8];
+        bits.truncate(bit_len);
+        let layer = Layer::from_parts(
+            vec![[0; 20], [1; 20]],
+            vec![end_a, end_b],
+            bits,
+            hashes as u32,
+        );
+        let malformed = hashes == 0 || end_a > end_b || end_b != bit_len || end_a == 0;
+        kani::cover!(malformed);
+        kani::cover!(!malformed);
+        match layer {
+            None => assert!(malformed),
+            Some(layer) if malformed => assert!(layer.excludes(Oid::ZERO, &paths).is_none()),
+            Some(layer) => assert!(layer.excludes(Oid::ZERO, &paths).is_some()),
+        }
+    }
 
-        let malformed_rule = PeriodRule {
-            rule_id: gitacl_core::Sha256([0; 32]),
-            start_main: None,
-            include_dirs: vec!["d".into()],
-            include_files: vec![],
-            exclude_paths: vec![],
-            history_no_splice: false,
-        };
-        assert!(Paths::new(&malformed_rule).is_none());
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn kani_bloom_position_in_bounds() {
+        let len = 1 + kani::any::<usize>() % 8;
+        let (a, b, i) = (kani::any::<u32>(), kani::any::<u32>(), kani::any::<u32>());
+        let bit = bit_position(a, b, i, len);
+        kani::cover!(bit / 8 == len - 1);
+        assert!(bit / 8 < len);
     }
 }
