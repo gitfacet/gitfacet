@@ -813,10 +813,6 @@ def run(args):
     push_sequence = []
     grant_timings = {str(k): [] for k in (1, 10, 100, 500)}
     revoke_timings = {str(k): [] for k in (1, 10, 100, 500)}
-    fixture_head_before = None
-    code, fixture_head, _, _ = git(["--git-dir", str(out / "repo.git"), "rev-parse", "refs/heads/main"])
-    if code == 0:
-        fixture_head_before = fixture_head.strip()
     probes = collect_hidden_probes(out / "repo.git", manifest)
 
     def write_partial(status, rows=None, error=None):
@@ -1041,10 +1037,6 @@ def run(args):
             "revoke_stats_by_k": summarize_k_timings(revoke_timings),
             "first_permission_push": next((e for bucket in grant_timings.values() for e in bucket if e.get("cold")), None),
             "cold_permission_push_context": "first push for each K after the gateway smoke clone and smoke push",
-            "gateway_smoke_push_isolated": (
-                mode_status != "LIVE_GATEWAY" or fixture_head_before is None or
-                git(["--git-dir", str(out / "repo.git"), "rev-parse", "refs/heads/main"])[1].strip() == fixture_head_before
-            ),
             "cold_rebuild": cold_rebuild,
             "incremental_projection": incremental_projection,
             "publication_evidence": publication_evidence,

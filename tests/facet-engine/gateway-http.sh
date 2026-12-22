@@ -87,8 +87,8 @@ fi
 EARLY_READ_SECONDS="$(python3 -c 'import time,sys; print(f"{time.perf_counter()-float(sys.argv[1]):.6f}")' "$early_read_started")"
 if ! early_error=$(git -C "$EARLY_DIR/repo" config user.name GatewaySmoke \
   && git -C "$EARLY_DIR/repo" config user.email gateway-smoke@example.test \
-  && mkdir -p "$EARLY_DIR/repo/facet-000" \
-  && printf 'gateway-http smoke %s\n' "$$" >"$EARLY_DIR/repo/facet-000/gateway-http-smoke-$$.txt" \
+  && test -f "$EARLY_DIR/repo/.permissions" \
+  && printf '# gateway-http smoke %s\n' "$$" >>"$EARLY_DIR/repo/.permissions" \
   && git -C "$EARLY_DIR/repo" add . \
   && git -C "$EARLY_DIR/repo" commit -q -m gateway-http-smoke \
   && git -C "$EARLY_DIR/repo" push --quiet origin HEAD:main 2>&1); then
