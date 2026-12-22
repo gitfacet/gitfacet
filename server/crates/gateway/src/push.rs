@@ -44,7 +44,7 @@ use gitacl_core::gitcmd::{self, Input};
 use gitacl_core::{
     is_commit_id, private_dir, AclStore, AuthenticatedIdentity, FacetKey, FacetStore,
     FanoutRequest, FanoutTarget, IdentityProvider, Oid, PolicyStore, ProjectRequest,
-    ProjectionMode, RepoSession, Secret, TenantContext, TenantResolver, MAX_BRANCH_NAME_BYTES,
+    ProjectionMode, RepoSession, Secret, TenantContext, TenantResolver,
 };
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
@@ -3509,6 +3509,7 @@ fn parse_raw_diff(out: &[u8]) -> Result<Vec<RawDiff>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gitacl_core::MAX_BRANCH_NAME_BYTES;
 
     const BASE: &str = "1111111111111111111111111111111111111111";
     const TIP: &str = "2222222222222222222222222222222222222222";
