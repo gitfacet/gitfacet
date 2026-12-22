@@ -1,8 +1,9 @@
 import "server-only";
-import { clampReconcileDeletes, clampReconcileWork, reconcileRunnerSecrets, type OrphanRow, type ReconcileBackend, type RunnerTarget } from "@/lib/ci-reconcile";
+import { clampReconcileDeletes, clampReconcileWork, declarationsReadable, reconcileRunnerSecrets, type OrphanRow, type ReconcileBackend, type RunnerTarget } from "@/lib/ci-reconcile";
 import { runnerBackend } from "@/lib/server/ci-runners";
 import { runnerName, type RunnerTarget as ProviderTarget } from "../ci-provider";
 import { RunnerRepoNotFoundError } from "@/lib/ci-runners";
+import { CiRunnerNotConfiguredError } from "@/lib/github-ci-config";
 import { runnerTarget } from "@/lib/server/ci-secrets";
 import { readableRepo } from "@/lib/server/repo-write";
 import { store } from "@/lib/server/store";
@@ -35,16 +36,24 @@ function isMissingRunner(error: unknown): boolean {
   return typeof error === "object" && error !== null && Number((error as { status?: unknown }).status) === 404;
 }
 
+const notSwept = { inspected: 0, recorded: 0, deleted: 0, cleared: 0, skipped: true };
+
 export async function reconcileRepositoryCiSecrets(workspaceSlug: string, repoId: string, options: Parameters<typeof reconcileRunnerSecrets>[3] = {}) {
   const workspace = await store.getWorkspaceBySlug(workspaceSlug);
-  if (!workspace) return { inspected: 0, recorded: 0, deleted: 0, cleared: 0 };
+  if (!workspace) return notSwept;
   const targetRepo = await readableRepo(workspace.orgId, repoId);
-  if (targetRepo instanceof Response) return { inspected: 0, recorded: 0, deleted: 0, cleared: 0 };
+  if (targetRepo instanceof Response) return notSwept;
   const head = await targetRepo.deps.loadHead();
-  await purgeUndeclaredPoolSecrets({ query }, workspace.id, targetRepo.repo.id, head.model);
+  if (!declarationsReadable(head.model)) return notSwept;
+  const poolSecrets = await purgeUndeclaredPoolSecrets({ query }, workspace.id, targetRepo.repo.id, head.model);
   const orphanStore = createPostgresOrphanStore();
-  const current = await runnerTarget(targetRepo.repo);
-  let total = { inspected: 0, recorded: 0, deleted: 0, cleared: 0 };
+  let total = { inspected: 0, recorded: 0, deleted: poolSecrets, cleared: 0 };
+  const current = await runnerTarget(targetRepo.repo).catch((error) => {
+    if (error instanceof CiRunnerNotConfiguredError) return null;
+    throw error;
+  });
+  // A workspace may only have external pools.
+  if (!current) return total;
   const visited = new Set<string>();
   const configuredWork = clampReconcileWork(options.maxWork);
   const configuredDeletes = clampReconcileDeletes(options.maxDeletes, configuredWork);

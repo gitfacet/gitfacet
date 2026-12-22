@@ -187,6 +187,32 @@ jobs:
    workflow SHA is unchanged. Run `gfct secret rm --dir app/prod SMOKE_KEY` and confirm its
    binding disappears. Remove the test workflow and any disposable runner secrets.
 
+## Automatic cleanup
+
+The production web service cleans up on its own. Operators have nothing to schedule. Thirty seconds
+after it starts, then one hour after each pass ends, it:
+
+1. deletes expired log rows, at most 10,000 per pass;
+2. closes the jobs that no runner claimed in time or that never reported their result, and revokes the
+   one-job runner of a job that never reported. A push to the repository does the same at once;
+3. sweeps the secrets of each enabled repository that has a provisioned runner or secrets in an
+   external pool, at most once per 24 hours across all replicas and restarts.
+
+When a sweep finds a secret that `main` no longer declares:
+
+- on Fly or GitHub, it is deleted at least seven days after a sweep first saw it undeclared;
+- in an external pool, it is deleted at once, except during the hour that follows its deposit.
+
+A repository is skipped when GitFacet has no access to it or when one of its `.permissions` files is
+malformed. If GitHub fails while its permissions load, it counts as failed. In all these cases no
+secret is listed or deleted, and the next attempt comes after 24 hours. Without managed runners or a
+connected organization, only the secrets of external pools are swept.
+
+Each pass writes one `ci_maintenance.completed` line with counts only (`purged`, `expired`, `swept`,
+`skipped`, `failed`, `deleted`). `ci_maintenance.unavailable` means the pass stopped early.
+
+A signed `POST /api/internal/ci/reconcile` still sweeps one repository on demand.
+
 ## Optional Fly Machines backend
 
 Managed Fly Machines stays off without `FLY_*` settings. To enable it on a separate deployment,
@@ -206,8 +232,7 @@ on `main` are bound at launch. Fly rejects `FLY_*`, `CI`, and shell, loader and 
 control variables such as `BASH_ENV`, `PATH` or `GIT_CONFIG`. Both providers reserve
 `GITFACET_*` and `GITHUB_*`. An ephemeral machine claims with Fly OIDC. The runner masks
 literal secret lines in output before uploading at most 1 MiB. GitFacet expires logs after
-seven days. Schedule authenticated CI reconciliation for idle repositories to reclaim expired
-rows and clean orphan secrets. Expired logs are unreadable even between sweeps.
+seven days. Expired logs are unreadable even between sweeps.
 
 For both providers, `gfct secret set --value-stdin` removes one final LF or CRLF and preserves
 interior line breaks. To retain a final newline in a key file, append one extra newline when

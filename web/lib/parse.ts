@@ -1,6 +1,6 @@
 // YAML parsing for .permissions and .org/ files (server only), with line numbers.
 import { parseIdentities } from "./identities.ts";
-import { LineCounter, parseDocument, isMap, isScalar, type YAMLMap } from "yaml";
+import { LineCounter, parseDocument, isMap, isScalar, isSeq, type YAMLMap } from "yaml";
 import type { DirectoryEntry, GrantRule, PermFile, Role, Scope, SymlinkPolicy } from "./acl.ts";
 
 const ROLES = new Set(["read", "write", "admin"]);
@@ -36,9 +36,12 @@ function readScope(map: YAMLMap, lc: LineCounter, label: string, errors: string[
   let secrets_ci: string[] | undefined;
   if (secretsPair && isMap(secretsPair.value)) {
     const ci = findPair(secretsPair.value, "ci");
-    if (ci && Array.isArray((ci.value as { items?: unknown[] }).items)) {
-      secrets_ci = (ci.value as { items: unknown[] }).items.map((item) => isScalar(item) ? String(item.value) : "").filter(Boolean);
+    if (ci && isSeq(ci.value)) {
+      secrets_ci = ci.value.items.map((item) => isScalar(item) ? String(item.value) : "").filter(Boolean);
     }
+  }
+  if (secretsPair && !secrets_ci && !(isMap(secretsPair.value) && !secretsPair.value.items.length)) {
+    errors.push(`${label}: secrets must hold a "ci" list`);
   }
   return {
     inherit,

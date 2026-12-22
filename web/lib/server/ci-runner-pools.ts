@@ -4,6 +4,7 @@ import { poolTarget, type RunnerTarget } from "../ci-provider.ts";
 import type { CiRun, RunnerRefusal } from "../ci-dispatch.ts";
 import { envShadowsSecret, jobRunsOn, managedSize, type CiJob } from "../ci-workflow.ts";
 import type { RepoModel } from "../acl.ts";
+import { declarationsReadable } from "../ci-reconcile.ts";
 import { CiRunnerNotConfiguredError } from "../github-ci-config.ts";
 import { CiClaimRefused } from "../ci-claim-service.ts";
 import {
@@ -293,10 +294,16 @@ export async function sealedPoolSecrets(db: Queryable, s: SecretScope, declared:
   return Object.fromEntries(rows.map(({ name, ...sealed }) => [name, sealed]));
 }
 
-/** Drops ciphertext whose declaration left main. */
-export async function purgeUndeclaredPoolSecrets(db: Queryable, workspaceId: string, repoId: string, model: RepoModel) {
-  const { rows } = await db.query<{ pool_id: string; folder: string; name: string }>("SELECT pool_id, folder, name FROM ci_pool_secrets WHERE workspace_id=$1 AND repo_id=$2", [workspaceId, repoId]);
-  for (const { pool_id, folder, name } of rows) {
-    if (!model.perms[folder]?.folder.secrets_ci?.includes(name)) await deletePoolSecret(db, { workspaceId, poolId: pool_id, repoId, folder }, name);
-  }
+/**
+ * Drops ciphertext whose declaration left main and returns how many. Nobody can restore one, so a
+ * malformed `.permissions` file deletes nothing. A deposit stores the ciphertext before main declares
+ * it: `model` may be older than a recent one, which waits for a later sweep.
+ */
+export async function purgeUndeclaredPoolSecrets(db: Queryable, workspaceId: string, repoId: string, model: RepoModel): Promise<number> {
+  if (!declarationsReadable(model)) return 0;
+  const { rows } = await db.query<{ pool_id: string; folder: string; name: string }>(
+    "SELECT pool_id, folder, name FROM ci_pool_secrets WHERE workspace_id=$1 AND repo_id=$2 AND updated_at < now() - interval '1 hour'", [workspaceId, repoId]);
+  const undeclared = rows.filter(({ folder, name }) => !model.perms[folder]?.folder.secrets_ci?.includes(name));
+  for (const { pool_id, folder, name } of undeclared) await deletePoolSecret(db, { workspaceId, poolId: pool_id, repoId, folder }, name);
+  return undeclared.length;
 }

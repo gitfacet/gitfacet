@@ -103,6 +103,10 @@ caching and body logging. Never persist values or request `show_secrets=true`.
 
 The bootstrapper SHALL export only names declared on current `main`. Removing a name therefore blocks exposure immediately. Explicit removal deletes the provider secret and declaration. A bounded grace-period sweep removes orphaned provider secrets. The protocol does not assume a soft-delete API.
 
+The production web service SHALL run this cleanup itself, about every hour and without an external scheduler: it deletes expired CI log rows in bounded batches, closes overdue runs, which revokes the ephemeral runners that never reported, then sweeps every enabled repository with a provisioned runner or secrets in an external pool at most once per 24 hours across replicas and restarts. A repository that fails MUST NOT stop the others. A sweep MUST NOT list or delete a secret when the permissions of `main` cannot be loaded or when a `.permissions` file is malformed. Its log lines MUST hold counts only.
+
+Ciphertext held for an external pool has no grace period: a sweep deletes it once `main` no longer declares it. It MUST keep a ciphertext stored within the last hour, because a deposit stores it before `main` declares it.
+
 #### Scenario: push removal blocks immediately
 
 - **GIVEN** `RAILWAY_DEPLOY_TOKEN` is present in GitHub but absent from `main`'s declaration
@@ -124,6 +128,30 @@ The bootstrapper SHALL export only names declared on current `main`. Removing a 
 
 - **WHEN** a name remains absent after the grace period
 - **THEN** the reconciliation sweep removes the orphaned GitHub repository secret
+
+#### Scenario: idle repository is cleaned
+
+- **GIVEN** a repository with a provisioned runner and no activity
+- **WHEN** the web service has been running for a day
+- **THEN** its expired CI logs are deleted and its orphaned secrets are swept once, whatever the number of replicas
+
+#### Scenario: ephemeral runner of an idle repository
+
+- **GIVEN** an ephemeral runner that died during a job and a repository that receives no push
+- **WHEN** the job is past its timeout and the hourly cleanup runs
+- **THEN** the run is closed as `timed_out` and the runner is revoked
+
+#### Scenario: workspace with external pools only
+
+- **GIVEN** a workspace without managed runners or a connected organization, and a secret of its pool that `main` stopped declaring
+- **WHEN** the sweep reaches the repository
+- **THEN** the ciphertext is deleted and the sweep succeeds
+
+#### Scenario: malformed permissions keep the secrets
+
+- **GIVEN** a `.permissions` file on `main` that is not valid
+- **WHEN** the sweep reaches this repository
+- **THEN** it is skipped and no secret, including those of an external pool, is recorded as orphaned or deleted
 
 ### Requirement: Strict main-governed CI workflow schema
 
