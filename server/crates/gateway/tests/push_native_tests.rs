@@ -26,6 +26,8 @@ use gitfacet_engine::{periods_codec, sync::SyncOptions, EngineConfig, FacetEngin
 use ring::{digest, hmac};
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
+use tower::ServiceExt;
+use tracing_subscriber::layer::SubscriberExt;
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -895,6 +897,171 @@ fn seed_narrowing_fixture_upstream(root: &Path) -> (PathBuf, PathBuf) {
 fn basic_auth(user: &str, password: &str) -> String {
     let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
     format!("Basic {encoded}")
+}
+
+#[derive(Clone, Default)]
+struct AdvertiseLogCapture(Arc<Mutex<String>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for AdvertiseLogCapture {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        struct Visitor<'a>(&'a mut String);
+        impl tracing::field::Visit for Visitor<'_> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!("{}={value:?} ", field.name()));
+            }
+        }
+        let mut output = self.0.lock().unwrap();
+        event.record(&mut Visitor(&mut output));
+        output.push('\n');
+    }
+}
+
+fn facet_branch_refs(root: &Path, output: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            facet_branch_refs(&path, output);
+        } else if path.file_name().is_some_and(|name| name == "main")
+            && path
+                .components()
+                .any(|component| component.as_os_str() == "refs")
+            && path
+                .to_string_lossy()
+                .contains("refs/namespaces/facets/refs/namespaces")
+        {
+            output.push(path);
+        }
+    }
+}
+
+async fn direct_receive_advertise(
+    app: Arc<
+        App<
+            SingleTestTenant,
+            TestIdentity,
+            gitfacet_engine::policy_store::NativePolicyStore,
+            FacetEngine,
+        >,
+    >,
+    user: &str,
+) -> (StatusCode, Vec<u8>) {
+    let request = Request::builder()
+        .method("GET")
+        .uri("/org/repo.git/info/refs?service=git-receive-pack")
+        .header(header::AUTHORIZATION, basic_auth(user, "pw"))
+        .body(Body::empty())
+        .unwrap();
+    let response = router(app).oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap()
+        .to_vec();
+    (status, body)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn receive_advertise_logs_freshness_failure_after_corrupt_facet_ref() {
+    let root = TempDir::new("advertise-corrupt-ref");
+    let (_seed, bare, _, _) = seed_fixture_upstream(root.path());
+    let upstream_addr = start_upstream_http(bare).await;
+    let (gw_addr, app, _) = start_gateway(root.path(), &format!("http://{upstream_addr}")).await;
+    let _ = gw_addr;
+    let logs = AdvertiseLogCapture::default();
+    let subscriber = tracing_subscriber::registry().with(logs.clone());
+    let _capture = tracing::subscriber::set_default(subscriber);
+
+    let (status, _) = direct_receive_advertise(app.clone(), "alice").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let session = RepoSession::native(
+        TenantContext {
+            id: "default".into(),
+            repo: "org/repo".into(),
+            branch: "main".into(),
+        },
+        UpstreamAccess::default(),
+        format!("http://{upstream_addr}"),
+    );
+    let facets = app
+        .gw
+        .facets
+        .facets_repo_path(&session.cache_key())
+        .await
+        .unwrap();
+    let mut refs = Vec::new();
+    facet_branch_refs(&facets, &mut refs);
+    assert!(
+        !refs.is_empty(),
+        "the successful advertisement must materialize a facet ref"
+    );
+    for reference in refs {
+        std::fs::write(reference, b"not-an-object-id\n").unwrap();
+    }
+
+    logs.0.lock().unwrap().clear();
+    let (status, body) = direct_receive_advertise(app, "alice").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let body = String::from_utf8_lossy(&body);
+    assert!(!body.contains("no access to this repository"));
+    let output = logs.0.lock().unwrap().clone();
+    assert_eq!(output.matches("step=\"freshness\"").count(), 1, "{output}");
+    assert!(output.contains("error_kind=\"facet_engine_failure\""));
+    assert!(
+        output.contains("engine_error=facet metadata is corrupt")
+            || output.contains("engine_error=internal facet engine error")
+            || output.contains("engine_error=facet engine unavailable"),
+        "{output}"
+    );
+    for marker in ["alice", "org/repo", "/tmp/"] {
+        assert!(
+            !output.contains(marker),
+            "sensitive marker {marker:?} leaked: {output}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn receive_advertise_logs_hashed_user_for_empty_view() {
+    let root = TempDir::new("advertise-empty-view");
+    let (seed, bare, _, _) = seed_fixture_upstream(root.path());
+    commit_files(
+        &seed,
+        &[(
+            ".org/users.yaml",
+            Some("version: 2\nusers:\n  admin:\n    admin: true\n    email: admin@example.test\n  alice:\n    email: alice@example.test\n  bob:\n    email: bob@example.test\n  member:\n    email: member@example.test\n"),
+        )],
+        "list member",
+    );
+    git(&seed, &["push", "-q", bare.to_str().unwrap(), "main"]);
+    let upstream_addr = start_upstream_http(bare).await;
+    let (_gw_addr, app, _) = start_gateway(root.path(), &format!("http://{upstream_addr}")).await;
+    let logs = AdvertiseLogCapture::default();
+    let subscriber = tracing_subscriber::registry().with(logs.clone());
+    let _capture = tracing::subscriber::set_default(subscriber);
+
+    let (status, body) = direct_receive_advertise(app, "member").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body, b"git-acl: no access to this repository\n");
+    let output = logs.0.lock().unwrap().clone();
+    assert!(
+        output.contains("error_kind=\"empty_view\"")
+            || output.contains("error_kind=\"access_denied\""),
+        "{output}"
+    );
+    assert!(
+        output.contains(&format!("user_id={}", gitacl_gateway::log_id("member"))),
+        "{output}"
+    );
+    for marker in ["member", "org/repo", "/tmp/"] {
+        assert!(
+            !output.contains(marker),
+            "sensitive marker {marker:?} leaked: {output}"
+        );
+    }
 }
 
 fn assert_exact_fast_forward_line(text: &str, branch: &str) {

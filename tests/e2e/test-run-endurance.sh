@@ -58,12 +58,36 @@ set -e
 grep -Fq 'record_failure returned successfully' <<<"$direct_output"
 
 set +e
-# shellcheck disable=SC2030,SC2031 # PATH is intentionally scoped to the harness subprocess
+# shellcheck disable=SC2030,SC2031,SC2034,SC2154,SC2329 # sourced harness consumes these names
 output="$(
-  PATH="$bin:$PATH" \
-  CORE_WORK="$work/work" \
-  ENDURANCE_TEST_MODE=1 ENDURANCE_ROUNDS=3 \
-  bash "$HERE/run-endurance.sh" 2>&1
+  exec 2>&1
+  set -u
+  export PATH="$bin:$PATH"
+  export CORE_WORK="$work/work" ENDURANCE_ROUNDS=3 GITACL_CORE_PROJECT=endurance-test
+  # shellcheck disable=SC1091
+  . "$HERE/run-endurance.sh"
+  D() { echo "$WORK/round-$1"; }
+  clone() {
+    local dir
+    dir="$(D "$2")"
+    rm -rf "$dir"
+    mkdir -p "$dir/.git"
+    OUT=""
+  }
+  put() { :; }
+  commit() { :; }
+  push() {
+    printf '%s\n' "$2" >>"$WORK/push-rounds"
+    if [ "$2" = r2 ]; then
+      OUT=$'fatal: simulated push disconnect\ngit stderr: simulated server failure'
+      return 1
+    fi
+    OUT=""
+  }
+  run_rounds
+  printf 'successful clones: %s/%s\nsuccessful pushes: %s/%s\nfailures: %s\n' \
+    "$clones" "$ROUNDS" "$pushes" "$ROUNDS" "$failures"
+  [ "$failures" -eq 0 ]
 )"
 rc=$?
 set -e

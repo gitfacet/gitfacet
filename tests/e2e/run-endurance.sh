@@ -33,7 +33,6 @@ endurance_down() {
     compose down -v -t 3 >/dev/null 2>&1
   fi
 }
-trap endurance_down EXIT
 
 fail() { echo "endurance: $*" >&2; exit 1; }
 
@@ -104,34 +103,8 @@ run_rounds() {
   done
 }
 
-# A hermetic round-loop mode is used by the CI regression test. It exercises the exact failure
-# handling above without starting Docker or an upstream repository.
-if [ "${ENDURANCE_TEST_MODE:-0}" = 1 ]; then
-  trap - EXIT
-  D() { echo "$WORK/round-$1"; }
-  clone() {
-    local dir
-    dir="$(D "$2")"
-    rm -rf "$dir"
-    mkdir -p "$dir/.git"
-    OUT=""
-  }
-  put() { :; }
-  commit() { :; }
-  push() {
-    printf '%s\n' "$2" >>"$WORK/push-rounds"
-    if [ "$2" = r2 ]; then
-      OUT="fatal: simulated push disconnect\ngit stderr: simulated server failure"
-      return 1
-    fi
-    OUT=""
-  }
-  run_rounds
-  printf 'successful clones: %s/%s\nsuccessful pushes: %s/%s\nfailures: %s\n' \
-    "$clones" "$ROUNDS" "$pushes" "$ROUNDS" "$failures"
-  [ "$failures" -eq 0 ]
-  exit $?
-fi
+main() {
+  trap endurance_down EXIT
 
 storage_repositories() {
   docker exec "$CONT" sh -c 'find /tmp/git-acl -type d \( -name main.git -o -name facets.git \) -print | sort'
@@ -248,3 +221,8 @@ ok=1
 [ "$integrity_failures" -eq 0 ] || ok=0
 [ "$ok" -eq 1 ] && echo "endurance: OK"
 [ "$ok" -eq 1 ]
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi

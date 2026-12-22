@@ -607,6 +607,52 @@ fn freshness_gate_reports_serve_update_corruption_fence_and_identity() {
     ));
 }
 
+#[test]
+fn freshness_gate_fails_on_corrupt_facet_ref_but_preserves_absent_ref_behavior() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.work.join("visible"), b"one").unwrap();
+    let head = fixture.commit("head");
+    let periods = periods(&[""], &[]);
+    let request = FreshnessRequest {
+        key: key(&periods),
+        branch: "main".into(),
+        remote_head: head,
+        periods: periods.clone(),
+        allow_content_lag: false,
+    };
+    let outcome = project_request(&fixture, head, periods, ProjectionMode::Rebuild, None);
+    assert!(outcome.facet_tip.is_some());
+
+    let facet_ref = gitfacet_engine::refs::branch_ref(&request.key.filter_hash, "main");
+    let facet_ref_path = fixture.facets.path().join(&facet_ref);
+    std::fs::write(&facet_ref_path, b"not-an-object-id\n").unwrap();
+    let gate = FreshnessGate::new();
+    assert_eq!(
+        gate.check(
+            fixture.main.path(),
+            fixture.facets.path(),
+            &request,
+            &EngineConfig::default()
+        ),
+        Err(gitacl_core::EngineError::CorruptMetadata)
+    );
+
+    std::fs::remove_file(facet_ref_path).unwrap();
+    assert!(matches!(
+        gate.check(
+            fixture.main.path(),
+            fixture.facets.path(),
+            &request,
+            &EngineConfig::default()
+        )
+        .unwrap(),
+        FreshnessDecision::ServeNow {
+            facet_tip: None,
+            ..
+        }
+    ));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn facet_engine_health_scans_cold_start_repositories() {
     let fixture = Fixture::new();

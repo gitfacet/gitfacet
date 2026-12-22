@@ -16,6 +16,7 @@ use std::{
     process::Stdio,
 };
 
+use acl::PeriodError;
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Method, Request, Response, StatusCode};
 use base64::Engine;
@@ -220,12 +221,47 @@ pub(crate) fn log_view_denial(
     step: &'static str,
     message: &'static str,
 ) {
+    log_view_denial_scoped(identity, error_kind, step, message, true);
+}
+
+fn log_view_denial_scoped(
+    identity: &AuthenticatedIdentity,
+    error_kind: &'static str,
+    step: &'static str,
+    message: &'static str,
+    default_branch: bool,
+) {
+    if !default_branch {
+        tracing::debug!(
+            user_id = %log_id(&identity.person),
+            error_kind,
+            step,
+            "{message}"
+        );
+        return;
+    }
     tracing::info!(
         user_id = %log_id(&identity.person),
         error_kind,
         step,
         "{message}"
     );
+}
+
+fn rules_error_kind(error: &RulesError) -> &'static str {
+    match error {
+        RulesError::Unavailable(_) => "unavailable",
+        RulesError::Invalid { .. } => "invalid",
+        RulesError::UpstreamDenied(_) => "upstream_denied",
+    }
+}
+
+fn period_error_kind(error: &PeriodError) -> &'static str {
+    match error {
+        PeriodError::InvalidHead => "invalid_head",
+        PeriodError::Compile(_) => "compile",
+        PeriodError::TooLong { .. } => "too_long",
+    }
 }
 
 fn checked_periods_for_branch(
@@ -1917,15 +1953,28 @@ where
                 bad_gateway()
             }
             RulesError::Unavailable(reason) if reason.contains("upstream unavailable") => {
+                tracing::warn!(
+                    user_id = %log_id(user),
+                    error_kind = "rules_upstream_unavailable",
+                    rules_error = "unavailable",
+                    "rules upstream unavailable"
+                );
                 upstream_unavailable()
             }
             _ => {
                 let _ = e;
                 if default_branch {
-                    tracing::error!(error_kind = "rules_unavailable", "ALERT rules unavailable");
+                    tracing::error!(
+                        user_id = %log_id(user),
+                        error_kind = "rules_unavailable",
+                        rules_error = rules_error_kind(e),
+                        "ALERT rules unavailable"
+                    );
                 } else {
                     tracing::error!(
+                        user_id = %log_id(user),
                         error_kind = "rules_unavailable",
+                        rules_error = rules_error_kind(e),
                         "ALERT branch rules unavailable"
                     );
                 }
@@ -2228,37 +2277,59 @@ where
                     log_engine_failure(Some(identity), "facets_path", &error);
                     unavailable()
                 })?;
-            let (anchored, failed) = tokio::task::spawn_blocking(move || {
-                let mut failed = false;
-                views.retain(|view| {
-                    let Some(main) = main_tip else { return false };
-                    let Ok(tip) = Oid::from_hex(&view.tip) else {
-                        return false;
-                    };
-                    if main == tip {
-                        return true;
-                    }
-                    gitfacet_engine::read::share_visible_ancestor(&facets, main, tip)
-                        .unwrap_or_else(|_| {
-                            failed = true;
-                            false
-                        })
-                });
-                (views, failed)
-            })
-            .await
-            .map_err(|_| {
+            let (anchored, failed, common_ancestor_failures, common_ancestor_error) =
+                tokio::task::spawn_blocking(move || {
+                    let mut failed = false;
+                    let mut failures = 0usize;
+                    let mut first_error = None;
+                    views.retain(|view| {
+                        let Some(main) = main_tip else { return false };
+                        let Ok(tip) = Oid::from_hex(&view.tip) else {
+                            return false;
+                        };
+                        if main == tip {
+                            return true;
+                        }
+                        gitfacet_engine::read::share_visible_ancestor(&facets, main, tip)
+                            .unwrap_or_else(|error| {
+                                failed = true;
+                                failures += 1;
+                                first_error.get_or_insert(error);
+                                false
+                            })
+                    });
+                    (views, failed, failures, first_error)
+                })
+                .await
+                .map_err(|_| {
+                    tracing::error!(
+                        user_id = %log_id(&identity.person),
+                        error_kind = "facet_engine_failure",
+                        step = "common_ancestor",
+                        engine_error = "facet ancestry task failed",
+                        "facet ancestry task failed"
+                    );
+                    unavailable()
+                })?;
+            views = anchored;
+            if let Some(error) = common_ancestor_error {
                 tracing::error!(
                     user_id = %log_id(&identity.person),
                     error_kind = "facet_engine_failure",
                     step = "common_ancestor",
-                    engine_error = "facet ancestry task failed",
-                    "facet ancestry task failed"
+                    failures = common_ancestor_failures,
+                    engine_error = %error,
+                    "facet common ancestor check failed"
                 );
-                unavailable()
-            })?;
-            views = anchored;
+            }
             branch_failure |= failed;
+        }
+        if branch_failure {
+            tracing::error!(
+                user_id = %log_id(&identity.person),
+                error_kind = "branch_projection_failed",
+                "ALERT branch projection unavailable"
+            );
         }
         if reject_empty && views.is_empty() {
             return Err(if listed == 0 {
@@ -2328,12 +2399,12 @@ where
             Err(ViewError::Rules(error)) => {
                 return Err(self.rules_failure_scoped(s, &person, &error, true).await)
             }
-            Err(_) => {
+            Err(ViewError::Period(error)) => {
                 tracing::error!(
                     user_id = %log_id(&identity.person),
                     error_kind = "native_view_unavailable",
                     step = "native_view",
-                    engine_error = "native view unavailable",
+                    period_error = period_error_kind(&error),
                     "native view unavailable"
                 );
                 return Err(unavailable());
@@ -2424,40 +2495,43 @@ where
                 .policy
                 .has_common_ancestor(s, head, &policy.main_head)
                 .await
-                .map_err(|_| {
+                .map_err(|error| {
                     tracing::error!(
                         user_id = %log_id(&identity.person),
                         error_kind = "source_check_failed",
                         step = "common_ancestor",
-                        engine_error = "source check failed",
+                        rules_error = rules_error_kind(&error),
                         "common ancestor check failed"
                     );
                     unavailable()
                 })?
         {
-            log_view_denial(
+            log_view_denial_scoped(
                 identity,
                 "access_denied",
                 "common_ancestor",
                 "branch has no common ancestor",
+                branch == s.tenant.default_branch(),
             );
             return Ok(BranchState::Hidden);
         }
         let Some(periods) = policy.periods.clone() else {
-            log_view_denial(
+            log_view_denial_scoped(
                 identity,
                 "empty_view",
                 "native_view",
                 "policy has no periods",
+                branch == s.tenant.default_branch(),
             );
             return Ok(BranchState::Empty);
         };
         if periods.rules.is_empty() {
-            log_view_denial(
+            log_view_denial_scoped(
                 identity,
                 "empty_view",
                 "native_view",
                 "policy periods are empty",
+                branch == s.tenant.default_branch(),
             );
             return Ok(BranchState::Empty);
         }
@@ -2467,22 +2541,23 @@ where
                 .policy
                 .has_visible_source_path(s, head, &periods)
                 .await
-                .map_err(|_| {
+                .map_err(|error| {
                     tracing::error!(
                         user_id = %log_id(&identity.person),
                         error_kind = "source_check_failed",
                         step = "visible_source_path",
-                        engine_error = "source check failed",
+                        rules_error = rules_error_kind(&error),
                         "visible source path check failed"
                     );
                     unavailable()
                 })?
         {
-            log_view_denial(
+            log_view_denial_scoped(
                 identity,
                 "access_denied",
                 "visible_source_path",
                 "branch has no visible source path",
+                branch == s.tenant.default_branch(),
             );
             return Ok(BranchState::Hidden);
         }
