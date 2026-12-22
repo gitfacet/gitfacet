@@ -377,6 +377,15 @@ mod tests {
             vec![(low, key), (value, other_key), (high, key)]
         );
     }
+
+    #[test]
+    fn lower_oid_returns_one_of_its_inputs() {
+        let a = oid(7);
+        let b = oid(9);
+        let selected = lower_oid(a, b);
+        assert!(selected == a || selected == b);
+        assert_eq!(selected, a);
+    }
 }
 
 #[cfg(kani)]

@@ -624,6 +624,11 @@ fn can_reveal_dir(base_acl: &Acl, acl_before: &Acl, user: &str, dir: &str) -> bo
     base_acl.dir_role(user, dir).is_some() && acl_before.dir_role(user, dir).is_some()
 }
 
+/// Policy files are only accepted on the default branch.
+fn side_branch_policy_path(path: &str) -> bool {
+    needs_text(path)
+}
+
 /// Side branches never participate in policy evaluation. Reject the entire range before
 /// parsing any proposed grant, even when the caller administers the repository.
 pub fn check_branch_push(
@@ -635,7 +640,7 @@ pub fn check_branch_push(
 ) -> Vec<Refusal> {
     let changes = || commits.iter().flat_map(|commit| &commit.changes);
     if changes().any(|change| {
-        needs_text(&change.path)
+        side_branch_policy_path(&change.path)
             && !is_workflow_path(&change.path)
             && !is_workflow_variant(&change.path)
     }) {
@@ -1731,6 +1736,13 @@ pub(crate) fn validate_group(name: &str, map: &Map) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn side_branch_policy_and_empty_hidden_set_are_fail_closed() {
+        assert!(side_branch_policy_path(".org/"));
+        let hidden = BTreeSet::new();
+        assert!(!touches_hidden(&hidden, "private.txt"));
+    }
 
     /// Directory of the fixture.
     fn users_yaml(names: &[&str]) -> String {

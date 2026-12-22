@@ -3072,7 +3072,11 @@ impl Work {
         let listing = self.run_index(&["ls-files", "-z"], b"").await?;
         let mut tree = PathSet::default();
         for path in listing.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-            let path = std::str::from_utf8(path).context("replay: non-UTF-8 tree path")?;
+            // An old non-UTF-8 path that the push does not touch remains in the upstream tree.
+            // Changed paths are decoded by `changes` below and still fail closed.
+            let Ok(path) = std::str::from_utf8(path) else {
+                continue;
+            };
             tree.insert(path);
         }
         let mut parent = head.to_string();

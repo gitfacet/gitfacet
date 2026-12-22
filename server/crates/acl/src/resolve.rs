@@ -5,11 +5,21 @@ use std::collections::BTreeSet;
 use crate::model::{Acl, IdentityKind, Role, Scope, ALL_GROUP};
 
 pub fn parent_dir(path: &str) -> &str {
-    path.rfind('/').map_or("", |i| &path[..i])
+    for (i, byte) in path.as_bytes().iter().enumerate().rev() {
+        if *byte == b'/' {
+            return &path[..i];
+        }
+    }
+    ""
 }
 
 pub fn base_name(path: &str) -> &str {
-    path.rfind('/').map_or(path, |i| &path[i + 1..])
+    for (i, byte) in path.as_bytes().iter().enumerate().rev() {
+        if *byte == b'/' {
+            return &path[i + 1..];
+        }
+    }
+    path
 }
 
 /// Folders from root down to `dir` inclusive: `""`, `a`, `a/b`, …
@@ -152,6 +162,21 @@ mod tests {
             dir_chain("a/b/c").collect::<Vec<_>>(),
             vec!["", "a", "a/b", "a/b/c"]
         );
+    }
+
+    #[test]
+    fn path_components_handle_all_separators_and_utf8() {
+        for (path, parent, base) in [
+            ("", "", ""),
+            ("plain", "", "plain"),
+            ("/root", "", "root"),
+            ("trailing/", "trailing", ""),
+            ("a//b", "a/", "b"),
+            ("café/élément", "café", "élément"),
+        ] {
+            assert_eq!(parent_dir(path), parent, "parent of {path:?}");
+            assert_eq!(base_name(path), base, "base of {path:?}");
+        }
     }
 }
 

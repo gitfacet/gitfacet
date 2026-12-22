@@ -45,6 +45,33 @@ test("blob requests transmit the expected facet commit pin", async () => {
   assert.equal(JSON.parse(batch).expected_facet_commit, "c".repeat(40));
 });
 
+test("a concurrent facet update is reread once before retrying the blob", async () => {
+  const commits = ["a".repeat(40), "b".repeat(40)];
+  const pins: string[] = [];
+  let calls = 0;
+  const out = await fetchFacetBlob({
+    repoPath: "ws/gh/acme/repo",
+    branch: "main",
+    caller: { sub: "user_1", emails: [] },
+    path: "README.md",
+    expectedFacetCommit: commits[0],
+  }, async (url, init) => {
+    calls++;
+    const body = JSON.parse(String(init.body));
+    if (String(url).endsWith("/blob") && calls === 1) {
+      pins.push(body.expected_facet_commit);
+      return new Response("changed", { status: 409 });
+    }
+    if (String(url).endsWith("/tree")) {
+      return new Response(JSON.stringify({ status: "ok", facet_commit: commits[1] }), { status: 200 });
+    }
+    pins.push(body.expected_facet_commit);
+    return new Response(JSON.stringify({ facet_commit: commits[1], blob_sha: "c".repeat(40), size: 0, content_base64: "" }), { status: 200 });
+  });
+  assert.equal(out.facet_commit, commits[1]);
+  assert.deepEqual(pins, commits);
+});
+
 test("branch facet requests use the same HMAC protocol and parse visible branches", async () => {
   let captured: { url: string; init: RequestInit } | undefined;
   await fetchFacetBranches({ repoPath: "ws/gh/acme/repo", caller: { sub: "user_1", emails: ["a@example.com"] } }, async (url, init) => {

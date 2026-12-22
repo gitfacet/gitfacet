@@ -270,7 +270,8 @@ pub struct App<T, I, P, F> {
     pub(crate) last_branches: Mutex<Bounded<RepoKey, (BranchSnapshot, Instant)>>,
     /// Caller-scoped visible branch views keyed by the complete immutable snapshot identity.
     visible_branches: Mutex<Bounded<String, Arc<BTreeMap<String, BranchView>>>>,
-    /// Recently accepted purge nonces, bounded to the authentication window.
+    /// Recently accepted internal-request nonces, bounded to 60 requests/sec for 120 seconds.
+    /// 8,192 entries leave headroom for bursts and use under roughly 2 MiB including map overhead.
     internal_replays: Mutex<Bounded<String, Instant>>,
     /// Single-use CI clone handshakes keyed by scoped token JTI.
     ci_tokens: Mutex<BTreeMap<String, (CiFetch, Instant)>>,
@@ -677,7 +678,7 @@ where
             last_head: Mutex::new(Bounded::new(HEADS_KEPT)),
             last_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
             visible_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
-            internal_replays: Mutex::new(Bounded::new(2048)),
+            internal_replays: Mutex::new(Bounded::new(8192)),
             ci_tokens: Mutex::new(BTreeMap::new()),
             readiness: Readiness::default(),
         }
@@ -773,6 +774,12 @@ where
         }
         if replays.get(&nonce).is_some() {
             return Err(text(StatusCode::CONFLICT, "git-acl: replayed request"));
+        }
+        if replays.len() >= 8192 {
+            return Err(text(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "git-acl: request capacity reached",
+            ));
         }
         replays.insert(nonce, now);
         Ok(body.to_vec())

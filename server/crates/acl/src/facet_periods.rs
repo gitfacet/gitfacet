@@ -1145,6 +1145,21 @@ mod tests {
     }
 
     #[test]
+    fn excluded_probe_never_becomes_readable_and_included_directory_is_visible() {
+        let excluded_probe = NativePeriodRule {
+            start_main: None,
+            include_dirs: vec!["docs/".into()],
+            include_files: vec![],
+            exclude_paths: vec!["docs/_".into()],
+            history_no_splice: false,
+        };
+        assert!(!excluded_probe.matches_path("docs/_/item"));
+        assert!(!excluded_probe.matches_path("docs/_"));
+        assert!(excluded_probe.matches_path("docs/z"));
+        assert!(excluded_probe.may_have_visible_descendants("docs"));
+    }
+
+    #[test]
     fn may_have_visible_descendants_handles_completely_hidden_subtrees() {
         let rule = NativePeriodRule {
             start_main: None,
