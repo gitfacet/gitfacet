@@ -544,7 +544,21 @@ case "$url" in
 esac
 STUB
 chmod +x "$WF_SCRIPTS/bin/gh"
-zip_marker() { printf 'source_commit=%s\n' "$1" >"$WF_SCRIPTS/source_commit.txt"; (cd "$WF_SCRIPTS" && zip -q -j "$WF_SCRIPTS/$2.zip" source_commit.txt); }
+make_zip_archive() {
+  local source=$1 archive=$2 member=${3:-$(basename "$1")}
+  python3 - "$source" "$archive" "$member" <<'PY'
+import sys
+import zipfile
+
+source, archive, member = sys.argv[1:]
+with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as output:
+    output.write(source, arcname=member)
+PY
+}
+zip_marker() {
+  printf 'source_commit=%s\n' "$1" >"$WF_SCRIPTS/source_commit.txt"
+  make_zip_archive "$WF_SCRIPTS/source_commit.txt" "$WF_SCRIPTS/$2.zip" source_commit.txt
+}
 zip_marker "$(printf '%040d' 1)" marker
 zip_marker "$(printf '%040d' 2)" spoof
 scope_run() {
@@ -594,7 +608,7 @@ for bad in no-marker expired malformed wrong-name; do
     no-marker) arts='{"artifacts":[]}' ;;
     expired) arts='{"artifacts":[{"id":1,"name":"e2e-live-passed","expired":true,"size_in_bytes":100,"workflow_run":{"id":2}}]}' ;;
     malformed) zip_marker bad malformed; zip="$WF_SCRIPTS/malformed.zip"; arts='{"artifacts":[{"id":1,"name":"e2e-live-passed","expired":false,"size_in_bytes":100,"workflow_run":{"id":2}}]}' ;;
-    wrong-name) printf 'source_commit=%s\n' "$C1" >"$WF_SCRIPTS/wrong.txt"; (cd "$WF_SCRIPTS" && zip -q -j "$WF_SCRIPTS/wrong.zip" wrong.txt); zip="$WF_SCRIPTS/wrong.zip"; arts='{"artifacts":[{"id":1,"name":"e2e-live-passed","expired":false,"size_in_bytes":100,"workflow_run":{"id":2}}]}' ;;
+    wrong-name) printf 'source_commit=%s\n' "$C1" >"$WF_SCRIPTS/wrong.txt"; make_zip_archive "$WF_SCRIPTS/wrong.txt" "$WF_SCRIPTS/wrong.zip" wrong.txt; zip="$WF_SCRIPTS/wrong.zip"; arts='{"artifacts":[{"id":1,"name":"e2e-live-passed","expired":false,"size_in_bytes":100,"workflow_run":{"id":2}}]}' ;;
   esac
   result=$(env PATH="$WF_SCRIPTS/bin:$PATH" EVENT_NAME=workflow_run REPO=o/r TESTED_SHA="$C2" GH_TOKEN=x GITHUB_OUTPUT=/dev/stdout STUB_ARTIFACTS="$arts" STUB_ZIP="$zip" bash "$WF_SCRIPTS/cd-e2e-live-scope.sh" 2>&1 || true)
   expect "live: $bad marker fails closed" "$result" ship=true "verified e2e-live-passed"

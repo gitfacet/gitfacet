@@ -1787,14 +1787,17 @@ if ! python3 -c 'import yaml' 2>/dev/null && ! command -v ruby >/dev/null; then
   echo "SKIP   cd-saas gating: neither PyYAML nor ruby available to read YAML"
 else
   gating_out=$(python3 - "$wf/cd-saas.yml" <<'PY2'
-import json, re, subprocess, sys
+import json, pathlib, re, subprocess, sys
 
-try:  # same fallback as tests/ci/verify-dist-and-workflows.sh
-    import yaml
-    wf = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
-except ImportError:
-    wf = json.loads(subprocess.check_output(
-        ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))", sys.argv[1]], text=True))
+def load_yaml(path):
+    try:
+        import yaml
+        return yaml.safe_load(open(path, encoding="utf-8"))
+    except ImportError:
+        return json.loads(subprocess.check_output(
+            ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))", path], text=True))
+
+wf = load_yaml(sys.argv[1])
 jobs = wf["jobs"]
 order = list(jobs)  # declaration order is topological in this file
 
@@ -1871,12 +1874,11 @@ for job_name in ("deploy-staging", "deploy-production"):
     if not cache_steps or "infra/**/.terraform.lock.hcl" not in str(cache_steps[0].get("with", {}).get("key", "")):
         failures.append("cd-saas.yml: %s must cache OpenTofu providers by lockfiles" % job_name)
 
+live_path = pathlib.Path(sys.argv[1]).with_name("cd-e2e-live.yml")
 try:
-    import yaml
-    live = yaml.safe_load(open(str(__import__('pathlib').Path(sys.argv[1]).with_name("cd-e2e-live.yml")), encoding="utf-8"))
-except ImportError:
-    live = None
-    failures.append("cd-e2e-live.yml: PyYAML is required for the workflow check")
+    if not live_path.is_file():
+        raise FileNotFoundError(live_path)
+    live = load_yaml(str(live_path))
 except FileNotFoundError:
     live = None
     failures.append("cd-e2e-live.yml: workflow file is missing")
