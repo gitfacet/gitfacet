@@ -2337,6 +2337,42 @@ mod replay_check {
     }
 
     #[tokio::test]
+    async fn creations_and_renames_only_consult_visible_ancestors() {
+        let fixture = Fixture::new().await;
+        let tip = fixture.tip("alice").await;
+        // The first destination is a real file in a closed subtree. Neither
+        // its existence nor the ACL boundary may affect the v1 response.
+        for dest in [
+            "public/subsecret/inner.txt",
+            "public/missing/inner.txt",
+            "public/new.txt",
+        ] {
+            assert_eq!(
+                fixture
+                    .check("alice", &tip, &["public/readme.txt", dest], 200)
+                    .await,
+                r#"{"eligible":true}"#
+            );
+        }
+        for paths in [
+            &["public/readme.txt", "shared/new.txt"][..],
+            &["public/readme.txt/child"],
+            &["public"],
+            &["public/.GitFacet/CI.yaml"],
+        ] {
+            assert_eq!(
+                fixture.check("alice", &tip, paths, 200).await,
+                r#"{"eligible":false}"#
+            );
+        }
+        let bob = fixture.tip("bob").await;
+        assert_eq!(
+            fixture.check("bob", &bob, &["shared/new.txt"], 200).await,
+            r#"{"eligible":false}"#
+        );
+    }
+
+    #[tokio::test]
     async fn rejects_invalid_and_oversized_bodies() {
         let fixture = Fixture::new().await;
         let tip = fixture.tip("alice").await;

@@ -74,7 +74,7 @@ fn rename_source_and_destination_checked_and_quarantine_is_durable() {
     git(&f.client, &["commit", "-m", "rename"]);
     let head = git(&f.client, &["rev-parse", "HEAD"]);
     git(&f.seed, &["checkout", "--orphan", "replacement"]);
-    commit(&f.seed, "renamed", "independent");
+    commit(&f.seed, "remote", "independent");
     let new = f.publish();
     f.gateway.deny.store(true, SeqCst);
     let result = f.run(true, 4, "quarantined");

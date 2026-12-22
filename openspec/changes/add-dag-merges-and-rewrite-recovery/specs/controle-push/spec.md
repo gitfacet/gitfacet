@@ -71,16 +71,26 @@ current authorized V. Reject malformed or oversized input.
 
 ### Requirement: Replay eligibility disclosure
 
-For matching tips the gateway SHALL return one `eligible` boolean, true only for a set of
-existing ordinary files in the caller's facet writable under current exact-path rights.
-An empty set tests freshness. Missing, hidden, protected and read-only files MUST return
-identical false responses without probing upstream existence. Use private no-store responses
-and omit payloads from logs. This MUST NOT issue a write capability or replace push checks.
+For matching tips return one private, no-store `eligible` boolean. Never log inputs or
+replace push checks. Visible files require exact write rights. For absent names the
+gateway MUST use the deepest visible directory (root for a nonempty facet if needed)
+for write rights and readers. All paths MUST share readers. Never query upstream
+existence or ACL scopes below a missing component.
+
+#### Scenario: freshness and protected paths
+- **WHEN** a caller checks an empty set at V
+- **THEN** the gateway confirms freshness with true
+- **AND** a set containing a visible directory, a path below a visible file or a policy, organization or workflow path including case variants returns false
 
 #### Scenario: absent and hidden are indistinguishable
-- **GIVEN** a caller with a visible facet, a hidden file, an absent name and a read-only file
-- **WHEN** each name is submitted separately with V
-- **THEN** all return HTTP 200 and `{"eligible":false}` with the same headers and no details
+- **GIVEN** a writable visible directory containing a hidden closed folder
+- **WHEN** an ordinary destination inside the closed folder and one inside a nonexistent sibling are checked separately at V
+- **THEN** both return HTTP 200 and `{"eligible":true}` with the same headers and no details
+- **AND** both return false when the visible directory is read-only
+
+#### Scenario: rename across visible reader boundaries
+- **WHEN** a writable source file and the visible ancestor of its proposed destination have different readers
+- **THEN** the gateway returns `{"eligible":false}` for the whole set
 
 #### Scenario: exact caller and tip
 - **GIVEN** two callers who can both see a file and only one may write it

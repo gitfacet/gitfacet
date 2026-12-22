@@ -294,18 +294,23 @@ old tip, commit messages, diffs or credentials in the body.
 - Compare only to the current authorized V. For a different supplied tip return fixed 409
   without looking up the submitted OID. No access follows normal uniform denials. Invalid
   syntax/size gives 400/413, throttling 429, and unavailable state the ordinary 5xx.
-- For a match, return `200 {"eligible":true}` only if **all** entries are ordinary files
-  in that exact caller facet and writable under the caller's current exact file rights.
-  Validate rights server-side before reading any requested content. Reuse the ordinary
-  write predicate (`acl/src/push_policy.rs:618–650`). Check existence only in the authorized
-  tree. Never disclose upstream existence, collision checks, other readers or ACL details.
-  Hidden, absent, reserved, unsupported and read-only entries all give the same
-  `200 {"eligible":false}`. An empty list checks only freshness of the tip.
+- For a match, return one boolean. An empty set checks only freshness. Version 1
+  carries names, so classify each name **only in the caller's materialized facet**.
+  Existing ordinary files require current exact file write rights. Reject visible
+  directories, file prefixes, policy files, the root `.org` namespace and workflows,
+  including case variants.
+- Treat an absent name as a possible creation. Stop at the first missing component.
+  Require write on the deepest visible ancestor directory (root only for a nonempty
+  facet). Use that directory's readers for the creation and exact file readers for
+  existing files. Resolve only the visible scope chains and require equal reader sets
+  across the commit. Never look up a missing suffix, even for file overrides, reader
+  comparisons or collision checks. A hidden file or closed folder and a nonexistent
+  sibling under the same visible ancestor produce the same result, which may be true.
 - Apply `Cache-Control: no-store, private`. Do not log bodies, paths or OIDs. Use the same
   response shape and work bounds for hidden and absent names. No new timing guarantee.
-  The client sends only paths it already verified in the new visible tree. Check each
-  commit's paths as one set. Quarantine an oversized set rather than sampling. A missing file
-  could equally have been deleted, moved or restricted. Do not probe a destination.
+  Check each commit's paths as one set. Quarantine an oversized set rather than sampling.
+  If an older v1 gateway declines a creation with `{"eligible":false}`, quarantine
+  without inferring a revocation or a specific permission failure.
 - This is a conservative preflight. It neither writes refs nor grants permission to push.
   Repeat it before local installation. A change after that point is handled by the next
   fresh receive-pack. Never suppress the full push checks. An unsupported server or failed
@@ -377,11 +382,13 @@ local work after a rewrite. A safe empty range aligns directly to N, even across
 
 **Protect and replay.** Before changing L, pin L and O, save the ordered original OIDs and
 verify the rescue refs. Inspect each parent diff with rename detection off, both sides of
-renames, modes and NUL-safe paths. For automatic replay require tracked ordinary edits or
-deletions on files visible in N, with affirmative replay checks. New paths, missing paths,
-policy changes, unsupported modes, mixed safe/unsafe commits and uncertain permissions
-require review. This intentionally pauses even for some legitimate creations to avoid an
-existence oracle. A visible edit can still conflict.
+renames, modes and NUL-safe paths. For each path's first operation, require an ordinary
+file in the replay base for edits and deletions. A missing source pauses locally as
+`unavailable_path` before sending names. Require an absent destination for additions,
+including the added side of a rename. Even an identical add/add is a `replay_conflict`.
+Subsequent operations on a path build on the preceding patches. Require affirmative
+replay checks for every commit, including creations in new subdirectories. Policy or
+workflow changes, unsupported modes and any unsafe part of a mixed commit pause the series.
 
 Run native Git in a private detached temporary worktree at L. Use the equivalent of
 

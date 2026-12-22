@@ -6,7 +6,7 @@
 mod fixture;
 
 use fixture::{commit, git, Fixture};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::fs;
 use std::process::Command;
 use std::sync::atomic::Ordering::SeqCst;
@@ -223,6 +223,152 @@ fn active_git_operations_and_shallow_clones_print_targeted_guidance_before_stash
 }
 
 #[test]
+fn divergent_additions_and_renames_replay_on_tracked_and_stacked_branches() {
+    for name in ["main", "feat/child"] {
+        let f = Fixture::new();
+        fs::create_dir(f.seed.join("work")).unwrap();
+        commit(&f.seed, "work/base", "visible");
+        f.publish();
+        f.run(false, 0, "fast_forwarded");
+        f.gateway.checks.lock().unwrap().clear();
+        let (source, content) = if name == "main" {
+            ("file", "base")
+        } else {
+            // The child can rename a file created by its replayed parent
+            // even though the published tip does not contain that source.
+            commit(&f.client, "parent-file", "parent work");
+            git(&f.client, &["switch", "-c", name]);
+            ("parent-file", "parent work")
+        };
+
+        commit(&f.client, "work/new", "first version");
+        commit(&f.client, "work/new", "second version");
+        fs::create_dir_all(f.client.join("work/new-dir/deep")).unwrap();
+        commit(&f.client, "work/new-dir/deep/note", "nested content");
+        git(&f.client, &["mv", source, "renamed"]);
+        git(&f.client, &["commit", "-m", "rename file"]);
+        let metadata = || git(&f.client, &["log", "-4", "--format=%an %ae %aI %B"]);
+        let original = metadata();
+        commit(&f.seed, "second", "remote edit");
+        let new = f.publish();
+
+        let report = sync_json(&f, &[], 0);
+        let row = branch(&report, name);
+        assert_eq!(row["status"], "rebased");
+        assert_eq!(row["replayed"], 4);
+        assert!(row["quarantine_ref"].is_null());
+        let base = if name == "main" {
+            new.clone()
+        } else {
+            assert_eq!(git(&f.client, &["rev-parse", "main^"]), new);
+            git(&f.client, &["rev-parse", "main"])
+        };
+        assert_eq!(git(&f.client, &["rev-parse", "HEAD~4"]), base);
+        assert_eq!(metadata(), original);
+        assert_eq!(
+            git(&f.client, &["show", "HEAD~3:work/new"]),
+            "first version"
+        );
+        assert_eq!(git(&f.client, &["show", "HEAD:work/new"]), "second version");
+        assert_eq!(
+            git(&f.client, &["show", "HEAD:work/new-dir/deep/note"]),
+            "nested content"
+        );
+        assert_eq!(
+            fs::read(f.client.join("renamed")).unwrap(),
+            content.as_bytes()
+        );
+        assert!(!f.client.join(source).exists());
+        assert_eq!(git(&f.client, &["show", "HEAD:second"]), "remote edit");
+        f.assert_clean(&git(&f.client, &["rev-parse", "HEAD"]));
+        let checks = f.gateway.checks.lock().unwrap();
+        assert!(checks.iter().all(|request| request["tip"] == new));
+        let expected = [
+            json!(["work/new"]),
+            json!(["work/new"]),
+            json!(["work/new-dir/deep/note"]),
+            json!([source, "renamed"]),
+        ];
+        let paths: Vec<_> = checks
+            .iter()
+            .filter(|r| r["paths"] != json!(["parent-file"]))
+            .map(|r| &r["paths"])
+            .collect();
+        assert_eq!(paths, expected.iter().chain(&expected).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn divergent_quarantines_distinguish_collisions_denials_policy_and_missing_sources() {
+    for name in ["main", "feat/child"] {
+        for (path, reason) in [
+            ("collision", "replay_conflict"),
+            ("identical", "replay_conflict"),
+            ("denied", "replay_not_eligible"),
+            (".permissions", "unsupported_change"),
+            ("file", "unavailable_path"),
+            ("destination", "unavailable_path"),
+        ] {
+            let f = Fixture::new();
+            if name != "main" {
+                git(&f.client, &["switch", "-c", name]);
+            }
+            if path == "destination" {
+                git(&f.client, &["mv", "file", path]);
+            }
+            let head = commit(&f.client, path, "local bytes");
+            match path {
+                "collision" => {
+                    commit(&f.seed, path, "remote bytes");
+                }
+                "identical" => {
+                    // Keep the two commits distinct even with identical file contents.
+                    fs::write(f.seed.join("second"), "remote edit").unwrap();
+                    commit(&f.seed, path, "local bytes");
+                }
+                _ => {
+                    if matches!(path, "file" | "destination") {
+                        git(&f.seed, &["rm", "file"]);
+                    }
+                    if path == "destination" {
+                        // The collision sorts before the missing rename source.
+                        fs::write(f.seed.join(path), "remote bytes").unwrap();
+                    }
+                    commit(&f.seed, "second", "remote edit");
+                }
+            }
+            f.publish();
+            // The same opaque false covers a read-only parent and a v1
+            // gateway that only supports existing paths.
+            f.gateway.deny.store(path == "denied", SeqCst);
+            let report = sync_json(&f, &[], 4);
+            let row = branch(&report, name);
+            assert_eq!(row["status"], "quarantined");
+            let reference = row["quarantine_ref"].as_str().unwrap();
+            assert_eq!(git(&f.client, &["rev-parse", reference]), head);
+            let id = reference.rsplit('/').next().unwrap();
+            let manifest: Value = serde_json::from_slice(
+                &fs::read(f.client.join(format!(".git/gitfacet/quarantine/{id}.json"))).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(manifest["reason"], reason, "{name} {path}");
+            f.assert_clean(&head);
+            let checks = f.gateway.checks.lock().unwrap();
+            let submitted = checks
+                .iter()
+                .filter(|req| req["paths"] != json!([]))
+                .map(|req| req["paths"].clone())
+                .collect::<Vec<_>>();
+            if path == "denied" {
+                assert_eq!(submitted, [json!([path])]);
+            } else {
+                assert!(submitted.is_empty(), "{submitted:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn stacked_local_branches_replay_only_suffix_with_published_tip_and_skip_failed_parent() {
     let f = Fixture::new();
     // Seed a third existing file so main, feat/a and feat/b each modify a distinct visible file.
@@ -248,11 +394,7 @@ fn stacked_local_branches_replay_only_suffix_with_published_tip_and_skip_failed_
     // Also add a quarantined parent branch + its stacked child to prove skipped_parent.
     git(&f.client, &["switch", "main"]);
     git(&f.client, &["switch", "-c", "feat/bad"]);
-    commit(
-        &f.client,
-        "brand-new-file",
-        "new path triggers quarantine\n",
-    );
+    commit(&f.client, ".permissions", "policy changes require review\n");
     git(&f.client, &["switch", "-c", "feat/bad-child"]);
     let bad_child_before = commit(&f.client, "third", "child of bad\n");
 

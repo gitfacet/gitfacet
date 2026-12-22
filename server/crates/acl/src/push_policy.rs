@@ -376,6 +376,16 @@ pub(crate) fn is_permissions_variant(name: &str) -> bool {
     name != ".permissions" && fold(name) == ".permissions"
 }
 
+/// Names that must never be treated as ordinary files during automatic replay.
+/// Shared by the CLI and the server, including on case-insensitive checkouts.
+pub fn is_replay_protected(path: &str) -> bool {
+    crate::is_policy_file(path)
+        || path.split('/').next().is_some_and(|p| fold(p) == ".org")
+        || is_permissions_variant(base_name(path))
+        || is_workflow_path(path)
+        || is_workflow_variant(path)
+}
+
 /// Readers of a path (`resolution-droits` capability): every directory identity (`@all`),
 /// or a set of identifiers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -425,6 +435,40 @@ pub fn readers(acl: &Acl, universe: &BTreeSet<String>, path: &str) -> Readers {
             .cloned()
             .collect(),
     )
+}
+
+/// Readers of a visible folder or one of its visible files. Unlike `universe`,
+/// this only follows the supplied chain of scopes. For a creation, pass the
+/// visible ancestor and no file, so even a hidden file override is never read.
+pub fn scope_readers(acl: &Acl, dir: &str, file: Option<&str>) -> Readers {
+    let folders =
+        crate::resolve::dir_chain(dir).filter_map(|d| acl.perms.get(d).map(|p| &p.folder));
+    let override_scope = file.and_then(|name| acl.perms.get(dir)?.files.get(name));
+    let mut readers = Readers::Only(BTreeSet::new());
+    for scope in folders.chain(override_scope) {
+        if !scope.inherit {
+            readers = Readers::Only(BTreeSet::new());
+        }
+        // Every role grants read access. An inherited @all remains in effect
+        // until a scope resets inheritance.
+        if let Readers::Only(names) = &mut readers {
+            for principal in scope.grants.keys() {
+                match principal.strip_prefix('@') {
+                    Some(ALL_GROUP) => {
+                        readers = Readers::All;
+                        break;
+                    }
+                    Some(group) => {
+                        names.extend(acl.groups.get(group).into_iter().flatten().cloned())
+                    }
+                    None => {
+                        names.insert(principal.clone());
+                    }
+                }
+            }
+        }
+    }
+    readers
 }
 
 /// Check a single commit's reader boundary using the same universe as push validation.
@@ -3050,6 +3094,30 @@ mod tests {
         );
         assert!(exact_renames(&[del("a", "1"), add("b", "2")]).is_none());
         assert!(exact_renames(&[modify("a")]).is_none());
+    }
+
+    #[test]
+    fn visible_scope_readers_match_push_readers() {
+        let f = fx();
+        let users = universe(&f.acl);
+        for path in &f.paths {
+            let dir = parent_dir(path);
+            assert_eq!(
+                scope_readers(&f.acl, dir, Some(base_name(path))),
+                readers(&f.acl, &users, path),
+                "{path}"
+            );
+            let new = if dir.is_empty() {
+                "new".into()
+            } else {
+                format!("{dir}/new")
+            };
+            assert_eq!(
+                scope_readers(&f.acl, dir, None),
+                readers(&f.acl, &users, &new),
+                "{dir}"
+            );
+        }
     }
 
     #[test]
