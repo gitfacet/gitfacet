@@ -41,9 +41,27 @@ env:
   DOCKER_BUILD_RECORD_UPLOAD: "false"
 
 jobs:
+  selection_guard:
+    name: Validate load selection
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Reject an empty campaign selection
+        env:
+          LOAD_CAMPAIGN: ${{ inputs.campaign && '1' || '0' }}
+          LOAD_PART: ${{ inputs.part }}
+        run: |
+          set -euo pipefail
+          if [[ "$LOAD_PART" == engine || "$LOAD_PART" == gateway ]] && [[ "$LOAD_CAMPAIGN" != 1 ]]; then
+            echo "part=$LOAD_PART requires campaign=true, otherwise no benchmark job would run" >&2
+            exit 1
+          fi
+
   p1_scenario:
     name: P1 and scenario harness (${{ inputs.profile }})
-    if: ${{ inputs.campaign && (inputs.part == 'all' || inputs.part == 'p1') }}
+    needs: selection_guard
+    if: ${{ needs.selection_guard.result == 'success' && (inputs.part == 'all' || inputs.part == 'p1') }}
     runs-on: ${{ inputs.runner == 'ubuntu-latest' && 'ubuntu-latest' || vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 150
     steps:
@@ -122,8 +140,8 @@ jobs:
 
   engine_cli:
     name: Engine CLI benchmark (${{ inputs.profile }})
-    needs: p1_scenario
-    if: ${{ always() && inputs.campaign && (inputs.part == 'all' || inputs.part == 'engine') && needs.p1_scenario.result != 'cancelled' }}
+    needs: [selection_guard, p1_scenario]
+    if: ${{ always() && needs.selection_guard.result == 'success' && inputs.campaign && (inputs.part == 'all' || inputs.part == 'engine') && needs.p1_scenario.result != 'cancelled' }}
     runs-on: ${{ inputs.runner == 'ubuntu-latest' && 'ubuntu-latest' || vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 180
     steps:
@@ -186,8 +204,8 @@ jobs:
 
   gateway_http:
     name: Gateway HTTP benchmark (${{ inputs.profile }})
-    needs: engine_cli
-    if: ${{ always() && inputs.campaign && (inputs.part == 'all' || inputs.part == 'gateway') && needs.engine_cli.result != 'cancelled' }}
+    needs: [selection_guard, engine_cli]
+    if: ${{ always() && needs.selection_guard.result == 'success' && inputs.campaign && (inputs.part == 'all' || inputs.part == 'gateway') && needs.engine_cli.result != 'cancelled' }}
     runs-on: ${{ inputs.runner == 'ubuntu-latest' && 'ubuntu-latest' || vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 180
     steps:

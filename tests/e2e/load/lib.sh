@@ -60,7 +60,7 @@ REASONS=""
 fail_reason() { # fail_reason <reason token> <message> [details]
   case " $REASONS " in *" $1 "*) ;; *) REASONS="${REASONS:+$REASONS }$1" ;; esac
   echo "    FAIL[$1]: $2" >&2
-  [ -n "${3:-}" ] && printf '%s\n' "$3" | sed 's/^/      | /' | sed -n '1p'2 >&2
+  [ -n "${3:-}" ] && printf '%s\n' "$3" | sed 's/^/      | /' | sed -n '1,12p' >&2
   return 0
 }
 measure() { # measure <key> <value> [unit]

@@ -480,9 +480,19 @@ def push_with_publication(remote, event, work, k, action, sample, cold, gateway_
         for key in ("author_ms", "policy_ms", "fanout_ms", "targets", "updated", "failed", "published", "total_ms"):
             if key in publication:
                 result[key] = publication[key]
-        if publication.get("updated") is not None and int(publication["updated"]) <= 0:
+        missing_fields = [key for key in ("targets", "updated", "failed") if key not in publication]
+        failed = int(publication.get("failed", 0))
+        updated = publication.get("updated")
+        targets = publication.get("targets")
+        invalid = bool(missing_fields) or failed > 0
+        if action in ("GRANT", "REVOKE") and (updated is None or targets is None or int(updated) != int(targets)):
+            invalid = True
+        if invalid:
             result["transition_valid"] = False
-            result["stderr"] = (result.get("stderr", "") + " publication updated=0").strip()
+            reason = f" publication invalid updated={updated} targets={targets} failed={failed}"
+            if missing_fields:
+                reason += f" missing={','.join(missing_fields)}"
+            result["stderr"] = (result.get("stderr", "") + reason).strip()
         else:
             result["transition_valid"] = True
     else:
@@ -499,6 +509,7 @@ def live_gateway_matrix(base, manifest, work, repeats, probe_budget, probes, gat
     leak_count = 0
     clone_reports = []
     gateway_store_paths = None
+    store_lookup_errors = []
     personas = ["admin", "person0001", "person0101", "person0201", "person0498", "person0499"]
     for person in personas:
         remote = remote_for_person(base, person)
@@ -509,15 +520,21 @@ def live_gateway_matrix(base, manifest, work, repeats, probe_budget, probes, gat
         all_timings.extend(timings)
         report = {"persona": person, "error": error, "timings": timings}
         if clone is not None and gateway_container and gateway_store_paths is None:
-            gateway_store_paths = (
-                resolve_gateway_store("/tmp/git-acl", "main.git", gateway_container),
-                resolve_gateway_store("/tmp/git-acl", "facets.git", gateway_container),
-            )
+            try:
+                gateway_store_paths = (
+                    resolve_gateway_store("/tmp/git-acl", "main.git", gateway_container),
+                    resolve_gateway_store("/tmp/git-acl", "facets.git", gateway_container),
+                )
+            except Exception as exc:
+                store_lookup_errors.append(f"{person}: {exc}")
+                report["error"] = (report.get("error") or "") + f" gateway store lookup failed: {exc}"
         if person != "admin":
             checks = inspect_clone(clone, manifest, probe_budget, person=person, probes=probes)
             leak_count += checks["leaks"]
             report.update(checks)
         clone_reports.append(report)
+    if gateway_container and gateway_store_paths is None and store_lookup_errors:
+        raise RuntimeError("gateway store paths unavailable: " + "; ".join(store_lookup_errors))
     grant_timings = {str(k): [] for k in (1, 10, 100, 500)}
     revoke_timings = {str(k): [] for k in (1, 10, 100, 500)}
     push_sequence = []
@@ -818,6 +835,7 @@ def run(args):
                 "grant_timings_by_k": grant_timings,
                 "revoke_timings_by_k": revoke_timings,
                 "publication_evidence": publication_evidence,
+                "clone_reports": clone_reports,
                 "maintenance": maintenance_summary,
                 "maintenance_settle": maintenance_settle,
             },

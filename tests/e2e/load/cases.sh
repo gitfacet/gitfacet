@@ -710,7 +710,7 @@ ld_J1() {
       visible_to "$u" | grep -x -- "$k" >/dev/null || fail_reason leak "during load: $u fetched folder $k"
     done
   done
-  for u in $(echo "$GEN_IDENTITIES" | tr ' ' '\n' | sed -n '1p'2) wide; do
+  for u in $(echo "$GEN_IDENTITIES" | tr ' ' '\n' | sed -n '1,12p') wide; do
     work_clone "$u" "j1-final-$u" || { fail_reason setup "final clone $u failed"; continue; }
     visible_ok "$u" "$(D "j1-final-$u")" "after load"
   done

@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 import importlib.util
+import json
 import pathlib
+import tempfile
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).parent
 spec = importlib.util.spec_from_file_location("bench", ROOT / "bench.py")
@@ -86,6 +89,74 @@ class BenchParsingTests(unittest.TestCase):
         self.assertEqual(result["workers"], 8)
         self.assertEqual(result["projection_wall_seconds"], 7.9)
         self.assertEqual(result["gateway_first_successful_read_seconds"], 0.7)
+
+    def test_nested_gateway_store_lookup_requires_one_match(self):
+        with mock.patch.object(bench, "docker_exec", return_value="/tmp/default/private/depot/main.git\n"):
+            self.assertEqual(
+                str(bench.resolve_gateway_store("/tmp/git-acl", "main.git", "gateway")),
+                "/tmp/default/private/depot/main.git",
+            )
+        with mock.patch.object(bench, "docker_exec", return_value=""):
+            with self.assertRaises(RuntimeError):
+                bench.resolve_gateway_store("/tmp/git-acl", "main.git", "gateway")
+        with mock.patch.object(bench, "docker_exec", return_value="/a/main.git\n/b/main.git\n"):
+            with self.assertRaises(RuntimeError):
+                bench.resolve_gateway_store("/tmp/git-acl", "main.git", "gateway")
+
+    def test_incremental_visibility_uses_written_path(self):
+        selected = [
+            {"target_folder": "facet-000", "expected_visible_paths": []},
+            {"target_folder": "facet-001", "expected_visible_paths": []},
+        ]
+        self.assertEqual(bench.visible_facets_for_path(selected, "shared-500"), 2)
+        self.assertEqual(bench.visible_facets_for_path(selected, "hidden-only"), 0)
+        self.assertEqual(bench.visible_facets_for_path(selected, "facet-000/marker.txt"), 1)
+
+    def test_failed_phase_keeps_partial_report(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            (root / "manifest.json").write_text(json.dumps({
+                "seed": 1, "facets": [], "total_commits": 1, "hidden_oids": [],
+                "secret_markers": [], "grant_revoke_events": [],
+            }))
+            args = mock.Mock(
+                out=str(root), mode="engine-cli", gateway_url=None, engine_bin=None,
+                gateway_log=None, gateway_storage=None, gateway_container=None,
+                report_out=str(root / "benchmark.json"), tmp_dir=None, profile="quick",
+                probe_count=0, repeats=1, jobs=1,
+            )
+            with mock.patch.object(bench, "clone_and_measure", side_effect=RuntimeError("simulated")):
+                with self.assertRaises(RuntimeError):
+                    bench.run(args)
+            report = json.loads((root / "benchmark.json").read_text())
+            self.assertFalse(report["complete"])
+            self.assertEqual(report["phase_status"], "failed")
+            self.assertEqual(report["metrics"]["clone_reports"], [])
+
+    def test_publication_counts_validate_permission_and_content_pushes(self):
+        event = {"action": "GRANT"}
+        with tempfile.TemporaryDirectory() as temp:
+            log = pathlib.Path(temp) / "gateway.log"
+            log.write_text("")
+            def emit_content(*_args, **_kwargs):
+                with log.open("a") as output:
+                    output.write("2026-01-01T00:00:00Z INFO push publication author_ms=1 policy_ms=2 fanout_ms=3 targets=20 updated=2 failed=0 published=false total_ms=6\n")
+                return {"returncode": 0, "seconds": 0.1}
+            with mock.patch.object(bench, "push_event", side_effect=emit_content):
+                content = bench.push_with_publication("remote", {"action": "CONTENT"}, pathlib.Path(temp), 1, "CONTENT", 1, False, str(log))
+            self.assertTrue(content["transition_valid"])
+            with mock.patch.object(bench, "push_event", side_effect=emit_content):
+                permission = bench.push_with_publication("remote", event, pathlib.Path(temp), 1, "GRANT", 1, False, str(log))
+            self.assertFalse(permission["transition_valid"])
+            self.assertEqual(permission["updated"], 2)
+
+            def emit_permission(*_args, **_kwargs):
+                with log.open("a") as output:
+                    output.write("2026-01-01T00:00:00Z INFO push publication targets=2 updated=2 failed=0 published=true\n")
+                return {"returncode": 0, "seconds": 0.1}
+            with mock.patch.object(bench, "push_event", side_effect=emit_permission):
+                permission = bench.push_with_publication("remote", event, pathlib.Path(temp), 1, "GRANT", 2, False, str(log))
+            self.assertTrue(permission["transition_valid"])
 
 
 if __name__ == "__main__":
