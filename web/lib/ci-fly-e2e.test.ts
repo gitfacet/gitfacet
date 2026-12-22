@@ -230,9 +230,11 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
     const name = failing ? "fail" : "deploy";
     const commands = failing ? "false\necho DEPLOY" : [
       '[[ ! -v ORPHAN && ! -v GITFACET_JOB_ID && ! -v CALLBACK_TOKEN && ! -v GITFACET_TOKEN ]]',
+      '! (exec 3<&3) 2>/dev/null',
       '[[ $(cat source.txt) == pinned && $(git rev-parse HEAD) == ' + head + ' ]]',
       '[[ $(printf %s "$SSH_KEY" | sha256sum | cut -d" " -f1) == ' + sha(pem) + ' ]]',
       'printf %s "$SSH_KEY" >&2', 'echo ' + token, 'echo ' + basic, "echo OK",
+      'python3 -c \'import os,sys; sys.stdout.write("A"*1048540 + os.environ["SSH_KEY"].splitlines()[1] + "B"*2000000)\'',
     ].join("\n");
     workflowText = JSON.stringify({ version: 1, jobs: { [name]: { on: ["pull_request"], as: "agent-ci", secrets_from: "prod", run: [commands] } } });
     const env = { FLY_CI_ORG: "ci-org", FLY_API_TOKEN: "test", FLY_CI_API_URL: apiUrl + "/v1",
@@ -273,8 +275,11 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
     assert.equal(logs, received);
     assert.doesNotMatch(logs, /DEPLOY/);
     if (!failing) {
-      for (const line of [...pem.trim().split("\n"), token, basic]) assert.ok(!logs.includes(line));
-      assert.equal(logs.match(/\[REDACTED\]/g)?.length, pem.trim().split("\n").length + 2);
+      const secretLines = pem.trim().split("\n");
+      for (const line of [...secretLines, token, basic]) assert.ok(!logs.includes(line));
+      assert.ok(!logs.includes(secretLines[1].slice(0, 6)));
+      assert.ok(Buffer.byteLength(logs, "utf8") <= 1048576);
+      assert.ok((logs.match(/\[REDACTED\]/g)?.length ?? 0) >= secretLines.length + 2);
       assert.match(logs, /OK/);
     }
     await pg.exec("UPDATE ci_run_logs SET expires_at=now()");
