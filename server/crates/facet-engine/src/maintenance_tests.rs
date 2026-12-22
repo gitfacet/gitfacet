@@ -477,3 +477,126 @@ async fn main_rebuild_during_prechecks_prevents_stale_repack() {
     f.idle().await;
     assert!(!f.log().contains("start repack"));
 }
+
+// Exercise the window after the final reader check. Leave the drain count at
+// zero so continuous reads cannot starve the scheduler. The only holder of
+// the writer lock in this fixture is the scheduler's actual Git repack.
+async fn race_readers(duration: Duration) {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    };
+
+    let f = Fixture::new().await;
+    let work = f.work();
+    let first = f.push_pack(&work, 0);
+    let latest = Arc::new(Mutex::new((first, 0)));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for kind in ["retained", "fresh", "upload-pack"] {
+        let facets = f.facets.clone();
+        let latest = latest.clone();
+        let stop = stop.clone();
+        readers.push(tokio::task::spawn_blocking(move || {
+            let repo = facets.open().unwrap();
+            let mut reads = 0;
+            let mut overlapping = 0;
+            while !stop.load(Ordering::Acquire) {
+                let (oid, n) = *latest.lock().unwrap();
+                let expected = format!("contents {n}\n");
+                let during = facets.writer_lock.try_read().is_err();
+                match kind {
+                    "retained" => {
+                        let commit = repo
+                            .find_commit(gix::ObjectId::from_bytes_or_panic(oid.as_bytes()))
+                            .unwrap();
+                        let tree = commit.tree().unwrap();
+                        let entry = tree.lookup_entry_by_path("file").unwrap().unwrap();
+                        assert_eq!(
+                            repo.find_blob(entry.object_id()).unwrap().data,
+                            expected.as_bytes()
+                        );
+                    }
+                    "fresh" => {
+                        let blob = crate::read::blob(facets.path(), oid, "file")
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(blob.bytes, expected.as_bytes());
+                    }
+                    _ => {
+                        let clone = tempdir().unwrap();
+                        git(
+                            clone.path(),
+                            &[
+                                "clone",
+                                "--no-local",
+                                "--bare",
+                                "--branch",
+                                "main",
+                                facets.path().to_str().unwrap(),
+                                ".",
+                            ],
+                        );
+                        assert_eq!(
+                            git(clone.path(), &["show", &format!("{}:file", oid.to_hex())]),
+                            expected
+                        );
+                    }
+                }
+                reads += 1;
+                overlapping += usize::from(during);
+            }
+            (kind, reads, overlapping)
+        }));
+    }
+
+    // Stop all blocking workers even when a Git command or an assertion fails.
+    struct Stop(Arc<AtomicBool>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let guard = Stop(stop);
+    let start = std::time::Instant::now();
+    let mut repacks = 0;
+    while repacks < 20 || start.elapsed() < duration {
+        if readers.iter().any(|reader| reader.is_finished()) {
+            break;
+        }
+        // Two equal-sized new packs guarantee geometric consolidation each time.
+        for n in [2 * repacks + 1, 2 * repacks + 2] {
+            let oid = f.push_pack(&work, n);
+            *latest.lock().unwrap() = (oid, n);
+        }
+        let before = measure_repository(f.facets.path());
+        f.schedule();
+        f.idle().await;
+        repacks += 1;
+        assert_eq!(f.engine.maintenance_stats().runs_total, repacks as u64);
+        assert!(measure_repository(f.facets.path()).packs < before.packs);
+    }
+    drop(guard);
+    let mut total = 0;
+    let mut overlaps = 0;
+    for reader in readers {
+        let (kind, reads, overlapping) = reader.await.unwrap();
+        eprintln!("{kind}: reads={reads} overlapping={overlapping}");
+        assert!(overlapping > 0, "no {kind} read started during repack");
+        total += reads;
+        overlaps += overlapping;
+    }
+    fsck(f.facets.path());
+    eprintln!("repacks={repacks} reads={total} overlapping={overlaps} failures=0");
+}
+
+#[tokio::test]
+async fn new_readers_during_repack_never_fail() {
+    race_readers(Duration::ZERO).await;
+}
+
+#[tokio::test]
+#[ignore = "ten-minute reader endurance run"]
+async fn reader_endurance() {
+    race_readers(Duration::from_secs(600)).await;
+}
