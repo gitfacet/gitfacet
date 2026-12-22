@@ -16,8 +16,8 @@ The 11 recent `cd-e2e-live` runs contain six failures.
 | `50886346159` | Endurance reported `45/45` clones, `44/45` pushes, and `44` upstream commits. No client stderr or endurance container log was retained by the workflow step. | Genuine harness/runtime instability. `run-endurance.sh` called `docker exec ... git repack -Adl` directly in the live facet repository after every round. That bypassed the native reader and writer coordination and could remove objects while a request still held a reader. AMD64-on-ARM64 emulation was also visible, so the exact failed round was lost. |
 
 `tests/e2e/run-endurance.sh` now leaves the facet repository untouched by the harness, records the complete Git
-output with its round number, snapshots relevant gateway lines, runs a non-mutating facet
-`git fsck`, and reports pack counts without enforcing the old Josh 28-pack ceiling. The live workflow
+output with its round number, snapshots relevant gateway lines, runs a non-mutating full
+`git fsck --full --no-dangling` across both `main.git` and `facets.git`, and reports pack counts without enforcing the old Josh 28-pack ceiling. The live workflow
 uploads `tests/e2e/.work/endurance/**` together with the GitHub suite logs on every outcome.
 
 The native maintenance implementation is in `server/crates/facet-engine/src/maintenance.rs`.
@@ -39,7 +39,7 @@ these targets.
 | Reads and clones | Distinct-facet reads complete with zero authorization leaks. Warm no-op p50 is at most 1 s. | `run-load.sh` B1, J1, N1 and the HTTP matrix in `bench.py`. |
 | Peak writes | P1 runs 50 concurrent writers. Acceptance is measured separately for `main` and feature branches, with a documented rate above the Dec 11 `1/50` baseline and no loss of an accepted commit. `main` attempts are expected to serialize and stale-main refusals are counted separately. Accepted-push p50 is at most 5 s, p95 at most 15 s, and p99 is reported separately from refusal latency in `peak_push_latency_*_ms` and `peak_refusal_latency_*_ms`. | P1 `measures.tsv`, upstream commit count, and per-writer `.out` files. |
 | Queue behavior | Fast admission refusals must be HTTP 503 with `Retry-After` in under 1 s and are measured as `peak_push_http_503`. A request that received HTTP 200 before the write queue expired reports the side-band `ng` message and is measured separately as `peak_push_queue_timeout_ng`. No accepted push may be missing upstream. | P1 `peak_push_http_503`, `peak_push_queue_timeout_ng`, gateway logs, and upstream token checks. |
-| Permission rebuild | K=1, 10, 100 and 500 grant/revoke events are measured. A 200,000-commit rebuild stays under the 300 s hard ceiling. | `bench.py --profile month` fan-out timings and `grant_timings_by_k` / `revoke_timings_by_k`. |
+| Permission fan-out & rebuild | K=1, 10, 100 and 500 grant/revoke pushes are measured against a live gateway, and a full 200,000-commit rebuild stays under the 300 s hard ceiling. | Live `--mode gateway-http` run (`grant_timings_by_k` / `revoke_timings_by_k`, not populated by `load.yml`'s `--mode engine-cli`), plus a timed cold `month` rebuild (the workflow's `engine-cli` `benchmark.json` records per-facet `project` + `sync` hooks in `engine_hook_timings_seconds`, `graph_write_seconds`, and fixture manifest coverage in `v1_fanout_targets`, not a combined cold-rebuild duration). |
 | Pack stability | Zero lost accepted pushes, zero `slotmap`, corruption, or integrity errors. Pack count is reported for sizing. Native maintenance logs and deferred-reader counts are retained. | Endurance `container.log`, `fsck-*`, gateway snapshots, and benchmark pack metrics. |
 | Capacity | Combined `main.git` + `facets.git` remains below 60% of the 20 GiB baseline volume. | `bench.py` Go/No-Go report. |
 
@@ -108,12 +108,15 @@ tests/facet-engine/run.sh \
 
 Review `benchmark.json`, `benchmark.md`, and the `gates` object. `ld_P1` enforces zero lost accepted
 pushes (and at least one accepted push) while `bench.py` enforces its automated `gates` / `go_no_go`
-checks; operators additionally verify the release-gate thresholds from the uploaded `measures.tsv`
-and `benchmark.json` (P1 accepted-push p50 <= 5 s / p95 <= 15 s, full 200,000-commit rebuild < 300 s,
-pack-count sizing, 500 facets, all K targets, zero authorization leaks, and the disk budget above)
-before approving a production pilot. Use `--profile quick` for a CI smoke run. Use
-`--mode gateway-http` with `--gateway-url` and `--gateway-storage` to measure a deployed gateway's
-actual repositories.
+checks. From the `load.yml` (`--mode engine-cli`) artifacts (`measures.tsv` and `benchmark.json`),
+operators verify P1 accepted-push p50 <= 5 s / p95 <= 15 s, `engine_hook_timings_seconds` /
+`graph_write_seconds`, `packfile_count` / `facets_packfile_count`, 500 facets, zero namespace leaks,
+and the disk budget above. Because `--mode engine-cli` leaves `grant_timings_by_k` and
+`revoke_timings_by_k` empty (its `v1_fanout_targets` gate only checks the fixture manifest) and
+`bench.py` does not record a combined cold 200,000-commit rebuild metric, operators must separately
+run `--mode gateway-http` with `--gateway-url` and `--gateway-storage` to collect K=1/10/100/500
+grant/revoke push timings and live HTTP security probes, and time a full cold `month` rebuild
+(< 300 s ceiling) before approving a production pilot. Use `--profile quick` for a CI smoke run.
 
 ## GitHub Actions execution
 

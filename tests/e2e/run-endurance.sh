@@ -53,31 +53,36 @@ record_failure() {
   } >&2
 }
 
-facet_repositories() {
-  docker exec "$CONT" sh -c 'find /tmp/git-acl -type d -name facets.git -print'
+storage_repositories() {
+  docker exec "$CONT" sh -c 'find /tmp/git-acl -type d \( -name main.git -o -name facets.git \) -print | sort'
 }
 
 verify_facet_integrity() {
-  local repo failures=0 checked=0 repositories
-  repositories="$(facet_repositories)" || {
-    echo "endurance: could not discover facet repositories" >&2
+  local repo failures=0 main_checked=0 facets_checked=0 repositories slug log_file
+  repositories="$(storage_repositories)" || {
+    echo "endurance: could not discover storage repositories" >&2
     return 1
   }
   while IFS= read -r repo; do
     [ -n "$repo" ] || continue
-    checked=$((checked + 1))
-    if ! docker exec "$CONT" git --git-dir="$repo" fsck --connectivity-only --no-progress \
-        >"$WORK/fsck-$(basename "$(dirname "$repo")").log" 2>&1; then
+    case "$(basename "$repo")" in
+      main.git) main_checked=$((main_checked + 1)) ;;
+      facets.git) facets_checked=$((facets_checked + 1)) ;;
+    esac
+    slug="$(printf '%s' "${repo#/}" | tr '/ ' '__')"
+    log_file="$WORK/fsck-${slug}.log"
+    if ! docker exec "$CONT" git --git-dir="$repo" fsck --full --no-dangling --no-progress \
+        >"$log_file" 2>&1; then
       failures=$((failures + 1))
-      echo "endurance: facet integrity check failed for $repo" >&2
-      cat "$WORK/fsck-$(basename "$(dirname "$repo")").log" >&2
+      echo "endurance: repository integrity check failed for $repo" >&2
+      cat "$log_file" >&2
     fi
   done <<EOF
 $repositories
 EOF
-  echo "integrity repos   : $checked"
-  if [ "$checked" -eq 0 ]; then
-    echo "endurance: no facet repositories found for integrity check" >&2
+  echo "integrity repos   : $((main_checked + facets_checked)) (main.git=$main_checked, facets.git=$facets_checked)"
+  if [ "$main_checked" -eq 0 ] || [ "$facets_checked" -eq 0 ]; then
+    echo "endurance: missing required storage repositories (main.git=$main_checked, facets.git=$facets_checked)" >&2
     return 1
   fi
   return "$failures"
