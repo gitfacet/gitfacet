@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import pathlib
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -360,6 +361,21 @@ class BenchParsingTests(unittest.TestCase):
             self.assertTrue(report["complete"])
             self.assertEqual(json.loads((root / "benchmark.json").read_text()), report)
             self.assertEqual(report["metrics"]["maintenance_settle"]["end_reason"], "store-paths-unavailable")
+
+
+class FreeDiskTests(unittest.TestCase):
+    def check(self, gib, path):
+        script = pathlib.Path(__file__).with_name("require-free-disk.sh")
+        return subprocess.run(["bash", str(script), str(gib), path], capture_output=True, text=True)
+
+    def test_checks_the_volume_of_the_given_directory(self):
+        with tempfile.TemporaryDirectory() as path:
+            enough = self.check(0, path)
+            self.assertEqual(enough.returncode, 0, enough.stderr)
+            self.assertIn(path, enough.stdout)
+            short = self.check(10**9, path)
+            self.assertEqual(short.returncode, 1)
+            self.assertIn("not enough free disk", short.stderr)
 
 
 if __name__ == "__main__":

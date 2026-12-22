@@ -205,7 +205,10 @@ wall time compared with the 300-second ceiling. `gateway_first_successful_read_s
 first successful read after an empty gateway cache. Incremental rows are independent per
 `(head advance, K)`, advance one main branch, assert checkpoint reuse, and report separate
 in-scope and out-of-scope series with sequential and fan-out wall times, policy-history time,
-process-startup probe time, objects, bytes, and measured path counts.
+process-startup probe time, objects, bytes, and counts of the commits in each scope.
+`visible_scope_facets` and `outside_scope_facets` are expected values derived from the fixture
+permissions, not observed results. These rows measure cost. The engine tests and the gateway-http
+security probes check what each facet contains.
 
 The large-profile job limits are 240 minutes for P1/scenarios and 300 minutes for the engine
 benchmark and for gateway-http. The expected peak workspace is 10--14 GiB for P1/scenarios and

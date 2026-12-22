@@ -35,13 +35,8 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-free_kib="$(df -Pk /System/Volumes/Data 2>/dev/null | awk 'NR==2 {print $4+0}' || true)"
-[ -n "$free_kib" ] || free_kib="$(df -Pk / | awk 'NR==2 {print $4+0}' || true)"
-if [ -n "$free_kib" ] && [ "$free_kib" -lt 5242880 ]; then
-  echo "less than 5 GiB is free on /System/Volumes/Data" >&2
-  exit 1
-fi
 mkdir -p "$OUT" "$(dirname "$REPORT")" "$(dirname "$LOG")"
+bash "$ROOT_DIR/tests/facet-engine/require-free-disk.sh" 5 "$OUT"
 docker volume create "$STORAGE" >/dev/null
 
 if [ ! -s "$OUT/manifest.json" ] || [ ! -d "$OUT/repo.git" ]; then

@@ -830,9 +830,6 @@ def run_incremental_projection(args, out, work, manifest, progress=None):
                     visible_facets = visible_facets_for_path(
                         selected, "shared-500" if scope == "in_scope" else "hidden-only"
                     )
-                    facet_specific_commits = commit_path_count(
-                        repo, old_head, new_head, ["facet-000"]
-                    )
                     row = {
                         "head_advance": delta,
                         "k": k,
@@ -845,7 +842,6 @@ def run_incremental_projection(args, out, work, manifest, progress=None):
                         "bytes_written": max(0, after_bytes - before_bytes),
                         "in_scope_commits": commit_path_count(repo, old_head, new_head, visible_paths) if visible_paths else 0,
                         "out_of_scope_commits": commit_path_count(repo, old_head, new_head, outside_paths),
-                        "facet_specific_visible_commits": facet_specific_commits,
                         "visible_scope_facets": visible_facets,
                         "outside_scope_facets": k - visible_facets,
                         "head": new_head,
