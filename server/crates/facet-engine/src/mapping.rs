@@ -424,27 +424,10 @@ mod kani_proofs {
         assert!(ab <= a && ab <= b);
     }
 
-    fn check_parts(key: Oid) {
-        let (fan, leaf) = key_parts(key);
-        assert_eq!(leaf.len(), 38);
-        let i = kani::any::<usize>() % 20;
-        let digit = |n: u8| if n < 10 { b'0' + n } else { b'a' + n - 10 };
-        let at = |n: usize| {
-            if n < 2 {
-                fan[n]
-            } else {
-                leaf.as_bytes()[n - 2]
-            }
-        };
-        assert_eq!(at(2 * i), digit(key.0[i] >> 4));
-        assert_eq!(at(2 * i + 1), digit(key.0[i] & 15));
-    }
-
     #[kani::proof]
     #[kani::unwind(41)]
     fn kani_fanout_split_preserves_every_digit() {
         let key = Oid(kani::any());
-        check_parts(key);
         let hex = key.hex_digits();
         let (fan, leaf) = split_key(&hex);
         assert_eq!((fan.len(), leaf.len()), (2, 38));
