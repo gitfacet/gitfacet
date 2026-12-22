@@ -309,8 +309,7 @@ mod kani_proofs {
             bits,
             hashes as u32,
         );
-        let malformed =
-            hashes == 0 || end_a > end_b || end_b != bit_len || end_a == 0;
+        let malformed = hashes == 0 || end_a > end_b || end_b != bit_len || end_a == 0;
         kani::cover!(malformed);
         kani::cover!(!malformed);
         match layer {

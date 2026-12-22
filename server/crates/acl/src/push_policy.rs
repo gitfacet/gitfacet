@@ -134,7 +134,6 @@ mod kani_proofs {
         kani::cover!(hidden.len() == 2 && a.len() > p.len() && p.len() == 2 && !expected);
         assert_eq!(actual, expected);
     }
-
 }
 
 impl Code {
@@ -4514,7 +4513,11 @@ mod tests {
         ];
         for (paths, path, expected) in cases {
             let hidden = paths.into_iter().collect::<BTreeSet<_>>();
-            assert_eq!(touches_hidden(&hidden, path), expected, "{paths:?} / {path}");
+            assert_eq!(
+                touches_hidden(&hidden, path),
+                expected,
+                "{paths:?} / {path}"
+            );
         }
     }
 }

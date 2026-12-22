@@ -69,9 +69,7 @@ impl Acl {
                 }
             }
         }
-        out.retain(|u| {
-            can_administer(self.users.get(u).map(|entry| entry.kind))
-        });
+        out.retain(|u| can_administer(self.users.get(u).map(|entry| entry.kind)));
         out
     }
 

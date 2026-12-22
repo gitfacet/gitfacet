@@ -25,7 +25,10 @@ fn split_key(hex: &[u8; 40]) -> (&[u8], &[u8]) {
 fn key_parts(key: Oid) -> ([u8; 2], String) {
     let hex = key.hex_digits();
     let (fan, leaf) = split_key(&hex);
-    ([fan[0], fan[1]], String::from_utf8(leaf.to_vec()).expect("hex digits are ASCII"))
+    (
+        [fan[0], fan[1]],
+        String::from_utf8(leaf.to_vec()).expect("hex digits are ASCII"),
+    )
 }
 fn valid_fanout(name: &[u8]) -> bool {
     name.len() == 2 && name.iter().all(|b| b.is_ascii_hexdigit())
