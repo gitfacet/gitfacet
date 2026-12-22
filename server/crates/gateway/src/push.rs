@@ -1,8 +1,8 @@
 //! Push handling: full validation by the gateway, local replay, then one conditional upstream
 //! write.
 //!
-//! Both Git advertisements use the same visible tips. Receive-pack checks a single head
-//! command under the repository write lock, against the fresh default-branch policy. The
+//! Both Git advertisements use the same visible tips. Receive-pack checks a single branch
+//! or tag command under the repository write lock, against the fresh default-branch policy. The
 //! incoming pack can borrow only caller-visible history. A separate private repository
 //! checks the upstream range for rewrites and deletes and replays authorized changes onto
 //! the full source tree. Every operation uses one exact lease (empty for creation).
@@ -22,6 +22,7 @@
 //! was cancelled before; after that, the task runs to its outcome and logs it ([`PushTask`]).
 
 mod pulls;
+mod tags;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -54,6 +55,7 @@ use crate::limits::{PushPermit, PUSH_RETRY_AFTER_SECS};
 use crate::log_id;
 use crate::pktline;
 use crate::proxy::{bad_gateway, no_store, text, unavailable, App, ACCESS_DENIED};
+use crate::tags::AdvertisedTags;
 use crate::telemetry::{self, Phase, PhaseOutcome};
 
 /// Fixed name of the push step that failed, attached to an error so that it can be logged
@@ -88,6 +90,12 @@ fn outcome_unknown(branch: &str) -> String {
     format!(
         "git-acl: push outcome unknown: run git fetch to check whether your commit is on {branch}"
     )
+}
+/// Unknown-outcome line for any accepted command, falling back to the default branch wording.
+fn command_outcome_unknown(name: &str) -> Option<String> {
+    command_branch(name)
+        .map(outcome_unknown)
+        .or_else(|| tags::command_tag(name).map(tags::outcome_unknown))
 }
 /// Warning sent with an accepted push whose view of the written commit is not the client's commit.
 const VIEW_DIFFERS: &str = "git-acl: warning: push accepted, but your view of the written commit differs from the commit you pushed (for example after a permissions change): run gfct sync before your next push";
@@ -203,6 +211,12 @@ where
             .iter()
             .map(|view| (view.branch.as_str(), Some(view.tip.as_str())))
             .collect();
+        // Branch pushes stay available when tags are not: the failure is logged as an alert.
+        let tags = self
+            .caller_tags(s, &policy, &views)
+            .await
+            .unwrap_or_default();
+        let tags = AdvertisedTags::new(&tags, false);
         tracing::info!(user_id = %log_id(&identity.person), branches = refs.len(), rest = %"info/refs", "push: advertise");
         no_store(
             Response::builder()
@@ -215,6 +229,7 @@ where
                     pktline::build_receive_advertisement_for_branches_with_default(
                         s.tenant.default_branch(),
                         &refs,
+                        &tags.lines(),
                     ),
                 ))
                 .unwrap(),
@@ -480,7 +495,8 @@ where
         let command = request.commands[0].clone();
         if request.push_options
             || request.commands.len() != 1
-            || command_branch(&command.name).is_none()
+            || (command_branch(&command.name).is_none()
+                && tags::command_tag(&command.name).is_none())
         {
             return outcome.respond(&[Refusal::new(&outcome.refs[0], Code::Branch)]);
         }
@@ -560,29 +576,23 @@ where
         pack: &PackFile,
     ) -> Finished {
         self.record_push(&s.cache_key());
-        let pushed = telemetry::timed(
-            Phase::PushRun,
-            CatchPanic(Box::pin(self.run_push(
-                s,
-                user,
-                identity,
-                command,
-                shallow_oids,
-                work,
-                pack,
-            ))),
-            |r| match r {
-                Ok(Ok(Verdict::Accepted { .. })) => PhaseOutcome::Ok,
-                Ok(Ok(Verdict::Refused(_))) => PhaseOutcome::Refused,
-                // Write attempted, outcome not established (#83): a failure, never a refusal.
-                Ok(Ok(Verdict::Unknown)) => PhaseOutcome::Error,
-                Ok(Ok(Verdict::Http(resp))) => PhaseOutcome::of_status(resp.status()),
-                Ok(Err(_)) => PhaseOutcome::Error,
-                // A panic is a failure too (#85): recorded, then carried on to the caller
-                // ([`PushTask`] logs it), without running the panic hook a second time.
-                Err(_) => PhaseOutcome::Error,
-            },
-        )
+        let run: Pin<Box<dyn Future<Output = Result<Verdict>> + Send + '_>> =
+            if tags::command_tag(&command.name).is_some() {
+                Box::pin(self.run_tag_push(s, user, identity, command, work, pack))
+            } else {
+                Box::pin(self.run_push(s, user, identity, command, shallow_oids, work, pack))
+            };
+        let pushed = telemetry::timed(Phase::PushRun, CatchPanic(run), |r| match r {
+            Ok(Ok(Verdict::Accepted { .. })) => PhaseOutcome::Ok,
+            Ok(Ok(Verdict::Refused(_))) => PhaseOutcome::Refused,
+            // Write attempted, outcome not established (#83): a failure, never a refusal.
+            Ok(Ok(Verdict::Unknown)) => PhaseOutcome::Error,
+            Ok(Ok(Verdict::Http(resp))) => PhaseOutcome::of_status(resp.status()),
+            Ok(Err(_)) => PhaseOutcome::Error,
+            // A panic is a failure too (#85): recorded, then carried on to the caller
+            // ([`PushTask`] logs it), without running the panic hook a second time.
+            Err(_) => PhaseOutcome::Error,
+        })
         .await;
         let pushed = pushed.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         match pushed {
@@ -600,8 +610,10 @@ where
             }
             Ok(Verdict::Unknown) => {
                 tracing::warn!(user_id = %log_id(user), error_kind = "push_outcome_unknown", "push outcome unknown");
-                let branch = command_branch(&command.name).unwrap_or(s.tenant.default_branch());
-                let mut finished = Finished::unknown_for(branch);
+                let mut finished = Finished::unknown(
+                    command_outcome_unknown(&command.name)
+                        .unwrap_or_else(|| outcome_unknown(s.tenant.default_branch())),
+                );
                 if let Finished::Report { messages, .. } = &mut finished {
                     if let Some(notice) = self.envelope_notice(&s.tenant).await {
                         messages.push(notice);
@@ -659,6 +671,40 @@ where
             .is_ok_and(|person| default_acl.may_write_somewhere(&person)))
     }
 
+    /// Wait for the repository write lock. The body and pack have already been read at this point:
+    /// only the expensive repository-critical section is queued, and the lock is shared with
+    /// reference maintenance.
+    async fn queue_for_write(
+        &self,
+        s: &RepoSession,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, Verdict> {
+        let queue_started = Instant::now();
+        let queued = tokio::time::timeout(
+            Duration::from_secs(self.gw.cfg.limits.push_queue_secs),
+            self.gw.policy.push_lock(s).lock_owned(),
+        )
+        .await;
+        let queue_wait_ms = queue_started.elapsed().as_millis() as u64;
+        match queued {
+            Ok(guard) => {
+                tracing::debug!(queue_wait_ms, "push acquired repository write lock");
+                Ok(guard)
+            }
+            Err(_) => {
+                tracing::info!(
+                    error_kind = "push_queue_timeout",
+                    queue_wait_ms,
+                    "push refused: repository write queue timeout"
+                );
+                Err(Verdict::Http(retry_later(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    TOO_MANY_QUEUED,
+                    30,
+                )))
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_push(
         &self,
@@ -672,32 +718,12 @@ where
     ) -> Result<Verdict> {
         let app = self;
         let branch_ref = cmd.name.clone();
-        // The body and pack have already been read at this point. Queue only the expensive
-        // repository-critical section and share this lock with reference maintenance.
         let queue_started = Instant::now();
-        let write_lock = app.gw.policy.push_lock(s);
-        let _write_guard = match tokio::time::timeout(
-            Duration::from_secs(app.gw.cfg.limits.push_queue_secs),
-            write_lock.lock_owned(),
-        )
-        .await
-        {
+        let _write_guard = match app.queue_for_write(s).await {
             Ok(guard) => guard,
-            Err(_) => {
-                tracing::info!(
-                    error_kind = "push_queue_timeout",
-                    queue_wait_ms = queue_started.elapsed().as_millis() as u64,
-                    "push refused: repository write queue timeout"
-                );
-                return Ok(Verdict::Http(retry_later(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    TOO_MANY_QUEUED,
-                    30,
-                )));
-            }
+            Err(busy) => return Ok(busy),
         };
         let queue_wait_ms = queue_started.elapsed().as_millis() as u64;
-        tracing::debug!(queue_wait_ms, "push acquired repository write lock");
         let refuse = |code: Code| {
             Ok(Verdict::Refused(vec![Refusal::new(
                 branch_ref.clone(),
@@ -737,7 +763,7 @@ where
             return refuse(Code::Unauthorized);
         }
         if creating {
-            if let Some(denied) = app.limit_branch_creation(s, identity, &cmd.name) {
+            if let Some(denied) = app.limit_ref_creation(s, identity, &cmd.name, "branch") {
                 return Ok(denied);
             }
         }
@@ -1607,11 +1633,13 @@ where
         }
     }
 
-    fn limit_branch_creation(
+    /// Hourly creation quota. Branches and tags (`kind`) are counted separately.
+    fn limit_ref_creation(
         &self,
         s: &RepoSession,
         identity: &AuthenticatedIdentity,
         name: &str,
+        kind: &str,
     ) -> Option<Verdict> {
         let limit = self
             .gw
@@ -1620,7 +1648,7 @@ where
             .branch_creates_per_hour
             .or_else(|| (self.gw.identity.name() != "dev").then_some(10));
         let key = format!(
-            "{}\u{0}{}\u{0}{}",
+            "{}\u{0}{}\u{0}{}\u{0}{kind}",
             s.cache_key().as_str(),
             identity.issuer.as_deref().unwrap_or(""),
             identity.external_subject
@@ -1634,7 +1662,7 @@ where
                 return Some(Verdict::Refused(vec![Refusal::with(
                     name,
                     Code::RateLimit,
-                    "too many branch creations, retry later",
+                    format!("too many {kind} creations, retry later"),
                 )]));
             }
             events.push(now);
@@ -1746,8 +1774,8 @@ impl Outcome {
     fn unknown_message(&self) -> String {
         self.refs
             .first()
-            .and_then(|reference| command_branch(reference))
-            .map_or_else(|| OUTCOME_UNKNOWN.to_string(), outcome_unknown)
+            .and_then(|reference| command_outcome_unknown(reference))
+            .unwrap_or_else(|| OUTCOME_UNKNOWN.to_string())
     }
 
     fn respond(&self, refusals: &[Refusal]) -> Response<Body> {
@@ -1835,9 +1863,9 @@ impl Finished {
         }
     }
 
-    fn unknown_for(branch: &str) -> Self {
+    fn unknown(message: String) -> Self {
         Finished::Report {
-            messages: vec![outcome_unknown(branch)],
+            messages: vec![message],
             status: Err(UNKNOWN_REASON),
         }
     }
@@ -2043,9 +2071,9 @@ impl PushTask {
     }
 }
 
-struct CatchPanic<F>(Pin<Box<F>>);
+struct CatchPanic<F: ?Sized>(Pin<Box<F>>);
 
-impl<F: Future> Future for CatchPanic<F> {
+impl<F: Future + ?Sized> Future for CatchPanic<F> {
     type Output = std::thread::Result<F::Output>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
@@ -2516,7 +2544,10 @@ impl WriteCall {
 /// A direct upstream push has no upstream sideband. Accept only Git's porcelain status for the
 /// requested branch, never free-form stderr, as proof of an explicit upstream refusal.
 fn direct_refusal(stdout: &str, branch: &str) -> Option<String> {
-    let full = format!("refs/heads/{branch}");
+    porcelain_refusal(stdout, &[&format!("refs/heads/{branch}"), branch])
+}
+
+fn porcelain_refusal(stdout: &str, destinations: &[&str]) -> Option<String> {
     stdout.lines().find_map(|line| {
         let mut fields = line.split('\t');
         if fields.next() != Some("!") {
@@ -2524,7 +2555,7 @@ fn direct_refusal(stdout: &str, branch: &str) -> Option<String> {
         }
         let refs = fields.next()?;
         let destination = refs.rsplit_once(':').map_or(refs, |(_, dst)| dst);
-        if destination != full && destination != branch {
+        if !destinations.contains(&destination) {
             return None;
         }
         let status = fields.next()?.trim();
@@ -3628,7 +3659,7 @@ mod tests {
                 vec![],
             ),
             (
-                Finished::unknown_for("main"),
+                Finished::unknown(outcome_unknown("main")),
                 vec!["unpack ok", "ng refs/heads/main push outcome unknown"],
                 vec![OUTCOME_UNKNOWN],
             ),
@@ -3784,7 +3815,7 @@ mod tests {
         .streamed(&outcome);
         let (_, refused) = Finished::refused(&[Refusal::new("refs/heads/main", Code::FastForward)])
             .streamed(&outcome);
-        let (_, unknown) = Finished::unknown_for("main").streamed(&outcome);
+        let (_, unknown) = Finished::unknown(outcome_unknown("main")).streamed(&outcome);
         assert_eq!(accepted, PhaseOutcome::Ok);
         assert_eq!(refused, PhaseOutcome::Refused);
         assert_eq!(unknown, PhaseOutcome::Error);
@@ -3820,7 +3851,7 @@ mod tests {
         let task = PushTask::spawn(async move {
             let _flag = flag;
             tokio::time::sleep(Duration::from_secs(60)).await;
-            Finished::unknown_for("main")
+            Finished::unknown(outcome_unknown("main"))
         });
         let r = Streamed::response(
             task,
@@ -4117,7 +4148,7 @@ mod tests {
                                 _ => {
                                     // Never ends: the response is cut below.
                                     tokio::time::sleep(Duration::from_secs(3600)).await;
-                                    Finished::unknown_for("main")
+                                    Finished::unknown(outcome_unknown("main"))
                                 }
                             }
                         });

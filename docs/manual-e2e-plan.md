@@ -202,13 +202,14 @@ Run from `/tmp/gfct-manual-writer` (`qa-writer` active profile):
    git push origin main
    ```
    - [ ] **Expected**: Refused (`unauthorized`). Reset locally: `git reset --hard HEAD~1`.
-4. **Tag push and force-push on `main`**:
+4. **Tag push with an unpublished commit, and force-push on `main`**:
    ```bash
+   printf 'tag\n' >> dev/notes.md && git commit -qam "qa: unpublished"
    git push origin HEAD:refs/tags/v-qa
    git commit --amend -m "qa: rewrite" --allow-empty
    git push --force origin HEAD:main
    ```
-   - [ ] **Expected**: Tag refused (`branch: only valid refs/heads/<branch> names are accepted`), force-push to `main` refused (`fetch first`). Reset locally: `git reset --hard origin/main`.
+   - [ ] **Expected**: Tag refused (`format: this push carries more than the tag itself: run git fetch, then push the tag again`), force-push to `main` refused (`fetch first`). Reset locally: `git reset --hard origin/main`.
 
 ### 3.5 Multi-Branch Lifecycle (`#118`)
 Continuing from `/tmp/gfct-manual-writer` (not a repository admin):

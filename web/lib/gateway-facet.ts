@@ -27,6 +27,22 @@ export type FacetBranchesResponse = {
   default_branch: string;
   branches: FacetBranch[];
 };
+export type FacetTag = {
+  name: string;
+  /** What the tag ref points to: the tag object of an annotated tag, else the commit. */
+  oid: string;
+  target_oid: string;
+  annotated: boolean;
+  tagger: string | null;
+  message: string | null;
+};
+export type FacetTagsResponse = {
+  status: "ok" | "empty" | "unlisted" | "empty_repo" | "too_many_tags";
+  default_branch: string;
+  tags: FacetTag[];
+  /** Some messages were left out because the listing reached its size budget. */
+  messages_truncated?: boolean;
+};
 
 function endpoint(path: string): string {
   const raw = process.env.GITACL_GATEWAY_INTERNAL_URL || process.env.GITACL_GATEWAY_URL || process.env.GITACL_PUBLIC_URL;
@@ -77,6 +93,17 @@ export function fetchFacetBranches(
   fetchImpl: typeof fetch = fetch,
 ): Promise<FacetBranchesResponse> {
   return post<FacetBranchesResponse>("/internal/facet/branches", {
+    repo_path: request.repoPath,
+    caller: request.caller,
+  }, fetchImpl);
+}
+
+/** The tags the caller can see (ADR-031). The gateway applies the default branch's permissions. */
+export function fetchFacetTags(
+  request: { repoPath: string; caller: FacetCaller },
+  fetchImpl: typeof fetch = fetch,
+): Promise<FacetTagsResponse> {
+  return post<FacetTagsResponse>("/internal/facet/tags", {
     repo_path: request.repoPath,
     caller: request.caller,
   }, fetchImpl);

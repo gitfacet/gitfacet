@@ -179,6 +179,7 @@ review with `gfct quarantine show <id>`, then remove only a reviewed record with
 - `gfct clone <url> [directory]` clones a repository and installs the pre-rebase guard.
 - `gfct setup [--force]` installs or repairs the managed pre-rebase guard.
 - `gfct status [--remote] [--json]` reports local state without network access unless `--remote` is given.
+- `gfct tag list [--json]` lists the tags of `origin` that you can see, with their commit. It contacts the gateway and changes nothing locally.
 - `gfct quarantine list|show <id>|drop <id>` reviews and removes quarantine metadata without deleting user branches.
 
 ## `gfct validate [PATH]`

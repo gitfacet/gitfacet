@@ -61,6 +61,21 @@ impl fmt::Debug for Oid {
     }
 }
 
+/// One `refs/tags/<name>` ref as listed by the upstream.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RemoteTag {
+    pub name: String,
+    pub oid: Oid,
+    /// Object an annotated tag finally points at. `None` for a lightweight tag.
+    pub peeled: Option<Oid>,
+}
+
+impl RemoteTag {
+    pub fn target(&self) -> Oid {
+        self.peeled.unwrap_or(self.oid)
+    }
+}
+
 /// A SHA-256 value used for canonical period and filter identities.
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Sha256(pub [u8; 32]);

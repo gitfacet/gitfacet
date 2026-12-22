@@ -760,9 +760,23 @@ pub fn project_facet(
     };
     let mut periods = request.periods.clone();
     let periods_oid = periods_codec::write_periods_blob(facets.path(), &mut periods)?;
+    // Both mappings are shared by every branch of the namespace. Without a checkpoint for this
+    // branch (its first projection, or a rewritten branch), keep what the others already mapped:
+    // the namespace is named after its exact rules, so those entries still hold.
+    let shared = match (checkpoint, old_f2m, old_m2f) {
+        (Some(cp), ..) => Some((cp.f2m, cp.m2f)),
+        (None, Some(f2m), Some(m2f)) if request.mode == ProjectionMode::Incremental => {
+            let mut valid = HashSet::new();
+            (mapping::validate_with_repo(&facet_repo, f2m, &mut valid).is_ok()
+                && mapping::validate_with_repo(&facet_repo, m2f, &mut valid).is_ok())
+            .then_some((f2m, m2f))
+        }
+        _ => None,
+    };
     let f2m_root =
-        mapping::stage_mapping_updates(facets.path(), checkpoint.map(|cp| cp.f2m), &f2m_updates)?;
-    let m2f_root = mapping::stage_mapping_updates(facets.path(), checkpoint_m2f, &m2f_updates)?;
+        mapping::stage_mapping_updates(facets.path(), shared.map(|(f2m, _)| f2m), &f2m_updates)?;
+    let m2f_root =
+        mapping::stage_mapping_updates(facets.path(), shared.map(|(_, m2f)| m2f), &m2f_updates)?;
     refs::commit_facet_transaction(
         main.path(),
         facets.path(),

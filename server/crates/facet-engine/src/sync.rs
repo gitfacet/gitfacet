@@ -41,7 +41,7 @@ impl Default for SyncOptions {
         }
     }
 }
-fn hardened_async(cmd: &mut TokioCommand, opts: &SyncOptions) {
+pub(crate) fn hardened_async(cmd: &mut TokioCommand, opts: &SyncOptions) {
     cmd.env("GIT_CONFIG_NOSYSTEM", "1");
     cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
     cmd.env("GIT_TERMINAL_PROMPT", "0");
@@ -195,7 +195,7 @@ pub async fn ls_remote_heads(
     Ok(result)
 }
 
-fn ls_refs_client() -> Result<&'static reqwest::Client, EngineError> {
+pub(crate) fn ls_refs_client() -> Result<&'static reqwest::Client, EngineError> {
     static CLIENT: OnceLock<Result<reqwest::Client, ()>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
@@ -209,12 +209,12 @@ fn ls_refs_client() -> Result<&'static reqwest::Client, EngineError> {
         .map_err(|_| EngineError::Internal)
 }
 
-enum FetchOutcome {
+pub(crate) enum FetchOutcome {
     Ok(bytes::Bytes),
     NonSuccess,
 }
 
-async fn send_bytes_with_retry<F>(
+pub(crate) async fn send_bytes_with_retry<F>(
     mut build: F,
     fallback_on_non_success: bool,
 ) -> Result<FetchOutcome, EngineError>

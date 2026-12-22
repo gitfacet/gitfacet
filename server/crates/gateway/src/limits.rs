@@ -28,6 +28,9 @@ pub struct LimitsConfig {
     /// identity unlimited when the variable is absent. Production defaults to ten in the
     /// handler, while an explicit variable is always represented here.
     pub branch_creates_per_hour: Option<usize>,
+    /// Tags at most in one upstream repository (`GITACL_MAX_TAGS`). Above it no tag is served
+    /// and none can be created.
+    pub max_tags: usize,
 }
 
 impl Default for LimitsConfig {
@@ -40,6 +43,7 @@ impl Default for LimitsConfig {
             pushes_per_minute: 6,
             push_queue_secs: 60,
             branch_creates_per_hour: None,
+            max_tags: 5000,
         }
     }
 }
@@ -79,6 +83,7 @@ impl LimitsConfig {
                         })?,
                 ),
             },
+            max_tags: num("GITACL_MAX_TAGS", d.max_tags as u64)? as usize,
         })
     }
 }
@@ -235,6 +240,12 @@ mod tests {
         })
         .unwrap();
         assert_eq!(c.branch_creates_per_hour, Some(7));
+        assert_eq!(d.max_tags, 5000);
+        let c = LimitsConfig::from_lookup(|n| (n == "GITACL_MAX_TAGS").then(|| "12".into()));
+        assert_eq!(c.unwrap().max_tags, 12);
+        assert!(
+            LimitsConfig::from_lookup(|n| (n == "GITACL_MAX_TAGS").then(|| "0".into())).is_err()
+        );
         assert!(LimitsConfig::from_lookup(|n| {
             (n == "GITACL_BRANCH_CREATES_PER_HOUR").then(|| "0".into())
         })

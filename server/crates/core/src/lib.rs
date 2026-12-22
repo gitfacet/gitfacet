@@ -24,7 +24,8 @@ pub use facet_types::{
     Checkpoint, EngineError, EngineHealth, FacetBlob, FacetKey, FacetPeriods, FacetTree,
     FacetTreeEntry, FanoutOutcome, FanoutRequest, FanoutTarget, FreshnessDecision,
     FreshnessRequest, MainSync, NeverServeReason, ObjectFormat, Oid, PeriodRule, ProjectOutcome,
-    ProjectRequest, ProjectionMode, ReplayCommitInput, ReplayOutcome, ReplayRequest, Sha256,
+    ProjectRequest, ProjectionMode, RemoteTag, ReplayCommitInput, ReplayOutcome, ReplayRequest,
+    Sha256,
 };
 pub use fsutil::{
     current_uid, private_dir, valid_branch, valid_push_branch_name, MAX_BRANCH_NAME_BYTES,

@@ -2,7 +2,7 @@ import { createHmac } from "node:crypto";
 import type { Queryable } from "./server/db.ts";
 
 export type RateScope = "oauth.address" | "oauth.client" | "access" | "pricing" | "auth"
-  | "pulls.read" | "pulls.write" | "pulls.check";
+  | "pulls.read" | "pulls.write" | "pulls.check" | "tags.read";
 type Rule = { max: number; window: number }; // seconds
 type Decision = { allowed: true; retryAfter: null } | { allowed: false; retryAfter: number };
 const allowed = { allowed: true, retryAfter: null } as const;
@@ -13,6 +13,7 @@ export const rules = {
   "pulls.read": { max: 240, window: 60 },
   "pulls.write": { max: 60, window: 60 },
   "pulls.check": { max: 300, window: 60 },
+  "tags.read": { max: 120, window: 60 },
   access: { max: 50, window: 600 },
   pricing: { max: 50, window: 3600 },
 } satisfies Record<Exclude<RateScope, "auth">, Rule>;

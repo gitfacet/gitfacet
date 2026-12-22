@@ -6,6 +6,7 @@ import { isSafePath, looksBinary, type ReaderCoreContext } from "./reader.ts";
 import { publicOrigin } from "./origin.ts";
 import type { RepoRecord, WorkspaceRow } from "./store.ts";
 import { isReservedWorkspaceSlug, repoPublicId, repoReaderPath } from "./workspace-paths.ts";
+import type { FacetTagsResponse } from "./gateway-facet.ts";
 import { MCP_INSTRUCTIONS, MCP_TOOL_TEXT, type McpToolName } from "./mcp-text.ts";
 import { SectionCache } from "./search/cache.ts";
 import { excerpt, indexSections, rank, type IndexedSection, type SearchDoc } from "./search/rank.ts";
@@ -40,6 +41,7 @@ export type McpDeps = {
   listRepos: (workspace: McpWorkspace) => Promise<RepoRecord[]>;
   loadRepo: (record: RepoRecord, identity: McpIdentity, workspace: McpWorkspace, branch?: string) => Promise<LoadedRepo>;
   listBranches?: (record: RepoRecord, identity: McpIdentity, workspace: McpWorkspace) => Promise<{ name: string; facet_commit: string }[]>;
+  listTags?: (record: RepoRecord, identity: McpIdentity, workspace: McpWorkspace) => Promise<FacetTagsResponse>;
   readFile: (ctx: LoadedRepo, entry: Entry) => Promise<string>;
   /** Indexed sections by blob; one per process by default. */
   sections?: SectionCache;
@@ -50,7 +52,7 @@ export type McpDeps = {
 };
 
 export const MCP_TOOL_ANNOTATIONS = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
-export const MCP_TOOL_NAMES = ["list_repositories", "list_branches", "search", "fetch", "list_files"] as const;
+export const MCP_TOOL_NAMES = ["list_repositories", "list_branches", "list_tags", "search", "fetch", "list_files"] as const;
 
 export { publicOrigin };
 
@@ -193,6 +195,15 @@ export async function handleMcpRequest<W extends McpWorkspace>(
       annotations: MCP_TOOL_ANNOTATIONS,
     },
     run("list_branches"),
+  );
+  mcp.registerTool(
+    "list_tags",
+    {
+      description: MCP_TOOL_TEXT.list_tags.description,
+      inputSchema: { repo: z.string().optional().describe(param("list_tags", "repo")) },
+      annotations: MCP_TOOL_ANNOTATIONS,
+    },
+    run("list_tags"),
   );
   mcp.registerTool(
     "search",
@@ -458,7 +469,7 @@ export function createToolCaller(deps: McpDeps) {
         }));
       }
 
-      if (tool === "list_branches") {
+      if (tool === "list_branches" || tool === "list_tags") {
         const readable = await readableRepos(workspace, identity);
         const requested = safeString(args, "repo");
         let selected = readable;
@@ -468,6 +479,13 @@ export function createToolCaller(deps: McpDeps) {
         const ctx = selected[0];
         repoName = repoPublicId(workspace.slug, ctx.record);
         sha = ctx.sha;
+        if (tool === "list_tags") {
+          if (!deps.listTags) return done(errorUnavailable());
+          const found = await deps.listTags(ctx.record, identity, workspace);
+          if (found.status === "too_many_tags") return done(textResult("this repository has too many tags to list", true));
+          const tags = found.status === "ok" ? found.tags : [];
+          return done(textResult({ repo: repoName, tags, ...(found.messages_truncated ? { messages_truncated: true } : {}) }));
+        }
         return done(textResult({ repo: repoName, default_branch: ctx.record.defaultBranch, branches: await listBranches(ctx.record) }));
       }
 
@@ -642,6 +660,7 @@ export function createServerMcpCaller<S = McpSource>(deps: {
   rawBlobText?: (source: S, sha: string) => Promise<string>;
   rawText?: (source: S, sha: string, path: string) => Promise<string>;
   listBranches?: (record: RepoRecord, identity: McpIdentity, workspace: McpWorkspace) => Promise<{ name: string; facet_commit: string }[]>;
+  listTags?: (record: RepoRecord, identity: McpIdentity, workspace: McpWorkspace) => Promise<FacetTagsResponse>;
   cacheSize?: number;
   now?: () => string;
   log?: (line: LogLine) => void;
@@ -670,6 +689,7 @@ export function createServerMcpCaller<S = McpSource>(deps: {
         visibility,
       } satisfies LoadedRepo;
     },
+    listTags: deps.listTags,
     listBranches: deps.listBranches ?? (async (record, identity, workspace) => {
       const source = await deps.loadReaderContext(
         { sub: identity.userId, emails: identity.emails, iss: issuer() },

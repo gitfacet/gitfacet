@@ -10,18 +10,26 @@ use gitacl_core::{
 };
 use serde_json::{json, Value};
 
-use crate::proxy::{bad_gateway, text, App, BranchState};
+use crate::proxy::{bad_gateway, text, App, BranchState, BranchView, MainPolicySnapshot};
 use crate::{INTERNAL_FACET_BLOBS_MAX, INTERNAL_FACET_BLOB_MAX, INTERNAL_FACET_TREE_MAX};
 
 const MAX_RIGHTS_FILE_BYTES: usize = 64 * 1024;
 const MAX_BLOB_PATHS: usize = 64;
 
-fn bad_request(message: &str) -> Response<Body> {
+pub(crate) fn bad_request(message: &str) -> Response<Body> {
     Response::builder()
         .status(StatusCode::BAD_REQUEST)
         .header("content-type", "application/json")
         .body(Body::from(json!({"error": message}).to_string()))
         .unwrap()
+}
+
+/// What a signed listing request resolved to for its caller.
+pub(crate) struct CallerHeads {
+    pub(crate) session: RepoSession,
+    pub(crate) default_branch: String,
+    pub(crate) policy: MainPolicySnapshot,
+    pub(crate) views: Vec<BranchView>,
 }
 
 pub(crate) fn json_response(value: Value) -> Response<Body> {
@@ -226,12 +234,18 @@ where
         Ok((session, identity))
     }
 
-    async fn facet_branches_response(&self, value: Value) -> Response<Body> {
-        let (session, identity) = match self.facet_branches_session(&value).await {
-            Ok(v) => v,
-            Err(response) => return response,
-        };
+    /// The caller's visible branches, resolved from the live default-branch rules. When there is
+    /// nothing to list, the error is the final answer: `list` is the name of its empty list.
+    pub(crate) async fn caller_heads(
+        &self,
+        value: &Value,
+        list: &str,
+    ) -> Result<CallerHeads, Response<Body>> {
+        let (session, identity) = self.facet_branches_session(value).await?;
         let default_branch = session.tenant.default_branch().to_string();
+        let nothing = |status: &str| {
+            json_response(json!({"status": status, "default_branch": default_branch, list: []}))
+        };
         let snapshot = match self.gw.policy.branches(&session).await {
             Ok(snapshot) => {
                 self.remember_branches(&session, snapshot.clone());
@@ -241,47 +255,49 @@ where
                 if message.contains("default branch missing")
                     || message.contains("default branch is missing") =>
             {
-                return json_response(
-                    json!({"status":"empty_repo","default_branch":default_branch,"branches":[]}),
-                )
+                return Err(nothing("empty_repo"))
             }
             Err(gitacl_core::RulesError::UpstreamDenied(_)) => {
                 self.gw.tenants.upstream_denied(&session.tenant).await;
-                return bad_gateway();
+                return Err(bad_gateway());
             }
             Err(_) => {
-                return text(
+                return Err(text(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "git-acl: access rules unavailable",
-                )
+                ))
             }
         };
         if !snapshot.heads.contains_key(&default_branch) {
-            return json_response(
-                json!({"status":"empty_repo","default_branch":default_branch,"branches":[]}),
-            );
+            return Err(nothing("empty_repo"));
         }
-        let Some(policy) = (match self
+        let Some(policy) = self
             .resolve_main_policy(&session, &identity, &snapshot)
-            .await
-        {
-            Ok(policy) => policy,
-            Err(response) => return response,
-        }) else {
-            return json_response(
-                json!({"status":"unlisted","default_branch":default_branch,"branches":[]}),
-            );
+            .await?
+        else {
+            return Err(nothing("unlisted"));
         };
         if !policy.acl.users.contains_key(&policy.person) {
-            return json_response(
-                json!({"status":"unlisted","default_branch":default_branch,"branches":[]}),
-            );
+            return Err(nothing("unlisted"));
         }
-        let views = match self
+        let views = self
             .visible_branch_views_allow_empty(&session, &identity, &snapshot, &policy)
-            .await
-        {
-            Ok(views) => views,
+            .await?;
+        Ok(CallerHeads {
+            session,
+            default_branch,
+            policy,
+            views,
+        })
+    }
+
+    async fn facet_branches_response(&self, value: Value) -> Response<Body> {
+        let CallerHeads {
+            default_branch,
+            views,
+            ..
+        } = match self.caller_heads(&value, "branches").await {
+            Ok(found) => found,
             Err(response) => return response,
         };
         let mut branches = views

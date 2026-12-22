@@ -1,7 +1,7 @@
 //! Module interfaces (plan §2.2). Methods return `impl Future + Send`, with no trait objects:
 //! wiring is done via generics.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use crate::acl_store::{CommitRenames, RightsLogEntry};
 use crate::facet_types::{
     EngineError, EngineHealth, FacetBlob, FacetKey, FacetPeriods, FacetTree, FanoutOutcome,
     FanoutRequest, FreshnessDecision, FreshnessRequest, Oid, ProjectOutcome, ProjectRequest,
-    ReplayOutcome, ReplayRequest,
+    RemoteTag, ReplayOutcome, ReplayRequest,
 };
 use crate::types::{
     AuthenticatedIdentity, BranchSnapshot, ProtectedResourceMetadata, RepoSession, RequestTarget,
@@ -308,6 +308,22 @@ pub trait PolicyStore: Send + Sync {
         s: &RepoSession,
     ) -> impl Future<Output = Result<BranchSnapshot>> + Send {
         self.branches(s)
+    }
+
+    /// Every upstream tag, read live without fetching objects. Sources without tags list none.
+    fn tags(&self, _s: &RepoSession) -> impl Future<Output = Result<Vec<RemoteTag>>> + Send {
+        async { Ok(Vec::new()) }
+    }
+
+    /// Fetch annotated tag objects into the local reference repository. `listed` holds every
+    /// annotated tag object the upstream still lists; the others may be dropped.
+    fn fetch_tag_objects(
+        &self,
+        _s: &RepoSession,
+        _wanted: &[Oid],
+        _listed: &BTreeSet<Oid>,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
     }
 
     /// Head check for a caller that already owns the repository write lock. Reference-backed
