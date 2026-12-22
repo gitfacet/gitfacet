@@ -116,14 +116,12 @@ where
     P: PolicyStore + 'static,
     F: FacetStore + 'static,
 {
-    async fn release_write_guard_and_notify_ci(
+    pub(crate) async fn notify_ci_push_unlocked(
         &self,
-        write_guard: tokio::sync::OwnedMutexGuard<()>,
         tenant: &TenantContext,
         identity: &AuthenticatedIdentity,
         body: Vec<u8>,
     ) {
-        drop(write_guard);
         if self
             .gw
             .tenants
@@ -136,6 +134,17 @@ where
                 "CI notification unavailable after accepted push"
             );
         }
+    }
+
+    async fn release_write_guard_and_notify_ci(
+        &self,
+        write_guard: tokio::sync::OwnedMutexGuard<()>,
+        tenant: &TenantContext,
+        identity: &AuthenticatedIdentity,
+        body: Vec<u8>,
+    ) {
+        drop(write_guard);
+        self.notify_ci_push_unlocked(tenant, identity, body).await;
     }
 }
 

@@ -325,7 +325,12 @@ impl<
         match tokio::time::timeout(Duration::from_secs(60), self.pull_batch(&s, &actor, &items))
             .await
         {
-            Ok(Ok(value)) => crate::facet_read::json_response(value),
+            Ok(Ok((value, pending_ci))) => {
+                if let Some(body) = pending_ci {
+                    self.notify_ci_push_unlocked(&s.tenant, &actor, body).await;
+                }
+                crate::facet_read::json_response(value)
+            }
             _ => unavailable(),
         }
     }
@@ -335,7 +340,7 @@ impl<
         s: &RepoSession,
         actor: &AuthenticatedIdentity,
         items: &[Comparison],
-    ) -> Result<Value> {
+    ) -> Result<(Value, Option<Vec<u8>>)> {
         let merging = items.iter().any(|i| i.strategy.is_some());
         let _permit = if merging {
             ensure!(items.len() == 1, "single merge only");
@@ -354,13 +359,11 @@ impl<
             None
         };
         let lock = self.gw.policy.push_lock(s);
-        let mut write_guard = Some(
-            tokio::time::timeout(
-                Duration::from_secs(self.gw.cfg.limits.push_queue_secs),
-                lock.lock_owned(),
-            )
-            .await?,
-        );
+        let _write_guard = tokio::time::timeout(
+            Duration::from_secs(self.gw.cfg.limits.push_queue_secs),
+            lock.lock_owned(),
+        )
+        .await?;
         let snapshot = self
             .gw
             .policy
@@ -372,7 +375,7 @@ impl<
             .await
             .map_err(|_| anyhow::anyhow!("policy"))?
         else {
-            return Ok(json!(vec![Value::Null; items.len()]));
+            return Ok((json!(vec![Value::Null; items.len()]), None));
         };
         let views = self
             .visible_branch_views_allow_empty(s, actor, &snapshot, &policy)
@@ -396,9 +399,7 @@ impl<
         for item in items {
             let value = review.inspect(item).await.unwrap_or(Value::Null);
             if merging && !value.is_null() {
-                return self
-                    .merge_pull(s, &review, item, &value, &mut write_guard)
-                    .await;
+                return self.merge_pull(s, &review, item, &value).await;
             }
             out.push(value);
         }
@@ -412,7 +413,7 @@ impl<
                 == snapshot.heads,
             "branches moved"
         );
-        Ok(Value::Array(out))
+        Ok((Value::Array(out), None))
     }
 }
 
@@ -592,13 +593,12 @@ impl<
         r: &Review<'_>,
         item: &Comparison,
         value: &Value,
-        write_guard: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
-    ) -> Result<Value> {
+    ) -> Result<(Value, Option<Vec<u8>>)> {
         let Ok(tip) = self.prepare_pull(s, r, item, value).await else {
-            return Ok(json!([{"outcome":"refused"}]));
+            return Ok((json!([{"outcome":"refused"}]), None));
         };
         let Some(expected) = &item.publish else {
-            return Ok(json!([{"intended":tip}]));
+            return Ok((json!([{"intended":tip}]), None));
         };
         let head = r.tip(&item.target)?;
         let before = self
@@ -612,7 +612,7 @@ impl<
             || before.heads.get(&item.source).map(String::as_str) != Some(r.tip(&item.source)?)
             || before.heads.get(s.tenant.default_branch()) != Some(&r.policy.main_head)
         {
-            return Ok(json!([{"outcome":"refused"}]));
+            return Ok((json!([{"outcome":"refused"}]), None));
         }
         let direct = self.gw.policy.upstream_url(s);
         let remote = git_url(direct.as_deref().unwrap_or(&s.repo_url()));
@@ -625,7 +625,7 @@ impl<
             let range = format!("{head}..{tip}");
             let provenance = r.work.output(&["rev-list", &range]).await?;
             if !provenance.status.success() {
-                return Ok(json!([{"outcome":"refused"}]));
+                return Ok((json!([{"outcome":"refused"}]), None));
             }
             let commits: Vec<String> = String::from_utf8_lossy(&provenance.stdout)
                 .lines()
@@ -640,7 +640,7 @@ impl<
                 .await
             {
                 Ok(inserted) => inserted_provenance = inserted,
-                Err(_) => return Ok(json!([{"outcome":"refused"}])),
+                Err(_) => return Ok((json!([{"outcome":"refused"}]), None)),
             }
         }
         let write = match r.work.output_with_auth(&args, upstream_secret(s)).await {
@@ -685,6 +685,7 @@ impl<
             READ_BACK_BUDGET,
         )
         .await;
+        let mut pending_ci = None;
         let outcome = match result.outcome {
             PushOutcome::Accepted => {
                 if let Ok(snapshot) = self.gw.policy.branches_locked(s).await {
@@ -724,10 +725,7 @@ impl<
                     }
                 }
                 let body = serde_json::to_vec(&json!({"trigger_event": if item.target == s.tenant.default_branch() { "push:main" } else { "push:branch" }, "repo_id": s.tenant.repo, "ref": item.target, "head_sha": tip, "trigger_identity": r.actor.person, "changed_paths": changed_paths, "unmerged_commits": unmerged_commits, "unmerged_commits_truncated": unmerged_commits_truncated, "permissions_changed": item.target == s.tenant.default_branch() && changed_paths.iter().any(|path| path == ".permissions" || path.ends_with("/.permissions"))})).unwrap_or_default();
-                if let Some(write_guard) = write_guard.take() {
-                    self.release_write_guard_and_notify_ci(write_guard, &s.tenant, r.actor, body)
-                        .await;
-                }
+                pending_ci = Some(body);
                 "merged"
             }
             PushOutcome::Unknown => "pending",
@@ -747,6 +745,6 @@ impl<
                 "refused"
             }
         };
-        Ok(json!([{"outcome":outcome}]))
+        Ok((json!([{"outcome":outcome}]), pending_ci))
     }
 }
