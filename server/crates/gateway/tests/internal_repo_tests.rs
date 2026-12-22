@@ -39,6 +39,21 @@ mod shared {
         pub fn notifications(&self) -> Vec<Value> {
             self.app.gw.tenants.0.lock().unwrap().clone()
         }
+        pub fn upstream_files(&self) -> Value {
+            let repo = self._root.path().join("upstream.git");
+            let mut files = json!({});
+            for path in git(&repo, &["ls-tree", "-r", "--name-only", "main"]).lines() {
+                let blob = std::process::Command::new("git")
+                    .current_dir(&repo)
+                    .args(["cat-file", "blob", &format!("main:{path}")])
+                    .output()
+                    .unwrap();
+                assert!(blob.status.success());
+                files[path] = Value::String(String::from_utf8(blob.stdout).unwrap());
+            }
+            files
+        }
+
         pub fn upstream_head(&self) -> String {
             git(
                 &self._root.path().join("upstream.git"),
@@ -871,5 +886,85 @@ async fn partial_runner_queries_hide_unrelated_and_missing_folders_identically()
             reply,
             json!({"upstream_head":head,"declarations":{known.as_str():visible,hidden.as_str():"skip",missing.as_str():"skip"}})
         );
+    }
+}
+
+fn contract_files(files: &Value) -> Vec<(&str, &str)> {
+    files
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str().unwrap()))
+        .collect()
+}
+
+// The web tests use these same callers and grants to run dispatch and claim.
+// A missing verified email must not suppress the subject before Rust resolves it.
+#[tokio::test]
+async fn ci_dispatch_and_claim_resolve_subjects_and_pending_members() {
+    let contract: Value = serde_json::from_str(include_str!("fixtures/ci-callers.json")).unwrap();
+    let f = fixture_with_provider(true, true).await;
+    let head = f.push_files(&contract_files(&contract["files"]));
+    let path = ".gitfacet/ci.yaml";
+    for case in contract["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        for phase in ["dispatch", "claim"] {
+            let (status, policy) = post_signed(
+                f.address,
+                "/internal/facet/policy",
+                json!({"repo_path": "org/repo", "branch":"main", "caller":case["caller"], "ci_pushers":[]}),
+                &format!("ci-contract-{phase}-{name}"),
+            ).await;
+            assert_eq!(status, StatusCode::OK, "{phase} {name}: {policy}");
+            if case["grant"].is_null() {
+                assert_eq!(policy["status"], "unlisted", "{phase} {name}");
+                assert!(policy.get("ci_jobs").is_none());
+                assert!(policy["upstream_head"].is_null());
+            } else {
+                assert_eq!(policy["upstream_head"], head, "{phase} {name}: {policy}");
+                assert_eq!(policy["policy_files"][path], contract["files"][path]);
+                assert_eq!(
+                    policy["ci_jobs"][path]["build"], case["grant"],
+                    "{phase} {name}"
+                );
+            }
+        }
+    }
+}
+
+// Post the exact planner output, including YAML comments, README and legacy deletion.
+#[tokio::test]
+async fn gateway_accepts_web_onboarding_plans_at_the_leased_head() {
+    let contract: Value = serde_json::from_str(include_str!("fixtures/onboarding.json")).unwrap();
+    let cases = contract["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 5);
+    for case in cases {
+        let f = fixture_with_provider(true, true).await;
+        let name = case["name"].as_str().unwrap();
+        let initial = contract_files(&case["before"]);
+        let head = (!initial.is_empty()).then(|| f.push_files(&initial));
+        let (status, reply) = post_signed(
+            f.address,
+            "/internal/repo/bootstrap",
+            json!({
+                "repo_path":"org/repo", "branch":"main", "caller":contract["caller"],
+                "operation":case["operation"], "expected_upstream_head":head,
+                "files":case["files"], "message":"Onboard verified writer"
+            }),
+            &format!("web-planner-contract-{name}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{name}: {reply}");
+        assert_eq!(reply["sha"], f.upstream_head(), "{name}");
+        let mut expected = case["before"].as_object().unwrap().clone();
+        for change in case["files"].as_array().unwrap() {
+            let path = change["path"].as_str().unwrap();
+            if change["text"].is_null() {
+                expected.remove(path).unwrap();
+            } else {
+                expected.insert(path.to_owned(), change["text"].clone());
+            }
+        }
+        assert_eq!(f.upstream_files(), Value::Object(expected), "{name}");
     }
 }

@@ -20,5 +20,5 @@ test("dispatch, claim and reconcile use the current verified email for pending m
   assert.deepEqual(await resolve(), pending);
   assert.deepEqual(await resolve(), pending);
   verified = false;
-  assert.equal(await resolve(), null);
+  assert.deepEqual(await resolve(), { ...pending, emails: [] });
 });

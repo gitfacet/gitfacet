@@ -24,7 +24,6 @@ export async function POST(req: Request) {
         const { rows: [row] } = await query<any>(`SELECT w.org_id,w.slug,r.*,j.trigger_subject FROM workspace_repos r JOIN workspaces w ON w.id=r.workspace_id JOIN ci_runs j ON j.repo_id=r.id AND j.workspace_id=w.id WHERE r.id=$1 AND r.workspace_id=$2 AND j.job_id=$3`, [run.repo_id, run.workspace_id, run.job_id]);
         if (!row?.trigger_subject) throw new CiClaimRefused();
         const caller = await verifiedCiCaller(row.trigger_subject, issuerUrl(), query);
-        if (!caller) throw new CiClaimRefused();
         const head = await readCiRepo(row.org_id, run.repo_id, caller, run.branch_pushers);
         if (!head) throw new CiClaimRefused();
         const current = await runnerTarget(head.repo, run.secrets_from);

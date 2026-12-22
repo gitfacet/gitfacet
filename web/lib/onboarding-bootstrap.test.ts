@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
@@ -7,7 +8,7 @@ import { GitHubWriteError, seedEmptyRepoFiles, tryHeadSha } from "./github.ts";
 import { reviewDigest } from "./github-state.ts";
 import type { FileDiff } from "./line-diff.ts";
 import { IDENTITIES_PATH } from "./identities.ts";
-import { BootstrapError, buildBootstrapInspection, buildCreateRepoUrl, deriveDirectoryUsername, executeRepoBootstrap, existingAclProblems, handleBootstrapGet, handleBootstrapPost, inspectRepoBootstrap, planBootstrapFiles, validateDirectoryUsername, validateNewRepoName, type BootstrapExecutionInspection, type BootstrapRouteDeps, type ExecuteRepoBootstrapDeps, type ExistingRepoAcl } from "./onboarding-bootstrap.ts";
+import { BootstrapError, buildBootstrapInspection, buildCreateRepoUrl, deriveDirectoryUsername, executeRepoBootstrap, existingAclProblems, handleBootstrapGet, handleBootstrapPost, inspectRepoBootstrap, planBootstrapFiles, planJoinFiles, validateDirectoryUsername, validateNewRepoName, type BootstrapExecutionInspection, type BootstrapRouteDeps, type ExecuteRepoBootstrapDeps, type ExistingRepoAcl } from "./onboarding-bootstrap.ts";
 
 test("derives safe, unique directory names", () => {
   const name = deriveDirectoryUsername("Alice+Team@example.com", ["alice-team"]);
@@ -741,4 +742,24 @@ test("joining preserves the existing root policy version and legacy settings", a
   const { d, commits } = joinDeps({ [IDENTITIES_PATH]: JOIN_DIRECTORY, ".permissions": "version: 1\npush_mode: direct\ngrants: {owner: write}\n" });
   assert.equal((await reviewAndCommit(d, { join: true })).status, 200);
   assert.deepEqual(parseDocument(commits[0].files[1].text!).toJS(), { version: 1, push_mode: "direct", grants: { owner: "write", alice: "admin" } });
+});
+
+test("web onboarding plans match the gateway contract byte for byte", async t => {
+  const fixture = JSON.parse(readFileSync(new URL("../../server/crates/gateway/tests/fixtures/onboarding.json", import.meta.url), "utf8"));
+  const input = { username: fixture.username, issuerUrl: fixture.caller.iss, identity: fixture.caller };
+  assert.deepEqual(fixture.cases.map(c => c.name), ["empty", "plain", "root_with_comments", "join_identities", "join_users"]);
+  for (const { name, operation, before, files } of fixture.cases) {
+    await t.test(name, () => {
+      const directory = [IDENTITIES_PATH, ".org/users.yaml"].find(path => Object.hasOwn(before, path));
+      const root = before[".permissions"];
+      assert.equal(operation, directory ? "join" : "commit");
+      const planned = directory
+        ? planJoinFiles({ ...input, directory: { path: directory, text: before[directory] }, permissionsText: root ?? null }).files
+        : planBootstrapFiles({
+            ...input, isEmptyRepo: !Object.keys(before).length, hasPermissions: root !== undefined,
+            existingAcl: { permFiles: root ? [{ path: ".permissions", text: root }] : [], groupFiles: [] },
+          });
+      assert.deepEqual(planned, files);
+    });
+  }
 });

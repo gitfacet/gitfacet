@@ -32,7 +32,6 @@ export async function POST(req: Request) {
   if (!parsed.success) return Response.json({ error: "invalid_request" }, { status: 400 });
   const { workspace, repoId, gracePeriodMs, maxWork, maxDeletes } = parsed.data;
   const caller = await verifiedCiCaller(parsed.data.sub, issuerUrl(), query);
-  if (!caller) return Response.json({ error: "not_found" }, { status: 404 });
   await purgeCiLogs(getPool());
   const result = await reconcileRepositoryCiSecrets(workspace, repoId, caller, {
     ...(gracePeriodMs !== undefined ? { gracePeriodMs } : {}),
