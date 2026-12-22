@@ -258,8 +258,9 @@ mod kani_proofs {
                 email: None,
             },
         );
-        acl.groups
-            .insert("ops".into(), ["agent-ci".into()].into_iter().collect());
+        let mut ops = std::collections::BTreeSet::new();
+        ops.insert("agent-ci".into());
+        acl.groups.insert("ops".into(), ops);
         let mut root_grants = std::collections::BTreeMap::new();
         root_grants.insert("agent-ci".into(), root_role);
         root_grants.insert(ALL_GROUP.to_string(), group_role);
@@ -280,6 +281,17 @@ mod kani_proofs {
         );
         let mut child_grants = std::collections::BTreeMap::new();
         child_grants.insert("agent-ci".into(), role(kani::any()));
+        let mut files = std::collections::BTreeMap::new();
+        files.insert(
+            "f".into(),
+            Scope {
+                secrets_ci: std::collections::BTreeSet::new(),
+                inherit: true,
+                push_mode: None,
+                history_on_grant: None,
+                grants: child_grants.clone(),
+            },
+        );
         acl.perms.insert(
             "sub".into(),
             crate::model::PermFile {
@@ -291,16 +303,7 @@ mod kani_proofs {
                     history_on_grant: None,
                     grants: child_grants.clone(),
                 },
-                files: std::collections::BTreeMap::from([(
-                    "f".into(),
-                    Scope {
-                        secrets_ci: std::collections::BTreeSet::new(),
-                        inherit: true,
-                        push_mode: None,
-                        history_on_grant: None,
-                        grants: child_grants,
-                    },
-                )]),
+                files,
             },
         );
         kani::cover!(root_role == Role::Admin);

@@ -89,33 +89,114 @@ mod kani_proofs {
         assert_eq!(side_branch_policy_path(&path), policy);
     }
 
+    // These constant cases cover the same eight path cases as the original selector.
     #[kani::proof]
-    #[kani::unwind(3)]
+    #[kani::unwind(8)]
     #[kani::solver(kissat)]
     fn kani_touches_hidden_protects_hidden_paths() {
-        let hidden_choice = kani::any::<u8>() % 2;
-        let candidate_choice = kani::any::<u8>() % 4;
-        let empty: BTreeSet<&str> = BTreeSet::new();
-        assert!(!touches_hidden(&empty, "private.txt"));
-        kani::cover!(candidate_choice < 3);
-        kani::cover!(candidate_choice >= 3);
-        let hidden_sec = BTreeSet::from(["sec"]);
-        let hidden_sec_a = BTreeSet::from(["sec/a"]);
-        if hidden_choice == 0 {
-            match candidate_choice {
-                0 => assert!(touches_hidden(&hidden_sec, "sec")),
-                1 => assert!(touches_hidden(&hidden_sec, "sec/x")),
-                2 => assert!(touches_hidden(&hidden_sec, "sec")),
-                _ => assert!(!touches_hidden(&hidden_sec, "secret/x")),
-            }
-        } else {
-            match candidate_choice {
-                0 => assert!(touches_hidden(&hidden_sec_a, "sec/a")),
-                1 => assert!(touches_hidden(&hidden_sec_a, "sec/a/x")),
-                2 => assert!(touches_hidden(&hidden_sec_a, "sec")),
-                _ => assert!(!touches_hidden(&hidden_sec_a, "pub/x")),
+        let mut hidden = BTreeSet::new();
+        hidden.insert("sec");
+        assert!(touches_hidden(&hidden, "sec"));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    #[kani::solver(kissat)]
+    fn kani_touches_hidden_sec_child() {
+        let mut hidden = BTreeSet::new();
+        hidden.insert("sec");
+        assert!(touches_hidden(&hidden, "sec/x"));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    #[kani::solver(kissat)]
+    fn kani_touches_hidden_unrelated_prefix() {
+        let mut hidden = BTreeSet::new();
+        hidden.insert("sec");
+        assert!(!touches_hidden(&hidden, "secret/x"));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    #[kani::solver(kissat)]
+    fn kani_touches_hidden_nested_exact() {
+        let mut hidden = BTreeSet::new();
+        hidden.insert("sec/a");
+        assert!(touches_hidden(&hidden, "sec/a"));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    #[kani::solver(kissat)]
+    fn kani_touches_hidden_nested_child() {
+        let mut hidden = BTreeSet::new();
+        hidden.insert("sec/a");
+        assert!(touches_hidden(&hidden, "sec/a/x"));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    #[kani::solver(kissat)]
+    fn kani_touches_hidden_nested_parent() {
+        let mut hidden = BTreeSet::new();
+        hidden.insert("sec/a");
+        assert!(touches_hidden(&hidden, "sec"));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    #[kani::solver(kissat)]
+    fn kani_touches_hidden_nested_unrelated() {
+        let mut hidden = BTreeSet::new();
+        hidden.insert("sec/a");
+        assert!(!touches_hidden(&hidden, "pub/x"));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    #[kani::solver(kissat)]
+    fn kani_touches_hidden_empty_set() {
+        let hidden: BTreeSet<&str> = BTreeSet::new();
+        assert!(!touches_hidden(&hidden, "private.txt"));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    #[kani::solver(kissat)]
+    fn kani_touches_hidden_interleaved() {
+        let mut hidden = BTreeSet::new();
+        hidden.insert("docs-archive");
+        hidden.insert("docs/secret");
+        assert!(touches_hidden(&hidden, "docs"));
+    }
+
+    fn symbolic_ascii(bytes: [u8; 3], len: u8) -> String {
+        let mut out = String::new();
+        for (i, byte) in bytes.into_iter().enumerate() {
+            if i < len as usize {
+                out.push((byte & 0x7f) as char);
             }
         }
+        out
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    #[kani::solver(kissat)]
+    fn kani_descendant_bounds_match_slash_prefix() {
+        let p = symbolic_ascii(kani::any(), kani::any::<u8>() % 2);
+        let h = symbolic_ascii(kani::any(), kani::any::<u8>() % 3);
+        let (lower, upper) = descendant_bounds(&p);
+        let in_range = lower.as_str() <= h.as_str() && h.as_str() < upper.as_str();
+        let mut prefix = p.clone();
+        prefix.push('/');
+        let is_descendant = h.len() > p.len() && h.starts_with(&prefix);
+        assert_eq!(in_range, is_descendant);
+        kani::cover!(!p.is_empty() && is_descendant && in_range);
+        kani::cover!(
+            !p.is_empty() && h.len() > p.len() && h.starts_with(&p) && !is_descendant && !in_range
+        );
     }
 }
 
@@ -662,15 +743,31 @@ fn hidden_paths_for<'a>(acl: &Acl, user: &str, files: &BTreeSet<&'a str>) -> BTr
     hidden
 }
 
+/// Lexicographic bounds for descendants whose next path component starts with `p/`.
+fn descendant_bounds(p: &str) -> (String, String) {
+    let mut lower = String::from(p);
+    lower.push('/');
+    let mut upper = String::from(p);
+    upper.push('0');
+    (lower, upper)
+}
+
 /// True if `p` or one of its parents is in `hidden`, or a path in `hidden` lies beneath `p`.
 fn touches_hidden(hidden: &BTreeSet<&str>, p: &str) -> bool {
     if hidden.is_empty() {
         return false;
     }
-    prefixes(p).any(|q| hidden.contains(q))
-        || hidden
-            .range::<str, _>((std::ops::Bound::Excluded(p), std::ops::Bound::Unbounded))
-            .any(|h| h.starts_with(p) && h.as_bytes().get(p.len()) == Some(&b'/'))
+    if hidden.contains(p) || prefixes(p).any(|q| hidden.contains(q)) {
+        return true;
+    }
+    let (lower, upper) = descendant_bounds(p);
+    hidden
+        .range::<str, _>((
+            std::ops::Bound::Included(lower.as_str()),
+            std::ops::Bound::Excluded(upper.as_str()),
+        ))
+        .next()
+        .is_some()
 }
 
 fn side_branch_policy_path(path: &str) -> bool {

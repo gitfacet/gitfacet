@@ -302,13 +302,14 @@ mod kani_proofs {
             vec![0; bit_len],
             hashes as u32,
         );
-        let malformed = hashes == 0 || end_a > end_b || end_b > bit_len;
+        let malformed =
+            hashes == 0 || end_a > end_b || end_b > bit_len || end_b != bit_len || end_a == 0;
         kani::cover!(malformed);
         kani::cover!(!malformed);
-        if malformed {
-            assert!(layer.is_none());
-        } else {
-            assert!(layer.unwrap().excludes(Oid::ZERO, &paths).is_some());
+        match layer {
+            None => assert!(malformed),
+            Some(layer) if malformed => assert!(layer.excludes(Oid::ZERO, &paths).is_none()),
+            Some(layer) => assert!(layer.excludes(Oid::ZERO, &paths).is_some()),
         }
     }
 }

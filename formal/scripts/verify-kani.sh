@@ -25,6 +25,15 @@ declare -A PACKAGE=(
   [kani_cell_of_returns_deepest_present_ancestor_or_none]=acl
   [kani_side_branch_rejects_policy_paths]=acl
   [kani_touches_hidden_protects_hidden_paths]=acl
+  [kani_touches_hidden_sec_child]=acl
+  [kani_touches_hidden_unrelated_prefix]=acl
+  [kani_touches_hidden_nested_exact]=acl
+  [kani_touches_hidden_nested_child]=acl
+  [kani_touches_hidden_nested_parent]=acl
+  [kani_touches_hidden_nested_unrelated]=acl
+  [kani_touches_hidden_empty_set]=acl
+  [kani_touches_hidden_interleaved]=acl
+  [kani_descendant_bounds_match_slash_prefix]=acl
   [kani_cap_never_allows_service_admin]=acl
   [kani_apply_inherit_false_severs_previous_role]=acl
   [kani_service_never_admin_in_scope_or_path]=acl
@@ -33,6 +42,7 @@ declare -A PACKAGE=(
   [kani_bloom_indices_in_bounds_and_conservative_on_malformed]=gitfacet-engine
   [kani_freshness_never_serves_when_fenced_or_mismatched]=gitfacet-engine
   [kani_fanout_and_lower_oid_algebraic]=gitfacet-engine
+  [kani_fanout_hex_split_at]=gitfacet-engine
 )
 # Heavy harnesses are serialized on ubuntu-latest (4 vCPU, 16 GiB RAM). Each process is capped at
 # 12 GiB so a pathological proof fails explicitly instead of exhausting the shared runner.
@@ -42,7 +52,16 @@ declare -A COVERS=(
   [kani_period_start_revocation_and_invalid_head_fail_closed]=2
   [kani_cell_of_returns_deepest_present_ancestor_or_none]=2
   [kani_side_branch_rejects_policy_paths]=2
-  [kani_touches_hidden_protects_hidden_paths]=2
+  [kani_touches_hidden_protects_hidden_paths]=0
+  [kani_touches_hidden_sec_child]=0
+  [kani_touches_hidden_unrelated_prefix]=0
+  [kani_touches_hidden_nested_exact]=0
+  [kani_touches_hidden_nested_child]=0
+  [kani_touches_hidden_nested_parent]=0
+  [kani_touches_hidden_nested_unrelated]=0
+  [kani_touches_hidden_empty_set]=0
+  [kani_touches_hidden_interleaved]=0
+  [kani_descendant_bounds_match_slash_prefix]=2
   [kani_cap_never_allows_service_admin]=1
   [kani_apply_inherit_false_severs_previous_role]=1
   [kani_service_never_admin_in_scope_or_path]=1
@@ -51,16 +70,26 @@ declare -A COVERS=(
   [kani_bloom_indices_in_bounds_and_conservative_on_malformed]=2
   [kani_freshness_never_serves_when_fenced_or_mismatched]=1
   [kani_fanout_and_lower_oid_algebraic]=2
+  [kani_fanout_hex_split_at]=0
 )
 
 declare -A HEAVY=(
   [kani_apply_inherit_false_severs_previous_role]=1
   [kani_service_never_admin_in_scope_or_path]=1
   [kani_touches_hidden_protects_hidden_paths]=1
-  [kani_freshness_never_serves_when_fenced_or_mismatched]=1
+  [kani_touches_hidden_sec_child]=1
+  [kani_touches_hidden_unrelated_prefix]=1
+  [kani_touches_hidden_nested_exact]=1
+  [kani_touches_hidden_nested_child]=1
+  [kani_touches_hidden_nested_parent]=1
+  [kani_touches_hidden_nested_unrelated]=1
+  [kani_touches_hidden_empty_set]=1
+  [kani_touches_hidden_interleaved]=1
+  [kani_descendant_bounds_match_slash_prefix]=1
   [kani_bloom_indices_in_bounds_and_conservative_on_malformed]=1
-  [kani_replay_check_path_validation_rejects_escape]=1
+  [kani_freshness_never_serves_when_fenced_or_mismatched]=1
   [kani_fresh_child_visibility_is_sound_for_exact_exclusions]=1
+  [kani_replay_check_path_validation_rejects_escape]=1
   [kani_fanout_and_lower_oid_algebraic]=1
 )
 
@@ -95,18 +124,29 @@ run_one() {
   covers=$(grep -Eo '\*\* [0-9]+ of [0-9]+ cover properties satisfied' "$log" | tail -1 || true)
   actual=$(sed -nE 's/\*\* ([0-9]+) of ([0-9]+) cover properties satisfied/\1/p' <<<"$covers")
   expected=$(sed -nE 's/\*\* ([0-9]+) of ([0-9]+) cover properties satisfied/\2/p' <<<"$covers")
-  if [[ -z "$covers" || "$actual" != "${COVERS[$harness]}" || "$expected" != "${COVERS[$harness]}" ]]; then rc=1; fi
-  if ! grep -Eiq 'VERIFICATION.*SUCCESSFUL|verification successful|proof harness.*succeeded' "$log"; then rc=1; fi
-  local memory_note=""
-  if [[ -n "$rss" ]] && (( rss >= KANI_MEMORY_LIMIT_KB )); then
-    memory_note=" memory_exceeded"
-    rc=1
-  elif [[ "$rc" -eq 137 || "$rc" -eq 139 ]]; then
-    memory_note=" memory_exceeded"
+  if [[ -z "$covers" && "${COVERS[$harness]}" == 0 ]]; then
+    actual=0
+    expected=0
+  elif [[ -z "$covers" || "$actual" != "${COVERS[$harness]}" || "$expected" != "${COVERS[$harness]}" ]]; then
     rc=1
   fi
-  printf '%s\t%s\t%s\t%s\t%s/%s%s\n' "$harness" "$rc" "$elapsed" "${rss:-unknown}" "${actual:-0}" "${expected:-0}" "$memory_note" >"$RESULTS/$1.result"
-  echo "END $harness result=$rc time_ms=$elapsed peak_rss_kb=${rss:-unknown} covers=${actual:-0}/${expected:-0}${memory_note}"
+  if ! grep -Eiq 'VERIFICATION.*SUCCESSFUL|verification successful|proof harness.*succeeded' "$log"; then rc=1; fi
+  local status_note=""
+  if grep -Eiq 'out of memory|memory exhausted|solver ran out of memory|cannot allocate memory|bad_alloc' "$log"; then
+    status_note="memory_exceeded"
+    rc=1
+  elif [[ -n "$rss" ]] && (( rss >= KANI_MEMORY_LIMIT_KB )); then
+    status_note="memory_exceeded"
+    rc=1
+  elif [[ "$rc" -eq 137 || "$rc" -eq 139 ]]; then
+    status_note="memory_exceeded"
+    rc=1
+  elif [[ "$rc" -eq 124 ]] || grep -Eiq 'timed out|timeout' "$log"; then
+    status_note="timeout"
+    rc=1
+  fi
+  printf '%s\t%s\t%s\t%s\t%s/%s\t%s\n' "$harness" "$rc" "$elapsed" "${rss:-unknown}" "${actual:-0}" "${expected:-0}" "${status_note:-ok}" >"$RESULTS/$1.result"
+  echo "END $harness result=$rc time_ms=$elapsed peak_rss_kb=${rss:-unknown} covers=${actual:-0}/${expected:-0} status=${status_note:-ok}"
   return "$rc"
 }
 

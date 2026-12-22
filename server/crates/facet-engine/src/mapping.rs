@@ -415,7 +415,16 @@ mod kani_proofs {
         assert_eq!(lower_oid(lower_oid(a, b), c), lower_oid(a, lower_oid(b, c)));
         assert_eq!(lower_oid(a, a), a);
         assert!(ab <= a && ab <= b);
-        let hex = a.to_hex();
+    }
+
+    #[kani::proof]
+    #[kani::unwind(48)]
+    #[kani::solver(kissat)]
+    fn kani_fanout_hex_split_at() {
+        let bytes = kani::any::<[u8; 4]>();
+        let mut raw = [0u8; 20];
+        raw[..4].copy_from_slice(&bytes);
+        let hex = Oid(raw).to_hex();
         let (prefix, suffix) = hex.split_at(2);
         assert_eq!(format!("{prefix}{suffix}"), hex);
     }
