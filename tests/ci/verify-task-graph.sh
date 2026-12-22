@@ -58,7 +58,7 @@ fails=0
 probes=$(cd "$scratch" && python3 - <<'PY'
 import pathlib, subprocess
 files = subprocess.check_output(["git", "ls-files", "*.gitignore", ".gitignore"], text=True).split()
-roots = ["server", "cli", "web", "dist", "infra", "tests/e2e", "tests/phase0", "tests/idp", "scripts"]
+roots = ["formal", "server", "cli", "web", "dist", "infra", "tests/e2e", "tests/phase0", "tests/idp", "scripts"]
 out = set()
 for f in files:
     base = str(pathlib.Path(f).parent)
@@ -119,19 +119,23 @@ check() {
 
 LOAD_TASKS="e2e-load-1 e2e-load-2 e2e-load-3"
 RUST_TASKS="server-rust cli-rust rust-deps e2e-core e2e-oidc e2e-multitenant dist-checks e2e-security-1 e2e-security-2 $LOAD_TASKS"
-check "tests/phase0/versions.env" tests/phase0/versions.env "e2e-phase0 $RUST_TASKS" "web idp public-export"
+check "tests/phase0/versions.env" tests/phase0/versions.env "e2e-phase0 $RUST_TASKS" "formal web idp public-export"
 check "tests/phase0/upstream/" tests/phase0/upstream/Dockerfile "e2e-phase0 e2e-core e2e-oidc e2e-multitenant" "web idp"
 # Release commit of cd-dist (push to main, or brought in by merging main): no edit recorded.
 check "dist/release (cd-dist output)" dist/release/DIST_MANIFEST.txt "workflow-lint" \
-  "$RUST_TASKS image-scan sbom public-export public-sync web idp e2e-phase0"
+  "$RUST_TASKS image-scan sbom public-export public-sync formal web idp e2e-phase0"
 # Hand edit in a pull request: ci.yml's Plan step records it (GITFACET_DIST_RELEASE_EDIT, the
 # tree of dist/release); the distribution checks of the former detection run again.
 GITFACET_DIST_RELEASE_EDIT=0123abcd check "dist/release, edited by a pull request" dist/release/DIST_MANIFEST.txt \
   "dist-checks e2e-security-1 e2e-security-2 $LOAD_TASKS image-scan workflow-lint" \
-  "server-rust cli-rust rust-deps e2e-core e2e-oidc e2e-multitenant sbom public-export public-sync web idp e2e-phase0"
-check "server source" server/crates/gateway/src/lib.rs "$RUST_TASKS image-scan sbom public-export public-sync" \
+  "server-rust cli-rust rust-deps e2e-core e2e-oidc e2e-multitenant sbom public-export public-sync formal web idp e2e-phase0"
+check "Lean model" formal/lean/GitFacet/Model.lean "formal" "$RUST_TASKS web idp e2e-phase0"
+check "ACL conformance vectors" formal/vectors/acl_conformance.json "formal web" "$RUST_TASKS idp e2e-phase0"
+check "ACL resolver" server/crates/acl/src/resolve.rs "formal $RUST_TASKS" "web idp e2e-phase0"
+check "server source" server/crates/gateway/src/lib.rs "formal $RUST_TASKS image-scan sbom public-export public-sync" \
   "web idp e2e-phase0 workflow-lint"
-check "server crate outside the export" server/Cargo.lock "$RUST_TASKS image-scan sbom public-export" "web idp"
+check "gateway module" server/modules/tenant-single/src/lib.rs "formal $RUST_TASKS" "web idp e2e-phase0"
+check "server lockfile" server/Cargo.lock "formal $RUST_TASKS image-scan sbom public-export" "web idp"
 check "cli source" cli/src/main.rs "server-rust cli-rust e2e-core e2e-oidc e2e-security-1 e2e-security-2 $LOAD_TASKS public-export" "web idp"
 # Only the two top-level Rust READMEs are omitted. Packaging still ships the server README.
 check "server README" server/README.md "dist-checks public-export public-sync" "server-rust cli-rust"
@@ -144,14 +148,12 @@ check "dist/Dockerfile" dist/Dockerfile "dist-checks e2e-security-1 e2e-security
   "web idp e2e-phase0"
 check "SaaS image" dist/Dockerfile.saas "e2e-multitenant dist-checks workflow-lint" "web idp"
 check "load suite" tests/e2e/load/cases.sh "$LOAD_TASKS server-rust" "web idp e2e-phase0 image-scan"
-check "web" web/package.json "web sbom" "$RUST_TASKS e2e-phase0 idp workflow-lint"
-check "Lean conformance vectors" formal/vectors/acl_conformance.json "web" "$RUST_TASKS idp e2e-phase0"
-check "web route inventory" web/security/route-manifest.json "web" "$RUST_TASKS idp e2e-phase0"
+check "web" web/package.json "formal web sbom" "$RUST_TASKS e2e-phase0 idp workflow-lint"
 # Name rule shared by the gateway and the web app (issue #187): the web tests read these vectors.
-check "shared person-id vectors" server/crates/core/src/person_id_vectors.json "server-rust web" "idp e2e-phase0 workflow-lint"
+check "shared person-id vectors" server/crates/core/src/person_id_vectors.json "formal server-rust web" "idp e2e-phase0 workflow-lint"
 # Gateway default file/push size limits are checked against the public docs and agent skill.
-check "shared gateway default limits" server/crates/gateway/src/config.rs "server-rust web" "idp e2e-phase0 workflow-lint"
-check "web example environment" web/.env.example "web" "$RUST_TASKS e2e-phase0 idp workflow-lint"
+check "shared gateway default limits" server/crates/gateway/src/config.rs "formal server-rust web" "idp e2e-phase0 workflow-lint"
+check "web example environment" web/.env.example "formal web" "$RUST_TASKS e2e-phase0 idp workflow-lint"
 check "test identity provider" tests/idp/run.sh "idp" "$RUST_TASKS web e2e-phase0"
 check "infra" infra/README.md "workflow-lint" "$RUST_TASKS web idp"
 check "another workflow" .github/workflows/load.yml "workflow-lint" "$RUST_TASKS web idp"

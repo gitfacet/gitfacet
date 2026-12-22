@@ -17,10 +17,11 @@ section() { printf '\n== %s ==\n' "$1"; }
 
 (
   cd formal/lean
-  section "Lean kernel and exporter"
+  section "Lean kernel, exporter and live oracle"
   [[ $(<lean-toolchain) == "$toolchain" ]]
   "${lake_cmd[@]}" env lean --version | grep -F 'version 4.36.0,'
   "${lake_cmd[@]}" build
+  test -x .lake/build/bin/eval-oracle
 
   section "Lean theorem dependencies"
   if grep -rnEw --exclude-dir=.lake --include='*.lean' 'sorry|admit|axiom|partial|sorryAx' .; then
@@ -45,7 +46,7 @@ for (const line of readFileSync(process.argv[2], "utf8").trim().split("\n")) {
   checked.push(match[1]);
   for (const name of match[2]?.split(", ") ?? []) assert.ok(allowed.has(name), line);
 }
-assert.ok(expected.length > 0);
+assert.equal(expected.length, 62, "Frozen Lean theorem count");
 assert.deepEqual(checked.sort(), expected.sort(), "Incomplete Lean axiom audit");
 console.log(`${checked.length} theorem dependencies verified`);
 JS
@@ -56,12 +57,18 @@ JS
 )
 
 section "Stateright, Lean conformance and differential properties"
-cargo test --manifest-path formal/rust/Cargo.toml
-cargo clippy --manifest-path formal/rust/Cargo.toml --all-targets -- -D warnings
+cargo test --locked --manifest-path formal/rust/Cargo.toml
+cargo clippy --locked --manifest-path formal/rust/Cargo.toml --all-targets -- -D warnings
 cargo fmt --manifest-path formal/rust/Cargo.toml --check
 
 section "Production ACL, core and facet engine"
-cargo test --manifest-path server/Cargo.toml -p acl -p gitacl-core -p gitfacet-engine
+cargo test --locked --manifest-path server/Cargo.toml -p acl -p gitacl-core -p gitfacet-engine -p git-acl-gateway --test route_manifest_tests
+cargo test --locked --manifest-path server/Cargo.toml -p acl -p gitacl-core -p gitfacet-engine
 
 section "Web conformance, route inventory and permissions origin checks"
-(cd web && node --test lib/acl.formal.test.ts lib/route-manifest.test.ts lib/permissions-route.test.ts)
+(cd web && node --test lib/acl.formal.test.ts lib/route-manifest.test.ts lib/permissions-route.test.ts lib/auth-redirect.test.ts)
+
+if [[ "${RUN_KANI:-0}" == 1 || ( "${SKIP_KANI:-0}" != 1 && -n "$(command -v cargo-kani || true)" ) ]]; then
+  section "Kani bounded harnesses"
+  bash formal/scripts/verify-kani.sh
+fi

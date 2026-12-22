@@ -28,6 +28,9 @@ env:
   CI_CACHE_SALT: ${{ vars.CI_CACHE_SALT }}
   CI_HEAVY_RUNNER: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
   RUST_TOOLCHAIN: 1.99.0
+  ELAN_VERSION: 4.5.0
+  ELAN_SHA256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+  ELAN_SHA256_ARM64: bcbd317af7c5b6a14c55cbaa601045f4bd2513ec36ae38cc0764bd894e270695
   TRIVY_VERSION: 0.76.2
   TRIVY_SHA256: bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
   TRIVY_SHA256_ARM64: ab9d51f86e6a5fb936f605faff6b593ac51bc378fff4d3e8b9d58358b9c367c3
@@ -310,12 +313,20 @@ jobs:
           local_cache=false
           prebaked_node=false
           prebaked_rust=false
+          prebaked_lean=false
           prebaked_cargo_tools=false
           prebaked_cyclonedx=false
           prebaked_scanners=false
           prebaked_sccache=false
           [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && local_cache=true
           command -v node >/dev/null 2>&1 && node -v | grep -Eq '^v24\.' && prebaked_node=true
+          if [ -d "$HOME/.elan/bin" ]; then
+            export PATH="$HOME/.elan/bin:$PATH"
+            echo "$HOME/.elan/bin" >>"$GITHUB_PATH"
+          fi
+          if command -v elan >/dev/null 2>&1 && elan run leanprover/lean4:v4.36.0 lean --version 2>/dev/null | grep -F 'version 4.36.0,' >/dev/null; then
+            prebaked_lean=true
+          fi
           if command -v rustc >/dev/null 2>&1 && rustc --version | grep -qF "$RUST_TOOLCHAIN" && cargo fmt --version >/dev/null 2>&1 && cargo clippy --version >/dev/null 2>&1; then prebaked_rust=true; fi
           if command -v cargo >/dev/null 2>&1 && cargo audit --version 2>/dev/null | grep -qF '0.23.0' && cargo deny --version 2>/dev/null | grep -qF '0.22.1' && cargo cyclonedx --version 2>/dev/null | grep -qF '0.5.10'; then prebaked_cargo_tools=true; fi
           command -v cargo-cyclonedx >/dev/null 2>&1 && cargo-cyclonedx --version 2>/dev/null | grep -qF '0.5.10' && prebaked_cyclonedx=true
@@ -325,6 +336,7 @@ jobs:
             echo "local_cache=$local_cache"
             echo "prebaked_node=$prebaked_node"
             echo "prebaked_rust=$prebaked_rust"
+            echo "prebaked_lean=$prebaked_lean"
             echo "prebaked_cargo_tools=$prebaked_cargo_tools"
             echo "prebaked_cyclonedx=$prebaked_cyclonedx"
             echo "prebaked_scanners=$prebaked_scanners"
@@ -375,6 +387,30 @@ jobs:
         if: steps.runner_env.outputs.prebaked_cargo_tools != 'true'
         with:
           tool: cargo-audit@0.23.0,cargo-deny@0.22.1,cargo-cyclonedx@0.5.10
+
+      - name: Install Lean 4.36.0 with pinned Elan
+        if: steps.runner_env.outputs.prebaked_lean != 'true'
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64)
+              elan_archive=elan-x86_64-unknown-linux-gnu.tar.gz
+              elan_sha="$ELAN_SHA256"
+              ;;
+            aarch64|arm64)
+              elan_archive=elan-aarch64-unknown-linux-gnu.tar.gz
+              elan_sha="$ELAN_SHA256_ARM64"
+              ;;
+            *)
+              echo "::error::unsupported architecture: $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          curl -fsSL -o "$RUNNER_TEMP/elan.tgz" "https://github.com/leanprover/elan/releases/download/v${ELAN_VERSION}/$elan_archive"
+          printf '%s  %s\n' "$elan_sha" "$RUNNER_TEMP/elan.tgz" | sha256sum --strict -c -
+          tar -xzf "$RUNNER_TEMP/elan.tgz" -C "$RUNNER_TEMP" elan-init
+          "$RUNNER_TEMP/elan-init" -y --no-modify-path --default-toolchain leanprover/lean4:v4.36.0
+          echo "$HOME/.elan/bin" >>"$GITHUB_PATH"
 
       - name: Install pinned scanners
         if: steps.runner_env.outputs.prebaked_scanners != 'true'

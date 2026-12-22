@@ -4,11 +4,11 @@
   "description": "CI task orchestration only (Turborepo): see docs/ci.md. The applications have their own package.json (web/, tests/idp/).",
   "packageManager": "npm@11.6.2",
   "scripts": {
-    "formal": "bash formal/scripts/verify.sh",
     "test:rust": "bash scripts/test-rust-worktree.sh",
     "acl-unit": "bash scripts/cargo-worktree.sh test --locked --manifest-path server/Cargo.toml -p acl --lib",
     "acl-integration": "bash scripts/cargo-worktree.sh test --locked --manifest-path server/Cargo.toml -p acl --test '*'",
     "gitacl-core": "bash scripts/cargo-worktree.sh test --locked --manifest-path server/Cargo.toml -p gitacl-core --lib --tests",
+    "formal": "bash tests/ci/tasks.sh run formal",
     "server-rust": "bash tests/ci/tasks.sh run server-rust",
     "cli-rust": "bash tests/ci/tasks.sh run cli-rust",
     "rust-deps": "bash tests/ci/tasks.sh run rust-deps",

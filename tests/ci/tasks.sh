@@ -4,7 +4,7 @@
 # which tools it needs. See docs/ci.md.
 #
 # Usage: tests/ci/tasks.sh run <task>       run one task (what `turbo run <task>` calls)
-#        tests/ci/tasks.sh needs <task>...  tools the tasks need: rust, node, scanners, buildx
+#        tests/ci/tasks.sh needs <task>...  tools the tasks need: rust, node, lean, scanners, buildx
 #        tests/ci/tasks.sh list             every task of a full run
 #
 # Every task starts at once, whatever the number of cores: most suites spend their time waiting
@@ -21,11 +21,11 @@ OUT="$REPO_ROOT/.ci-out"
 mkdir -p "$OUT/locks"
 
 # Every task of a full run (pull request); `sbom` is added on pushes to main.
-TASKS="server-rust cli-rust rust-deps e2e-phase0 e2e-core e2e-oidc e2e-multitenant dist-checks
+TASKS="formal server-rust cli-rust rust-deps e2e-phase0 e2e-core e2e-oidc e2e-multitenant dist-checks
 e2e-security-1 e2e-security-2 e2e-load-1 e2e-load-2 e2e-load-3 image-scan public-export public-sync workflow-lint web idp"
 
 # Commands the tasks expect on the machine (GitHub's ubuntu-latest has them all). The workflow
-# installs the rest itself (Node, Rust, cargo tools, Trivy, actionlint, zizmor, buildx); `prereqs`
+# installs the rest itself (Node, Rust, Lean, cargo tools, Trivy, actionlint, zizmor, buildx); `prereqs`
 # fails the job at its start, naming what is missing, on a machine without them.
 PREREQS="bash git docker curl python3 perl openssl jq tar gzip zstd pgrep bc sha256sum base64 nc timeout
 shellcheck awk sed find pipx sudo flock"
@@ -353,6 +353,13 @@ web_npm_ci_unlocked() {
   fi
 }
 
+# Release the install lock before joining the compute queue. Other web tasks
+# reuse the same lockfile stamp. Kani runs separately on a hosted runner.
+task_formal() {
+  (cd web && locked web-npm web_npm_ci_unlocked)
+  SKIP_KANI=1 compute 4 bash formal/scripts/verify.sh
+}
+
 # CycloneDX inventories for the image, Rust crates and web app (pushes to main only).
 # shellcheck disable=SC2329 # called indirectly via locked
 web_sbom_unlocked() {
@@ -420,7 +427,7 @@ public_verify() (
   # while keeping >= 2 GiB free for gateway capacity checks.
   if [ "$du_ok" = true ] && [ "$seeded_kb" -gt 0 ] && [ "$available_kb" -ge $((seeded_kb + 6 * 1024 * 1024)) ]; then
     copy_args=(-a)
-    if cp --help 2>&1 | grep -q -- '--reflink'; then
+    if cp --help 2>&1 | grep -- '--reflink' >/dev/null; then
       copy_args=(-a --reflink=auto)
     fi
     copy_debug_tree() {
@@ -520,6 +527,7 @@ task_idp() {
 needs() {
   case "$1" in
     server-rust | cli-rust | e2e-core | e2e-oidc) echo rust ;;
+    formal) echo rust node lean ;;
     rust-deps) echo rust cargo-tools ;;
     e2e-phase0 | e2e-multitenant | public-sync) echo docker ;;
     dist-checks) echo rust buildx scanners ;;

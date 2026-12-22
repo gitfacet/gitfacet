@@ -44,7 +44,7 @@ use gitacl_core::gitcmd::{self, Input};
 use gitacl_core::{
     is_commit_id, private_dir, AclStore, AuthenticatedIdentity, FacetKey, FacetStore,
     FanoutRequest, FanoutTarget, IdentityProvider, Oid, PolicyStore, ProjectRequest,
-    ProjectionMode, RepoSession, Secret, TenantContext, TenantResolver,
+    ProjectionMode, RepoSession, Secret, TenantContext, TenantResolver, MAX_BRANCH_NAME_BYTES,
 };
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
@@ -77,7 +77,6 @@ const PREFLIGHT_LEN: u64 = 4;
 const ZERO_ID: &str = "0000000000000000000000000000000000000000";
 /// Explicit bound for branch names accepted by receive-pack. Git permits longer refnames,
 /// while the gateway keeps names bounded before they enter URLs, logs, or CAS arguments.
-const MAX_BRANCH_NAME_BYTES: usize = 255;
 /// Slack for ref commands beyond the maximum packfile size.
 const COMMANDS_SLACK: usize = 1 << 20;
 /// `ng` reason displayed by git (`! [remote rejected] main -> main (…)`).
@@ -2317,10 +2316,7 @@ fn too_big(branch_ref: &str) -> Response<Body> {
 /// This mirrors `git check-ref-format --branch` for the refname grammar used by the gateway.
 fn command_branch(name: &str) -> Option<&str> {
     let branch = name.strip_prefix("refs/heads/")?;
-    (gitacl_core::fsutil::valid_head_name(branch)
-        && branch.len() <= MAX_BRANCH_NAME_BYTES
-        && !branch.starts_with('-')
-        && !matches!(branch, "@" | "HEAD"))
+    gitacl_core::fsutil::valid_push_branch_name(branch)
     .then_some(branch)
 }
 
