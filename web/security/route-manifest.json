@@ -795,7 +795,9 @@
     "tenantGuard": "workspaceMembership + enabled ready repository lookup in workspace",
     "aclGuard": "pullsFor + comparePulls with the session caller identity",
     "originGuard": "checkOrigin",
-    "contentExposure": "filtered-facet-only"
+    "contentExposure": "filtered-facet-only",
+    "originGuardFile": "lib/server/pulls.ts",
+    "originGuardSymbol": "pullHttp"
   },
   {
     "file": "app/api/v1/workspaces/[workspace]/repos/[repoId]/secrets/public-key/route.ts",
