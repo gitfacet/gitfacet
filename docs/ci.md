@@ -45,7 +45,7 @@ and [`tests/ci/verify-task-graph.sh`](../tests/ci/verify-task-graph.sh).
 | `image-scan` | Trivy vulnerability and secret scans |
 | `public-export` | open-source export, Rust checks, and image smoke test |
 | `public-sync` | public repository synchronization checks |
-| `workflow-lint` | actionlint, zizmor, Trivy configuration, and CI invariants |
+| `workflow-lint` | actionlint, zizmor, Trivy configuration, CI invariants, and unit tests of the AI reviewer and load campaign tooling |
 | `web` | web audit, signatures, types, lint, tests, and build |
 | `idp` | test identity provider checks |
 | `sbom` | CycloneDX inventory, added on pushes to `main` and full manual runs |

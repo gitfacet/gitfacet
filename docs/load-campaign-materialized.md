@@ -129,12 +129,12 @@ campaign evidence. `runner=default` preserves the configured runner fallback. `r
 selects the dedicated hosted VM.
 
 ```bash
-gh workflow run load.yml --repo gitfacet/gitfacet --ref t3/load-campaign-gateway-http \
+gh workflow run load.yml --repo gitfacet/gitfacet --ref main \
   -f profile=small -f campaign=true -f part=all -f scenarios=""
 ```
 
 That command is a small-profile rehearsal and is not release evidence. The release campaign
-must run from `main` with the large profile.
+uses the large profile, also from `main`.
 
 ```bash
 gh workflow run load.yml --repo gitfacet/gitfacet --ref main \

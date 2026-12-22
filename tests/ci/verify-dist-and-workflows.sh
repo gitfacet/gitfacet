@@ -20,6 +20,7 @@
 #    - cd-public-pr and cd-public-verify are manual workflow_dispatch only (publication suspended)
 #    - the live scope is extracted from cd-e2e-live and exercised with a stubbed gh API
 #    - AI reviewer unit tests (scripts/ai-review/tests, standard library only)
+#    - load campaign parsers, statistics and shell helpers (tests/facet-engine, tests/e2e/load; no container)
 # 3. If VERIFY_DOCKER_IMAGE is set: container smoke tests (without GITACL_REPO, GITHUB_REPO URL
 #    without .git, and hosted OIDC profile with OIDC_ORG_ID without ORG_DOMAIN or OIDC_AUDIENCES).
 #    VERIFY_IMAGE_ONLY=1 runs only this part (the CI task `dist-checks`; parts 1 and 2 run in the
@@ -889,6 +890,10 @@ trap - EXIT
 
 echo "=== 2c. AI reviewer unit tests (scripts/ai-review) ==="
 python3 -m unittest discover -s scripts/ai-review/tests
+
+echo "=== 2d. Load campaign tooling tests (tests/facet-engine, tests/e2e/load) ==="
+python3 -m unittest discover -s tests/facet-engine
+bash tests/e2e/load/test_cases.sh
 fi
 
 IMG="${VERIFY_DOCKER_IMAGE:-}"
