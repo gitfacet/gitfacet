@@ -17,10 +17,22 @@ test("pull protection rows persist, default to absent, and fail closed when malf
   await pg.exec("CREATE TABLE workspace_repos (id uuid, workspace_id uuid, PRIMARY KEY(id,workspace_id))");
   await pg.exec(readFileSync(new URL("../../db/migrations/0016_pull_merge_protections.sql", import.meta.url), "utf8"));
   await pg.query("INSERT INTO workspace_repos VALUES ($1,$2)", [repoId, workspaceId]);
-  const db = { query: (sql: string, values: unknown[] = []) => pg.query(sql, values) };
+  const seenWrites: unknown[][] = [];
+  const db = {
+    query: (sql: string, values: unknown[] = []) => {
+      if (sql.includes("INSERT INTO pull_merge_protections")) seenWrites.push(values);
+      return pg.query(sql, values);
+    },
+  };
   assert.equal(await loadMergeProtection(db, workspaceId, repoId), null);
   const policy = { enabled: true, protectedPaths: [...DEFAULT_PROTECTED_PATH_PATTERNS], requireThirdPartyApproval: true, requireGreenCi: true };
+  await assert.rejects(
+    saveMergeProtection(db, workspaceId, repoId, { ...policy, protectedPaths: [] }, "user-1"),
+    { status: 400, message: "invalid_request" },
+  );
   await saveMergeProtection(db, workspaceId, repoId, policy, "user-1");
+  assert.equal(typeof seenWrites[0]?.[3], "string");
+  assert.deepEqual(JSON.parse(seenWrites[0][3] as string), policy.protectedPaths);
   assert.deepEqual(await loadMergeProtection(db, workspaceId, repoId), policy);
   await pg.query("UPDATE pull_merge_protections SET protected_paths='[\"\"]'::jsonb WHERE workspace_id=$1 AND repo_id=$2", [workspaceId, repoId]);
   await assert.rejects(loadMergeProtection(db, workspaceId, repoId), { status: 500, message: "merge_protection_invalid" });

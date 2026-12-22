@@ -65,6 +65,31 @@ export function PullProtectionForm({ initial }: { initial: Repo[] }) {
     }
   }
 
+  async function reset() {
+    setBusy(true);
+    setMessage("");
+    try {
+      const response = await fetch("/api/org/workspace/pull-protection", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repoId: selected }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        setMessage(errors[data.error] ?? errors.unavailable);
+        return;
+      }
+      setPolicy(defaults);
+      setPaths(defaults.protectedPaths.join("\n"));
+      setRepos((items) => items.map((repo) => repo.id === selected ? { ...repo, policy: null } : repo));
+      setMessage("Merge protection settings reset to defaults.");
+    } catch {
+      setMessage(errors.unavailable);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   if (!repos.length) return <p className="text-sm text-muted-foreground">No repositories are connected to this workspace.</p>;
   return (
     <div className="space-y-4 text-sm">
@@ -90,14 +115,17 @@ export function PullProtectionForm({ initial }: { initial: Repo[] }) {
           onChange={(event) => setPolicy({ ...policy, requireGreenCi: event.target.checked })} /> Require attested green CI</label>
       </div>
       <div className="flex items-center gap-3">
-        <Button type="button" disabled={busy || !current} onClick={() => void save({ ...policy, protectedPaths: paths.split("\n").map((path) => path.trim()).filter(Boolean) })}>Save protection</Button>
-        <Button type="button" variant="outline" disabled={busy} onClick={() => {
-          setPolicy(defaults);
-          setPaths(defaults.protectedPaths.join("\n"));
-          void save(defaults);
-        }}>Reset to defaults</Button>
+        <Button type="button" disabled={busy || !current} onClick={() => {
+          const parsedPaths = paths.split("\n").map((path) => path.trim()).filter(Boolean);
+          if (policy.enabled && parsedPaths.length === 0) {
+            setMessage("Add at least one protected path pattern before enabling protection.");
+            return;
+          }
+          void save({ ...policy, protectedPaths: parsedPaths });
+        }}>Save protection</Button>
+        <Button type="button" variant="outline" disabled={busy || !current} onClick={() => void reset()}>Reset to defaults</Button>
       </div>
-      {message && <p role="status" className={message.endsWith("saved.") ? "text-green-700" : "text-destructive"}>{message}</p>}
+      {message && <p role="status" className={message.endsWith("saved.") || message.endsWith("defaults.") ? "text-green-700" : "text-destructive"}>{message}</p>}
     </div>
   );
 }

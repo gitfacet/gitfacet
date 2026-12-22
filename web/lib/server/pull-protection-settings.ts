@@ -1,4 +1,5 @@
 import { mergeProtectionPolicySchema, type MergeProtectionPolicy } from "../pulls.ts";
+import { saveableMergeProtectionPolicySchema } from "../pull-protection-settings.ts";
 import { PullError } from "../pull-store.ts";
 import type { Queryable } from "./db.ts";
 
@@ -49,12 +50,12 @@ export async function saveMergeProtection(
   policy: MergeProtectionPolicy,
   updatedBy: string,
 ): Promise<void> {
-  const parsed = mergeProtectionPolicySchema.safeParse(policy);
+  const parsed = saveableMergeProtectionPolicySchema.safeParse(policy);
   if (!parsed.success) throw new PullError(400, "invalid_request");
   await db.query(
     `INSERT INTO pull_merge_protections
        (workspace_id, repo_id, enabled, protected_paths, require_third_party_approval, require_green_ci, updated_at, updated_by)
-     VALUES ($1,$2,$3,$4,$5,$6,now(),$7)
+     VALUES ($1,$2,$3,$4::jsonb,$5,$6,now(),$7)
      ON CONFLICT (workspace_id, repo_id) DO UPDATE SET
        enabled=EXCLUDED.enabled,
        protected_paths=EXCLUDED.protected_paths,
@@ -62,7 +63,7 @@ export async function saveMergeProtection(
        require_green_ci=EXCLUDED.require_green_ci,
        updated_at=now(),
        updated_by=EXCLUDED.updated_by`,
-    [workspaceId, repoId, parsed.data.enabled, parsed.data.protectedPaths, parsed.data.requireThirdPartyApproval, parsed.data.requireGreenCi, updatedBy],
+    [workspaceId, repoId, parsed.data.enabled, JSON.stringify(parsed.data.protectedPaths), parsed.data.requireThirdPartyApproval, parsed.data.requireGreenCi, updatedBy],
   );
 }
 

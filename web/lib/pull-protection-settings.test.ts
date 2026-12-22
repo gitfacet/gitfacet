@@ -59,6 +59,7 @@ test("pull protection settings are admin-only and fail closed on Origin and repo
 test("pull protection settings validate bounded path patterns and JSON content type", async () => {
   const f = fixture();
   for (const body of [
+    { repoId, ...policy, protectedPaths: [] },
     { repoId, ...policy, protectedPaths: ["x".repeat(MAX_PROTECTED_PATH_PATTERN_LENGTH + 1)] },
     { repoId, ...policy, protectedPaths: ["bad\0path"] },
     { repoId, ...policy, protectedPaths: Array.from({ length: MAX_PROTECTED_PATH_PATTERNS + 1 }, () => "x") },
@@ -69,5 +70,6 @@ test("pull protection settings validate bounded path patterns and JSON content t
   const wrongContentType = new Request(appUrl, { method: "PUT", headers: { origin: appUrl, "content-type": "text/plain" }, body: JSON.stringify({ repoId, ...policy }) });
   assert.deepEqual(await pullProtectionSettings(wrongContentType, f.deps), { status: 403, body: { error: "forbidden" } });
   assert.deepEqual(await pullProtectionSettings(f.request("GET", undefined, `${appUrl}?repoId=${repoId}`), f.deps), { status: 200, body: { policy: null } });
+  assert.deepEqual(await pullProtectionSettings(f.request("PUT", { repoId, ...policy, enabled: false, protectedPaths: [] }), f.deps), { status: 200, body: { policy: { ...policy, enabled: false, protectedPaths: [] } } });
   assert.deepEqual(DEFAULT_PROTECTED_PATH_PATTERNS.length > 0, true);
 });
