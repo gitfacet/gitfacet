@@ -87,6 +87,15 @@ for an acceptance soak that lets every feature-branch request enter the reposito
 `LOAD_P1_HOLD_SECONDS=1` and `LOAD_P1_QUEUE_SECS=3` to force and measure fast HTTP 503
 admission refusals and side-band `ng` write-queue timeouts separately.
 
+P1 creates its feature branches directly upstream, so the feature series measures pushes to existing
+branches. Branch creation through the gateway is measured apart, after the burst:
+
+- `peak_feature_create_race_*`: five creations while a colleague moves the visible tip of `main`
+  ([issue #328](https://github.com/gitfacet/gitfacet/issues/328)).
+- `peak_feature_create_refused_by_hidden_branch`: 1 when an open branch whose changes the caller
+  cannot read blocks that caller's creation, 0 when it does not
+  ([issue #333](https://github.com/gitfacet/gitfacet/issues/333)).
+
 ## 500-facet engine benchmark
 
 Generate the deterministic fixture and run the native engine adapter. The month profile contains

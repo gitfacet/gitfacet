@@ -797,6 +797,38 @@ p1_measure_series() {
   fi
 }
 
+# p1_drop_branches: deletes every load-p1-* branch upstream.
+p1_drop_branches() {
+  local ref
+  for ref in $(up_git for-each-ref --format='%(refname)' 'refs/heads/load-p1-*'); do
+    up_git update-ref -d "$ref" || return
+  done
+}
+
+# Separate product finding (#333): a colleague's branch that differs from main only in a folder I
+# cannot read has the same visible tip as main, so the gateway refuses my branch creation as
+# ambiguous. Counts creations by u08 with that branch open, then the same one once it is deleted.
+p1_hidden_branch() {
+  local folder alone=0 blocked=0 out="$WORK/c/$SC/hidden-branch"
+  p1_drop_branches || { fail_reason setup "race branches could not be deleted upstream"; return; }
+  folder="$(first_owned u06)"
+  ! visible_to u08 | grep -Fx "$folder" >/dev/null \
+    || { fail_reason setup "u08 reads $folder: the hidden branch would test nothing"; return; }
+  work_clone u06 p1-hidden && small_commit p1-hidden "$folder" "p1-hidden-$$" 128 \
+    && work_clone u08 p1-blocked && small_commit p1-blocked "$(first_owned u08)" "p1-blocked-$$" 128 \
+    || { fail_reason setup "hidden branch clones failed"; return; }
+  gx u06 -C "$(D p1-hidden)" push -q origin HEAD:refs/heads/load-p1-hidden >"$out-colleague.out" 2>&1 \
+    || { fail_reason setup "hidden branch could not be created" "$(cat "$out-colleague.out")"; return; }
+  if gx u08 -C "$(D p1-blocked)" push -q origin HEAD:refs/heads/load-p1-blocked >"$out-open.out" 2>&1; then :
+  elif grep -F 'cannot create branch from the supplied source' "$out-open.out" >/dev/null; then blocked=1
+  else fail_reason hidden-branch-unexpected-refusal "u08 was refused for another reason" "$(cat "$out-open.out")"; fi
+  p1_drop_branches || { fail_reason setup "hidden branch could not be deleted upstream"; return; }
+  gx u08 -C "$(D p1-blocked)" push -q origin HEAD:refs/heads/load-p1-alone >"$out-deleted.out" 2>&1 && alone=1 \
+    || fail_reason hidden-branch-control "u08 cannot create a branch from main alone" "$(cat "$out-deleted.out")"
+  measure peak_feature_create_refused_by_hidden_branch "$blocked"
+  measure peak_feature_create_after_hidden_branch_deleted "$alone"
+}
+
 ld_P1() {
   setup_test aio GITACL_MAX_CONCURRENT_PUSHES="${LOAD_P1_MAX_CONCURRENT_PUSHES:-8}" \
     GITACL_PUSH_QUEUE_SECS="${LOAD_P1_QUEUE_SECS:-60}" \
@@ -824,14 +856,11 @@ ld_P1() {
     user="u$(printf '%02d' $(( (i - 1) % 20 + 1 )))"; dir="p1-$i"
     work_clone "$user" "$dir" || { fail_reason setup "writer $i clone failed"; return; }
     folder="$(first_owned "$user")"
-    if [ "$i" -gt "$half" ]; then
-      gx "$user" -C "$(D "$dir")" push -q origin "HEAD:refs/heads/load-p1-$i" >"$WORK/c/$SC/feature-setup-$i.out" 2>&1 || {
-        fail_reason setup "feature branch $i could not be created" "$(cat "$WORK/c/$SC/feature-setup-$i.out")"; return
-      }
-      token="p1-$i-$$"; small_commit "$dir" "$folder" "$token" 256 || { fail_reason setup "writer $i commit failed"; return; }
-    else
-      token="p1-$i-$$"; small_commit "$dir" "$folder" "$token" 256 || { fail_reason setup "writer $i commit failed"; return; }
-    fi
+    # Feature branches are created upstream, all on the main tip: through the gateway, a branch whose
+    # changes a writer cannot read would block that writer's own creation (measured at the end).
+    [ "$i" -le "$half" ] || up_git update-ref "refs/heads/load-p1-$i" refs/heads/main \
+      || { fail_reason setup "feature branch $i could not be created upstream"; return; }
+    token="p1-$i-$$"; small_commit "$dir" "$folder" "$token" 256 || { fail_reason setup "writer $i commit failed"; return; }
   done
   base_main_count="$(up_count)"
   for i in $(seq 1 "$writers"); do
@@ -872,21 +901,32 @@ ld_P1() {
   for i in $(seq $((half + 1)) "$writers"); do token="p1-$i-$$"; up_git log --format=%s "refs/heads/load-p1-$i" 2>/dev/null | grep -F "load: $token" >/dev/null && feature_landed=$((feature_landed + 1)) || :; done
   measure peak_feature_upstream_commits "$feature_landed"; [ "$feature_landed" -eq "$feature_accepted" ] || fail_reason feature-upstream-delta-mismatch "feature branches landed $feature_landed commits for $feature_accepted accepted updates"
 
-  # Separate product finding. All race clones start at one main tip while another main push advances it.
-  for i in 1 2 3 4 5; do work_clone "u$(printf '%02d' "$i")" "p1-race-$i" || { fail_reason setup "race clone $i failed"; return; }; done
-  work_clone u20 p1-race-main || { fail_reason setup "race main clone failed"; return; }
-  small_commit p1-race-main "$(first_owned u20)" "p1-race-main-$$" 128 || return
+  # The two creation measures below each start from main alone.
+  p1_drop_branches || { fail_reason setup "feature branches could not be deleted upstream"; return; }
+  # Separate product finding: u01 creates five branches from one main tip while u20 pushes to main
+  # in a folder that u01 reads, which moves that tip. Creations checked after it are refused.
+  folder="$(first_owned u20)"
+  visible_to u01 | grep -Fxq "$folder" || { fail_reason setup "u01 does not read $folder: the race would test nothing"; return; }
   for i in 1 2 3 4 5; do
-    result="$WORK/c/$SC/race-$i"; timed "$result" p1_push "u$(printf '%02d' "$i")" -C "$(D "p1-race-$i")" push -q origin "HEAD:refs/heads/load-p1-race-$i" &
+    work_clone u01 "p1-race-$i" && small_commit "p1-race-$i" "$(first_owned u01)" "p1-race-$i-$$" 128 \
+      || { fail_reason setup "race clone $i failed"; return; }
   done
-  timed "$WORK/c/$SC/race-main" p1_push u20 -C "$(D p1-race-main)" push -q origin HEAD:main &
+  work_clone u20 p1-race-main && small_commit p1-race-main "$folder" "p1-race-main-$$" 128 \
+    || { fail_reason setup "race main clone failed"; return; }
+  for i in 1 2 3 4 5; do
+    # The main push starts in the middle of the creations.
+    [ "$i" -ne 3 ] || timed "$WORK/c/$SC/race-main" p1_push u20 -C "$(D p1-race-main)" push -q origin HEAD:main &
+    result="$WORK/c/$SC/race-$i"; timed "$result" p1_push u01 -C "$(D "p1-race-$i")" push -q origin "HEAD:refs/heads/load-p1-race-$i" &
+  done
   wait
+  measure peak_feature_create_race_main_accepted "$([ "$(res_rc "$WORK/c/$SC/race-main")" = 0 ] && echo 1 || echo 0)"
   for i in 1 2 3 4 5; do
     result="$WORK/c/$SC/race-$i"; race_total=$((race_total + 1)); rc="$(res_rc "$result")"; secs="$(res_secs "$result")"
     if [ "$rc" = 0 ]; then race_accepted=$((race_accepted + 1)); race_times="$race_times $secs"; race_accepted_ids="$race_accepted_ids $i"; else race_refusals="$race_refusals $secs"; p1_refusal_reason feature_create_race "$result"; fi
   done
   measure peak_feature_create_race_attempts "$race_total"; measure peak_feature_create_race_accepted "$race_accepted"
   if [ -n "$race_times" ]; then measure peak_feature_create_race_p50_ms "$(calc "1000 * $(stat_of p50 $race_times)")" ms; measure peak_feature_create_race_p95_ms "$(calc "1000 * $(stat_of p95 $race_times)")" ms; measure peak_feature_create_race_p99_ms "$(calc "1000 * $(stat_of p99 $race_times)")" ms; fi
+  p1_hidden_branch
   measure peak_main_refusal_reason_http_503 "$main_reason_503"; measure peak_main_refusal_reason_queue_timeout "$main_reason_queue"; measure peak_main_refusal_reason_stale_source "$main_reason_stale"; measure peak_main_refusal_reason_branch_create_stale "$main_reason_create"; measure peak_main_refusal_reason_policy_denied "$main_reason_policy"; measure peak_main_refusal_reason_branch_update "$main_reason_update"; measure peak_main_refusal_reason_unclassified "$main_reason_unclassified"
   measure peak_feature_update_refusal_reason_http_503 "$feature_reason_503"; measure peak_feature_update_refusal_reason_queue_timeout "$feature_reason_queue"; measure peak_feature_update_refusal_reason_stale_source "$feature_reason_stale"; measure peak_feature_update_refusal_reason_branch_create_stale "$feature_reason_create"; measure peak_feature_update_refusal_reason_policy_denied "$feature_reason_policy"; measure peak_feature_update_refusal_reason_branch_update "$feature_reason_update"; measure peak_feature_update_refusal_reason_unclassified "$feature_reason_unclassified"
   measure peak_feature_create_race_refusal_reason_http_503 "$race_reason_503"; measure peak_feature_create_race_refusal_reason_queue_timeout "$race_reason_queue"; measure peak_feature_create_race_refusal_reason_stale_source "$race_reason_stale"; measure peak_feature_create_race_refusal_reason_branch_create_stale "$race_reason_create"; measure peak_feature_create_race_refusal_reason_unclassified "$race_reason_unclassified"
