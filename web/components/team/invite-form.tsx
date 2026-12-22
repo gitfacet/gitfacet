@@ -2,7 +2,7 @@
 
 import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
-import { Loader2, Plus, Send, X } from "lucide-react";
+import { Loader2, Plus, Send, UserPlus, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AddToRepos, describePicks, RepoPicker, type Invitee, type RepoPick } from "./add-to-repos";
 import { inputClass } from "./identity-changes";
@@ -21,7 +21,7 @@ const REASONS: Record<string, string> = {
 };
 
 const ERRORS: Record<string, string> = {
-  not_admin: "Only admins can invite people.",
+  not_admin: "Only admins can add members.",
   bad_origin: "Request refused (unexpected origin).",
   no_email: "Enter at least one email address.",
   invalid_role: "Unknown role.",
@@ -43,7 +43,7 @@ function accessOf(rows: Row[], i: number): { role: Role; picks: RepoPick[] } {
 }
 
 /**
- * Invites people to the workspace, one row each: their workspace role, and the repositories to add
+ * Adds people to the workspace, with or without an invitation email, one row each: their workspace role, and the repositories to add
  * them to (those the reader is an admin of), with what they get on each root folder. A row can take the access of the row
  * above. Each repository then takes one reviewed commit.
  */
@@ -51,9 +51,10 @@ export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {
   const router = useRouter();
   const [, startTransition] = useTransition();
   const [rows, setRows] = useState<Row[]>(() => [newRow(false)]);
-  const [busy, setBusy] = useState(false);
+  /** What is being sent: invitations with their email, or without. */
+  const [busy, setBusy] = useState<null | "email" | "silent">(null);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<Result | null>(null);
+  const [result, setResult] = useState<(Result & { notified: boolean }) | null>(null);
   const [invited, setInvited] = useState<Invitee[]>([]);
 
   const update = (key: number, change: Partial<Row>) => setRows((rs) => rs.map((r) => (r.key === key ? { ...r, ...change } : r)));
@@ -67,9 +68,12 @@ export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {
     setRows((rs) => [...rs.slice(0, i), { ...rs[i], email: emails[0] }, ...emails.slice(1).map((email) => ({ ...newRow(true), email })), ...rs.slice(i + 1)]);
   }
 
-  async function submit(e: React.FormEvent) {
+  async function submit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    setBusy(true);
+    // Enter in a field submits with the first submit button: the one that emails.
+    const submitter = (e.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null;
+    const notify = submitter?.value !== "silent";
+    setBusy(notify ? "email" : "silent");
     setError(null);
     setResult(null);
     setInvited([]);
@@ -83,13 +87,13 @@ export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {
         const res = await fetch("/api/org/invitations", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ emails, role }),
+          body: JSON.stringify({ emails, role, notify }),
         });
         const data = (await res.json().catch(() => ({}))) as Result & { error?: string; invalid?: string[]; max?: number };
         if (!res.ok) {
           if (data.error === "invalid_email") setError(`Invalid address${data.invalid!.length > 1 ? "es" : ""}: ${data.invalid!.join(", ")}`);
-          else if (data.error === "too_many") setError(`You can send at most ${data.max} invitations at once.`);
-          else setError(ERRORS[data.error ?? ""] ?? "Sending failed. Please try again.");
+          else if (data.error === "too_many") setError(`You can add at most ${data.max} people at once.`);
+          else setError(ERRORS[data.error ?? ""] ?? notify ? "Sending failed. Please try again." : "Adding failed. Please try again.");
           break;
         }
         merged.sent.push(...data.sent);
@@ -99,7 +103,7 @@ export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {
       setError("Couldn't reach the server. Check your connection.");
     }
     if (merged.sent.length || merged.skipped.length) {
-      setResult(merged);
+      setResult({ ...merged, notified: notify });
       const sent = new Set(merged.sent.map((s) => s.toLowerCase()));
       setInvited(people.filter((p) => sent.has(p.email.toLowerCase()) && p.picks.length > 0).map((p) => ({ email: p.email.toLowerCase(), picks: p.picks })));
       // Keep only the rows that weren't sent, to fix and send again.
@@ -107,7 +111,7 @@ export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {
       setRows(left.length ? left.map((r, i) => (i === 0 ? { ...r, ...accessOf(rows, rows.indexOf(r)), same: false } : r)) : [newRow(false)]);
       startTransition(() => router.refresh());
     }
-    setBusy(false);
+    setBusy(null);
   }
 
   return (
@@ -175,18 +179,29 @@ export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {
             <Plus />
             Add another person
           </Button>
-          <Button type="submit" size="sm" disabled={busy || filled.length === 0}>
-            {busy ? <Loader2 className="animate-spin" /> : <Send />}
+          <Button type="submit" size="sm" disabled={busy !== null || filled.length === 0}>
+            {busy === "email" ? <Loader2 className="animate-spin" /> : <Send />}
             {filled.length > 1 ? `Send ${filled.length} invitations` : "Send invitation"}
           </Button>
+          <Button type="submit" value="silent" variant="outline" size="sm" disabled={busy !== null || filled.length === 0}>
+            {busy === "silent" ? <Loader2 className="animate-spin" /> : <UserPlus />}
+            Add without emailing
+          </Button>
         </div>
-        <p className="text-xs text-muted-foreground">Paste several addresses into one line to make a line each. You review the commit after sending.</p>
+        <p className="text-xs text-muted-foreground">Paste several addresses into one line to make a line each. If you add them to a repository, you review the commit next.</p>
         <div aria-live="polite" className="space-y-1 text-sm">
           {error && <p className="text-destructive">{error}</p>}
           {result && result.sent.length > 0 && (
             <p className="text-emerald-700 dark:text-emerald-400">
-              {result.sent.length === 1 ? "Invitation sent to " : `${result.sent.length} invitations sent: `}
+              {result.notified
+                ? result.sent.length === 1
+                  ? "Invitation sent to "
+                  : `${result.sent.length} invitations sent: `
+                : result.sent.length === 1
+                  ? "Added without an email: "
+                  : `${result.sent.length} people added without an email: `}
               {result.sent.join(", ")}
+              {!result.notified && ". To let them in, copy their invitation link from the list below. It works for 7 days."}
             </p>
           )}
           {result && result.skipped.length > 0 && (

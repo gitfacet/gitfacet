@@ -1,5 +1,6 @@
 // GET /api/org/invitations — any member: members and pending invitations of the active organization.
-// POST /api/org/invitations — admin: { "emails": [...], "role": "org:member"|"org:admin" }.
+// POST /api/org/invitations — admin: { "emails": [...], "role": "org:member"|"org:admin", "notify"?: boolean }.
+// `notify: false` creates the invitations without emailing them.
 import { getTeam, inviteMembers } from "@/lib/team";
 import { currentSession, teamClient } from "@/lib/server/session";
 import { jsonNoStore } from "@/lib/server/http";

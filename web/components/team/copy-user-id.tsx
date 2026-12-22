@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, Link2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
 /**
@@ -35,4 +35,24 @@ export function CopyButton({ value, label, onHover = false }: { value: string; l
 /** Copies a user ID, the `sub` of their tokens and of `.org/identities.yaml`. */
 export function CopyUserId({ id, name }: { id: string; name: string }) {
   return <CopyButton value={id} label={`Copy the user ID of ${name}`} />;
+}
+
+/** Copies the link of a pending invitation, to pass on by hand. Only the invited email can use it. */
+export function CopyInviteLink({ id, email }: { id: string; email: string }) {
+  const [state, setState] = useState<"idle" | "copied" | "error">("idle");
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(`${window.location.origin}/accept-invitation/${encodeURIComponent(id)}`);
+      setState("copied");
+    } catch {
+      setState("error");
+    }
+    setTimeout(() => setState("idle"), 2000);
+  }
+  return (
+    <Button variant="ghost" size="sm" onClick={copy} aria-label={`Copy the invitation link for ${email}`}>
+      {state === "copied" ? <Check /> : <Link2 />}
+      <span aria-live="polite">{state === "copied" ? "Copied" : state === "error" ? "Copy failed" : "Copy link"}</span>
+    </Button>
+  );
 }
