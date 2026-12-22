@@ -14,7 +14,10 @@ use serde_json::{json, Value};
 
 use crate::facet_read::{caller, json_response};
 use crate::proxy::{bad_gateway, text, App};
-use crate::push::{ci_push_notification, force_with_lease, git_url, upstream_secret, Work};
+use crate::push::{
+    ci_push_notification, force_with_lease, git_url, retry_later, upstream_secret, Work,
+    TOO_MANY_QUEUED,
+};
 use crate::INTERNAL_FACET_BLOBS_MAX;
 
 type Reply = Response<Body>;
@@ -168,6 +171,11 @@ where
         if value["branch"].as_str() != Some(branch) || !gitacl_core::valid_branch(branch) {
             return Err(bad("invalid_branch"));
         }
+        let admission = if inspect {
+            None
+        } else {
+            self.admit_push_capacity(&session.tenant, &identity, true)?
+        };
         let work = Work::new(&self.gw.cfg.state_dir, upstream_secret(&session))
             .await
             .map_err(|_| unavailable())?;
@@ -193,8 +201,21 @@ where
             .as_str()
             .filter(|s| !s.trim().is_empty() && s.len() <= 65536 && !s.contains('\0'))
             .ok_or_else(|| bad("invalid_message"))?;
+        let (_permit, rate_key) = admission.ok_or_else(unavailable)?;
+        self.limits.allow_push(&rate_key).map_err(|wait| {
+            retry_later(
+                StatusCode::TOO_MANY_REQUESTS,
+                "git-acl: too many pushes",
+                wait.as_secs().max(1),
+            )
+        })?;
         let lock = self.gw.policy.push_lock(&session);
-        let guard = lock.lock_owned().await;
+        let guard = tokio::time::timeout(
+            std::time::Duration::from_secs(self.gw.cfg.limits.push_queue_secs),
+            lock.lock_owned(),
+        )
+        .await
+        .map_err(|_| retry_later(StatusCode::SERVICE_UNAVAILABLE, TOO_MANY_QUEUED, 30))?;
         if remote_head(&work, &url, branch).await?.as_deref() != expected {
             return Err(conflict());
         }

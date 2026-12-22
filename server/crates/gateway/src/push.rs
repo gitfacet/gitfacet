@@ -266,6 +266,16 @@ where
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok());
         let preflight = post && declared == Some(PREFLIGHT_LEN);
+        self.admit_push_capacity(tenant, identity, post && !preflight)
+    }
+
+    /// Signed writes and receive-pack share the same subject quota and repo pool.
+    pub(crate) fn admit_push_capacity(
+        &self,
+        tenant: &TenantContext,
+        identity: &AuthenticatedIdentity,
+        writing: bool,
+    ) -> Result<Option<(PushPermit, String)>, Response<Body>> {
         let key = format!(
             "{}\u{0}{}\u{0}{}",
             tenant.id,
@@ -281,7 +291,7 @@ where
                 wait.as_secs().max(1),
             ));
         }
-        if !post || preflight {
+        if !writing {
             return Ok(None);
         }
         let permit = self
@@ -2176,10 +2186,10 @@ const NO_WRITE_BODY_CAP: u64 = 4 << 20;
 /// of which object is missing, without any object ID.
 const BAD_PACK: &str = "incomplete pack or invalid Git object";
 const TOO_MANY: &str = "too many pushes, retry in one minute";
-const TOO_MANY_QUEUED: &str = "git-acl: too many pushes queued: retry in 30 s";
+pub(crate) const TOO_MANY_QUEUED: &str = "git-acl: too many pushes queued: retry in 30 s";
 
 /// Refusal to retry later: `status` with `Retry-After: <secs>`.
-fn retry_later(status: StatusCode, msg: &str, secs: u64) -> Response<Body> {
+pub(crate) fn retry_later(status: StatusCode, msg: &str, secs: u64) -> Response<Body> {
     let mut r = text(status, msg);
     r.headers_mut().insert(header::RETRY_AFTER, secs.into());
     r
