@@ -179,8 +179,9 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
   });
 
   // One Vault per app. Only the exact process bindings reach spawn's env.
-  execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", join(root, "id")]);
-  const pem = readFileSync(join(root, "id"), "utf8");
+  const pem = generateKeyPairSync("ec", { namedCurve: "secp384r1" }).privateKey
+    .export({ format: "pem", type: "pkcs8" })
+    .toString();
   const vault = new Map([["ORPHAN", "unrelated"]]);
   const images: string[] = [];
   let execution: Promise<{ code: number | null; stderr: string }>;
