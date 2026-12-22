@@ -491,6 +491,68 @@ async fn managed_grant_keeps_membership_on_the_requested_path_and_token_on_the_u
 }
 
 #[tokio::test]
+async fn purge_repo_supersedes_an_in_flight_managed_response() {
+    let (fake, url) = start(200, managed_grant()).await;
+    fake.inner.lock().unwrap().delay = Duration::from_millis(100);
+    let r = Arc::new(ControlPlaneResolver::new(cfg(&url)).unwrap());
+    let in_flight = {
+        let r = r.clone();
+        tokio::spawn(async move { resolve(&r, MANAGED_PATH, "user_1").await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    r.purge_repo(WS, MANAGED_PATH).await.unwrap();
+    assert!(matches!(
+        in_flight.await.unwrap(),
+        Err(TenantError::Unavailable(_))
+    ));
+    assert_eq!(r.cache_sizes(), (0, 0));
+    assert!(r.caches.lock().unwrap().last_upstream.is_empty());
+    assert_eq!(
+        resolve(&r, MANAGED_PATH, "user_1")
+            .await
+            .unwrap()
+            .tenant
+            .repo,
+        STORAGE_REPO
+    );
+}
+
+#[tokio::test]
+async fn purge_repo_supersedes_short_and_long_names_for_grouped_targets() {
+    let long_path = "acme/gh/foo/bar";
+    let mut body = grant_body(long_path, &in_hours(1));
+    body["workspace_slug"] = "acme".into();
+    body["upstream_repo"] = STORAGE_REPO.into();
+    let (fake, url) = start(200, body).await;
+    fake.inner.lock().unwrap().delay = Duration::from_millis(100);
+    let r = Arc::new(ControlPlaneResolver::new(cfg(&url)).unwrap());
+
+    let first = {
+        let r = r.clone();
+        tokio::spawn(async move { resolve(&r, long_path, "user_1").await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    r.purge_repo(WS, "foo/bar").await.unwrap();
+    assert!(matches!(
+        first.await.unwrap(),
+        Err(TenantError::Unavailable(_))
+    ));
+
+    let second = {
+        let r = r.clone();
+        tokio::spawn(async move { resolve(&r, long_path, "user_1").await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    r.purge_repo(WS, long_path).await.unwrap();
+    assert!(matches!(
+        second.await.unwrap(),
+        Err(TenantError::Unavailable(_))
+    ));
+    assert_eq!(r.cache_sizes(), (0, 0));
+    assert!(r.caches.lock().unwrap().last_upstream.is_empty());
+}
+
+#[tokio::test]
 async fn managed_grant_must_echo_the_requested_repo() {
     let mut body = managed_grant();
     body["repo"] = STORAGE_REPO.into();
@@ -882,6 +944,31 @@ async fn purge_repo_matches_workspace_and_repository_without_using_branch() {
             .is_some_and(|(workspace, repo, _)| workspace != WS && repo == STORAGE_REPO)
     }));
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn purge_refresh_entries_are_scoped_by_workspace_and_repository() {
+    let (_fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
+    {
+        let mut c = r.caches.lock().unwrap();
+        c.refresh.insert((WS.into(), "acme/a".into()));
+        c.refresh.insert((WS.into(), "acme/b".into()));
+        c.refresh.insert(("other-tenant".into(), "acme/a".into()));
+    }
+    r.purge_repo(WS, "acme/a").await.unwrap();
+    assert_eq!(
+        r.caches.lock().unwrap().refresh,
+        HashSet::from([
+            (WS.into(), "acme/b".into()),
+            ("other-tenant".into(), "acme/a".into()),
+        ])
+    );
+    r.purge_tenant(WS).await.unwrap();
+    assert_eq!(
+        r.caches.lock().unwrap().refresh,
+        HashSet::from([("other-tenant".into(), "acme/a".into())])
+    );
 }
 
 #[tokio::test]

@@ -600,6 +600,30 @@ impl ControlPlaneResolver {
             })
     }
 
+    fn repo_purge_is_newer(
+        c: &Caches,
+        workspace: &str,
+        repository: &str,
+        started_seq: u64,
+    ) -> bool {
+        c.last_repo_purge
+            .get(&(workspace.to_string(), repository.to_string()))
+            .is_some_and(|sequence| *sequence > started_seq)
+    }
+
+    fn response_generation_matches(
+        c: &Caches,
+        started_seq: u64,
+        target: &SaasTarget,
+        workspace: &str,
+        upstream_repo: &str,
+    ) -> bool {
+        Self::generation_matches_locked(c, started_seq, workspace, upstream_repo)
+            && !Self::repo_purge_is_newer(c, workspace, upstream_repo, started_seq)
+            && !Self::repo_purge_is_newer(c, workspace, &target.repo, started_seq)
+            && !Self::repo_purge_is_newer(c, workspace, &target.key(), started_seq)
+    }
+
     fn next_purge_seq(c: &mut Caches) -> u64 {
         c.purge_seq = c.purge_seq.saturating_add(1);
         c.purge_seq
@@ -857,9 +881,10 @@ impl ControlPlaneResolver {
         {
             let now = Instant::now();
             let mut c = self.caches.lock().unwrap();
-            if !Self::generation_matches_locked(
+            if !Self::response_generation_matches(
                 &c,
                 started_seq,
+                t,
                 &parsed.workspace_id,
                 &upstream_repo,
             ) {
@@ -904,18 +929,17 @@ impl ControlPlaneResolver {
                     },
                 );
             }
+            self.remember_locked(
+                &mut c,
+                subject,
+                &key,
+                Some((
+                    parsed.workspace_id.clone(),
+                    upstream_repo.clone(),
+                    parsed.branch.clone(),
+                )),
+            );
         }
-        let mut c = self.caches.lock().unwrap();
-        self.remember_locked(
-            &mut c,
-            subject,
-            &key,
-            Some((
-                parsed.workspace_id.clone(),
-                upstream_repo.clone(),
-                parsed.branch.clone(),
-            )),
-        );
         Outcome::Granted {
             workspace_id: parsed.workspace_id,
             upstream_repo,
@@ -1301,7 +1325,7 @@ impl TenantResolver for ControlPlaneResolver {
                 && (target_keys.contains(target) || entry.upstream_repo == requested))
         });
         caches.refresh.retain(|(workspace, key)| {
-            workspace != tenant_id && key != &requested && !upstreams.contains(key)
+            workspace != tenant_id || (key != &requested && !upstreams.contains(key))
         });
         drop(caches);
         self.inflight
@@ -1367,11 +1391,9 @@ impl TenantResolver for ControlPlaneResolver {
                 && !removed_targets.contains(target)
                 && !removed_upstreams.contains(&entry.upstream_repo)
         });
-        caches.refresh.retain(|(workspace, upstream)| {
-            workspace != tenant_id
-                && !removed_targets.contains(upstream)
-                && !removed_upstreams.contains(upstream)
-        });
+        caches
+            .refresh
+            .retain(|(workspace, _upstream)| workspace != tenant_id);
         drop(caches);
         self.inflight
             .lock()
