@@ -40,18 +40,97 @@ fail() { echo "endurance: $*" >&2; exit 1; }
 # Keep the complete client output and a gateway snapshot for every failed round. Git often
 # reports only "unexpected disconnect" while the useful HTTP or engine error is in the gateway.
 record_failure() {
-  local kind="$1" round="$2" output="$3" gateway_log="$WORK/gateway-${kind}-${round}.log"
+  local kind round output gateway_log state_file cgroup_file tmp_file
+  kind="$1"
+  round="$2"
+  output="$3"
+  gateway_log="$WORK/gateway-${kind}-${round}.log"
+  state_file="$WORK/container-state-${kind}-${round}.txt"
+  cgroup_file="$WORK/container-cgroup-${kind}-${round}.txt"
+  tmp_file="$WORK/container-tmp-${kind}-${round}.txt"
   printf '%s\n' "$output" >"$WORK/git-${kind}-${round}.stderr"
   docker logs "$CONT" >"$gateway_log" 2>&1 || true
+  docker inspect --format '{{.State.Status}} {{.State.OOMKilled}} {{.State.ExitCode}}' "$CONT" \
+    >"$state_file" 2>&1 || true
+  docker exec "$CONT" sh -c '
+    for file in /sys/fs/cgroup/memory.events /sys/fs/cgroup/memory.current /sys/fs/cgroup/pids.current /sys/fs/cgroup/pids.events; do
+      echo "--- $file ---"
+      cat "$file" 2>/dev/null || true
+    done
+  ' >"$cgroup_file" 2>&1 || true
+  docker exec "$CONT" df /tmp >"$tmp_file" 2>&1 || true
   {
     echo "endurance: $kind failed in round $round"
     echo "--- complete git output ---"
     printf '%s\n' "$output"
-    echo "--- relevant gateway lines ---"
-    grep -Ei 'error|warn|slotmap|corrupt|maintenance|repack|reader|push|clone|503|timeout' "$gateway_log" || true
+    echo "--- gateway log tail ---"
+    tail -100 "$gateway_log" || true
+    echo "--- container state ---"
+    cat "$state_file" || true
+    echo "--- container cgroup ---"
+    cat "$cgroup_file" || true
+    echo "--- container /tmp ---"
+    cat "$tmp_file" || true
     echo "--- gateway log file: $gateway_log ---"
   } >&2
 }
+
+run_rounds() {
+  # shellcheck disable=SC2034 # consumed by D from core/lib.sh
+  SC=endurance
+  clones=0
+  pushes=0
+  failures=0
+  for i in $(seq 1 "$ROUNDS"); do
+    if clone alice "r$i"; then
+      clones=$((clones + 1))
+    else
+      failures=$((failures + 1))
+      record_failure clone "$i" "$OUT"
+    fi
+    if [ -d "$(D "r$i")/.git" ]; then
+      put "r$i" dev/endurance.md "round $i"
+      commit "r$i" "endurance: round $i"
+      if push alice "r$i"; then
+        pushes=$((pushes + 1))
+      else
+        failures=$((failures + 1))
+        record_failure push "$i" "$OUT"
+      fi
+      rm -rf "$(D "r$i")"
+    fi
+    # Do not run git maintenance here. FacetEngine must coordinate repack with ReaderGuard and
+    # the repository writer lock. The final fsck below checks the result without mutating it.
+  done
+}
+
+# A hermetic round-loop mode is used by the CI regression test. It exercises the exact failure
+# handling above without starting Docker or an upstream repository.
+if [ "${ENDURANCE_TEST_MODE:-0}" = 1 ]; then
+  D() { echo "$WORK/round-$1"; }
+  clone() {
+    local dir
+    dir="$(D "$2")"
+    rm -rf "$dir"
+    mkdir -p "$dir/.git"
+    OUT=""
+  }
+  put() { :; }
+  commit() { :; }
+  push() {
+    printf '%s\n' "$2" >>"$WORK/push-rounds"
+    if [ "$2" = r2 ]; then
+      OUT="fatal: simulated push disconnect\ngit stderr: simulated server failure"
+      return 1
+    fi
+    OUT=""
+  }
+  run_rounds
+  printf 'successful clones: %s/%s\nsuccessful pushes: %s/%s\nfailures: %s\n' \
+    "$clones" "$ROUNDS" "$pushes" "$ROUNDS" "$failures"
+  [ "$failures" -eq 0 ]
+  exit $?
+fi
 
 storage_repositories() {
   docker exec "$CONT" sh -c 'find /tmp/git-acl -type d \( -name main.git -o -name facets.git \) -print | sort'
@@ -142,29 +221,7 @@ done
 
 # The harness observes native maintenance logs and never mutates the repository outside the
 # engine's ReaderGuard and writer lock.
-SC=endurance
-clones=0; pushes=0; failures=0
-for i in $(seq 1 "$ROUNDS"); do
-  if clone alice "r$i"; then
-    clones=$((clones + 1))
-  else
-    failures=$((failures + 1))
-    record_failure clone "$i" "$OUT"
-  fi
-  if [ -d "$(D "r$i")/.git" ]; then
-    put "r$i" dev/endurance.md "round $i"
-    commit "r$i" "endurance: round $i"
-    if push alice "r$i"; then
-      pushes=$((pushes + 1))
-    else
-      failures=$((failures + 1))
-      record_failure push "$i" "$OUT"
-    fi
-    rm -rf "$(D "r$i")"
-  fi
-  # Do not run git maintenance here. FacetEngine must coordinate repack with ReaderGuard and
-  # the repository writer lock. The final fsck below checks the result without mutating it.
- done
+run_rounds
 added=$(( $(up_count) - BASE_COUNT ))
 docker logs "$CONT" >"$LOG" 2>&1
 reader_guards="$(grep -ci 'ReaderGuard' "$LOG" || true)"

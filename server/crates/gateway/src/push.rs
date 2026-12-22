@@ -164,7 +164,15 @@ where
         };
         let policy = match self.resolve_main_policy(s, identity, &snapshot).await {
             Ok(Some(policy)) => policy,
-            Ok(None) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
+            Ok(None) => {
+                crate::proxy::log_view_denial(
+                    identity,
+                    "access_denied",
+                    "access_denied",
+                    "push advertisement access denied",
+                );
+                return text(StatusCode::FORBIDDEN, ACCESS_DENIED);
+            }
             Err(response) => return response,
         };
         let views = match self
@@ -741,7 +749,10 @@ where
             .facets
             .facets_repo_path(&s.cache_key())
             .await
-            .map_err(|e| anyhow::anyhow!(e.to_string()))
+            .map_err(|e| {
+                crate::proxy::log_engine_failure(Some(identity), "facets_path", &e);
+                anyhow::anyhow!(e.to_string())
+            })
             .context(PushStep("facets_path"))?;
         // Never install this alternate in the incoming pack repository (SEC-03).
         let replay = Work::new(&app.gw.cfg.state_dir, upstream_secret(s))

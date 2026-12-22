@@ -454,13 +454,6 @@ struct Validated {
     active: usize,
 }
 
-fn read_ref(repo: &gix::Repository, name: &str) -> Result<Option<Oid>, EngineError> {
-    repo.try_find_reference(name)
-        .map_err(|_| EngineError::CorruptMetadata)?
-        .map(|r| oid(r.try_id().ok_or(EngineError::CorruptMetadata)?.detach()))
-        .transpose()
-}
-
 /// Projector-only access. A reader must still pass FreshnessGate, including
 /// while the old namespace is fenced and lending its immutable mapping trees.
 fn find_reusable_checkpoint(
@@ -472,9 +465,10 @@ fn find_reusable_checkpoint(
 ) -> Option<Validated> {
     let rules = &request.periods.rules;
     let candidate = |hash: Sha256| -> Option<Validated> {
-        let periods_blob_oid = read_ref(repo, &refs::periods_ref(&hash)).ok()??;
-        let last_upstream = read_ref(repo, &refs::upstream_ref(&hash, &request.branch)).ok()??;
-        let facet_tip = read_ref(repo, &refs::branch_ref(&hash, &request.branch)).ok()?;
+        let periods_blob_oid = refs::read_ref(repo, &refs::periods_ref(&hash)).ok()??;
+        let last_upstream =
+            refs::read_ref(repo, &refs::upstream_ref(&hash, &request.branch)).ok()??;
+        let facet_tip = refs::read_ref(repo, &refs::branch_ref(&hash, &request.branch)).ok()?;
         let value = Checkpoint {
             periods_hash: hash,
             periods_blob_oid,
@@ -506,8 +500,8 @@ fn find_reusable_checkpoint(
         {
             return None;
         }
-        let f2m = read_ref(repo, &refs::f2m_ref(&hash)).ok()??;
-        let m2f = read_ref(repo, &refs::m2f_ref(&hash)).ok()??;
+        let f2m = refs::read_ref(repo, &refs::f2m_ref(&hash)).ok()??;
+        let m2f = refs::read_ref(repo, &refs::m2f_ref(&hash)).ok()??;
         let mut valid = HashSet::new();
         mapping::validate_with_repo(repo, f2m, &mut valid).ok()?;
         mapping::validate_with_repo(repo, m2f, &mut valid).ok()?;
@@ -591,11 +585,11 @@ pub fn project_facet(
         .find_commit(id(request.target_head))
         .map_err(|_| EngineError::Unavailable)?;
     let hash = &request.key.filter_hash;
-    let old_facet = read_ref(&facet_repo, &refs::branch_ref(hash, &request.branch))?;
-    let old_upstream = read_ref(&facet_repo, &refs::upstream_ref(hash, &request.branch))?;
-    let old_periods = read_ref(&facet_repo, &refs::periods_ref(hash))?;
-    let old_f2m = read_ref(&facet_repo, &refs::f2m_ref(hash))?;
-    let old_m2f = read_ref(&facet_repo, &refs::m2f_ref(hash))?;
+    let old_facet = refs::read_ref(&facet_repo, &refs::branch_ref(hash, &request.branch))?;
+    let old_upstream = refs::read_ref(&facet_repo, &refs::upstream_ref(hash, &request.branch))?;
+    let old_periods = refs::read_ref(&facet_repo, &refs::periods_ref(hash))?;
+    let old_f2m = refs::read_ref(&facet_repo, &refs::f2m_ref(hash))?;
+    let old_m2f = refs::read_ref(&facet_repo, &refs::m2f_ref(hash))?;
     let mut checkpoint = if request.mode == ProjectionMode::Incremental {
         find_reusable_checkpoint(config, &main_repo, facets, &facet_repo, &request)
     } else {

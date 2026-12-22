@@ -219,6 +219,55 @@ fn facet_transaction_has_atomic_cas_and_namespace_deletion() {
     );
 }
 
+#[test]
+fn ref_oid_distinguishes_missing_packed_and_failed_reads() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("refs.git");
+    assert!(Command::new("git")
+        .args(["init", "--bare", repo.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+
+    assert_eq!(refs::ref_oid(&repo, "refs/heads/missing").unwrap(), None);
+    let commit = git_commit(&repo);
+    assert!(Command::new("git")
+        .args([
+            "--git-dir",
+            repo.to_str().unwrap(),
+            "update-ref",
+            "refs/heads/loose",
+            &commit.to_string(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(
+        refs::ref_oid(&repo, "refs/heads/loose").unwrap(),
+        Some(commit)
+    );
+    assert!(Command::new("git")
+        .args(["--git-dir", repo.to_str().unwrap(), "pack-refs", "--all"])
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(
+        refs::ref_oid(&repo, "refs/heads/loose").unwrap(),
+        Some(commit)
+    );
+
+    std::fs::create_dir_all(repo.join("refs/heads")).unwrap();
+    std::fs::write(repo.join("refs/heads/corrupt"), b"not-an-object-id\n").unwrap();
+    assert_eq!(
+        refs::ref_oid(&repo, "refs/heads/corrupt"),
+        Err(gitfacet_engine::EngineError::CorruptMetadata)
+    );
+    assert!(matches!(
+        refs::ref_oid(&dir.path().join("does-not-exist.git"), "refs/heads/main"),
+        Err(gitfacet_engine::EngineError::Internal)
+    ));
+}
+
 fn git_commit(repo: &std::path::Path) -> Oid {
     let tree = std::process::Command::new("git")
         .arg("--git-dir")
