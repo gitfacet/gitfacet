@@ -28,7 +28,7 @@ export function secretHandlers(req: Request, workspace: string, repoId: string, 
       publicKey: c => ciRunnerClient().publicKey(authorized(c).target),
       list: c => runnerBackend(authorized(c).target).list(),
       put: (c, name, encrypted, keyId) => ciRunnerClient().putSecret(authorized(c).target, name, encrypted, keyId),
-      putFly: (c, name, value) => putFlySecret(authorized(c).target, name, value),
+      putFly: (c, name, value) => putFlySecret(authorized(c).target, name, value, c.repoId),
       remove: (c, name) => runnerBackend(authorized(c).target).remove(name),
     },
     async commit(c, names) {

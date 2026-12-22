@@ -121,6 +121,36 @@ export async function readCiInstallation(orgId: string) {
 // Both adapters use the opaque target resolved from the workspace. A mock never
 // contacts Fly and retains only the names needed by the settings UI.
 const mockApps = new Map<string, Set<string>>();
+export async function recordFlySecretsVersion(app: string, version: number, repoId?: string, target?: RunnerTarget): Promise<void> {
+  if (!Number.isSafeInteger(version) || version < 0) return;
+  if (repoId && target) {
+    await query(
+      `INSERT INTO ci_runner_repos (repo_id, runner_repo, runner_org, installation_id, secrets_version)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (repo_id, runner_repo) DO UPDATE
+       SET runner_org = EXCLUDED.runner_org,
+           installation_id = EXCLUDED.installation_id,
+           secrets_version = GREATEST(COALESCE(ci_runner_repos.secrets_version, 0), EXCLUDED.secrets_version)`,
+      [repoId, target.repoName, target.org, String(target.installationId), String(version)],
+    );
+    return;
+  }
+  await query(
+    "UPDATE ci_runner_repos SET secrets_version = GREATEST(COALESCE(secrets_version, 0), $2) WHERE runner_repo = $1",
+    [app, String(version)],
+  );
+}
+
+export async function readFlySecretsVersion(app: string): Promise<number | undefined> {
+  const { rows: [row] } = await query<{ version: string | null }>(
+    "SELECT MAX(secrets_version)::text AS version FROM ci_runner_repos WHERE runner_repo = $1",
+    [app],
+  );
+  if (!row?.version) return undefined;
+  const parsed = Number(row.version);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
 export function runnerBackend(target: RunnerTarget) {
   if (target.provider === "github_byo") {
     const github = ciRunnerClient();
@@ -149,16 +179,26 @@ export function runnerBackend(target: RunnerTarget) {
   return {
     provision: () => client.ensureApp(app, target.org),
     list: () => client.listSecrets(app),
-    remove: (name: string) => client.deleteSecret(app, name),
-    dispatch: (jobId: string, noSecret: boolean, allowlist: string[]) => client.launchMachine(app, {
-      jobId, noSecret, allowlist, audience: config.audience, ciUrl: appUrl(), image: config.image,
-    }),
+    async remove(name: string) {
+      const deleted = await client.deleteSecret(app, name);
+      if (deleted.version !== undefined) await recordFlySecretsVersion(app, deleted.version);
+    },
+    async dispatch(jobId: string, noSecret: boolean, allowlist: string[]) {
+      const minSecretsVersion = noSecret ? undefined : await readFlySecretsVersion(app);
+      return client.launchMachine(app, {
+        jobId, noSecret, allowlist, minSecretsVersion, audience: config.audience, ciUrl: appUrl(), image: config.image,
+      });
+    },
   };
 }
 
-export async function putFlySecret(target: RunnerTarget, name: string, value: string) {
+export async function putFlySecret(target: RunnerTarget, name: string, value: string, repoId?: string) {
   const config = parseFlyCiConfig();
   if (config.mode !== target.provider || config.org !== target.org) throw new Error("Fly CI configuration changed");
-  if (config.mode === "mock") mockApps.get(target.repoName)?.add(name);
-  else await createFlyCiClient(config).setSecret(target.repoName, name, value);
+  if (config.mode === "mock") {
+    mockApps.get(target.repoName)?.add(name);
+    return;
+  }
+  const { version } = await createFlyCiClient(config).setSecret(target.repoName, name, value);
+  await recordFlySecretsVersion(target.repoName, version, repoId, target);
 }

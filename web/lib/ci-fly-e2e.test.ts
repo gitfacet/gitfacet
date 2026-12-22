@@ -53,7 +53,7 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
   const pg = new PGlite();
   t.after(() => pg.close());
   await pg.exec("CREATE TABLE workspaces(id uuid PRIMARY KEY); CREATE TABLE workspace_repos(id uuid PRIMARY KEY, workspace_id uuid, UNIQUE(id,workspace_id))");
-  for (const migration of ["0011_pull_requests", "0013_ci_runs", "0015_ci_fly_machines"]) {
+  for (const migration of ["0011_pull_requests", "0012_ci_runner_settings", "0013_ci_runs", "0015_ci_fly_machines"]) {
     await pg.exec(readFileSync(new URL("../db/migrations/" + migration + ".sql", import.meta.url), "utf8"));
   }
   await pg.query("INSERT INTO workspace_repos VALUES($1,$2)", [repo, workspace]);

@@ -89,10 +89,13 @@ test("Fly verifies conflicting app ownership, requests metadata only and never i
       return missing ? new Response(null, { status: 404 }) : Response.json({ secrets: [{ name: "TOKEN", digest: "ignored" }] });
     }
     if (path === "/apps/" + app + "/secrets/TOKEN") {
-      if (init?.method === "DELETE") return new Response(null, { status: 204 });
+      if (init?.method === "DELETE") return Response.json({ version: 13 });
       assert.equal(init?.method, "POST");
       assert.deepEqual(body, { value: "first\nsecond" });
       return Response.json({ version: 12, value: "ignored" });
+    }
+    if (path === "/apps/" + app + "/secrets/EMPTY_DELETE" && init?.method === "DELETE") {
+      return new Response(null, { status: 204 });
     }
     assert.equal(path, "/apps/" + app + "/machines");
     assert.equal(body.skip_secrets, true);
@@ -109,7 +112,8 @@ test("Fly verifies conflicting app ownership, requests metadata only and never i
   missing = false;
   assert.deepEqual(await client.listSecrets(app), ["TOKEN"]);
   assert.deepEqual(await client.setSecret(app, "TOKEN", "first\nsecond"), { version: 12 });
-  await client.deleteSecret(app, "TOKEN");
+  assert.deepEqual(await client.deleteSecret(app, "TOKEN"), { version: 13 });
+  assert.deepEqual(await client.deleteSecret(app, "EMPTY_DELETE"), {});
   const input = { jobId: "job", noSecret: true, allowlist: ["TOKEN"], minSecretsVersion: 12, ciUrl: "https://ci.test", image: config.image, audience: config.audience };
   await assert.rejects(client.launchMachine(app, input), /machine ID/);
   id = "machine";

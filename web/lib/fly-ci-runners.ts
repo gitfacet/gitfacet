@@ -69,9 +69,12 @@ export function createFlyCiClient(config: Pick<FlyCiConfig, "token" | "apiUrl" |
       if (!Number.isSafeInteger(version) || version < 0) throw new Error("Invalid Fly secret version");
       return { version: version as number };
     },
-    async deleteSecret(app: string, name: string) {
+    async deleteSecret(app: string, name: string): Promise<{ version?: number }> {
       if (!validSecretName(name)) throw new Error("Invalid Fly secret name");
-      await request("DELETE", appPath(app) + "/secrets/" + name);
+      const response = await request("DELETE", appPath(app) + "/secrets/" + name);
+      if (response.status === 204) return {};
+      const parsed = await response.json().catch(() => null) as { version?: unknown } | null;
+      return Number.isSafeInteger(parsed?.version) && (parsed!.version as number) >= 0 ? { version: parsed!.version as number } : {};
     },
     async launchMachine(app: string, input: LaunchInput) {
       const names = input.noSecret ? [] : input.allowlist;

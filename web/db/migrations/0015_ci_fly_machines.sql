@@ -18,3 +18,6 @@ CREATE TABLE ci_run_logs (
   expires_at timestamptz NOT NULL DEFAULT now() + interval '7 days'
 );
 CREATE INDEX ci_run_logs_expiry_idx ON ci_run_logs (expires_at);
+
+ALTER TABLE ci_runner_repos
+  ADD COLUMN IF NOT EXISTS secrets_version bigint CHECK (secrets_version IS NULL OR secrets_version >= 0);
