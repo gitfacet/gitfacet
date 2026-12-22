@@ -34,6 +34,9 @@ declare -A PACKAGE=(
 # Heavy harnesses are serialized on ubuntu-latest (4 vCPU, 16 GiB RAM). The order is descending
 # measured memory from the last run, with conservative defaults for a cold runner.
 declare -A HEAVY=(
+  [kani_apply_inherit_false_severs_previous_role]=1
+  [kani_service_never_admin_in_scope_or_path]=1
+  [kani_touches_hidden_protects_hidden_paths]=1
   [kani_freshness_never_serves_when_fenced_or_mismatched]=1
   [kani_bloom_indices_in_bounds_and_conservative_on_malformed]=1
   [kani_replay_check_path_validation_rejects_escape]=1
