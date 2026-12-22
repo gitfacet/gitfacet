@@ -37,9 +37,11 @@ jobs:
     permissions:
       contents: read
     env:
-      # The self-hosted machine is persistent and short on disk: everything Kani writes stays in the
-      # workspace and is deleted at the end.
+      # The self-hosted machine is persistent, short on disk and shared by several runners: Kani and
+      # its Rust toolchains stay in this job's workspace, so deleting them at the end cannot break a
+      # job that runs next to this one.
       KANI_HOME: ${{ github.workspace }}/.kani-home
+      RUSTUP_HOME: ${{ github.workspace }}/.rustup-home
       CARGO_TARGET_DIR: ${{ github.workspace }}/formal/rust/target-kani
       RUSTC_WRAPPER: ""
     steps:
@@ -72,7 +74,8 @@ jobs:
         id: kani-cache
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
-          key: kani-${{ env.KANI_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+          # Raise the layout number (v2) when the content of .kani-home changes shape.
+          key: kani-v2-${{ env.KANI_VERSION }}-${{ runner.os }}-${{ runner.arch }}
           path: .kani-home
 
       - name: Install Kani from the verified release bundle
@@ -90,14 +93,14 @@ jobs:
           cargo install --locked --root "$KANI_HOME/cli" kani-verifier --version "$KANI_VERSION"
           "$KANI_HOME/cli/bin/cargo-kani" kani setup --use-local-bundle "$RUNNER_TEMP/kani-bundle.tar.gz"
 
-      # The cached toolchain symlink points outside KANI_HOME into rustup.
+      # The cached toolchain symlink points outside KANI_HOME, into RUSTUP_HOME.
       - name: Restore the Rust nightly required by Kani
         if: steps.kani-cache.outputs.cache-hit == 'true'
         run: |
           set -euo pipefail
           tc=$(<"$KANI_HOME/kani-$KANI_VERSION/rust-toolchain-version")
           rustup toolchain install "$tc" --profile minimal
-          ln -sfn "${RUSTUP_HOME:-$HOME/.rustup}/toolchains/$tc" "$KANI_HOME/kani-$KANI_VERSION/toolchain"
+          ln -sfn "$RUSTUP_HOME/toolchains/$tc" "$KANI_HOME/kani-$KANI_VERSION/toolchain"
 
       - name: Save Kani on main
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.kani-cache.outputs.cache-hit != 'true'
@@ -132,8 +135,4 @@ jobs:
 
       - name: Remove Kani from the persistent runner
         if: ${{ always() && runner.environment == 'self-hosted' }}
-        run: |
-          set -euo pipefail
-          version_file="$KANI_HOME/kani-$KANI_VERSION/rust-toolchain-version"
-          if [ -f "$version_file" ]; then rustup toolchain uninstall "$(<"$version_file")"; fi
-          rm -rf "$KANI_HOME" "$CARGO_TARGET_DIR"
+        run: rm -rf "$KANI_HOME" "$RUSTUP_HOME" "$CARGO_TARGET_DIR"

@@ -23,8 +23,9 @@ jobs:
   backup-staging:
     # Repository-level variable (evaluated before `environment` attachment, matching PROD_INFRA_ENABLED).
     if: (github.event_name == 'schedule' && vars.PG_BACKUP_ENABLED == 'true') || (github.event_name == 'workflow_dispatch' && inputs.environment == 'staging')
-    # No GitHub-hosted fallback: hosted minutes are billed.
-    runs-on: ${{ vars.GITFACET_CI_RUNNER }}
+    # Same runner as the cd-saas deployments, without its GitHub-hosted fallback: hosted minutes are
+    # billed. See "Security boundaries" in docs/ci.md.
+    runs-on: ${{ vars.GITFACET_CD_RUNNER || vars.GITFACET_CI_RUNNER }}
     timeout-minutes: 30
     environment: staging
     permissions:
@@ -70,8 +71,9 @@ jobs:
   backup-production:
     # Repository-level variable (evaluated before `environment` attachment, matching PROD_INFRA_ENABLED).
     if: (github.event_name == 'schedule' && vars.PG_BACKUP_ENABLED == 'true') || (github.event_name == 'workflow_dispatch' && inputs.environment == 'production')
-    # No GitHub-hosted fallback: hosted minutes are billed.
-    runs-on: ${{ vars.GITFACET_CI_RUNNER }}
+    # Same runner as the cd-saas deployments, without its GitHub-hosted fallback: hosted minutes are
+    # billed. See "Security boundaries" in docs/ci.md.
+    runs-on: ${{ vars.GITFACET_CD_RUNNER || vars.GITFACET_CI_RUNNER }}
     timeout-minutes: 30
     environment: production
     permissions:

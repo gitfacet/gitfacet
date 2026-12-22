@@ -79,7 +79,8 @@ On ARM64, Kani needs glibc 2.39 or later (Ubuntu 24.04). Two proofs peak close t
 On a self-hosted runner the job therefore takes a machine-wide lock in `/ci-cache`, waits up to
 50 minutes for a quiet machine
 ([`wait-for-quiet-machine.sh`](../formal/scripts/wait-for-quiet-machine.sh)), limits each proof to
-8 GB, and deletes Kani, its Rust nightly and its build directory at the end.
+8 GB, and keeps Kani, its Rust toolchains and its build directory in its own workspace, which it
+empties at the end.
 
 ## Task selection and cache behavior
 
@@ -112,6 +113,15 @@ The `ai-review` job checks out with `persist-credentials: false`, reads reviewer
 base commit, and scopes `OPENROUTER_API_KEY` to the reviewer start step on `GITFACET_REVIEW_RUNNER || 'ubuntu-latest'`.
 It never invokes scripts from the pull-request tree. The `ci` job has `contents: read`, uses one
 checkout, and runs with no permissive error handling.
+
+Pull-request code and production credentials share the `mba-m1-arm64` machine. This is an accepted
+risk: the repository is private, forks are disabled, so only people with write access can run code
+there, and no job may use billed GitHub-hosted minutes. The `cd-saas` production deployments already
+work this way. The PostgreSQL backups follow the same trust model, with the database URL, the
+encryption key and the storage keys. Both use `GITFACET_CD_RUNNER` before `GITFACET_CI_RUNNER`, so
+naming a separate machine in `GITFACET_CD_RUNNER` moves deployments and backups away from
+pull-request code without a workflow change. Do that before giving write access to anyone who must
+not reach production data.
 
 All third-party actions are pinned to full commit SHAs. Scanner archives select the checksum for
 `x86_64` or `aarch64|arm64`, download into `$RUNNER_TEMP`, and reject unsupported architectures.

@@ -285,7 +285,7 @@ kani_job = kani_wf["jobs"]["formal-kani"]
 assert kani_job["runs-on"] == "${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER }}"
 assert kani_job["timeout-minutes"] == 90
 for job_id, job in workflows["backup-postgres.yml"]["jobs"].items():
-    assert job["runs-on"] == "${{ vars.GITFACET_CI_RUNNER }}", f"backup-postgres.yml:{job_id}: runner"
+    assert job["runs-on"] == "${{ vars.GITFACET_CD_RUNNER || vars.GITFACET_CI_RUNNER }}", f"backup-postgres.yml:{job_id}: runner"
     # A dump killed halfway must not survive in /tmp on the persistent machine.
     for step in job["steps"]:
         if "run" in step:
@@ -295,8 +295,12 @@ verify_steps = [s for s in kani_job["steps"] if "formal/scripts/verify-kani.sh" 
 assert len(verify_steps) == 1 and not verify_steps[0].get("if"), "formal-kani.yml: the proofs always run"
 assert verify_steps[0]["run"].splitlines()[-1] == "bash formal/scripts/verify-kani.sh"
 kani_text = json.dumps(kani_job)
-for needle in ("KANI_SHA256_ARM64", "sha256sum --strict", "flock 9", "wait-for-quiet-machine.sh"):
+for needle in ("KANI_SHA256_ARM64", "sha256sum --strict", "flock 9", "wait-for-quiet-machine.sh", "kani-v2-"):
     assert needle in kani_text, f"formal-kani.yml missing {needle}"
+# Another runner of the same machine may be using the shared Rust toolchains.
+for name in ("KANI_HOME", "RUSTUP_HOME", "CARGO_TARGET_DIR"):
+    assert kani_job["env"][name].startswith("${{ github.workspace }}/"), f"formal-kani.yml: {name} must stay in the workspace"
+assert "toolchain uninstall" not in kani_text, "formal-kani.yml: never uninstall a toolchain by name"
 for step in kani_job["steps"]:
     if step.get("uses", "").startswith("actions/cache/save@"):
         assert "github.event_name == 'push' && github.ref == 'refs/heads/main'" in step.get("if", "")
