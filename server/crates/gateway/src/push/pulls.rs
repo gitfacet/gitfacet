@@ -529,16 +529,18 @@ impl<
             upstream_paths: &paths,
             max_file_bytes: self.gw.cfg.max_file_bytes,
         };
+        let links = work.upstream_links(&e.target).await?;
         let check = |commits: &[PushCommit]| -> Result<()> {
             let refusals = if s.tenant.default_branch() == item.target {
-                check_push(&ctx, commits)
+                check_push_with_links(&ctx, commits, Some(&links))
             } else {
-                check_branch_push(
+                check_branch_push_with_links(
                     &ctx,
                     commits,
                     &format!("refs/heads/{}", item.target),
                     &main_paths,
                     &visible,
+                    Some(&links),
                 )
             };
             ensure!(refusals.is_empty(), "push denied");

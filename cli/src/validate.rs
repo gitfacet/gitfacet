@@ -172,8 +172,12 @@ fn collect_files(root: &Path) -> Result<Vec<TreeFile>> {
         let symlink = meta.file_type().is_symlink();
         let submodule = submodules.contains(&rel);
         let size = if meta.is_file() { meta.len() } else { 0 };
-        let text = if !symlink
-            && !submodule
+        let text = if symlink {
+            std::fs::read_link(&full)
+                .ok()
+                .and_then(|target| target.into_os_string().into_string().ok())
+                .filter(|target| target.len() <= acl::symlink::MAX_TARGET_BYTES)
+        } else if !submodule
             && meta.is_file()
             && needs_text(&rel)
             && size <= acl::MAX_RIGHTS_FILE_BYTES

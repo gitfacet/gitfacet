@@ -3,7 +3,7 @@
 use crate::{
     bloom, commit,
     layout::{FacetRepository, MainRepository},
-    mapping, periods_codec, refs, tree, EngineConfig, EngineError,
+    links, mapping, periods_codec, refs, tree, EngineConfig, EngineError,
 };
 use gitacl_core::{Checkpoint, Oid, ProjectOutcome, ProjectRequest, ProjectionMode, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -635,6 +635,7 @@ pub fn project_facet(
     let mut f2m_updates = Vec::new();
     let mut m2f_updates = Vec::new();
     let mut cache = tree::TreeFilterCache::default();
+    let mut links = links::LinkMask::default();
     let mut facet_trees: HashMap<Oid, Oid> = HashMap::new();
     let compiled_rules: Vec<_> = request
         .periods
@@ -691,6 +692,10 @@ pub fn project_facet(
             meta.tree,
             "",
         )?;
+        let filtered = match filtered {
+            Some(tree) if cache.links_seen => links.mask(&facet_repo, meta.tree, tree)?,
+            filtered => filtered,
+        };
         let mut facet_parents = Vec::new();
         let mut seen = HashSet::new();
         for &parent in &meta.parents {

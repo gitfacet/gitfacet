@@ -83,7 +83,7 @@ To be preserved; the security tests must prove it and prevent any regression.
 4. **Bounded decompression** ([pktline.rs:249-258](../../server/crates/gateway/src/pktline.rs)); other encodings refused.
 5. **Upstream token** passed to `git` through the environment, never as a command argument ([push.rs:556-563](../../server/crates/gateway/src/push.rs)).
 6. **Responses not cached**: `Cache-Control: no-store, private` and `Vary: Authorization` everywhere ([proxy.rs:151-156](../../server/crates/gateway/src/proxy.rs)).
-7. **Push**: symbolic links, submodules and `.gitmodules` in newly pushed content are refused ([push_policy.rs:470-477](../../server/crates/acl/src/push_policy.rs)); a single branch; push options refused; temporary repository in `0700`, without hooks nor global configuration. Pre-existing upstream objects are outside this gateway check.
+7. **Push**: symbolic links (unless the root opts in to intra-facet links, ADR-029), submodules and `.gitmodules` in newly pushed content are refused ([push_policy.rs:470-477](../../server/crates/acl/src/push_policy.rs)); a single branch; push options refused; temporary repository in `0700`, without hooks nor global configuration. Pre-existing upstream objects are outside this gateway check.
 8. **Internal web secret** compared in constant time, refusal if absent ([route.ts:13-19](../../web/app/api/internal/repo-token/route.ts)).
 9. **CLI**: PKCE S256, random `state` and `nonce`, listening on `127.0.0.1` only, HTTPS required outside the loopback.
 10. **CI**: `ci.yml` runs on `pull_request` with a read-only token; Docker images pinned by digest.

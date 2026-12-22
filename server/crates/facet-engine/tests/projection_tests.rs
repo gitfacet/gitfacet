@@ -225,6 +225,11 @@ fn project_preserves_gitlink_symlink_and_executable_modes() {
     )
     .unwrap();
     std::os::unix::fs::symlink("run", fixture.work.join("link")).unwrap();
+    std::fs::write(
+        fixture.work.join(".permissions"),
+        "version: 2\nsymlinks: intra-facet\n",
+    )
+    .unwrap();
     run(
         &fixture.work,
         &[
@@ -236,7 +241,7 @@ fn project_preserves_gitlink_symlink_and_executable_modes() {
             "submodule",
         ],
     );
-    run(&fixture.work, &["add", "run", "link"]);
+    run(&fixture.work, &["add", "run", "link", ".permissions"]);
     let head = fixture.commit_indexed("special modes");
     let periods = periods(&[""], &[]);
     let outcome = project_request(&fixture, head, periods, ProjectionMode::Rebuild, None);

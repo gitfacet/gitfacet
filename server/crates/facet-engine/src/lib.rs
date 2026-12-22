@@ -6,6 +6,7 @@ mod error;
 pub mod fanout;
 pub mod freshness;
 pub mod layout;
+mod links;
 pub mod maintenance;
 #[cfg(all(test, unix))]
 mod maintenance_tests;

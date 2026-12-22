@@ -14,7 +14,7 @@ const ROLES = new Set<string>(["read", "write", "admin"]);
 const IDENTITY = /^[a-z0-9][a-z0-9._-]*$/;
 /** Keys of the historical v2 format that are read without effect and refused at push. */
 export const NO_EFFECT_KEYS = ["push_mode", "history_on_grant", "owners"] as const;
-const ALLOWED_KEYS = new Set(["version", "inherit", "grants"]);
+const ALLOWED_KEYS = new Set(["version", "inherit", "grants", "symlinks"]);
 
 export class EditError extends Error {
   code: "invalid" | "unsupported" | "no_changes";

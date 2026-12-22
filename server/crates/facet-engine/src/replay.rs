@@ -3,6 +3,7 @@
 use crate::{
     commit,
     layout::{FacetRepository, MainRepository},
+    links::LinkMask,
     refs, tree, EngineConfig, EngineError,
 };
 use gitacl_core::{Oid, ReplayOutcome, ReplayRequest};
@@ -104,10 +105,16 @@ fn splice_inner(
             new_oid,
             path,
         )?;
-        return Ok(filtered.map(|oid| gix::objs::tree::Entry {
+        let Some(filtered) = filtered else {
+            // Nothing the client may write: a hidden file stays where it is.
+            return Ok(old
+                .filter(|_| !rule.matches_path(path))
+                .map(|(entry, _)| entry.clone()));
+        };
+        return Ok(Some(gix::objs::tree::Entry {
             mode: new_tree.expect("checked above").0.mode,
             filename: new_tree.expect("checked above").0.filename.clone(),
-            oid: id(oid),
+            oid: id(filtered),
         }));
     }
     let old_entry = old_tree.expect("tree").0;
@@ -290,15 +297,25 @@ pub fn replay_into_staging_with_alternates(
         .rules
         .last()
         .ok_or(EngineError::InvalidRules)?;
+    let mut links = LinkMask::default();
+    let visible =
+        |repo: &gix::Repository, tree| tree::filter_tree(repo, repo, projection_rule, tree, "");
     for input in &request.commits {
         repo.find_header(id(input.tree))
             .map_err(|_| EngineError::CorruptMetadata)?;
-        let next_tree = splice(&repo, base, input.tree, &active, "")?;
+        // Links the client was not shown are hidden content of the target head, like any other.
+        let mut writable = active.clone();
+        writable
+            .exclude_paths
+            .extend(links.masked(&repo, base, &visible(&repo, base)?)?);
+        let next_tree = splice(&repo, base, input.tree, &writable, "")?;
         let rewritten =
             commit::rewrite_commit(&repo, &repo, input.upstream_commit, next_tree, &[parent])?;
-        if let Some(filtered_tree) =
-            tree::filter_tree(&repo, &repo, projection_rule, next_tree, "")?
-        {
+        let filtered_tree = match visible(&repo, next_tree)? {
+            Some(tree) => links.mask(&repo, next_tree, tree)?,
+            None => None,
+        };
+        if let Some(filtered_tree) = filtered_tree {
             let facet_parents = projected_facet_tip.into_iter().collect::<Vec<_>>();
             projected_facet_tip = Some(commit::rewrite_commit(
                 &repo,
