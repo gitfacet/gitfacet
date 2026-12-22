@@ -24,72 +24,50 @@ declare -A PACKAGE=(
   [kani_period_start_revocation_and_invalid_head_fail_closed]=acl
   [kani_cell_of_returns_deepest_present_ancestor_or_none]=acl
   [kani_side_branch_rejects_policy_paths]=acl
-  [kani_touches_hidden_protects_hidden_paths]=acl
-  [kani_touches_hidden_sec_child]=acl
-  [kani_touches_hidden_unrelated_prefix]=acl
-  [kani_touches_hidden_nested_exact]=acl
-  [kani_touches_hidden_nested_child]=acl
-  [kani_touches_hidden_nested_parent]=acl
-  [kani_touches_hidden_nested_unrelated]=acl
-  [kani_touches_hidden_empty_set]=acl
-  [kani_touches_hidden_interleaved]=acl
-  [kani_descendant_bounds_match_slash_prefix]=acl
+  [kani_touches_hidden_symbolic_set]=acl
   [kani_cap_never_allows_service_admin]=acl
   [kani_apply_inherit_false_severs_previous_role]=acl
-  [kani_service_never_admin_in_scope_or_path]=acl
+  [kani_service_never_admin_scope]=acl
+  [kani_service_never_admin_dir]=acl
+  [kani_service_never_admin_file]=acl
   [kani_replay_check_path_validation_rejects_escape]=gitacl-core
   [kani_cache_key_injective_across_tenants_and_repos]=gitacl-core
   [kani_bloom_indices_in_bounds_and_conservative_on_malformed]=gitfacet-engine
   [kani_freshness_never_serves_when_fenced_or_mismatched]=gitfacet-engine
   [kani_fanout_and_lower_oid_algebraic]=gitfacet-engine
-  [kani_fanout_hex_split_at]=gitfacet-engine
+  [kani_fanout_split_preserves_every_digit]=gitfacet-engine
 )
-# Heavy harnesses are serialized on ubuntu-latest (4 vCPU, 16 GiB RAM). Each process is capped at
-# 12 GiB so a pathological proof fails explicitly instead of exhausting the shared runner.
+
 declare -A COVERS=(
   [kani_compile_check_rejects_unsafe_chars_and_dot_segments]=2
   [kani_fresh_child_visibility_is_sound_for_exact_exclusions]=3
   [kani_period_start_revocation_and_invalid_head_fail_closed]=2
   [kani_cell_of_returns_deepest_present_ancestor_or_none]=2
   [kani_side_branch_rejects_policy_paths]=2
-  [kani_touches_hidden_protects_hidden_paths]=0
-  [kani_touches_hidden_sec_child]=0
-  [kani_touches_hidden_unrelated_prefix]=0
-  [kani_touches_hidden_nested_exact]=0
-  [kani_touches_hidden_nested_child]=0
-  [kani_touches_hidden_nested_parent]=0
-  [kani_touches_hidden_nested_unrelated]=0
-  [kani_touches_hidden_empty_set]=0
-  [kani_touches_hidden_interleaved]=0
-  [kani_descendant_bounds_match_slash_prefix]=2
+  [kani_touches_hidden_symbolic_set]=3
   [kani_cap_never_allows_service_admin]=1
   [kani_apply_inherit_false_severs_previous_role]=1
-  [kani_service_never_admin_in_scope_or_path]=1
+  [kani_service_never_admin_scope]=1
+  [kani_service_never_admin_dir]=1
+  [kani_service_never_admin_file]=1
   [kani_replay_check_path_validation_rejects_escape]=2
   [kani_cache_key_injective_across_tenants_and_repos]=2
   [kani_bloom_indices_in_bounds_and_conservative_on_malformed]=2
   [kani_freshness_never_serves_when_fenced_or_mismatched]=1
   [kani_fanout_and_lower_oid_algebraic]=2
-  [kani_fanout_hex_split_at]=0
+  [kani_fanout_split_preserves_every_digit]=0
 )
 
+# Measured heavy proofs are run one at a time. Remaining proofs are grouped by package and
+# launched concurrently, which avoids duplicate package metadata writes while using all four CPUs.
 declare -A HEAVY=(
   [kani_apply_inherit_false_severs_previous_role]=1
-  [kani_service_never_admin_in_scope_or_path]=1
-  [kani_touches_hidden_protects_hidden_paths]=1
-  [kani_touches_hidden_sec_child]=1
-  [kani_touches_hidden_unrelated_prefix]=1
-  [kani_touches_hidden_nested_exact]=1
-  [kani_touches_hidden_nested_child]=1
-  [kani_touches_hidden_nested_parent]=1
-  [kani_touches_hidden_nested_unrelated]=1
-  [kani_touches_hidden_empty_set]=1
-  [kani_touches_hidden_interleaved]=1
-  [kani_descendant_bounds_match_slash_prefix]=1
+  [kani_service_never_admin_scope]=1
+  [kani_service_never_admin_dir]=1
+  [kani_service_never_admin_file]=1
+  [kani_touches_hidden_symbolic_set]=1
   [kani_bloom_indices_in_bounds_and_conservative_on_malformed]=1
   [kani_freshness_never_serves_when_fenced_or_mismatched]=1
-  [kani_fresh_child_visibility_is_sound_for_exact_exclusions]=1
-  [kani_replay_check_path_validation_rejects_escape]=1
   [kani_fanout_and_lower_oid_algebraic]=1
 )
 

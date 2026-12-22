@@ -22,11 +22,18 @@ pub fn base_name(path: &str) -> &str {
     path
 }
 
+fn can_administer(kind: Option<IdentityKind>) -> bool {
+    kind == Some(IdentityKind::User)
+}
+
 /// Folders from root down to `dir` inclusive: `""`, `a`, `a/b`, …
 pub(crate) fn dir_chain(dir: &str) -> impl Iterator<Item = &str> {
     std::iter::once("").chain(
-        dir.match_indices('/')
-            .map(|(i, _)| &dir[..i])
+        dir.as_bytes()
+            .iter()
+            .enumerate()
+            .filter(|(_, byte)| **byte == b'/')
+            .map(move |(i, _)| &dir[..i])
             .chain((!dir.is_empty()).then_some(dir)),
     )
 }
@@ -63,9 +70,7 @@ impl Acl {
             }
         }
         out.retain(|u| {
-            self.users
-                .get(u)
-                .is_some_and(|e| e.kind == IdentityKind::User)
+            can_administer(self.users.get(u).map(|entry| entry.kind))
         });
         out
     }
@@ -118,37 +123,61 @@ impl Acl {
     }
 
     fn apply(&self, scope: &Scope, user: &str, acc: Option<Role>) -> Option<Role> {
-        let base = if scope.inherit { acc } else { None };
+        combine(scope.inherit, acc, self.granted(scope, user))
+    }
+
+    fn granted<'a>(&'a self, scope: &'a Scope, user: &'a str) -> impl Iterator<Item = Role> + 'a {
         scope
             .grants
             .iter()
-            .filter(|(p, _)| self.matches(p, user))
+            .filter(move |(p, _)| self.matches(p, user))
             .map(|(_, r)| *r)
-            .fold(base, |a, r| a.max(Some(r)))
+    }
+
+    fn kind(&self, user: &str) -> IdentityKind {
+        self.users
+            .get(user)
+            .map_or(IdentityKind::User, |entry| entry.kind)
     }
 
     /// Role on a folder (`""` = root). `None` = invisible.
     pub fn dir_role(&self, user: &str, dir: &str) -> Option<Role> {
-        let role = dir_chain(dir).fold(None, |acc, d| match self.perms.get(d) {
-            Some(p) => self.apply(&p.folder, user, acc),
-            None => acc,
-        });
-        self.cap(user, role)
+        let levels = dir_chain(dir)
+            .filter_map(|d| self.perms.get(d))
+            .map(|p| (p.folder.inherit, self.granted(&p.folder, user)));
+        role_along(self.kind(user), None, levels)
     }
 
     /// Role on a file, including `files:` overrides. `None` = invisible.
     pub fn file_role(&self, user: &str, path: &str) -> Option<Role> {
         let dir = parent_dir(path);
-        let role = self.dir_role(user, dir);
-        match self
+        let entry = self
             .perms
             .get(dir)
             .and_then(|p| p.files.get(base_name(path)))
-        {
-            Some(entry) => self.cap(user, self.apply(entry, user, role)),
-            None => role,
-        }
+            .map(|entry| (entry.inherit, self.granted(entry, user)));
+        role_along(self.kind(user), self.dir_role(user, dir), entry.into_iter())
     }
+}
+
+/// One level: grants add to what is inherited, or replace it when `inherit` is false.
+fn combine(inherit: bool, acc: Option<Role>, grants: impl Iterator<Item = Role>) -> Option<Role> {
+    let base = if inherit { acc } else { None };
+    grants.fold(base, |a, r| a.max(Some(r)))
+}
+
+/// Role after every level from the root down, capped for the kind of identity.
+fn role_along<G: Iterator<Item = Role>>(
+    kind: IdentityKind,
+    start: Option<Role>,
+    levels: impl Iterator<Item = (bool, G)>,
+) -> Option<Role> {
+    Acl::cap_role(
+        kind,
+        levels.fold(start, |acc, (inherit, grants)| {
+            combine(inherit, acc, grants)
+        }),
+    )
 }
 
 #[cfg(test)]
@@ -228,11 +257,7 @@ mod kani_proofs {
         assert_eq!(acl.apply(&scope, "u", acc_a), acl.apply(&scope, "u", acc_b));
     }
 
-    #[kani::proof]
-    #[kani::unwind(4)]
-    #[kani::solver(kissat)]
-    fn kani_service_never_admin_in_scope_or_path() {
-        let root_role = role(kani::any());
+    fn service_acl(root_role: Role) -> Acl {
         let group_role = role(kani::any());
         let child_role = role(kani::any());
         let mut acl = Acl::default();
@@ -306,9 +331,33 @@ mod kani_proofs {
                 files,
             },
         );
+        acl
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_service_never_admin_scope() {
+        let root_role = role(kani::any());
+        let acl = service_acl(root_role);
         kani::cover!(root_role == Role::Admin);
         assert!(!acl.scope_admins(&acl.perms[""].folder).contains("agent-ci"));
-        assert_ne!(acl.dir_role("agent-ci", "sub"), Some(Role::Admin));
-        assert_ne!(acl.file_role("agent-ci", "sub/f"), Some(Role::Admin));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_service_never_admin_dir() {
+        let root_role = role(kani::any());
+        let acl = service_acl(root_role);
+        kani::cover!(root_role == Role::Admin);
+        assert!(acl.dir_role("agent-ci", "sub") != Some(Role::Admin));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_service_never_admin_file() {
+        let root_role = role(kani::any());
+        let acl = service_acl(root_role);
+        kani::cover!(root_role == Role::Admin);
+        assert!(acl.file_role("agent-ci", "sub/f") != Some(Role::Admin));
     }
 }

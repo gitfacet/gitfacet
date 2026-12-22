@@ -19,9 +19,13 @@ fn core_oid(oid: gix::ObjectId) -> Result<Oid, EngineError> {
 fn repo(path: &Path) -> Result<gix::Repository, EngineError> {
     gix::open(path).map_err(|_| EngineError::Internal)
 }
+fn split_key(hex: &[u8; 40]) -> (&[u8], &[u8]) {
+    hex.split_at(2)
+}
 fn key_parts(key: Oid) -> ([u8; 2], String) {
-    let h = key.to_hex();
-    ([h.as_bytes()[0], h.as_bytes()[1]], h[2..].to_string())
+    let hex = key.hex_digits();
+    let (fan, leaf) = split_key(&hex);
+    ([fan[0], fan[1]], String::from_utf8(leaf.to_vec()).expect("hex digits are ASCII"))
 }
 fn valid_fanout(name: &[u8]) -> bool {
     name.len() == 2 && name.iter().all(|b| b.is_ascii_hexdigit())
@@ -417,15 +421,39 @@ mod kani_proofs {
         assert!(ab <= a && ab <= b);
     }
 
+    fn check_parts(key: Oid) {
+        let (fan, leaf) = key_parts(key);
+        assert_eq!(leaf.len(), 38);
+        let i = kani::any::<usize>() % 20;
+        let digit = |n: u8| if n < 10 { b'0' + n } else { b'a' + n - 10 };
+        let at = |n: usize| {
+            if n < 2 {
+                fan[n]
+            } else {
+                leaf.as_bytes()[n - 2]
+            }
+        };
+        assert_eq!(at(2 * i), digit(key.0[i] >> 4));
+        assert_eq!(at(2 * i + 1), digit(key.0[i] & 15));
+    }
+
     #[kani::proof]
-    #[kani::unwind(48)]
-    #[kani::solver(kissat)]
-    fn kani_fanout_hex_split_at() {
-        let bytes = kani::any::<[u8; 4]>();
-        let mut raw = [0u8; 20];
-        raw[..4].copy_from_slice(&bytes);
-        let hex = Oid(raw).to_hex();
-        let (prefix, suffix) = hex.split_at(2);
-        assert_eq!(format!("{prefix}{suffix}"), hex);
+    #[kani::unwind(41)]
+    fn kani_fanout_split_preserves_every_digit() {
+        let key = Oid(kani::any());
+        check_parts(key);
+        let hex = key.hex_digits();
+        let (fan, leaf) = split_key(&hex);
+        assert_eq!((fan.len(), leaf.len()), (2, 38));
+        let i = kani::any::<usize>() % 40;
+        let digit = |n: u8| if n < 10 { b'0' + n } else { b'a' + n - 10 };
+        let nibble = if i % 2 == 0 {
+            key.0[i / 2] >> 4
+        } else {
+            key.0[i / 2] & 15
+        };
+        let actual = if i < 2 { fan[i] } else { leaf[i - 2] };
+        assert_eq!(actual, digit(nibble));
+        assert!(valid_fanout(fan) && valid_leaf(leaf));
     }
 }
