@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { gatewayCommit } from "./gateway-commit.ts";
+import { commitRepoViaGateway } from "./gateway-facet.ts";
+import { gatewayRepoPath } from "./workspace-paths.ts";
+import { existsSync } from "node:fs";
 import type { RepoRecord } from "./store.ts";
 
 const managed: RepoRecord = {
@@ -34,31 +36,22 @@ const byo: RepoRecord = {
   enabled: true,
 };
 
-async function cloneUrl(repo: RepoRecord): Promise<string> {
-  const calls: string[][] = [];
-  await gatewayCommit(
-    {
-      gateway: "https://git.gitfacet.com",
-      workspaceSlug: "acme",
-      repo,
-      branch: "main",
-      parent: "a".repeat(40),
-      token: "token",
-      changes: [],
-      message: "test",
-      upstreamHead: async () => "a".repeat(40),
-    },
-    {
-      runGit: async (args) => {
-        calls.push(args);
-        return { stdout: "", stderr: "" };
-      },
-    },
-  );
-  return calls[0][5];
-}
-
-test("gateway commits clone and push through the public managed or BYO URL", async () => {
-  assert.equal(await cloneUrl(managed), "https://git.gitfacet.com/acme/workspace.git");
-  assert.equal(await cloneUrl(byo), "https://git.gitfacet.com/acme/gh/owner/repo.git");
+test("managed and BYO writes use only the signed gateway repository path", async () => {
+  process.env.GITACL_GATEWAY_INTERNAL_URL = "https://gateway.test";
+  process.env.INTERNAL_API_SECRET = "x".repeat(32);
+  for (const [repo, expected] of [[managed, "acme/workspace"], [byo, "acme/gh/owner/repo"]] as const) {
+    const caller = { iss: "https://id.test", sub: "user_1", emails: ["me@test"] };
+    await commitRepoViaGateway({
+      repoPath: gatewayRepoPath("acme", repo), branch: repo.defaultBranch, caller,
+      expectedUpstreamHead: "a".repeat(40), files: [{ path: "README.md", text: "hello" }], message: "test",
+    }, async (url, init) => {
+      assert.equal(String(url), "https://gateway.test/internal/repo/commit");
+      const body = JSON.parse(String(init?.body));
+      assert.equal(body.repo_path, expected);
+      assert.deepEqual(body.caller, caller);
+      assert.doesNotMatch(String(init?.body), /gitfacet-repos|token/);
+      return Response.json({ sha: "b".repeat(40) });
+    });
+  }
+  assert.equal(existsSync(new URL("./gateway-commit.ts", import.meta.url)), false);
 });

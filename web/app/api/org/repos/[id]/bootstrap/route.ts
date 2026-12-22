@@ -80,8 +80,8 @@ function routeDeps(): BootstrapRouteDeps<RepoRecord> {
         groupFiles: Object.entries(inspected.org_files).filter(([path]) => path.startsWith(".org/groups/")).map(([path, text]) => ({ path, text })),
       };
     },
-    commitBootstrapAtHead: async (src: BootstrapRepoSource, parent: string, files: BootstrapChange[], message: string, author?: { name: string; email: string }) => bootstrapRepoCommit({ ...src, expectedUpstreamHead: parent, files, message, author }),
-    initializeViaGateway: async (src: BootstrapRepoSource, files: BootstrapFile[], message: string, author?: { name: string; email: string }) => bootstrapRepoCommit({ ...src, expectedUpstreamHead: null, files, message, author }),
+    commitBootstrapAtHead: async (src: BootstrapRepoSource, parent: string, files: BootstrapChange[], message: string, author: { name: string; email: string } | undefined, operation: "join" | "commit") => bootstrapRepoCommit({ ...src, operation, expectedUpstreamHead: parent, files, message, author }),
+    initializeViaGateway: async (src: BootstrapRepoSource, files: BootstrapFile[], message: string, author?: { name: string; email: string }) => bootstrapRepoCommit({ ...src, operation: "commit", expectedUpstreamHead: null, files, message, author }),
     statusOf: (err: unknown) => typeof (err as { status?: unknown })?.status === "number" ? (err as { status: number }).status : null,
   };
 }

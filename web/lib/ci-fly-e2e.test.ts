@@ -1,3 +1,4 @@
+import { fixtureGrant } from "./testing/ci-grant.ts";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
@@ -150,7 +151,7 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
     if (req.url === "/api/internal/ci/claim") {
       const result = await claimCiJob({
         loadRun: id => load("job_id", id),
-        loadMain: async () => ({ model, workflowText, workflowPath: ".gitfacet/ci.yaml", cloneUrl: gitUrl + "/repo", upstreamRepo: "ci/repo", machineId: "mch_ci" }),
+        loadMain: async run => ({ grant: fixtureGrant(model, parseCiWorkflow(".gitfacet/ci.yaml", workflowText, "").jobs[run.job_name], "", "alice", ["alice"]), model, workflowText, workflowPath: ".gitfacet/ci.yaml", cloneUrl: gitUrl + "/repo", upstreamRepo: "ci/repo", machineId: "mch_ci" }),
         closeRefused: async () => assert.fail("claim unexpectedly refused"),
         consume: (...args) => db.withTransaction(tx => consumeCiRun(tx, ...args)),
         mintJwt: async (_, seconds, claims) => {
@@ -244,6 +245,7 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
     const client = createFlyCiClient(cfg);
     const runner = resolveRunnerTarget(workspace, repo, "prod", { org: null, installation_id: null }, env);
     const result = authorizeDispatch({
+      grant: fixtureGrant(model, parseCiWorkflow(".gitfacet/ci.yaml", workflowText, "").jobs[name], "", "alice", ["alice"]),
       model, job: parseCiWorkflow(".gitfacet/ci.yaml", workflowText, "").jobs[name],
       workflowDir: "", workspaceId: workspace, repoId: repo, ref: "topic", upstreamHead: head,
       triggerEvent: "pull_request", triggerIdentity: "alice", runner, pr_number: 1,

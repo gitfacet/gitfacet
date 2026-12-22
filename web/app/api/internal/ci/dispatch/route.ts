@@ -1,3 +1,4 @@
+import { verifiedCiCaller } from "@/lib/server/ci-caller";
 import { insertCiRun, bindFlyMachine } from "@/lib/server/ci-lifecycle";
 import { syncCiCheckRun } from "@/lib/server/ci-check-runs";
 import { z } from "zod";
@@ -29,7 +30,8 @@ export async function POST(req: Request) {
   try { const parsed = envelopeSchema.safeParse(JSON.parse(new TextDecoder().decode(raw))); if (!parsed.success || parsed.data.iss !== issuerUrl()) return Response.json({ error: "not_found" }, { status: 404 }); envelope = parsed.data; } catch { return Response.json({ error: "invalid_request" }, { status: 400 }); }
   const { rows: [row] } = await query<any>(`SELECT w.id AS workspace_id,w.org_id,w.slug,w.ci_monthly_minutes_limit,r.* FROM workspace_repos r JOIN workspaces w ON w.id=r.workspace_id WHERE w.id=$1 AND (lower(r.github_repo)=lower($2) OR lower(coalesce(r.storage_org,'') || '/' || coalesce(r.storage_repo_name,''))=lower($2))`, [envelope.workspace, envelope.repo]);
   if (!row) return Response.json({ error: "not_found" }, { status: 404 });
-  const caller = { sub: envelope.sub, iss: envelope.iss, emails: [] };
+  const caller = await verifiedCiCaller(envelope.sub, envelope.iss, query);
+  if (!caller) return Response.json({ error: "not_found" }, { status: 404 });
   const explicitApproval = envelope.request.explicitApproval && envelope.request.explicit_head_sha === envelope.request.head_sha;
   const pusherRows = !explicitApproval && envelope.request.trigger_event !== "push:main" && envelope.request.unmerged_commits.length
     ? (await query<{ commit_sha: string; pusher_identity: string }>("SELECT commit_sha,pusher_identity FROM ci_branch_pushers WHERE repo_id=$1 AND commit_sha=ANY($2::text[])", [row.id, envelope.request.unmerged_commits])).rows : [];

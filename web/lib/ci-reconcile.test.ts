@@ -56,3 +56,37 @@ test("reconciliation clamps work and delete limits to MAX_RECONCILE_WORK", async
   assert.equal(result.remaining, 50);
   assert.equal(deleted.length, MAX_RECONCILE_WORK);
 });
+
+test("folder admin sweeps obsolete secrets only after complete signed runner decisions", async () => {
+  const { sweepKnownRunners } = await import("./server/ci-sweep.ts");
+  process.env.GITACL_GATEWAY_INTERNAL_URL = "https://gateway.test";
+  process.env.INTERNAL_API_SECRET = "x".repeat(32);
+  const old = "ci-" + "a".repeat(24), current = "gfct-ci-" + "b".repeat(24);
+  const request = {
+    repoPath: "ws/repo", branch: "main", caller: { iss: "https://issuer", sub: "user_1", emails: ["me@test"] },
+    workspaceId: "ws", repoId: "repo", names: [old, current],
+  };
+  const deleted: string[] = [];
+  let listed = 0;
+  const sweep = (response: Response) => sweepKnownRunners(request, async (repoName, declared, historical) => {
+    assert.equal(historical, repoName === old);
+    await reconcileRunnerSecrets({
+      async listSecrets() { listed++; return ["KEY"]; },
+      async deleteSecret(target, name) { deleted.push(target.repoName + "/" + name); },
+      async getOrphan(runnerRepo, nameDigest) { return { runnerRepo, nameDigest, firstOrphanedAt: 0 }; },
+      async recordOrphan() { assert.fail(); },
+      async clearOrphan() {},
+    }, { org: "acme", installationId: 7, repoName }, declared, { now: 8 * 86400000 });
+  }, async (_url, init) => {
+    assert.ok(new Headers(init?.headers).get("x-gitfacet-signature"));
+    return response;
+  });
+  const upstream_head = "a".repeat(40);
+  await assert.rejects(() => sweep(Response.json({ upstream_head, declarations: { [old]: null } })));
+  await assert.rejects(() => sweep(new Response(null, { status: 503 })));
+  assert.equal(listed, 0);
+  assert.deepEqual(deleted, []);
+  await sweep(Response.json({ upstream_head, declarations: { [old]: null, [current]: ["KEY"] } }));
+  assert.equal(listed, 2);
+  assert.deepEqual(deleted, [old + "/KEY"]);
+});

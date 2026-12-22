@@ -156,10 +156,8 @@ export type CredentialRecord = { machineId: string; repo: RepoRecord; workspaceS
 export interface ExchangeDeps {
   /** The account behind a client ID, only if its repository is enabled and its installation active. */
   lookup(clientId: string): Promise<CredentialRecord | null>;
-  /** Read access to the account's repository, to check the directory at the served head. */
-  repoDeps?(repo: RepoRecord): Promise<IdentityReadDeps>;
   /** Checks the declaration at the current upstream head through the Rust gateway. */
-  serviceAccount?(record: CredentialRecord, machineId: string): Promise<{ declared: boolean; upstream_head: string | null }>;
+  serviceAccount(record: CredentialRecord, machineId: string): Promise<{ declared: boolean; upstream_head: string | null }>;
   machines: Pick<MachineClient, "mintJwt">;
   touch(secretId: string): Promise<void>;
   /** Remove the account binding and all of its secrets after Git removes its directory entry. */
@@ -181,14 +179,10 @@ export async function exchangeClientCredentials(
   if (!match) return INVALID_CLIENT;
 
   try {
-    const declared = deps.serviceAccount
-      ? (await deps.serviceAccount(record, record.machineId)).declared
-      : await (async () => {
-        if (!deps.repoDeps) throw new Error("service account gateway is not configured");
-        const repo = await deps.repoDeps(record.repo);
-        const head = await repo.loadHead();
-        return (await identitiesAt(repo, head.sha, head.model)).some((i) => i.type === "service" && i.sub === record.machineId);
-      })();
+    const { declared, upstream_head } = await deps.serviceAccount(record, record.machineId);
+    if (typeof declared !== "boolean" || typeof upstream_head !== "string" || !/^[0-9a-f]{40}$/.test(upstream_head)) {
+      return { ok: false, status: 503, error: "temporarily_unavailable" };
+    }
     if (!declared) {
       try {
         await deps.revokeAccount?.(record);

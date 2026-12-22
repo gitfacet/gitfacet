@@ -1,9 +1,10 @@
+import { verifiedCiCaller } from "@/lib/server/ci-caller";
 import { issuerUrl } from "@/lib/server/auth";
 import { z } from "zod";
 import { checkInternalSecret, checkRequestSignature, claimInternalNonce, parseSigningRequired, readLimited } from "@/lib/internal-api";
 import { MAX_RECONCILE_WORK } from "@/lib/ci-reconcile";
 import { purgeCiLogs } from "@/lib/server/ci-lifecycle";
-import { getPool } from "@/lib/server/db";
+import { getPool, query } from "@/lib/server/db";
 import { requireEnv } from "@/lib/server/env";
 import { reconcileRepositoryCiSecrets } from "@/lib/server/ci-reconcile";
 
@@ -30,8 +31,10 @@ export async function POST(req: Request) {
   try { parsed = reconcileSchema.safeParse(JSON.parse(new TextDecoder().decode(raw))); } catch { return Response.json({ error: "invalid_request" }, { status: 400 }); }
   if (!parsed.success) return Response.json({ error: "invalid_request" }, { status: 400 });
   const { workspace, repoId, gracePeriodMs, maxWork, maxDeletes } = parsed.data;
+  const caller = await verifiedCiCaller(parsed.data.sub, issuerUrl(), query);
+  if (!caller) return Response.json({ error: "not_found" }, { status: 404 });
   await purgeCiLogs(getPool());
-  const result = await reconcileRepositoryCiSecrets(workspace, repoId, { sub: parsed.data.sub, iss: issuerUrl(), emails: [] }, {
+  const result = await reconcileRepositoryCiSecrets(workspace, repoId, caller, {
     ...(gracePeriodMs !== undefined ? { gracePeriodMs } : {}),
     ...(maxWork !== undefined ? { maxWork } : {}),
     ...(maxDeletes !== undefined ? { maxDeletes } : {}),

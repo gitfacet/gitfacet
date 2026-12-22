@@ -1,3 +1,4 @@
+import { validSecretName } from "./ci-secret-policy.ts";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 
 export type FacetCaller = { iss?: string; sub: string; emails: string[] };
@@ -74,7 +75,13 @@ async function post<T>(path: string, payload: unknown, fetchImpl: typeof fetch =
   if (!response.ok) {
     const error = new Error(`facet gateway returned ${response.status}`) as Error & { status: number; body?: unknown };
     error.status = response.status;
-    error.body = await response.json().catch(() => undefined);
+    const detail = await response.text().catch(() => "");
+    try { error.body = JSON.parse(detail); } catch {
+      // Only relay a fixed classification, never arbitrary upstream output.
+      if (path.startsWith("/internal/repo/") && response.status === 422 && detail.includes("protected branch")) {
+        error.message = "The upstream branch is protected by a ruleset.";
+      }
+    }
     throw error;
   }
   try { return await response.json() as T; } catch { throw new Error("facet gateway returned invalid JSON"); }
@@ -147,6 +154,28 @@ export function fetchFacetPolicy(
   }, fetchImpl);
 }
 
+/** No caller-visible ACL is sufficient to prove that a runner has been retired.
+ * Validate the entire signed query response before permitting any mutation. */
+export async function fetchRunnerDeclarations(
+  request: FacetSource & { workspaceId: string; repoId: string; names: string[] },
+  fetchImpl: typeof fetch = fetch,
+): Promise<Record<string, string[] | null>> {
+  const { names, workspaceId, repoId, repoPath, branch, caller } = request;
+  const { upstream_head, declarations } = await post<{ upstream_head: string; declarations: Record<string, string[] | null> }>(
+    "/internal/facet/policy", { repo_path: repoPath, branch, caller, runner_query: { workspace_id: workspaceId, repo_id: repoId, names } }, fetchImpl,
+  );
+  if (typeof upstream_head !== "string" || !/^[0-9a-f]{40}$/.test(upstream_head) ||
+      !declarations || typeof declarations !== "object" || Array.isArray(declarations) ||
+      new Set(names).size !== names.length || Object.keys(declarations).length !== names.length ||
+      names.some(name => {
+        const value = declarations[name];
+        return !Object.hasOwn(declarations, name) || !(value === null || (Array.isArray(value) && value.every(validSecretName)));
+      })) {
+    throw new Error("Incomplete CI runner declarations");
+  }
+  return declarations;
+}
+
 export function checkServiceAccount(
   request: { repoPath: string; branch?: string; machineId: string },
   fetchImpl: typeof fetch = fetch,
@@ -175,7 +204,6 @@ export function commitRepoViaGateway(
 
 export type BootstrapInspectResponse = {
   head: string | null;
-  entries: FacetEntry[];
   policy_files: Record<string, string>;
   org_files: Record<string, string>;
 };
@@ -188,11 +216,11 @@ export function bootstrapRepoInspect(
 }
 
 export function bootstrapRepoCommit(
-  request: { repoPath: string; branch: string; expectedUpstreamHead: string | null; files: GatewayCommitFile[]; message: string; author?: { name: string; email: string }; caller?: GatewayCaller },
+  request: { operation: "commit" | "join"; repoPath: string; branch: string; expectedUpstreamHead: string | null; files: GatewayCommitFile[]; message: string; author?: { name: string; email: string }; caller?: GatewayCaller },
   fetchImpl: typeof fetch = fetch,
 ): Promise<{ sha: string }> {
   return post("/internal/repo/bootstrap", {
-    operation: "commit",
+    operation: request.operation,
     repo_path: request.repoPath,
     branch: request.branch,
     expected_upstream_head: request.expectedUpstreamHead,

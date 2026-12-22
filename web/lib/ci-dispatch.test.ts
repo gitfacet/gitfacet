@@ -1,8 +1,11 @@
+import { fixtureDispatch } from "./testing/ci-grant.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { authorizeDispatch, serializeCiRun } from "./ci-dispatch.ts";
 import { buildModel } from "./model.ts";
 import { workflowDigest, type CiJob } from "./ci-workflow.ts";
+
+const authorizeFixture = (input: Parameters<typeof fixtureDispatch>[0]) => authorizeDispatch(fixtureDispatch(input));
 
 async function fixtureModel() {
   const files: Record<string, string> = {
@@ -53,7 +56,7 @@ test("writer without secrets_from read+ cannot trigger secret job on branch, PR 
   };
 
   for (const triggerEvent of ["push:main", "push:branch", "pull_request"] as const) {
-    const res = authorizeDispatch({
+    const res = authorizeFixture({
       model,
       job: prodJob,
       workflowDir: "app",
@@ -89,7 +92,7 @@ test("branch job cannot exfiltrate hidden source folder readable by service acco
     run: ["echo audit"],
     timeout_minutes: 10,
   };
-  const res = authorizeDispatch({
+  const res = authorizeFixture({
     model,
     job: broadJob,
     workflowDir: "app",
@@ -121,7 +124,7 @@ test("shared-branch lower-privileged pusher, missing provenance and truncated pr
   };
 
   // Bob pushed sha1, Alice pushed sha2 on top: automatic dispatch must refuse!
-  const shared = authorizeDispatch({
+  const shared = authorizeFixture({
     model,
     job: prodJob,
     workflowDir: "app",
@@ -142,7 +145,7 @@ test("shared-branch lower-privileged pusher, missing provenance and truncated pr
   assert.equal(shared.run.reason, "dispatch_unauthorized");
 
   // Missing provenance for one unmerged commit -> missing_provenance
-  const missing = authorizeDispatch({
+  const missing = authorizeFixture({
     model,
     job: prodJob,
     workflowDir: "app",
@@ -162,7 +165,7 @@ test("shared-branch lower-privileged pusher, missing provenance and truncated pr
   assert.equal(missing.run.pr_number, 7);
 
   // Empty unmergedCommits or truncated provenance without explicitApproval fails closed
-  const emptyUnmerged = authorizeDispatch({
+  const emptyUnmerged = authorizeFixture({
     model,
     job: prodJob,
     workflowDir: "app",
@@ -179,7 +182,7 @@ test("shared-branch lower-privileged pusher, missing provenance and truncated pr
   assert.equal(emptyUnmerged.dispatched, false);
   assert.equal(emptyUnmerged.run.reason, "missing_provenance");
 
-  const truncated = authorizeDispatch({
+  const truncated = authorizeFixture({
     model,
     job: prodJob,
     workflowDir: "app",
@@ -198,7 +201,7 @@ test("shared-branch lower-privileged pusher, missing provenance and truncated pr
   assert.equal(truncated.run.reason, "missing_provenance");
 
   // Authorized reviewer explicitly approving exact head_sha succeeds and preserves pr_number
-  const approved = authorizeDispatch({
+  const approved = authorizeFixture({
     model,
     job: prodJob,
     workflowDir: "app",
@@ -228,7 +231,7 @@ test("shared-branch lower-privileged pusher, missing provenance and truncated pr
 test("workspace CI-minute quota reserves in-flight minutes and prevents concurrent bypass", async () => {
   const model = await fixtureModel();
   const job: CiJob = { id: "ci", on: ["push:main"], paths: [], as: "agent-ci", run: ["npm test"], timeout_minutes: 15 };
-  const allowed = authorizeDispatch({
+  const allowed = authorizeFixture({
     model,
     job,
     workflowDir: "",
@@ -246,7 +249,7 @@ test("workspace CI-minute quota reserves in-flight minutes and prevents concurre
   assert.equal(allowed.dispatched, true);
   assert.equal(allowed.run.ci_minutes_reserved, 15);
 
-  const blocked = authorizeDispatch({
+  const blocked = authorizeFixture({
     model,
     job,
     workflowDir: "",
@@ -283,4 +286,13 @@ test("gateway grants bind partial CI dispatch to the actual job, pushers and wor
   }
   assert.equal(authorizeDispatch({ ...input, unmergedCommits: [sha2] }).dispatched, false);
   assert.equal(authorizeDispatch({ ...input, monthlyLimit: 0 }).dispatched, false);
+});
+
+test("dispatch refuses a missing gateway grant even on an apparently open facet", async () => {
+  const model = await fixtureModel();
+  const job: CiJob = { id: "ci", on: ["push:main"], paths: [], as: "agent-ci", run: ["npm test"], timeout_minutes: 15 };
+  const out = authorizeDispatch({ grant: undefined!, model, job, workflowDir: "", workspaceId: "w", repoId: "r", ref: "main",
+    upstreamHead: sha1, triggerEvent: "push:main", triggerIdentity: "alice", runner });
+  assert.equal(out.dispatched, false);
+  assert.deepEqual(out.run.log_scope_folders, []);
 });

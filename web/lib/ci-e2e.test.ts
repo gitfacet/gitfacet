@@ -1,3 +1,6 @@
+import { verifiedCiCaller } from "./server/ci-caller.ts";
+import { directoryName } from "./acl.ts";
+import { fixtureGrant } from "./testing/ci-grant.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
@@ -66,7 +69,7 @@ test("end-to-end Foundation 4 lifecycle: no-secret isolation, sealed deposit, OI
       ".org/identities.yaml": [
         "version: 3",
         "identities:",
-        "  alice:\n    type: user\n    sub: user_alice",
+        "  alice:\n    type: user\n    email: pending@example.test",
         "  carole:\n    type: user\n    sub: user_carole",
         "  agent-prod:\n    type: service\n    sub: mch_prod",
       ].join("\n"),
@@ -79,7 +82,22 @@ test("end-to-end Foundation 4 lifecycle: no-secret isolation, sealed deposit, OI
   const modelAtDispatch = await makeRepoModel(["STRIPE_LIVE_KEY", "LEGACY_TOKEN"], true);
   const job = parseCiWorkflow("app/.gitfacet/ci.yaml", workflowText, "app").jobs.deploy;
   const nowMs = 1_760_000_000_000;
+  // Pending members have no sub in the directory. Dispatch and claim both
+  // need the current verified address, which is never stored in the run.
+  let verified = true;
+  const grantForCaller = async (model: typeof modelAtDispatch) => {
+    const caller = await verifiedCiCaller("user_alice", "https://id.test", async () => ({
+      rows: verified ? [{ email: "pending@example.test" }] : [],
+    }));
+    const trigger = caller && directoryName(model.org, caller.sub, caller.emails, caller.iss);
+    if (!trigger) throw new Error("unlisted");
+    return fixtureGrant(model, job, "app", trigger, ["alice"]);
+  };
+  verified = false;
+  await assert.rejects(() => grantForCaller(modelAtDispatch), /unlisted/);
+  verified = true;
   const dispatched = authorizeDispatch({
+    grant: await grantForCaller(modelAtDispatch),
     model: modelAtDispatch,
     job,
     workflowDir: "app",
@@ -96,6 +114,7 @@ test("end-to-end Foundation 4 lifecycle: no-secret isolation, sealed deposit, OI
     now: new Date(nowMs),
   });
   assert.equal(dispatched.dispatched, true);
+  assert.doesNotMatch(JSON.stringify(dispatched.run), /pending@example/);
   assert.equal(dispatched.run.pr_number, 88);
 
   // Before claim, a Git push revokes LEGACY_TOKEN from main's .permissions (still present on GitHub!)
@@ -113,6 +132,7 @@ test("end-to-end Foundation 4 lifecycle: no-secret isolation, sealed deposit, OI
   const claimed = await claimCiJob({
     loadRun: async () => storedRun,
     loadMain: async () => ({
+      grant: await grantForCaller(modelAfterRevocation),
       model: modelAfterRevocation,
       workflowText,
       workflowPath: "app/.gitfacet/ci.yaml",

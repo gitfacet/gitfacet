@@ -566,12 +566,12 @@ function joinRequest(body?: unknown, query = "") {
 }
 
 function joinDeps(files: Record<string, string>, overrides: Partial<BootstrapRouteDeps> = {}) {
-  const commits: { files: { path: string; text: string | null }[]; message: string }[] = [];
+  const commits: { operation: string; files: { path: string; text: string | null }[]; message: string }[] = [];
   const d = routeDeps({
     verifiedAccess: verified,
     readGatewayPolicyFile: async (_src, _sha, path) => files[path] ?? null,
-    commitBootstrapAtHead: async (_src, _parent, changed, message) => {
-      commits.push({ files: changed, message });
+    commitBootstrapAtHead: async (_src, _parent, changed, message, _author, operation) => {
+      commits.push({ files: changed, message, operation });
       return { sha: "c".repeat(40) };
     },
     ...overrides,
@@ -608,6 +608,7 @@ test("a verified writer joins an existing directory as repository admin, and see
   const res = await reviewAndCommit(d, { join: true });
   assert.equal(res.status, 200);
   assert.equal(commits.length, 1);
+  assert.equal(commits[0].operation, "join");
   const [directory, permissions] = commits[0].files;
   assert.ok(directory.text!.startsWith("# people\n"));
   const people = (parseDocument(directory.text!).toJS() as { identities: Record<string, unknown> }).identities;
@@ -734,4 +735,10 @@ test("without a GitHub proof there is no diff of an existing directory", async (
 test("a root .permissions the app can't rewrite is a conflict, not a crash", () => {
   const existingAcl = { permFiles: [{ path: ".permissions", text: 'version: 2\ngrants:\n  "@all": read\nfiles:\n  "a.md":\n    inherit: false\n    grants: {}\n' }], groupFiles: [] };
   assert.ok(existingAclProblems(existingAcl).some((p) => p.startsWith(".permissions:")));
+});
+
+test("joining preserves the existing root policy version and legacy settings", async () => {
+  const { d, commits } = joinDeps({ [IDENTITIES_PATH]: JOIN_DIRECTORY, ".permissions": "version: 1\npush_mode: direct\ngrants: {owner: write}\n" });
+  assert.equal((await reviewAndCommit(d, { join: true })).status, 200);
+  assert.deepEqual(parseDocument(commits[0].files[1].text!).toJS(), { version: 1, push_mode: "direct", grants: { owner: "write", alice: "admin" } });
 });

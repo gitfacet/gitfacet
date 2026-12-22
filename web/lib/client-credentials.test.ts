@@ -65,7 +65,10 @@ function exchangeDeps(store: ReturnType<typeof memoryStore>, dirFiles: Record<st
   const secretIds: string[] = [];
   const deps: ExchangeDeps = {
     lookup: (id) => store.findClientCredential(id),
-    repoDeps: async () => repoDeps(dirFiles),
+    serviceAccount: async (_, machineId) => {
+      const { model } = await repoDeps(dirFiles).loadHead();
+      return { declared: !!model.org.directory?.some(entry => entry.type === "service" && entry.sub === machineId), upstream_head: "a".repeat(40) };
+    },
     machines: {
       async mintJwt(machineId, seconds, secretId) {
         minted.push(`${machineId} ${seconds}`);
@@ -214,4 +217,24 @@ test("token requests: Basic or body credentials, client_credentials only, 15 min
   assert.deepEqual(parseTokenRequest(null, "grant_type=client_credentials&client_id=a&client_secret=b&expires_in=86400"), { ok: false, status: 400, error: "invalid_request" });
   assert.deepEqual(parseTokenRequest(basic, "grant_type=client_credentials&client_secret=b"), { ok: false, status: 400, error: "invalid_request" });
   assert.deepEqual(parseTokenRequest(null, "grant_type=client_credentials&client_id=a"), { ok: false, status: 401, error: "invalid_client" });
+});
+
+test("uncertain gateway replies never revoke or mint client credentials", async () => {
+  const { ownership, secrets, store } = setup();
+  const made = await createClientSecret(repoDeps(files), ownership, secrets, { account: "agent-ci", name: "ci", caller: alice });
+  assert.ok(made.ok);
+  const { deps, minted } = exchangeDeps(store);
+  let revoked = 0;
+  deps.revokeAccount = async () => { revoked++; };
+  for (const result of [{ declared: false, upstream_head: null }, { declared: false, upstream_head: "unknown" },
+    { upstream_head: "a".repeat(40) }, { declared: true, upstream_head: null }, null, undefined]) {
+    const serviceAccount = result === undefined ? undefined : async () => {
+      if (!result) throw new Error("gateway unavailable");
+      return result;
+    };
+    const out = await exchangeClientCredentials({ ...deps, serviceAccount } as ExchangeDeps, { clientId: made.clientId, clientSecret: made.secret, expiresIn: 3600 });
+    assert.equal(revoked, 0);
+    assert.deepEqual(out, { ok: false, status: 503, error: "temporarily_unavailable" });
+    assert.deepEqual(minted, []);
+  }
 });

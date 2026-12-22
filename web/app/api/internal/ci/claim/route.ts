@@ -1,3 +1,4 @@
+import { verifiedCiCaller } from "@/lib/server/ci-caller";
 import { consumeCiRun } from "@/lib/server/ci-lifecycle";
 import { syncCiCheckRun } from "@/lib/server/ci-check-runs";
 import { z } from "zod";
@@ -22,7 +23,9 @@ export async function POST(req: Request) {
       loadMain: async (run) => {
         const { rows: [row] } = await query<any>(`SELECT w.org_id,w.slug,r.*,j.trigger_subject FROM workspace_repos r JOIN workspaces w ON w.id=r.workspace_id JOIN ci_runs j ON j.repo_id=r.id AND j.workspace_id=w.id WHERE r.id=$1 AND r.workspace_id=$2 AND j.job_id=$3`, [run.repo_id, run.workspace_id, run.job_id]);
         if (!row?.trigger_subject) throw new CiClaimRefused();
-        const head = await readCiRepo(row.org_id, run.repo_id, { sub: row.trigger_subject, iss: issuerUrl(), emails: [] }, run.branch_pushers);
+        const caller = await verifiedCiCaller(row.trigger_subject, issuerUrl(), query);
+        if (!caller) throw new CiClaimRefused();
+        const head = await readCiRepo(row.org_id, run.repo_id, caller, run.branch_pushers);
         if (!head) throw new CiClaimRefused();
         const current = await runnerTarget(head.repo, run.secrets_from);
         if (current.provider !== run.runner_provider || current.repoName !== run.runner_repo || current.org.toLowerCase() !== run.runner_org.toLowerCase() || current.installationId !== run.runner_installation_id) {

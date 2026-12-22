@@ -11,8 +11,6 @@ import { gatewayRepoPath } from "../workspace-paths";
 import { store } from "./store";
 import { GatewayWriteError } from "./repo-write-git";
 
-export { gatewayCommit } from "../gateway-commit";
-
 export const noStore = (body: unknown, status = 200) =>
   Response.json(body, {
     status,
