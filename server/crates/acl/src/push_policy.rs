@@ -1798,7 +1798,7 @@ mod tests {
     #[test]
     fn side_branch_policy_and_empty_hidden_set_are_fail_closed() {
         assert!(side_branch_policy_path(".org/"));
-        let hidden = BTreeSet::new();
+        let hidden: BTreeSet<&str> = BTreeSet::new();
         assert!(!touches_hidden(&hidden, "private.txt"));
     }
 
