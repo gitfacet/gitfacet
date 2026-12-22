@@ -1,5 +1,6 @@
 //! `gitacl_gateway`: Git Smart HTTP gateway backed by native materialized facets.
 
+mod audit;
 pub mod config;
 pub mod facet_read;
 pub mod limits;

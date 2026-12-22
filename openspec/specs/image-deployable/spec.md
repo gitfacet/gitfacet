@@ -276,11 +276,15 @@ After putting into service, a direct write on GitHub SHALL remain exceptional an
 - **THEN** the gateway serves the views again from the next operation
 
 ### Requirement: Minimal log
-The instance SHALL write one structured line per operation on the standard output: date, active identity provider (`oidc` or `dev`), identifier or `anonymous`, operation (`read`, `push`, `check`), result, HTTP code, duration, and for a push the upstream heads before and after and the refusal codes. It MUST NOT write any token, file content, path or commit message in it.
+The instance SHALL write its operational lines on the standard output with a per-process pseudonym in place of the person. The single exception is the audit event: one structured line with the target `gitfacet::audit` for each push that reached a verdict (`accepted`, `refused`, `unknown`) and for each pull request merge the gateway tried to write (`merged`, `refused`, `pending`). It SHALL carry the operation, the result, the directory name of the authenticated person and their stable subject, the tenant, the upstream repository, whether the target is the default branch, the upstream heads before and after when they are known, and the refusal codes. An `unknown` or `pending` result MUST NOT carry a head after. No line, audit event included, may contain a token, an e-mail field, file content, a path, a branch name or a commit message. The default log level MUST let the audit event through. The gateway only emits the event: retention and protection against alteration MUST come from the log sink the operator connects.
 
 #### Scenario: refused push logged
 - **WHEN** bob pushes `rh/direction/notes.md` and receives an `unauthorized` refusal
-- **THEN** the log contains a line with `bob`, `push`, `refused`, the code `unauthorized`, and does not contain `rh/direction/notes.md`
+- **THEN** the log contains an audit event with `bob`, `push`, `refused`, the code `unauthorized`, and contains neither `rh/direction/notes.md`, nor the branch name, nor the commit message
+
+#### Scenario: push with an unknown outcome logged
+- **WHEN** the upstream connection breaks after the gateway sent bob's push, and the gateway cannot tell whether it landed
+- **THEN** the audit event has the result `unknown` and no head after
 
 
 ### Requirement: Private image built from dist/

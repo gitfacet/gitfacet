@@ -9,8 +9,10 @@ path or query string, credential, e-mail address or user name.
 
 Standard output logging is separate from telemetry and is sanitized. Sensitive identity values in
 stdout use a per-process keyed HMAC `user_id`; filters, unknown repository paths, raw commit/tree
-SHAs and upstream error excerpts are omitted. OpenTelemetry export remains the separate mechanism
-for metrics and traces, with downstream alerting built from those signals.
+SHAs and upstream error excerpts are omitted. One line is a deliberate exception: the
+[audit event](#audit-event) names the person behind each push and pull request merge. OpenTelemetry
+export remains the separate mechanism for metrics and traces, with downstream alerting built from
+those signals.
 
 ## Build boundary
 
@@ -322,8 +324,9 @@ identifiers (`user_id`, `sub_id`, 16 lowercase hexadecimal characters via `gitac
 key is regenerated on every process start, so values are stable only within one process. Repository
 paths, branch names, filters, raw commit/tree SHAs, and upstream response bodies or error text are
 not logged in those runtime modules (checked by `stdout_logs_never_leak_sensitive_markers` in
-`server/crates/gateway/src/proxy.rs`). OpenTelemetry export remains the separate mechanism for metrics
-and traces, and downstream alerting should use those exported signals.
+`server/crates/gateway/src/proxy.rs`), except in the [audit event](#audit-event). OpenTelemetry export
+remains the separate mechanism for metrics and traces, and downstream alerting should use those
+exported signals.
 
 | Location | Content |
 |---|---|
@@ -334,9 +337,39 @@ and traces, and downstream alerting should use those exported signals.
 | `proxy.rs` and `push.rs` | raw commit/tree SHAs, branch tips and paths are omitted |
 | `proxy.rs`, upstream rejection lines | only fixed error kinds and HTTP status codes are logged |
 | `push.rs`, upstream write, token eviction and validation failures | only fixed `error_kind`, `tenant`, refusal codes and booleans are logged |
+| `audit.rs`, target `gitfacet::audit` | the [audit event](#audit-event): person, subject, repository and upstream heads in clear; no e-mail field, path, branch name or commit message |
 | `core/src/acl_store.rs` | tenant, file counts, limits and fixed alert messages remain; commit/tree details and parse errors are omitted |
 | `modules/identity-oidc/src/lib.rs` | startup warns with `error_kind = "oidc_issuer_unreachable"`; token verification logs keyed `user_id` and `sub_id` without raw names, subjects or e-mail domains |
 | `modules/tenant-saas/src/lib.rs` | control-plane retries/errors and upstream token eviction log fixed `error_kind` / `tenant` without repository paths or HTTP transport details |
+
+### Audit event
+
+GitFacet never rewrites, compares or annotates the `author` and `committer` of a pushed commit, so the
+commit does not prove who pushed it. The gateway records that in one line per write, with the tracing
+target `gitfacet::audit` and the fixed message `repository write`. The pseudonyms of the other lines
+cannot be resolved after a restart, which is why this event names the person.
+
+| Field | Content |
+|---|---|
+| `operation` | `push`, or `merge` for a pull request merge |
+| `result` | `accepted`, `refused` or `unknown` for a push; `merged`, `refused` or `pending` for a merge |
+| `person` | the person's name in the repository directory (`.org/`), absent when the directory does not know them |
+| `subject` | the stable subject given by the identity provider. Some OIDC issuers put an e-mail address there; Clerk and Google do not |
+| `tenant`, `repo` | the tenant id, and the upstream repository as `owner/name` |
+| `default_branch` | whether the target is the default branch; absent when the push is refused before its target is read |
+| `head_before`, `head_after` | upstream commits, when known (all zeros when a branch is created or deleted). `head_after` is present only for a confirmed write |
+| `refusal_codes` | codes only, for example `unauthorized` |
+
+`unknown` and `pending` mean that the upstream did not confirm the write: it may or may not have landed.
+A request that ends before a verdict (gateway saturated, body unreadable, upstream unavailable before the
+write, internal error) gives no audit event.
+
+The default level (`info`) lets the event through. With a stricter `RUST_LOG`, keep it explicitly:
+`RUST_LOG=warn,gitfacet::audit=info`.
+
+The gateway only emits this event on its standard output. It does not store it, sign it or prevent its
+alteration: retention and immutability come from the log sink the operator connects. Filter on the
+target `gitfacet::audit` to route it to durable, access-restricted storage. It is personal data.
 
 ## Overhead
 

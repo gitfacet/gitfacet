@@ -157,6 +157,7 @@ where
     P: PolicyStore + 'static,
     F: FacetStore + 'static,
 {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn run_tag_push(
         &self,
         s: &RepoSession,
@@ -165,6 +166,7 @@ where
         cmd: &pktline::RefCommand,
         work: Work,
         pack: &PackFile,
+        seen: &Seen,
     ) -> Result<Verdict> {
         let name = command_tag(&cmd.name).context("validated tag command")?;
         let refuse =
@@ -189,6 +191,7 @@ where
             Ok(None) => return refuse(Code::Unauthorized, CREATE_DENIED),
             Err(response) => return Ok(Verdict::Http(response)),
         };
+        let _ = seen.person.set(policy.person.clone());
         // Decided before looking at the tag, so the answer says nothing about it.
         if !creating && !policy.acl.is_admin(&policy.person) {
             return refuse(Code::Unauthorized, CHANGE_DENIED);
@@ -230,6 +233,7 @@ where
                 _ => return refuse(Code::Branch, TAG_CHANGED),
             }
         };
+        let _ = seen.head.set(base.clone());
         let store_error = |e: gitacl_core::EngineError| anyhow::anyhow!(e.to_string());
         let key = s.cache_key();
         let facets = self
@@ -389,11 +393,7 @@ where
         })
         .await;
         match done.outcome {
-            PushOutcome::Accepted => Ok(Verdict::Accepted {
-                head: base,
-                new: cmd.new.clone(),
-                note,
-            }),
+            PushOutcome::Accepted => Ok(Verdict::Accepted { tip, note }),
             PushOutcome::Unknown => Ok(Verdict::Unknown),
             PushOutcome::Refused { .. } if done.failure == UpstreamFailure::Conflict => refuse(
                 Code::Branch,

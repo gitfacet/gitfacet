@@ -766,6 +766,22 @@ impl<
                 "refused"
             }
         };
+        audit::Write {
+            operation: "merge",
+            result: outcome,
+            tenant: &s.tenant,
+            identity: r.actor,
+            person: Some(&r.policy.person),
+            default_branch: Some(item.target == s.tenant.default_branch()),
+            head_before: Some(head),
+            head_after: (outcome == "merged").then_some(tip),
+            refusals: match (outcome, result.failure) {
+                ("refused", UpstreamFailure::Conflict) => vec![Code::FastForward],
+                ("refused", _) => vec![Code::Upstream],
+                _ => vec![],
+            },
+        }
+        .record();
         Ok((json!([{"outcome":outcome}]), pending_ci))
     }
 }

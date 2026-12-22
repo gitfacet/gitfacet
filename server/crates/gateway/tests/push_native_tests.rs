@@ -4572,3 +4572,185 @@ async fn native_symlink_to_a_folder_is_served_only_while_all_of_it_is_readable()
     assert!(!ok);
     assert!(!refusal.contains("private"), "{refusal}");
 }
+
+/// Audit event of pushes and merges (`gitfacet::audit`), read from the real log output under the
+/// default filter of the binaries. Single-threaded runtimes, so that the thread's subscriber sees
+/// every task; git therefore runs on a blocking thread.
+mod audit_event {
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logs {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Logs {
+        fn capture() -> (Logs, tracing::subscriber::DefaultGuard) {
+            let logs = Logs::default();
+            let writer = logs.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_env_filter("info")
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            (logs, tracing::subscriber::set_default(subscriber))
+        }
+
+        /// The only audit event since the last call.
+        fn event(&self) -> String {
+            let text = String::from_utf8(std::mem::take(&mut *self.0.lock().unwrap())).unwrap();
+            let events: Vec<_> = text
+                .lines()
+                .filter(|line| line.contains("gitfacet::audit"))
+                .collect();
+            assert_eq!(events.len(), 1, "one audit event expected in:\n{text}");
+            println!("{}", events[0]);
+            events[0].to_owned()
+        }
+    }
+
+    async fn run_git(dir: &Path, args: &[&str]) -> std::process::Output {
+        let dir = dir.to_owned();
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        tokio::task::spawn_blocking(move || {
+            git_cmd(&dir, &args.iter().map(String::as_str).collect::<Vec<_>>())
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Gateway over the shared fixture, with a clone of bob's view: he writes in `secret/` and
+    /// does not see `public/`.
+    async fn bob(root: &TempDir) -> (PathBuf, PathBuf, SocketAddr) {
+        let (_seed, bare, _, _) = seed_fixture_upstream(root.path());
+        let upstream = start_upstream_http(bare.clone()).await;
+        let (address, _, _) = start_gateway(root.path(), &format!("http://{upstream}")).await;
+        let work = root.path().join("bob");
+        let url = format!("http://bob:pw@{address}/org/repo.git");
+        let cloned = run_git(root.path(), &["clone", "-q", &url, work.to_str().unwrap()]).await;
+        assert!(cloned.status.success(), "{cloned:?}");
+        (bare, work, address)
+    }
+
+    #[tokio::test]
+    async fn accepted_push_names_the_pusher_and_keeps_the_commit_author() {
+        let root = TempDir::new("audit-accepted");
+        let (bare, work, _) = bob(&root).await;
+        std::fs::write(work.join("secret/flag.txt"), "top secret v2\n").unwrap();
+        git(&work, &["config", "user.name", "Carole Petit"]);
+        git(&work, &["config", "user.email", "carole@example.invalid"]);
+        git(&work, &["commit", "-qam", "canary-message"]);
+        let before = git(&bare, &["rev-parse", "main"]);
+
+        let (logs, _guard) = Logs::capture();
+        let pushed = run_git(&work, &["push", "-q", "origin", "HEAD:main"]).await;
+        assert!(pushed.status.success(), "{pushed:?}");
+
+        let after = git(&bare, &["rev-parse", "main"]);
+        assert_ne!(before, after);
+        assert_eq!(
+            git(&bare, &["log", "-1", "--format=%an <%ae>, %cn <%ce>%n%B"]),
+            "Carole Petit <carole@example.invalid>, Carole Petit <carole@example.invalid>\n\
+             canary-message"
+        );
+        let event = logs.event();
+        for field in [
+            r#"operation="push" result="accepted" person="bob" subject="bob" tenant="default""#,
+            r#"repo="org/repo" default_branch=true"#,
+            &format!(r#"head_before="{before}" head_after="{after}""#),
+        ] {
+            assert!(event.contains(field), "{field} missing from {event}");
+        }
+        for absent in [
+            "refusal_codes",
+            "Carole",
+            "carole",
+            "canary-message",
+            "flag",
+        ] {
+            assert!(!event.contains(absent), "{absent} found in {event}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_push_gives_the_code_without_path_branch_or_message() {
+        let root = TempDir::new("audit-refused");
+        let (bare, work, _) = bob(&root).await;
+        commit_files(
+            &work,
+            &[("public/canary-path.txt", Some("canary-content\n"))],
+            "canary-message",
+        );
+
+        let (logs, _guard) = Logs::capture();
+        let pushed = run_git(&work, &["push", "-q", "origin", "HEAD:canary-branch"]).await;
+        assert!(!pushed.status.success());
+        let event = logs.event();
+        for field in [
+            r#"operation="push" result="refused" person="bob""#,
+            r#"default_branch=false"#,
+            r#"refusal_codes="unauthorized""#,
+        ] {
+            assert!(event.contains(field), "{field} missing from {event}");
+        }
+        for absent in ["head_after", "canary", "public"] {
+            assert!(!event.contains(absent), "{absent} found in {event}");
+        }
+        assert!(!git(&bare, &["branch", "--list"]).contains("canary"));
+
+        // Refused from the ref command alone, before the push is processed.
+        let deleted = run_git(&work, &["push", "-q", "origin", ":main"]).await;
+        assert!(!deleted.status.success());
+        let event = logs.event();
+        for field in [
+            r#"operation="push" result="refused" person="bob""#,
+            r#"default_branch=true refusal_codes="branch""#,
+        ] {
+            assert!(event.contains(field), "{field} missing from {event}");
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_names_the_person_who_merged() {
+        let root = TempDir::new("audit-merge");
+        let (bare, _, address) = bob(&root).await;
+        let seed = root.path().join("seed");
+        commit_files(&seed, &[("public/pull.txt", Some("pull\n"))], "source");
+        git(&seed, &["push", "-q", bare.to_str().unwrap(), "HEAD:topic"]);
+        let before = git(&bare, &["rev-parse", "main"]);
+        let call = |item: Value, nonce: &'static str| {
+            let caller = json!({"sub": "user_admin", "emails": ["admin@example.test"]});
+            let body = json!({"repo_path": "org/repo", "caller": caller, "items": [item]});
+            async move { signed_internal_post(address, body, nonce).await.1 }
+        };
+        let mut item = json!({"source": "topic", "target": "main"});
+        let current = call(item.clone(), "audit-merge-current-001").await;
+        item["expected"] = current[0]["evidence"].clone();
+        item["strategy"] = "squash".into();
+        let prepared = call(item.clone(), "audit-merge-prepare-001").await;
+        item["publish"] = prepared[0]["intended"].clone();
+
+        let (logs, _guard) = Logs::capture();
+        let merged = call(item, "audit-merge-publish-001").await;
+        assert_eq!(merged[0]["outcome"], "merged", "{merged}");
+        let after = git(&bare, &["rev-parse", "main"]);
+        let event = logs.event();
+        for field in [
+            r#"operation="merge" result="merged" person="admin" subject="user_admin""#,
+            &format!(r#"default_branch=true head_before="{before}" head_after="{after}""#),
+        ] {
+            assert!(event.contains(field), "{field} missing from {event}");
+        }
+        for absent in ["example.test", "topic", "pull.txt"] {
+            assert!(!event.contains(absent), "{absent} found in {event}");
+        }
+    }
+}

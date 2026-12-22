@@ -29,7 +29,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,7 @@ use serde_json::json;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+use crate::audit;
 use crate::limits::{PushPermit, PUSH_RETRY_AFTER_SECS};
 use crate::log_id;
 use crate::pktline;
@@ -365,9 +366,23 @@ where
         // (b) Write permission, before reading the body: rules at the tip last read (already
         // in memory: the identity's name was resolved from them, `App::person`). It only sizes
         // the body read; the push itself is checked at a tip read afterwards (step 2).
-        let may_write = match app.may_write_somewhere(s, identity).await {
+        let (person, may_write) = match app.may_write_somewhere(s, identity).await {
             Ok(w) => w,
             Err(r) => return r,
+        };
+        let audit_refused = |code: Code, default_branch: Option<bool>| {
+            audit::Write {
+                operation: "push",
+                result: "refused",
+                tenant: &s.tenant,
+                identity,
+                person: person.as_deref(),
+                default_branch,
+                head_before: None,
+                head_after: None,
+                refusals: vec![code],
+            }
+            .record()
         };
         let work = match Work::new(&app.gw.cfg.state_dir, upstream_secret(s)).await {
             Ok(w) => w,
@@ -391,6 +406,7 @@ where
             limit.min(NO_WRITE_BODY_CAP)
         };
         let refuse_no_write = |branch_ref: &str| {
+            audit_refused(Code::Unauthorized, None);
             text(
                 StatusCode::FORBIDDEN,
                 &Refusal::new(branch_ref, Code::Unauthorized).line(),
@@ -494,23 +510,28 @@ where
         // upstream state is consulted. The branch name itself is already client supplied, while
         // no hidden OID, path, or rule detail is used in these refusals.
         let command = request.commands[0].clone();
+        let is_default = command.name == branch_ref;
+        let refuse = |refusal: Refusal| {
+            audit_refused(refusal.code, Some(is_default));
+            outcome.respond(&[refusal])
+        };
         if request.push_options
             || request.commands.len() != 1
             || (command_branch(&command.name).is_none()
                 && tags::command_tag(&command.name).is_none())
         {
-            return outcome.respond(&[Refusal::new(&outcome.refs[0], Code::Branch)]);
+            return refuse(Refusal::new(&outcome.refs[0], Code::Branch));
         }
         if pack.len > app.gw.cfg.max_push_bytes {
-            return outcome.respond(&[Refusal::new(&command.name, Code::PushTooLarge)]);
+            return refuse(Refusal::new(&command.name, Code::PushTooLarge));
         }
         let shallow_oids = request.shallow_oids;
-        if command.name == branch_ref && (command.is_delete() || command.old == ZERO_ID) {
-            return outcome.respond(&[Refusal::with(
+        if is_default && (command.is_delete() || command.old == ZERO_ID) {
+            return refuse(Refusal::with(
                 &command.name,
                 Code::Branch,
                 "the default branch only accepts fast-forward updates",
-            )]);
+            ));
         }
         // Count only a push whose body and command have passed the cheap checks above. The
         // admission check was deliberately non-recording, so a saturated permit or malformed
@@ -520,7 +541,7 @@ where
         if let Some(key) = rate_key {
             if let Err(_wait) = app.limits.allow_push(&key) {
                 tracing::info!(user_id = %log_id(user), "push refused: rate limit");
-                return outcome.respond(&[Refusal::with(branch_ref, Code::RateLimit, TOO_MANY)]);
+                return refuse(Refusal::with(&branch_ref, Code::RateLimit, TOO_MANY));
             }
         }
         let keepalive = if outcome.sideband {
@@ -562,9 +583,9 @@ where
         Streamed::response(task, every, outcome, received)
     }
 
-    /// Validation and write ([`App::run_push`]), timed as `push.run`, with its log line; the
-    /// result as a [`Finished`], rendered by the caller as a whole response or after keepalive
-    /// packets.
+    /// Validation and write ([`App::run_push`]), timed as `push.run`, with its log line and audit
+    /// event; the result as a [`Finished`], rendered by the caller as a whole response or after
+    /// keepalive packets.
     #[allow(clippy::too_many_arguments)]
     async fn process(
         &self,
@@ -577,11 +598,12 @@ where
         pack: &PackFile,
     ) -> Finished {
         self.record_push(&s.cache_key());
+        let seen = Seen::default();
         let run: Pin<Box<dyn Future<Output = Result<Verdict>> + Send + '_>> =
             if tags::command_tag(&command.name).is_some() {
-                Box::pin(self.run_tag_push(s, user, identity, command, work, pack))
+                Box::pin(self.run_tag_push(s, user, identity, command, work, pack, &seen))
             } else {
-                Box::pin(self.run_push(s, user, identity, command, shallow_oids, work, pack))
+                Box::pin(self.run_push(s, user, identity, command, shallow_oids, work, pack, &seen))
             };
         let pushed = telemetry::timed(Phase::PushRun, CatchPanic(run), |r| match r {
             Ok(Ok(Verdict::Accepted { .. })) => PhaseOutcome::Ok,
@@ -596,9 +618,30 @@ where
         })
         .await;
         let pushed = pushed.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let verdict = match &pushed {
+            Ok(Verdict::Accepted { tip, .. }) => Some(("accepted", Some(tip.as_str()), vec![])),
+            Ok(Verdict::Refused(r)) => Some(("refused", None, r.iter().map(|r| r.code).collect())),
+            Ok(Verdict::Unknown) => Some(("unknown", None, vec![])),
+            Ok(Verdict::Http(_)) | Err(_) => None,
+        };
+        if let Some((result, head_after, refusals)) = verdict {
+            audit::Write {
+                operation: "push",
+                result,
+                tenant: &s.tenant,
+                identity,
+                person: seen.person.get().map(String::as_str),
+                default_branch: Some(
+                    command_branch(&command.name) == Some(s.tenant.default_branch()),
+                ),
+                head_before: seen.head.get().map(String::as_str),
+                head_after,
+                refusals,
+            }
+            .record();
+        }
         match pushed {
-            Ok(Verdict::Accepted { head, new, note }) => {
-                let _ = (&head, &new);
+            Ok(Verdict::Accepted { note, .. }) => {
                 tracing::info!(user_id = %log_id(user), "push accepted");
                 let mut messages: Vec<String> = note.iter().map(|n| n.to_string()).collect();
                 if let Some(notice) = self.envelope_notice(&s.tenant).await {
@@ -641,12 +684,13 @@ where
         }
     }
 
-    /// Pre-body sizing only. Authorization is repeated on a fresh snapshot under the lock.
+    /// Directory name and pre-body sizing only. Authorization is repeated on a fresh snapshot
+    /// under the lock.
     async fn may_write_somewhere(
         &self,
         s: &RepoSession,
         identity: &AuthenticatedIdentity,
-    ) -> Result<bool, Response<Body>> {
+    ) -> Result<(Option<String>, bool), Response<Body>> {
         let repo = s.cache_key();
         let default_branch = s.tenant.default_branch();
         let snapshot = self
@@ -668,8 +712,11 @@ where
             Ok(acl) => acl,
             Err(e) => return Err(self.rules_failure(s, &identity.person, &e).await),
         };
-        Ok(Self::resolve_name(&default_acl, identity)
-            .is_ok_and(|person| default_acl.may_write_somewhere(&person)))
+        let person = Self::resolve_name(&default_acl, identity).ok();
+        let may_write = person
+            .as_deref()
+            .is_some_and(|person| default_acl.may_write_somewhere(person));
+        Ok((person, may_write))
     }
 
     /// Wait for the repository write lock. The body and pack have already been read at this point:
@@ -716,6 +763,7 @@ where
         shallow_oids: &[String],
         work: Work,
         pack: &PackFile,
+        seen: &Seen,
     ) -> Result<Verdict> {
         let app = self;
         let branch_ref = cmd.name.clone();
@@ -755,6 +803,7 @@ where
             Ok(None) => return refuse(Code::Unauthorized),
             Err(response) => return Ok(Verdict::Http(response)),
         };
+        let _ = seen.person.set(policy.person.clone());
         let default = s.tenant.default_branch();
         let is_main = target_branch == default;
         let creating = cmd.old == ZERO_ID && !cmd.is_delete();
@@ -788,6 +837,7 @@ where
             }
             view.head.clone()
         };
+        let _ = seen.head.set(head.clone());
         let facets_path = app
             .gw
             .facets
@@ -1364,11 +1414,7 @@ where
                         notify,
                     )
                     .await;
-                    return Ok(Verdict::Accepted {
-                        head,
-                        new: cmd.new.clone(),
-                        note,
-                    });
+                    return Ok(Verdict::Accepted { tip, note });
                 }
                 // Synchronize and publish while the push lock is still held. Readers must never
                 // observe a new upstream head with an old policy snapshot. Fan-out is deferred
@@ -1613,11 +1659,7 @@ where
                         &policy,
                     )
                     .await;
-                Ok(Verdict::Accepted {
-                    head,
-                    new: cmd.new.clone(),
-                    note,
-                })
+                Ok(Verdict::Accepted { tip, note })
             }
             PushOutcome::Unknown => Ok(Verdict::Unknown),
             PushOutcome::Refused { .. } => {
@@ -2471,11 +2513,20 @@ fn validate_linear_chain(
     expected_parent == new_tip
 }
 
+/// What [`App::run_push`] knew when it gave its verdict, for the audit event.
+#[derive(Default)]
+struct Seen {
+    /// Directory name used for the permission checks.
+    person: OnceLock<String>,
+    /// Upstream tip of the pushed branch before the push (zero id for a creation).
+    head: OnceLock<String>,
+}
+
 enum Verdict {
-    /// Written: the upstream tip is the replayed commit. `note`: fixed warning for the client.
+    /// Written: the upstream tip is the replayed commit (`tip`, zero id for a deletion). `note`:
+    /// fixed warning for the client.
     Accepted {
-        head: String,
-        new: String,
+        tip: String,
         note: Option<&'static str>,
     },
     Refused(Vec<Refusal>),

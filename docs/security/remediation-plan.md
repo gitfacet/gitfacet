@@ -172,7 +172,7 @@ Unit tests to add (`identity.rs`, `tests` module): startup refused without domai
 | B4.9 | SEC-26.3 | At startup, if `OIDC_CLI_CLIENT_SECRET` is defined: `warn!` "published without authentication; only put a desktop client secret there". |
 | B4.10 | SEC-26.4 | `acl_store.rs:755-773`: refuse a rules file of more than 64 KiB (`cat-file -s` before `cat-file blob`) → closest existing `RulesError`, 503. |
 
-SEC-26.6 (author of the commits): product decision, no code without arbitration (§ 12).
+SEC-26.6 (author of the commits): decided (Q-67). Commits are left untouched, and the gateway emits an audit event that names the authenticated person ([observability](../observability.md#audit-event)).
 
 ### B5. `git` and state folder — new `gitcmd.rs`, `config.rs`, `acl_store.rs`
 
@@ -620,6 +620,6 @@ Wave 2 is done when **all** of this is true, with proof in the PR:
 | 3 | SEC-02 | Settle point 5 of ADR-006: identity = short identifier, full email, or `sub`. Necessary before multi-tenant. |
 | 4 | SEC-07, § 7.5 | Choose: signed internal route, or issuance of the GitHub tokens in the gateway. |
 | 5 | SEC-09 | Validate the linking flow of § 7.1 and the new schema before writing the code of the GitHub App. |
-| 6 | SEC-26.6 | Should the commit author be bound to the authenticated identity (refusal, or a simple `Pushed-By:` line)? |
+| 6 | SEC-26.6 | **Decided (Q-67):** neither. The commit author is left untouched and the gateway log names who pushed. The operator still has to route the `gitfacet::audit` events to durable storage. |
 | 7 | SEC-18 | Should we aim for a minimal image (ticket), or stay on the josh image with continuous scanning? |
 | 8 | Rotation | If the repository has already received fork PRs with CI active: consider `RAILWAY_TOKEN` and the upstream token as exposed and renew them. |
