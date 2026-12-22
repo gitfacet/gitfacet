@@ -55,7 +55,9 @@ def summarize_k_timings(timings):
 def cold_rebuild_metrics(one_facet_wall_seconds=None, facet_count=0, workers=0,
                          graph_write_seconds=0.0, policy_history_seconds=0.0,
                          projection_wall_seconds=0.0, total_wall_seconds=0.0,
-                         gateway_first_successful_read_seconds=None):
+                         gateway_first_successful_read_seconds=None,
+                         gateway_first_read_caller=None,
+                         gateway_first_facet_read_after_warmup_seconds=None):
     """Keep the three cold-rebuild interpretations explicit in reports."""
     return {
         "one_facet_wall_seconds": one_facet_wall_seconds,
@@ -66,6 +68,8 @@ def cold_rebuild_metrics(one_facet_wall_seconds=None, facet_count=0, workers=0,
         "projection_wall_seconds": projection_wall_seconds,
         "total_wall_seconds": total_wall_seconds,
         "gateway_first_successful_read_seconds": gateway_first_successful_read_seconds,
+        "gateway_first_read_caller": gateway_first_read_caller,
+        "gateway_first_facet_read_after_warmup_seconds": gateway_first_facet_read_after_warmup_seconds,
     }
 
 
@@ -503,6 +507,11 @@ def live_gateway_matrix(base, manifest, work, repeats, probe_budget, probes, gat
             clone, timings, error = None, [], str(exc)
         all_timings.extend(timings)
         report = {"persona": person, "error": error, "timings": timings}
+        if clone is not None:
+            code, count, _, _ = git(["rev-list", "--count", "HEAD"], cwd=clone)
+            if code == 0:
+                report["head_commit_count"] = int(count.strip())
+                report["fixture_commit_delta"] = int(count.strip()) - int(manifest.get("total_commits", 0))
         if clone is not None and gateway_container and gateway_store_paths is None:
             try:
                 gateway_store_paths = (
@@ -911,8 +920,14 @@ def run(args):
             leak_count = gateway_leaks + namespace_leak_count
             for report in clone_reports:
                 if report.get("timings"):
-                    cold_rebuild["gateway_first_successful_read_seconds"] = report["timings"][0]
+                    cold_rebuild["gateway_first_facet_read_after_warmup_seconds"] = report["timings"][0]
                     break
+            if args.gateway_first_read_seconds is not None:
+                cold_rebuild["gateway_first_successful_read_seconds"] = args.gateway_first_read_seconds
+                cold_rebuild["gateway_first_read_caller"] = args.gateway_first_read_caller or "unknown"
+            elif cold_rebuild.get("gateway_first_facet_read_after_warmup_seconds") is not None:
+                cold_rebuild["gateway_first_successful_read_seconds"] = cold_rebuild["gateway_first_facet_read_after_warmup_seconds"]
+                cold_rebuild["gateway_first_read_caller"] = "bench"
             accepted_pushes = [record for record in push_sequence if record.get("returncode") == 0]
             publication_records = [record for record in accepted_pushes if record.get("publication")]
             publication_evidence = {
@@ -925,6 +940,8 @@ def run(args):
                 else "missing-per-push",
             }
             if args.gateway_log and Path(args.gateway_log).is_file():
+                if not gateway_store_paths:
+                    raise RuntimeError("gateway store paths were not resolved before maintenance settle")
                 maintenance_settle = settle_gateway_maintenance(
                     args.gateway_container, args.gateway_log, gateway_store_paths
                 )
@@ -1008,6 +1025,11 @@ def run(args):
             "grant_stats_by_k": summarize_k_timings(grant_timings),
             "revoke_stats_by_k": summarize_k_timings(revoke_timings),
             "first_permission_push": next((e for bucket in grant_timings.values() for e in bucket if e.get("cold")), None),
+            "cold_permission_push_context": "first push for each K after the gateway smoke clone and smoke push",
+            "gateway_fixture_commit_deltas": [
+                report["fixture_commit_delta"] for report in clone_reports
+                if "fixture_commit_delta" in report
+            ],
             "cold_rebuild": cold_rebuild,
             "incremental_projection": incremental_projection,
             "publication_evidence": publication_evidence,
@@ -1057,6 +1079,8 @@ def main():
     p.add_argument("--gateway-storage", help="gateway directory containing main.git and facets.git")
     p.add_argument("--gateway-container", help="container that owns --gateway-storage")
     p.add_argument("--gateway-log", help="gateway log captured during a gateway-http run")
+    p.add_argument("--gateway-first-read-seconds", type=float)
+    p.add_argument("--gateway-first-read-caller")
     p.add_argument("--gateway-url", "--gateway-base", dest="gateway_url")
     p.add_argument("--report-out", required=True)
     p.add_argument("--repeats", type=int, default=3)

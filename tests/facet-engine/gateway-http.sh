@@ -16,6 +16,7 @@ CONT="$PROJECT-gateway"
 GW=""
 LOG_PID=""
 EARLY_DIR=""
+EARLY_READ_SECONDS=""
 AUTO_STORAGE=0
 AUTO_OUT=0
 [ -n "${GATEWAY_HTTP_STORAGE:-}" ] || AUTO_STORAGE=1
@@ -76,9 +77,17 @@ docker logs -f "$CONT" >"$LOG" 2>&1 & LOG_PID=$!
 # Verify the complete writable path before spending time on the security probes and matrix.
 # This catches upstream ownership and service-token failures at the first real write.
 EARLY_DIR="$(mktemp -d)"
-if ! early_error=$(git clone --quiet "http://admin:x@127.0.0.1:$port/private/depot.git" "$EARLY_DIR/repo" 2>&1 \
-  && git -C "$EARLY_DIR/repo" config user.name GatewaySmoke \
+early_read_started="$(python3 -c 'import time; print(time.perf_counter())')"
+if ! early_error=$(git clone --quiet "http://admin:x@127.0.0.1:$port/private/depot.git" "$EARLY_DIR/repo" 2>&1); then
+  echo "gateway-http early writable push failed" >&2
+  printf '%s\n' "$early_error" >&2
+  docker logs "$CONT" 2>&1 | grep -Ei 'service token|upstream|push|write' | tail -50 >&2 || true
+  exit 1
+fi
+EARLY_READ_SECONDS="$(python3 -c 'import time,sys; print(f"{time.perf_counter()-float(sys.argv[1]):.6f}")' "$early_read_started")"
+if ! early_error=$(git -C "$EARLY_DIR/repo" config user.name GatewaySmoke \
   && git -C "$EARLY_DIR/repo" config user.email gateway-smoke@example.test \
+  && mkdir -p "$EARLY_DIR/repo/facet-000" \
   && printf 'gateway-http smoke %s\n' "$$" >"$EARLY_DIR/repo/facet-000/gateway-http-smoke-$$.txt" \
   && git -C "$EARLY_DIR/repo" add . \
   && git -C "$EARLY_DIR/repo" commit -q -m gateway-http-smoke \
@@ -90,5 +99,6 @@ if ! early_error=$(git clone --quiet "http://admin:x@127.0.0.1:$port/private/dep
 fi
 python3 "$ROOT_DIR/tests/facet-engine/bench.py" --profile "$PROFILE" --mode gateway-http \
   --gateway-url "$GW/private/depot.git" --gateway-storage /tmp/git-acl --gateway-container "$CONT" --gateway-log "$LOG" \
+  --gateway-first-read-seconds "$EARLY_READ_SECONDS" --gateway-first-read-caller admin \
   --out "$OUT" --report-out "$REPORT" --repeats "${GATEWAY_SAMPLES:-3}" \
   --probe-count "${GATEWAY_PROBE_COUNT:-100000}"

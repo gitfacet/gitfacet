@@ -158,6 +158,32 @@ class BenchParsingTests(unittest.TestCase):
                 permission = bench.push_with_publication("remote", event, pathlib.Path(temp), 1, "GRANT", 2, False, str(log))
             self.assertTrue(permission["transition_valid"])
 
+    def test_gateway_failure_without_store_path_is_reported_before_settle(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            (root / "repo.git").mkdir()
+            (root / "manifest.json").write_text(json.dumps({
+                "seed": 1, "facets": [], "total_commits": 1, "hidden_oids": [],
+                "secret_markers": [], "grant_revoke_events": [],
+            }))
+            log = root / "gateway.log"
+            log.write_text("gateway ready\n")
+            args = mock.Mock(
+                out=str(root), mode="gateway-http", gateway_url="http://gateway/repo.git", engine_bin=None,
+                gateway_log=str(log), gateway_storage="/tmp/git-acl", gateway_container="gateway",
+                report_out=str(root / "benchmark.json"), tmp_dir=None, profile="quick",
+                probe_count=0, repeats=1, jobs=1, gateway_first_read_seconds=None,
+                gateway_first_read_caller=None,
+            )
+            empty_timings = {str(k): [] for k in (1, 10, 100, 500)}
+            matrix = ([], 0, [{"persona": "admin", "error": "clone failed", "timings": []}],
+                      empty_timings, empty_timings, [], None)
+            with mock.patch.object(bench, "live_gateway_matrix", return_value=matrix):
+                with self.assertRaisesRegex(RuntimeError, "store paths were not resolved"):
+                    bench.run(args)
+            report = json.loads((root / "benchmark.json").read_text())
+            self.assertEqual(report["metrics"]["clone_reports"][0]["error"], "clone failed")
+
 
 if __name__ == "__main__":
     unittest.main()
