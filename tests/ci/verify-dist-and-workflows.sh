@@ -264,6 +264,15 @@ assert review_job.get("runs-on") == review_runner and review_job.get("timeout-mi
 assert review_job.get("permissions") == {"contents": "read", "pull-requests": "write"}
 assert "github.event_name == 'pull_request'" in str(review_job.get("if") or "")
 
+# The load campaign never uses a billed GitHub-hosted runner, not even as a fallback.
+load_jobs = workflows["load.yml"]["jobs"]
+assert set(load_jobs) == {"selection_guard", "p1_scenario", "engine_cli", "gateway_http"}
+for job_id, job in load_jobs.items():
+    expected = "${{ vars.GITFACET_CI_RUNNER }}" if job_id == "selection_guard" else "${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER }}"
+    assert job["runs-on"] == expected, f"load.yml:{job_id}: runs-on {job['runs-on']!r}"
+    if job_id != "selection_guard":
+        assert any("require-free-disk.sh" in str(s.get("run") or "") for s in job["steps"]), f"load.yml:{job_id}: no free disk check"
+
 # Kani must stay on a hosted runner and report a result even for a docs-only pull request.
 kani_wf = workflows["formal-kani.yml"]
 events = kani_wf.get("on", kani_wf.get(True))
@@ -907,7 +916,7 @@ trap - EXIT
 echo "=== 2c. AI reviewer unit tests (scripts/ai-review) ==="
 python3 -m unittest discover -s scripts/ai-review/tests
 
-echo "=== 2d. Load campaign tooling tests (tests/facet-engine, tests/e2e/load) ==="
+echo "=== 2e. Load campaign tooling tests (tests/facet-engine, tests/e2e/load) ==="
 python3 -m unittest discover -s tests/facet-engine
 bash tests/e2e/load/test_cases.sh
 fi

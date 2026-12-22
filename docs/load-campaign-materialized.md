@@ -132,10 +132,16 @@ maintenance evidence, and P1 writer output. With `campaign=true`, it runs a seco
 The engine-cli job uses an optimized release driver and records cold rebuild and incremental
 projection evidence. The gateway-http job installs the Rust toolchain needed by the fixture
  generator, starts a writable HTTP upstream and the distributable gateway, then records live
-Smart-HTTP samples. Each job has its own timeout, resource report, disk cleanup, and artifact with
+Smart-HTTP samples. Each job has its own timeout, resource report, free disk check, and artifact with
 `if: always()`. The jobs use `needs` and `always()` so a failed earlier job does not suppress later
-campaign evidence. `runner=default` preserves the configured runner fallback. `runner=ubuntu-latest`
-selects the dedicated hosted VM.
+campaign evidence.
+
+Every job runs on the self-hosted runner named by `GITFACET_CI_HEAVY_RUNNER` or
+`GITFACET_CI_RUNNER`. There is no fallback to a billed GitHub-hosted runner. Start the workflow only
+when no `ci` run is active: both use the same machine, and a shared machine also distorts the
+measures. A job stops before any work when the runner has less than 20 GiB free for the large
+profile, or 8 GiB for the small one. A large campaign keeps the machine busy for several hours, so
+start one `part` at a time when pull requests are waiting.
 
 ```bash
 gh workflow run load.yml --repo gitfacet/gitfacet --ref main \
@@ -201,9 +207,9 @@ first successful read after an empty gateway cache. Incremental rows are indepen
 in-scope and out-of-scope series with sequential and fan-out wall times, policy-history time,
 process-startup probe time, objects, bytes, and measured path counts.
 
-Expected large-profile planning bounds are approximately 150 minutes and 10--14 GiB peak workspace
-for P1/scenarios, 180 minutes and 14--18 GiB for the release engine benchmark, and 180 minutes and
-14--18 GiB for gateway-http. The small P1 uses a 3 GiB tmpfs, so its cache-volume check does not
+The large-profile job limits are 240 minutes for P1/scenarios and 300 minutes for the engine
+benchmark and for gateway-http. The expected peak workspace is 10--14 GiB for P1/scenarios and
+14--18 GiB for each of the two others. The small P1 uses a 3 GiB tmpfs, so its cache-volume check does not
 prove the persistent 12 GiB capacity gate. Only the large P1 profile uses a volume for that gate.
 The large P1 gateway limit is 6 GiB with 512 pids and a Docker volume. The gateway-http runner uses
 4 GiB with 512 pids and a 3 GiB tmpfs.
@@ -217,7 +223,7 @@ history-dependent times scale by the month-to-quick commit ratio, while per-face
 Gateway HTTP has six persona clone rounds, 34 permission pushes by default (one setup pair and
 four warm rounds of four pairs), and the configured security probe budget across six categories.
 The report's measured per-operation medians and p95 values are multiplied by those counts and
-compared with the 150-minute P1 and 180-minute engine and gateway bounds. If any estimate exceeds
+compared with the 240-minute P1 and 300-minute engine and gateway limits. If any estimate exceeds
 70 percent of its job bound, split that job before starting the large campaign.
 The gateway-http runner uses 4 GiB by default with the same pids and tmpfs limits. These are
 planning bounds. The 12 GiB cache limit remains a release gate, so exceeding it is a NO-GO.
