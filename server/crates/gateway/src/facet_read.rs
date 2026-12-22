@@ -116,7 +116,10 @@ fn expected_facet_commit(value: &Value, actual: gitacl_core::Oid) -> Option<Resp
     let Some(expected) = expected.as_str() else {
         return Some(bad_request("invalid_expected_facet_commit"));
     };
-    if gitacl_core::Oid::from_hex(expected).ok() != Some(actual) {
+    let Some(expected) = gitacl_core::Oid::from_hex(expected).ok() else {
+        return Some(bad_request("invalid_expected_facet_commit"));
+    };
+    if expected != actual {
         return Some(
             Response::builder()
                 .status(StatusCode::CONFLICT)

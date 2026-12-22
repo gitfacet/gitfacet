@@ -230,6 +230,7 @@ mod kani_proofs {
 
     #[kani::proof]
     #[kani::unwind(4)]
+    #[kani::solver(kissat)]
     fn kani_service_never_admin_in_scope_or_path() {
         let root_role = role(kani::any());
         let group_role = role(kani::any());

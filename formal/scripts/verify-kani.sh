@@ -11,8 +11,11 @@ elif [[ $# -ne 0 ]]; then
   echo "usage: $0 [--clean]" >&2
   exit 2
 fi
-mkdir -p "$TARGET" "$ROOT/.kani-results"
-RESULTS="$ROOT/.kani-results"
+mkdir -p "$TARGET"
+RESULTS="$TARGET/results"
+rm -rf "$RESULTS"
+mkdir -p "$RESULTS"
+KANI_MEMORY_LIMIT_KB="${KANI_MEMORY_LIMIT_KB:-12582912}"
 
 # Frozen proof inventory. Any source proof added or removed must update this table deliberately.
 declare -A PACKAGE=(
@@ -31,8 +34,25 @@ declare -A PACKAGE=(
   [kani_freshness_never_serves_when_fenced_or_mismatched]=gitfacet-engine
   [kani_fanout_and_lower_oid_algebraic]=gitfacet-engine
 )
-# Heavy harnesses are serialized on ubuntu-latest (4 vCPU, 16 GiB RAM). The order is descending
-# measured memory from the last run, with conservative defaults for a cold runner.
+# Heavy harnesses are serialized on ubuntu-latest (4 vCPU, 16 GiB RAM). Each process is capped at
+# 12 GiB so a pathological proof fails explicitly instead of exhausting the shared runner.
+declare -A COVERS=(
+  [kani_compile_check_rejects_unsafe_chars_and_dot_segments]=2
+  [kani_fresh_child_visibility_is_sound_for_exact_exclusions]=3
+  [kani_period_start_revocation_and_invalid_head_fail_closed]=2
+  [kani_cell_of_returns_deepest_present_ancestor_or_none]=2
+  [kani_side_branch_rejects_policy_paths]=2
+  [kani_touches_hidden_protects_hidden_paths]=2
+  [kani_cap_never_allows_service_admin]=1
+  [kani_apply_inherit_false_severs_previous_role]=1
+  [kani_service_never_admin_in_scope_or_path]=1
+  [kani_replay_check_path_validation_rejects_escape]=2
+  [kani_cache_key_injective_across_tenants_and_repos]=2
+  [kani_bloom_indices_in_bounds_and_conservative_on_malformed]=2
+  [kani_freshness_never_serves_when_fenced_or_mismatched]=1
+  [kani_fanout_and_lower_oid_algebraic]=2
+)
+
 declare -A HEAVY=(
   [kani_apply_inherit_false_severs_previous_role]=1
   [kani_service_never_admin_in_scope_or_path]=1
@@ -46,7 +66,8 @@ declare -A HEAVY=(
 
 mapfile -t discovered < <(grep -RhoE 'fn kani_[A-Za-z0-9_]+' "$SERVER/crates" --include='*.rs' | awk '{print $2}' | sort -u)
 mapfile -t expected < <(printf '%s\n' "${!PACKAGE[@]}" | sort -u)
-if [[ "${#discovered[@]}" -ne "${#expected[@]}" ]] || ! diff -u <(printf '%s\n' "${discovered[@]}") <(printf '%s\n' "${expected[@]}"); then
+proof_count=$(grep -RhcE '^[[:space:]]*#\[kani::proof\]' "$SERVER/crates" --include='*.rs' | awk '{sum += $1} END {print sum + 0}')
+if [[ "${#discovered[@]}" -ne "${#expected[@]}" || "$proof_count" -ne "${#expected[@]}" ]] || ! diff -u <(printf '%s\n' "${discovered[@]}") <(printf '%s\n' "${expected[@]}"); then
   echo "Kani harness inventory differs from the frozen list" >&2
   exit 1
 fi
@@ -54,31 +75,41 @@ fi
 run_one() {
   local harness=$1 package=${PACKAGE[$1]} log="$RESULTS/$1.log" time_file="$RESULTS/$1.time" start end rc=0
   start=$(date +%s%N)
-  set +e
   local harness_target="$TARGET/$package"
   mkdir -p "$harness_target"
-  /usr/bin/time -v -o "$time_file" \
+  echo "BEGIN $harness"
+  set +e
+  runner=(timeout --signal=TERM --kill-after=20s "${KANI_TIMEOUT_SECONDS:-300}s")
+  if command -v prlimit >/dev/null 2>&1; then
+    runner=(prlimit "--as=$((KANI_MEMORY_LIMIT_KB * 1024))" -- "${runner[@]}")
+  fi
+  "${runner[@]}" \
+    /usr/bin/time -v -o "$time_file" \
     env CARGO_TARGET_DIR="$harness_target" cargo --locked kani --manifest-path "$SERVER/Cargo.toml" -p "$package" \
-      --harness "$harness" --jobs 4 --output-format terse >"$log" 2>&1
-  rc=$?
+      --harness "$harness" --jobs 4 --output-format terse 2>&1 | tee "$log"
+  rc=${PIPESTATUS[0]}
   set -e
   end=$(date +%s%N)
-  local elapsed=$(( (end-start)/1000000 )) rss
-  rss=$(awk -F: '/Maximum resident set size/ {gsub(/^[ \t]+/,"",$2); print $2; exit}' "$time_file")
-  if grep -Eiq 'cover[^\n]*(not[[:space:]]+satisfied|unreachable|uncovered|failed)' "$log"; then rc=1; fi
+  local elapsed=$(( (end-start)/1000000 )) rss covers actual expected
+  rss=$(awk -F: '/Maximum resident set size/ {gsub(/^[ \t]+/,"",$2); print $2; exit}' "$time_file" 2>/dev/null || true)
+  covers=$(grep -Eo '\*\* [0-9]+ of [0-9]+ cover properties satisfied' "$log" | tail -1 || true)
+  actual=$(sed -nE 's/\*\* ([0-9]+) of ([0-9]+) cover properties satisfied/\1/p' <<<"$covers")
+  expected=$(sed -nE 's/\*\* ([0-9]+) of ([0-9]+) cover properties satisfied/\2/p' <<<"$covers")
+  if [[ -z "$covers" || "$actual" != "${COVERS[$harness]}" || "$expected" != "${COVERS[$harness]}" ]]; then rc=1; fi
   if ! grep -Eiq 'VERIFICATION.*SUCCESSFUL|verification successful|proof harness.*succeeded' "$log"; then rc=1; fi
-  printf '%s\t%s\t%s\t%s\n' "$harness" "$rc" "$elapsed" "${rss:-unknown}" >"$RESULTS/$1.result"
+  local memory_note=""
+  if [[ -n "$rss" ]] && (( rss >= KANI_MEMORY_LIMIT_KB )); then
+    memory_note=" memory_exceeded"
+    rc=1
+  elif [[ "$rc" -eq 137 || "$rc" -eq 139 ]]; then
+    memory_note=" memory_exceeded"
+    rc=1
+  fi
+  printf '%s\t%s\t%s\t%s\t%s/%s%s\n' "$harness" "$rc" "$elapsed" "${rss:-unknown}" "${actual:-0}" "${expected:-0}" "$memory_note" >"$RESULTS/$1.result"
+  echo "END $harness result=$rc time_ms=$elapsed peak_rss_kb=${rss:-unknown} covers=${actual:-0}/${expected:-0}${memory_note}"
   return "$rc"
 }
 
-run_group() {
-  local harnesses=("$@") pids=() h rc=0
-  for h in "${harnesses[@]}"; do
-    run_one "$h" & pids+=("$!")
-  done
-  for p in "${pids[@]}"; do wait "$p" || rc=1; done
-  return "$rc"
-}
 
 light=()
 heavy=()
@@ -104,13 +135,20 @@ pids=()
 if ((${#light_acl[@]})); then run_serial "${light_acl[@]}" & pids+=("$!"); fi
 if ((${#light_core[@]})); then run_serial "${light_core[@]}" & pids+=("$!"); fi
 if ((${#light_engine[@]})); then run_serial "${light_engine[@]}" & pids+=("$!"); fi
-failed=${failed:-0}
+failed=0
 for p in "${pids[@]}"; do wait "$p" || failed=1; done
 for h in "${heavy[@]}"; do run_one "$h" || failed=1; done
 
 printf '\nKani harness results\n'
-printf 'harness\tresult\ttime_ms\tpeak_rss_kb\n'
-for h in "${expected[@]}"; do cat "$RESULTS/$h.result"; done
+printf 'harness\tresult\ttime_ms\tpeak_rss_kb\tcovers\n'
+for h in "${expected[@]}"; do
+  if [[ -f "$RESULTS/$h.result" ]]; then
+    cat "$RESULTS/$h.result"
+  else
+    printf '%s\t1\tabsent\tabsent\t0/%s\n' "$h" "${COVERS[$h]}"
+    failed=1
+  fi
+done
 if (( failed != 0 )); then
   echo "Kani verification failed" >&2
   exit 1

@@ -714,7 +714,9 @@ mod tests {
             .expect_err("unsupported group version");
             assert_eq!(
                 err.to_string(),
-                format!(".org/groups/dev.yaml: version must be 1 (found {version})")
+                format!(
+                    ".org/groups/dev.yaml: invalid version ({version}) (groups require version: 1)"
+                )
             );
         }
     }

@@ -64,10 +64,24 @@ impl Layer {
             .iter()
             .map(|&v| u32::from_be_bytes(v) as usize)
             .collect();
-        if ends.last().copied()? != bits.len() || !ends.is_sorted() {
+        let oids = ids.as_chunks::<20>().0.to_vec();
+        Self::from_parts(oids, ends, bits, hashes)
+    }
+
+    fn from_parts(
+        oids: Vec<[u8; 20]>,
+        ends: Vec<usize>,
+        bits: Vec<u8>,
+        hashes: u32,
+    ) -> Option<Self> {
+        if oids.len() != ends.len()
+            || !(1..=16).contains(&hashes)
+            || ends.last().copied()? != bits.len()
+            || !ends.is_sorted()
+            || ends.iter().any(|end| *end > bits.len())
+        {
             return None;
         }
-        let oids = ids.as_chunks::<20>().0.to_vec();
         Some(Self {
             oids,
             ends,
@@ -79,13 +93,6 @@ impl Layer {
     fn excludes(&self, commit: Oid, paths: &Paths) -> Option<bool> {
         let i = self.oids.binary_search(&commit.0).ok()?;
         if self.hashes == 0 || i >= self.ends.len() {
-            return None;
-        }
-        // A chain with an out-of-order or out-of-bounds cumulative end is malformed even when
-        // the queried OID happens to use an earlier valid entry.
-        if self.ends.windows(2).any(|pair| pair[0] > pair[1])
-            || self.ends.iter().any(|end| *end > self.bits.len())
-        {
             return None;
         }
         let start = if i == 0 { 0 } else { self.ends[i - 1] };
@@ -289,18 +296,19 @@ mod kani_proofs {
         let end_a = kani::any::<usize>();
         let end_b = kani::any::<usize>();
         let paths = Paths(vec![(h1 as u32, h2 as u32)]);
-        let layer = Layer {
-            oids: vec![[0; 20]],
-            ends: vec![end_a, end_b],
-            bits: vec![0; bit_len],
-            hashes: hashes as u32,
-        };
-        let result = layer.excludes(Oid::ZERO, &paths);
+        let layer = Layer::from_parts(
+            vec![[0; 20]],
+            vec![end_a, end_b],
+            vec![0; bit_len],
+            hashes as u32,
+        );
         let malformed = hashes == 0 || end_a > end_b || end_b > bit_len;
         kani::cover!(malformed);
         kani::cover!(!malformed);
         if malformed {
-            assert!(result.is_none());
+            assert!(layer.is_none());
+        } else {
+            assert!(layer.unwrap().excludes(Oid::ZERO, &paths).is_some());
         }
     }
 }

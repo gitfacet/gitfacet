@@ -1095,7 +1095,7 @@ async fn facet_blob_expected_commit_pins_are_atomic_and_hide_unauthorized_resour
         "pin-hidden-0000001",
     )
     .await;
-    assert_eq!(hidden, StatusCode::NOT_FOUND);
+    assert_eq!(hidden, StatusCode::CONFLICT);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1335,6 +1335,57 @@ async fn non_default_branch_reads_enforce_main_policy_and_missing_hidden_equival
     assert_eq!(orphan_blob_st, missing_blob_st);
     assert_eq!(hidden_blob_body, missing_blob_body);
     assert_eq!(orphan_blob_body, missing_blob_body);
+
+    // Pin validation happens before path lookup, so a hidden and an absent path have the same
+    // response for a stale pin. With a current pin, the single-path endpoint remains a uniform
+    // 404 while the batch endpoint represents each missing value as JSON null.
+    let stale_pin = "0".repeat(40);
+    let (stale_hidden_st, stale_hidden_body) = post_signed(
+        addr,
+        "/internal/facet/blob",
+        json!({ "repo_path": "org/repo", "branch": "feature/eng", "caller": caller("bob"), "path": "secret/flag.txt", "expected_facet_commit": stale_pin }),
+        "bob-stale-hidden-1",
+    )
+    .await;
+    let (stale_absent_st, stale_absent_body) = post_signed(
+        addr,
+        "/internal/facet/blob",
+        json!({ "repo_path": "org/repo", "branch": "feature/eng", "caller": caller("bob"), "path": "missing.txt", "expected_facet_commit": "0".repeat(40) }),
+        "bob-stale-absent-1",
+    )
+    .await;
+    assert_eq!(stale_hidden_st, StatusCode::CONFLICT);
+    assert_eq!(stale_absent_st, stale_hidden_st);
+    assert_eq!(stale_absent_body, stale_hidden_body);
+
+    let (current_hidden_st, current_hidden_body) = post_signed(
+        addr,
+        "/internal/facet/blob",
+        json!({ "repo_path": "org/repo", "branch": "feature/eng", "caller": caller("bob"), "path": "secret/flag.txt" }),
+        "bob-current-hidden-1",
+    )
+    .await;
+    let (current_absent_st, current_absent_body) = post_signed(
+        addr,
+        "/internal/facet/blob",
+        json!({ "repo_path": "org/repo", "branch": "feature/eng", "caller": caller("bob"), "path": "missing.txt" }),
+        "bob-current-absent-1",
+    )
+    .await;
+    assert_eq!(current_hidden_st, StatusCode::NOT_FOUND);
+    assert_eq!(current_absent_st, current_hidden_st);
+    assert_eq!(current_absent_body, current_hidden_body);
+
+    let (grouped_st, grouped_body) = post_signed(
+        addr,
+        "/internal/facet/blobs",
+        json!({ "repo_path": "org/repo", "branch": "feature/eng", "caller": caller("bob"), "paths": ["secret/flag.txt", "missing.txt"] }),
+        "bob-grouped-null-1",
+    )
+    .await;
+    assert_eq!(grouped_st, StatusCode::OK);
+    assert!(grouped_body["blobs"]["secret/flag.txt"].is_null());
+    assert!(grouped_body["blobs"]["missing.txt"].is_null());
 
     // Zero-access listed member Eve receives identical 404 on feature/eng and absent branch
     let (eve_feat_st, eve_feat_body) = post_signed(

@@ -394,6 +394,7 @@ mod kani_proofs {
 
     #[kani::proof]
     #[kani::unwind(24)]
+    #[kani::solver(kissat)]
     fn kani_fanout_and_lower_oid_algebraic() {
         let a_bytes = kani::any::<[u8; 4]>();
         let b_bytes = kani::any::<[u8; 4]>();
@@ -407,6 +408,7 @@ mod kani_proofs {
         let b = make(b_bytes);
         let c = make(c_bytes);
         let ab = lower_oid(a, b);
+        assert!(ab == a || ab == b);
         kani::cover!(a == b);
         kani::cover!(a != b);
         assert_eq!(lower_oid(a, b), lower_oid(b, a));

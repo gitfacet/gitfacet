@@ -186,6 +186,12 @@ mod kani_proofs {
             exclude_paths,
             history_no_splice: false,
         };
+        assert!(!rule.matches_path("docs/_/item"));
+        assert!(!rule.matches_path("docs/_"));
+        if include_dir == "docs/" {
+            assert!(rule.matches_path("docs/z"));
+            assert!(rule.may_have_visible_descendants("docs"));
+        }
         let fresh_sibling = rule.matches_path("docs/z");
         let has_visible_descendant = rule.may_have_visible_descendants("docs");
         kani::cover!(fresh_sibling);

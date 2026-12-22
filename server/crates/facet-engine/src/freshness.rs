@@ -21,6 +21,7 @@ pub(crate) fn decide_freshness(
     periods_match: bool,
     metadata_valid: bool,
     rules_compatible: bool,
+    retained_move: bool,
     head_matches: bool,
     lag_allowed: bool,
 ) -> FreshnessDecision {
@@ -44,7 +45,11 @@ pub(crate) fn decide_freshness(
     }
     if !rules_compatible {
         return FreshnessDecision::NeverServe {
-            reason: NeverServeReason::Revoked,
+            reason: if retained_move {
+                NeverServeReason::RetainedMove
+            } else {
+                NeverServeReason::Revoked
+            },
             requires_rebuild: true,
         };
     }
@@ -139,10 +144,7 @@ impl FreshnessGate {
         config: &EngineConfig,
     ) -> Result<FreshnessDecision, EngineError> {
         if self.is_fenced(&request.key) {
-            return Ok(FreshnessDecision::NeverServe {
-                reason: NeverServeReason::FenceArmed,
-                requires_rebuild: false,
-            });
+            return Ok(decide_freshness(true, true, true, true, false, true, false));
         }
         let revoked_at = self
             .branch_fences
@@ -153,20 +155,16 @@ impl FreshnessGate {
         if let Some(revoked_at) = revoked_at {
             let current = refs::ref_oid(main_repo, &format!("refs/heads/{}", request.branch))?;
             if current == Some(revoked_at) || Some(request.remote_head) != current {
-                return Ok(FreshnessDecision::NeverServe {
-                    reason: NeverServeReason::FenceArmed,
-                    requires_rebuild: false,
-                });
+                return Ok(decide_freshness(true, true, true, true, false, true, false));
             }
             // The upstream branch moved to the requested new head. The old fence no longer
             // applies and can be removed before normal freshness checks continue.
             self.clear_branch_fence_at(&request.key, &request.branch, revoked_at);
         }
         if request.periods.filter_hash != request.key.filter_hash {
-            return Ok(FreshnessDecision::NeverServe {
-                reason: NeverServeReason::InvalidRules,
-                requires_rebuild: true,
-            });
+            return Ok(decide_freshness(
+                false, false, true, true, false, true, false,
+            ));
         }
         let main = gix::open(main_repo).map_err(|_| EngineError::Internal)?;
         let periods_id = refs::ref_oid(facets_repo, &refs::periods_ref(&request.key.filter_hash))?;
@@ -186,18 +184,16 @@ impl FreshnessGate {
         }) {
             Ok(periods) => periods,
             Err(_) => {
-                return Ok(FreshnessDecision::NeverServe {
-                    reason: NeverServeReason::CorruptMetadata,
-                    requires_rebuild: true,
-                });
+                return Ok(decide_freshness(
+                    false, true, false, true, false, true, false,
+                ));
             }
         };
         let (expected, expected_hash) = periods_codec::encode(&request.periods.rules);
         if expected != request.periods.canonical_blob || expected_hash != request.key.filter_hash {
-            return Ok(FreshnessDecision::NeverServe {
-                reason: NeverServeReason::InvalidRules,
-                requires_rebuild: true,
-            });
+            return Ok(decide_freshness(
+                false, false, true, true, false, true, false,
+            ));
         }
         let f2m = refs::ref_oid(facets_repo, &refs::f2m_ref(&request.key.filter_hash))?;
         let m2f = refs::ref_oid(facets_repo, &refs::m2f_ref(&request.key.filter_hash))?;
@@ -205,16 +201,14 @@ impl FreshnessGate {
             if crate::mapping::validate(facets_repo, f2m).is_err()
                 || crate::mapping::validate(facets_repo, m2f).is_err()
             {
-                return Ok(FreshnessDecision::NeverServe {
-                    reason: NeverServeReason::CorruptMetadata,
-                    requires_rebuild: true,
-                });
+                return Ok(decide_freshness(
+                    false, true, false, true, false, true, false,
+                ));
             }
         } else {
-            return Ok(FreshnessDecision::NeverServe {
-                reason: NeverServeReason::CorruptMetadata,
-                requires_rebuild: true,
-            });
+            return Ok(decide_freshness(
+                false, true, false, true, false, true, false,
+            ));
         }
         let upstream = refs::ref_oid(
             facets_repo,
@@ -231,10 +225,9 @@ impl FreshnessGate {
             });
         };
         if !is_commit(&main, upstream_tip) {
-            return Ok(FreshnessDecision::NeverServe {
-                reason: NeverServeReason::CorruptMetadata,
-                requires_rebuild: true,
-            });
+            return Ok(decide_freshness(
+                false, true, false, true, false, true, false,
+            ));
         }
         // Semantic equality is checked for every decision that could otherwise expose or retain
         // stored content. A changed pre-boundary revoke or retained move always fails closed.
@@ -244,14 +237,9 @@ impl FreshnessGate {
                 .rules
                 .iter()
                 .any(|rule| rule.history_no_splice || !rule.exclude_paths.is_empty());
-            return Ok(FreshnessDecision::NeverServe {
-                reason: if narrowed {
-                    NeverServeReason::RetainedMove
-                } else {
-                    NeverServeReason::Revoked
-                },
-                requires_rebuild: true,
-            });
+            return Ok(decide_freshness(
+                false, true, true, false, narrowed, true, false,
+            ));
         }
         let checkpoint = Some(Checkpoint {
             last_upstream: upstream_tip,
@@ -259,14 +247,16 @@ impl FreshnessGate {
             periods_blob_oid: periods_id,
             periods_hash: stored.filter_hash,
         });
-        match decide_freshness(
+        let decision = decide_freshness(
             false,
             true,
             true,
             true,
+            false,
             upstream_tip == request.remote_head,
             request.allow_content_lag,
-        ) {
+        );
+        match decision {
             FreshnessDecision::ServeNow { .. } => Ok(FreshnessDecision::ServeNow {
                 facet_tip: facet,
                 upstream_tip,
@@ -385,6 +375,7 @@ mod kani_proofs {
         let periods_match = kani::any::<bool>();
         let metadata_valid = kani::any::<bool>();
         let rules_compatible = kani::any::<bool>();
+        let retained_move = kani::any::<bool>();
         let head_matches = kani::any::<bool>();
         let lag_allowed = kani::any::<bool>();
         let decision = decide_freshness(
@@ -392,6 +383,7 @@ mod kani_proofs {
             periods_match,
             metadata_valid,
             rules_compatible,
+            retained_move,
             head_matches,
             lag_allowed,
         );

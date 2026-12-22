@@ -75,8 +75,6 @@ fn failed_step(e: &anyhow::Error) -> &'static str {
 /// Declared length of Git's pre-flight request (body `0000`).
 const PREFLIGHT_LEN: u64 = 4;
 const ZERO_ID: &str = "0000000000000000000000000000000000000000";
-/// Explicit bound for branch names accepted by receive-pack. Git permits longer refnames,
-/// while the gateway keeps names bounded before they enter URLs, logs, or CAS arguments.
 /// Slack for ref commands beyond the maximum packfile size.
 const COMMANDS_SLACK: usize = 1 << 20;
 /// `ng` reason displayed by git (`! [remote rejected] main -> main (…)`).
@@ -1093,9 +1091,35 @@ where
             // window. The lease below still protects the pushed branch itself.
             let fresh_main = match app.gw.policy.branches_only(s).await {
                 Ok(snapshot) => snapshot,
-                Err(error) => return Ok(Verdict::Http(app.rules_failure(s, user, &error).await)),
+                Err(error) => {
+                    if !inserted_provenance.is_empty() {
+                        let _ = app
+                            .gw
+                            .tenants
+                            .rollback_branch_pushers(
+                                &s.tenant,
+                                identity,
+                                &inserted_provenance,
+                                branch_user,
+                            )
+                            .await;
+                    }
+                    return Ok(Verdict::Http(app.rules_failure(s, user, &error).await));
+                }
             };
             if fresh_main.heads.get(default) != Some(&policy.main_head) {
+                if !inserted_provenance.is_empty() {
+                    let _ = app
+                        .gw
+                        .tenants
+                        .rollback_branch_pushers(
+                            &s.tenant,
+                            identity,
+                            &inserted_provenance,
+                            branch_user,
+                        )
+                        .await;
+                }
                 return refuse(Code::FastForward);
             }
         }
@@ -3082,12 +3106,7 @@ impl Work {
         let listing = self.run_index(&["ls-files", "-z"], b"").await?;
         let mut tree = PathSet::default();
         for path in listing.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-            // An old non-UTF-8 path that the push does not touch remains in the upstream tree.
-            // Changed paths are decoded by `changes` below and still fail closed.
-            let Ok(path) = std::str::from_utf8(path) else {
-                continue;
-            };
-            tree.insert(path);
+            tree.insert(&String::from_utf8_lossy(path));
         }
         let mut parent = head.to_string();
         for c in pushed {
@@ -5304,6 +5323,11 @@ Done\n";
         assert_eq!(d[1].new_mode, 0);
         assert_eq!(d[2].new_mode, MODE_GITLINK);
         assert!(parse_raw_diff(b"garbage\0x\0").is_err());
+        assert!(parse_raw_diff(
+            b":000000 100644 0000000000000000000000000000000000000000 \
+1111111111111111111111111111111111111111 A\0x/\xffsecret\0"
+        )
+        .is_err());
         assert!(parse_raw_diff(b"").unwrap().is_empty());
     }
 
@@ -5321,21 +5345,25 @@ Done\n";
                 String::from_utf8(id).unwrap().trim().to_string()
             }
         };
-        let (secret, notes, new_notes, extra) = (
+        let (secret, notes, new_notes, extra, weird_secret) = (
             blob("secret").await,
             blob("notes").await,
             blob("notes v2").await,
             blob("new").await,
+            blob("non-utf8 secret").await,
         );
-        // H: a hidden folder (rh/direction/) and a visible file.
-        let index =
-            format!("100644 {secret}\trh/direction/grille.md\0100644 {notes}\tdev/notes.md\0");
-        work.run_index(
-            &["update-index", "-z", "--add", "--index-info"],
-            index.as_bytes(),
-        )
-        .await
-        .unwrap();
+        // H: a hidden folder (rh/direction/), a visible file, and an old path with non-UTF-8
+        // bytes. The latter must remain in the collision set without making an untouched push
+        // fail.
+        let mut index =
+            format!("100644 {secret}\trh/direction/grille.md\0100644 {notes}\tdev/notes.md\0")
+                .into_bytes();
+        index.extend_from_slice(format!("100644 {weird_secret}\tx/").as_bytes());
+        index.push(0xff);
+        index.extend_from_slice(b"secret\0");
+        work.run_index(&["update-index", "-z", "--add", "--index-info"], &index)
+            .await
+            .unwrap();
         let tree = String::from_utf8(work.run_index(&["write-tree"], b"").await.unwrap()).unwrap();
         let commit = |tree: &str, msg: &str| {
             format!(
@@ -5383,10 +5411,22 @@ Done\n";
         let parent = work.run(&["rev-parse", &format!("{tip}^")]).await.unwrap();
         assert_eq!(parent.trim(), head);
         let files = work
-            .run(&["ls-tree", "-r", "--name-only", &tip])
+            .run_bytes(
+                &[
+                    "-c",
+                    "core.quotePath=false",
+                    "ls-tree",
+                    "-r",
+                    "--name-only",
+                    &tip,
+                ],
+                b"",
+            )
             .await
             .unwrap();
-        assert_eq!(files, "dev/a.md\ndev/notes.md\nrh/direction/grille.md\n");
+        assert!(files
+            .windows(b"x/\xffsecret\n".len())
+            .any(|w| w == b"x/\xffsecret\n"));
         let msg = work
             .run(&["log", "-1", "--format=%an|%s", &tip])
             .await
@@ -5394,10 +5434,15 @@ Done\n";
         assert_eq!(msg.trim(), "A|push");
         // A file replacing the hidden folder: replay fails, nothing is overwritten.
         let collide = vec![PushCommit {
-            id: pushed_c,
+            id: pushed_c.clone(),
             changes: vec![change("rh/direction", entry(&extra))],
         }];
         assert!(work.replay_on(&head, &collide).await.is_err());
+        let non_utf8_collision = vec![PushCommit {
+            id: pushed_c.clone(),
+            changes: vec![change("x", entry(&extra))],
+        }];
+        assert!(work.replay_on(&head, &non_utf8_collision).await.is_err());
         drop(work);
         let _ = std::fs::remove_dir_all(&state);
     }

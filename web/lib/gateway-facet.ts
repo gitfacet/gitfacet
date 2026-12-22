@@ -105,13 +105,19 @@ export function fetchFacetBlobs(
   request: { repoPath: string; branch: string; caller: FacetCaller; paths: string[]; expectedFacetCommit?: string },
   fetchImpl: typeof fetch = fetch,
 ): Promise<{ facet_commit: string; blobs: Record<string, FacetBlobResponse | null> }> {
-  return post("/internal/facet/blobs", {
+  const payload = {
     repo_path: request.repoPath,
     branch: request.branch,
     caller: request.caller,
     paths: request.paths,
     ...(request.expectedFacetCommit === undefined ? {} : { expected_facet_commit: request.expectedFacetCommit }),
-  }, fetchImpl);
+  };
+  return post("/internal/facet/blobs", payload, fetchImpl).catch(async (error: unknown) => {
+    if ((error as { status?: number }).status !== 409 || request.expectedFacetCommit === undefined) throw error;
+    const current = await fetchFacetTree({ repoPath: request.repoPath, branch: request.branch, caller: request.caller }, fetchImpl);
+    if (current.status !== "ok" || !current.facet_commit) throw error;
+    return post("/internal/facet/blobs", { ...payload, expected_facet_commit: current.facet_commit }, fetchImpl);
+  });
 }
 
 export function comparePulls(repoPath: string, caller: FacetCaller, items: unknown[]) {

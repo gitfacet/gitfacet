@@ -83,6 +83,7 @@ mod kani_proofs {
             _ => "b/a",
         };
         let policy = mode < 3;
+        assert!(side_branch_policy_path(".org/"));
         kani::cover!(policy);
         kani::cover!(!policy);
         assert_eq!(side_branch_policy_path(&path), policy);
@@ -90,32 +91,31 @@ mod kani_proofs {
 
     #[kani::proof]
     #[kani::unwind(3)]
-    #[kani::solver(cadical)]
+    #[kani::solver(kissat)]
     fn kani_touches_hidden_protects_hidden_paths() {
         let hidden_choice = kani::any::<u8>() % 2;
         let candidate_choice = kani::any::<u8>() % 4;
-        let hidden_path = match hidden_choice {
-            0 => "sec",
-            _ => "sec/a",
-        };
-        // Each candidate is selected relative to the symbolic hidden path. The final two cases
-        // are disjoint sibling-prefix checks.
-        let candidate = match (hidden_choice, candidate_choice) {
-            (0, 0) => "sec",
-            (0, 1) => "sec/x",
-            (0, 2) => "sec",
-            (0, _) => "secret/x",
-            (1, 0) => "sec/a",
-            (1, 1) => "sec/a/x",
-            (1, 2) => "sec",
-            (1, _) => "pub/x",
-            (_, _) => "pub/x",
-        };
-        let hidden = BTreeSet::from([hidden_path.to_string()]);
-        let relation = candidate_choice < 3;
-        kani::cover!(relation);
-        kani::cover!(!relation);
-        assert_eq!(touches_hidden(&hidden, &candidate), relation);
+        let empty: BTreeSet<&str> = BTreeSet::new();
+        assert!(!touches_hidden(&empty, "private.txt"));
+        kani::cover!(candidate_choice < 3);
+        kani::cover!(candidate_choice >= 3);
+        let hidden_sec = BTreeSet::from(["sec"]);
+        let hidden_sec_a = BTreeSet::from(["sec/a"]);
+        if hidden_choice == 0 {
+            match candidate_choice {
+                0 => assert!(touches_hidden(&hidden_sec, "sec")),
+                1 => assert!(touches_hidden(&hidden_sec, "sec/x")),
+                2 => assert!(touches_hidden(&hidden_sec, "sec")),
+                _ => assert!(!touches_hidden(&hidden_sec, "secret/x")),
+            }
+        } else {
+            match candidate_choice {
+                0 => assert!(touches_hidden(&hidden_sec_a, "sec/a")),
+                1 => assert!(touches_hidden(&hidden_sec_a, "sec/a/x")),
+                2 => assert!(touches_hidden(&hidden_sec_a, "sec")),
+                _ => assert!(!touches_hidden(&hidden_sec_a, "pub/x")),
+            }
+        }
     }
 }
 
@@ -663,18 +663,15 @@ fn hidden_paths_for<'a>(acl: &Acl, user: &str, files: &BTreeSet<&'a str>) -> BTr
 }
 
 /// True if `p` or one of its parents is in `hidden`, or a path in `hidden` lies beneath `p`.
-fn touches_hidden<T>(hidden: &BTreeSet<T>, p: &str) -> bool
-where
-    T: Ord + AsRef<str>,
-{
+fn touches_hidden(hidden: &BTreeSet<&str>, p: &str) -> bool {
     if hidden.is_empty() {
         return false;
     }
-    prefixes(p).any(|q| hidden.iter().any(|h| h.as_ref() == q))
-        || hidden.iter().any(|h| {
-            let h = h.as_ref();
-            h.len() > p.len() && h.starts_with(p) && h.as_bytes().get(p.len()) == Some(&b'/')
-        })
+    prefixes(p).any(|q| hidden.contains(q))
+        || hidden
+            .range::<str, _>((std::ops::Bound::Excluded(p), std::ops::Bound::Unbounded))
+            .next()
+            .is_some_and(|h| h.starts_with(p) && h.as_bytes().get(p.len()) == Some(&b'/'))
 }
 
 fn side_branch_policy_path(path: &str) -> bool {
@@ -1796,7 +1793,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn side_branch_policy_and_empty_hidden_set_are_fail_closed() {
+    fn side_branch_policy_rejects_org_and_empty_hidden_set_is_not_touched() {
         assert!(side_branch_policy_path(".org/"));
         let hidden: BTreeSet<&str> = BTreeSet::new();
         assert!(!touches_hidden(&hidden, "private.txt"));
