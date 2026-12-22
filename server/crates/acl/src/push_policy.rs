@@ -670,8 +670,7 @@ fn touches_hidden(hidden: &BTreeSet<&str>, p: &str) -> bool {
     prefixes(p).any(|q| hidden.contains(q))
         || hidden
             .range::<str, _>((std::ops::Bound::Excluded(p), std::ops::Bound::Unbounded))
-            .next()
-            .is_some_and(|h| h.starts_with(p) && h.as_bytes().get(p.len()) == Some(&b'/'))
+            .any(|h| h.starts_with(p) && h.as_bytes().get(p.len()) == Some(&b'/'))
 }
 
 fn side_branch_policy_path(path: &str) -> bool {
@@ -1797,6 +1796,8 @@ mod tests {
         assert!(side_branch_policy_path(".org/"));
         let hidden: BTreeSet<&str> = BTreeSet::new();
         assert!(!touches_hidden(&hidden, "private.txt"));
+        let interleaved = BTreeSet::from(["docs-archive", "docs/secret"]);
+        assert!(touches_hidden(&interleaved, "docs"));
     }
 
     /// Directory of the fixture.

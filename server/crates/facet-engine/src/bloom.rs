@@ -297,7 +297,7 @@ mod kani_proofs {
         let end_b = kani::any::<usize>();
         let paths = Paths(vec![(h1 as u32, h2 as u32)]);
         let layer = Layer::from_parts(
-            vec![[0; 20]],
+            vec![[0; 20], [1; 20]],
             vec![end_a, end_b],
             vec![0; bit_len],
             hashes as u32,
