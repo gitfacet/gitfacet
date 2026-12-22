@@ -38,18 +38,31 @@ fn valid_path_bytes(bytes: &[u8]) -> bool {
         return false;
     }
     let mut start = 0;
-    for i in 0..=bytes.len() {
-        if i == bytes.len() || bytes[i] == b'/' {
-            let segment = &bytes[start..i];
-            if segment.is_empty() || segment == b"." || segment == b".." {
+    for i in 0..bytes.len() {
+        if bytes[i] == b'/' {
+            let segment_len = i - start;
+            if segment_len == 0
+                || (segment_len == 1 && bytes[start] == b'.')
+                || (segment_len == 2 && bytes[start] == b'.' && bytes[start + 1] == b'.')
+            {
                 return false;
             }
-            start = i.saturating_add(1);
+            start = i + 1;
         }
     }
-    bytes
-        .iter()
-        .all(|byte| *byte >= 0x20 && *byte != 0x7f && *byte != b'\\')
+    let segment_len = bytes.len() - start;
+    if segment_len == 0
+        || (segment_len == 1 && bytes[start] == b'.')
+        || (segment_len == 2 && bytes[start] == b'.' && bytes[start + 1] == b'.')
+    {
+        return false;
+    }
+    for &byte in bytes {
+        if byte < 0x20 || byte == 0x7f || byte == b'\\' {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn valid_path(path: &str) -> bool {
@@ -267,7 +280,8 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(7)]
+    #[kani::solver(cadical)]
     fn kani_replay_check_path_validation_rejects_escape() {
         let bytes = kani::any::<[u8; 6]>();
         let len = kani::any::<usize>() % 7;
@@ -279,10 +293,35 @@ mod kani_proofs {
             assert!(!path.is_empty());
             assert_ne!(path[0], b'/');
             assert_ne!(*path.last().unwrap(), b'/');
-            assert!(!path.windows(2).any(|w| w == b"//"));
-            assert!(!path.contains(&b'\\'));
-            assert!(!path.contains(&0));
-            assert!(!path.split(|b| *b == b'/').any(|s| s == b"." || s == b".."));
+            for index in 0..len {
+                assert_ne!(path[index], b'\\');
+                assert_ne!(path[index], 0);
+                if index + 1 < len {
+                    assert!(!(path[index] == b'/' && path[index + 1] == b'/'));
+                }
+            }
+            let mut segment_start = 0;
+            for index in 0..len {
+                if path[index] == b'/' {
+                    let segment_len = index - segment_start;
+                    assert_ne!(segment_len, 0);
+                    assert!(!(segment_len == 1 && path[segment_start] == b'.'));
+                    assert!(
+                        !(segment_len == 2
+                            && path[segment_start] == b'.'
+                            && path[segment_start + 1] == b'.')
+                    );
+                    segment_start = index + 1;
+                }
+            }
+            let segment_len = len - segment_start;
+            assert_ne!(segment_len, 0);
+            assert!(!(segment_len == 1 && path[segment_start] == b'.'));
+            assert!(
+                !(segment_len == 2
+                    && path[segment_start] == b'.'
+                    && path[segment_start + 1] == b'.')
+            );
         }
     }
 }

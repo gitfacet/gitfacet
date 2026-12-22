@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
 import { test } from "node:test";
-import { parse } from "@babel/parser";
-import { traverseFast, type Node } from "@babel/types";
+import { parse, parseExpression } from "@babel/parser";
+import { isNodesEquivalent, traverseFast, type Node } from "@babel/types";
 import manifest from "../security/route-manifest.json" with { type: "json" };
 
 const root = resolve(import.meta.dirname, "..");
@@ -126,9 +126,9 @@ function exportedHandlers(program: Node) {
   return handlers;
 }
 
-function readsOrigin(value: Node, method = "get") {
+function readsOrigin(value: Node) {
   return value.type === "CallExpression" && value.callee.type === "MemberExpression" &&
-    value.callee.property.type === "Identifier" && value.callee.property.name === method &&
+    value.callee.property.type === "Identifier" && value.callee.property.name === "get" &&
     value.callee.object.type === "MemberExpression" && value.callee.object.property.type === "Identifier" &&
     value.callee.object.property.name === "headers" && value.arguments[0]?.type === "StringLiteral" &&
     value.arguments[0].value.toLowerCase() === "origin";
@@ -165,33 +165,33 @@ function checkSecretsOrigin(program: Node, handler: Node, method: string) {
   assert.ok(method === "PUT" || method === "DELETE");
   const symbol = method === "PUT" ? "handleSecretsPut" : "handleSecretsDelete";
   assert.ok(imports(program, symbol, "@/lib/ci-secrets-service"));
-  assert.ok(imports(program, "checkOrigin", "@/lib/org"));
-  const [call] = calls(handler, symbol);
-  assert.ok(call?.arguments[0]?.type === "Identifier" && call.arguments[0].name === "req");
-  const deps = call.arguments[1];
-  assert.ok(deps?.type === "AwaitExpression" && deps.argument.type === "CallExpression" &&
-    deps.argument.callee.type === "Identifier" && deps.argument.callee.name === "dependencies");
-  const fn = lookup(program, "dependencies")!;
-  const guard = nodes(fn, "ObjectProperty").find((p) => p.key.type === "Identifier" && p.key.name === "checkOrigin");
-  assert.ok(guard?.value.type === "ArrowFunctionExpression");
-  const condition = guard.value.body;
-  assert.ok(condition.type === "LogicalExpression" && condition.operator === "||" &&
-    condition.left.type === "UnaryExpression" && condition.left.operator === "!" && readsOrigin(condition.left.argument, "has") &&
-    condition.right.type === "CallExpression" && condition.right.callee.type === "Identifier" &&
-    condition.right.callee.name === "checkOrigin" && readsOrigin(condition.right.arguments[0]));
+  assert.ok(imports(program, "secretHandlers", "@/lib/server/ci-secret-handlers"));
+  const delegated = calls(handler, symbol);
+  assert.equal(delegated.length, 1);
+  assert.ok(isNodesEquivalent(delegated[0], parseExpression(
+    `${symbol}(req, secretHandlers(req, workspace, repoId))`,
+  )));
+
+  const helper = parseModule("lib/server/ci-secret-handlers.ts");
+  assert.ok(imports(helper, "checkOrigin", "../org") || imports(helper, "checkOrigin", "@/lib/org"));
+  const fn = lookup(helper, "secretHandlers");
+  assert.ok(fn?.type === "FunctionDeclaration");
+  const returned = fn.body.body.find((stmt) => stmt.type === "ReturnStatement");
+  assert.ok(returned?.argument?.type === "ObjectExpression");
+  const guard = returned.argument.properties.find((p) =>
+    p.type === "ObjectProperty" && p.key.type === "Identifier" && p.key.name === "checkOrigin");
+  assert.ok(guard?.type === "ObjectProperty" && isNodesEquivalent(guard.value, parseExpression(
+    'request => !request.headers.has("origin") || checkOrigin(request.headers.get("origin"), process.env.APP_URL)',
+  )));
   const service = lookup(parseModule("lib/ci-secrets-service.ts"), symbol)!;
   const first = service.type === "FunctionDeclaration" && service.body.body[0];
-  assert.ok(first && first.type === "IfStatement" && rejectsForbidden(first.consequent));
-  const test = first.test;
-  assert.ok(test.type === "LogicalExpression" && test.operator === "&&" &&
-    test.left.type === "MemberExpression" && test.left.object.type === "Identifier" &&
-    test.left.object.name === "deps" && test.left.property.type === "Identifier" && test.left.property.name === "checkOrigin" &&
-    test.right.type === "UnaryExpression" && test.right.operator === "!" && test.right.argument.type === "CallExpression");
-  const check = test.right.argument;
-  assert.ok(check.callee.type === "MemberExpression" && check.callee.object.type === "Identifier" &&
-    check.callee.object.name === "deps" && check.callee.property.type === "Identifier" &&
-    check.callee.property.name === "checkOrigin" && check.arguments[0]?.type === "Identifier" &&
-    check.arguments[0].name === "request");
+  assert.ok(first && first.type === "IfStatement" && isNodesEquivalent(
+    first.test, parseExpression("deps.checkOrigin && !deps.checkOrigin(request)"),
+  ));
+  const rejection = first.consequent;
+  assert.ok(rejection.type === "ReturnStatement" && rejection.argument?.type === "CallExpression" &&
+    rejection.argument.callee.type === "Identifier" && rejection.argument.callee.name === "noStore" &&
+    isNodesEquivalent(rejection.argument.arguments[1], parseExpression("({ status: 403 })")));
 }
 
 test("every mutating handler enforces the declared origin check or a reviewed exemption", () => {

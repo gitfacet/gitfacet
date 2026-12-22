@@ -226,22 +226,44 @@ impl TenantContext {
 
     /// Key for all core caches: `<id>\0<repo>`.
     pub fn cache_key(&self) -> RepoKey {
-        let mut key = String::with_capacity(self.id.len() + 1 + self.repo.len());
-        key.push_str(&self.id);
-        key.push('\0');
-        key.push_str(&self.repo);
+        let mut key = vec![0u8; self.id.len() + 1 + self.repo.len()];
+        let len = encode_cache_key_bytes(self.id.as_bytes(), self.repo.as_bytes(), &mut key);
+        debug_assert_eq!(len, key.len());
+        let key = String::from_utf8(key).expect("tenant and repository names are UTF-8");
         RepoKey(Arc::from(key))
     }
+}
+
+/// Encodes a cache key as `<tenant>\0<repository>` without allocating.
+///
+/// The caller supplies an output buffer large enough for both inputs and the separator. The
+/// returned length is the number of bytes written, which is useful to callers that use a larger
+/// fixed-size buffer for symbolic verification.
+fn encode_cache_key_bytes(id: &[u8], repo: &[u8], out: &mut [u8]) -> usize {
+    let len = id.len() + 1 + repo.len();
+    assert!(out.len() >= len, "cache-key output buffer is too small");
+    out[..id.len()].copy_from_slice(id);
+    out[id.len()] = 0;
+    out[id.len() + 1..len].copy_from_slice(repo);
+    len
 }
 
 /// Valid workspace identifier (cache key and directory name).
 pub fn valid_tenant_id(id: &str) -> bool {
     let b = id.as_bytes();
-    !b.is_empty()
-        && b.len() <= 64
-        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
-        && b.iter()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+    if b.is_empty() || b.len() > 64 {
+        return false;
+    }
+    let first = b[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    for &c in b.iter().skip(1) {
+        if !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -537,46 +559,101 @@ mod kani_proofs {
         let id_b_bytes = kani::any::<[u8; 4]>();
         let repo_a_bytes = kani::any::<[u8; 4]>();
         let repo_b_bytes = kani::any::<[u8; 4]>();
-        let id_a_len = 1 + kani::any::<usize>() % 4;
-        let id_b_len = 1 + kani::any::<usize>() % 4;
-        let repo_a_len = 1 + kani::any::<usize>() % 4;
-        let repo_b_len = 1 + kani::any::<usize>() % 4;
-        let make_id = |bytes: [u8; 4], len: usize| {
-            let mut buf = [b'a'; 4];
-            for index in 0..4 {
-                buf[index] = if bytes[index] % 2 == 0 { b'a' } else { b'-' };
-            }
-            buf[0] = b'a';
-            std::str::from_utf8(&buf[..len]).unwrap().to_owned()
-        };
-        let make_repo = |bytes: [u8; 4], len: usize| {
-            let mut buf = [b'a'; 4];
-            for index in 0..4 {
-                buf[index] = match bytes[index] % 2 {
-                    0 => b'a',
-                    _ => b'/',
-                };
-            }
-            std::str::from_utf8(&buf[..len]).unwrap().to_owned()
-        };
-        let a = TenantContext {
-            id: make_id(id_a_bytes, id_a_len),
-            repo: make_repo(repo_a_bytes, repo_a_len),
-            branch: "m".into(),
-        };
-        let b = TenantContext {
-            id: make_id(id_b_bytes, id_b_len),
-            repo: make_repo(repo_b_bytes, repo_b_len),
-            branch: "m".into(),
-        };
-        let ka = a.cache_key();
-        let kb = b.cache_key();
-        kani::cover!(a.id == b.id && a.repo == b.repo);
-        kani::cover!(ka != kb);
-        if a.id != b.id || a.repo != b.repo {
-            assert_ne!(ka, kb);
-        } else {
-            assert_eq!(ka, kb);
+        let id_a_len = 1 + (kani::any::<u8>() % 4) as usize;
+        let id_b_len = 1 + (kani::any::<u8>() % 4) as usize;
+        let repo_a_len = 1 + (kani::any::<u8>() % 4) as usize;
+        let repo_b_len = 1 + (kani::any::<u8>() % 4) as usize;
+        kani::assume(id_a_bytes[0] < 0x80);
+        kani::assume(id_a_bytes[1] < 0x80);
+        kani::assume(id_a_bytes[2] < 0x80);
+        kani::assume(id_a_bytes[3] < 0x80);
+        kani::assume(id_b_bytes[0] < 0x80);
+        kani::assume(id_b_bytes[1] < 0x80);
+        kani::assume(id_b_bytes[2] < 0x80);
+        kani::assume(id_b_bytes[3] < 0x80);
+        let id_a = std::str::from_utf8(&id_a_bytes[..id_a_len]).unwrap();
+        let id_b = std::str::from_utf8(&id_b_bytes[..id_b_len]).unwrap();
+        kani::assume(id_a_bytes[0].is_ascii_lowercase() || id_a_bytes[0].is_ascii_digit());
+        kani::assume(id_b_bytes[0].is_ascii_lowercase() || id_b_bytes[0].is_ascii_digit());
+        kani::assume(
+            id_a_bytes[1].is_ascii_lowercase()
+                || id_a_bytes[1].is_ascii_digit()
+                || id_a_bytes[1] == b'-',
+        );
+        kani::assume(
+            id_a_bytes[2].is_ascii_lowercase()
+                || id_a_bytes[2].is_ascii_digit()
+                || id_a_bytes[2] == b'-',
+        );
+        kani::assume(
+            id_a_bytes[3].is_ascii_lowercase()
+                || id_a_bytes[3].is_ascii_digit()
+                || id_a_bytes[3] == b'-',
+        );
+        kani::assume(
+            id_b_bytes[1].is_ascii_lowercase()
+                || id_b_bytes[1].is_ascii_digit()
+                || id_b_bytes[1] == b'-',
+        );
+        kani::assume(
+            id_b_bytes[2].is_ascii_lowercase()
+                || id_b_bytes[2].is_ascii_digit()
+                || id_b_bytes[2] == b'-',
+        );
+        kani::assume(
+            id_b_bytes[3].is_ascii_lowercase()
+                || id_b_bytes[3].is_ascii_digit()
+                || id_b_bytes[3] == b'-',
+        );
+        assert!(valid_tenant_id(id_a));
+        assert!(valid_tenant_id(id_b));
+        assert_ne!(id_a_bytes[0], 0);
+        assert_ne!(id_b_bytes[0], 0);
+        if id_a_len > 1 {
+            assert_ne!(id_a_bytes[1], 0);
         }
+        if id_b_len > 1 {
+            assert_ne!(id_b_bytes[1], 0);
+        }
+        if id_a_len > 2 {
+            assert_ne!(id_a_bytes[2], 0);
+        }
+        if id_b_len > 2 {
+            assert_ne!(id_b_bytes[2], 0);
+        }
+        if id_a_len > 3 {
+            assert_ne!(id_a_bytes[3], 0);
+        }
+        if id_b_len > 3 {
+            assert_ne!(id_b_bytes[3], 0);
+        }
+
+        let mut ka = [0u8; 9];
+        let mut kb = [0u8; 9];
+        let ka_len = encode_cache_key_bytes(id_a.as_bytes(), &repo_a_bytes[..repo_a_len], &mut ka);
+        let kb_len = encode_cache_key_bytes(id_b.as_bytes(), &repo_b_bytes[..repo_b_len], &mut kb);
+        let same_inputs = id_a_len == id_b_len
+            && repo_a_len == repo_b_len
+            && (id_a_len < 1 || id_a_bytes[0] == id_b_bytes[0])
+            && (id_a_len < 2 || id_a_bytes[1] == id_b_bytes[1])
+            && (id_a_len < 3 || id_a_bytes[2] == id_b_bytes[2])
+            && (id_a_len < 4 || id_a_bytes[3] == id_b_bytes[3])
+            && (repo_a_len < 1 || repo_a_bytes[0] == repo_b_bytes[0])
+            && (repo_a_len < 2 || repo_a_bytes[1] == repo_b_bytes[1])
+            && (repo_a_len < 3 || repo_a_bytes[2] == repo_b_bytes[2])
+            && (repo_a_len < 4 || repo_a_bytes[3] == repo_b_bytes[3]);
+        kani::cover!(same_inputs);
+        kani::cover!(!same_inputs);
+        let encoded_equal = ka_len == kb_len
+            && (ka_len < 1 || ka[0] == kb[0])
+            && (ka_len < 2 || ka[1] == kb[1])
+            && (ka_len < 3 || ka[2] == kb[2])
+            && (ka_len < 4 || ka[3] == kb[3])
+            && (ka_len < 5 || ka[4] == kb[4])
+            && (ka_len < 6 || ka[5] == kb[5])
+            && (ka_len < 7 || ka[6] == kb[6])
+            && (ka_len < 8 || ka[7] == kb[7])
+            && (ka_len < 9 || ka[8] == kb[8]);
+        assert_eq!(encoded_equal, same_inputs);
     }
 }

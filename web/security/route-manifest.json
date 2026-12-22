@@ -390,6 +390,30 @@
     "contentExposure": "none"
   },
   {
+    "file": "app/api/github/ci/callback/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "currentSession + signed OAuth state, nonce cookie and GitHub code",
+    "tenantGuard": "finishCiInstall binds the user and active org to state and checks workspace and GitHub org admin rights",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "none",
+    "gatewayBoundary": "n/a",
+    "notes": "GET verifies the CI App installation before saving the binding and clears the nonce cookie."
+  },
+  {
+    "file": "app/api/github/ci/install/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "currentSession",
+    "tenantGuard": "startCiInstall checks org:admin and signs the user and active organization IDs",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "none",
+    "gatewayBoundary": "n/a",
+    "notes": "GET sets the nonce cookie and redirects to the GitHub CI App installation flow."
+  },
+  {
     "file": "app/api/github/claim/route.ts",
     "kind": "api-route",
     "surface": "workspace-admin",
@@ -694,6 +718,20 @@
     "aclGuard": "n/a",
     "originGuard": "exempt-read-only",
     "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/org/workspace/ci-runner/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "currentSession",
+    "tenantGuard": "ciRunnerSettings checks isAdmin and scopes reads and writes to the session organization",
+    "aclGuard": "n/a",
+    "originGuard": "checkOrigin",
+    "contentExposure": "metadata-only",
+    "gatewayBoundary": "n/a",
+    "notes": "PUT verifies ownership and the installation outside mock mode. DELETE removes the binding.",
+    "originGuardFile": "lib/ci-runner-settings.ts",
+    "originGuardSymbol": "ciRunnerSettings"
   },
   {
     "file": "app/api/org/workspace/route.ts",
