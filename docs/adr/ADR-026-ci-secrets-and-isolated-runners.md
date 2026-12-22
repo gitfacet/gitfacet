@@ -1,8 +1,8 @@
-# ADR-026 — Write-only CI secrets in `.permissions` and isolated GitHub runners
+# ADR-026 — Write-only CI secrets in `.permissions` and isolated Fly Machines with optional GitHub BYO
 
 ## Status
 
-**Proposed, December 21, 2026.** This decision defines GitFacet Foundation 4. It follows
+**Accepted, December 22, 2026 (A2).** This decision defines GitFacet Foundation 4. It follows
 [ADR-024](ADR-024-main-governed-branches.md), uses service identities from
 [ADR-015](ADR-015-identities-and-service-accounts.md), and keeps managed storage separated by
 [ADR-020](ADR-020-managed-github-storage.md). ADR-025 remains reserved for Foundation 3 Filtered
@@ -38,43 +38,49 @@ provide the policy, write boundary and GitHub API integration on which a narrowe
    period, or rewrite facet history. On a non-default branch, the declaration and
    `.gitfacet/ci.yaml` are ordinary content until merged to `main` under ADR-024.
 
-3. **Each secret folder has an opaque empty runner repository.** GitFacet provisions a private
-   repository in the customer’s dedicated GitHub organization through the `gitfacet-ci` GitHub
-   App. Hash inputs are domain-separated by runner type:
-   - Secret folder `(workspace_id, repo_id, canonical_secret_dir)`:
-     `ci-<hex(sha256("secret\\0" + workspace_id + "\\0" + repo_id + "\\0" + canonical_secret_dir))[0..24]>`
-   - Repository-level no-secret runner `(workspace_id, repo_id)`:
-     `ci-<hex(sha256("nosecret\\0" + workspace_id + "\\0" + repo_id))[0..24]>`
+3. **Managed Fly Machines is the SaaS default.** Each closed secret folder gets a separate
+   Fly App. Jobs without secrets use a separate app per repository. Use UTF-8 bytes, NUL
+   delimiters and the first 24 lowercase hexadecimal digits of SHA-256.
 
-   Both forms match `^ci-[0-9a-f]{24}$` and cannot collide with any legal folder name. Runner
-   repositories contain no tenant, repository or folder names, no source code and only a pinned
-   `.github/workflows/gitfacet-run.yml` bootstrapper. This works on GitHub Free and gives every
-   folder its own `actions/cache` namespace. Workspace admins configure the organization and
-   installation ID in Workspace Settings. Manual binding requires a matching active GitHub
-   organization already connected to the workspace. A dedicated organization uses a signed
-   OAuth callback and proof of GitHub organization administration. Both paths verify the
-   active CI App installation and stable account ID and enforce one workspace per installation.
-   Only single-tenant operators may explicitly configure a fallback pair. Customer ownership
-   keeps Actions billing and policy under the customer’s control and avoids pooling hosted minutes
-   across third parties. See the [setup and live tests](../ci-byo-runners.md).
+   - `gfct-ci-<sha256("secret\0" + workspace_id + "\0" + repo_id + "\0" + canonical_folder)[0..24]>`
+   - `gfct-ci-<sha256("nosecret\0" + workspace_id + "\0" + repo_id)[0..24]>`
 
-4. **Deposits and secret management are client-side sealed boxes gated on human `admin`.** Web and
-   CLI clients fetch `{key_id, public_key}`, list secret status (`gfct secret list`), deposit
-   (`gfct secret set`), or delete (`gfct secret rm`) only after GitFacet verifies an effective
-   human `admin` on the folder at current `main` (returning an opaque refusal without calling
-   GitHub for missing, hidden, or unauthorized folders, and rejecting service identities and
-   `write`/`read` callers). For deposits, the client encrypts locally with `crypto_box_seal` and
-   sends only `{name, key_id, encrypted_value}`. GitFacet checks the human admin again, validates
-   the declaration and quota, forwards ciphertext to GitHub, and commits the name to the folder's
-   `.permissions` on `main` when absent. Plaintext never enters GitFacet memory, logs, servers or
-   Postgres.
+   Recover a provisioning conflict only after verifying the existing app's organization slug.
+   Each `POST /v1/apps/{app}/machines` starts a fresh Firecracker microVM with `auto_destroy: true`,
+   `restart: { policy: "no" }` and the versioned OCI image `FLY_CI_RUNNER_IMAGE`. Pin by digest for
+   immutability or enforce immutable tags in the registry. Upgrades change the image reference,
+   with no frozen YAML hash. For no-secret jobs set `skip_secrets: true` and an empty binding list.
+   For secret jobs the platform injects only the declarations on the dispatch snapshot via
+   `config.processes: [{ name: "ci", ignore_app_secrets: true, secrets: allowlist.map(name => ({ env_var: name, name })) }]`.
+   Orphans and names already revoked at dispatch never enter the VM. A later policy change
+   cannot retract bytes already injected into a running machine. The Fly workflow digest binds the
+   sorted declarations too, so any change before claim refuses execution on that machine.
 
-5. **Revocation is declaration-first and cleanup is honest.** Removing a name from the folder's
-   `.permissions` on `main` immediately prevents the bootstrapper from exporting it, even if the
-   GitHub repository secret remains during reconciliation. `gfct secret rm` and the web delete
-   operation remove both the GitHub secret and declaration. A bounded reconciliation sweep deletes
-   orphaned GitHub secrets after a documented grace period. A revert during that period can restore
-   the declaration without losing the value. No nonexistent GitHub soft-delete API is assumed.
+   An active workspace binding (`ci_runner_org` and `ci_runner_installation_id`) takes precedence.
+   A customer can connect a dedicated GitHub organization via OAuth at `/api/github/ci/install`.
+   Manual binding requires prior verified ownership in that workspace. Both paths verify the
+   active CI App and stable account ID, with one workspace per installation. BYO uses the same
+   hash inputs prefixed `ci-` in customer-owned private repositories, a versioned bootstrapper,
+   explicit `GFCT_SECRET_*` bindings and customer Actions billing. No server-wide GitHub fallback
+   exists. Fail closed without a usable provider. See the [operator guide](../ci-byo-runners.md).
+
+4. **The deposit protocol follows the provider.** A live human `admin` on the closed folder at
+   `main` is required to fetch the mode, list, set or remove. Hidden and missing folders receive
+   the same opaque refusal before any provider call. Recheck the mode and quota on each write.
+   Commit only the declaration to `.permissions`. Return only declared names and configured status.
+
+   - BYO returns `{mode:"sealed_box", key_id, public_key}`. Web and CLI encrypt locally with
+     NaCl `crypto_box_seal`. GitFacet forwards only `{name,key_id,encrypted_value}`.
+   - Fly returns `{mode:"fly_vault"}`. Fly KMS does not support asymmetric `nacl_box` in flyctl.
+     The `{name,value}` deposit transits GitFacet memory over TLS (including the CLI gateway)
+     directly to Fly Vault via `POST /v1/apps/{app}/secrets/{name}`. Enforce `Cache-Control:
+     no-store`, no body logging and no persistence. `GET /v1/apps/{app}/secrets` requests
+     metadata only, never `show_secrets=true`. GitFacet offers no value retrieval operation.
+
+5. **Revocation is declaration-first.** Removing a name on `main` excludes it from subsequent
+   dispatches. Explicit removal deletes the provider secret and declaration. Bounded reconciliation
+   tracks orphan digests and deletes after seven days, allowing an earlier declaration revert.
+   Switching providers leaves old values behind and disables background mutations there.
 
 6. **Workflow files are main-governed and P-14-safe.** The only recognized path is
    `.gitfacet/ci.yaml` at the root or `<dir>/.gitfacet/ci.yaml` outside `.org/`. Case variants,
@@ -104,7 +110,16 @@ provide the policy, write boundary and GitHub API integration on which a narrowe
    identity. Any unauthorized mismatch skips the job with a safe record and no hidden names.
    Dispatch inputs contain only an opaque `job_id`.
 
-   The pinned bootstrapper has only `id-token: write` and no `contents` or `actions` permission.
+   The Fly runner obtains a native token through `/.fly/api/v1/tokens/oidc`. Verify RS256 or
+   ES256 against `https://oidc.fly.io/{org}/.well-known/jwks.json` with exact issuer
+   `https://oidc.fly.io/{org}`, audience, validity interval, `app_name` and `machine_id`.
+   Persist the machine ID returned synchronously by Fly before accepting the claim. The claim
+   atomically consumes the queued run after fresh authorization and workflow digest checks.
+   Both providers receive a 15-minute single-use Git token for the exact filtered head and a
+   job-scoped callback token. The Fly runner strips undeclared variables, runs strict Bash
+   under a timeout and masks every nonempty secret line and credential before reporting.
+
+   For BYO, the pinned bootstrapper has only `id-token: write` and no `contents` or `actions` permission.
    It requests a native GitHub Actions OIDC JWT with the configured audience and calls
    `POST /api/internal/ci/claim`. Because GitHub's `workflow_dispatch` endpoint returns HTTP 204
    with no run id, `ci_runs.github_run_id` starts unset. At claim time, GitFacet validates issuer,
@@ -123,12 +138,13 @@ provide the policy, write boundary and GitHub API integration on which a narrowe
    the sole workflow blob and uses its SHA for updates. Foreign files stop dispatch.
 
 8. **Run listings and logs are caller-scoped and execution metadata is non-secret.** Postgres stores
-   only non-secret CI execution records (`ci_runs` plus authenticated branch-push provenance
+   non-secret CI execution records (`ci_runs` plus authenticated branch-push provenance
    `ci_branch_pushers`), including job and repository identifiers, ref, head SHA, job name,
    workflow directory, `workflow_digest`, `secrets_from`, triggering identity, snapshotted
    unapproved branch pushers, agent identity, runner repository, source-folder log scope, status,
-   conclusion, recorded GitHub run id, claim deadline, timestamps and workspace CI-minute usage. It
-   stores no secret name or value. Both `GET /api/.../ci/runs?sha=...` and on-demand GitHub log fetches perform a live `main`
+   conclusion, provider, Fly machine or GitHub run id, claim deadline, timestamps and workspace CI-minute usage. The execution records
+   store no secret name or value. Scrubbed Fly output is stored separately in `ci_run_logs`,
+   capped at 1 MiB per job and expired after seven days. Both `GET /api/.../ci/runs?sha=...` and log reads from either provider perform a live `main`
    check requiring `read+` on every recorded source folder (and on the workflow's containing folder).
    Unauthorized runs are omitted from list responses and answered with an opaque 404 on single-run
    and log endpoints. PR checks use the revision matching the run head. Evidence includes every
@@ -139,15 +155,17 @@ provide the policy, write boundary and GitHub API integration on which a narrowe
 
 - A folder is an environment by its isolated directory and `.permissions` identities. There are no
   hardcoded `dev`, `ci` or `prod` environments.
-- GitFacet never receives plaintext CI secrets and has no secret-bearing Postgres schema.
-- Copying a secret name to another folder hashes to another empty runner repository. Renaming a
-  folder intentionally disconnects its old repository and requires an administrator to redeposit or
+- The Fly runner and the deposit path are trusted. Masking protects literal lines against
+  accidental disclosure. It cannot stop code authorized to use a secret from transforming or
+  exporting it. Disable request and response body capture throughout the deposit path.
+- Copying a secret name to another folder hashes to another Fly App or BYO repository. Renaming a
+  folder intentionally disconnects its old app or repository and requires an administrator to redeposit or
   migrate the value.
-- GitHub Free is sufficient, and cache state is isolated per folder. Runner repositories and
+- For BYO, GitHub Free is sufficient, and cache state is isolated per folder. Runner repositories and
   bootstrapper commits expose declared secret names to the customer’s runner administrators.
 - A declaration removal blocks exposure immediately, while bounded cleanup preserves a short,
   explicit accidental-revert window.
-- The service must maintain runner provisioning, GitHub secret reconciliation, OIDC verification,
+- The service must maintain runner provisioning, provider secret reconciliation, OIDC verification,
   scoped token issuance, CI-minute accounting and log authorization. A malformed workflow or hidden
   source is skipped without disclosing the hidden folder.
 - `push:main` and `push:branch` work without Foundation 3. Filtered pull requests consume the CI
@@ -155,10 +173,13 @@ provide the policy, write boundary and GitHub API integration on which a narrowe
 
 ## Rejected alternatives
 
+- **Shared GitHub-hosted runner repositories are permanently abandoned.** GitFacet will never
+  pool `ubuntu-latest` minutes for multiple customers in `gitfacet-runners`. The GitHub Actions
+  terms make that an unsuitable SaaS execution backend, even with separate empty repositories.
 - **One shared CI repository.** It would mix cache state and let a workflow that knows a name or path
   reach another folder's secret boundary.
 - **GitFacet or Postgres as a secret vault.** This violates write-only custody and expands the
-  compromise boundary with plaintext at rest and in process memory.
+  compromise boundary with persistent plaintext custody.
 - **GitHub Environments as the isolation primitive.** The private-repository paywall and shared
   environment semantics do not provide deterministic, per-folder isolation on GitHub Free.
 - **Reading workflow files from a branch or pull request.** This is the Pwn Request class of attack

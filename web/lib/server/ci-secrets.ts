@@ -1,13 +1,13 @@
 import "server-only";
-import { resolveCiInstallation, CiRunnerNotConfiguredError } from "@/lib/github-ci-config";
+import { CiRunnerNotConfiguredError } from "@/lib/github-ci-config";
 import { isMap, parseDocument } from "yaml";
 import { currentIdentity, currentSession } from "@/lib/server/session";
 import { readableRepo, writableRepo, noStore, fail } from "@/lib/server/repo-write";
 import { findOrgManagedRepo } from "@/lib/server/repo-access";
 import { query } from "@/lib/server/db";
 import { MAX_PERMISSIONS_BYTES } from "@/lib/permissions-edit";
-import { deriveSecretRunnerRepo } from "@/lib/ci-runners";
-import { ciRunnerClient, ciRunnerConfig, type CiRunnerTarget } from "@/lib/server/ci-runners";
+import { resolveRunnerTarget, type RunnerTarget } from "@/lib/ci-provider";
+
 import type { RepoRecord } from "@/lib/store";
 import { declaredSecrets, humanFolderAdmin, SECRET_NAME, SECRET_QUOTA, validSecretName } from "@/lib/ci-secret-policy";
 
@@ -16,11 +16,9 @@ export { SECRET_NAME, SECRET_QUOTA, validSecretName };
 
 export { declaredSecrets, humanFolderAdmin };
 
-export async function runnerTarget(repo: RepoRecord, folder = ""): Promise<CiRunnerTarget> {
-  const cfg = ciRunnerConfig();
+export async function runnerTarget(repo: RepoRecord, folder = ""): Promise<RunnerTarget> {
   const { rows } = await query<{ org: string | null; installation_id: number | null }>("SELECT ci_runner_org AS org, ci_runner_installation_id AS installation_id FROM workspaces WHERE id = $1", [repo.workspaceId]);
-  const { org, installationId } = resolveCiInstallation(cfg, rows[0]);
-  return { org, installationId, repoName: deriveSecretRunnerRepo(repo.workspaceId, repo.id, folder) };
+  return resolveRunnerTarget(repo.workspaceId, repo.id, folder, rows[0]);
 }
 
 export async function contextForSecret(req: Request, repoId: string, folder: unknown) {
@@ -41,9 +39,8 @@ export async function contextForSecretAs(orgId: string, repoId: string, folder: 
   if (!target || target instanceof Response) return null;
   const head = await target.deps.loadHead();
   if (!humanFolderAdmin(head.model, folder, caller)) return null;
-  const runnerRepo = deriveSecretRunnerRepo(target.repo.workspaceId, target.repo.id, folder);
   const cfg = await runnerTarget(target.repo, folder);
-  return { repo: target.repo, deps: target.deps, model: head.model, sha: head.sha, folder, caller, target: { ...cfg, repoName: runnerRepo } };
+  return { repo: target.repo, deps: target.deps, model: head.model, sha: head.sha, folder, caller, target: cfg };
 }
 
 export async function visibleSecretFolders(repoId: string): Promise<string[] | null> {
@@ -80,7 +77,7 @@ export async function declarationCommitAs(orgId: string, ctx: Awaited<ReturnType
   return commit.sha;
 }
 
-export { OPAQUE, noStore, fail, ciRunnerClient };
+export { OPAQUE, noStore, fail };
 
 export function runnerErrorResponse(error: unknown): Response {
   if (error instanceof CiRunnerNotConfiguredError) return fail(409, "ci_runner_not_configured", error.message);

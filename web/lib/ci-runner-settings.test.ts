@@ -8,15 +8,14 @@ import { ciBootstrapperWorkflow } from "./ci-runners.ts";
 const env = { GITHUB_CI_MODE: "github", GITHUB_CI_APP_ID: "1", GITHUB_CI_APP_PRIVATE_KEY: "test" };
 const target = { org: "acme", installationId: 7 };
 
-test("BYO takes precedence, incomplete installations never mix, global fallback requires both fields", () => {
+test("BYO requires a complete workspace installation and ignores legacy server defaults", () => {
   for (const key of ["GITHUB_CI_APP_ID", "GITHUB_CI_APP_PRIVATE_KEY"]) {
     assert.throws(() => parseCiRunnerConfig({ ...env, [key]: "" }), /incomplete/);
   }
   const config = parseCiRunnerConfig(env);
   assert.throws(() => resolveCiInstallation(config), CiRunnerNotConfiguredError);
-  assert.throws(() => resolveCiInstallation({ ...config, installationId: 1 }), /Workspace Settings/);
-  const fallback = { ...config, org: "dedicated", installationId: 1 };
-  assert.deepEqual(resolveCiInstallation(fallback), { org: "dedicated", installationId: 1 });
+  const fallback = parseCiRunnerConfig({ ...env, GITHUB_CI_ORG: "dedicated", GITHUB_CI_INSTALLATION_ID: "1" });
+  assert.throws(() => resolveCiInstallation(fallback), CiRunnerNotConfiguredError);
   assert.deepEqual(resolveCiInstallation(fallback, { org: "acme", installation_id: "7" }), target);
   assert.throws(() => resolveCiInstallation(fallback, { org: "acme", installation_id: null }), CiRunnerNotConfiguredError);
   const { audience } = parseCiRunnerConfig({ ...env, GITHUB_CI_OIDC_AUDIENCE: "client/ci", GITFACET_CI_OIDC_AUDIENCE: "old" });

@@ -1,6 +1,41 @@
-# Run GitFacet CI in your GitHub organization
+# Managed Fly Machines and optional GitHub BYO runners
 
-A workspace uses a customer-owned GitHub organization for private runner repositories.
+## Managed default
+
+Apply migrations through `0015_ci_fly_machines`. Build `docker build ci-runner` for Linux,
+publish it to a registry accessible by Fly and set `FLY_CI_RUNNER_IMAGE` to its digest
+(`ghcr.io/gitfacet/ci-runner@sha256:…`) or a registry-enforced immutable version tag. Set
+`FLY_API_TOKEN` and `FLY_CI_ORG` for a dedicated Fly organization. Keep the CI network isolated
+from production services. These three settings enable `FLY_CI_MODE=fly` automatically.
+`disabled` turns managed runners off. `mock` is non-production only and simulates provisioning
+and dispatch without executing jobs. The API defaults to `https://api.machines.dev/v1`.
+`FLY_CI_REGION` is optional. `FLY_CI_OIDC_AUDIENCE` falls back through `GITHUB_CI_OIDC_AUDIENCE`,
+`GITFACET_CI_OIDC_AUDIENCE` and `gitfacet-ci`. Configure the public application and gateway URLs.
+Route each job's Git requests to the same gateway process for single-use enforcement.
+
+Fly deposits pass through GitFacet memory over TLS to Fly Vault. Disable body capture on
+proxies, tracing and logs. A separate Fly App holds each folder's secrets. Only names declared
+on `main` are bound at launch. Fly rejects `FLY_*`, `CI`, and shell, loader and transport
+control variables such as `BASH_ENV`, `PATH` or `GIT_CONFIG`. Both providers reserve
+`GITFACET_*` and `GITHUB_*`. An ephemeral machine claims with Fly OIDC. The runner masks
+literal secret lines in output before uploading at most 1 MiB. GitFacet expires logs after
+seven days. Schedule authenticated CI reconciliation for idle repositories to reclaim expired
+rows and clean orphan secrets. Expired logs are unreadable even between sweeps.
+
+For both providers, `gfct secret set --value-stdin` removes one final LF or CRLF and preserves
+interior line breaks. To retain a final newline in a key file, append one extra newline when
+piping it into the CLI.
+
+### Local verification
+
+From `web/`, run `node --test lib/ci-fly-e2e.test.ts`. On Linux, run the same suite inside the
+built image with `GITFACET_TEST_RUNNER_IMAGE="$(docker build -q ../ci-runner)" node --test lib/ci-fly-e2e.test.ts`.
+The test uses disposable keys, a local Fly API and Unix-socket issuer, Git HTTP and PGlite.
+It requires Bash, curl, jq, Git, coreutils, ssh-keygen and Python 3 for the host run.
+
+## Optional GitHub Actions override
+
+A workspace can use a customer-owned GitHub organization for private runner repositories.
 GitHub hosts the ephemeral `ubuntu-latest` machines and charges that organization for Actions usage
 beyond its allowance. GitFacet orchestrates the job and serves the filtered checkout. It does
 not pool or resell hosted minutes from a GitFacet organization. This model keeps the customer
@@ -17,9 +52,9 @@ and your agreement before enabling a workload. Ownership alone does not guarante
    application and gateway URLs. Apply migration `0014_ci_runner_installation_owner` before
    enabling connections. Each CI installation can belong to one workspace. Resolve duplicate
    assignments before migration if the server already has runner settings.
-2. Keep `GITHUB_CI_ORG` and `GITHUB_CI_INSTALLATION_ID` unset for multi-tenant deployments.
-   A single-tenant operator may explicitly set both as a fallback. Workspace settings take
-   precedence as a pair. With neither pair, CI requests return `ci_runner_not_configured`.
+2. Connect the organization in Workspace Settings. Legacy server-wide `GITHUB_CI_ORG` and
+   `GITHUB_CI_INSTALLATION_ID` are ignored. Without a verified workspace binding, GitFacet uses
+   managed Fly Machines when enabled and otherwise returns `ci_runner_not_configured`.
 3. The OIDC audience defaults to `gitfacet-ci`. Set `GITHUB_CI_OIDC_AUDIENCE` to override it.
    Blank values are ignored. The legacy `GITFACET_CI_OIDC_AUDIENCE` applies when the preferred
    variable is absent or blank.
@@ -52,15 +87,14 @@ the install link supports manual entry for previously connected organizations.
    then enter its login and the CI App’s numeric installation ID from the end of
    `/settings/installations/<id>`. Select **Save runner**. GitFacet checks local ownership before calling
    GitHub and verifies the stable account ID as well as the login.
-3. Confirm the saved organization and installation ID. **Clear runner** disables new jobs unless
-   an explicit server fallback exists. Changing organizations does not migrate or delete existing
+3. Confirm the saved organization and installation ID. **Use managed Fly Machines** clears the override. If Fly is disabled, clearing disables new jobs. Switching providers does not migrate or delete existing
    secrets. Revoke old installations and remove old runner repositories when no longer needed.
 4. Configure a service identity and grant it read access only to the workflow inputs. A secret
    folder must be closed, non-root, have a human admin and exclude `@all`. Deposit test values
    with `gfct secret set --dir app/prod --value-stdin NAME`. Only names are committed to
    `app/prod/.permissions`. Use `push:main` alone for production deployment credentials.
 
-Each generated private repository contains just `.github/workflows/gitfacet-run.yml`.
+BYO clients encrypt values locally with NaCl sealed boxes. Each generated private repository contains just `.github/workflows/gitfacet-run.yml`.
 GitHub Free supports repository secrets without paid Environments. Declared names appear in
 workflow history. The claim step intersects explicit bindings with fresh `main` declarations,
 masks each nonempty line and exports values with randomized delimiters. A declaration removal

@@ -1,0 +1,131 @@
+#!/bin/bash -p
+set -euo pipefail
+umask 077
+ci_url=${GITFACET_CI_URL%/}
+http=(curl -q -fsS --max-time 30 -H 'Content-Type: application/json' --data-binary @-)
+
+# The Fly socket returns a JWT. Also accept the JSON token envelope.
+raw=$(jq -nc --arg aud "${GITFACET_OIDC_AUDIENCE:-gitfacet-ci}" '{aud:$aud}' |
+  "${http[@]}" --unix-socket "${FLY_API_SOCKET:-/.fly/api}" http://localhost/v1/tokens/oidc)
+oidc=$(jq -Rer '. as $raw | try (fromjson | if type == "string" then . else .token // .value end) catch $raw' <<<"$raw")
+# A fast boot can precede the commit of the machine id returned by Fly.
+for attempt in 1 2 3 4 5; do
+  if claim=$(printf '%s' "$oidc" | jq -Rsc --arg job "${GITFACET_JOB_ID}" '{job_id:$job,oidc_token:.}' |
+    "${http[@]}" "$ci_url/api/internal/ci/claim"); then break; fi
+  if [[ $attempt == 5 ]]; then exit 1; fi
+  sleep 1
+done
+callback_token=$(jq -er '.callback_token' <<<"$claim")
+conclusion=failure
+output=
+masks=("$callback_token" "$oidc")
+
+# Called indirectly by the EXIT trap on every path after claim.
+# shellcheck disable=SC2317
+report() {
+  local status=$?
+  trap - EXIT
+  set +e
+  local payload
+  if [[ -n "${tmp_out-}" ]]; then rm -f -- "$tmp_out"; fi
+  payload=$(printf '%s' "$output" |
+    python3 -I -c '
+import base64, json, sys
+body = base64.b64decode(sys.stdin.buffer.read())
+text = body.decode("utf-8", "replace").encode()[:1048576].decode("utf-8", "ignore")
+print(json.dumps(dict(conclusion=sys.argv[1], logs=text), ensure_ascii=False))
+' "$conclusion") || payload='{"conclusion":"failure","logs":""}'
+  printf '%s' "$payload" | "${http[@]}" -H @<(printf 'Authorization: Bearer %s\n' "$callback_token") \
+    "$ci_url/api/internal/ci/callback" >/dev/null || exit 1
+  exit "$status"
+}
+trap 'report' EXIT
+
+token=$(jq -er '.token' <<<"$claim")
+auth=$(printf 'gfct:%s' "$token" | base64 -w0)
+masks+=("$token" "$auth")
+clone_url=$(jq -er '.clone_url' <<<"$claim")
+timeout_minutes=$(jq -er '.timeout_minutes | select(. >= 1 and . <= 60)' <<<"$claim")
+commands=$(jq -er '.commands_b64' <<<"$claim" | base64 --decode)
+declare -A allowed=()
+while IFS= read -r name; do
+  [[ $name =~ ^[A-Z][A-Z0-9_]{0,63}$ ]] || exit 1
+  allowed["$name"]=1
+  masks+=("${!name-}")
+done < <(jq -r '.allowlist_json[]' <<<"$claim")
+unset claim token raw oidc
+
+# GitFacet's single-use token pins HEAD to the service facet for head_sha.
+# Its filtered commit can have a different object id than the upstream commit.
+git init -q source
+cd source
+git -c http.extraHeader="Authorization: Basic ${auth}" fetch -q --depth=1 "$clone_url" HEAD
+git checkout -q --detach FETCH_HEAD
+unset auth GITFACET_TOKEN CALLBACK_TOKEN
+while IFS= read -r name; do
+  case "$name" in PATH|HOME|PWD|SHLVL) continue ;; esac
+  if [[ ! ${allowed[$name]+yes} ]]; then unset "$name"; fi
+done < <(compgen -e)
+
+# Stream-redact raw output before any byte limit, keeping a sliding raw tail
+# overlap so no secret straddling a chunk or 1 MiB boundary can leak, and
+# draining excess output so a verbose job never fails with SIGPIPE.
+set +e
+tmp_out=$(mktemp)
+timeout --kill-after=5s "${timeout_minutes}m" bash -euo pipefail -c "$commands" 2>&1 |
+  python3 -I -c '
+import base64, os, re, sys
+with os.fdopen(3, "rb") as mf:
+    values = mf.read().split(b"\0")
+lines = {line for value in values for line in value.splitlines() if line}
+max_len = max((len(line) for line in lines), default=0)
+pattern = re.compile(b"|".join(map(re.escape, sorted(lines, key=len, reverse=True)))) if lines else None
+limit = 1048576
+out = bytearray()
+buf = b""
+keep = max(0, max_len - 1)
+stdin = sys.stdin.buffer
+
+def emit(data: bytes) -> None:
+    if len(out) < limit and data:
+        out.extend(data[: limit - len(out)])
+
+while True:
+    chunk = stdin.read(65536)
+    if not chunk:
+        break
+    if len(out) >= limit:
+        continue
+    buf += chunk
+    if pattern is None:
+        emit(buf)
+        buf = b""
+        continue
+    pos = 0
+    for match in pattern.finditer(buf):
+        emit(buf[pos:match.start()])
+        emit(b"[REDACTED]")
+        pos = match.end()
+    tail = buf[pos:]
+    if keep and len(tail) > keep:
+        emit(tail[:-keep])
+        buf = tail[-keep:]
+    elif not keep:
+        emit(tail)
+        buf = b""
+    else:
+        buf = tail
+
+if buf and len(out) < limit:
+    emit(pattern.sub(b"[REDACTED]", buf) if pattern is not None else buf)
+sys.stdout.buffer.write(base64.b64encode(bytes(out)))
+' 3< <(printf '%s\0' "${masks[@]}") >"$tmp_out"
+status=${PIPESTATUS[0]}
+output=$(cat "$tmp_out")
+rm -f -- "$tmp_out"
+tmp_out=
+case $status in
+  0) conclusion=success ;;
+  124|137) conclusion=timed_out ;;
+esac
+exit "$status"

@@ -36,7 +36,7 @@ async function fixtureModel() {
   );
 }
 
-const runner = { repoName: "ci-0123456789abcdef01234567", org: "gitfacet-runners", installationId: 7 };
+const runner = { provider: "github_byo" as const, repoName: "ci-0123456789abcdef01234567", org: "customer-ci", installationId: 7 };
 const sha1 = "a".repeat(40);
 const sha2 = "b".repeat(40);
 
@@ -75,7 +75,7 @@ test("writer without secrets_from read+ cannot trigger secret job on branch, PR 
     assert.equal(res.run.ci_minutes_reserved, 0);
     if (triggerEvent === "pull_request") assert.equal(res.run.pr_number, 42);
     const serialized = JSON.stringify(serializeCiRun(res.run));
-    assert.doesNotMatch(serialized, /app\/prod|STRIPE_LIVE_KEY|gitfacet-runners|ci-0123456789abcdef01234567/);
+    assert.doesNotMatch(serialized, /app\/prod|STRIPE_LIVE_KEY|customer-ci|ci-0123456789abcdef01234567/);
   }
 });
 

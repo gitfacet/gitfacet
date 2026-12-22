@@ -1,3 +1,4 @@
+import { managedFlyAvailable } from "@/lib/fly-ci-config";
 import { revalidatePath } from "next/cache";
 import { query } from "@/lib/server/db";
 import { headers } from "next/headers";
@@ -84,12 +85,12 @@ export default async function GeneralSettingsPage({ params, searchParams }: {
           <CardHeader>
             <CardTitle>CI runners</CardTitle>
             <CardDescription>
-              Use a dedicated GitHub organization you control. GitHub bills Actions usage to this organization.
+              Each managed job runs in a fresh Fly microVM. Optionally connect your own GitHub organization for Actions billing.
               Its administrators can access runner workflows and logs.
             </CardDescription>
           </CardHeader>
           <CardContent>
-            <CiRunnerForm initial={runner ?? null} disabled={ci.mode === "disabled"} fallback={Boolean(ci.org && ci.installationId)}
+            <CiRunnerForm initial={runner ?? null} disabled={ci.mode === "disabled"} managed={managedFlyAvailable()}
               oauth={ciOAuth} connectionFailed={(await searchParams).ci_error === "connection_failed"}
               installUrl={ciSlug ? `${githubWebUrl()}/apps/${encodeURIComponent(ciSlug)}/installations/new` : undefined} />
           </CardContent>
