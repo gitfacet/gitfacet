@@ -52,7 +52,7 @@ run_one() {
   local harness=$1 package=${PACKAGE[$1]} log="$RESULTS/$1.log" time_file="$RESULTS/$1.time" start end rc=0
   start=$(date +%s%N)
   set +e
-  local harness_target="$TARGET/$harness"
+  local harness_target="$TARGET/$package"
   mkdir -p "$harness_target"
   /usr/bin/time -v -o "$time_file" \
     env CARGO_TARGET_DIR="$harness_target" cargo --locked kani --manifest-path "$SERVER/Cargo.toml" -p "$package" \
@@ -82,9 +82,28 @@ heavy=()
 for h in "${expected[@]}"; do
   if [[ ${HEAVY[$h]:-0} == 1 ]]; then heavy+=("$h"); else light+=("$h"); fi
 done
-# Light proofs overlap to keep the critical path short. Heavy proofs never overlap each other.
-run_group "${light[@]}" || failed=1
+# Kani mutates package-local build metadata, so proofs sharing a package are serialized.
+# Different packages still run in parallel. Heavy proofs never overlap each other.
+run_serial() {
+  local rc=0 h
+  for h in "$@"; do run_one "$h" || rc=1; done
+  return "$rc"
+}
+light_acl=() light_core=() light_engine=()
+for h in "${light[@]}"; do
+  case "${PACKAGE[$h]}" in
+    acl) light_acl+=("$h") ;;
+    gitacl-core) light_core+=("$h") ;;
+    gitfacet-engine) light_engine+=("$h") ;;
+  esac
+done
+pids=()
+for group in light_acl light_core light_engine; do
+  ((${#group[@]})) || continue
+  run_serial "${!group}" & pids+=("$!")
+done
 failed=${failed:-0}
+for p in "${pids[@]}"; do wait "$p" || failed=1; done
 for h in "${heavy[@]}"; do run_one "$h" || failed=1; done
 
 printf '\nKani harness results\n'
