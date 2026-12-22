@@ -207,7 +207,7 @@ export default async function ReaderPage({ params, searchParams }: { params: Pro
       {doc?.kind === "markdown" && <Markdown blocks={body} file={doc.file} link={link} />}
       {doc?.kind === "text" && <CodeView text={doc.text} />}
       {doc?.kind === "binary" && <Notice>This file isn&apos;t text, so it can&apos;t be shown here. Open it on GitHub or clone the repository.</Notice>}
-      {doc?.kind === "error" && <Notice>{doc.message ?? "This page couldn&apos;t be read from GitHub. Try again in a moment."}</Notice>}
+      {doc?.kind === "error" && <Notice>{doc.message ?? "This page couldn't be read from GitHub. Try again in a moment."}</Notice>}
       {doc && "truncated" in doc && doc.truncated && <Notice>This file is long: only its first 512 KiB are shown.</Notice>}
       {node.type === "dir" && docNode && node.children!.length > 0 && <hr className="my-8" />}
 
