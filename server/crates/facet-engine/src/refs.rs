@@ -1,6 +1,9 @@
 //! Protected facet references and validation.
 use crate::{mapping, periods_codec, EngineError};
-use gitacl_core::{fsutil::valid_head_name, Oid, Sha256};
+use gitacl_core::{
+    fsutil::{valid_head_name, valid_push_branch_name},
+    Oid, Sha256,
+};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
@@ -17,9 +20,7 @@ fn hardened_git(repo: &Path) -> Command {
 }
 // The namespace is a fixed-width hex Sha256. Only short head names can follow it.
 fn valid_facet_branch(branch: &str) -> bool {
-    gitacl_core::fsutil::valid_push_branch_name(branch)
-        && !branch.starts_with("refs/")
-        && !branch.chars().any(|c| c.is_control() || c.is_whitespace())
+    valid_push_branch_name(branch)
 }
 
 /// Invalid input yields an empty (unresolvable) ref for existing string-based readers.
