@@ -1,15 +1,15 @@
 import { z } from "zod";
 import { checkOrigin, isAdmin, type ApiResult, type OrgSession } from "./org.ts";
-import { mergeProtectionPolicySchema, type MergeProtectionPolicy } from "./pulls.ts";
+import { hasProtectedPathWhenEnabled, mergeProtectionPolicySchema, type MergeProtectionPolicy } from "./pulls.ts";
 
 const repoId = z.uuid();
 export const saveableMergeProtectionPolicySchema = mergeProtectionPolicySchema.refine(
-  (value) => !value.enabled || value.protectedPaths.length > 0,
+  hasProtectedPathWhenEnabled,
   "enabled merge protection requires at least one protected path",
 );
 const saveSchema = z
   .strictObject({ repoId, ...mergeProtectionPolicySchema.shape })
-  .refine((value) => !value.enabled || value.protectedPaths.length > 0, "enabled merge protection requires at least one protected path");
+  .refine(hasProtectedPathWhenEnabled, "enabled merge protection requires at least one protected path");
 const resetSchema = z.strictObject({ repoId });
 
 export type PullProtectionSettingsDeps = {

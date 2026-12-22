@@ -36,6 +36,8 @@ test("pull protection rows persist, default to absent, and fail closed when malf
   assert.deepEqual(await loadMergeProtection(db, workspaceId, repoId), policy);
   await pg.query("UPDATE pull_merge_protections SET protected_paths='[\"\"]'::jsonb WHERE workspace_id=$1 AND repo_id=$2", [workspaceId, repoId]);
   await assert.rejects(loadMergeProtection(db, workspaceId, repoId), { status: 500, message: "merge_protection_invalid" });
+  await pg.query("UPDATE pull_merge_protections SET protected_paths='[]'::jsonb, enabled=true WHERE workspace_id=$1 AND repo_id=$2", [workspaceId, repoId]);
+  await assert.rejects(loadMergeProtection(db, workspaceId, repoId), { status: 500, message: "merge_protection_invalid" });
   await deleteMergeProtection(db, workspaceId, repoId);
   assert.equal(await loadMergeProtection(db, workspaceId, repoId), null);
 });

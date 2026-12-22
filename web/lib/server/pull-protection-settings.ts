@@ -1,4 +1,4 @@
-import { mergeProtectionPolicySchema, type MergeProtectionPolicy } from "../pulls.ts";
+import { type MergeProtectionPolicy } from "../pulls.ts";
 import { saveableMergeProtectionPolicySchema } from "../pull-protection-settings.ts";
 import { PullError } from "../pull-store.ts";
 import type { Queryable } from "./db.ts";
@@ -6,7 +6,7 @@ import type { Queryable } from "./db.ts";
 export type StoredPullProtection = { repoId: string; policy: MergeProtectionPolicy };
 
 function parsePolicy(row: Record<string, unknown>): MergeProtectionPolicy {
-  const parsed = mergeProtectionPolicySchema.safeParse({
+  const parsed = saveableMergeProtectionPolicySchema.safeParse({
     enabled: row.enabled,
     protectedPaths: row.protected_paths,
     requireThirdPartyApproval: row.require_third_party_approval,

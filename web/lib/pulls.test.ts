@@ -380,4 +380,16 @@ test("disabled protection and unprotected paths preserve merge behavior", async 
   }));
   assert.deepEqual(await defaultService(1, { action: "merge", revision: pull.revision, strategy: "merge", operation: randomUUID() }), { state: "merged" });
   assert.equal(claims, 2);
+
+  const emptyEnabledService = pullService(store, actor, "main", async (items) => items.map(() => ({ evidence, patch: [], writable: true })), undefined, {
+    enabled: true,
+    protectedPaths: [],
+    requireThirdPartyApproval: true,
+    requireGreenCi: true,
+  });
+  await assert.rejects(
+    emptyEnabledService(1, { action: "merge", revision: pull.revision, strategy: "merge", operation: randomUUID() }),
+    { status: 500, message: "merge_protection_invalid" },
+  );
+  assert.equal(claims, 2);
 });

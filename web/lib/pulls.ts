@@ -174,6 +174,8 @@ export type MergeProtectionPolicy = {
   requireThirdPartyApproval: boolean;
   requireGreenCi: boolean;
 };
+export const hasProtectedPathWhenEnabled = (value: { enabled: boolean; protectedPaths: string[] }) =>
+  !value.enabled || value.protectedPaths.length > 0;
 export const mergeProtectionPolicySchema = z.strictObject({
   enabled: z.boolean(),
   protectedPaths: protectedPathPatternsSchema,
@@ -267,7 +269,7 @@ async function enforceMergeProtection(store: Store, p: Pull, resolver: MergeProt
   const supplied = typeof resolver === "function" ? await resolver(p) : resolver;
   if (!supplied) return;
   const parsed = mergeProtectionPolicySchema.safeParse(supplied);
-  if (!parsed.success) throw new PullError(500, "merge_protection_invalid");
+  if (!parsed.success || !hasProtectedPathWhenEnabled(parsed.data)) throw new PullError(500, "merge_protection_invalid");
   const policy = parsed.data;
   if (!policy.enabled) return;
   const patch = await store.patch(p);
