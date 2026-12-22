@@ -11,7 +11,7 @@ store_checks() {
   local log_file="$WORK/gw-${SC:-store}-$phase.log"
   gw_logs >"$log_file" 2>&1 || :
   for kind in main facets; do
-    repo="$(docker exec "$GW_CONT" sh -c "find '$cache_dir' -type d -name '${kind}.git' -print | sort | head -1" 2>/dev/null | tr -d '\r')"
+    repo="$(docker exec "$GW_CONT" sh -c "find '$cache_dir' -type d -name '${kind}.git' -print | sort | sed -n '1p'" 2>/dev/null | tr -d '\r')"
     if [ -z "$repo" ]; then
       measure "${kind}_store_present_${phase}" 0
       fail_reason store-missing "${kind}.git was not found below $cache_dir"

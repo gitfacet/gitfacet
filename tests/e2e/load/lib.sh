@@ -60,7 +60,7 @@ REASONS=""
 fail_reason() { # fail_reason <reason token> <message> [details]
   case " $REASONS " in *" $1 "*) ;; *) REASONS="${REASONS:+$REASONS }$1" ;; esac
   echo "    FAIL[$1]: $2" >&2
-  [ -n "${3:-}" ] && printf '%s\n' "$3" | sed 's/^/      | /' | head -12 >&2
+  [ -n "${3:-}" ] && printf '%s\n' "$3" | sed 's/^/      | /' | sed -n '1p'2 >&2
   return 0
 }
 measure() { # measure <key> <value> [unit]
@@ -77,7 +77,7 @@ relay_base() { # relay_base <upstream|facet-engine|client>
   case "$1" in
     upstream) svc=upstream-relay ;;
     facet-engine) svc=upstream-relay ;;
-    client) port="$(docker port "$CLIENT_RELAY" 8080 | sed -nE 's/.*:([0-9]+)$/\1/p' | head -1)"; echo "http://127.0.0.1:$port"; return ;;
+    client) port="$(docker port "$CLIENT_RELAY" 8080 | sed -nE 's/.*:([0-9]+)$/\1/p' | sed -n '1p')"; echo "http://127.0.0.1:$port"; return ;;
   esac
   port="$(compose port "$svc" 8080 | sed -nE 's/.*:([0-9]+)$/\1/p')"
   echo "http://127.0.0.1:$port"
@@ -120,7 +120,7 @@ visible_to() {
   return 0
 }
 marker_of() { awk -F'\t' -v f="$1" '$1 == f {print $4}' "$DATA/manifest.tsv"; }
-first_owned() { owned_by "$1" | head -1; }
+first_owned() { owned_by "$1" | sed -n '1p'; }
 
 # ---------------------------------------------------------------------------
 # Gateway: distributable image, all-in-one (production) or composed (in front of upstream-relay).
@@ -158,7 +158,7 @@ gw_start() {
 }
 gw_url() {
   local port
-  port="$(docker port "$GW_CONT" 8080 | sed -nE 's/.*:([0-9]+)$/\1/p' | head -1)"
+  port="$(docker port "$GW_CONT" 8080 | sed -nE 's/.*:([0-9]+)$/\1/p' | sed -n '1p')"
   GW="http://127.0.0.1:$port"
   URL="$GW/private/depot.git"
 }

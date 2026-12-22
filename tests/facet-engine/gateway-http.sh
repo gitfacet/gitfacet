@@ -62,7 +62,7 @@ docker run -d --name "$CONT" --label gitfacet.load.gateway=true --read-only \
 if [ -n "${GATEWAY_RESOURCE_REPORT:-}" ]; then
   bash "$ROOT_DIR/tests/facet-engine/resource-report.sh" "$GATEWAY_RESOURCE_REPORT"
 fi
-port=$(docker port "$CONT" 8080 | sed -nE 's/.*:([0-9]+)$/\1/p' | head -1)
+port=$(docker port "$CONT" 8080 | sed -nE 's/.*:([0-9]+)$/\1/p' | sed -n '1p')
 GW="http://127.0.0.1:$port"
 for _ in $(seq 1 240); do
   [ "$(curl -s -o /dev/null -m 2 -w '%{http_code}' "$GW/ready" 2>/dev/null)" = 200 ] && break

@@ -493,7 +493,8 @@ def push_with_publication(remote, event, work, k, action, sample, cold, gateway_
     return result
 
 
-def live_gateway_matrix(base, manifest, work, repeats, probe_budget, probes, gateway_log=None):
+def live_gateway_matrix(base, manifest, work, repeats, probe_budget, probes, gateway_log=None,
+                        gateway_container=None, progress=None):
     all_timings = []
     leak_count = 0
     clone_reports = []
@@ -506,6 +507,11 @@ def live_gateway_matrix(base, manifest, work, repeats, probe_budget, probes, gat
             clone, timings, error = None, [], str(exc)
         all_timings.extend(timings)
         report = {"persona": person, "error": error, "timings": timings}
+        if clone is not None and gateway_container and gateway_store_paths is None:
+            gateway_store_paths = (
+                resolve_gateway_store("/tmp/git-acl", "main.git", gateway_container),
+                resolve_gateway_store("/tmp/git-acl", "facets.git", gateway_container),
+            )
         if person != "admin":
             checks = inspect_clone(clone, manifest, probe_budget, person=person, probes=probes)
             leak_count += checks["leaks"]
@@ -514,6 +520,7 @@ def live_gateway_matrix(base, manifest, work, repeats, probe_budget, probes, gat
     grant_timings = {str(k): [] for k in (1, 10, 100, 500)}
     revoke_timings = {str(k): [] for k in (1, 10, 100, 500)}
     push_sequence = []
+    gateway_store_paths = None
     admin_clone = work / "admin"
     if admin_clone.exists():
         sample_count = max(3, repeats)
@@ -531,6 +538,8 @@ def live_gateway_matrix(base, manifest, work, repeats, probe_budget, probes, gat
                     bucket[str(k)].append(result)
                     push_sequence.append(result)
                     first_permission_push = False
+                    if progress:
+                        progress("gateway_push")
     else:
         for event in manifest["grant_revoke_events"]:
             (grant_timings if event["action"] == "GRANT" else revoke_timings)[str(event["k"])].append({
@@ -544,10 +553,19 @@ def live_gateway_matrix(base, manifest, work, repeats, probe_budget, probes, gat
                 "stderr": "admin clone missing",
             })
             push_sequence.append((grant_timings if event["action"] == "GRANT" else revoke_timings)[str(event["k"])][-1])
-    return all_timings, leak_count, clone_reports, grant_timings, revoke_timings, push_sequence
+    return all_timings, leak_count, clone_reports, grant_timings, revoke_timings, push_sequence, gateway_store_paths
 
 
-def resolve_gateway_store(root, name):
+def resolve_gateway_store(root, name, container=None):
+    if container:
+        output = docker_exec(
+            container, "sh", "-c",
+            f"find {shlex_quote(str(root))} -type d -name {shlex_quote(name)} -print",
+        )
+        matches = [line.strip() for line in output.splitlines() if line.strip()]
+        if len(matches) != 1:
+            raise RuntimeError(f"expected exactly one {name} in {root}, found {len(matches)}")
+        return Path(matches[0])
     root = Path(root)
     direct = root / name
     if direct.is_dir():
@@ -629,7 +647,44 @@ def commit_path_count(repo, old_head, new_head, paths):
     return int(stdout.strip() or 0)
 
 
-def run_incremental_projection(args, out, work, manifest):
+def visible_facets_for_path(selected, path):
+    """Use fixture ACL scope metadata to classify the path changed by a cohort."""
+    if path == "shared-500":
+        return len(selected)
+    return sum(
+        1 for spec in selected
+        if path == spec.get("target_folder") or path.startswith(f"{spec.get('target_folder')}/")
+        or path in spec.get("expected_visible_paths", [])
+    )
+
+
+def settle_gateway_maintenance(container, log_path, store_paths, wait_seconds=180,
+                               pack_threshold=50, loose_threshold=6700):
+    started = time.perf_counter()
+    end_reason = "deadline"
+    while time.perf_counter() - started < wait_seconds:
+        text = Path(log_path).read_text(errors="replace") if Path(log_path).is_file() else ""
+        summary = aggregate_maintenance(text)
+        active = bool(summary["records"] and summary["records"][-1].get("event") == "deferred")
+        under = True
+        for path in store_paths:
+            stats = docker_exec(container, "git", f"--git-dir={path}", "count-objects", "-v")
+            values = {}
+            for line in stats.splitlines():
+                key, _, value = line.partition(":")
+                try:
+                    values[key.strip()] = int(value.strip())
+                except ValueError:
+                    pass
+            under = under and values.get("packs", 0) <= pack_threshold and values.get("count", 0) <= loose_threshold
+        if under and not active:
+            end_reason = "below-threshold"
+            break
+        time.sleep(1)
+    return {"wait_seconds": time.perf_counter() - started, "end_reason": end_reason}
+
+
+def run_incremental_projection(args, out, work, manifest, progress=None):
     if not args.engine_bin:
         return None
     repo = out / "repo.git"
@@ -642,7 +697,6 @@ def run_incremental_projection(args, out, work, manifest):
     for delta in (1, 10, 100):
         for k in (1, 10, 100, 500):
             selected = manifest["facets"][:k]
-            visible_facets = sum(spec.get("target_folder") == "facet-000" for spec in selected)
             for scope in ("in_scope", "out_of_scope"):
                 for mode in ("sequential", "fanout"):
                     old_head, new_head = create_incremental_commits(
@@ -675,6 +729,12 @@ def run_incremental_projection(args, out, work, manifest):
                     after_objects = object_count(facets)
                     visible_paths = ["shared-500"] if scope == "in_scope" else []
                     outside_paths = ["hidden-only"]
+                    visible_facets = visible_facets_for_path(
+                        selected, "shared-500" if scope == "in_scope" else "hidden-only"
+                    )
+                    facet_specific_commits = commit_path_count(
+                        repo, old_head, new_head, ["facet-000"]
+                    )
                     row = {
                         "head_advance": delta,
                         "k": k,
@@ -687,7 +747,7 @@ def run_incremental_projection(args, out, work, manifest):
                         "bytes_written": max(0, after_bytes - before_bytes),
                         "in_scope_commits": commit_path_count(repo, old_head, new_head, visible_paths) if visible_paths else 0,
                         "out_of_scope_commits": commit_path_count(repo, old_head, new_head, outside_paths),
-                        "facet_specific_visible_commits": 0,
+                        "facet_specific_visible_commits": facet_specific_commits,
                         "visible_scope_facets": visible_facets,
                         "outside_scope_facets": k - visible_facets,
                         "head": new_head,
@@ -706,14 +766,18 @@ def run_incremental_projection(args, out, work, manifest):
                     else:
                         row["jobs"] = max(1, min(args.jobs, 8))
                     rows.append(row)
+                    if progress:
+                        progress("incremental_cell", rows)
                     # The next cell starts with every facet at the current main head. These
                     # projections are deliberately outside the timed cohort.
-                    for spec in manifest["facets"][k:]:
+                    remaining = manifest["facets"][k:]
+                    if remaining:
                         code, stdout, stderr, _ = engine(
-                            args.engine_bin, "project", repo, facet=spec["filter_hash"], head="main",
-                            branch="main", mode="incremental"
+                            args.engine_bin, "project-many", repo,
+                            facets=",".join(spec["filter_hash"] for spec in remaining),
+                            head="main", branch="main", mode="incremental"
                         )
-                        if code or "rebuilt=false" not in stdout:
+                        if code or stdout.count("rebuilt=false") != len(remaining):
                             raise RuntimeError(f"untimed incremental catch-up failed for K={k}: {stderr.strip()}")
     return rows
 
@@ -734,20 +798,22 @@ def run(args):
     graph_seconds = 0.0
     publication_evidence = {"records": 0, "matched": 0, "status": "not-provided"}
     maintenance_summary = aggregate_maintenance([])
+    gateway_store_paths = None
     push_sequence = []
     grant_timings = {str(k): [] for k in (1, 10, 100, 500)}
     revoke_timings = {str(k): [] for k in (1, 10, 100, 500)}
     probes = collect_hidden_probes(out / "repo.git", manifest)
 
-    def write_partial(status, error=None):
+    def write_partial(status, rows=None, error=None):
         payload = {
             "seed": manifest.get("seed"), "profile": args.profile, "mode": args.mode,
             "phase_status": status,
+            "complete": status == "complete",
             "error": error,
             "metrics": {
                 "mode_status": mode_status,
                 "cold_rebuild": cold_rebuild,
-                "incremental_projection": incremental_projection,
+                "incremental_projection": rows if rows is not None else incremental_projection,
                 "grant_timings_by_k": grant_timings,
                 "revoke_timings_by_k": revoke_timings,
                 "publication_evidence": publication_evidence,
@@ -830,13 +896,14 @@ def run(args):
                 for leaks, objects in pool.map(lambda h: namespace_leaks(facets, h, hidden), check_targets):
                     namespace_leak_count += leaks
                     namespace_objects += objects
-            incremental_projection = run_incremental_projection(args, out, work, manifest)
+            write_partial("cold_rebuild")
+            incremental_projection = run_incremental_projection(args, out, work, manifest, write_partial)
             write_partial("engine_complete")
         if args.mode == "gateway-http":
             mode_status = "LIVE_GATEWAY"
-            timings, gateway_leaks, clone_reports, grant_timings, revoke_timings, push_sequence = live_gateway_matrix(
+            timings, gateway_leaks, clone_reports, grant_timings, revoke_timings, push_sequence, gateway_store_paths = live_gateway_matrix(
                 args.gateway_url, manifest, work, args.repeats, min(args.probe_count, 100000), probes,
-                args.gateway_log)
+                args.gateway_log, args.gateway_container, write_partial)
             leak_count = gateway_leaks + namespace_leak_count
             for report in clone_reports:
                 if report.get("timings"):
@@ -886,8 +953,9 @@ def run(args):
         cache = Path(args.gateway_storage) if args.gateway_storage else None
         store_container = args.gateway_container or None
         if store_container:
-            main = Path(args.gateway_storage or "/tmp/git-acl") / "main.git"
-            facets = Path(args.gateway_storage or "/tmp/git-acl") / "facets.git"
+            if not gateway_store_paths:
+                raise RuntimeError("gateway store paths were not resolved after the first request")
+            main, facets = gateway_store_paths
             if not (store_exists(main, store_container) and store_exists(facets, store_container)):
                 raise RuntimeError("gateway container storage must contain main.git and facets.git")
         else:
@@ -966,7 +1034,7 @@ def run(args):
         write_partial("complete")
         return report
     except Exception as exc:
-        write_partial("failed", str(exc))
+        write_partial("failed", error=str(exc))
         raise
     finally:
         shutil.rmtree(work, ignore_errors=True)

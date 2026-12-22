@@ -30,7 +30,7 @@ fn git_oid(repo: &PathBuf, branch: &str) -> Result<Oid, String> {
     Oid::from_hex(String::from_utf8_lossy(&out.stdout).trim()).map_err(|e| e.to_string())
 }
 fn usage() -> ! {
-    eprintln!("usage: facet-bench-driver <project|prepare-policy|sync|push|upload-pack> ...");
+    eprintln!("usage: facet-bench-driver <project|project-many|prepare-policy|sync|push|upload-pack> ...");
     std::process::exit(2)
 }
 
@@ -426,6 +426,38 @@ fn prepare_policy_command(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn project_many_command(args: &[String]) -> Result<(), String> {
+    let repo = value(args, "--repo")?;
+    let facets = value(args, "--facets")?;
+    let head = value(args, "--head")?;
+    let branch = args
+        .windows(2)
+        .find(|pair| pair[0] == "--branch")
+        .map(|pair| pair[1].clone());
+    let mode = args
+        .windows(2)
+        .find(|pair| pair[0] == "--mode")
+        .map(|pair| pair[1].clone());
+    for facet in facets.split(',').filter(|value| !value.is_empty()) {
+        let mut child = vec![
+            "--repo".to_string(),
+            repo.clone(),
+            "--facet".to_string(),
+            facet.to_string(),
+            "--head".to_string(),
+            head.clone(),
+        ];
+        if let Some(value) = &branch {
+            child.extend(["--branch".to_string(), value.clone()]);
+        }
+        if let Some(value) = &mode {
+            child.extend(["--mode".to_string(), value.clone()]);
+        }
+        project_command(&child)?;
+    }
+    Ok(())
+}
+
 fn sync_command(args: &[String]) -> Result<(), String> {
     let repo = PathBuf::from(value(args, "--repo")?);
     let main = MainRepository::from_existing(&repo).map_err(|e| e.to_string())?;
@@ -452,6 +484,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let result = match args.get(1).map(String::as_str) {
         Some("project") => project_command(&args[2..]),
+        Some("project-many") => project_many_command(&args[2..]),
         Some("prepare-policy") => prepare_policy_command(&args[2..]),
         Some("sync") => sync_command(&args[2..]),
         Some("push") | Some("upload-pack") => Ok(()),

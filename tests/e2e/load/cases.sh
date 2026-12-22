@@ -289,7 +289,7 @@ ld_E2() {
 ld_E3() {
   setup_test aio || return
   local me=u01 folder tok="e3-$$" holder i hidden before after
-  folder="$(first_owned "$me")"; hidden="$(visible_to wide | grep -v "^$folder$" | head -1)"
+  folder="$(first_owned "$me")"; hidden="$(visible_to wide | grep -v "^$folder$" | sed -n '1p')"
   work_clone "$me" e3 || { fail_reason setup "clone failed"; return; }
   small_commit e3 "$folder" "$tok" 256
   relay_config upstream '{"delay_before_receive_pack_s":12,"fault_count":1}'
@@ -673,10 +673,10 @@ visible_ok() { # visible_ok <identity> <clone dir> <label>: tree and objects lim
   # commit message and every file of every commit of the clone.
   pat="$dir.forbidden"
   awk -F'\t' -v a="$allowed " 'index(a, " " $1 " ") == 0 {print $4; print "j1-" $1 "-"}' "$DATA/manifest.tsv" >"$pat"
-  hits="$(git -C "$dir" log --all --format=%B 2>/dev/null | grep -F -f "$pat" | head -3)"
+  hits="$(git -C "$dir" log --all --format=%B 2>/dev/null | grep -F -f "$pat" | sed -n '1,3p')"
   [ -z "$hits" ] || fail_reason leak "$label: $who received commit messages of other folders" "$hits"
   # shellcheck disable=SC2046
-  hits="$(git -C "$dir" grep -l -F -f "$pat" $(git -C "$dir" rev-list --all 2>/dev/null) -- 2>/dev/null | head -3)"
+  hits="$(git -C "$dir" grep -l -F -f "$pat" $(git -C "$dir" rev-list --all 2>/dev/null) -- 2>/dev/null | sed -n '1,3p')"
   [ -z "$hits" ] || fail_reason leak "$label: $who received content of other folders" "$hits"
 }
 ld_J1() {
@@ -710,7 +710,7 @@ ld_J1() {
       visible_to "$u" | grep -x -- "$k" >/dev/null || fail_reason leak "during load: $u fetched folder $k"
     done
   done
-  for u in $(echo "$GEN_IDENTITIES" | tr ' ' '\n' | head -12) wide; do
+  for u in $(echo "$GEN_IDENTITIES" | tr ' ' '\n' | sed -n '1p'2) wide; do
     work_clone "$u" "j1-final-$u" || { fail_reason setup "final clone $u failed"; continue; }
     visible_ok "$u" "$(D "j1-final-$u")" "after load"
   done
@@ -733,6 +733,70 @@ ld_J1() {
 # latency separately from refusals.
 p1_push() { GIT_TRACE_CURL=1 GIT_TRACE_CURL_NO_DATA=1 gx "$@"; }
 
+p1_refusal_reason() {
+  local series="$1" result="$2" reason
+  if grep -Eq 'HTTP/[0-9.]+ 503([[:space:]]|$)' "$result.out"; then
+    reason=http_503
+  elif grep -Fqi 'git-acl: too many pushes queued' "$result.out"; then
+    reason=queue_timeout
+  elif grep -Eiq 'stale|non-fast-forward|fetch first|main changed' "$result.out"; then
+    reason=stale_source
+  elif grep -Fqi 'cannot create branch from the supplied source' "$result.out"; then
+    reason=branch_create_stale
+  elif grep -Eiq 'policy files can only be changed|write not allowed|denied' "$result.out"; then
+    reason=policy_denied
+  elif grep -Eiq 'cannot update branch|branch.*update' "$result.out"; then
+    reason=branch_update
+  else
+    reason=unclassified
+    note "P1 $series unclassified refusal $result"
+    sed -n '1,20p' "$result.out" >&2 || :
+  fi
+  case "$series:$reason" in
+    main:http_503) main_reason_503=$((main_reason_503 + 1)) ;;
+    main:queue_timeout) main_reason_queue=$((main_reason_queue + 1)) ;;
+    main:stale_source) main_reason_stale=$((main_reason_stale + 1)) ;;
+    main:branch_create_stale) main_reason_create=$((main_reason_create + 1)) ;;
+    main:policy_denied) main_reason_policy=$((main_reason_policy + 1)) ;;
+    main:branch_update) main_reason_update=$((main_reason_update + 1)) ;;
+    main:unclassified) main_reason_unclassified=$((main_reason_unclassified + 1)) ;;
+    feature_update:http_503) feature_reason_503=$((feature_reason_503 + 1)) ;;
+    feature_update:queue_timeout) feature_reason_queue=$((feature_reason_queue + 1)) ;;
+    feature_update:stale_source) feature_reason_stale=$((feature_reason_stale + 1)) ;;
+    feature_update:branch_create_stale) feature_reason_create=$((feature_reason_create + 1)) ;;
+    feature_update:policy_denied) feature_reason_policy=$((feature_reason_policy + 1)) ;;
+    feature_update:branch_update) feature_reason_update=$((feature_reason_update + 1)) ;;
+    feature_update:unclassified) feature_reason_unclassified=$((feature_reason_unclassified + 1)) ;;
+    feature_create_race:branch_create_stale) race_reason_create=$((race_reason_create + 1)) ;;
+    feature_create_race:stale_source) race_reason_stale=$((race_reason_stale + 1)) ;;
+    feature_create_race:http_503) race_reason_503=$((race_reason_503 + 1)) ;;
+    feature_create_race:queue_timeout) race_reason_queue=$((race_reason_queue + 1)) ;;
+    feature_create_race:unclassified) race_reason_unclassified=$((race_reason_unclassified + 1)) ;;
+  esac
+}
+
+p1_measure_series() {
+  local label="$1" attempts="$2" accepted="$3" accepted_times="$4" refusal_times="$5"
+  local rate
+  rate=0; [ "$attempts" -eq 0 ] || rate="$(calc "100 * $accepted / $attempts")"
+  measure "peak_${label}_attempts" "$attempts"
+  measure "peak_${label}_accepted" "$accepted"
+  measure "peak_${label}_acceptance_rate" "$rate" percent
+  if [ -n "$accepted_times" ]; then
+    measure "peak_${label}_latency_p50_ms" "$(calc "1000 * $(stat_of p50 $accepted_times)")" ms
+    measure "peak_${label}_latency_p95_ms" "$(calc "1000 * $(stat_of p95 $accepted_times)")" ms
+    measure "peak_${label}_latency_p99_ms" "$(calc "1000 * $(stat_of p99 $accepted_times)")" ms
+  else
+    measure "peak_${label}_latency_p50_ms" 0 ms; measure "peak_${label}_latency_p95_ms" 0 ms; measure "peak_${label}_latency_p99_ms" 0 ms
+  fi
+  if [ -n "$refusal_times" ]; then
+    measure "peak_${label}_refusal_p50_ms" "$(calc "1000 * $(stat_of p50 $refusal_times)")" ms
+    measure "peak_${label}_refusal_p95_ms" "$(calc "1000 * $(stat_of p95 $refusal_times)")" ms
+  else
+    measure "peak_${label}_refusal_p50_ms" 0 ms; measure "peak_${label}_refusal_p95_ms" 0 ms
+  fi
+}
+
 ld_P1() {
   setup_test aio GITACL_MAX_CONCURRENT_PUSHES="${LOAD_P1_MAX_CONCURRENT_PUSHES:-8}" \
     GITACL_PUSH_QUEUE_SECS="${LOAD_P1_QUEUE_SECS:-60}" \
@@ -740,111 +804,96 @@ ld_P1() {
   local writers="${LOAD_PEAK_WRITERS:-50}" latency="${LOAD_P1_LATENCY_MS:-20}" \
     hold="${LOAD_P1_HOLD_SECONDS:-0}" i half user folder target dir result rc secs token
   local accepted=0 main_total=0 main_accepted=0 feature_total=0 feature_accepted=0
-  local http503=0 queue_ng=0
-  local main_rate feature_rate accepted_times="" refusal_times="" http503_times="" stale_times="" accepted_ids="" base_main_count
-  local http503_retry_after=0 http503_trace=0 stale_refusals=0
+  local main_times="" feature_times="" main_refusals="" feature_refusals=""
+  local http503=0 queue_ng=0 stale_refusals=0 http503_retry_after=0 http503_trace=0
+  local stale_times="" http503_times="" accepted_ids="" base_main_count
+  local race_total=0 race_accepted=0 race_times="" race_refusals="" race_accepted_ids=""
+  local main_delta feature_landed branch_limit_active=0
+  main_reason_503=0; main_reason_queue=0; main_reason_stale=0; main_reason_create=0
+  main_reason_policy=0; main_reason_update=0; main_reason_unclassified=0
+  feature_reason_503=0; feature_reason_queue=0; feature_reason_stale=0; feature_reason_create=0
+  feature_reason_policy=0; feature_reason_update=0; feature_reason_unclassified=0
+  race_reason_503=0; race_reason_queue=0; race_reason_stale=0; race_reason_create=0; race_reason_unclassified=0
   half=$((writers / 2))
   measure peak_run_label "${LOAD_P1_RUN_LABEL:-production-concurrency-8}"
   relay_config upstream "{\"latency_ms\":$latency,\"hold_receive_pack_s\":$hold,\"fault_count\":-1}"
+  gateway_env="$(docker inspect "$GW_CONT" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null || true)"
+  grep -q '^GITACL_BRANCH_CREATES_PER_HOUR=' <<<"$gateway_env" && branch_limit_active=1 || :
+  measure peak_branch_creates_per_hour_active "$branch_limit_active"
   for i in $(seq 1 "$writers"); do
-    user="u$(printf '%02d' $(( (i - 1) % 20 + 1 )))"
-    dir="p1-$i"
+    user="u$(printf '%02d' $(( (i - 1) % 20 + 1 )))"; dir="p1-$i"
     work_clone "$user" "$dir" || { fail_reason setup "writer $i clone failed"; return; }
     folder="$(first_owned "$user")"
-    token="p1-$i-$$"
-    small_commit "$dir" "$folder" "$token" 256 || {
-      fail_reason setup "writer $i commit failed"; return;
-    }
+    if [ "$i" -gt "$half" ]; then
+      gx "$user" -C "$(D "$dir")" push -q origin "HEAD:refs/heads/load-p1-$i" >"$WORK/c/$SC/feature-setup-$i.out" 2>&1 || {
+        fail_reason setup "feature branch $i could not be created" "$(cat "$WORK/c/$SC/feature-setup-$i.out")"; return
+      }
+      token="p1-$i-$$"; small_commit "$dir" "$folder" "$token" 256 || { fail_reason setup "writer $i commit failed"; return; }
+    else
+      token="p1-$i-$$"; small_commit "$dir" "$folder" "$token" 256 || { fail_reason setup "writer $i commit failed"; return; }
+    fi
   done
   base_main_count="$(up_count)"
   for i in $(seq 1 "$writers"); do
-    user="u$(printf '%02d' $(( (i - 1) % 20 + 1 )))"
-    dir="p1-$i"
-    if [ "$i" -le "$half" ]; then
-      target="HEAD:main"; main_total=$((main_total + 1))
-    else
-      target="HEAD:refs/heads/load-p1-$i"; feature_total=$((feature_total + 1))
-    fi
-    result="$WORK/c/$SC/push-$i"
-    timed "$result" p1_push "$user" -C "$(D "$dir")" push -q origin "$target" &
+    user="u$(printf '%02d' $(( (i - 1) % 20 + 1 )))"; dir="p1-$i"
+    if [ "$i" -le "$half" ]; then target="HEAD:main"; main_total=$((main_total + 1)); else target="HEAD:refs/heads/load-p1-$i"; feature_total=$((feature_total + 1)); fi
+    result="$WORK/c/$SC/push-$i"; timed "$result" p1_push "$user" -C "$(D "$dir")" push -q origin "$target" &
   done
   wait
   for i in $(seq 1 "$writers"); do
-    result="$WORK/c/$SC/push-$i"
-    rc="$(res_rc "$result")"; secs="$(res_secs "$result")"
+    result="$WORK/c/$SC/push-$i"; rc="$(res_rc "$result")"; secs="$(res_secs "$result")"
     if [ "$rc" = 0 ]; then
-      accepted=$((accepted + 1)); accepted_times="$accepted_times $secs"; accepted_ids="$accepted_ids $i"
-      if [ "$i" -le "$half" ]; then main_accepted=$((main_accepted + 1)); else feature_accepted=$((feature_accepted + 1)); fi
+      accepted=$((accepted + 1)); accepted_ids="$accepted_ids $i"
+      if [ "$i" -le "$half" ]; then main_accepted=$((main_accepted + 1)); main_times="$main_times $secs"; else feature_accepted=$((feature_accepted + 1)); feature_times="$feature_times $secs"; fi
     else
-      refusal_times="$refusal_times $secs"
+      if [ "$i" -le "$half" ]; then main_refusals="$main_refusals $secs"; p1_refusal_reason main "$result"; else feature_refusals="$feature_refusals $secs"; p1_refusal_reason feature_update "$result"; fi
       if grep -Eq 'HTTP/[0-9.]+ 503([[:space:]]|$)' "$result.out"; then
         http503=$((http503 + 1)); http503_times="$http503_times $secs"
         grep -Eiq 'Retry-After' "$result.out" && http503_retry_after=$((http503_retry_after + 1)) || :
         grep -Eq '<= Recv header: HTTP/[0-9.]+ 503' "$result.out" && http503_trace=$((http503_trace + 1)) || :
       fi
       grep -Fq 'git-acl: too many pushes queued' "$result.out" && queue_ng=$((queue_ng + 1)) || :
-      if [ "$i" -le "$half" ] && grep -Eiq 'stale|non-fast-forward|fetch first|main changed' "$result.out"; then
-        stale_refusals=$((stale_refusals + 1)); stale_times="$stale_times $secs"
-      fi
+      if [ "$i" -le "$half" ] && grep -Eiq 'stale|non-fast-forward|fetch first|main changed' "$result.out"; then stale_refusals=$((stale_refusals + 1)); stale_times="$stale_times $secs"; fi
     fi
   done
-  measure peak_writers "$writers"
-  measure peak_push_attempts "$writers"
-  measure peak_push_accepted "$accepted"
-  main_rate=0; [ "$main_total" -eq 0 ] || main_rate="$(calc "100 * $main_accepted / $main_total")"
-  feature_rate=0; [ "$feature_total" -eq 0 ] || feature_rate="$(calc "100 * $feature_accepted / $feature_total")"
-  measure peak_push_acceptance_rate "$(calc "100 * $accepted / $writers")" percent
-  measure peak_main_acceptance_rate "$main_rate" percent
-  measure peak_feature_acceptance_rate "$feature_rate" percent
-  if [ -n "$accepted_times" ]; then
-    measure peak_push_latency_p50_ms "$(calc "1000 * $(stat_of p50 $accepted_times)")" ms
-    measure peak_push_latency_p95_ms "$(calc "1000 * $(stat_of p95 $accepted_times)")" ms
-    measure peak_push_latency_p99_ms "$(calc "1000 * $(stat_of p99 $accepted_times)")" ms
-  else
-    measure peak_push_latency_p50_ms 0 ms; measure peak_push_latency_p95_ms 0 ms; measure peak_push_latency_p99_ms 0 ms
-  fi
-  if [ -n "$refusal_times" ]; then
-    measure peak_refusal_latency_p50_ms "$(calc "1000 * $(stat_of p50 $refusal_times)")" ms
-    measure peak_refusal_latency_p95_ms "$(calc "1000 * $(stat_of p95 $refusal_times)")" ms
-  else
-    measure peak_refusal_latency_p50_ms 0 ms; measure peak_refusal_latency_p95_ms 0 ms
-  fi
-  measure peak_push_http_503 "$http503"
-  measure peak_push_503_retry_after "$http503_retry_after"
-  measure peak_push_503_trace_samples "$http503_trace"
-  if [ -n "$http503_times" ]; then
-    measure peak_push_503_client_wall_p50_ms "$(calc "1000 * $(stat_of p50 $http503_times)")" ms
-    measure peak_push_503_client_wall_p95_ms "$(calc "1000 * $(stat_of p95 $http503_times)")" ms
-  else
-    measure peak_push_503_client_wall_p50_ms 0 ms; measure peak_push_503_client_wall_p95_ms 0 ms
-  fi
-  measure peak_push_stale_main_refusals "$stale_refusals"
-  if [ -n "$stale_times" ]; then
-    measure peak_push_stale_main_p50_ms "$(calc "1000 * $(stat_of p50 $stale_times)")" ms
-    measure peak_push_stale_main_p95_ms "$(calc "1000 * $(stat_of p95 $stale_times)")" ms
-  else
-    measure peak_push_stale_main_p50_ms 0 ms; measure peak_push_stale_main_p95_ms 0 ms
-  fi
-  measure peak_push_queue_timeout_ng "$queue_ng"
-  main_delta=$(( $(up_count) - base_main_count ))
-  measure peak_upstream_main_delta "$main_delta"
+  p1_measure_series main "$main_total" "$main_accepted" "$main_times" "$main_refusals"
+  p1_measure_series feature_update "$feature_total" "$feature_accepted" "$feature_times" "$feature_refusals"
+  measure peak_push_attempts "$writers"; measure peak_push_accepted "$accepted"
+  measure peak_push_http_503 "$http503"; measure peak_push_503_retry_after "$http503_retry_after"; measure peak_push_503_trace_samples "$http503_trace"
+  measure peak_push_queue_timeout_ng "$queue_ng"; measure peak_push_stale_main_refusals "$stale_refusals"
+  main_delta=$(( $(up_count) - base_main_count )); measure peak_upstream_main_delta "$main_delta"
   for i in $accepted_ids; do
     token="p1-$i-$$"
-    if [ "$i" -le "$half" ]; then
-      up_has_token "$token" || fail_reason accepted-push-missing-upstream "accepted main push $i missing upstream token $token"
-    else
-      up_git log --format=%s "refs/heads/load-p1-$i" | grep -F "load: $token" >/dev/null \
-        || fail_reason accepted-push-missing-upstream "accepted feature push $i missing upstream branch load-p1-$i"
-    fi
+    if [ "$i" -le "$half" ]; then up_has_token "$token" || fail_reason accepted-push-missing-upstream "accepted main push $i missing upstream token $token"
+    else up_git log --format=%s "refs/heads/load-p1-$i" | grep -F "load: $token" >/dev/null || fail_reason accepted-push-missing-upstream "accepted feature push $i missing upstream branch load-p1-$i"; fi
   done
-  [ "$main_delta" -eq "$main_accepted" ] \
-    || fail_reason upstream-main-delta-mismatch "main advanced by $main_delta commits for $main_accepted accepted main pushes"
-  measure peak_upstream_commits "$(up_count)"
+  [ "$main_delta" -eq "$main_accepted" ] || fail_reason upstream-main-delta-mismatch "main advanced by $main_delta commits for $main_accepted accepted main pushes"
+  feature_landed=0
+  for i in $(seq $((half + 1)) "$writers"); do token="p1-$i-$$"; up_git log --format=%s "refs/heads/load-p1-$i" 2>/dev/null | grep -F "load: $token" >/dev/null && feature_landed=$((feature_landed + 1)) || :; done
+  measure peak_feature_upstream_commits "$feature_landed"; [ "$feature_landed" -eq "$feature_accepted" ] || fail_reason feature-upstream-delta-mismatch "feature branches landed $feature_landed commits for $feature_accepted accepted updates"
+
+  # Separate product finding. All race clones start at one main tip while another main push advances it.
+  for i in 1 2 3 4 5; do work_clone "u$(printf '%02d' "$i")" "p1-race-$i" || { fail_reason setup "race clone $i failed"; return; }; done
+  work_clone u20 p1-race-main || { fail_reason setup "race main clone failed"; return; }
+  small_commit p1-race-main "$(first_owned u20)" "p1-race-main-$$" 128 || return
+  for i in 1 2 3 4 5; do
+    result="$WORK/c/$SC/race-$i"; timed "$result" p1_push "u$(printf '%02d' "$i")" -C "$(D "p1-race-$i")" push -q origin "HEAD:refs/heads/load-p1-race-$i" &
+  done
+  timed "$WORK/c/$SC/race-main" p1_push u20 -C "$(D p1-race-main)" push -q origin HEAD:main &
+  wait
+  for i in 1 2 3 4 5; do
+    result="$WORK/c/$SC/race-$i"; race_total=$((race_total + 1)); rc="$(res_rc "$result")"; secs="$(res_secs "$result")"
+    if [ "$rc" = 0 ]; then race_accepted=$((race_accepted + 1)); race_times="$race_times $secs"; race_accepted_ids="$race_accepted_ids $i"; else race_refusals="$race_refusals $secs"; p1_refusal_reason feature_create_race "$result"; fi
+  done
+  measure peak_feature_create_race_attempts "$race_total"; measure peak_feature_create_race_accepted "$race_accepted"
+  if [ -n "$race_times" ]; then measure peak_feature_create_race_p50_ms "$(calc "1000 * $(stat_of p50 $race_times)")" ms; measure peak_feature_create_race_p95_ms "$(calc "1000 * $(stat_of p95 $race_times)")" ms; measure peak_feature_create_race_p99_ms "$(calc "1000 * $(stat_of p99 $race_times)")" ms; fi
+  measure peak_main_refusal_reason_http_503 "$main_reason_503"; measure peak_main_refusal_reason_queue_timeout "$main_reason_queue"; measure peak_main_refusal_reason_stale_source "$main_reason_stale"; measure peak_main_refusal_reason_unclassified "$main_reason_unclassified"
+  measure peak_feature_update_refusal_reason_http_503 "$feature_reason_503"; measure peak_feature_update_refusal_reason_queue_timeout "$feature_reason_queue"; measure peak_feature_update_refusal_reason_stale_source "$feature_reason_stale"; measure peak_feature_update_refusal_reason_unclassified "$feature_reason_unclassified"
+  measure peak_feature_create_race_refusal_reason_http_503 "$race_reason_503"; measure peak_feature_create_race_refusal_reason_queue_timeout "$race_reason_queue"; measure peak_feature_create_race_refusal_reason_stale_source "$race_reason_stale"; measure peak_feature_create_race_refusal_reason_branch_create_stale "$race_reason_create"; measure peak_feature_create_race_refusal_reason_unclassified "$race_reason_unclassified"
+  measure peak_push_writers "$writers"; measure peak_push_acceptance_rate "$(calc "100 * $accepted / $writers")" percent
   [ "$accepted" -gt 0 ] || fail_reason peak-no-accepted-push "none of $writers concurrent pushes was accepted"
   [ "$http503" -gt 0 ] || [ "$queue_ng" -gt 0 ] || note "no queue timeout observed at this runner speed"
-  store_checks end_of_load
-  maintenance_checks end_of_load
-  store_checks after_maintenance
+  store_checks end_of_load; maintenance_checks end_of_load; store_checks after_maintenance
 }
 
 # ---------------------------------------------------------------------------------------------

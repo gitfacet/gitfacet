@@ -23,6 +23,11 @@ on:
         type: choice
         options: [default, ubuntu-latest]
         default: default
+      part:
+        description: "Campaign part to run"
+        type: choice
+        options: [all, p1, engine, gateway]
+        default: all
 
 permissions:
   contents: read
@@ -38,6 +43,7 @@ env:
 jobs:
   p1_scenario:
     name: P1 and scenario harness (${{ inputs.profile }})
+    if: ${{ inputs.campaign && (inputs.part == 'all' || inputs.part == 'p1') }}
     runs-on: ${{ inputs.runner == 'ubuntu-latest' && 'ubuntu-latest' || vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 150
     steps:
@@ -47,6 +53,7 @@ jobs:
       - name: Runner resource evidence
         run: |
           mkdir -p .ci-load
+          printf 'requested_part=%s\n' '${{ inputs.part }}' > .ci-load/part-selection.txt
           bash tests/facet-engine/resource-report.sh .ci-load/runner-resources.txt
       - name: Free disk space
         run: |
@@ -96,6 +103,7 @@ jobs:
           name: load-${{ inputs.profile }}-p1-scenario
           path: |
             .ci-load/runner-resources.txt
+            .ci-load/part-selection.txt
             .ci-load/gateway-resources.txt
             .ci-load/gateway-resources-final.txt
             tests/e2e/.work/load/measures.tsv
@@ -115,7 +123,7 @@ jobs:
   engine_cli:
     name: Engine CLI benchmark (${{ inputs.profile }})
     needs: p1_scenario
-    if: ${{ always() && inputs.campaign && needs.p1_scenario.result != 'cancelled' }}
+    if: ${{ always() && inputs.campaign && (inputs.part == 'all' || inputs.part == 'engine') && needs.p1_scenario.result != 'cancelled' }}
     runs-on: ${{ inputs.runner == 'ubuntu-latest' && 'ubuntu-latest' || vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 180
     steps:
@@ -123,7 +131,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Runner resource evidence
-        run: mkdir -p .ci-load && bash tests/facet-engine/resource-report.sh .ci-load/runner-resources.txt
+        run: mkdir -p .ci-load && printf 'requested_part=%s\n' '${{ inputs.part }}' > .ci-load/part-selection.txt && bash tests/facet-engine/resource-report.sh .ci-load/runner-resources.txt
       - name: Free disk space
         run: |
           paths=(/usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL)
@@ -141,8 +149,13 @@ jobs:
             echo "RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN" >>"$GITHUB_ENV"
           fi
           cargo --version
-          rustc --version
-          rustc --version | grep -qF "$RUST_TOOLCHAIN"
+          if [ -x "${tc_bin:-}/rustc" ]; then
+            "${tc_bin}/rustc" --version
+            "${tc_bin}/rustc" --version | grep -qF "$RUST_TOOLCHAIN"
+          else
+            rustc --version
+            rustc --version | grep -qF "$RUST_TOOLCHAIN"
+          fi
       - name: Build native facet benchmark driver
         run: |
           cargo --version
@@ -166,6 +179,7 @@ jobs:
           name: load-${{ inputs.profile }}-engine-cli
           path: |
             .ci-load/runner-resources.txt
+            .ci-load/part-selection.txt
             tests/e2e/.work/facet-benchmark/benchmark.json
             tests/e2e/.work/facet-benchmark/benchmark.md
           if-no-files-found: ignore
@@ -173,7 +187,7 @@ jobs:
   gateway_http:
     name: Gateway HTTP benchmark (${{ inputs.profile }})
     needs: engine_cli
-    if: ${{ always() && inputs.campaign && needs.engine_cli.result != 'cancelled' }}
+    if: ${{ always() && inputs.campaign && (inputs.part == 'all' || inputs.part == 'gateway') && needs.engine_cli.result != 'cancelled' }}
     runs-on: ${{ inputs.runner == 'ubuntu-latest' && 'ubuntu-latest' || vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 180
     steps:
@@ -181,7 +195,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Runner resource evidence
-        run: mkdir -p .ci-load && bash tests/facet-engine/resource-report.sh .ci-load/runner-resources.txt
+        run: mkdir -p .ci-load && printf 'requested_part=%s\n' '${{ inputs.part }}' > .ci-load/part-selection.txt && bash tests/facet-engine/resource-report.sh .ci-load/runner-resources.txt
       - name: Free disk space
         run: |
           paths=(/usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL)
@@ -200,7 +214,13 @@ jobs:
             echo "RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN" >>"$GITHUB_ENV"
           fi
           cargo --version
-          rustc --version
+          if [ -x "${tc_bin:-}/rustc" ]; then
+            "${tc_bin}/rustc" --version
+            "${tc_bin}/rustc" --version | grep -qF "$RUST_TOOLCHAIN"
+          else
+            rustc --version
+            rustc --version | grep -qF "$RUST_TOOLCHAIN"
+          fi
       - name: Assemble gateway distributable directory
         run: ./dist/assemble.sh /tmp/git-acl-dist-load
       - name: Build gateway image
@@ -225,6 +245,7 @@ jobs:
           name: load-${{ inputs.profile }}-gateway-http
           path: |
             .ci-load/runner-resources.txt
+            .ci-load/part-selection.txt
             .ci-load/gateway-resources.txt
             tests/e2e/.work/facet-gateway-http/benchmark.json
             tests/e2e/.work/facet-gateway-http/benchmark.md

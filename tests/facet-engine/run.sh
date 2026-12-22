@@ -43,8 +43,9 @@ echo "Generating deterministic fixture profile=$PROFILE seed=$SEED in $OUT" >&2
 cargo run --quiet --manifest-path "$SYNTH_MANIFEST" -- --out "$OUT" --profile "$PROFILE" --seed "$SEED"
 test -d "$OUT/repo.git"; test -s "$OUT/manifest.json"
 git --git-dir="$OUT/repo.git" rev-parse --verify main >/dev/null
-git --git-dir="$OUT/repo.git" show main:.org/identities.yaml | grep -q '^version: 3$'
-git --git-dir="$OUT/repo.git" show main:.org/identities.yaml | grep -q '^identities:$'
+identities_yaml="$(git --git-dir="$OUT/repo.git" show main:.org/identities.yaml)"
+grep -q '^version: 3$' <<<"$identities_yaml"
+grep -q '^identities:$' <<<"$identities_yaml"
 commits=$(git --git-dir="$OUT/repo.git" rev-list --count main)
 persons=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["persons"])' "$OUT/manifest.json")
 facets=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["facets"]))' "$OUT/manifest.json")
