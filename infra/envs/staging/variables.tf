@@ -233,6 +233,26 @@ variable "github_storage_max_retries" {
   nullable    = false
 }
 
+variable "github_ci_app" {
+  description = "Dedicated GitHub CI App. Omit to keep BYO runners disabled."
+  type = object({
+    id            = string
+    slug          = string
+    private_key   = string
+    client_id     = string
+    client_secret = string
+  })
+  sensitive = true
+  default   = null
+}
+
+variable "github_ci_oidc_audience" {
+  description = "Optional OIDC audience for GitHub Actions runners."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
 variable "github_app" {
   description = "Environment GitHub App values written by infra/github-app/create-app.sh."
   type = object({

@@ -1,41 +1,9 @@
-# Managed Fly Machines and optional GitHub BYO runners
+# Bring your own GitHub Actions runners
 
-## Managed default
+GitFacet SaaS runs CI only in customer-owned GitHub organizations. A workspace without a
+connected runner organization cannot start jobs and returns `ci_runner_not_configured`.
 
-Apply migrations through `0015_ci_fly_machines`. Build `docker build ci-runner` for Linux,
-publish it to a registry accessible by Fly and set `FLY_CI_RUNNER_IMAGE` to its digest
-(`ghcr.io/gitfacet/ci-runner@sha256:…`) or a registry-enforced immutable version tag. Set
-`FLY_API_TOKEN` and `FLY_CI_ORG` for a dedicated Fly organization. Keep the CI network isolated
-from production services. These three settings enable `FLY_CI_MODE=fly` automatically.
-`disabled` turns managed runners off. `mock` is non-production only and simulates provisioning
-and dispatch without executing jobs. The API defaults to `https://api.machines.dev/v1`.
-`FLY_CI_REGION` is optional. `FLY_CI_OIDC_AUDIENCE` falls back through `GITHUB_CI_OIDC_AUDIENCE`,
-`GITFACET_CI_OIDC_AUDIENCE` and `gitfacet-ci`. Configure the public application and gateway URLs.
-Route each job's Git requests to the same gateway process for single-use enforcement.
-
-Fly deposits pass through GitFacet memory over TLS to Fly Vault. Disable body capture on
-proxies, tracing and logs. A separate Fly App holds each folder's secrets. Only names declared
-on `main` are bound at launch. Fly rejects `FLY_*`, `CI`, and shell, loader and transport
-control variables such as `BASH_ENV`, `PATH` or `GIT_CONFIG`. Both providers reserve
-`GITFACET_*` and `GITHUB_*`. An ephemeral machine claims with Fly OIDC. The runner masks
-literal secret lines in output before uploading at most 1 MiB. GitFacet expires logs after
-seven days. Schedule authenticated CI reconciliation for idle repositories to reclaim expired
-rows and clean orphan secrets. Expired logs are unreadable even between sweeps.
-
-For both providers, `gfct secret set --value-stdin` removes one final LF or CRLF and preserves
-interior line breaks. To retain a final newline in a key file, append one extra newline when
-piping it into the CLI.
-
-### Local verification
-
-From `web/`, run `node --test lib/ci-fly-e2e.test.ts`. On Linux, run the same suite inside the
-built image with `GITFACET_TEST_RUNNER_IMAGE="$(docker build -q ../ci-runner)" node --test lib/ci-fly-e2e.test.ts`.
-The test uses disposable keys, a local Fly API and Unix-socket issuer, Git HTTP and PGlite.
-It requires Bash, curl, jq, Git, coreutils, ssh-keygen and Python 3 for the host run.
-
-## Optional GitHub Actions override
-
-A workspace can use a customer-owned GitHub organization for private runner repositories.
+GitFacet creates private runner repositories in the connected organization.
 GitHub hosts the ephemeral `ubuntu-latest` machines and charges that organization for Actions usage
 beyond its allowance. GitFacet orchestrates the job and serves the filtered checkout. It does
 not pool or resell hosted minutes from a GitFacet organization. This model keeps the customer
@@ -45,30 +13,39 @@ and your agreement before enabling a workload. Ownership alone does not guarante
 
 ## Configure the server
 
-1. Register a separate GitHub App for CI. Grant repository **Administration**, **Actions**,
-   **Contents**, **Secrets**, **Variables** and **Workflows** read/write and **Metadata** read.
-   Keep the storage App separate. Set `GITHUB_CI_MODE=github`, `GITHUB_CI_APP_ID` and
-   `GITHUB_CI_APP_PRIVATE_KEY` in the web service’s secret manager. Configure the public
-   application and gateway URLs. Apply migration `0014_ci_runner_installation_owner` before
-   enabling connections. Each CI installation can belong to one workspace. Resolve duplicate
-   assignments before migration if the server already has runner settings.
-2. Connect the organization in Workspace Settings. Legacy server-wide `GITHUB_CI_ORG` and
-   `GITHUB_CI_INSTALLATION_ID` are ignored. Without a verified workspace binding, GitFacet uses
-   managed Fly Machines when enabled and otherwise returns `ci_runner_not_configured`.
-3. The OIDC audience defaults to `gitfacet-ci`. Set `GITHUB_CI_OIDC_AUDIENCE` to override it.
-   Blank values are ignored. The legacy `GITFACET_CI_OIDC_AUDIENCE` applies when the preferred
-   variable is absent or blank.
-   Route all Git requests for a CI token to the same gateway process during its 15-minute
-   lifetime. Replay protection uses process-local state.
+Apply migrations through `0015_ci_fly_machines`. Each CI installation can belong to one
+workspace. Resolve any duplicate assignments before `0014_ci_runner_installation_owner`.
 
-## Enable OAuth for dedicated runner organizations
+Create a dedicated public GitHub App for each environment so customers can install it on
+their organizations. Keep it separate from the source and storage Apps. Run the matching
+command, open the printed local URL and click **Create GitHub App**.
 
-Grant the CI App organization **Members** read access. Set its callback URL to
-`https://<your-app-host>/api/github/ci/callback` and enable **Request user authorization
-(OAuth) during installation**. Set `GITHUB_CI_APP_SLUG`, `GITHUB_CI_APP_CLIENT_ID` and
-`GITHUB_CI_APP_CLIENT_SECRET` for this CI App. Configure `GITHUB_STATE_SECRET` with at least
-32 bytes. Keep the existing state secret if already configured. With only the slug configured,
-the install link supports manual entry for previously connected organizations.
+```bash
+infra/github-app/create-app.sh staging --ci
+infra/github-app/create-app.sh production --ci
+```
+
+The helper writes four environment secrets and the App slug variable. Rerun `cd-saas` to
+enable connections. See [GitHub CI App](../infra/README.md#github-ci-app) for rotation
+and how to disable CI.
+
+The [manifest](../infra/github-app/ci-manifest.json) grants repository **Administration**,
+**Actions**, **Contents**, **Secrets**, **Variables** (`actions_variables`) and **Workflows**
+read/write, **Metadata** read, and organization **Members** read. It requests user
+authorization (OAuth) during installation. The callback is
+`https://gitfacet.com/api/github/ci/callback` in production and
+`https://staging.gitfacet.com/api/github/ci/callback` in staging. Webhooks are inactive.
+
+For a self-hosted web service, configure the public application and gateway URLs,
+`GITHUB_STATE_SECRET` (at least 32 bytes), `GITHUB_CI_MODE=github`, `GITHUB_CI_APP_SLUG`
+and the CI App's `GITHUB_CI_APP_ID`, `GITHUB_CI_APP_PRIVATE_KEY`, `GITHUB_CI_APP_CLIENT_ID`
+and `GITHUB_CI_APP_CLIENT_SECRET`. Use the callback path above on your own host.
+Legacy server-wide `GITHUB_CI_ORG` and `GITHUB_CI_INSTALLATION_ID` are ignored.
+
+The OIDC audience defaults to `gitfacet-ci`. Set `GITHUB_CI_OIDC_AUDIENCE` to override it.
+The legacy `GITFACET_CI_OIDC_AUDIENCE` applies when the preferred variable is absent or
+blank. Route all Git requests for a CI token to the same gateway process during its
+15-minute lifetime. Replay protection uses process-local state.
 
 ## Connect a workspace
 
@@ -87,8 +64,10 @@ the install link supports manual entry for previously connected organizations.
    then enter its login and the CI App’s numeric installation ID from the end of
    `/settings/installations/<id>`. Select **Save runner**. GitFacet checks local ownership before calling
    GitHub and verifies the stable account ID as well as the login.
-3. Confirm the saved organization and installation ID. **Use managed Fly Machines** clears the override. If Fly is disabled, clearing disables new jobs. Switching providers does not migrate or delete existing
-   secrets. Revoke old installations and remove old runner repositories when no longer needed.
+3. Confirm the saved organization and installation ID. **Clear runner** stops new jobs.
+   Changing or clearing an organization leaves existing secrets in the previous one.
+   Deposit them again in the new organization. Revoke old installations and remove old
+   runner repositories when no longer needed.
 4. Configure a service identity and grant it read access only to the workflow inputs. A secret
    folder must be closed, non-root, have a human admin and exclude `@all`. Deposit test values
    with `gfct secret set --dir app/prod --value-stdin NAME`. Only names are committed to
@@ -142,3 +121,36 @@ jobs:
    `# gitfacet-ci-bootstrapper: v2`. Trigger again with identical declarations and confirm the
    workflow SHA is unchanged. Run `gfct secret rm --dir app/prod SMOKE_KEY` and confirm its
    binding disappears. Remove the test workflow and any disposable runner secrets.
+
+## Optional Fly Machines backend
+
+Managed Fly Machines stays off without `FLY_*` settings. To enable it on a separate deployment,
+run `docker build ci-runner` for Linux, publish the image to a registry accessible by Fly and set `FLY_CI_RUNNER_IMAGE` to its digest
+(`ghcr.io/gitfacet/ci-runner@sha256:…`) or a registry-enforced immutable version tag. Set
+`FLY_API_TOKEN` and `FLY_CI_ORG` for a dedicated Fly organization. Keep the CI network isolated
+from production services. These three settings enable `FLY_CI_MODE=fly` automatically.
+`disabled` turns managed runners off. `mock` is non-production only and simulates provisioning
+and dispatch without executing jobs. The API defaults to `https://api.machines.dev/v1`.
+`FLY_CI_REGION` is optional. `FLY_CI_OIDC_AUDIENCE` falls back through `GITHUB_CI_OIDC_AUDIENCE`,
+`GITFACET_CI_OIDC_AUDIENCE` and `gitfacet-ci`. Configure the public application and gateway URLs.
+Route each job's Git requests to the same gateway process for single-use enforcement.
+
+Fly deposits pass through GitFacet memory over TLS to Fly Vault. Disable body capture on
+proxies, tracing and logs. A separate Fly App holds each folder's secrets. Only names declared
+on `main` are bound at launch. Fly rejects `FLY_*`, `CI`, and shell, loader and transport
+control variables such as `BASH_ENV`, `PATH` or `GIT_CONFIG`. Both providers reserve
+`GITFACET_*` and `GITHUB_*`. An ephemeral machine claims with Fly OIDC. The runner masks
+literal secret lines in output before uploading at most 1 MiB. GitFacet expires logs after
+seven days. Schedule authenticated CI reconciliation for idle repositories to reclaim expired
+rows and clean orphan secrets. Expired logs are unreadable even between sweeps.
+
+For both providers, `gfct secret set --value-stdin` removes one final LF or CRLF and preserves
+interior line breaks. To retain a final newline in a key file, append one extra newline when
+piping it into the CLI.
+
+### Local verification
+
+From `web/`, run `node --test lib/ci-fly-e2e.test.ts`. On Linux, run the same suite inside the
+built image with `GITFACET_TEST_RUNNER_IMAGE="$(docker build -q ../ci-runner)" node --test lib/ci-fly-e2e.test.ts`.
+The test uses disposable keys, a local Fly API and Unix-socket issuer, Git HTTP and PGlite.
+It requires Bash, curl, jq, Git, coreutils, ssh-keygen and Python 3 for the host run.

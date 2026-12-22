@@ -467,6 +467,13 @@ jobs:
       GH_APP_WEBHOOK_SECRET: ${{ secrets.GH_APP_WEBHOOK_SECRET }}
       GH_APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
       GH_APP_CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
+      GH_CI_APP_ID: ${{ secrets.GH_CI_APP_ID }}
+      GH_CI_APP_PRIVATE_KEY: ${{ secrets.GH_CI_APP_PRIVATE_KEY }}
+      GH_CI_APP_CLIENT_ID: ${{ secrets.GH_CI_APP_CLIENT_ID }}
+      GH_CI_APP_CLIENT_SECRET: ${{ secrets.GH_CI_APP_CLIENT_SECRET }}
+      GH_CI_APP_SLUG: ${{ vars.GH_CI_APP_SLUG }}
+      GH_CI_MODE: ${{ vars.GH_CI_MODE }}
+      GH_CI_OIDC_AUDIENCE: ${{ vars.GH_CI_OIDC_AUDIENCE }}
       GH_STORAGE_MODE: ${{ vars.GH_STORAGE_MODE }}
       GH_STORAGE_APP_ID: ${{ secrets.GH_STORAGE_APP_ID }}
       GH_STORAGE_APP_PRIVATE_KEY: ${{ secrets.GH_STORAGE_APP_PRIVATE_KEY }}
@@ -793,6 +800,13 @@ jobs:
       GH_APP_WEBHOOK_SECRET: ${{ secrets.GH_APP_WEBHOOK_SECRET }}
       GH_APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
       GH_APP_CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
+      GH_CI_APP_ID: ${{ secrets.GH_CI_APP_ID }}
+      GH_CI_APP_PRIVATE_KEY: ${{ secrets.GH_CI_APP_PRIVATE_KEY }}
+      GH_CI_APP_CLIENT_ID: ${{ secrets.GH_CI_APP_CLIENT_ID }}
+      GH_CI_APP_CLIENT_SECRET: ${{ secrets.GH_CI_APP_CLIENT_SECRET }}
+      GH_CI_APP_SLUG: ${{ vars.GH_CI_APP_SLUG }}
+      GH_CI_MODE: ${{ vars.GH_CI_MODE }}
+      GH_CI_OIDC_AUDIENCE: ${{ vars.GH_CI_OIDC_AUDIENCE }}
       GH_STORAGE_MODE: ${{ vars.GH_STORAGE_MODE }}
       GH_STORAGE_APP_ID: ${{ secrets.GH_STORAGE_APP_ID }}
       GH_STORAGE_APP_PRIVATE_KEY: ${{ secrets.GH_STORAGE_APP_PRIVATE_KEY }}
@@ -926,6 +940,13 @@ jobs:
       GH_APP_WEBHOOK_SECRET: ${{ secrets.GH_APP_WEBHOOK_SECRET }}
       GH_APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
       GH_APP_CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
+      GH_CI_APP_ID: ${{ secrets.GH_CI_APP_ID }}
+      GH_CI_APP_PRIVATE_KEY: ${{ secrets.GH_CI_APP_PRIVATE_KEY }}
+      GH_CI_APP_CLIENT_ID: ${{ secrets.GH_CI_APP_CLIENT_ID }}
+      GH_CI_APP_CLIENT_SECRET: ${{ secrets.GH_CI_APP_CLIENT_SECRET }}
+      GH_CI_APP_SLUG: ${{ vars.GH_CI_APP_SLUG }}
+      GH_CI_MODE: ${{ vars.GH_CI_MODE }}
+      GH_CI_OIDC_AUDIENCE: ${{ vars.GH_CI_OIDC_AUDIENCE }}
       GH_STORAGE_MODE: ${{ vars.GH_STORAGE_MODE }}
       GH_STORAGE_APP_ID: ${{ secrets.GH_STORAGE_APP_ID }}
       GH_STORAGE_APP_PRIVATE_KEY: ${{ secrets.GH_STORAGE_APP_PRIVATE_KEY }}
@@ -1202,6 +1223,13 @@ jobs:
       GH_APP_WEBHOOK_SECRET: ${{ secrets.GH_APP_WEBHOOK_SECRET }}
       GH_APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
       GH_APP_CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
+      GH_CI_APP_ID: ${{ secrets.GH_CI_APP_ID }}
+      GH_CI_APP_PRIVATE_KEY: ${{ secrets.GH_CI_APP_PRIVATE_KEY }}
+      GH_CI_APP_CLIENT_ID: ${{ secrets.GH_CI_APP_CLIENT_ID }}
+      GH_CI_APP_CLIENT_SECRET: ${{ secrets.GH_CI_APP_CLIENT_SECRET }}
+      GH_CI_APP_SLUG: ${{ vars.GH_CI_APP_SLUG }}
+      GH_CI_MODE: ${{ vars.GH_CI_MODE }}
+      GH_CI_OIDC_AUDIENCE: ${{ vars.GH_CI_OIDC_AUDIENCE }}
       GH_STORAGE_MODE: ${{ vars.GH_STORAGE_MODE }}
       GH_STORAGE_APP_ID: ${{ secrets.GH_STORAGE_APP_ID }}
       GH_STORAGE_APP_PRIVATE_KEY: ${{ secrets.GH_STORAGE_APP_PRIVATE_KEY }}

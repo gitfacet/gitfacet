@@ -145,6 +145,13 @@ jobs:
             infra/github-app/manifest.json
           bash infra/github-app/create-app.sh staging --dry-run \
             | jq -e '.name == "GitFacet Staging" and .public == false and .request_oauth_on_install == true'
+          jq -e '.public == true and .request_oauth_on_install == true
+                 and .callback_urls == ["https://gitfacet.com/api/github/ci/callback"]
+                 and (has("setup_url") | not) and .hook_attributes.active == false
+                 and .default_events == []
+                 and .default_permissions == {"administration": "write", "actions": "write",
+                   "contents": "write", "secrets": "write", "actions_variables": "write",
+                   "workflows": "write", "metadata": "read", "members": "read"}' infra/github-app/ci-manifest.json
           jq -e '.public == false
                  and .request_oauth_on_install == false
                  and .default_permissions == {"administration": "write", "contents": "write", "metadata": "read"}
@@ -222,6 +229,13 @@ jobs:
       GH_APP_WEBHOOK_SECRET: ${{ secrets.GH_APP_WEBHOOK_SECRET }}
       GH_APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
       GH_APP_CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
+      GH_CI_APP_ID: ${{ secrets.GH_CI_APP_ID }}
+      GH_CI_APP_PRIVATE_KEY: ${{ secrets.GH_CI_APP_PRIVATE_KEY }}
+      GH_CI_APP_CLIENT_ID: ${{ secrets.GH_CI_APP_CLIENT_ID }}
+      GH_CI_APP_CLIENT_SECRET: ${{ secrets.GH_CI_APP_CLIENT_SECRET }}
+      GH_CI_APP_SLUG: ${{ vars.GH_CI_APP_SLUG }}
+      GH_CI_MODE: ${{ vars.GH_CI_MODE }}
+      GH_CI_OIDC_AUDIENCE: ${{ vars.GH_CI_OIDC_AUDIENCE }}
       GH_STORAGE_MODE: ${{ vars.GH_STORAGE_MODE }}
       GH_STORAGE_APP_ID: ${{ secrets.GH_STORAGE_APP_ID }}
       GH_STORAGE_APP_PRIVATE_KEY: ${{ secrets.GH_STORAGE_APP_PRIVATE_KEY }}
