@@ -1429,8 +1429,10 @@ where
                         }
                         let policy_ms = publication.elapsed().as_millis() - author_ms;
                         let count = fanout_targets.len();
-                        let fanout_outcome = if count == 0 {
-                            None
+                        let mut updated = 0;
+                        let mut failed = 0;
+                        let published = if count == 0 {
+                            true
                         } else {
                             app.gw
                                 .facets
@@ -1439,16 +1441,16 @@ where
                                     targets: fanout_targets,
                                 })
                                 .await
-                                .ok()
+                                .map(|outcome| {
+                                    updated = outcome.updated;
+                                    failed = outcome.failed.len();
+                                    failed == 0 && updated == count
+                                })
+                                .unwrap_or_else(|_| {
+                                    failed = 1;
+                                    false
+                                })
                         };
-                        let updated = fanout_outcome.as_ref().map_or(0, |outcome| outcome.updated);
-                        let failed = fanout_outcome
-                            .as_ref()
-                            .map_or(0, |outcome| outcome.failed.len());
-                        let published = count == 0
-                            || fanout_outcome.as_ref().is_some_and(|outcome| {
-                                outcome.failed.is_empty() && outcome.updated == count
-                            });
                         let fanout_ms = publication.elapsed().as_millis() - author_ms - policy_ms;
                         // All prefix borrowers have finished. A newer push may have
                         // reactivated an obsolete namespace while the lock was released.

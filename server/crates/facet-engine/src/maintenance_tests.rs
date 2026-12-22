@@ -396,7 +396,8 @@ async fn rebuilt_repository_shares_the_locks() {
     for policy in [false, true] {
         fs::remove_file(old.path().join("objects/info/alternates")).unwrap();
         let (_, new) = if policy {
-            let _lock = store.push_lock(&session);
+            // Exercise the policy store's main_repository path, which rebuilds the damaged pair.
+            drop(store.push_lock(&session));
             f.engine.existing_repositories(&f.key).unwrap()
         } else {
             f.engine.repositories(&f.key).await.unwrap()

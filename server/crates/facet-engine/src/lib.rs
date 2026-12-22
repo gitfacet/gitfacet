@@ -361,6 +361,8 @@ impl FacetEngine {
                     reader_deferred = true;
                     run.record(Event::Readers);
                 }
+                // Creating Notified before rechecking the count closes the drain race.
+                // Tokio remembers notify_waiters() from creation, even before the first poll.
                 let notified = facets.reader_notify.notified();
                 if facets.active_readers() == 0 {
                     break;
