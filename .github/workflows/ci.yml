@@ -320,6 +320,7 @@ jobs:
           if [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] || [ "$available_kb" -lt $((12 * 1024 * 1024)) ]; then
             docker image prune -f >/dev/null 2>&1 || true
             docker image prune -a -f --filter 'label=gitfacet.ci.transient=1' --filter 'until=2h' >/dev/null 2>&1 || true
+            docker volume prune -f >/dev/null 2>&1 || true
             for d in server/target cli/target; do
               [ -d "$d" ] && find "$d" -type f -mtime +7 -delete 2>/dev/null || true
             done

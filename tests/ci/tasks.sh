@@ -391,7 +391,7 @@ task_sbom() {
 # compute runs it as `public_verify … || rc=$?`, where bash ignores `set -e`: the verification's
 # status must be returned explicitly, or a failed check passes once the clean-up succeeds.
 public_verify() (
-  local exp=$1 tgt=$2 c rc=0 source_kb seeded_kb=0 available_kb
+  local exp=$1 tgt=$2 c rc=0 source_kb seeded_kb=0 available_kb du_ok=true
   # shellcheck disable=SC2329 # invoked by the EXIT trap
   cleanup_public_verify() {
     rm -rf "$tgt"
@@ -402,9 +402,12 @@ public_verify() (
   mkdir -p "$tgt"
   for c in server cli; do
     if [ -d "$c/target/debug" ]; then
-      source_kb=$(du -sk "$c/target/debug" | awk 'NR == 1 {print $1}')
+      if ! source_kb=$(du -sk "$c/target/debug" 2>/dev/null | awk 'NR == 1 {print $1}'); then
+        du_ok=false
+        break
+      fi
       case "$source_kb" in
-        ''|*[!0-9]*) source_kb=0 ;;
+        ''|*[!0-9]*) du_ok=false; break ;;
       esac
       seeded_kb=$((seeded_kb + source_kb))
     fi
@@ -413,7 +416,9 @@ public_verify() (
   case "$available_kb" in
     ''|*[!0-9]*) available_kb=0 ;;
   esac
-  if [ "$seeded_kb" -gt 0 ] && [ "$available_kb" -ge $((seeded_kb + 4 * 1024 * 1024)) ]; then
+  # Reserve 6 GiB beyond the copied debug tree to cover --all-features clippy/test output
+  # while keeping >= 2 GiB free for gateway capacity checks.
+  if [ "$du_ok" = true ] && [ "$seeded_kb" -gt 0 ] && [ "$available_kb" -ge $((seeded_kb + 6 * 1024 * 1024)) ]; then
     copy_args=(-a)
     if cp --help 2>&1 | grep -q -- '--reflink'; then
       copy_args=(-a --reflink=auto)
@@ -442,7 +447,7 @@ public_verify() (
     done
     echo "export build directory seeded: $(du -sh "$tgt" | cut -f1), $(df -h "$tgt" | awk 'NR == 2 {print $4}') free"
   else
-    echo "export build directory seed skipped: ${available_kb} KiB free, ${seeded_kb} KiB source, 4 GiB headroom required"
+    echo "export build directory seed skipped: ${available_kb} KiB free, ${seeded_kb} KiB source, 6 GiB headroom required (du_ok=$du_ok)"
   fi
   PUBLIC_EXPORT_IMAGE="gitfacet-server-public:ci-${CI_IMAGE_STAMP:-local}" VERIFY_PUBLIC_TARGET_DIR="$tgt" \
     bash tests/ci/verify-public-export.sh "$exp" || rc=$?
