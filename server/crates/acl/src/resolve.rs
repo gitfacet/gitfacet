@@ -140,21 +140,24 @@ impl Acl {
 
     /// Role on a folder (`""` = root). `None` = invisible.
     pub fn dir_role(&self, user: &str, dir: &str) -> Option<Role> {
-        let levels = dir_chain(dir)
-            .filter_map(|d| self.perms.get(d))
-            .map(|p| (p.folder.inherit, self.granted(&p.folder, user)));
-        role_along(self.kind(user), None, levels)
+        let role = dir_chain(dir).fold(None, |acc, d| {
+            self.perms
+                .get(d)
+                .map_or(acc, |p| self.apply(&p.folder, user, acc))
+        });
+        Self::cap_role(self.kind(user), role)
     }
 
     /// Role on a file, including `files:` overrides. `None` = invisible.
     pub fn file_role(&self, user: &str, path: &str) -> Option<Role> {
         let dir = parent_dir(path);
-        let entry = self
+        let role = self.dir_role(user, dir);
+        let role = self
             .perms
             .get(dir)
             .and_then(|p| p.files.get(base_name(path)))
-            .map(|entry| (entry.inherit, self.granted(entry, user)));
-        role_along(self.kind(user), self.dir_role(user, dir), entry.into_iter())
+            .map_or(role, |entry| self.apply(entry, user, role));
+        Self::cap_role(self.kind(user), role)
     }
 }
 
@@ -162,20 +165,6 @@ impl Acl {
 fn combine(inherit: bool, acc: Option<Role>, grants: impl Iterator<Item = Role>) -> Option<Role> {
     let base = if inherit { acc } else { None };
     grants.fold(base, |a, r| a.max(Some(r)))
-}
-
-/// Role after every level from the root down, capped for the kind of identity.
-fn role_along<G: Iterator<Item = Role>>(
-    kind: IdentityKind,
-    start: Option<Role>,
-    levels: impl Iterator<Item = (bool, G)>,
-) -> Option<Role> {
-    Acl::cap_role(
-        kind,
-        levels.fold(start, |acc, (inherit, grants)| {
-            combine(inherit, acc, grants)
-        }),
-    )
 }
 
 #[cfg(test)]

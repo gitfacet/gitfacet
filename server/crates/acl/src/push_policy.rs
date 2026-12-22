@@ -4512,7 +4512,7 @@ mod tests {
             (["docs-archive", "docs/secret"].as_slice(), "docs", true),
         ];
         for (paths, path, expected) in cases {
-            let hidden = paths.into_iter().collect::<BTreeSet<_>>();
+            let hidden = paths.iter().copied().collect::<BTreeSet<_>>();
             assert_eq!(
                 touches_hidden(&hidden, path),
                 expected,
