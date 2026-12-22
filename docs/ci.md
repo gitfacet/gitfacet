@@ -14,12 +14,13 @@ Rust, cargo tools, Trivy, actionlint, and zizmor versions and skips downloads wh
 installed. GitHub Actions cache is used for `.turbo/cache` on the hosted fallback, keyed by
 operating system and architecture.
 
-Before tasks start, CI reports disk usage, removes leftovers from cancelled runs, disables Cargo
-incremental artifacts, prunes dangling images, unused anonymous Docker volumes, and transient CI
-images older than 2 hours, prunes build artifacts older than 7 days in `server/target`/`cli/target`,
-and only wipes those targets completely when free disk remains below 4 GiB. The public export reuses
-existing debug artifacts only when the runner has at least 6 GiB beyond the source size, excludes
-`incremental/`, and removes its run-stamped temporary target and image on every exit path.
+After caches are restored and before tasks start, CI reports disk usage, removes leftovers from
+cancelled runs (including `incremental/` directories and container-owned `tests/e2e/.work` trees),
+disables Cargo incremental artifacts, prunes dangling images, unused anonymous Docker volumes, and
+transient CI images older than 2 hours, and atomically wipes `server/target`/`cli/target` only when
+free disk remains below 4 GiB. The public export reuses existing debug artifacts only when the
+runner has at least 6 GiB beyond the source size, excludes `incremental/`, and removes its
+run-stamped temporary target and image on every exit path.
 
 - Task commands live in [`tests/ci/tasks.sh`](../tests/ci/tasks.sh).
 - The task graph and strict environment are in [`turbo.json`](../turbo.json).
