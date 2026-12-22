@@ -147,7 +147,7 @@ sc_T_PUSH_08() {
 # permit (#81): while a member (alice) holds stalled pre-flight requests, another member's push
 # passes. The held requests must have been admitted (no answer yet), not refused at once.
 sc_T_PUSH_09() {
-  local port pid answered
+  local port pid answered _i
   sec_gateway preflight GITACL_MAX_CONCURRENT_PUSHES=1 || { ko "preflight gateway"; return; }
   port="$(cat "$WORK/port-preflight")"
   local url="http://127.0.0.1:$port/private/depot.git"
@@ -173,7 +173,13 @@ with open(sys.argv[2], "w") as f:
 time.sleep(23.5)
 PY
   pid=$!
-  sleep 2
+  # The count is written 1.5 s after the requests are sent, however slowly Python starts on a
+  # busy runner; the requests are then still held for 23.5 s. A script that died leaves it missing.
+  for _i in $(seq 1 100); do
+    [ -s "$WORK/preflight-answered" ] && break
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.2
+  done
   answered="$(cat "$WORK/preflight-answered" 2>/dev/null || echo missing)"
   if [ "$answered" = 0 ]; then ok; else ko "pre-flight requests answered before their body: $answered"; fi
   clone bob b "$url"
