@@ -92,6 +92,50 @@ test(
       assert.deepEqual(rows, [{ last_number: 1 }]);
       assert.equal((await capped.candidates()).length, 1);
     });
+    await t.test("the repository cap counts active pulls and releases closed or merged history", async () => {
+      const repo = crypto.randomUUID();
+      await local.query("INSERT INTO workspace_repos VALUES ($1,$2)", [repo, workspace]);
+      const capped = pullStore(db, workspace, repo, { maxPulls: 2, maxClosedPulls: 2 });
+      const limit = { status: 409, message: "limit_exceeded" };
+      const create = (source: string) => capped.create(actor, { ...data, source }, snap);
+
+      const first = await create("active-1");
+      const second = await create("active-2");
+      await assert.rejects(create("blocked-1"), limit);
+
+      await capped.close({ ...(await capped.candidates()).find((p) => p.number === first.number)! });
+      const third = await create("after-close");
+      assert.equal(third.number, 3);
+
+      const secondPull = (await capped.candidates()).find((p) => p.number === second.number)!;
+      await capped.claim(secondPull, actor.sub, crypto.randomUUID(), "merge", "merged-tip");
+      assert.equal((await capped.candidates()).find((p) => p.number === second.number)?.state, "pending");
+      await assert.rejects(create("blocked-pending"), limit);
+
+      await capped.finish(secondPull, "merged-tip", "merged");
+      const fourth = await create("after-merge");
+      assert.equal(fourth.number, 4);
+
+      const thirdPull = (await capped.candidates()).find((p) => p.number === third.number)!;
+      await capped.claim(thirdPull, actor.sub, crypto.randomUUID(), "merge", "refused-tip");
+      assert.equal((await capped.candidates()).find((p) => p.number === third.number)?.state, "pending");
+      await assert.rejects(create("blocked-pending-refusal"), limit);
+
+      await capped.finish(thirdPull, "refused-tip", "refused");
+      assert.equal((await capped.candidates()).find((p) => p.number === third.number)?.state, "open");
+      await assert.rejects(create("blocked-open-after-refusal"), limit);
+
+      await capped.close(thirdPull);
+      const fifth = await create("after-close-again");
+      assert.equal(fifth.number, 5);
+      const { rows } = await local.query(
+        "SELECT count(*)::int AS n, count(*) FILTER (WHERE state IN ('open','pending'))::int AS active, array_agg(number ORDER BY number) AS numbers FROM pull_requests WHERE workspace_id=$1 AND repo_id=$2",
+        [workspace, repo],
+      );
+      assert.deepEqual(rows, [{ n: 4, active: 2, numbers: [2, 3, 4, 5] }]);
+      const { rows: counterRows } = await local.query("SELECT last_number FROM pull_counters WHERE repo_id=$1", [repo]);
+      assert.deepEqual(counterRows, [{ last_number: 5 }]);
+    });
     await t.test("a revision cap hides only the PR that cannot advance", async () => {
       const repo = crypto.randomUUID();
       await local.query("INSERT INTO workspace_repos VALUES ($1,$2)", [repo, workspace]);
@@ -186,3 +230,97 @@ test(
     assert.equal((await two.candidates()).length, 1);
   },
 );
+
+test("pullStore enforces active-only cap and prunes closed history FIFO", async () => {
+  const rows: { number: number; state: "open" | "pending" | "closed" | "merged"; revision: string }[] = [];
+  let lastNumber = 0;
+  const query = async (sql: string, params: unknown[] = []) => {
+    const normalized = sql.replace(/\s+/g, " ").trim();
+    if (normalized.startsWith("SELECT last_number FROM pull_counters")) {
+      return { rows: lastNumber ? [{ last_number: lastNumber }] : [], rowCount: lastNumber ? 1 : 0 };
+    }
+    if (normalized.startsWith("SELECT 1 FROM workspace_repos")) return { rows: [{ "?column?": 1 }], rowCount: 1 };
+    if (normalized.includes("SELECT count(*)::int AS n FROM pull_requests") && normalized.includes("state IN ('open', 'pending')")) {
+      const n = rows.filter((r) => r.state === "open" || r.state === "pending").length;
+      return { rows: [{ n }], rowCount: 1 };
+    }
+    if (normalized.startsWith("WITH allocated AS")) {
+      lastNumber += 1;
+      const revision = crypto.randomUUID();
+      rows.push({ number: lastNumber, state: "open", revision });
+      return { rows: [{ number: lastNumber, revision }], rowCount: 1 };
+    }
+    if (normalized.startsWith("INSERT INTO pull_revisions")) return { rows: [], rowCount: 1 };
+    if (normalized.startsWith("SELECT 1 FROM pull_requests WHERE") && normalized.includes("state='open' FOR UPDATE")) {
+      const ok = rows.some((r) => r.number === params[2] && r.revision === params[3] && r.state === "open");
+      return { rows: ok ? [{ "?column?": 1 }] : [], rowCount: ok ? 1 : 0 };
+    }
+    if (normalized.startsWith("UPDATE pull_requests SET state='closed'")) {
+      const row = rows.find((r) => r.number === params[2]);
+      if (row) row.state = "closed";
+      return { rows: row ? [{ state: "closed" }] : [], rowCount: row ? 1 : 0 };
+    }
+    if (normalized.startsWith("UPDATE pull_attempts SET outcome=$6")) return { rows: [], rowCount: 1 };
+    if (normalized.startsWith("UPDATE pull_requests SET state=$4")) {
+      const row = rows.find((r) => r.number === params[2] && r.state === "pending");
+      if (row) row.state = params[3] as "merged" | "open";
+      return { rows: [], rowCount: row ? 1 : 0 };
+    }
+    if (normalized.startsWith("DELETE FROM pull_requests") && normalized.includes("OFFSET $3 LIMIT $5")) {
+      const offset = Number(params[2]);
+      const keep = params[3] as number | null;
+      const limit = Number(params[4]);
+      assert.ok(limit > 0 && limit <= 64);
+      const closed = rows
+        .filter((r) => (r.state === "closed" || r.state === "merged") && (keep === null || r.number !== keep))
+        .sort((a, b) => b.number - a.number);
+      const doomed = new Set(closed.slice(offset, offset + limit).map((r) => r.number));
+      for (let i = rows.length - 1; i >= 0; i--) if (doomed.has(rows[i].number)) rows.splice(i, 1);
+      return { rows: [], rowCount: doomed.size };
+    }
+    throw new Error(`unexpected SQL: ${normalized}`);
+  };
+  const db = { query: query as never, withTransaction: async <T>(fn: (tx: never) => Promise<T>) => fn({ query } as never) };
+  const store = pullStore(db, "ws", "repo", { maxPulls: 2, maxClosedPulls: 2 });
+  const actor = { sub: "alice", iss: "iss" };
+  const data = { source: "feat", target: "main", title: "PR", description: "" };
+  const snap = { evidence: { base: "a", head: "b", target: "c", images: { a: ["f"] } }, patch: [], writable: true };
+
+  const p1 = await store.create(actor, data, snap);
+  const p2 = await store.create(actor, data, snap);
+  await assert.rejects(store.create(actor, data, snap), { status: 409, message: "limit_exceeded" });
+
+  // Keep PR #1 open while higher-numbered PRs #2 and #3 close/merge.
+  await store.close({ number: p2.number, revision: p2.revision } as never);
+  const p3 = await store.create(actor, data, snap);
+  assert.equal(p3.number, 3);
+
+  rows.find((r) => r.number === p3.number)!.state = "pending";
+  await assert.rejects(store.create(actor, data, snap), { status: 409, message: "limit_exceeded" });
+  await store.finish({ number: p3.number, revision: p3.revision } as never, "tip", "merged");
+  const p4 = await store.create(actor, data, snap);
+  assert.equal(p4.number, 4);
+
+  // Merging long-lived PR #1 must keep PR #1 visible instead of pruning it immediately.
+  rows.find((r) => r.number === p1.number)!.state = "pending";
+  await store.finish({ number: p1.number, revision: p1.revision } as never, "tip", "merged");
+  assert.deepEqual(
+    rows.map((r) => `${r.number}:${r.state}`),
+    ["1:merged", "3:merged", "4:open"],
+  );
+
+  // Closing PR #4 keeps PR #4 intact and retains at most 2 closed/merged rows.
+  await store.close({ number: p4.number, revision: p4.revision } as never);
+  assert.deepEqual(
+    rows.map((r) => `${r.number}:${r.state}`),
+    ["3:merged", "4:closed"],
+  );
+
+  const p5 = await store.create(actor, data, snap);
+  assert.equal(p5.number, 5);
+  assert.equal(lastNumber, 5);
+  assert.deepEqual(
+    rows.map((r) => `${r.number}:${r.state}`),
+    ["3:merged", "4:closed", "5:open"],
+  );
+});

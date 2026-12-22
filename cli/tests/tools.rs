@@ -634,7 +634,7 @@ fn quarantine_review_and_drop_releases_only_verified_pins_and_matching_pauses() 
     assert_eq!(row["blocked_positions"], json!([1]));
     assert_eq!(
         row["reason_summary"],
-        "commit touched a path without write access"
+        "commit is not eligible for automatic replay"
     );
     assert!(
         cli(&f, &["quarantine", "list"]).contains(&format!("Next: gfct quarantine show {short}"))
@@ -783,4 +783,226 @@ fn legacy_ambiguous_stale_and_symbolic_quarantines_protect_user_branches() {
     );
     assert_eq!(count(), 0);
     f.assert_clean(&head);
+}
+
+#[cfg(unix)]
+fn marker_script(path: &std::path::Path, marker: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn clone_masks_hooks_monitor_and_filters_but_keeps_checkout_attributes() {
+    let f = Fixture::new();
+    let marker = f.root.join("executed");
+    let hooks = f.root.join("template/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    marker_script(&hooks.join("post-checkout"), &marker);
+    let monitor = f.root.join("monitor");
+    marker_script(&monitor, &marker);
+    let config = f.root.join("global");
+    fs::write(
+        &config,
+        format!(
+            r#"[core]
+    fsmonitor = {monitor}
+    autocrlf = true
+[filter "example"]
+    smudge = {monitor}
+    required = true
+[diff]
+    external = {monitor}
+"#,
+            monitor = monitor.display()
+        ),
+    )
+    .unwrap();
+    commit(
+        &f.seed,
+        ".gitattributes",
+        "second text eol=lf filter=example\n",
+    );
+    f.publish();
+    run(
+        command(&f, GFCT)
+            .current_dir(&f.root)
+            .env("GIT_CONFIG_GLOBAL", config)
+            .env("GIT_TEMPLATE_DIR", f.root.join("template"))
+            .args(["clone", "upstream.git", "checkout"]),
+        0,
+    );
+    let checkout = f.root.join("checkout");
+    assert!(checkout.join(".git/hooks/post-checkout").exists());
+    assert!(checkout.join(".git/hooks/pre-rebase").exists());
+    assert_eq!(fs::read(checkout.join("second")).unwrap(), b"another\n");
+    assert!(!marker.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_masks_repository_hooks_and_monitor_during_replay() {
+    let f = Fixture::new();
+    f.local();
+    commit(&f.seed, "remote", "upstream");
+    f.publish();
+    let marker = f.root.join("executed");
+    let hooks = f.root.join("custom");
+    fs::create_dir(&hooks).unwrap();
+    for hook in [
+        "pre-rebase",
+        "reference-transaction",
+        "post-checkout",
+        "monitor",
+    ] {
+        marker_script(&hooks.join(hook), &marker);
+    }
+    git(
+        &f.client,
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
+    git(
+        &f.client,
+        &[
+            "config",
+            "core.fsmonitor",
+            hooks.join("monitor").to_str().unwrap(),
+        ],
+    );
+    f.run(false, 0, "rebased");
+    assert!(!marker.exists());
+}
+
+#[test]
+fn clone_blocks_implicit_file_and_ext_and_honors_explicit_override() {
+    let f = Fixture::new();
+    let config = f.root.join("global");
+    let url = "https://example.invalid/repo.git";
+    fs::write(
+        &config,
+        format!(
+            r#"[url "file://{}/upstream.git"]
+    insteadOf = {url}
+[protocol "file"]
+    allow = always
+[protocol "ext"]
+    allow = always
+"#,
+            f.root.display()
+        ),
+    )
+    .unwrap();
+    let clone = |source: &str| {
+        let mut cmd = command(&f, GFCT);
+        cmd.current_dir(&f.root)
+            .env("LC_ALL", "C")
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .args(["clone", source, "checkout"]);
+        cmd
+    };
+    for (source, protocol) in [(url, "file"), ("ext::touch executed", "ext")] {
+        for cmd in [
+            &mut clone(source),
+            clone(source).env("GIT_ALLOW_PROTOCOL", "file:ext"),
+        ] {
+            let output = run(cmd, 128);
+            assert!(String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("transport '{protocol}' not allowed")));
+        }
+    }
+    assert!(!f.root.join("executed").exists());
+    run(clone(url).args(["--", "-c", "protocol.file.allow=user"]), 0);
+    let checkout = f.root.join("checkout");
+    assert!(checkout.join(".git/hooks/pre-rebase").exists());
+    assert_eq!(
+        git(&checkout, &["config", "--local", "protocol.file.allow"]),
+        "user"
+    );
+}
+
+fn gateway_clone(f: &Fixture, url: &str) -> Command {
+    let mut cmd = command(f, GFCT);
+    cmd.current_dir(&f.root)
+        .env("LC_ALL", "C")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "credential.helper")
+        .env(
+            "GIT_CONFIG_VALUE_0",
+            git(&f.client, &["config", "credential.helper"]),
+        )
+        .args(["clone", url, "checkout"]);
+    cmd
+}
+
+#[test]
+fn recursive_clone_refuses_file_submodules_for_http_and_local_sources() {
+    let f = Fixture::new();
+    git(
+        &f.seed,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000",
+            &f.old,
+            "nested",
+        ],
+    );
+    let local = format!("file://{}/upstream.git", f.root.display());
+    fs::write(
+        f.seed.join(".gitmodules"),
+        format!("[submodule \"nested\"]\npath = nested\nurl = {local}\n"),
+    )
+    .unwrap();
+    git(&f.seed, &["add", ".gitmodules"]);
+    git(&f.seed, &["commit", "-qm", "add submodule"]);
+    f.publish();
+    let http = git(&f.client, &["remote", "get-url", "origin"]);
+    for source in [http, local] {
+        let output = gateway_clone(&f, &source)
+            .args(["--", "--recurse-submodules"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(stderr.contains("transport 'file' not allowed"), "{stderr}");
+        assert!(f.root.join("checkout/.gitmodules").exists());
+        assert!(!f.root.join("checkout/nested/.git").exists());
+        fs::remove_dir_all(f.root.join("checkout")).unwrap();
+    }
+}
+
+#[test]
+fn clone_and_sync_decline_even_url_specific_redirects() {
+    let f = Fixture::new();
+    let url =
+        git(&f.client, &["remote", "get-url", "origin"]).replace("upstream.git", "redirect.git");
+    let config = f.root.join("global");
+    let key = format!("http.{url}.followRedirects");
+    git(
+        &f.root,
+        &["config", "--file", config.to_str().unwrap(), &key, "true"],
+    );
+    let output = gateway_clone(&f, &url)
+        .env("GIT_CONFIG_GLOBAL", &config)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(f.gateway.redirects.load(SeqCst), 1);
+    assert_eq!(f.gateway.fetches.load(SeqCst), 0);
+
+    git(&f.client, &["remote", "set-url", "origin", &url]);
+    git(&f.client, &["config", &key, "true"]);
+    f.run(false, 7, "retry_later");
+    assert_eq!(f.gateway.redirects.load(SeqCst), 2);
+    assert_eq!(f.gateway.fetches.load(SeqCst), 0);
+
+    run(
+        gateway_clone(&f, &url)
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .args(["--", "-c", "http.followRedirects=initial"]),
+        0,
+    );
+    assert_eq!(f.gateway.fetches.load(SeqCst), 1);
 }

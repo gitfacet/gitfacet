@@ -5,7 +5,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{de::DeserializeOwned, Deserialize};
+use serde::{
+    de::{DeserializeOwned, Error as DeError},
+    Deserialize,
+};
+use yaml_serde::Value;
 
 use crate::model::{
     Acl, HistoryOnGrant, IdentityKind, PermFile, PushMode, Role, Scope, UserEntry, ALL_GROUP,
@@ -22,6 +26,7 @@ struct RawPerm {
     #[serde(default)]
     grants: BTreeMap<String, Role>,
     files: Option<BTreeMap<String, RawFileEntry>>,
+    secrets: Option<RawSecrets>,
 }
 
 #[derive(Deserialize)]
@@ -33,6 +38,14 @@ struct RawFileEntry {
     history_on_grant: Option<HistoryOnGrant>,
     #[serde(default)]
     grants: BTreeMap<String, Role>,
+    secrets: Option<RawSecrets>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSecrets {
+    ci: Option<Vec<String>>,
+    local: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -276,8 +289,64 @@ fn yes() -> bool {
 /// Deserialize YAML only after the value tree has rejected duplicate mapping keys at every
 /// nesting level. Serde's typed `BTreeMap` visitor otherwise keeps the last value for a duplicate.
 fn from_str_strict<T: DeserializeOwned>(text: &str) -> Result<T, yaml_serde::Error> {
-    let _: yaml_serde::Value = yaml_serde::from_str(text)?;
+    let value: yaml_serde::Value = yaml_serde::from_str(text)?;
+    if value_has_tag(&value) || has_anchor_or_alias(text) {
+        return Err(yaml_serde::Error::custom(
+            "YAML anchors, aliases, and tags are not allowed",
+        ));
+    }
     yaml_serde::from_str(text)
+}
+
+fn secrets_value_has_null(value: &Value) -> bool {
+    let Value::Mapping(map) = value else {
+        return false;
+    };
+    map.iter()
+        .find(|(k, _)| k.as_str() == Some("secrets"))
+        .is_some_and(|(_, v)| contains_null(v))
+}
+fn contains_null(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Sequence(xs) => xs.iter().any(contains_null),
+        Value::Mapping(m) => m.iter().any(|(k, v)| contains_null(k) || contains_null(v)),
+        _ => false,
+    }
+}
+
+fn value_has_tag(value: &Value) -> bool {
+    match value {
+        Value::Tagged(_) => true,
+        Value::Sequence(items) => items.iter().any(value_has_tag),
+        Value::Mapping(items) => items
+            .iter()
+            .any(|(k, v)| value_has_tag(k) || value_has_tag(v)),
+        _ => false,
+    }
+}
+
+fn has_anchor_or_alias(text: &str) -> bool {
+    for line in text.lines() {
+        let mut single = false;
+        let mut double = false;
+        let mut prev = ' ';
+        for c in line.chars() {
+            match c {
+                '\'' if !double => single = !single,
+                '"' if !single => double = !double,
+                '#' if !single && !double && (prev == ' ' || prev == '\t') => break,
+                '&' | '*' | '!'
+                    if !single && !double && matches!(prev, ' ' | '\t' | '[' | ',' | '{') =>
+                {
+                    return true
+                }
+                _ => {}
+            }
+            prev = c;
+        }
+    }
+    false
 }
 
 /// Parsing or validation errors, one per problem found.
@@ -311,8 +380,10 @@ fn scope(
     push_mode: Option<PushMode>,
     history_on_grant: Option<HistoryOnGrant>,
     grants: BTreeMap<String, Role>,
+    secrets: BTreeSet<String>,
 ) -> Scope {
     Scope {
+        secrets_ci: secrets,
         inherit,
         push_mode,
         history_on_grant,
@@ -320,8 +391,59 @@ fn scope(
     }
 }
 
+fn parse_secrets(
+    path: &str,
+    raw: Option<RawSecrets>,
+    errors: &mut Vec<String>,
+) -> BTreeSet<String> {
+    let Some(raw) = raw else {
+        return BTreeSet::new();
+    };
+    if raw.local.is_some() {
+        errors.push(format!("{path}: secrets.local is not supported in V1; only write-only secrets.ci is supported, and secrets.local is reserved for a future OIDC-vault-backed local feature"));
+    }
+    let Some(names) = raw.ci else {
+        return BTreeSet::new();
+    };
+    if names.len() > 100 {
+        errors.push(format!("{path}: secrets.ci allows at most 100 entries"));
+    }
+    let mut out = BTreeSet::new();
+    for name in names {
+        if !out.insert(name.clone()) {
+            errors.push(format!("{path}: duplicate secrets.ci name \"{name}\""));
+        }
+        let valid = !name.is_empty()
+            && name.len() <= 64
+            && name.as_bytes()[0].is_ascii_uppercase()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+        if !valid {
+            errors.push(format!(
+                "{path}: invalid secrets.ci name \"{name}\" (expected ^[A-Z][A-Z0-9_]{{0,63}}$)"
+            ));
+        }
+        for prefix in ["GITHUB_", "GITFACET_"] {
+            if name.starts_with(prefix) {
+                errors.push(format!(
+                    "{path}: secrets.ci name \"{name}\" uses reserved prefix {prefix}"
+                ));
+            }
+        }
+    }
+    out
+}
+
 /// Parses a `.permissions` file (without verifying that referenced groups exist).
 pub fn parse_permissions(path: &str, text: &str) -> Result<PermFile, AclErrors> {
+    let value: Value =
+        yaml_serde::from_str(text).map_err(|e| AclErrors(vec![format!("{path}: {e}")]))?;
+    if has_anchor_or_alias(text) || value_has_tag(&value) || secrets_value_has_null(&value) {
+        return Err(AclErrors(vec![format!(
+            "{path}: YAML anchors, aliases, tags, and null values are not allowed"
+        )]));
+    }
     let raw: RawPerm =
         from_str_strict(text).map_err(|e| AclErrors(vec![format!("{path}: {e}")]))?;
     let mut errors = Vec::new();
@@ -340,8 +462,37 @@ pub fn parse_permissions(path: &str, text: &str) -> Result<PermFile, AclErrors> 
             }
             files.insert(
                 name,
-                scope(e.inherit, e.push_mode, e.history_on_grant, e.grants),
+                scope(
+                    e.inherit,
+                    e.push_mode,
+                    e.history_on_grant,
+                    e.grants,
+                    parse_secrets(path, e.secrets, &mut errors),
+                ),
             );
+        }
+    }
+    let folder_secrets = parse_secrets(path, raw.secrets, &mut errors);
+    if !folder_secrets.is_empty() {
+        let dir = permissions_dir(path).unwrap_or("");
+        if dir.is_empty() {
+            errors.push(format!(
+                "{path}: non-empty secrets.ci is forbidden on the root .permissions"
+            ));
+        }
+        if !raw.inherit { /* expected closed folder */
+        } else if !dir.is_empty() {
+            errors.push(format!(
+                "{path}: non-empty secrets.ci requires explicit inherit: false"
+            ));
+        }
+        if raw.grants.contains_key("@all") {
+            errors.push(format!(
+                "{path}: non-empty secrets.ci cannot be used with grants @all"
+            ));
+        }
+        if !raw.grants.values().any(|r| *r == Role::Admin) && !raw.inherit {
+            errors.push(format!("{path}: inherit: false needs at least one admin in this file: repository admins don't see inside"));
         }
     }
     if !errors.is_empty() {
@@ -349,7 +500,13 @@ pub fn parse_permissions(path: &str, text: &str) -> Result<PermFile, AclErrors> 
     }
     Ok(PermFile {
         version: raw.version,
-        folder: scope(raw.inherit, raw.push_mode, raw.history_on_grant, raw.grants),
+        folder: scope(
+            raw.inherit,
+            raw.push_mode,
+            raw.history_on_grant,
+            raw.grants,
+            folder_secrets,
+        ),
         files,
     })
 }
@@ -621,5 +778,39 @@ mod tests {
                 .to_string()
                 .contains("limit 65536 bytes"));
         }
+    }
+}
+
+#[cfg(test)]
+mod ci_secret_tests {
+    use super::*;
+
+    #[test]
+    fn ci_secret_names_are_sorted_and_legacy_files_remain_valid() {
+        let p = parse_permissions(
+            "app/.permissions",
+            "version: 2\ninherit: false\ngrants: {alice: admin}\nsecrets:\n  ci: [ZED, ALPHA]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            p.folder.secrets_ci.iter().cloned().collect::<Vec<_>>(),
+            ["ALPHA", "ZED"]
+        );
+        assert!(parse_permissions(".permissions", "version: 2\ngrants: {alice: admin}\n").is_ok());
+    }
+
+    #[test]
+    fn ci_secret_reserved_local_duplicate_and_isolation_rules_are_rejected() {
+        for text in [
+            "version: 2\nsecrets: {ci: [GITHUB_TOKEN]}\n",
+            "version: 2\nsecrets: {local: {vault: x}}\n",
+            "version: 2\nsecrets: {ci: [TOKEN, TOKEN]}\n",
+            "version: 2\nsecrets: {ci: [TOKEN]}\n",
+        ] {
+            assert!(parse_permissions(".permissions", text).is_err());
+        }
+        assert!(
+            parse_permissions("app/.permissions", "version: 2\nsecrets: {ci: [TOKEN]}\n").is_err()
+        );
     }
 }

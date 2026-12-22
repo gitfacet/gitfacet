@@ -18,7 +18,7 @@ one history. When policy must replace that history, a client can recover without
   (P-29). Keep the revocation fence and bounded failure (P-30, P-34, P-38).
 - Keep client pushes linear and preserve the ordinary pusher invariant (P-24, P-26).
   Use the authorized Git tip and a uniform stale response, plus a bounded check for replay
-  of already visible files (P-14).
+  of visible files and additions based only on visible ancestors (P-14).
 - Add `gfct sync` with pre-fetch evidence, isolated replay, durable quarantine, stable JSON
   and explicit best-effort cleanup. Move P-32 from Partial to Guaranteed only at release
   after the recovery tests pass. The guarantee includes safe pauses and excludes remote erasure.

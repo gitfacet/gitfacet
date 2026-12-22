@@ -25,8 +25,6 @@ fn dirt(root: &Path) -> Result<Dirty> {
     let output = local_command(root)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args([
-            "-c",
-            "core.fsmonitor=false",
             "status",
             "--porcelain=v1",
             "-z",
@@ -120,9 +118,9 @@ fn operation(repo: &Repo) -> Result<Option<&'static str>> {
 type Heads = BTreeMap<String, String>;
 
 fn advertised(root: &Path) -> Result<Heads> {
-    let output = command(root)
-        .args(["ls-remote", "--heads", "origin"])
-        .output()?;
+    let mut cmd = command(root);
+    crate::gitcmd::remote_options(&mut cmd, root)?;
+    let output = cmd.args(["ls-remote", "--heads", "origin"]).output()?;
     if !output.status.success() {
         bail!("could not check origin");
     }

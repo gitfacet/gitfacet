@@ -46,7 +46,8 @@ stat_of() {
   local what="$1"; shift
   perl -e 'my $w=shift; my @v=sort {$a<=>$b} @ARGV; exit 1 unless @v;
     my %f=(min=>sub{$v[0]}, max=>sub{$v[-1]}, p50=>sub{$v[int((@v-1)*0.5+0.5)]},
-      median=>sub{$v[int((@v-1)*0.5+0.5)]}, p95=>sub{$v[int((@v-1)*0.95+0.5)]});
+      median=>sub{$v[int((@v-1)*0.5+0.5)]}, p95=>sub{$v[int((@v-1)*0.95+0.5)]},
+      p99=>sub{$v[int((@v-1)*0.99+0.5)]});
     printf "%.2f", $f{$w}->()' "$what" "$@"
 }
 

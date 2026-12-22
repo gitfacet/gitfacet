@@ -1363,9 +1363,24 @@ impl PolicyStore for NativePolicyStore {
                 s,
                 &["diff-tree", "--no-commit-id", "--name-only", "-r", &a, &b],
             )?;
-            Ok(String::from_utf8(out)?
+            let paths: Vec<String> = String::from_utf8(out)?
                 .lines()
-                .any(|p| is_policy_path(p.as_bytes())))
+                .map(str::to_string)
+                .collect();
+            match classify_policy_diff(&paths) {
+                PolicyDiff::NoPolicyChanges => return Ok(false),
+                PolicyDiff::OrgChanged => return Ok(true),
+                PolicyDiff::PermissionsOnly => {}
+            }
+            let before_acl = me.rules_files(s, &a).await.ok().and_then(|(_, files)| {
+                acl::Acl::from_files(files.iter().map(|(p, t)| (p.as_str(), t.as_str()))).ok()
+            });
+            let after_acl = me.rules_files(s, &b).await.ok().and_then(|(_, files)| {
+                acl::Acl::from_files(files.iter().map(|(p, t)| (p.as_str(), t.as_str()))).ok()
+            });
+            Ok(
+                !matches!((before_acl, after_acl), (Some(left), Some(right)) if left.visibility_eq(&right)),
+            )
         }
     }
     fn push_lock(&self, s: &RepoSession) -> Arc<tokio::sync::Mutex<()>> {
@@ -1443,9 +1458,34 @@ impl PolicyStore for NativePolicyStore {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolicyDiff {
+    NoPolicyChanges,
+    OrgChanged,
+    PermissionsOnly,
+}
+
+fn classify_policy_diff(paths: &[String]) -> PolicyDiff {
+    let mut saw_permissions = false;
+    for p in paths {
+        if !is_policy_path(p.as_bytes()) {
+            continue;
+        }
+        if p.starts_with(".org/") {
+            return PolicyDiff::OrgChanged;
+        }
+        saw_permissions = true;
+    }
+    if saw_permissions {
+        PolicyDiff::PermissionsOnly
+    } else {
+        PolicyDiff::NoPolicyChanges
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::native_period_rule;
+    use super::{classify_policy_diff, native_period_rule, PolicyDiff};
     use gitacl_core::{PeriodRule, Sha256};
 
     #[test]
@@ -1462,5 +1502,26 @@ mod tests {
         assert!(rule.may_have_visible_descendants("a/secret"));
         assert!(rule.matches_path("a/secret/open/note.md"));
         assert!(!rule.matches_path("a/secret/private.md"));
+    }
+
+    #[test]
+    fn mixed_content_and_permissions_commit_stays_permissions_only() {
+        let paths = vec![
+            "app/README.md".to_string(),
+            "app/prod/.permissions".to_string(),
+            "app/src/main.rs".to_string(),
+        ];
+        assert_eq!(classify_policy_diff(&paths), PolicyDiff::PermissionsOnly);
+        assert_eq!(
+            classify_policy_diff(&["app/README.md".to_string()]),
+            PolicyDiff::NoPolicyChanges
+        );
+        assert_eq!(
+            classify_policy_diff(&[
+                "app/prod/.permissions".to_string(),
+                ".org/identities.yaml".to_string(),
+            ]),
+            PolicyDiff::OrgChanged
+        );
     }
 }

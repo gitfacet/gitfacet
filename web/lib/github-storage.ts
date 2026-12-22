@@ -205,6 +205,11 @@ type TokenProviderInput = {
   now?: () => number;
   cacheMax?: number;
   timeoutMs?: number;
+  validateRepoName?: (name: string) => boolean;
+  readPermissions?: Record<string, string>;
+  writePermissions?: Record<string, string>;
+  repoAdminPermissions?: Record<string, string>;
+  missingRepoError?: () => Error;
   client?: {
     createInstallationToken(
       jwt: string,
@@ -304,9 +309,30 @@ export function createStorageTokenProvider(
       if (rate)
         throw new StorageRateLimitError(retryDelayMs(response, now) / 1000);
       if (response.status === 401) throw new StorageAppRejectedError();
-      if (response.status === 403 || response.status === 404)
+      if (response.status === 404) {
+        if (
+          input.missingRepoError &&
+          body.repositories?.length &&
+          /repository|repositories/i.test(text)
+        ) {
+          throw input.missingRepoError();
+        }
         throw new StorageForbiddenError();
-      if (response.status === 422) throw new StorageValidationError();
+      }
+      if (response.status === 403)
+        throw new StorageForbiddenError();
+      if (response.status === 422) {
+        if (
+          input.missingRepoError &&
+          body.repositories?.length &&
+          /repository.*(does not exist|not found)|at least one repository.*not|repositories.*not/i.test(
+            text,
+          )
+        ) {
+          throw input.missingRepoError();
+        }
+        throw new StorageValidationError();
+      }
       if (response.status >= 500)
         throw statusError(
           new Error("storage token service unavailable"),
@@ -334,7 +360,7 @@ export function createStorageTokenProvider(
     permissions: Record<string, string>,
     opts: TokenRequestOptions = {},
   ): Promise<Token> {
-    if (!isOpaqueRepoName(storageRepoName)) throw new StorageValidationError();
+    if (!(input.validateRepoName ?? isOpaqueRepoName)(storageRepoName)) throw new StorageValidationError();
     const cacheKey = `${kind}:${installationId}:${storageRepoName}:${JSON.stringify(permissions)}`;
     if (opts.refresh) {
       cache.delete(cacheKey);
@@ -388,7 +414,7 @@ export function createStorageTokenProvider(
         "write",
         target.installationId,
         target.storageRepoName,
-        { contents: "write", metadata: "read" },
+        input.writePermissions ?? { contents: "write", metadata: "read" },
         opts,
       ),
     repoReadToken: (target, opts) =>
@@ -396,16 +422,15 @@ export function createStorageTokenProvider(
         "read",
         target.installationId,
         target.storageRepoName,
-        { contents: "read", metadata: "read" },
+        input.readPermissions ?? { contents: "read", metadata: "read" },
         opts,
       ),
-    repoAdminToken: (target) =>
-      get(
-        "admin",
-        target.installationId,
-        target.storageRepoName,
-        { administration: "write", metadata: "read" },
-      ),
+    repoAdminToken: (target) => get(
+          "admin",
+          target.installationId,
+          target.storageRepoName,
+          input.repoAdminPermissions ?? { administration: "write", metadata: "read" },
+        ),
     adminProvisionToken: (installationId) =>
       mint(installationId, {
         permissions: { administration: "write", metadata: "read" },

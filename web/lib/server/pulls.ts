@@ -1,4 +1,5 @@
 import "server-only";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { comparePulls } from "@/lib/gateway-facet";
 import { PullError, pullStore } from "@/lib/pull-store";
@@ -13,6 +14,8 @@ import { store } from "./store";
 import { workspaceMembership } from "./workspace";
 import { currentIdentity } from "./session";
 import { checkOrigin } from "@/lib/org";
+import { directoryName } from "@/lib/acl";
+import { readableRepo } from "./repo-write";
 
 const headers = { "Cache-Control": "private, no-store", Vary: "Cookie, Authorization" };
 export async function pullResponse(run: () => Promise<unknown>) {
@@ -53,9 +56,23 @@ export async function pullsFor(slug: string, repoKey: string, sub: string, byNam
     repo.storageProvider === "managed_github"
       ? `${workspace.slug}/${repo.repoSlug}`
       : `${workspace.slug}/gh/${repo.githubRepo}`;
-  const run = pullService(pullStore(pgPool, workspace.id, repo.id), actor, repo.defaultBranch, (items) =>
-    comparePulls(path, actor, items),
-  );
+  const dispatchCi = async (input: { prNumber: number; headSha: string; triggerIdentity: string; explicitApproval: boolean; changedPaths: string[]; sourceBranch: string; unmergedCommits: string[]; unmergedCommitsTruncated?: boolean }) => {
+    const secret = process.env.INTERNAL_API_SECRET;
+    if (!secret || secret.length < 32) return;
+    const upstreamRepo = repo.storageProvider === "managed_github" ? `${repo.storageOrg}/${repo.storageRepoName}` : repo.githubRepo;
+    const readable = await readableRepo(workspace.orgId, repo.id).catch(() => null);
+    const head = readable && !(readable instanceof Response) ? await readable.deps.loadHead().catch(() => null) : null;
+    const triggerIdentity = head ? directoryName(head.model.org, actor.sub, actor.emails, actor.iss) : null;
+    if (!triggerIdentity) return;
+    const url = new URL("/api/internal/ci/dispatch", appUrl());
+    const body = new TextEncoder().encode(JSON.stringify({ workspace: workspace.id, repo: upstreamRepo, sub: actor.sub, iss: actor.iss, request: { trigger_event: "pull_request", repo_id: repo.id, ref: input.sourceBranch, head_sha: input.headSha, trigger_identity: triggerIdentity, changed_paths: input.changedPaths, unmerged_commits: input.unmergedCommits, unmerged_commits_truncated: Boolean(input.unmergedCommitsTruncated), permissions_changed: false, pr_number: input.prNumber, explicitApproval: input.explicitApproval, ...(input.explicitApproval ? { explicit_head_sha: input.headSha } : {}) } }));
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const nonce = randomBytes(16).toString("base64url");
+    const canonical = `POST\n${url.pathname}\n${timestamp}\n${nonce}\n${createHash("sha256").update(body).digest("hex")}`;
+    const signature = `sha256=${createHmac("sha256", secret).update(canonical).digest("hex")}`;
+    await fetch(url, { method: "POST", headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json", "X-GitFacet-Timestamp": timestamp, "X-GitFacet-Nonce": nonce, "X-GitFacet-Signature": signature }, body }).catch(() => undefined);
+  };
+  const run = pullService(pullStore(pgPool, workspace.id, repo.id), actor, repo.defaultBranch, (items) => comparePulls(path, actor, items), dispatchCi);
   return async (number: number | undefined, command: unknown) => {
     const action = command && typeof command === "object" && "action" in command && command.action;
     const isWrite = typeof action === "string" && ["create", "comment", "review", "close", "merge"].includes(action);
@@ -94,8 +111,10 @@ export async function pullHttp(req: Request, slug: string, repoId: string, parts
   const identity = await currentIdentity();
   if (!identity) throw new PullError(401, "unauthorized");
   const write = req.method === "POST";
-  if (write && (!checkOrigin(req.headers.get("origin"), appUrl()) || req.headers.get("content-type")?.split(";")[0] !== "application/json"))
-    throw new PullError(403, "forbidden");
+  if (write) {
+    if (!checkOrigin(req.headers.get("origin"), appUrl())) throw new PullError(403, "forbidden");
+    if (req.headers.get("content-type")?.split(";")[0] !== "application/json") throw new PullError(403, "forbidden");
+  }
   const number = parts.length ? Number(parts[0]) : undefined;
   const child = parts[1] ?? "";
   if (parts.length > 2 || (parts.length && !/^[1-9]\d{0,9}$/.test(parts[0]))) throw new PullError();

@@ -1,6 +1,7 @@
 import { isMap, isScalar, isSeq, parseDocument, stringify, type YAMLMap } from "yaml";
 import { applyChange, FALLBACK_NAME, IDENTITIES_PATH, IDENTITIES_VERSION, IdentityError, MAX_NAME, NAME_RE, personIdFromEmail, SERVICE_PREFIX, USERS_PATH, type Identity } from "./identities.ts";
 import { grantRootAdmin } from "./identities-save.ts";
+import { checkOrigin } from "./org.ts";
 import { blockedReason, classifyPushFailure, EditError, PUSH_FAILURE_TEXT, renderPermissions as editPermissions, type DesiredGrant, type PushFailure } from "./permissions-edit.ts";
 import { lineDiff, ownLinesDiff, type FileDiff } from "./line-diff.ts";
 import { checkOrigin } from "./org.ts";
@@ -713,7 +714,7 @@ export type BootstrapRouteRepo = { id: string; installationId: number | null; st
 export type BootstrapRepoSource = { apiUrl: string; owner: string; name: string; branch: string; token: string };
 
 export type BootstrapRouteDeps<Repo extends BootstrapRouteRepo = BootstrapRouteRepo> = {
-  appOrigin(req: Request): string;
+  appOrigin(req: Request): string | undefined;
   currentSession(): Promise<{ userId: string; orgId?: string | null } | null>;
   isOrgAdmin(userId: string, orgId: string): Promise<boolean>;
   currentIdentity(): Promise<{ sub: string; emails: string[] } | null>;

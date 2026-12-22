@@ -1106,4 +1106,92 @@ mod tests {
         );
         assert!(history.view_native("alice").unwrap().is_none());
     }
+
+    #[test]
+    fn secret_declaration_only_edit_preserves_visibility_and_periods() {
+        let dir = "version: 3\nidentities:\n  alice:\n    email: alice@example.test\n  carole:\n    email: carole@example.test\n  agent-deploy:\n    type: service\n    sub: svc-deploy\n    owner: carole\n";
+        let root = "version: 2\ngrants:\n  \"@all\": read\n  carole: admin\n";
+        let prod_v1 = "version: 2\ninherit: false\ngrants:\n  carole: admin\n  agent-deploy: read\nsecrets:\n  ci:\n    - STRIPE_LIVE_KEY\n";
+        let prod_v2 = "version: 2\ninherit: false\ngrants:\n  carole: admin\n  agent-deploy: read\nsecrets:\n  ci:\n    - RAILWAY_DEPLOY_TOKEN\n    - STRIPE_LIVE_KEY\n";
+        let prod_v3_grant = "version: 2\ninherit: false\ngrants:\n  carole: admin\n  alice: read\n  agent-deploy: read\nsecrets:\n  ci:\n    - RAILWAY_DEPLOY_TOKEN\n    - STRIPE_LIVE_KEY\n";
+
+        let acl1 = Arc::new(
+            Acl::from_files([
+                (".org/identities.yaml", dir),
+                (".permissions", root),
+                ("app/prod/.permissions", prod_v1),
+            ])
+            .unwrap(),
+        );
+        let acl2 = Arc::new(
+            Acl::from_files([
+                (".org/identities.yaml", dir),
+                (".permissions", root),
+                ("app/prod/.permissions", prod_v2),
+            ])
+            .unwrap(),
+        );
+        let acl3 = Arc::new(
+            Acl::from_files([
+                (".org/identities.yaml", dir),
+                (".permissions", root),
+                ("app/prod/.permissions", prod_v3_grant),
+            ])
+            .unwrap(),
+        );
+
+        assert!(acl1.visibility_eq(&acl2));
+        assert!(!acl2.visibility_eq(&acl3));
+
+        let secret_only_history = RightsHistory {
+            states: vec![
+                RightsState {
+                    commit: "0000000000000000000000000000000000000001".into(),
+                    acl: Some(Arc::clone(&acl1)),
+                },
+                RightsState {
+                    commit: "0000000000000000000000000000000000000002".into(),
+                    acl: Some(Arc::clone(&acl2)),
+                },
+            ],
+            from_root: true,
+            moves: vec![],
+        };
+        for identity in ["alice", "carole", "agent-deploy"] {
+            let view = secret_only_history
+                .view_native(identity)
+                .expect("view")
+                .expect("visible");
+            assert_eq!(view.periods.len(), 1, "identity {identity}");
+            assert!(view.bounds.is_empty(), "identity {identity}");
+        }
+
+        let grant_history = RightsHistory {
+            states: vec![
+                RightsState {
+                    commit: "0000000000000000000000000000000000000001".into(),
+                    acl: Some(acl1),
+                },
+                RightsState {
+                    commit: "0000000000000000000000000000000000000002".into(),
+                    acl: Some(acl2),
+                },
+                RightsState {
+                    commit: "0000000000000000000000000000000000000003".into(),
+                    acl: Some(acl3),
+                },
+            ],
+            from_root: true,
+            moves: vec![],
+        };
+        let alice_view = grant_history
+            .view_native("alice")
+            .expect("view")
+            .expect("visible");
+        assert_eq!(alice_view.periods.len(), 2);
+        assert_eq!(
+            alice_view.bounds,
+            vec!["0000000000000000000000000000000000000003"]
+        );
+    }
 }

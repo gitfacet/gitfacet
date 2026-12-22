@@ -58,7 +58,7 @@ pub(super) struct Record {
 
 fn describe(reason: &str) -> &str {
     match reason {
-        "replay_not_eligible" => "commit touched a path without write access",
+        "replay_not_eligible" => "commit is not eligible for automatic replay",
         "unavailable_path" => "commit touched a path no longer in your view",
         "new_path" => "commit created a new file (requires manual review)",
         "replay_conflict" => "merge conflict against updated remote",

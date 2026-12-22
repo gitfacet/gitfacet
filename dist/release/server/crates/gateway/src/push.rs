@@ -21,6 +21,8 @@
 //! shutdown deadline) aborts the task before the upstream write starts, as a dropped handler
 //! was cancelled before; after that, the task runs to its outcome and logs it ([`PushTask`]).
 
+mod pulls;
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -44,6 +46,7 @@ use gitacl_core::{
     FanoutRequest, FanoutTarget, IdentityProvider, Oid, PolicyStore, ProjectRequest,
     ProjectionMode, RepoSession, Secret, TenantContext, TenantResolver,
 };
+use serde_json::json;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
@@ -961,6 +964,58 @@ where
             .context(PushStep("replay"))?
         };
         let replay_ms = replay_started.elapsed().as_millis() as u64;
+        // Branch provenance is durable and fail-closed. It must be recorded before any upstream write.
+        let mut unmerged_commits = Vec::<String>::new();
+        let mut unmerged_commits_truncated = false;
+        let mut inserted_provenance = Vec::<String>::new();
+        if !is_main && !cmd.is_delete() {
+            let range = format!("{replay_parent}..{tip}");
+            let provenance = work.output(&["rev-list", &range]).await?;
+            if !provenance.status.success() {
+                return Ok(Verdict::Http(unavailable()));
+            }
+            let commits: Vec<String> = String::from_utf8_lossy(&provenance.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|sha| is_commit_id(sha))
+                .map(str::to_string)
+                .collect();
+            let unmerged_range = format!("{}..{tip}", policy.main_head);
+            let unmerged = work
+                .output(&["rev-list", "--max-count=513", &unmerged_range])
+                .await?;
+            if unmerged.status.success() {
+                let mut list: Vec<String> = String::from_utf8_lossy(&unmerged.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|sha| is_commit_id(sha))
+                    .map(str::to_string)
+                    .collect();
+                if list.len() > 512 {
+                    list.truncate(512);
+                    unmerged_commits_truncated = true;
+                }
+                unmerged_commits = list;
+            } else {
+                unmerged_commits = commits.iter().take(512).cloned().collect();
+                unmerged_commits_truncated = commits.len() > 512;
+            }
+            match app
+                .gw
+                .tenants
+                .record_branch_pushers(&s.tenant, identity, &commits, branch_user)
+                .await
+            {
+                Ok(inserted) => inserted_provenance = inserted,
+                Err(_) => {
+                    tracing::warn!(
+                        error_kind = "ci_branch_provenance_unavailable",
+                        "branch push refused before upstream write"
+                    );
+                    return Ok(Verdict::Http(unavailable()));
+                }
+            }
+        }
         let target = format!("{}:{}", if cmd.is_delete() { "" } else { &tip }, cmd.name);
         // Condition Git's ref update on `refs/heads/<branch> == H` (catching both prior rollbacks
         // and advances before sending any packfile). Still confirm via read-back below: `(stale
@@ -974,6 +1029,13 @@ where
         // whose response was dropped just before stops here, nothing written: its task is being
         // aborted, which takes effect at this await (nothing recorded, as for any cancellation).
         if !write_starting() {
+            if !inserted_provenance.is_empty() {
+                let _ = app
+                    .gw
+                    .tenants
+                    .rollback_branch_pushers(&s.tenant, identity, &inserted_provenance, branch_user)
+                    .await;
+            }
             tracing::info!(user_id = %log_id(user), "push cancelled before the upstream write: nothing written");
             return std::future::pending().await;
         }
@@ -1109,6 +1171,23 @@ where
                 }
                 if done.seen == Observed::Descendant {
                     tracing::info!(user_id = %log_id(user), "replayed commit already below a newer upstream tip");
+                }
+                let changed_paths: Vec<String> = pushed
+                    .iter()
+                    .flat_map(|c| c.changes.iter().map(|change| change.path.clone()))
+                    .collect();
+                let notify = serde_json::to_vec(&json!({"trigger_event": if is_main { "push:main" } else { "push:branch" }, "repo_id": s.tenant.repo, "ref": target_branch, "head_sha": tip, "trigger_identity": identity.person, "changed_paths": changed_paths, "unmerged_commits": unmerged_commits, "unmerged_commits_truncated": unmerged_commits_truncated, "permissions_changed": is_main && changed_paths.iter().any(|path| path == ".permissions" || path.ends_with("/.permissions"))})).unwrap_or_default();
+                if app
+                    .gw
+                    .tenants
+                    .notify_ci_push(&s.tenant, identity, &notify)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(
+                        error_kind = "ci_dispatch_unavailable",
+                        "CI notification unavailable after accepted push"
+                    );
                 }
                 let refreshed = match app.gw.policy.branches_locked(s).await {
                     Ok(snapshot) => {
@@ -1377,6 +1456,18 @@ where
             }
             PushOutcome::Unknown => Ok(Verdict::Unknown),
             PushOutcome::Refused { .. } => {
+                if !is_main && !inserted_provenance.is_empty() {
+                    let _ = app
+                        .gw
+                        .tenants
+                        .rollback_branch_pushers(
+                            &s.tenant,
+                            identity,
+                            &inserted_provenance,
+                            branch_user,
+                        )
+                        .await;
+                }
                 if done.failure == UpstreamFailure::Conflict {
                     if let Ok(snapshot) = app.gw.policy.branches_locked(s).await {
                         app.remember_branches(s, snapshot);
@@ -3154,7 +3245,9 @@ impl Work {
         let sizes = self.sizes(&oids).await?;
         let mut changes = Vec::with_capacity(raw.len());
         for d in raw {
-            let old = self.entry(d.old_mode, &d.old_oid, &sizes, None).await?;
+            let old = self
+                .entry(d.old_mode, &d.old_oid, &sizes, Some(&d.path))
+                .await?;
             let new = self
                 .entry(d.new_mode, &d.new_oid, &sizes, Some(&d.path))
                 .await?;

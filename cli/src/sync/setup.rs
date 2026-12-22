@@ -3,17 +3,14 @@ use crate::store;
 use anyhow::{bail, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const MARKER: &str = "# managed-by: gfct pre-rebase-guard";
 const INVOCATION: &str = "internal pre-rebase-guard";
 
 fn custom_dir(repo: &Repo) -> Result<Option<PathBuf>> {
-    // The usual sync command deliberately masks core.hooksPath.
-    let output = Command::new("git")
+    let output = crate::gitcmd::hooks_path_query()
         .current_dir(&repo.root)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["config", "--path", "--get", "core.hooksPath"])
         .output()?;
     match output.status.code() {
         Some(1) => Ok(None),
