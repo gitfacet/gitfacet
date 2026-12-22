@@ -1,5 +1,0 @@
-version: 2
-# Every change to the skill goes through a PR.
-push_mode: pr
-grants:
-  "@dev": write

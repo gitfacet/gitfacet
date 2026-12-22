@@ -154,6 +154,13 @@ def main():
         names = set(given[service])
         have = names | image_env
         for group in required + [tuple(n.split(" or ")) for n in SDK_REQUIRED[service]]:
+            # CI runner OAuth is an opt-in feature. Its dedicated App variables are required only
+            # when the environment enables the GitHub mode. A disabled service must not invent or
+            # reuse the storage App credentials.
+            if service == "web" and all(n.startswith("GITHUB_CI_APP_") for n in group) and not names.intersection(
+                {"GITHUB_CI_MODE", "GITHUB_CI_APP_ID", "GITHUB_CI_APP_PRIVATE_KEY"}
+            ):
+                continue
             if not have & set(group):
                 problems.append(f"{service}: the image requires {' or '.join(group)}, which the {service} service does not set")
         for n in sorted(names - read - set(PLATFORM[service])):

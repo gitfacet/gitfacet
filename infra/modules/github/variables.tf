@@ -45,7 +45,7 @@ variable "manage_main_ruleset" {
 }
 
 variable "require_pull_request" {
-  description = "Require a pull request on main (enable only after granting bypass permission to the cd-dist bot)."
+  description = "Require a pull request on main."
   type        = bool
   default     = false
 }

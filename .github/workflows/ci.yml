@@ -4,7 +4,6 @@ on:
   pull_request:
   push:
     branches: [main]
-    paths-ignore: ["dist/release/**"]
   workflow_dispatch:
     inputs:
       full_run:
@@ -489,15 +488,8 @@ jobs:
         run: |
           set -euo pipefail
           tasks=$(bash tests/ci/tasks.sh list)
-          if [ "$EVENT_NAME" = pull_request ]; then
-            GITFACET_DIST_RELEASE_EDIT=$(bash tests/ci/tasks.sh dist-release-edit)
-          else
-            GITFACET_DIST_RELEASE_EDIT=""
-          fi
-          export GITFACET_DIST_RELEASE_EDIT
           {
             printf 'TASKS=%s\n' "$tasks"
-            printf 'GITFACET_DIST_RELEASE_EDIT=%s\n' "$GITFACET_DIST_RELEASE_EDIT"
             printf 'FULL_RUN=%s\nPROFILE_RUN=%s\n' "$FULL_INPUT" "$PROFILE_INPUT"
           } >>"$GITHUB_ENV"
           printf 'tasks=%s\n' "$tasks" >>"$GITHUB_OUTPUT"

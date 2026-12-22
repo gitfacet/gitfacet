@@ -1,5 +1,7 @@
 # CI/CD cost and speed study
 
+**2026-12-22 note.** This study records the pre-simplification pipeline. The former `cd-dist` and `cd-demo` references below are historical measurements. The current pipeline is documented in `docs/ci.md` and `infra/README.md`.
+
 Date of the measurements: 2026-12-13. The repository is a private GitHub repository using
 standard Linux runners unless a workflow variable selects another label. CI heavy jobs support amd64
 and arm64 Linux self-hosted runners. Release packaging remains on an amd64 Linux runner selected

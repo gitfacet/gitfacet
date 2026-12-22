@@ -67,7 +67,7 @@ variable "demo_github_repo" {
 
 
 variable "gateway_image" {
-  description = "Open-source gateway image built from dist/release, pinned by digest (ghcr.io/gitfacet/gitfacet-gateway-oss@sha256:…)."
+  description = "Open-source gateway image from the last deployed build, pinned by digest (ghcr.io/gitfacet/gitfacet-gateway-oss@sha256:…)."
   type        = string
 }
 

@@ -1,9 +1,0 @@
-version: 2
-grants:
-  "@dev": write
-  "alice": admin
-
-files:
-  # ADRs commit the whole team: changes via PR.
-  "choix-tech.md":
-    push_mode: pr
