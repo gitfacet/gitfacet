@@ -30,12 +30,24 @@ TypeScript SHALL accept the same files and compute the same digests.
 ### Requirement: Labels select the runner
 
 A job SHALL run only on a runner that has every label of `runs_on`. The labels of a pool are set by a
-workspace admin. A job that no runner fits MUST be recorded as skipped and MUST NOT run elsewhere.
+workspace admin and MUST be compared again when the job is leased and when it is claimed. Labels
+reported by a runner SHALL only narrow the jobs it receives; a runner that reports none takes every
+job of its pool. A job that no runner fits MUST be recorded as skipped and MUST NOT run elsewhere.
 
 #### Scenario: no matching pool
 
 - **WHEN** a job asks for `gpu` and no active pool of the workspace has this label
 - **THEN** the run is skipped with `ci_runner_not_configured`, and the other jobs of the push start
+
+#### Scenario: managed runners are off
+
+- **WHEN** a push has a `managed:small` job and a `gpu` job, a pool has `gpu`, and no managed runner is configured
+- **THEN** the managed job is skipped with `ci_runner_not_configured` and the `gpu` job is queued
+
+#### Scenario: a label is removed while a job waits
+
+- **WHEN** an admin removes `gpu` from the pool while a `gpu` job is queued or leased
+- **THEN** the job is no longer leased and its claim is refused
 
 #### Scenario: an image on a managed runner
 
@@ -100,12 +112,18 @@ branch pushers no longer satisfy the dispatch rules.
 
 ### Requirement: One job per ephemeral runner
 
-An ephemeral runner SHALL receive at most one job, and SHALL be revoked when it completes.
+An ephemeral runner SHALL receive at most one job, and SHALL be revoked when it completes, times
+out or is refused at claim.
 
 #### Scenario: a second poll
 
 - **WHEN** an ephemeral runner polls after starting a job
 - **THEN** it receives `204`, and `401` once the job has completed
+
+#### Scenario: a runner that never reports
+
+- **WHEN** the job of an ephemeral runner times out without a callback
+- **THEN** the run is closed as `timed_out` and the runner is revoked
 
 ### Requirement: Pool secrets are ciphertext only
 

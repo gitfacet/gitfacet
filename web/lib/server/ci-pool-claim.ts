@@ -4,9 +4,8 @@ import { safeJobEnvName } from "../ci-secret-policy";
 import type { CiRun } from "../ci-dispatch";
 import { mintIdToken } from "./ci-job-oidc";
 import { appUrl } from "./auth";
-import { syncCiCheckRun } from "./ci-check-runs";
 import { dbRun } from "./ci-db";
-import { consumePoolRun, holdsLease, sealedPoolSecrets, type Runner } from "./ci-runner-pools";
+import { consumePoolRun, holdsLease, refusePoolRun, sealedPoolSecrets, type Runner } from "./ci-runner-pools";
 import { query, withTransaction } from "./db";
 import { gatewayUrl } from "./env";
 import { readableRepo } from "./repo-write";
@@ -32,10 +31,7 @@ export async function claimPoolJob(runner: Runner, input: { job_id: string; leas
       }
       return main;
     },
-    closeRefused: (current) => withTransaction(async (tx) => {
-      const refused = await tx.query("UPDATE ci_runs SET status='refused', conclusion='refused', reason='claim_refused', ci_minutes_reserved=0, finished_at=now() WHERE job_id=$1 AND status='queued'", [current.job_id]);
-      if (refused.rowCount) await syncCiCheckRun(tx, { ...current, status: "refused" });
-    }),
+    closeRefused: (current) => withTransaction((tx) => refusePoolRun(tx, runner, input.lease_id, current)),
     consume: (current, _githubRunId, hash, jti, at) => withTransaction((tx) => consumePoolRun(tx, runner, input.lease_id, current, hash, jti, at)),
     mintJwt: async (machineId, seconds, claims) => machineClient().mintJwt(machineId, seconds, undefined, claims),
     mintIdToken,

@@ -5,7 +5,7 @@ import test, { after } from "node:test";
 import { PGlite } from "@electric-sql/pglite";
 import { buildModel } from "./model.ts";
 import { authorizeDispatch, refuseDispatch, type CiRun } from "./ci-dispatch.ts";
-import { poolTarget, type RunnerTarget } from "./ci-provider.ts";
+import { poolTarget, resolveRunnerTarget, type RunnerTarget } from "./ci-provider.ts";
 import { runnerPoolSettings, type PoolSettingsDeps } from "./ci-runner-pool-settings.ts";
 import {
   canonicalRunnerRequest, createPoolSchema, encryptionKeyId, matchesLabels, registerSchema, validCiphertext, verifyEd25519,
@@ -13,7 +13,7 @@ import {
 import { parseCiWorkflow, type CiJob } from "./ci-workflow.ts";
 import { CiRunnerNotConfiguredError } from "./github-ci-config.ts";
 import { sealSecret } from "./sealed-box.ts";
-import { completeCiRun, insertCiRun } from "./server/ci-lifecycle.ts";
+import { completeCiRun, expireCiRuns, insertCiRun } from "./server/ci-lifecycle.ts";
 import * as pools from "./server/ci-runner-pools.ts";
 import type { Queryable } from "./server/db.ts";
 import { authenticateRunner } from "./server/runner-auth.ts";
@@ -62,11 +62,11 @@ async function database() {
   type Workspace = Awaited<ReturnType<typeof workspace>>;
   const pool = async (ws: Workspace, name = "gpu", labels = ["gpu", "linux"], key?: string) =>
     (await pools.createPool(db, ws.id, { name, labels, encryption_public_key_b64: key }, "user_alice"))!;
-  async function runner(ws: Workspace, poolId: string, input: { ephemeral?: boolean; key?: string } = {}) {
+  async function runner(ws: Workspace, poolId: string, input: { ephemeral?: boolean; key?: string; labels?: string[] } = {}) {
     const { registration_token } = (await pools.mintRegistrationToken(db, ws.id, poolId, false, "user_alice"))!;
     const keys = signingKey();
     const registered = (await pools.registerRunner(db, {
-      registration_token, name: "box", ephemeral: input.ephemeral ?? false,
+      registration_token, name: "box", ephemeral: input.ephemeral ?? false, labels: input.labels,
       signing_public_key_b64: keys.public, encryption_public_key_b64: input.key,
     }))!;
     const load = async () => (await pools.loadActiveRunner(db, registered.runner_id))!;
@@ -213,7 +213,60 @@ test("a job that no runner can execute is recorded as skipped, with its reason",
   assert.deepEqual(await outcome(job({ secrets_from: "prod", env: { DEPLOY_KEY: "x" } })), ["skipped", "env_shadows_secret", 0]);
   assert.equal((await dispatch(ws, job({ runs_on: "managed:large" }), managed)).runner_provider, "fly");
   assert.equal((await dispatch(ws, job({ image: "node:22" }))).runner_pool_id, id);
-  await assert.rejects(dispatch(ws, job({ runs_on: "managed:small" })), CiRunnerNotConfiguredError);
+});
+
+test("with managed runners off, a managed job is skipped and the other jobs of the push start", async () => {
+  const { workspace, pool, dispatch } = await database();
+  const ws = await workspace();
+  const { id } = await pool(ws);
+  const { jobs } = parseCiWorkflow(".gitfacet/ci.yaml", JSON.stringify({ version: 1, jobs: Object.fromEntries(
+    Object.entries({ before: ["gpu"], small: "managed:small", unset: undefined, after: ["linux"] })
+      .map(([name, runs_on]) => [name, { on: ["push:main"], as: "agent-ci", run: ["true"], runs_on }])) }), "");
+  const managed = async () => resolveRunnerTarget("acme", "app", "", { org: null, installation_id: null }, { FLY_CI_MODE: "disabled" });
+  const runs = [];
+  for (const spec of Object.values(jobs)) runs.push(await dispatch(ws, spec, managed));
+  assert.deepEqual(runs.map((run) => [run.status, run.reason, run.runner_pool_id]), [
+    ["queued", null, id], ["skipped", "ci_runner_not_configured", null], ["skipped", "ci_runner_not_configured", null], ["queued", null, id],
+  ]);
+  // Only a missing configuration is a skip: an outage still fails the request, which can be retried.
+  await assert.rejects(dispatch(ws, jobs.small, async () => { throw new Error("database down"); }), /database down/);
+});
+
+test("a label removed from the pool withholds its waiting jobs, leased or not", async () => {
+  const { db, workspace, pool, runner, dispatch, read, consume } = await database();
+  const ws = await workspace();
+  const { id } = await pool(ws);
+  const box = await runner(ws, id);
+  const labels = (next: string[]) => pools.updatePool(db, ws.id, id, { labels: next });
+  const queued = await dispatch(ws, job({ runs_on: ["gpu", "linux"] }));
+  await labels(["linux"]);
+  assert.equal(await pools.leaseJob(db, box.active, false), null);
+  const other = await dispatch(ws, job({ runs_on: ["linux"] }));
+  assert.equal((await pools.leaseJob(db, box.active, false))?.job_id, other.job_id, "a withheld job does not block the queue");
+
+  await labels(["gpu", "linux"]);
+  const lease = (await pools.leaseJob(db, box.active, false))!;
+  assert.equal(lease.job_id, queued.job_id);
+  await labels(["linux"]);
+  assert.equal(await consume(box.active, lease), false);
+  assert.equal((await read(queued.job_id)).status, "queued");
+  await labels(["gpu", "linux", "arm64"]);
+  assert.equal(await consume(box.active, lease), true);
+});
+
+test("the labels a runner reports narrow its jobs and never widen them", async () => {
+  const { db, workspace, pool, runner, dispatch, consume } = await database();
+  const ws = await workspace();
+  const gpu = await pool(ws), arm = await pool(ws, "arm", ["arm64"]);
+  const partial = await runner(ws, gpu.id, { labels: ["linux"] }), full = await runner(ws, gpu.id, { labels: ["gpu", "linux", "big"] });
+  const greedy = await runner(ws, arm.id, { labels: ["gpu", "linux", "arm64"] });
+  const queued = await dispatch(ws, job());
+  assert.equal(await pools.leaseJob(db, greedy.active, false), null);
+  assert.equal(await pools.leaseJob(db, partial.active, false), null);
+  const lease = (await pools.leaseJob(db, full.active, false))!;
+  assert.equal(lease.job_id, queued.job_id);
+  await pg.query("UPDATE ci_runners SET labels='[\"linux\"]' WHERE id=$1", [full.id]);
+  assert.equal(await consume(full.active, lease), false);
 });
 
 test("image jobs need Docker and secret jobs need the pool's own key", async () => {
@@ -249,6 +302,51 @@ test("an ephemeral runner gets one job and is revoked when it completes", async 
   const lease = (await pools.leaseJob(db, lasting.active, false))!;
   assert.ok(await consume(lasting.active, lease));
   assert.ok(await completeCiRun(db, await read(lease.job_id), "success", 1, new Date(), "done"));
+  assert.ok(await lasting.load());
+});
+
+test("an ephemeral runner that never reports is revoked when its job times out", async () => {
+  const { db, workspace, pool, runner, dispatch, read, consume } = await database();
+  const ws = await workspace();
+  const { id } = await pool(ws);
+  const dead = await runner(ws, id, { ephemeral: true }), lasting = await runner(ws, id), waiting = await runner(ws, id, { ephemeral: true });
+  const started = [await dispatch(ws, job()), await dispatch(ws, job())];
+  for (const box of [dead, lasting]) assert.ok(await consume(box.active, (await pools.leaseJob(db, box.active, false))!));
+  assert.equal(await expireCiRuns(db, ws.repo), 0);
+  assert.ok(await dead.load());
+
+  // A job that was only leased has not used its runner.
+  const unclaimed = await dispatch(ws, job());
+  assert.ok(await pools.leaseJob(db, waiting.active, false));
+  await pg.query("UPDATE ci_runs SET started_at=now() - interval '1 day' WHERE repo_id=$1 AND status='running'", [ws.repo]);
+  await pg.query("UPDATE ci_runs SET claim_deadline=now() - interval '1 second' WHERE job_id=$1", [unclaimed.job_id]);
+  assert.equal(await expireCiRuns(db, ws.repo), 3);
+  for (const run of started) assert.equal((await read(run.job_id)).conclusion, "timed_out");
+  assert.equal((await read(unclaimed.job_id)).reason, "claim_expired");
+  assert.equal(await dead.load(), null);
+  assert.ok(await lasting.load());
+  assert.ok(await waiting.load());
+});
+
+test("a refused claim closes the job and revokes its ephemeral runner, only for the lease holder", async () => {
+  const { db, workspace, pool, runner, dispatch, read } = await database();
+  const ws = await workspace();
+  const { id } = await pool(ws);
+  const box = await runner(ws, id, { ephemeral: true }), lasting = await runner(ws, id);
+  await dispatch(ws, job());
+  const lease = (await pools.leaseJob(db, box.active, false))!;
+  const refuse = async (holder: typeof box, leaseId: string, jobId: string) => pools.refusePoolRun(db, holder.active, leaseId, await read(jobId));
+  await refuse(box, randomUUID(), lease.job_id);
+  await refuse(lasting, lease.lease_id, lease.job_id);
+  assert.equal((await read(lease.job_id)).status, "queued");
+  assert.ok(await box.load());
+  await refuse(box, lease.lease_id, lease.job_id);
+  assert.deepEqual([(await read(lease.job_id)).status, (await read(lease.job_id)).reason], ["refused", "claim_refused"]);
+  assert.equal(await box.load(), null);
+  await dispatch(ws, job());
+  const next = (await pools.leaseJob(db, lasting.active, false))!;
+  await refuse(lasting, next.lease_id, next.job_id);
+  assert.equal((await read(next.job_id)).status, "refused");
   assert.ok(await lasting.load());
 });
 

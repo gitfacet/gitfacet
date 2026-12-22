@@ -10,6 +10,7 @@ import {
   REGISTRATION_TOKEN_MINUTES, registrationTokenHash, type RegisterInput,
 } from "../ci-runner-pools.ts";
 import { syncCiCheckRun } from "./ci-check-runs.ts";
+import { revokeEphemeralRunners } from "./ci-lifecycle.ts";
 import type { Queryable } from "./db.ts";
 
 export type Pool = {
@@ -128,17 +129,24 @@ export async function loadActiveRunner(db: Queryable, runnerId: string): Promise
      WHERE r.id=$1 AND r.revoked_at IS NULL AND p.disabled_at IS NULL`, [runnerId])).rows[0] ?? null;
 }
 
+/**
+ * Whether runner `r` of pool `p` still has every label of run `c`. An admin may have removed one
+ * since the job was routed. The labels a runner reports can only narrow what it gets; a runner that
+ * reports none takes every job of its pool. A run without recorded labels matches nothing.
+ */
+const HAS_LABELS = "p.labels @> c.requested_labels AND (r.labels = '[]'::jsonb OR r.labels @> c.requested_labels)";
+
 /** Leases the oldest waiting job this runner can execute. SKIP LOCKED: two polls never share one. */
 export async function leaseJob(db: Queryable, runner: Runner, docker: boolean) {
   await db.query("UPDATE ci_runners SET last_seen_at=now() WHERE id=$1 AND (last_seen_at IS NULL OR last_seen_at < now() - interval '30 seconds')", [runner.id]);
   const { rows: [lease] } = await db.query<{ job_id: string; lease_id: string; lease_expires_at: Date }>(
     `WITH next AS MATERIALIZED (
-       SELECT job_id FROM ci_runs
-       WHERE workspace_id=$1 AND runner_pool_id=$2 AND runner_provider='pool' AND status='queued' AND claim_deadline > now()
-         AND (lease_id IS NULL OR lease_expires_at < now())
-         AND (requested_image IS NULL OR $4) AND (secrets_from IS NULL OR $5)
+       SELECT c.job_id FROM ci_runs c JOIN ci_runner_pools p ON p.id=c.runner_pool_id JOIN ci_runners r ON r.pool_id=p.id AND r.id=$3
+       WHERE c.workspace_id=$1 AND c.runner_pool_id=$2 AND c.runner_provider='pool' AND c.status='queued' AND c.claim_deadline > now()
+         AND (c.lease_id IS NULL OR c.lease_expires_at < now()) AND ${HAS_LABELS}
+         AND (c.requested_image IS NULL OR $4) AND (c.secrets_from IS NULL OR $5)
          AND NOT ($6 AND EXISTS (SELECT 1 FROM ci_runs mine WHERE mine.runner_id=$3 AND mine.started_at IS NOT NULL))
-       ORDER BY created_at, job_id LIMIT 1 FOR UPDATE SKIP LOCKED)
+       ORDER BY c.created_at, c.job_id LIMIT 1 FOR UPDATE OF c SKIP LOCKED)
      UPDATE ci_runs c SET runner_id=$3, lease_id=gen_random_uuid(), lease_expires_at=LEAST(now() + $7 * interval '1 second', c.claim_deadline)
      FROM next WHERE c.job_id=next.job_id RETURNING c.job_id, c.lease_id, c.lease_expires_at`,
     [runner.workspace_id, runner.pool_id, runner.id, docker, runner.opens_secrets, runner.ephemeral, LEASE_SECONDS]);
@@ -153,7 +161,7 @@ export function holdsLease(run: CiRun | null, runner: Runner, leaseId: string, n
     (!run.secrets_from || runner.opens_secrets);
 }
 
-/** queued → running, for the runner that holds the lease and is still active. */
+/** queued → running, for the runner that holds the lease, is still active and still has the labels. */
 export async function consumePoolRun(tx: Queryable, runner: Runner, leaseId: string, run: CiRun, callbackHash: string, jti: string, now: Date): Promise<boolean> {
   // Locks the runner: two claims of an ephemeral runner, or a claim and its revocation, are ordered.
   const { rows: [locked] } = await tx.query(
@@ -162,12 +170,24 @@ export async function consumePoolRun(tx: Queryable, runner: Runner, leaseId: str
   if (!locked) return false;
   if (runner.ephemeral && (await tx.query("SELECT 1 FROM ci_runs WHERE runner_id=$1 AND started_at IS NOT NULL LIMIT 1", [runner.id])).rows.length) return false;
   const { rows } = await tx.query(
-    `UPDATE ci_runs SET status='running', callback_token_hash=$1, git_token_jti=$2, started_at=$3
-     WHERE job_id=$4 AND status='queued' AND runner_provider='pool' AND workspace_id=$5 AND runner_pool_id=$6 AND runner_id=$7
-       AND lease_id=$8 AND lease_expires_at >= $3 AND claim_deadline >= $3 RETURNING job_id`,
+    `UPDATE ci_runs c SET status='running', callback_token_hash=$1, git_token_jti=$2, started_at=$3
+     FROM ci_runners r JOIN ci_runner_pools p ON p.id=r.pool_id
+     WHERE c.job_id=$4 AND c.status='queued' AND c.runner_provider='pool' AND c.workspace_id=$5 AND c.runner_pool_id=$6 AND c.runner_id=$7
+       AND r.id=c.runner_id AND p.id=c.runner_pool_id AND ${HAS_LABELS}
+       AND c.lease_id=$8 AND c.lease_expires_at >= $3 AND c.claim_deadline >= $3 RETURNING c.job_id`,
     [callbackHash, jti, now, run.job_id, runner.workspace_id, runner.pool_id, runner.id, leaseId]);
   if (rows.length) await syncCiCheckRun(tx, { ...run, status: "running" });
   return rows.length === 1;
+}
+
+/** Closes a job whose claim was refused, for the runner that holds its lease. A one-job runner has had its job. */
+export async function refusePoolRun(tx: Queryable, runner: Runner, leaseId: string, run: CiRun) {
+  const { rows } = await tx.query(
+    `UPDATE ci_runs SET status='refused', conclusion='refused', reason='claim_refused', ci_minutes_reserved=0, finished_at=now()
+     WHERE job_id=$1 AND status='queued' AND runner_id=$2 AND lease_id=$3 RETURNING job_id`, [run.job_id, runner.id, leaseId]);
+  if (!rows.length) return;
+  await revokeEphemeralRunners(tx, [runner.id]);
+  await syncCiCheckRun(tx, { ...run, status: "refused" });
 }
 
 /** Turns an inserted run into a pool request, in the same transaction. */
@@ -182,13 +202,18 @@ export async function recordPoolRequest(tx: Queryable, run: CiRun, target: Runne
 /** The runner a job's labels select. A refusal is recorded on the run instead of failing the push. */
 export async function jobRunner(db: Queryable, workspaceId: string, job: CiJob, model: RepoModel, managed: () => Promise<RunnerTarget>): Promise<{ runner: RunnerTarget; refusal?: RunnerRefusal }> {
   const shadow = envShadowsSecret(job, model) ? { refusal: "env_shadows_secret" as const } : {};
+  const unavailable = { runner: poolTarget(), refusal: "ci_runner_not_configured" as const };
   if (managedSize(job)) {
-    const runner = await managed();
+    const runner = await managed().catch((error) => {
+      if (error instanceof CiRunnerNotConfiguredError) return null;
+      throw error;
+    });
+    if (!runner) return unavailable;
     // The machine boots GitFacet's own image: another one could not claim the job.
     return job.image ? { runner, refusal: "image_requires_pool" } : { runner, ...shadow };
   }
   const pool = (await listPools(db, workspaceId)).find((candidate) => matchesLabels(jobRunsOn(job), candidate.labels));
-  return pool ? { runner: poolTarget(pool.id), ...shadow } : { runner: poolTarget(), refusal: "ci_runner_not_configured" };
+  return pool ? { runner: poolTarget(pool.id), ...shadow } : unavailable;
 }
 
 /**

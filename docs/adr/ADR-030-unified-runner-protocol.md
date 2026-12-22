@@ -36,8 +36,11 @@ claim, because the secret may have been declared in between.
 
 - `managed:*` uses the workspace's GitHub BYO organization when one is connected, otherwise Fly.
 - Any other label selects the oldest active pool of the workspace that has every requested label.
-  Labels reported by a runner are descriptive only: a machine cannot attract jobs by claiming one.
-- When nothing fits, the run is recorded as `skipped` with a reason visible to its readers:
+  Labels reported by a runner never select a pool: a machine cannot attract jobs by claiming one.
+- Labels are compared again at lease and at claim. A job waiting for a label that an admin removed is
+  withheld until the label returns or the job expires. A runner that reports labels only receives
+  jobs that ask for nothing else; one that reports none takes every job of its pool.
+- When nothing fits, including `managed:*` with no managed runner configured, the run is recorded as `skipped` with a reason visible to its readers:
   `ci_runner_not_configured`, `image_requires_pool` or `env_shadows_secret`. Other jobs still start.
 
 | Label | Fly machine |
@@ -71,7 +74,8 @@ All routes are `POST` with JSON bodies of at most 16 KiB.
   `main`, compares the workflow digest, checks every pusher of the branch against every folder the
   agent can read, and moves `queued` to `running` in one statement that also tests the runner, pool,
   workspace and lease. The Git token lasts 15 minutes, works once and is tied to one commit.
-- **Ephemeral runner**: gets one job in its lifetime and is revoked when that job completes.
+- **Ephemeral runner**: gets one job in its lifetime. It is revoked when that job completes,
+  times out without a report, or is refused at claim.
 - **Isolation**: every statement is scoped by workspace and pool. Composite foreign keys make a run
   attached to another workspace's pool impossible to store.
 

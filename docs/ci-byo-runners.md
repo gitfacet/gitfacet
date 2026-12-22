@@ -7,7 +7,7 @@ A job chooses its runner with `runs_on` in `.gitfacet/ci.yaml`:
 | `managed:small` (default), `managed:medium`, `managed:large` | A new Fly machine per job with 2, 4 or 8 CPUs and 2, 8 or 16 GB of memory. If the workspace connected a GitHub organization, the job runs there instead |
 | Your own labels | An [external runner pool](#external-runner-pools) on your machines |
 
-Without a matching runner the job does not start, and reports `ci_runner_not_configured`.
+Without a matching runner the job is skipped with `ci_runner_not_configured`, and the others start.
 [ADR-030](adr/ADR-030-unified-runner-protocol.md) explains the design.
 
 ```yaml
@@ -32,7 +32,11 @@ The server needs `CI_JOB_OIDC_PRIVATE_KEY` (see [Job identity](#job-identity)).
 2. Run the displayed `gfct-runner register` command on the machine within 60 minutes, then
    `gfct-runner run`. The token works for one machine. **Add runner** gives another one.
 3. Use **Add one-job runner** for machines that are discarded after a job. GitFacet revokes such a
-   runner when its job completes.
+   runner when its job completes, times out or is refused.
+
+Removing a label from a pool also withholds the jobs already waiting for it. A runner registered with
+`--labels` only receives jobs whose labels it has all been given. Without the option, it takes every
+job of its pool.
 
 Anyone who administers a machine of the pool can read the code and secrets of its jobs.
 

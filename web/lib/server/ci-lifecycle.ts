@@ -46,15 +46,39 @@ export async function completeCiRun(tx: Queryable, run: CiRun, conclusion: CiCon
      callback_token_hash=NULL, finished_at=$3 WHERE job_id=$4 AND status='running'`,
     [conclusion, used, now, run.job_id]);
   if (result.rowCount !== 1) return false;
-  if (run.runner_provider === "pool") {
-    // An ephemeral runner lives for one job.
-    await tx.query("UPDATE ci_runners SET status='revoked', revoked_at=now() WHERE id=$1 AND ephemeral AND revoked_at IS NULL", [run.runner_id]);
-  }
+  await revokeEphemeralRunners(tx, [run.runner_id]);
   if (logs !== undefined) {
     await tx.query("INSERT INTO ci_run_logs(job_id,body) VALUES($1,$2)", [run.job_id, Buffer.from(logs)]);
   }
   await syncCiCheckRun(tx, { ...run, status: "completed", conclusion });
   return true;
+}
+
+/** An ephemeral runner lives for one job: it goes with it, however the job ended. Others stay. */
+export async function revokeEphemeralRunners(tx: Queryable, runnerIds: (string | null | undefined)[]) {
+  const ids = runnerIds.filter((id): id is string => !!id);
+  if (ids.length) await tx.query("UPDATE ci_runners SET status='revoked', revoked_at=now() WHERE id=ANY($1::uuid[]) AND ephemeral AND revoked_at IS NULL", [ids]);
+}
+
+/** Closes the runs of a repository that nobody claimed, or whose runner never reported. */
+export async function expireCiRuns(tx: Queryable, repoId: string): Promise<number> {
+  await purgeCiLogs(tx);
+  const expiredQueued = await tx.query<CiRun>(
+    `UPDATE ci_runs SET status='cancelled', conclusion='cancelled', reason='claim_expired', ci_minutes_used=0, ci_minutes_reserved=0, finished_at=now()
+     WHERE repo_id=$1 AND status='queued' AND claim_deadline < now()
+     RETURNING job_id,workspace_id,repo_id,pr_number,job_name,head_sha,workflow_dir,secrets_from,log_scope_folders,status,conclusion`,
+    [repoId],
+  );
+  const expiredRunning = await tx.query<CiRun>(
+    `UPDATE ci_runs SET status='completed', conclusion='timed_out', reason='timeout', ci_minutes_used=timeout_minutes, ci_minutes_reserved=0, callback_token_hash=NULL, finished_at=now()
+     WHERE repo_id=$1 AND status='running' AND started_at + ((timeout_minutes + 5) * interval '1 minute') < now()
+     RETURNING job_id,workspace_id,repo_id,pr_number,job_name,head_sha,workflow_dir,secrets_from,log_scope_folders,status,conclusion,runner_id`,
+    [repoId],
+  );
+  // A runner that died never calls back: this is where a one-job runner loses its credential.
+  await revokeEphemeralRunners(tx, expiredRunning.rows.map((run) => run.runner_id));
+  for (const run of [...expiredQueued.rows, ...expiredRunning.rows]) await syncCiCheckRun(tx, run);
+  return (expiredQueued.rowCount ?? 0) + (expiredRunning.rowCount ?? 0);
 }
 
 export async function purgeCiLogs(tx: Queryable) {
