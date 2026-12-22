@@ -243,6 +243,7 @@ pub struct FacetRepository {
     pub(crate) active_rules:
         std::sync::Mutex<std::collections::HashMap<(gitacl_core::Sha256, gitacl_core::Oid), usize>>,
     pub(crate) eviction_lock: Arc<std::sync::Mutex<()>>,
+    pub(crate) maintenance_lease: Arc<tokio::sync::Mutex<()>>,
 }
 impl std::fmt::Debug for FacetRepository {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -284,6 +285,7 @@ impl FacetRepository {
             active_rules: Default::default(),
             cold_walk: Default::default(),
             eviction_lock: main.eviction_lock.clone(),
+            maintenance_lease: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
     pub fn path(&self) -> &Path {

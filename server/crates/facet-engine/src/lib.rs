@@ -27,7 +27,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::Duration;
-use tokio::sync::{watch, Mutex as AsyncMutex, Notify, Semaphore};
+use tokio::sync::{watch, Mutex as AsyncMutex, Semaphore};
 
 pub use error::EngineError;
 pub use gitacl_core::{
@@ -127,7 +127,6 @@ struct MaintenanceJob {
     pending: AtomicBool,
     cancel: watch::Sender<bool>,
     cancel_rx: watch::Receiver<bool>,
-    done: Notify,
 }
 
 pub(crate) type RepositoryPair = (Arc<layout::MainRepository>, Arc<layout::FacetRepository>);
@@ -175,6 +174,15 @@ impl FacetEngine {
     }
 
     fn schedule_maintenance(&self, key: String, facets: Arc<layout::FacetRepository>) {
+        let registered = self
+            .repositories
+            .lock()
+            .expect("repository map poisoned")
+            .get(&key)
+            .is_some_and(|(_, current)| Arc::ptr_eq(current, &facets));
+        if !registered {
+            return;
+        }
         let job = {
             let mut jobs = self
                 .maintenance_jobs
@@ -191,7 +199,6 @@ impl FacetEngine {
                 pending: AtomicBool::new(false),
                 cancel,
                 cancel_rx,
-                done: Notify::new(),
             });
             jobs.insert(key.clone(), job.clone());
             job
@@ -213,7 +220,6 @@ impl FacetEngine {
                     {
                         jobs.remove(&self.key);
                     }
-                    self.job.done.notify_waiters();
                 }
             }
             let _guard = JobGuard {
@@ -263,34 +269,6 @@ impl FacetEngine {
         job
     }
 
-    async fn cancel_and_wait_maintenance(&self, key: &str) {
-        let Some(job) = self.cancel_maintenance(key) else {
-            return;
-        };
-        loop {
-            let still_present = self
-                .maintenance_jobs
-                .lock()
-                .expect("maintenance map poisoned")
-                .get(key)
-                .is_some_and(|current| Arc::ptr_eq(current, &job));
-            if !still_present {
-                return;
-            }
-            let notified = job.done.notified();
-            let still_present_after = self
-                .maintenance_jobs
-                .lock()
-                .expect("maintenance map poisoned")
-                .get(key)
-                .is_some_and(|current| Arc::ptr_eq(current, &job));
-            if !still_present_after {
-                return;
-            }
-            notified.await;
-        }
-    }
-
     async fn maintenance_sleep_or_cancel(duration: Duration, job: &Arc<MaintenanceJob>) -> bool {
         let mut cancel = job.cancel_rx.clone();
         tokio::select! {
@@ -306,6 +284,14 @@ impl FacetEngine {
         job: &Arc<MaintenanceJob>,
     ) -> Result<(), EngineError> {
         use std::time::Instant;
+        let mut cancel = job.cancel_rx.clone();
+        let _maintenance_lease = tokio::select! {
+            lease = facets.maintenance_lease.clone().lock_owned() => lease,
+            changed = cancel.changed() => {
+                if changed.is_ok() && *cancel.borrow() { return Ok(()); }
+                return Ok(());
+            }
+        };
         if Self::maintenance_sleep_or_cancel(self.config.maintenance_debounce, job).await {
             return Ok(());
         }
@@ -812,16 +798,6 @@ impl FacetEngine {
         let Some((main, facets)) = pair else {
             return Ok(false);
         };
-        if self
-            .maintenance_jobs
-            .lock()
-            .expect("maintenance map poisoned")
-            .contains_key(&key)
-        {
-            // Opportunistic eviction cannot await a running writer safely. Leave the tree in
-            // place and let the async drain retry after cancellation has completed.
-            return Err(EngineError::Busy);
-        }
         {
             let Ok(_fetch) = main.fetch_lock.try_lock() else {
                 return Err(EngineError::Busy);
@@ -830,6 +806,9 @@ impl FacetEngine {
                 return Err(EngineError::Busy);
             };
             let Ok(_writer) = facets.writer_lock.try_write() else {
+                return Err(EngineError::Busy);
+            };
+            let Ok(_maintenance) = facets.maintenance_lease.try_lock() else {
                 return Err(EngineError::Busy);
             };
             let _eviction = main.eviction_lock.lock().expect("eviction lock poisoned");
@@ -887,7 +866,7 @@ impl FacetEngine {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
             let mut delay = Duration::from_millis(20);
             loop {
-                engine.cancel_and_wait_maintenance(&key).await;
+                engine.cancel_maintenance(&key);
                 let outcome = {
                     let tenant_gate = engine.tenant_gate(&tenant_id);
                     let _tenant_gate = tenant_gate.lock().await;
@@ -961,9 +940,10 @@ impl FacetEngine {
         repository: &str,
     ) -> Result<(), EngineError> {
         let key = format!("{tenant_id}\0{repository}");
-        // An explicit purge owns the repository lifecycle, so wait for maintenance to kill and
-        // reap any Git command before removing its directory.
-        self.cancel_and_wait_maintenance(&key).await;
+        // Stop the current job before taking ownership of the repository. The registry entry is
+        // removed under the repository gate below, so a finishing projection cannot schedule a
+        // replacement against the tree being purged.
+        self.cancel_maintenance(&key);
         let gate = self.repository_gate(&key);
         let _gate = gate.lock().await;
         let pair = self
@@ -978,7 +958,11 @@ impl FacetEngine {
                     .remove(&key)
             });
         let (disk_result, busy) = if let Some((main, facets)) = pair {
+            // Remove the registry entry before waiting on the lease. This makes any late
+            // projection completion fail the schedule_maintenance registration check.
+            self.cancel_maintenance(&key);
             let outcome = {
+                let _maintenance = facets.maintenance_lease.lock().await;
                 let fetch = main.fetch_lock.try_lock();
                 let push = main.push_lock.try_lock();
                 let writer = facets.writer_lock.try_write();
