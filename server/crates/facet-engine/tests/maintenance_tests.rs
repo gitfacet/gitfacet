@@ -237,3 +237,28 @@ async fn sustained_writer_is_counted_and_retried() {
     wait_for(|| fixture.engine.maintenance_stats().runs_total > 0).await;
     assert!(fixture.engine.maintenance_stats().deferred_writer_total > 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn job_scheduled_during_purge_cannot_touch_deleted_tree() {
+    let mut fixture = Fixture::new().await;
+    fixture.add_commit(7).await;
+    fixture
+        .engine
+        .purge_repo("tenant", "org/repo")
+        .await
+        .unwrap();
+    assert!(!fixture.facet.exists());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!fixture.facet.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_job_and_replacement_never_overlap() {
+    let mut fixture = Fixture::new().await;
+    fixture.add_commit(8).await;
+    fixture.add_commit(9).await;
+    wait_for(|| fixture.engine.maintenance_stats().runs_total > 0).await;
+    fixture.add_commit(10).await;
+    wait_for(|| fixture.engine.maintenance_stats().runs_total > 1).await;
+    fsck(&fixture.facet);
+}
