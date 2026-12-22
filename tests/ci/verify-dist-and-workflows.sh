@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
-# CI/CD & dist/ packaging regression checks:
-# 1. Shell syntax + shellcheck on dist/entrypoint.sh and dist/assemble.sh; every pin of
+# CI/CD and distribution packaging regression checks:
+# 1. Shell syntax and shellcheck on dist/entrypoint.sh and dist/assemble.sh; every pin of
 #    dist/versions.env is the default ARG of dist/Dockerfile and dist/Dockerfile.saas.
 # 2. GitHub Actions workflow YAML invariants (docs/security/remediation-plan.md, A4 and § 9):
 #    - every `uses:` is pinned to a 40-character commit SHA
 #    - no `npm install -g` without an exact version
 #    - every download-artifact with run-id requires permissions.actions == read
-#    - cd-dist: read-only workflow, read-only package job (persist-credentials: false), publish job
-#      alone has write permission and executes no repo script, include-hidden-files: true
-#    - cd-dist and cd-demo: triggered via workflow_run only after a push to main on this repo;
-#      cd-demo build job in production environment, checksums verified (sha256sum -c)
+#    - workflow_run workflows are read-only, jobs are fully guarded, and cache chains stay read-only
+#    - cd-e2e-live builds one tagged linux/amd64 image, runs endurance before live E2E, and records a marker
 #    - no Docker build pushes to a public registry (push: true forbidden)
 #    - ci.yml: plan, conditional shards, isolated ai-review, and final `ci` job on runners from the GITFACET_CI_RUNNER variable with
 #      rust-toolchain, running every task of tests/ci/tasks.sh through Turborepo; the tasks hold the
@@ -18,12 +16,9 @@
 #    - AI reviewer is isolated in its own job, stages trusted snapshots, and publishes in that job; the
 #      OpenRouter key appears in the start step only, never at job or workflow level
 #    - endurance suite in cd-e2e-live on the release image, before the live suite (gates deploys)
-#    - deploy chain skipped only through an explicit `scope` decision: cd-dist publishes only a
-#      new release, cd-e2e-live/cd-demo/cd-public-pr run their work only when one exists
-#    - cd-public-pr and cd-public-verify: manual workflow_dispatch only (publication suspended)
-#    - behaviour of the cd-dist release scope, on a scratch repository with a stubbed gh: an
-#      undeployed release is rebuilt, and a commit older than the release is refused (which ci.yml
-#      tasks a change re-runs is checked by tests/ci/verify-task-graph.sh)
+#    - live and SaaS delivery scope decisions fail closed on missing markers or uncertain comparisons
+#    - cd-public-pr and cd-public-verify are manual workflow_dispatch only (publication suspended)
+#    - the live scope is extracted from cd-e2e-live and exercised with a stubbed gh API
 #    - AI reviewer unit tests (scripts/ai-review/tests, standard library only)
 # 3. If VERIFY_DOCKER_IMAGE is set: container smoke tests (without GITACL_REPO, GITHUB_REPO URL
 #    without .git, and hosted OIDC profile with OIDC_ORG_ID without ORG_DOMAIN or OIDC_AUDIENCES).
@@ -68,19 +63,27 @@ python3 - <<'PY'
 import base64, fnmatch, glob, gzip, json, os, pathlib, subprocess, zlib
 
 def parse_yaml(path: str):
+    def normalize_on(workflow):
+        for alias in (True, "true"):
+            if alias in workflow:
+                workflow["on"] = workflow.pop(alias)
+        return workflow
+
     try:
         import yaml  # type: ignore
         with open(path, encoding="utf-8") as f:
-            return yaml.safe_load(f)
+            return normalize_on(yaml.safe_load(f))
     except ImportError:
         out = subprocess.check_output(
             ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))", path],
             text=True,
         )
-        return json.loads(out)
+        return normalize_on(json.loads(out))
 
 workflows = {pathlib.Path(p).name: parse_yaml(p) for p in sorted(glob.glob(".github/workflows/*.yml"))}
-assert {"ci.yml", "cd-dist.yml", "cd-demo.yml"}.issubset(workflows.keys()), workflows.keys()
+assert {"ci.yml", "cd-e2e-live.yml", "cd-saas.yml", "cd-public-pr.yml", "cd-public-verify.yml"}.issubset(workflows.keys()), workflows.keys()
+assert not pathlib.Path(".github/workflows/cd-dist.yml").exists() and not pathlib.Path(".github/workflows/cd-demo.yml").exists()
+assert not subprocess.check_output(["git", "ls-files", "dist/release"], text=True).strip()
 
 # Legacy hosted-identity secrets must never return to any workflow.
 for workflow_path in glob.glob(".github/workflows/*.yml"):
@@ -90,9 +93,20 @@ for workflow_path in glob.glob(".github/workflows/*.yml"):
 
 import re
 
-# A workflow started by workflow_run after another workflow_run-started one (cd-e2e-live, cd-demo,
-# cd-public-pr) only gets read access to the Actions cache: `cache-to` fails its build.
-wr = {wf.get("name"): ((wf.get("on", wf.get(True)) or {}).get("workflow_run") or {}).get("workflows") or [] for wf in workflows.values()}
+# A workflow_run trigger is privileged. It must remain read-only at both workflow and job scope,
+# including the broad write-all shorthand.
+def write_permissions(perms):
+    return perms == "write-all" or isinstance(perms, dict) and perms.get("contents") == "write"
+for name, wf in workflows.items():
+    trigger = wf.get("on") or {}
+    if "workflow_run" not in trigger:
+        continue
+    assert not write_permissions(wf.get("permissions")), f"{name}: workflow_run workflow grants contents: write"
+    for job_id, job in (wf.get("jobs") or {}).items():
+        assert not write_permissions(job.get("permissions")), f"{name}:{job_id}: workflow_run job grants contents: write"
+
+# A workflow started by workflow_run after another workflow_run-started one only gets read access to the Actions cache: `cache-to` fails its build.
+wr = {wf.get("name"): ((wf.get("on") or {}).get("workflow_run") or {}).get("workflows") or [] for wf in workflows.values()}
 for name, wf in workflows.items():
     if any(wr.get(up) for up in wr.get(wf.get("name"), [])):
         assert "cache-to:" not in pathlib.Path(".github/workflows", name).read_text(encoding="utf-8"), f"{name}: chained workflow_run cannot write the Actions cache"
@@ -131,73 +145,59 @@ def guarded(wf_name, job_id, job):
     for g in GUARDS:
         assert g in cond, f"{wf_name}:{job_id}: missing guard '{g}'"
 
-# cd-dist: read-only by default, write permission reserved for publish job which executes no script.
-cd_dist = workflows["cd-dist.yml"]
-assert (cd_dist.get("permissions") or {}).get("contents") == "read", "cd-dist: read-only workflow"
-package, publish = cd_dist["jobs"]["package"], cd_dist["jobs"]["publish"]
-assert (package.get("permissions") or {}).get("contents") == "read", "cd-dist:package read-only"
-assert (publish.get("permissions") or {}).get("contents") == "write", "cd-dist:publish write"
-assert publish.get("needs") in ("package", ["package"]), "cd-dist:publish depends on package"
-for job_id, job in (("package", package), ("publish", publish)):
-    guarded("cd-dist.yml", job_id, job)
-for step in package["steps"]:
-    if str(step.get("uses") or "").startswith("actions/checkout"):
-        assert (step.get("with") or {}).get("persist-credentials") is False, "cd-dist:package persist-credentials"
-for step in publish["steps"]:
-    run = str(step.get("run") or "")
-    assert not re.search(r"(^|[\s;&|(])(\./|bash\s|sh\s|source\s|\.\s)", run), (
-        f"cd-dist:publish executes a script: {run[:80]}"
-    )
-    assert not str(step.get("uses") or "").startswith("./"), "cd-dist:publish: local action"
-assert any("sha256sum" in str(s.get("run") or "") and "-c" in str(s.get("run") or "") for s in publish["steps"])
-pkg_text = " ".join(str(s.get("run") or "") for s in package["steps"])
-assert "DIST_SHA256SUMS" in pkg_text, "cd-dist:package must produce DIST_SHA256SUMS"
-up_steps = [s for s in package["steps"] if str(s.get("uses") or "").startswith("actions/upload-artifact")]
-assert up_steps and (up_steps[0].get("with") or {}).get("include-hidden-files") is True
-assert any((s.get("with") or {}).get("name") == "release-image" for s in up_steps), "cd-dist: verified release image artifact"
-assert "git-acl-release.tar.gz.sha256" in pkg_text and "sha256sum git-acl-release.tar.gz" in pkg_text, "cd-dist: release image checksum"
-assert "IMAGE_SHA256" not in pkg_text, "cd-dist: no redundant image checksum sidecar"
-cd_dist_build = [s for s in package["steps"] if str(s.get("uses") or "").startswith("docker/build-push-action")]
-assert cd_dist_build and "org.opencontainers.image.source=https://github.com/${{ github.repository }}" in str(cd_dist_build[0].get("with") or {}), "cd-dist: OCI source label"
+# Direct CI -> live workflow invariants. The workflow_run jobs must be fully guarded and read-only.
 heavy_runner = "${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}"
 cd_amd64_runner = "${{ vars.GITFACET_CD_AMD64_RUNNER || vars.GITFACET_CD_RUNNER || 'ubuntu-latest' }}"
 cd_runner = "${{ vars.GITFACET_CD_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}"
-assert package.get("runs-on") == cd_amd64_runner, "cd-dist:package amd64 release runner"
-assert int(package.get("timeout-minutes") or 0) >= 35, "cd-dist:package cold amd64 timeout headroom"
+live_wf = workflows["cd-e2e-live.yml"]
+live_on = live_wf.get("on") or {}
+assert live_on.get("workflow_run", {}).get("workflows") == ["ci"]
+assert live_on.get("workflow_run", {}).get("types") == ["completed"]
+assert live_on.get("workflow_run", {}).get("branches") == ["main"]
+assert live_wf.get("permissions") == {"actions": "read", "contents": "read"}
+assert set(live_wf["jobs"]) == {"scope", "live"}
+full_guards = GUARDS + ("github.event.workflow_run.conclusion == 'success'",)
+def guarded_full(job_id, job):
+    cond = " ".join(str(job.get("if") or "").split())
+    for g in full_guards:
+        assert g in cond, f"cd-e2e-live.yml:{job_id}: missing guard '{g}'"
+for job_id, job in live_wf["jobs"].items():
+    guarded_full(job_id, job)
+    assert "contents: write" not in json.dumps(job)
+assert "contents: write" not in json.dumps(live_wf)
+live_scope = live_wf["jobs"]["scope"]
+live = live_wf["jobs"]["live"]
+cd_e2e_live = live_wf
+assert live.get("runs-on") == cd_amd64_runner and int(live.get("timeout-minutes") or 0) >= 65
+assert live.get("needs") in ("scope", ["scope"])
+assert "needs.scope.outputs.ship == 'true'" in " ".join(str(live.get("if") or "").split())
+live_steps = live.get("steps") or []
+assert any(str(s.get("uses") or "").startswith("actions/checkout") and (s.get("with") or {}).get("persist-credentials") is False for s in live_steps)
+builds = [s for s in live_steps if str(s.get("uses") or "").startswith("docker/build-push-action")]
+assert len(builds) == 1 and (builds[0].get("with") or {}).get("push") is False
+assert (builds[0].get("with") or {}).get("tags") == "git-acl-release:live"
+assert "org.opencontainers.image.source=https://github.com/${{ github.repository }}" in json.dumps(builds[0])
+assert "linux/amd64" in json.dumps(builds[0]) and "scope=git-acl-dist" in json.dumps(builds[0]), json.dumps(builds[0])
+runs = "\n".join(str(s.get("run") or "") for s in live_steps)
+assert runs.index("run-endurance.sh") < runs.index("run-cd-live-github.sh")
+assert any(s.get("if") == "always()" for s in live_steps if "Reset test repository" in str(s.get("name")))
+marker_steps = [s for s in live_steps if "marker" in str(s.get("name", "")).lower()]
+assert len(marker_steps) == 2 and all(s.get("if") == "success()" for s in marker_steps)
+assert max(live_steps.index(s) for s in marker_steps) > next(i for i,s in enumerate(live_steps) if "Reset test repository" in str(s.get("name")))
+assert (live_wf.get("permissions") or {}).get("contents") != "write"
+rust_cache = next(s for s in live_steps if str(s.get("uses") or "").startswith("Swatinem/rust-cache"))
+assert (rust_cache.get("with") or {}).get("save-if") in (False, "false"), "cd-e2e-live: Rust cache read-only"
 
-# cd-demo: chained after cd-e2e-live, same branch/repo guards; build (production environment)
-# verifies checksums without re-assembly and builds the image, deploy applies it with OpenTofu.
-cd_demo_wf = workflows["cd-demo.yml"]
-wr_on = cd_demo_wf.get("on", cd_demo_wf.get(True, {})).get("workflow_run") or {}
-assert wr_on.get("workflows") == ["cd-e2e-live"], f"cd-demo must follow cd-e2e-live: {wr_on}"
-build = cd_demo_wf["jobs"]["build"]
-deploy = cd_demo_wf["jobs"]["deploy"]
-guarded("cd-demo.yml", "build", build)
-guarded("cd-demo.yml", "deploy", deploy)
-guarded("cd-e2e-live.yml", "live", workflows["cd-e2e-live.yml"]["jobs"]["live"])
-guarded("cd-saas.yml", "gate", workflows["cd-saas.yml"]["jobs"]["gate"])
-assert build.get("environment") == "production", "cd-demo:build production environment"
-assert build.get("runs-on") == cd_runner, "cd-demo:build M1 runner"
-build_runs = " ".join(str(s.get("run") or "") for s in build["steps"])
-assert "sha256sum" in build_runs and "-c DIST_SHA256SUMS" in build_runs, "cd-demo: sha256sum -c"
-assert "assemble.sh" not in build_runs, "cd-demo: no re-assembly"
-assert any(str(s.get("name") or "") == "Download verified release image from cd-e2e-live" for s in build["steps"]), "cd-demo: image promotion download"
-load_image = [s for s in build["steps"] if str(s.get("name") or "").startswith("Verify and load release image")]
-assert load_image and all(token in str(load_image[0].get("run") or "") for token in (
-    "grep -Eq '^[0-9a-f]{64}  git-acl-release\\.tar\\.gz$'",
-    "[ \"$(wc -l <\"$IMAGE_DIR/git-acl-release.tar.gz.sha256\")\" -eq 1 ]",
-    "sha256sum --strict --quiet -c git-acl-release.tar.gz.sha256",
-)), "cd-demo: strict image checksum verification"
-assert "IMAGE_SHA256" not in build_runs, "cd-demo: no redundant image checksum sidecar"
-build_action = [s for s in build["steps"] if str(s.get("uses") or "").startswith("docker/build-push-action")]
-assert build_action and "workflow_dispatch" in str(build_action[0].get("if") or ""), "cd-demo: chained path must not rebuild"
-railway_buildx = [s for s in build["steps"] if str(s.get("uses") or "").startswith("docker/setup-buildx-action")]
-assert railway_buildx and "github.event_name == 'workflow_dispatch'" in str(railway_buildx[0].get("if") or ""), "cd-demo: chained path skips buildx setup"
-assert "needs.scope.outputs.ship == 'true'" in " ".join(str(deploy.get("if") or "").split()), (
-    "cd-demo:deploy must run only for a new release"
-)
-deploy_runs = " ".join(str(s.get("run") or "") for s in deploy["steps"])
-
+# SaaS and publication routing remain protected.
+cd_saas = workflows["cd-saas.yml"]
+guarded("cd-saas.yml", "gate", cd_saas["jobs"]["gate"])
+assert cd_saas["jobs"]["build"].get("runs-on") == cd_runner
+assert cd_saas["jobs"]["deploy-production"].get("runs-on") == cd_runner
+cd_public_pr = workflows["cd-public-pr.yml"]
+for wf_name in ("cd-public-pr.yml", "cd-public-verify.yml"):
+    trig = workflows[wf_name].get("on") or {}
+    assert set(trig) == {"workflow_dispatch"}, f"{wf_name}: publication suspended, workflow_dispatch only"
+assert cd_public_pr["jobs"]["prepare"].get("runs-on") == heavy_runner
 # CD routing keeps CPU-heavy build/test jobs configurable while deployment environments and
 # package pushes remain on GitHub-hosted runners.
 cd_e2e_live = workflows["cd-e2e-live.yml"]
@@ -209,7 +209,7 @@ cd_public_pr = workflows["cd-public-pr.yml"]
 # Publication to the public repository is suspended (owner decision, 2026-12-16): cd-public-pr and
 # cd-public-verify start only by hand. Resuming means restoring their triggers and this check.
 for wf_name in ("cd-public-pr.yml", "cd-public-verify.yml"):
-    trig = workflows[wf_name].get("on", workflows[wf_name].get(True)) or {}
+    trig = workflows[wf_name].get("on") or {}
     assert set(trig) == {"workflow_dispatch"}, f"{wf_name}: publication suspended, workflow_dispatch only, found {sorted(trig)}"
 assert cd_public_pr["jobs"]["prepare"].get("runs-on") == heavy_runner, "cd-public-pr:prepare heavy runner"
 
@@ -245,11 +245,6 @@ public_cache_from = str((public_build.get("with") or {}).get("cache-from") or ""
 assert "type=gha,scope=gitfacet-server-public${{ runner.arch == 'ARM64' && '-arm64' || '' }}" in public_cache_from, "cd-public-pr:prepare arch-scoped public cache"
 assert "type=gha,scope=git-acl-dist${{ runner.arch == 'ARM64' && '-arm64' || '' }}" in public_cache_from, "cd-public-pr:prepare arch-scoped dist cache"
 
-live_runs = " ".join(str(s.get("run") or "") for s in cd_e2e_live["jobs"]["live"].get("steps") or [])
-assert "grep -Eq '^[0-9a-f]{64}  git-acl-release\\.tar\\.gz$'" in live_runs
-assert "[ \"$(wc -l <\"$IMAGE_DIR/git-acl-release.tar.gz.sha256\")\" -eq 1 ]" in live_runs
-assert "sha256sum --strict --quiet -c git-acl-release.tar.gz.sha256" in live_runs
-assert "IMAGE_SHA256" not in live_runs, "cd-e2e-live: no redundant image checksum sidecar"
 
 # ci.yml: one blocking Turborepo job and an isolated reviewer.
 ci_wf = workflows["ci.yml"]
@@ -285,7 +280,7 @@ for needle in (
     "./node_modules/.bin/turbo run --help", "--cache-dir", "GITFACET_TURBO_CACHE_DIR", "TURBO_CACHE_DIR",
     "turbo run", "--concurrency=20", "--log-order=grouped", "--output-logs=new-only", "--summarize", "--continue",
     "--cache=local:r", "--cache=local:rw", "-mtime +14 -delete",
-    "GITFACET_DIST_RELEASE_EDIT", "actions/cache/restore", "actions/cache/save", "runner.os", "runner.arch",
+    "actions/cache/restore", "actions/cache/save", "runner.os", "runner.arch",
     "/ci-cache/turbo", "docker buildx create", "--driver remote", "docker buildx rm", "docker/setup-buildx-action",
     "CI_BUILDKIT_CACHE_WRITE", "GITHUB_STEP_SUMMARY", "Task | Status | Cache | Duration", "actions/upload-artifact",
     '"name": "sbom"', '"retention-days": 90',
@@ -338,65 +333,6 @@ public_rust = [s for s in public_prepare.get("steps") or [] if str(s.get("uses")
 assert len(public_rust) == 1 and (public_rust[0].get("with") or {}).get("shared-key") == "rust-server-cli"
 assert (public_rust[0].get("with") or {}).get("save-if") in (False, "false")
 
-# Endurance suite remains in the release deployment chain.
-# Endurance suite (native Git pack maintenance): runs in cd-e2e-live on the release image, before the
-# live suite, so it gates every deployment.
-e2e_live = workflows["cd-e2e-live.yml"]["jobs"]
-live_runs = [str(s.get("run") or "") for s in e2e_live["live"]["steps"]]
-assert any(str(s.get("name") or "") == "Download verified release image from cd-dist" for s in e2e_live["live"]["steps"]), "cd-e2e-live: image promotion download"
-assert all(token in " ".join(live_runs) for token in (
-    "grep -Eq '^[0-9a-f]{64}  git-acl-release\\.tar\\.gz$'",
-    "[ \"$(wc -l <\"$IMAGE_DIR/git-acl-release.tar.gz.sha256\")\" -eq 1 ]",
-    "sha256sum --strict --quiet -c git-acl-release.tar.gz.sha256",
-)), "cd-e2e-live: strict image checksum verification"
-assert "IMAGE_SHA256" not in " ".join(live_runs), "cd-e2e-live: no redundant image checksum sidecar"
-live_build = [s for s in e2e_live["live"]["steps"] if str(s.get("uses") or "").startswith("docker/build-push-action")]
-assert live_build and "workflow_dispatch" in str(live_build[0].get("if") or ""), "cd-e2e-live: chained path must not rebuild"
-live_buildx = [s for s in e2e_live["live"]["steps"] if str(s.get("uses") or "").startswith("docker/setup-buildx-action")]
-assert live_buildx and "github.event_name == 'workflow_dispatch'" in str(live_buildx[0].get("if") or ""), "cd-e2e-live: chained path skips buildx setup"
-live_cache = next(s for s in e2e_live["live"]["steps"] if str(s.get("uses") or "").startswith("Swatinem/rust-cache"))
-assert (live_cache.get("with") or {}).get("save-if") in (False, "false"), "cd-e2e-live: Rust cache read-only"
-endurance = [i for i, r in enumerate(live_runs) if "ENDURANCE_IMAGE=git-acl-release:live" in r and "run-endurance.sh" in r]
-live_suite = [i for i, r in enumerate(live_runs) if "run-cd-live-github.sh" in r and "--reset-only" not in r]
-assert endurance and live_suite and endurance[0] < live_suite[0], "cd-e2e-live:live: endurance suite before live suite"
-
-# Deploy chain: skipping is an explicit decision of a `scope` step/job, never a silent default.
-assert package.get("outputs", {}).get("changed"), "cd-dist:package must output changed"
-assert "needs.package.outputs.changed == 'true'" in " ".join(str(publish.get("if") or "").split()), (
-    "cd-dist:publish only for a new release"
-)
-for wf_name, job_id in (("cd-e2e-live.yml", "live"), ("cd-demo.yml", "build"), ("cd-public-pr.yml", "prepare")):
-    job = workflows[wf_name]["jobs"][job_id]
-    assert job.get("needs") in ("scope", ["scope"]), f"{wf_name}:{job_id} needs scope"
-    assert "needs.scope.outputs.ship == 'true'" in " ".join(str(job.get("if") or "").split()), (
-        f"{wf_name}:{job_id} must run only for a new release"
-    )
-    scope_runs = " ".join(str(s.get("run") or "") for s in workflows[wf_name]["jobs"]["scope"]["steps"])
-    assert '"dist-release"' in scope_runs, f"{wf_name}:scope must look for the dist-release artifact"
-
-# cd-dist skips only a release that cd-demo recorded as deployed, and needs full history for
-# the ancestry check against the released commit.
-pkg_checkout = [s for s in package["steps"] if str(s.get("uses") or "").startswith("actions/checkout")]
-assert pkg_checkout and (pkg_checkout[0].get("with") or {}).get("fetch-depth") == 0, "cd-dist:package fetch-depth 0"
-assert (package.get("permissions") or {}).get("actions") == "read", "cd-dist:package reads cd-demo runs"
-marker = [s for s in deploy["steps"] if str(s.get("uses") or "").startswith("actions/upload-artifact")]
-assert marker and "deployed-release" in str(marker[0].get("if") or "") + str(marker[0].get("with") or {}) + deploy_runs, (
-    "cd-demo:deploy must record the deployed release"
-)
-# The marker vouches for a release that passed cd-e2e-live: never from a manual run (it deploys the
-# dist/release on main, published before cd-e2e-live), and only once the apply succeeded (OpenTofu
-# waits for the Railway deployment to be healthy).
-record = [s for s in deploy["steps"] if s.get("id") == "marker"]
-assert record and "github.event_name == 'workflow_run'" in str(record[0].get("if") or ""), (
-    "cd-demo: deployed-release marker only for chained (workflow_run) deployments"
-)
-deploy_step = [s for s in deploy["steps"] if s.get("id") == "deploy"]
-assert deploy_step and "tofu -chdir=infra/envs/oss-demo apply" in str(deploy_step[0].get("run") or ""), (
-    "cd-demo:deploy must apply infra/envs/oss-demo"
-)
-assert "steps.deploy.outcome == 'success'" in str(record[0].get("if") or ""), (
-    "cd-demo: marker only after a successful apply"
-)
 # AI reviewer: isolated job, immutable base-commit snapshots, and fail-open start.
 review = ci_jobs["ai-review"]
 assert review.get("permissions") == {"contents": "read", "pull-requests": "write"}
@@ -531,9 +467,9 @@ assert published_prompt == "trusted review prompt\n", published_prompt
 
 # Behaviour of the detection scripts is checked below on a scratch repository.
 out = pathlib.Path(os.environ["WF_SCRIPTS"])
-scope_step = [s for s in package["steps"] if s.get("id") == "scope"]
-assert scope_step, "cd-dist:package scope step"
-(out / "cd-dist-scope.sh").write_text(str(scope_step[0]["run"]), encoding="utf-8")
+scope_step = [s for s in live_scope["steps"] if s.get("id") == "scope"]
+assert scope_step, "cd-e2e-live:scope step"
+(out / "cd-e2e-live-scope.sh").write_text(str(scope_step[0]["run"]), encoding="utf-8")
 
 cd_saas_jobs = workflows["cd-saas.yml"]["jobs"]
 assert "gate" in cd_saas_jobs, "cd-saas.yml: missing gate job"
@@ -578,67 +514,118 @@ assert "needs.smoke-staging.result == 'success'" in " ".join(str(cd_saas_jobs["d
 print("Workflow invariants OK:", sorted(workflows.keys()))
 PY
 
-echo "=== 2b. Release scope (scratch repository, stubbed gh) ==="
-# Runs the `scope` step of cd-dist.yml as written in the workflow. gh is replaced by a stub
-# answering from STUB_* variables (already filtered, as --jq would); STUB_FAIL=1 makes every API
-# call fail.
-scratch="$WF_SCRIPTS/repo"
-mkdir -p "$WF_SCRIPTS/bin" "$scratch"
+echo "=== 2b. Live scope (extracted script, stubbed gh) ==="
+mkdir -p "$WF_SCRIPTS/bin" "$WF_SCRIPTS/scope-zips"
 cat >"$WF_SCRIPTS/bin/gh" <<'STUB'
 #!/usr/bin/env bash
+set -euo pipefail
+url="${2:-$1}"
 [ "${STUB_FAIL:-0}" = 1 ] && { echo "stub gh: API error" >&2; exit 1; }
-url="$2"
+default_runs='{"workflow_runs":[]}'
+default_artifacts='{"artifacts":[]}'
+default_run='{"path":".github/workflows/cd-e2e-live.yml","event":"workflow_run","head_branch":"main","conclusion":"success","repository":{"full_name":"o/r"},"head_repository":{"full_name":"o/r"}}'
+default_compare='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[{"filename":"docs/readme.md"}]}'
 case "$url" in
-  *actions/workflows/cd-demo.yml/runs*) printf '%b' "${STUB_DEMO_RUNS:-}" ;;
-  */actions/runs/*/artifacts) printf '%s\n' "${STUB_ARTIFACT:-}" ;;
-  *) echo "stub gh: unexpected call $*" >&2; exit 1 ;;
+  *actions/workflows/cd-e2e-live.yml/runs*)
+    [ "${STUB_FAIL_RUNS:-0}" = 1 ] && { echo "stub gh: runs API error" >&2; exit 1; }
+    printf '%s' "${STUB_RUNS:-$default_runs}" ;;
+  *actions/artifacts?name*)
+    [ "${STUB_FAIL_ARTIFACTS:-0}" = 1 ] && { echo "stub gh: artifacts API error" >&2; exit 1; }
+    printf '%s' "${STUB_ARTIFACTS:-$default_artifacts}" ;;
+  *actions/artifacts/*/zip)
+    [ "${STUB_FAIL_ARTIFACT_ZIP:-0}" = 1 ] && { echo "stub gh: artifact API error" >&2; exit 1; }
+    artifact_id=${url#*actions/artifacts/}; artifact_id=${artifact_id%/zip}; var=STUB_ZIP_$artifact_id
+    cat "${!var:-${STUB_ZIP:?}}" ;;
+  *actions/runs/*/artifacts)
+    [ "${STUB_FAIL_ARTIFACTS:-0}" = 1 ] && { echo "stub gh: artifacts API error" >&2; exit 1; }
+    printf '%s' "${STUB_ARTIFACTS:-$default_artifacts}" ;;
+  *actions/runs/*)
+    [ "${STUB_FAIL_RUN:-0}" = 1 ] && { echo "stub gh: run API error" >&2; exit 1; }
+    run_id=${url##*/}; var=STUB_RUN_$run_id
+    printf '%s' "${!var:-${STUB_RUN_JSON:-$default_run}}" ;;
+  *compare/*)
+    [ "${STUB_FAIL_COMPARE:-0}" = 1 ] && { echo "stub gh: compare API error" >&2; exit 1; }
+    printf '%s' "${STUB_COMPARE:-$default_compare}" ;;
+  *) echo "stub gh: unexpected call $url" >&2; exit 1 ;;
 esac
 STUB
 chmod +x "$WF_SCRIPTS/bin/gh"
+make_zip_archive() {
+  local source=$1 archive=$2 member=${3:-$(basename "$1")}
+  python3 - "$source" "$archive" "$member" <<'PY'
+import sys
+import zipfile
 
-g() { git -C "$scratch" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false "$@"; }
-commit_file() { # commit_file PATH CONTENT -> prints new commit
-  mkdir -p "$scratch/$(dirname "$1")"
-  printf '%s\n' "$2" >"$scratch/$1"
-  g add -- "$1" && g commit -q -m "edit $1" && g rev-parse HEAD
+source, archive, member = sys.argv[1:]
+with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as output:
+    output.write(source, arcname=member)
+PY
 }
-g init -q -b main
-c0=$(commit_file server/src.rs base)
-commit_file web/page.ts base >/dev/null
-commit_file tests/phase0/versions.env ALPINE_DIGEST=sha256:test-a >/dev/null
-c0=$(commit_file tests/phase0/upstream/Dockerfile base)
-s=$(commit_file server/src.rs release)                    # released commit S
-rel=$(commit_file dist/release/DIST_MANIFEST.txt "source_commit=$s")
-web=$(commit_file web/page.ts after-release)              # unrelated merge after S
-g update-ref refs/remotes/origin/main "$web"
-
-expect() { # expect LABEL OUTPUT WORD...
-  local label=$1 o=$2 w
-  shift 2
-  for w in "$@"; do
-    case " $o " in *" $w "*) ;; *) echo "FAIL $label: expected $w in: $o" >&2; exit 1 ;; esac
-  done
-  echo "ok  $label: $o"
+zip_marker() {
+  printf 'source_commit=%s\n' "$1" >"$WF_SCRIPTS/source_commit.txt"
+  make_zip_archive "$WF_SCRIPTS/source_commit.txt" "$WF_SCRIPTS/$2.zip" source_commit.txt
 }
-dist_scope() { # dist_scope HEAD -> "changed=..." or "exit=N"
-  local o rc=0
-  o=$(cd "$scratch" && env PATH="$WF_SCRIPTS/bin:$PATH" EVENT_NAME=workflow_run HEAD_SHA="$1" GH_TOKEN=x \
-    GITHUB_REPOSITORY=o/r GITHUB_OUTPUT=/dev/stdout bash "$WF_SCRIPTS/cd-dist-scope.sh" 2>&1) || rc=$?
-  if [ "$rc" -ne 0 ]; then printf 'exit=%s\n' "$rc"; else printf '%s\n' "$o" | grep -E '^changed=' | tail -n 1; fi
+zip_marker "$(printf '%040d' 1)" marker
+zip_marker "$(printf '%040d' 2)" spoof
+scope_run() {
+  local tested=$1; shift
+  local out rc=0
+  out=$(env PATH="$WF_SCRIPTS/bin:$PATH" EVENT_NAME=workflow_run REPO=o/r TESTED_SHA="$tested" GH_TOKEN=x GITHUB_OUTPUT=/dev/stdout \
+    STUB_ZIP="$WF_SCRIPTS/marker.zip" "$@" bash "$WF_SCRIPTS/cd-e2e-live-scope.sh" 2>&1) || rc=$?
+  if [ "$rc" -ne 0 ]; then printf 'exit=%s\n%s\n' "$rc" "$out"; else printf '%s\n' "$out"; fi
 }
-# Finding 2: an unrelated merge skips the rebuild only when S was deployed.
-expect "cd-dist: web only, S deployed" "$(STUB_DEMO_RUNS='9 success\n' STUB_ARTIFACT="deployed-release-$s" dist_scope "$web")" changed=false
-expect "cd-dist: web only, last deploy failed" "$(STUB_DEMO_RUNS='9 failure\n8 success\n' STUB_ARTIFACT="deployed-release-$s" dist_scope "$web")" changed=true
-expect "cd-dist: web only, deployed release is older" "$(STUB_DEMO_RUNS='9 success\n' STUB_ARTIFACT="deployed-release-$c0" dist_scope "$web")" changed=true
-expect "cd-dist: web only, API error" "$(STUB_FAIL=1 dist_scope "$web")" changed=true
-# Finding 1 (cd-dist side): an Alpine runtime pin change is shipped.
-g checkout -q main
-alpine=$(commit_file tests/phase0/versions.env ALPINE_DIGEST=sha256:test-c)
-g update-ref refs/remotes/origin/main "$alpine"
-expect "cd-dist: tests/phase0 change" "$(STUB_DEMO_RUNS='9 success\n' STUB_ARTIFACT="deployed-release-$s" dist_scope "$alpine")" changed=true
-# Finding 4: a re-run on a commit older than the release is refused.
-expect "cd-dist: re-run of an older commit" "$(STUB_DEMO_RUNS='9 success\n' STUB_ARTIFACT="deployed-release-$s" dist_scope "$c0")" exit=1
-: "$rel"
+expect() { local label=$1 o=$2 w; shift 2; o=${o//$'\n'/ }; for w in "$@"; do case " $o " in *" $w "*) ;; *) echo "FAIL $label: expected $w in: $o" >&2; exit 1 ;; esac; done; echo "ok  $label: $o"; }
+C1=$(printf '%040d' 1); C2=$(printf '%040d' 2)
+expect "live: dispatch" "$(env PATH="$WF_SCRIPTS/bin:$PATH" EVENT_NAME=workflow_dispatch REPO=o/r TESTED_SHA="$C1" GITHUB_OUTPUT=/dev/stdout bash "$WF_SCRIPTS/cd-e2e-live-scope.sh")" ship=true
+expect "live: docs/web only" "$(scope_run "$C2" env STUB_RUNS='{"workflow_runs":[{"conclusion":"success"}]}' STUB_ARTIFACTS='{"artifacts":[{"id":1,"name":"e2e-live-passed","expired":false,"size_in_bytes":100,"workflow_run":{"id":2}}]}' STUB_COMPARE='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[{"filename":"docs/readme.md"}]}' )" ship=false
+for root in server cli dist tests/e2e tests/phase0; do
+  expect "live: shipped root $root" "$(scope_run "$C2" env STUB_RUNS='{"workflow_runs":[{"conclusion":"success"}]}' STUB_ARTIFACTS='{"artifacts":[{"id":1,"name":"e2e-live-passed","expired":false,"size_in_bytes":100,"workflow_run":{"id":2}}]}' STUB_COMPARE="{\"status\":\"ahead\",\"behind_by\":0,\"ahead_by\":1,\"commits\":[{}],\"files\":[{\"filename\":\"$root/file\"}]}" )" ship=true
+done
+expect "live: workflow rename out of shipped path" "$(scope_run "$C2" env STUB_ARTIFACTS='{"artifacts":[{"id":1,"name":"e2e-live-passed","expired":false,"size_in_bytes":100,"workflow_run":{"id":2}}]}' STUB_COMPARE='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[{"filename":"docs/new","previous_filename":"server/old"}]}' )" ship=true
+expect "live: latest real run failed" "$(scope_run "$C2" env STUB_RUNS='{"workflow_runs":[{"conclusion":"cancelled"},{"conclusion":"failure"}]}' STUB_ARTIFACTS='{"artifacts":[{"id":1,"name":"e2e-live-passed","expired":false,"size_in_bytes":100,"workflow_run":{"id":2}}]}' )" ship=true "concluded failure;"
+expect "live: skipped then failure retries" "$(scope_run "$C2" env STUB_RUNS='{"workflow_runs":[{"conclusion":"skipped"},{"conclusion":"failure"}]}' STUB_ARTIFACTS='{"artifacts":[{"id":1,"name":"e2e-live-passed","expired":false,"size_in_bytes":100,"workflow_run":{"id":2}}]}' )" ship=true "concluded failure;"
+expect "live: skipped/cancelled ignored" "$(scope_run "$C2" env STUB_RUNS='{"workflow_runs":[{"conclusion":"skipped"},{"conclusion":"cancelled"}]}' STUB_ARTIFACTS='{"artifacts":[{"id":1,"name":"e2e-live-passed","expired":false,"size_in_bytes":100,"workflow_run":{"id":2}}]}' STUB_COMPARE='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[{"filename":"docs/readme.md"}]}' )" ship=false
+expect "live: same commit" "$(scope_run "$C1" env STUB_ARTIFACTS='{"artifacts":[{"id":1,"name":"e2e-live-passed","expired":false,"size_in_bytes":100,"workflow_run":{"id":2}}]}' )" ship=false
+for provenance in workflow fork failed; do
+  case $provenance in
+    workflow) run='{"path":".github/workflows/ci.yml","event":"workflow_run","head_branch":"main","conclusion":"success","repository":{"full_name":"o/r"},"head_repository":{"full_name":"o/r"}}' ;;
+    fork) run='{"path":".github/workflows/cd-e2e-live.yml","event":"workflow_run","head_branch":"main","conclusion":"success","repository":{"full_name":"o/r"},"head_repository":{"full_name":"evil/fork"}}' ;;
+    failed) run='{"path":".github/workflows/cd-e2e-live.yml","event":"workflow_run","head_branch":"main","conclusion":"failure","repository":{"full_name":"o/r"},"head_repository":{"full_name":"o/r"}}' ;;
+  esac
+  expect "live: $provenance marker provenance rejected" "$(scope_run "$C2" env STUB_ARTIFACTS='{"artifacts":[{"id":1,"name":"e2e-live-passed","expired":false,"size_in_bytes":100,"workflow_run":{"id":2}}]}' STUB_RUN_2="$run" )" ship=true "verified e2e-live-passed"
+done
+for api_case in runs artifacts compare; do
+  case $api_case in
+    runs) extra='STUB_FAIL_RUNS=1' ;;
+    artifacts) extra='STUB_FAIL_ARTIFACTS=1' ;;
+    compare) extra='STUB_FAIL_COMPARE=1' ;;
+  esac
+  if [ "$api_case" = compare ]; then
+    expect "live: $api_case API error fails closed" "$(scope_run "$C2" env STUB_ARTIFACTS='{"artifacts":[{"id":1,"name":"e2e-live-passed","expired":false,"size_in_bytes":100,"workflow_run":{"id":2}}]}' "$extra")" ship=true "compare"
+  else
+    expect "live: $api_case API error fails closed" "$(scope_run "$C2" env "$extra")" ship=true "list"
+  fi
+done
+# An untrusted newest marker is skipped and the older valid marker is used.
+expect "live: spoofed newest marker uses older valid marker" "$(scope_run "$C2" env STUB_ARTIFACTS='{"artifacts":[{"id":2,"name":"e2e-live-passed","expired":false,"size_in_bytes":100,"created_at":"2026-12-14","workflow_run":{"id":3}},{"id":1,"name":"e2e-live-passed","expired":false,"size_in_bytes":100,"created_at":"2026-12-13","workflow_run":{"id":2}}]}' STUB_RUN_3='{"path":".github/workflows/ci.yml","event":"workflow_run","head_branch":"main","conclusion":"success","repository":{"full_name":"o/r"},"head_repository":{"full_name":"o/r"}}' STUB_RUN_2='{"path":".github/workflows/cd-e2e-live.yml","event":"workflow_run","head_branch":"main","conclusion":"success","repository":{"full_name":"o/r"},"head_repository":{"full_name":"o/r"}}' STUB_ZIP_2="$WF_SCRIPTS/marker.zip" STUB_ZIP_3="$WF_SCRIPTS/spoof.zip" STUB_COMPARE='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[{"filename":"server/src/main.rs"}]}' )" ship=true
+for bad in no-marker expired malformed wrong-name; do
+  zip="$WF_SCRIPTS/marker.zip"
+  case $bad in
+    no-marker) arts='{"artifacts":[]}' ;;
+    expired) arts='{"artifacts":[{"id":1,"name":"e2e-live-passed","expired":true,"size_in_bytes":100,"workflow_run":{"id":2}}]}' ;;
+    malformed) zip_marker bad malformed; zip="$WF_SCRIPTS/malformed.zip"; arts='{"artifacts":[{"id":1,"name":"e2e-live-passed","expired":false,"size_in_bytes":100,"workflow_run":{"id":2}}]}' ;;
+    wrong-name) printf 'source_commit=%s\n' "$C1" >"$WF_SCRIPTS/wrong.txt"; make_zip_archive "$WF_SCRIPTS/wrong.txt" "$WF_SCRIPTS/wrong.zip" wrong.txt; zip="$WF_SCRIPTS/wrong.zip"; arts='{"artifacts":[{"id":1,"name":"e2e-live-passed","expired":false,"size_in_bytes":100,"workflow_run":{"id":2}}]}' ;;
+  esac
+  result=$(env PATH="$WF_SCRIPTS/bin:$PATH" EVENT_NAME=workflow_run REPO=o/r TESTED_SHA="$C2" GH_TOKEN=x GITHUB_OUTPUT=/dev/stdout STUB_ARTIFACTS="$arts" STUB_ZIP="$zip" bash "$WF_SCRIPTS/cd-e2e-live-scope.sh" 2>&1 || true)
+  expect "live: $bad marker fails closed" "$result" ship=true "verified e2e-live-passed"
+done
+expect "live: provenance/API error" "$(scope_run "$C2" env STUB_FAIL=1)" ship=true "list"
+expect "live: diverged/truncated comparison" "$(scope_run "$C2" env STUB_ARTIFACTS='{"artifacts":[{"id":1,"name":"e2e-live-passed","expired":false,"size_in_bytes":100,"workflow_run":{"id":2}}]}' STUB_COMPARE='{"status":"behind","behind_by":1,"ahead_by":1,"commits":[],"files":[]}' )" ship=true "non-linear or truncated"
+expect "live: empty files with ahead_by" "$(scope_run "$C2" env STUB_ARTIFACTS='{"artifacts":[{"id":1,"name":"e2e-live-passed","expired":false,"size_in_bytes":100,"workflow_run":{"id":2}}]}' STUB_COMPARE='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[]}' )" ship=true "non-linear or truncated"
+expect "live: null files fails closed" "$(scope_run "$C2" env STUB_ARTIFACTS='{"artifacts":[{"id":1,"name":"e2e-live-passed","expired":false,"size_in_bytes":100,"workflow_run":{"id":2}}]}' STUB_COMPARE='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":null}' )" ship=true "non-linear or truncated"
+expect "live: 300 files fails closed" "$(scope_run "$C2" env STUB_ARTIFACTS='{"artifacts":[{"id":1,"name":"e2e-live-passed","expired":false,"size_in_bytes":100,"workflow_run":{"id":2}}]}' STUB_COMPARE="$(python3 -c 'import json; print(json.dumps({"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[{"filename":"docs/a"}]*300}))')" )" ship=true "non-linear or truncated"
+expect "live: ahead_by mismatch fails closed" "$(scope_run "$C2" env STUB_ARTIFACTS='{"artifacts":[{"id":1,"name":"e2e-live-passed","expired":false,"size_in_bytes":100,"workflow_run":{"id":2}}]}' STUB_COMPARE='{"status":"ahead","behind_by":0,"ahead_by":2,"commits":[{}],"files":[{"filename":"docs/a"}]}' )" ship=true "non-linear or truncated"
+expect "live: diverged status fails closed" "$(scope_run "$C2" env STUB_ARTIFACTS='{"artifacts":[{"id":1,"name":"e2e-live-passed","expired":false,"size_in_bytes":100,"workflow_run":{"id":2}}]}' STUB_COMPARE='{"status":"diverged","behind_by":1,"ahead_by":1,"commits":[{}],"files":[{"filename":"docs/a"}]}' )" ship=true "non-linear or truncated"
 
 echo "=== 2b2. SaaS gate scope (extracted script, stubbed gh) ==="
 saas_dep="1111111111111111111111111111111111111111"
@@ -725,8 +712,8 @@ saas_gate() {
   printf '%s\n' "$o" | grep -E '^changed=' | tail -n 1
 }
 
-cmp_docs='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[{"filename":"docs/ci.md"},{"filename":"openspec/specs/x.md"},{"filename":"dist/release/DIST_MANIFEST.txt"},{"filename":".agents/skills/s/SKILL.md"}]}'
-expect "cd-saas: docs/openspec/dist-release only" \
+cmp_docs='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[{"filename":"docs/ci.md"},{"filename":"openspec/specs/x.md"},{"filename":".agents/skills/s/SKILL.md"}]}'
+expect "cd-saas: docs/openspec generated files only" \
   "$(STUB_ARTIFACTS_PROD="$saas_art_501" STUB_RUN_101="$saas_run_valid" STUB_COMPARE="$cmp_docs" saas_gate)" changed=false
 
 cmp_runtime='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[{"filename":"docs/ci.md"},{"filename":"web/app/page.tsx"}]}'

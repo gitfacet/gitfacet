@@ -303,7 +303,6 @@ task_dist-checks() {
   shellcheck -s sh dist/entrypoint.sh dist/assemble.sh
   rm -rf "$OUT/dist-standalone"
   ./dist/assemble.sh "$OUT/dist-standalone"
-  grep -qx 'landing_route=true' "$OUT/dist-standalone/DIST_MANIFEST.txt"
   docker compose -f dist/docker-compose.yml config -q
   docker compose -f dist/docker-compose.yml --profile compose config -q
   docker compose -f "$OUT/dist-standalone/docker-compose.yml" config -q
@@ -573,17 +572,6 @@ case "${1:-}" in
     fi
     exit "$rc"
     ;;
-  # What ci.yml's Plan step records about dist/release for a pull request (HEAD: the merge of the
-  # pull request into its base, HEAD^1): nothing when the pull request leaves it unchanged (the
-  # release commits of cd-dist arrive through the base), else its tree, or `deleted`. Without a
-  # merge commit (no base to compare with), counted as changed.
-  # Optional argument: the repository (default: this one).
-  dist-release-edit)
-    r=${2:-.}
-    if ! git -C "$r" rev-parse -q --verify HEAD^2 >/dev/null || ! git -C "$r" diff --quiet HEAD^1 HEAD -- dist/release; then
-      git -C "$r" rev-parse -q --verify HEAD:dist/release || echo deleted
-    fi
-    ;;
   needs)
     shift
     for t in "$@"; do needs "$t"; done | tr ' ' '\n' | sed '/^$/d' | sort -u
@@ -629,7 +617,7 @@ case "${1:-}" in
     printf '%s\n' "$TASKS" | tr -s ' \n' ' ' | sed 's/ $//'; echo
     ;;
   *)
-    echo "usage: $0 run <task> | needs <task>... | list | uncached | published | cache-scopes | install-scripts [repo] | prereqs | dist-release-edit [repo]" >&2
+    echo "usage: $0 run <task> | needs <task>... | list | uncached | published | cache-scopes | install-scripts [repo] | prereqs" >&2
     exit 2
     ;;
 esac

@@ -1,7 +1,0 @@
-version: 2
-users:
-  alice:
-    sub: alice-sub
-  admin:
-    admin: true
-    sub: admin-sub
