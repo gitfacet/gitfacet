@@ -5,7 +5,7 @@ set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 crypto="$here/pg-backup-crypto.py"
-pg_image="${PG_BACKUP_IMAGE:-postgres:17-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0}"
+pg_image="${PG_BACKUP_IMAGE:-postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5}"
 output=''
 upload=0
 retain_days=''
@@ -97,7 +97,7 @@ if command -v pg_dump >/dev/null 2>&1; then
 fi
 run_dump() {
   local destination=$1
-  if ((major >= 17)); then
+  if ((major >= 18)); then
     pg_dump --format=custom --compress=6 --no-owner --no-privileges --file="$destination" --dbname="$PGDATABASE"
   else
     # Docker's container filesystem is isolated, so stream the custom dump to stdout.
@@ -107,7 +107,7 @@ run_dump() {
 }
 run_query() {
   local sql=$1
-  if command -v psql >/dev/null 2>&1 && ((major >= 17)); then
+  if command -v psql >/dev/null 2>&1 && ((major >= 18)); then
     psql --no-psqlrc --tuples-only --no-align --command="$sql" --dbname="$PGDATABASE"
   else
     docker run --rm "${docker_net_args[@]}" --env-file "$tmp/docker.env" "$pg_image" \
