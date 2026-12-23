@@ -225,6 +225,30 @@ test("shared-branch lower-privileged pusher, missing provenance and truncated pr
   assert.match(approved.run.job_id, /^[0-9A-HJKMNP-TV-Z]{26}$/);
 });
 
+test("the workflow folder is in the dispatch scope but never grants the agent its secret folder", async () => {
+  const model = await fixtureModel();
+  const dispatch = (workflowDir: string, triggerIdentity: string, secrets_from?: string) =>
+    authorizeDispatch({
+      model,
+      job: { id: "ci", on: ["push:main"], paths: [], as: "agent-ci", ...(secrets_from ? { secrets_from } : {}), run: ["npm test"], timeout_minutes: 15 },
+      workflowDir,
+      workspaceId: "w",
+      repoId: "r",
+      ref: "main",
+      headSha: sha1,
+      triggerEvent: "push:main",
+      triggerIdentity,
+      runner,
+    }).run;
+  // agent-ci cannot read "finance", and neither can bob.
+  assert.equal(dispatch("finance", "bob").reason, "dispatch_unauthorized");
+  assert.equal(dispatch("finance", "alice").status, "queued");
+  assert.deepEqual(dispatch("finance", "alice").log_scope_folders, ["", "app", "finance"]);
+  // The secret folder must be readable by the agent and hold its own .permissions.
+  assert.equal(dispatch("app/prod", "alice", "app/prod").reason, "dispatch_unauthorized");
+  assert.equal(dispatch("app", "alice", "app/missing").reason, "dispatch_unauthorized");
+});
+
 test("workspace CI-minute quota reserves in-flight minutes and prevents concurrent bypass", async () => {
   const model = await fixtureModel();
   const job: CiJob = { id: "ci", on: ["push:main"], paths: [], as: "agent-ci", run: ["npm test"], timeout_minutes: 15 };

@@ -688,6 +688,13 @@ impl Acl {
                         }
                     }
                 }
+                // The file alone cannot tell: the admin may be a legacy `agent-…` name or a group
+                // without any person.
+                if !p.folder.secrets_ci.is_empty() && acl.scope_admins(&p.folder).is_empty() {
+                    errors.push(format!(
+                        "/{dir}: non-empty secrets.ci requires an admin who is a declared person"
+                    ));
+                }
             }
         }
 
@@ -837,6 +844,43 @@ mod ci_secret_tests {
             ["ALPHA", "ZED"]
         );
         assert!(parse_permissions(".permissions", "version: 2\ngrants: {alice: admin}\n").is_ok());
+    }
+
+    #[test]
+    fn ci_secrets_require_a_declared_human_admin() {
+        let v3 = "version: 3\nidentities:\n  alice:\n    sub: alice\n  agent-ci:\n    type: service\n    sub: ci\n";
+        let legacy = "version: 2\nusers:\n  alice:\n    sub: alice\n";
+        let load = |path, directory, grants: &str, members: &str, secrets: &str| {
+            let app = format!("version: 2\ninherit: false\ngrants: {{{grants}}}\n{secrets}");
+            let group = format!("version: 1\nmembers: [{members}]\n");
+            Acl::from_files([
+                (path, directory),
+                (".permissions", "version: 2\ngrants: {alice: admin}\n"),
+                (".org/groups/ops.yaml", group.as_str()),
+                ("app/.permissions", app.as_str()),
+            ])
+        };
+        let secrets = "secrets: {ci: [TOKEN]}\n";
+        for (path, directory) in [(IDENTITIES_PATH, v3), (USERS_PATH, legacy)] {
+            for (grants, members) in [
+                ("agent-ci: admin", "alice"),
+                ("'@ops': admin", ""),
+                ("'@ops': admin", "agent-ci"),
+                ("agent-ci: admin, alice: write", "alice"),
+            ] {
+                let error = load(path, directory, grants, members, secrets).unwrap_err();
+                assert!(
+                    error.to_string().contains("/app: non-empty secrets.ci"),
+                    "{path} {grants}: {error}"
+                );
+            }
+            for (grants, members) in [("alice: admin", ""), ("'@ops': admin", "alice")] {
+                assert!(load(path, directory, grants, members, secrets).is_ok());
+            }
+        }
+        // Folders without secrets keep their previous behavior.
+        assert!(load(USERS_PATH, legacy, "agent-ci: admin", "", "").is_ok());
+        assert!(load(IDENTITIES_PATH, v3, "'@ops': admin", "", "").is_ok());
     }
 
     #[test]

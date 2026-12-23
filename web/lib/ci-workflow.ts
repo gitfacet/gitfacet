@@ -103,6 +103,10 @@ export function foldersReadableBy(model: RepoModel, identity: string): string[] 
   const dirs = new Set<string>(["", ...Object.keys(model.perms)]);
   return [...dirs].filter((dir) => resolve(model, identity, dir, "dir").role !== "none").sort();
 }
+/** Every folder a job may disclose: its workflow's own folder and all that its agent reads. */
+export function jobScopeFolders(model: RepoModel, identity: string, workflowDirName: string): string[] {
+  return [...new Set([workflowDirName, ...foldersReadableBy(model, identity)])].sort();
+}
 export function matchesJobPaths(workflowDirName: string, paths: string[], changedPaths: string[]): boolean {
   if (!paths.length) return workflowDirName === "" || changedPaths.some((path) => path === workflowDirName || path.startsWith(`${workflowDirName}/`));
   const escape = (s: string) => s.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*/g, "@@DOUBLE@@").replace(/\*/g, "[^/]*").replace(/@@DOUBLE@@/g, ".*").replace(/\?/g, "[^/]");

@@ -252,12 +252,13 @@ function protectedSegmentMatches(pattern: string, value: string) {
   let star = -1;
   let retry = 0;
   while (v < value.length) {
-    if (p < pattern.length && pattern[p] === value[v]) {
-      p++;
-      v++;
-    } else if (p < pattern.length && pattern[p] === "*") {
+    // The wildcard comes first: a literal "*" in the file name must not consume it.
+    if (p < pattern.length && pattern[p] === "*") {
       star = p++;
       retry = v;
+    } else if (p < pattern.length && pattern[p] === value[v]) {
+      p++;
+      v++;
     } else if (star >= 0) {
       p = star + 1;
       v = ++retry;

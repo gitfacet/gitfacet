@@ -276,6 +276,15 @@ test("the default protected path preset normalizes case and Unicode safely", () 
   assert.ok(DEFAULT_PROTECTED_PATH_PATTERNS.includes(".github/**"));
 });
 
+test("a file name that contains a star cannot escape a single-star pattern", () => {
+  for (const path of ["docs/*x.md", "docs/**.md", "docs/*.md", "docs/a*b.md", "docs/x.md"]) {
+    assert.equal(matchesProtectedPath(path, ["docs/*.md"]), true, path);
+  }
+  assert.equal(matchesProtectedPath("docs/*x*yz", ["docs/*x*z"]), true);
+  assert.equal(matchesProtectedPath("docs/*x.txt", ["docs/*.md"]), false);
+  assert.equal(matchesProtectedPath("docs/*/x.md", ["docs/*.md"]), false);
+});
+
 test("enabled protected-path merges enforce opaque approval and green-CI gates before claim", async (t) => {
   const actor = { iss: "issuer", sub: "alice", emails: [] };
   const evidence = { base: oid(0), head: oid(1), target: oid(2), images: { [oid(0)]: [".github/workflows/ci.yml"] } };

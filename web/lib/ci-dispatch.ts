@@ -1,6 +1,6 @@
 import type { CiProvider, RunnerTarget } from "./ci-provider.ts";
 import { createHash, randomBytes } from "node:crypto";
-import { foldersReadableBy, type CiJob, workflowDigest } from "./ci-workflow.ts";
+import { foldersReadableBy, jobScopeFolders, type CiJob, workflowDigest } from "./ci-workflow.ts";
 import type { RepoModel } from "./acl.ts";
 import { resolve } from "./acl.ts";
 
@@ -66,7 +66,7 @@ function makeRun(input: DispatchInput, status: CiRunStatus, reason?: string): Ci
     runner_repo: input.runner.repoName,
     runner_org: input.runner.org,
     runner_installation_id: input.runner.installationId,
-    log_scope_folders: foldersReadableBy(input.model, input.job.as),
+    log_scope_folders: jobScopeFolders(input.model, input.job.as, input.workflowDir),
     status,
     ...(status === "skipped" ? { conclusion: "skipped" } : {}),
     ...(reason ? { reason } : {}),
@@ -79,8 +79,9 @@ function makeRun(input: DispatchInput, status: CiRunStatus, reason?: string): Ci
   };
 }
 export function authorizeDispatch(input: DispatchInput): DispatchResult {
-  const scope = foldersReadableBy(input.model, input.job.as);
-  if (input.job.secrets_from && !scope.includes(input.job.secrets_from)) return { run: makeRun(input, "skipped", "dispatch_unauthorized"), dispatched: false };
+  const scope = jobScopeFolders(input.model, input.job.as, input.workflowDir);
+  // Not `scope`: it also holds the workflow folder, which the agent may be unable to read.
+  if (input.job.secrets_from && !foldersReadableBy(input.model, input.job.as).includes(input.job.secrets_from)) return { run: makeRun(input, "skipped", "dispatch_unauthorized"), dispatched: false };
   if (scope.some((folder) => !roleRead(input.model, input.triggerIdentity, folder))) return { run: makeRun(input, "skipped", "dispatch_unauthorized"), dispatched: false };
   if (!input.explicitApproval && (input.triggerEvent === "push:branch" || input.triggerEvent === "pull_request")) {
     const known = new Map((input.branchPushers ?? []).map((p) => [p.commit_sha, p.pusher_identity]));
