@@ -1,6 +1,6 @@
 import { diffLines } from "./pull-diff.ts";
 import { z } from "zod";
-import { PullError, stale, type Evidence, type Patch, type Pull, type Snapshot, type pullStore } from "./pull-store.ts";
+import { ACTIVE_STATES, HISTORY_STATES, PULL_PAGE, PullError, stale, type Evidence, type Patch, type Pull, type PullFilter, type Snapshot, type pullStore } from "./pull-store.ts";
 
 const text = z
   .string()
@@ -173,6 +173,12 @@ async function batch(compare: Compare, items: unknown[]) {
   if (chunk.length) await flush();
   return results;
 }
+
+/** Lists that include history count visible matches up to here, so that a page never needs all of it. */
+export const MAX_LIST_TOTAL = 100;
+const HISTORY_BATCH = 64;
+const zero = "0".repeat(40);
+const nowhere = { base: zero, head: zero, target: zero, images: { [zero]: ["-"] } };
 
 export type PullCiDispatch = (input: { prNumber: number; headSha: string; triggerIdentity: string; explicitApproval: boolean; changedPaths: string[]; sourceBranch: string; unmergedCommits: string[]; unmergedCommitsTruncated?: boolean }) => Promise<void>;
 export const DEFAULT_PROTECTED_PATH_PATTERNS = [
@@ -376,8 +382,7 @@ function currentOpinions(p: Pull, feedback: Feedback[]) {
 }
 
 export function pullService(store: Store, actor: Actor, defaultBranch: string, compare: Compare, dispatchCi?: PullCiDispatch, mergeProtection?: MergeProtectionResolver, { reviewer, branches }: PullCollaboration = {}) {
-  async function visible() {
-    const candidates = await store.candidates();
+  async function authorized(candidates: Pull[]) {
     const results = await batch(
       compare,
       candidates.map((p) => comparison(p)),
@@ -403,6 +408,39 @@ export function pullService(store: Store, actor: Actor, defaultBranch: string, c
       visible.set(p.number, { p, writable: snap.writable === true });
     }
     return visible;
+  }
+  async function find(number: number) {
+    const rows = await store.candidates({ number });
+    // An unknown number goes through the gateway too, which denies it like a hidden one. The gateway
+    // stops at the first missing proof, so a hidden request can still run a few more ancestry checks.
+    if (!rows.length)
+      await batch(compare, [{ source: defaultBranch, target: defaultBranch, history: [nowhere], expected: nowhere, frozen: true }]);
+    return (await authorized(rows)).get(number);
+  }
+  // Active requests are bounded by the repository cap, history is not: walk it from the newest and
+  // stop once the page and its count are settled. Only visible matches may end the walk early.
+  // Otherwise the page, the count or the cursor would tell something about hidden requests.
+  async function list(filter: PullFilter) {
+    const active = await authorized(await store.candidates({ states: ACTIVE_STATES }));
+    const page = async (allowed: typeof active) => store.list(Array.from(allowed.values(), (v) => v.p), filter);
+    let { items, total } = await page(active);
+    const walks = filter.state !== "open" && filter.state !== "pending";
+    let more = walks;
+    let before = filter.before;
+    while (more && (total < MAX_LIST_TOTAL || items[PULL_PAGE - 1].number < (before ?? Infinity))) {
+      const rows = await store.candidates({ states: HISTORY_STATES, before, limit: HISTORY_BATCH });
+      more = rows.length === HISTORY_BATCH;
+      before = rows.at(-1)?.number;
+      // A request that was active above may have closed since: count it once.
+      const older = await page(await authorized(rows.filter((p) => !active.has(p.number))));
+      items = [...items, ...older.items].sort((a, b) => b.number - a.number).slice(0, PULL_PAGE);
+      total += older.total;
+    }
+    return {
+      items,
+      total: walks ? Math.min(total, MAX_LIST_TOTAL) : total,
+      before: total > items.length ? (items[items.length - 1].number as number) : null,
+    };
   }
   async function checks(p: Pull) {
     const runs = await store.runs(p);
@@ -432,11 +470,8 @@ export function pullService(store: Store, actor: Actor, defaultBranch: string, c
     if (!branches || !tip) return false;
     try {
       // Losing the branch would hide another open pull request that still needs it.
-      const used = (await store.candidates()).some(
-        (o) =>
-          o.number !== p.number &&
-          (o.state === "open" || o.state === "pending") &&
-          (o.source === p.source || o.target === p.source),
+      const used = (await store.candidates({ states: ACTIVE_STATES })).some(
+        (o) => o.number !== p.number && (o.source === p.source || o.target === p.source),
       );
       return !used && (await branches.remove(p.source, tip));
     } catch {
@@ -456,16 +491,12 @@ export function pullService(store: Store, actor: Actor, defaultBranch: string, c
       if (dispatchCi && created && typeof created === "object" && "number" in created) await dispatchCi({ prNumber: Number(created.number), headSha: snap.evidence.head, triggerIdentity: actor.sub, explicitApproval: false, changedPaths: snap.patch.map((file) => file.path), sourceBranch: cmd.source, unmergedCommits: Array.isArray(snap.commits) ? snap.commits : [], unmergedCommitsTruncated: Boolean(snap.commits_truncated) });
       return created;
     }
-    const allowed = await visible();
     if (cmd.action === "list") {
       if (number !== undefined) return invalid();
       const self = (value?: string) => (value === "@me" ? actor.sub : value);
-      return store.list(
-        Array.from(allowed.values(), (v) => v.p),
-        { ...cmd, author: self(cmd.author), reviewer: self(cmd.reviewer) },
-      );
+      return list({ ...cmd, author: self(cmd.author), reviewer: self(cmd.reviewer) });
     }
-    const { p, writable } = allowed.get(number ?? 0) ?? missing();
+    const { p, writable } = (number && (await find(number))) || missing();
     if (isPullWrite(cmd.action) && p.state !== "open") stale();
     if ("revision" in cmd && cmd.revision && p.revision !== cmd.revision) stale();
     const requireOwner = () => {
@@ -547,7 +578,7 @@ export function pullService(store: Store, actor: Actor, defaultBranch: string, c
           if (result?.outcome === "merged" || result?.outcome === "refused") {
             await store.finish(p, tip, result.outcome);
             if (result.outcome === "refused") throw new PullError(409, "merge_refused");
-            if (!(await visible()).has(p.number)) return missing();
+            if (!(await find(p.number))) return missing();
             return {
               state: "merged",
               ...(cmd.delete_source_branch ? { source_branch_deleted: await deleteSource(p, sourceTip) } : {}),
@@ -615,7 +646,7 @@ export async function recordCheck(
   const run = parsed.data;
   if ((run.state === "completed") !== Boolean(run.conclusion) || !checkEvidenceSchema.safeParse(run.inputs).success)
     return invalid();
-  const p = (await store.candidates()).find((row) => row.number === number) ?? missing();
+  const p = (await store.candidates({ number })).find((row) => row.number === number) ?? missing();
   const compare = await asOpener(p);
   const completed = run.state === "completed";
   const parsedEvidence = storedEvidenceSchema.safeParse(await store.evidence(p, run.revision));
