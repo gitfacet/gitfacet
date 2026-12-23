@@ -82,8 +82,11 @@ branch, upstream watermark, periods and both mapping roots in one Git ref transa
 checks. A branch ref MUST never become visible with an old watermark or stale metadata.
 
 After a crash before publication, unreachable staged objects MAY be pruned. After publication, all
-objects referenced by the transaction MUST be durable. Startup MUST validate every namespace and
-rebuild any namespace whose metadata, mappings or refs are inconsistent.
+objects referenced by the transaction MUST be durable. After a restart, the engine MUST validate a
+namespace before its first use, and MUST rebuild it if its metadata, mappings or refs are
+inconsistent. Opening a repository MUST NOT depend on the number of namespaces it holds. The engine
+MAY remember that a pair of mapping roots is valid, because a root names its whole content. It MUST
+forget it when any later read, including a tag read, meets damage.
 
 #### Scenario: crash during publication
 
@@ -91,6 +94,14 @@ rebuild any namespace whose metadata, mappings or refs are inconsistent.
 - **WHEN** the repository restarts
 - **THEN** the old complete transaction remains served, or the new complete transaction is rebuilt,
   and no mixed branch/metadata state is advertised
+
+#### Scenario: damaged namespace after a restart
+
+- **GIVEN** a repository with several namespaces, one of which has a damaged mapping
+- **WHEN** the gateway restarts and a caller reads another namespace
+- **THEN** that read does not wait for the damaged namespace or change it
+- **WHEN** a caller then reads the damaged namespace
+- **THEN** it is rebuilt from `main.git` before anything is served
 
 ### Requirement: MainRepository synchronization
 

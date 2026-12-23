@@ -502,9 +502,7 @@ fn find_reusable_checkpoint(
         }
         let f2m = refs::read_ref(repo, &refs::f2m_ref(&hash)).ok()??;
         let m2f = refs::read_ref(repo, &refs::m2f_ref(&hash)).ok()??;
-        let mut valid = HashSet::new();
-        mapping::validate_with_repo(repo, f2m, &mut valid).ok()?;
-        mapping::validate_with_repo(repo, m2f, &mut valid).ok()?;
+        facets.valid_mappings.check(repo, hash, f2m, m2f).ok()?;
         if mapping::lookup_m2f(facets.path(), m2f, last_upstream).ok()? != facet_tip {
             return None;
         }
@@ -581,6 +579,7 @@ pub fn project_facet(
     .map_err(|_| EngineError::InvalidRules)?;
     let main_repo = main.open()?;
     let facet_repo = facets.open()?;
+    let generation = facets.valid_mappings.generation()?;
     main_repo
         .find_commit(id(request.target_head))
         .map_err(|_| EngineError::Unavailable)?;
@@ -798,6 +797,10 @@ pub fn project_facet(
         old_f2m,
         old_m2f,
     )?;
+    // Built from nothing or from checked roots, so there is nothing left to check.
+    facets
+        .valid_mappings
+        .insert(generation, *hash, f2m_root, m2f_root);
     if let Ok(mut indices) = facets.active_rules.lock() {
         if indices.len() >= 4096 {
             indices.clear();

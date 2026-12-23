@@ -288,8 +288,9 @@ Crash rules:
 * Before ref commit, staged unreachable objects are harmless and later pruned.
 * After ref commit, all objects referenced by the new heads and metadata are durable.
 * A crash cannot expose a new branch with an old watermark or new watermark with an old branch.
-* On startup, scan all namespaces. If branch/upstream/periods/mapping validation fails, mark the
-  facet unavailable and rebuild from `main.git`.
+* After a restart, check a namespace at its first use. If branch/upstream/periods/mapping validation
+  fails, do not serve the facet and rebuild it from `main.git`. The process remembers the mapping
+  roots it has checked, so later reads do not walk the mappings again.
 * A stale old metadata tree is never served if its periods blob fails hash or schema validation.
 
 Do not update a branch ref with `update-ref` separately from metadata. A ref transaction is the

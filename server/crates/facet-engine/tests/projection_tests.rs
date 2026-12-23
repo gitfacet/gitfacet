@@ -550,7 +550,7 @@ fn freshness_gate_reports_serve_update_corruption_fence_and_identity() {
         allow_content_lag: false,
     };
     assert!(matches!(
-        gate.check(fixture.main.path(), fixture.facets.path(), &request, &EngineConfig::default()).unwrap(),
+        gate.check(fixture.main.path(), &fixture.facets, &request, &EngineConfig::default()).unwrap(),
         FreshnessDecision::ServeNow { facet_tip, .. } if facet_tip == outcome.facet_tip
     ));
     let mut invalid_rules = request.clone();
@@ -558,7 +558,7 @@ fn freshness_gate_reports_serve_update_corruption_fence_and_identity() {
     assert!(matches!(
         gate.check(
             fixture.main.path(),
-            fixture.facets.path(),
+            &fixture.facets,
             &invalid_rules,
             &EngineConfig::default()
         ),
@@ -572,7 +572,7 @@ fn freshness_gate_reports_serve_update_corruption_fence_and_identity() {
     assert!(matches!(
         gate.check(
             fixture.main.path(),
-            fixture.facets.path(),
+            &fixture.facets,
             &update,
             &EngineConfig::default()
         ),
@@ -582,7 +582,7 @@ fn freshness_gate_reports_serve_update_corruption_fence_and_identity() {
     assert!(matches!(
         gate.check(
             fixture.main.path(),
-            fixture.facets.path(),
+            &fixture.facets,
             &request,
             &EngineConfig::default()
         )
@@ -614,7 +614,7 @@ fn freshness_gate_reports_serve_update_corruption_fence_and_identity() {
     assert!(matches!(
         gate.check(
             fixture.main.path(),
-            fixture.facets.path(),
+            &fixture.facets,
             &request,
             &EngineConfig::default()
         )
@@ -649,7 +649,7 @@ fn freshness_gate_fails_on_corrupt_facet_ref_but_preserves_absent_ref_behavior()
     assert_eq!(
         gate.check(
             fixture.main.path(),
-            fixture.facets.path(),
+            &fixture.facets,
             &request,
             &EngineConfig::default()
         ),
@@ -660,7 +660,7 @@ fn freshness_gate_fails_on_corrupt_facet_ref_but_preserves_absent_ref_behavior()
     assert!(matches!(
         gate.check(
             fixture.main.path(),
-            fixture.facets.path(),
+            &fixture.facets,
             &request,
             &EngineConfig::default()
         )
@@ -669,6 +669,225 @@ fn freshness_gate_fails_on_corrupt_facet_ref_but_preserves_absent_ref_behavior()
             facet_tip: None,
             ..
         }
+    ));
+}
+
+fn point_ref_at_garbage(facets: &FacetRepository, name: &str) {
+    let repo = facets.open().unwrap();
+    let blob = repo.write_blob(b"garbage").unwrap();
+    run(facets.path(), &["update-ref", name, &blob.to_string()]);
+}
+
+#[tokio::test]
+async fn a_restarted_engine_checks_each_facet_at_its_first_use() {
+    use gitfacet_engine::refs::{f2m_ref, m2f_ref, periods_ref, ref_oid};
+    let fixture = Fixture::new();
+    for dir in ["a", "b"] {
+        std::fs::create_dir_all(fixture.work.join(dir)).unwrap();
+        std::fs::write(fixture.work.join(dir).join("file"), dir).unwrap();
+    }
+    let head = fixture.commit("head");
+    let rebuild = |periods: &gitacl_core::FacetPeriods| ProjectRequest {
+        key: key(periods),
+        branch: "main".into(),
+        target_head: head,
+        periods: periods.clone(),
+        checkpoint: None,
+        mode: ProjectionMode::Rebuild,
+    };
+    let read = |periods: &gitacl_core::FacetPeriods| FreshnessRequest {
+        key: key(periods),
+        branch: "main".into(),
+        remote_head: head,
+        periods: periods.clone(),
+        allow_content_lag: false,
+    };
+    let config = EngineConfig {
+        cache_root: fixture.dir.path().to_path_buf(),
+        ..EngineConfig::default()
+    };
+    let (healthy, damaged) = (periods(&["a/"], &[]), periods(&["b/"], &[]));
+    let engine = FacetEngine::new(config.clone());
+    engine.project_facet(rebuild(&healthy)).await.unwrap();
+    let tip = engine
+        .project_facet(rebuild(&damaged))
+        .await
+        .unwrap()
+        .facet_tip;
+
+    for name in [periods_ref, f2m_ref, m2f_ref].map(|name| name(&damaged.filter_hash)) {
+        point_ref_at_garbage(&fixture.facets, &name);
+        let garbage = ref_oid(fixture.facets.path(), &name).unwrap();
+        let engine = FacetEngine::new(config.clone());
+        assert!(matches!(
+            engine.freshness(read(&healthy)).await.unwrap(),
+            FreshnessDecision::ServeNow { .. }
+        ));
+        // Opening the repository and reading one facet leaves the other one alone.
+        assert_eq!(ref_oid(fixture.facets.path(), &name).unwrap(), garbage);
+        assert!(matches!(
+            engine.freshness(read(&damaged)).await.unwrap(),
+            FreshnessDecision::NeverServe {
+                reason: NeverServeReason::CorruptMetadata,
+                requires_rebuild: true,
+            }
+        ));
+        let rebuilt = engine.project_facet(rebuild(&damaged)).await.unwrap();
+        assert_eq!(rebuilt.facet_tip, tip);
+        assert!(matches!(
+            engine.freshness(read(&damaged)).await.unwrap(),
+            FreshnessDecision::ServeNow { facet_tip, .. } if facet_tip == tip
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_mapping_is_checked_once_until_a_lookup_finds_damage() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.work.join("file"), "one").unwrap();
+    let head = fixture.commit("head");
+    let periods = periods(&[""], &[]);
+    let tip = project_request(
+        &fixture,
+        head,
+        periods.clone(),
+        ProjectionMode::Rebuild,
+        None,
+    )
+    .facet_tip
+    .unwrap();
+    let engine = FacetEngine::new(EngineConfig {
+        cache_root: fixture.dir.path().to_path_buf(),
+        ..EngineConfig::default()
+    });
+    let request = FreshnessRequest {
+        key: key(&periods),
+        branch: "main".into(),
+        remote_head: head,
+        periods,
+        allow_content_lag: false,
+    };
+    let served = |decision| matches!(decision, FreshnessDecision::ServeNow { .. });
+    assert!(served(engine.freshness(request.clone()).await.unwrap()));
+    assert_eq!(
+        engine.read_f2m(&request.key, tip).await.unwrap(),
+        Some(head)
+    );
+
+    let root = gitfacet_engine::refs::f2m_ref(&request.key.filter_hash);
+    let root = gitfacet_engine::refs::ref_oid(fixture.facets.path(), &root);
+    let root = gix::ObjectId::from_bytes_or_panic(root.unwrap().unwrap().as_bytes());
+    let repo = fixture.facets.open().unwrap();
+    let root = repo.find_tree(root).unwrap();
+    let bucket = root
+        .find_entry(&tip.to_hex()[..2])
+        .unwrap()
+        .id()
+        .to_string();
+    let object = fixture.facets.path().join("objects").join(&bucket[..2]);
+    std::fs::remove_file(object.join(&bucket[2..])).unwrap();
+
+    // The facet itself is intact and its mapping is not read again.
+    assert!(served(engine.freshness(request.clone()).await.unwrap()));
+    assert!(engine.read_f2m(&request.key, tip).await.is_err());
+    assert!(matches!(
+        engine.freshness(request).await.unwrap(),
+        FreshnessDecision::NeverServe {
+            reason: NeverServeReason::CorruptMetadata,
+            ..
+        }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_that_meets_damage_makes_the_next_request_rebuild() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.work.join("file"), "one").unwrap();
+    let first = fixture.commit("first");
+    let bucket = first.0[0];
+    let mut parent = first;
+    while parent.0[0] == bucket {
+        std::fs::write(fixture.work.join("file"), parent.to_hex()).unwrap();
+        parent = fixture.commit("next");
+    }
+    let periods = periods(&[""], &[]);
+    let request = |target_head, mode, checkpoint| ProjectRequest {
+        key: key(&periods),
+        branch: "main".into(),
+        target_head,
+        periods: periods.clone(),
+        checkpoint,
+        mode,
+    };
+    let engine = FacetEngine::new(EngineConfig {
+        cache_root: fixture.dir.path().to_path_buf(),
+        ..EngineConfig::default()
+    });
+    let rebuild = request(parent, ProjectionMode::Rebuild, None);
+    engine.project_facet(rebuild).await.unwrap();
+
+    // A new upstream commit whose entry belongs to the same mapping bucket as the first one.
+    use gix::prelude::Write;
+    let main = fixture.main.open().unwrap();
+    let tree = main
+        .find_commit(gix::ObjectId::from_bytes_or_panic(parent.as_bytes()))
+        .unwrap()
+        .tree_id()
+        .unwrap();
+    let who = "tests <tests@example.invalid> 1700000000 +0000";
+    let head = (0..)
+        .map(|n| format!("tree {tree}\nparent {parent}\nauthor {who}\ncommitter {who}\n\n{n}\n"))
+        .find_map(|text| {
+            let kind = gix::object::Kind::Commit;
+            let id = gix::objs::compute_hash(gix::hash::Kind::Sha1, kind, text.as_bytes()).unwrap();
+            (id.as_bytes()[0] == bucket)
+                .then(|| main.objects.write_buf(kind, text.as_bytes()).unwrap())
+        })
+        .unwrap();
+    run(
+        fixture.main.path(),
+        &["update-ref", "refs/heads/main", &head.to_string()],
+    );
+    let head = Oid::from_hex(&head.to_string()).unwrap();
+
+    let root = gitfacet_engine::refs::m2f_ref(&periods.filter_hash);
+    let spec = format!("{root}^{{tree}}:{bucket:02x}");
+    let damaged = Command::new("git")
+        .arg("--git-dir")
+        .arg(fixture.facets.path())
+        .args(["rev-parse", &spec])
+        .output()
+        .unwrap();
+    let damaged = String::from_utf8(damaged.stdout).unwrap();
+    let (dir, file) = damaged.trim().split_at(2);
+    std::fs::remove_file(fixture.facets.path().join("objects").join(dir).join(file)).unwrap();
+
+    let read = || {
+        engine.freshness(FreshnessRequest {
+            key: key(&periods),
+            branch: "main".into(),
+            remote_head: head,
+            periods: periods.clone(),
+            allow_content_lag: false,
+        })
+    };
+    let FreshnessDecision::UpdateFirst { checkpoint, .. } = read().await.unwrap() else {
+        panic!("the facet is one commit behind");
+    };
+    let update = request(head, ProjectionMode::Incremental, checkpoint);
+    assert!(engine.project_facet(update).await.is_err());
+    assert!(matches!(
+        read().await.unwrap(),
+        FreshnessDecision::NeverServe {
+            reason: NeverServeReason::CorruptMetadata,
+            requires_rebuild: true,
+        }
+    ));
+    let rebuild = request(head, ProjectionMode::Rebuild, None);
+    engine.project_facet(rebuild).await.unwrap();
+    assert!(matches!(
+        read().await.unwrap(),
+        FreshnessDecision::ServeNow { .. }
     ));
 }
 
@@ -868,7 +1087,7 @@ fn branch_fence_clears_without_deadlock_when_upstream_advances() {
     let decision = gate
         .check(
             fixture.main.path(),
-            fixture.facets.path(),
+            &fixture.facets,
             &FreshnessRequest {
                 key,
                 branch: "main".into(),
