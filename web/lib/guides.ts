@@ -179,7 +179,7 @@ export const guides = startingPoints.map((point) => ({
   agent: { prompt: setupPrompt(point, false) },
   starter: { prompt: setupPrompt(point, true) },
   verification: [
-    "Check that GitFacet accepted the .permissions push. In the web reader, use View as (under Repository settings) to compare what each person can open with your plan.",
+    "Check that GitFacet accepted the .permissions push. In the web reader, use View as (above the file tree) to compare what each person can open with your plan.",
     "Ask a teammate with limited rights to make a fresh clone under their own sign-in. Check that shared content is present and private folders and history are absent. For automation, repeat with each service account in isolation. If working solo, do this before sharing.",
     "Open the GitFacet web reader and check a saved page. Only changes pushed to GitFacet are backed up there.",
     point.check,

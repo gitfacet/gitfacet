@@ -1,7 +1,7 @@
 "use client";
 
 import { useTransition } from "react";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { Bot, Eye } from "lucide-react";
 import { Avatar, ROLE_PLAIN } from "@/components/access";
 import { Button } from "@/components/ui/button";
@@ -56,8 +56,11 @@ export function ViewAsSelect({ viewAs }: { viewAs: ViewAs }) {
   );
 }
 
-/** Bar across the reader, under the app header, whenever it doesn't show the admin's own view. */
-export function ViewAsBar({ repoId, name }: { repoId: string; name: string }) {
+/** Bar across the repository, under the app header, whenever its tree (at `base`) isn't the admin's own view. */
+export function ViewAsBar({ repoId, name, base }: { repoId: string; name: string; base: string }) {
+  const pathname = usePathname();
+  // Only files are filtered: pull requests and settings always use the admin's own rights.
+  const reading = pathname === base || pathname.startsWith(`${base}/`);
   const { pending, choose } = useViewAs(repoId);
   return (
     <div
@@ -66,8 +69,8 @@ export function ViewAsBar({ repoId, name }: { repoId: string; name: string }) {
     >
       <Eye className="size-4 shrink-0" />
       <p className="min-w-0 flex-1">
-        Viewing as <span className="font-semibold">{name}</span>
-        <span className="hidden opacity-80 sm:inline"> · You only see what {name} can open. Pages you can&apos;t open yourself stay hidden.</span>
+        {reading ? "Viewing as" : "Viewing files as"} <span className="font-semibold">{name}</span>
+        <span className="hidden opacity-80 sm:inline"> · {reading ? `You only see what ${name} can open. Pages you can't open yourself stay hidden.` : "This page uses your own rights."}</span>
       </p>
       <Button variant="outline" size="sm" disabled={pending} onClick={() => choose(null)}>
         Back to my view

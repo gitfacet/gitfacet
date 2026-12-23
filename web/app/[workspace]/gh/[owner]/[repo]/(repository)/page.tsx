@@ -27,6 +27,7 @@ import { currentIdentity, currentSession } from "@/lib/server/session";
 import { readerContextCore } from "@/lib/server/reader";
 import { AddYourself } from "@/components/onboarding/add-yourself";
 import { flashFrom } from "@/components/dashboard/dashboard-view";
+import { cn } from "@/lib/utils";
 
 export const dynamic = "force-dynamic";
 
@@ -69,6 +70,7 @@ export default async function ReplicaPage({
   });
   let browse: React.ReactNode;
   let offerSetup = false;
+  let browsable = false;
   if (!record.enabled) {
     browse = (
       <p className="text-sm text-muted-foreground">
@@ -88,6 +90,7 @@ export default async function ReplicaPage({
         throw new Error("facet unavailable");
       } else {
         offerSetup = !ctx.me && admin;
+        browsable = true;
         browse = <BrowseRepo href={readerPath(workspace.slug, record.githubRepo)} defaultBranch={record.defaultBranch} branches={ctx.branches ?? []} />;
       }
     } catch (err) {
@@ -96,6 +99,7 @@ export default async function ReplicaPage({
     }
   }
 
+  // The reader's sidebar carries the pull requests link. It stays here where it can't: on small screens, and when there is nothing to open.
   return (
     <div className="w-full">
       <div className="mx-auto w-full max-w-4xl space-y-6 px-4 pt-6 sm:px-6">
@@ -133,7 +137,7 @@ export default async function ReplicaPage({
           </p>
         </div>
         {browse}
-        {record.enabled && <Link className="inline-flex items-center gap-1.5 text-sm font-medium hover:underline" href={`${replicaPath(workspace.slug, record.githubRepo)}/pulls`}>Pull requests</Link>}
+        {record.enabled && <Link className={cn("inline-flex text-sm font-medium hover:underline", browsable && "md:hidden")} href={`${replicaPath(workspace.slug, record.githubRepo)}/pulls`}>Pull requests</Link>}
         {offerSetup && (
           <div className="rounded-lg border bg-muted/30 px-4 py-3 text-sm">
             <AddYourself

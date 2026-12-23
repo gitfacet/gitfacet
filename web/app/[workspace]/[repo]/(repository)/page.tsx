@@ -9,6 +9,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { repoConnectPlan } from "@/lib/commands";
 import { appUrl } from "@/lib/server/auth";
 import { gatewayUrl } from "@/lib/server/env";
+import { cn } from "@/lib/utils";
 import { currentIdentity, currentSession } from "@/lib/server/session";
 import { readerContextCore } from "@/lib/server/reader";
 import { repoPublicId } from "@/lib/workspace-paths";
@@ -82,6 +83,7 @@ export default async function ManagedRepoPage({
     );
   }
 
+  let browsable = false;
   let browse: React.ReactNode = <p className="text-sm text-muted-foreground">Repository contents are temporarily unavailable.</p>;
   try {
     const identity = await currentIdentity();
@@ -91,12 +93,14 @@ export default async function ManagedRepoPage({
     } else if (ctx.kind !== "ok") {
       throw new Error("facet unavailable");
     } else {
+      browsable = true;
       browse = <BrowseRepo href={managedReaderPath(workspace.slug, record.repoSlug)} defaultBranch={record.defaultBranch} branches={ctx.branches ?? []} />;
     }
   } catch {
     console.error("repository page: unavailable");
   }
 
+  // The reader's sidebar carries these links. They stay here where it can't: on small screens, and when there is nothing to open.
   return (
     <div className="w-full">
       <div className="mx-auto max-w-4xl space-y-6 px-4 pt-6 sm:px-6">
@@ -109,8 +113,10 @@ export default async function ManagedRepoPage({
           {record.defaultBranch}
         </p>
         {browse}
-        {record.enabled && <Link className="inline-flex items-center gap-1.5 text-sm font-medium hover:underline" href={`/${workspace.slug}/${record.repoSlug}/pulls`}>Pull requests</Link>}
-        {record.enabled && <Link className="ml-4 inline-flex items-center gap-1.5 text-sm font-medium hover:underline" href={`/${workspace.slug}/${record.repoSlug}/secrets`}>Secrets</Link>}
+        <div className={cn("flex gap-4 text-sm font-medium", browsable && "md:hidden")}>
+          <Link className="hover:underline" href={`/${workspace.slug}/${record.repoSlug}/pulls`}>Pull requests</Link>
+          <Link className="hover:underline" href={`/${workspace.slug}/${record.repoSlug}/secrets`}>Secrets</Link>
+        </div>
         <Card id="connect">
           <CardHeader>
             <CardTitle>Connect with Git</CardTitle>

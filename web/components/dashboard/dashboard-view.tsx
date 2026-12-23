@@ -152,8 +152,8 @@ export function DashboardView({ orgName, view, admin, flash }: { orgName: string
                           </Link>
                           <Link
                             href={repoHref}
-                            aria-label={`Repository page of ${name}`}
-                            title="Repository page"
+                            aria-label={`Connect with Git to ${name}`}
+                            title="Connect with Git"
                             className={buttonVariants({ variant: "ghost", size: "icon" })}
                           >
                             <FolderGit2 />
@@ -163,8 +163,8 @@ export function DashboardView({ orgName, view, admin, flash }: { orgName: string
                       {admin && view.workspace && ready && (
                         <Link
                           href={managedRepoSettingsPath(view.workspace.slug, repo.repoSlug)}
-                          aria-label={`Settings and backup of ${name}`}
-                          title="Settings and backup"
+                          aria-label={`GitHub backup of ${name}`}
+                          title="GitHub backup"
                           className={buttonVariants({ variant: "ghost", size: "icon" })}
                         >
                           <Settings />
@@ -233,8 +233,8 @@ export function DashboardView({ orgName, view, admin, flash }: { orgName: string
                           </Link>
                           <Link
                             href={replicaPath(view.workspace.slug, r.githubRepo)}
-                            aria-label={`Repository page of ${r.githubRepo}`}
-                            title="Repository page"
+                            aria-label={`Connect with Git to ${r.githubRepo}`}
+                            title="Connect with Git"
                             className={buttonVariants({ variant: "ghost", size: "icon" })}
                           >
                             <FolderGit2 />
