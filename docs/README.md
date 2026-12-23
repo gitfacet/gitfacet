@@ -25,6 +25,7 @@ Everything in [`docs/archive/`](archive/README.md) is historical (kept verbatim 
 | [`ci-byo-runners.md`](ci-byo-runners.md) | Customer-owned CI runner organizations, installation and live smoke tests |
 | [`ci.md`](ci.md) | Continuous integration: tasks, Turborepo graph and result cache, parallel run on one machine, measures, switching to a larger machine |
 | [`runbooks/postgres-backup-restore.md`](runbooks/postgres-backup-restore.md) | PostgreSQL encrypted backups, R2 export, restore drill, and disaster recovery |
+| [`runbooks/break-glass-redeploy.md`](runbooks/break-glass-redeploy.md) | Emergency redeployment of exact image digests from an operator's machine, when `cd-saas` or GitFacet itself is down |
 | [`ai-reviewer.md`](ai-reviewer.md) | OpenRouter pull-request reviewer, secret setup, and runner cost comparison |
 | [`permissions.schema.json`](permissions.schema.json) | JSON Schema of a strict-format `.permissions` (for input assistance in an editor) |
 | [`josh-filtres.html`](josh-filtres.html) | Historical: how the former josh-based reading worked, in diagrams |

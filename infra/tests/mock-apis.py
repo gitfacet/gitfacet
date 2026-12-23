@@ -9,7 +9,8 @@ Starts three HTTP servers on free ports on 127.0.0.1:
   and domains in memory. Answers the named operations used by create-tfstate-db.sh,
   railway-ids.sh, and railway-domain-status.sh; anything else returns `errors`. `Inventory`
   (railway-inventory.sh) returns the fixed INVENTORY answer for workspace "ws-inventory" and an
-  authorization error for any other workspace.
+  authorization error for any other workspace. Workspace "ws-break-glass" holds the project used by
+  break-glass-redeploy.sh.
 - Cloudflare v4 (/client/v4/zones/{zone_id}…), the routes used by the cloudflare/cloudflare v5
   provider: zone, dns_records (CRUD, names returned fully qualified, CNAME allowed on "@",
   ttl 1 or 60–86 400, no proxied TXT, CNAME conflicts), settings/{ssl,always_use_https,
@@ -226,6 +227,20 @@ PG_BACKUP_STATUS_SCHEDULES = {
 }
 
 
+# Workspace "ws-break-glass" (break-glass-redeploy.sh, dry-run step 17c): the production project, its
+# two services and the image each one runs. A deployment of a digest made of "d" fails.
+BREAK_GLASS_PROJECT = {
+    "id": "p-bg", "name": "gitfacet-saas-prod", "workspaceId": "ws-break-glass",
+    "environments": [{"id": "env-bg", "name": "production"}],
+    "services": [{"id": "svc-bg-web", "name": "web"}, {"id": "svc-bg-gateway", "name": "gateway"}],
+}
+BREAK_GLASS_IMAGES = {
+    "svc-bg-web": "ghcr.io/gitfacet/gitfacet-web@sha256:" + "2" * 64,
+    "svc-bg-gateway": "ghcr.io/gitfacet/gitfacet-gateway-saas@sha256:" + "1" * 64,
+}
+BREAK_GLASS_DEPLOYMENTS = {}  # deployment id -> status
+
+
 def railway_op(op, v):
     st = RAILWAY
     if op == "Inventory":
@@ -235,6 +250,8 @@ def railway_op(op, v):
     if op == "Projects":
         if v.get("ws") == "ws-backups":
             return {"projects": edges([project_view(p) for p in PG_BACKUP_STATUS_PROJECTS.values()])}
+        if v.get("ws") == "ws-break-glass":
+            return {"projects": edges([project_view(BREAK_GLASS_PROJECT)])}
         ps = [p for p in st["projects"].values() if p["workspaceId"] == v["ws"]]
         return {"projects": edges([project_view(p) for p in ps])}
     if op == "PostgresVolumes":
@@ -342,6 +359,19 @@ def railway_op(op, v):
         logs = [{"timestamp": CF_TS, "severity": "info", "message": f"{kind} line {n} of {v['deploymentId']}"} for n in range(1, 151)]
         logs[-1]["message"] = "Error: invalid configuration: GITFACET_CONTROL_URL is required\nsecond line"
         return {"buildLogs" if op == "BuildLogs" else "deploymentLogs": logs[-int(v.get("limit") or 500):]}
+    if op == "ServiceInstance":
+        return {"serviceInstance": {"source": {"image": BREAK_GLASS_IMAGES[v["s"]], "repo": None}, "latestDeployment": None}}
+    if op == "ServiceInstanceUpdate":
+        if v["s"] not in BREAK_GLASS_IMAGES or list(v["i"]) != ["source"]:
+            raise ValueError("only the image of a known service may change")
+        BREAK_GLASS_IMAGES[v["s"]] = v["i"]["source"]["image"]
+        return {"serviceInstanceUpdate": True}
+    if op == "Deployment":
+        return {"deployment": {"id": v["id"], "status": BREAK_GLASS_DEPLOYMENTS[v["id"]]}}
+    if op == "ServiceInstanceDeployV2" and v["s"] in BREAK_GLASS_IMAGES:
+        d = f"dep-{v['s']}-{len(BREAK_GLASS_DEPLOYMENTS)}"
+        BREAK_GLASS_DEPLOYMENTS[d] = "FAILED" if BREAK_GLASS_IMAGES[v["s"]].endswith("d" * 64) else "SUCCESS"
+        return {"serviceInstanceDeployV2": d}
     if op == "ServiceInstanceDeployV2":
         d = {"id": new_id(), "status": "SUCCESS"}
         st["deployments"].setdefault((v["e"], v["s"]), []).insert(0, d)

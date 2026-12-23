@@ -11,6 +11,10 @@ Design docs: [`docs/design/infra-iac-cicd-blueprint.md`](../docs/design/infra-ia
 
 PostgreSQL backup and recovery operations: [`docs/runbooks/postgres-backup-restore.md`](../docs/runbooks/postgres-backup-restore.md).
 
+Emergency exception: when `cd-saas.yml` cannot be used, `scripts/break-glass-redeploy.sh` puts exact
+image digests back into service from an operator's machine (dry run by default):
+[`docs/runbooks/break-glass-redeploy.md`](../docs/runbooks/break-glass-redeploy.md).
+
 Vocabulary: a **root** is a directory `envs/<name>/` applied as a unit with its own **state** (the
 registry of what OpenTofu has created); a **digest** is the `sha256:…` identifier of a Docker image.
 
