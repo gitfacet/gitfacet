@@ -82,8 +82,11 @@ branch, upstream watermark, periods and both mapping roots in one Git ref transa
 checks. A branch ref MUST never become visible with an old watermark or stale metadata.
 
 After a crash before publication, unreachable staged objects MAY be pruned. After publication, all
-objects referenced by the transaction MUST be durable. Startup MUST validate every namespace and
-rebuild any namespace whose metadata, mappings or refs are inconsistent.
+objects referenced by the transaction MUST be durable. After a restart, the engine MUST validate a
+namespace before its first use, and MUST rebuild it if its metadata, mappings or refs are
+inconsistent. Opening a repository MUST NOT depend on the number of namespaces it holds. The engine
+MAY remember that a pair of mapping roots is valid, because a root names its whole content. It MUST
+forget it when any later read, including a tag read, meets damage.
 
 #### Scenario: crash during publication
 
@@ -91,6 +94,14 @@ rebuild any namespace whose metadata, mappings or refs are inconsistent.
 - **WHEN** the repository restarts
 - **THEN** the old complete transaction remains served, or the new complete transaction is rebuilt,
   and no mixed branch/metadata state is advertised
+
+#### Scenario: damaged namespace after a restart
+
+- **GIVEN** a repository with several namespaces, one of which has a damaged mapping
+- **WHEN** the gateway restarts and a caller reads another namespace
+- **THEN** that read does not wait for the damaged namespace or change it
+- **WHEN** a caller then reads the damaged namespace
+- **THEN** it is rebuilt from `main.git` before anything is served
 
 ### Requirement: MainRepository synchronization
 
@@ -112,6 +123,10 @@ changed-path Bloom filters, MIDX, repack and grace-period prune. Readers MAY con
 files while a private replacement pack set is prepared. Pruning MUST retain objects reachable from
 main branches, facet branches, metadata refs and active staging repositories.
 
+Packing and merging SHALL run in bounded steps while readers and projections continue. Merged packs
+MUST stay until every reader and projection that started before the merge has ended. Only the deletion
+of loose objects that a pack also holds MUST exclude readers and projections, in bounded intervals.
+
 There MUST be no Josh 32-pack ceiling. `MAX_HISTORY_COMMITS`, `MAX_RULE_BYTES`, `MAX_PERIODS`,
 `MAX_REBUILD_WALL_TIME`, ancestry and memory limits MUST be explicit configuration. Exceeding a
 budget SHALL produce a bounded failure or rebuild queue, never a wider view.
@@ -122,10 +137,17 @@ budget SHALL produce a bounded failure or rebuild queue, never a wider view.
 - **WHEN** projection runs
 - **THEN** bounded object traversal is used, a fallback metric is emitted and visibility is unchanged
 
+#### Scenario: backlog of a full rebuild
+
+- **GIVEN** a rebuild left more loose objects than one maintenance command can pack in time
+- **WHEN** maintenance runs while readers are active
+- **THEN** the objects are packed step by step, their loose copies stay until no reader is active, and
+  a step that fails keeps the result of the earlier ones
+
 ### Requirement: Deterministic filtered trees
 
 `filter_tree(rule_id, tree_oid, path_prefix)` SHALL memoize by that tuple, traverse entries in
-byte-name order, preserve visible blob OIDs and executable modes, apply ordinary rules to symlinks,
+byte-name order, preserve visible blob OIDs and entry modes, apply ordinary rules to symlinks,
 and preserve visible gitlinks only when already present. It MUST omit empty directories and MUST
 never copy a blob that is absent from `main.git`. If the filtered entries equal the source tree,
 the source tree OID SHALL be reused.
@@ -135,6 +157,32 @@ the source tree OID SHALL be reused.
 - **GIVEN** a main commit changes only a path outside the current period
 - **WHEN** the facet projects the commit
 - **THEN** no new facet commit is emitted and no hidden tree or blob becomes reachable
+
+### Requirement: Symbolic links stay inside the facet
+
+A projected tree SHALL hold a symbolic link only when the root `.permissions` of the same main
+commit says `symlinks: intra-facet` and the link's whole chain resolves inside that projected tree
+under the bounds of ADR-029. A link to a folder SHALL be held only when, in addition, the period
+rule selects every possible path of that folder, whether it exists or not, and the folder holds only
+regular files, none of them a policy file. Any other link MUST be omitted, without a trace of its
+target. Kept links SHALL preserve mode `120000` and their blob OID. The policy is part of the
+projection input: a commit that changes it, moves or deletes a hop, or narrows a hop's readers MUST
+be projected even when no selected path changed. Replay SHALL keep masked links in main. Read APIs MUST follow a link
+only inside the facet and answer for an unresolvable link as for a missing path. They MUST NOT list a
+link to a folder, nor follow it: the folder is listed under its own path.
+
+#### Scenario: target narrowed
+
+- **GIVEN** a facet holds `dev/link`, which points to `docs/a.md`
+- **WHEN** a main commit removes the facet's readers from `docs/`
+- **THEN** the facet commit for that change holds neither `docs/a.md` nor `dev/link`
+
+#### Scenario: linked folder partly hidden
+
+- **GIVEN** a facet holds `dev/link`, which points to the folder `docs/`
+- **WHEN** a main commit adds `docs/private/`, which the facet's readers cannot read
+- **THEN** the facet commit for that change keeps the other files of `docs/`, no longer holds
+  `dev/link`, and says nothing of `docs/private/`
 
 ### Requirement: Deterministic commit rewriting
 

@@ -36,7 +36,8 @@ This index was audited against the repository at **December 13, 2026**. The cano
 | [ADR-025](ADR-025-filtered-pull-requests.md) | Native pull requests with whole-request visibility | Proposed | December 21, 2026 |
 | [ADR-026](ADR-026-ci-secrets-and-isolated-runners.md) | Write-only CI secrets in `.permissions` and isolated Fly Machines with optional GitHub BYO | Accepted | December 22, 2026 |
 | [ADR-027](ADR-027-formal-verification-architecture.md) | Formal verification architecture, trusted computing base and scope limitations | Proposed | December 21, 2026 |
-| [ADR-029](ADR-029-intra-facet-symlinks.md) | Opt-in strictly intra-facet symbolic links | Proposed; current gateway remains fail-closed | December 21, 2026 |
+| [ADR-029](ADR-029-intra-facet-symlinks.md) | Opt-in strictly intra-facet symbolic links | Accepted; `symlinks: intra-facet` in the root `.permissions`, refused by default; files, and folders with exactly the readers of the link | December 22, 2026 |
+| [ADR-030](ADR-030-unified-runner-protocol.md) | Runner Protocol v1 for external pools, workflow v2, managed runner sizes and federated job identity | Proposed | December 22, 2026 |
 | [ADR-031](ADR-031-filtered-git-tags.md) | Filtered Git tags governed by the default branch | Proposed | December 22, 2026 |
 | [ADR-032](ADR-032-scoped-webhooks-and-audit-log.md) | Facet-scoped signed webhooks and append-only workspace security audit log | Proposed; implemented with the record | December 22, 2026 |
 

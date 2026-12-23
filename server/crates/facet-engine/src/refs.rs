@@ -302,6 +302,8 @@ pub fn commit_facet_transaction(
     Ok(())
 }
 
+/// Offline check of a whole store, for the benchmark driver: it reads every mapping of every facet.
+/// The engine checks each facet at its first use instead (`FreshnessGate::check`).
 pub fn scan_and_validate_namespaces(
     main_repo: &Path,
     facets_repo: &Path,

@@ -34,10 +34,11 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use acl::push_policy::{
-    check_branch_push, check_push, classify_upstream_failure, needs_text, render_refusals, Change,
-    Code, Entry, PushCommit, PushContext, Refusal, UpstreamFailure, MAX_RIGHTS_FILE_BYTES,
-    MODE_GITLINK,
+    check_branch_push_with_links, check_push_with_links, classify_upstream_failure, needs_text,
+    render_refusals, Change, Code, Entry, PushCommit, PushContext, Refusal, UpstreamFailure,
+    UpstreamLinks, MAX_RIGHTS_FILE_BYTES, MODE_GITLINK, MODE_SYMLINK,
 };
+use acl::symlink::{Node, MAX_TARGET_BYTES};
 use anyhow::{bail, Context, Result};
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, Response, StatusCode};
@@ -982,8 +983,14 @@ where
                 upstream_paths: &paths,
                 max_file_bytes: app.gw.cfg.max_file_bytes,
             };
+            // Links of the whole tree the push applies to, including those the caller is not
+            // shown: they can neither be overwritten nor told apart from a missing path.
+            let links = replay
+                .upstream_links(&replay_parent)
+                .await
+                .context(PushStep("upstream_links"))?;
             let refusals = if is_main {
-                check_push(&ctx, &pushed)
+                check_push_with_links(&ctx, &pushed, Some(&links))
             } else {
                 let main_paths = if policy.main_head == replay_parent {
                     &paths
@@ -997,7 +1004,14 @@ where
                     .run(&["ls-tree", "-r", "-z", "--name-only", base])
                     .await?;
                 let visible = names.split_terminator('\0').collect();
-                check_branch_push(&ctx, &pushed, &cmd.name, main_paths, &visible)
+                check_branch_push_with_links(
+                    &ctx,
+                    &pushed,
+                    &cmd.name,
+                    main_paths,
+                    &visible,
+                    Some(&links),
+                )
             };
             if !refusals.is_empty() {
                 if rewrite && !refusals.iter().any(|r| r.code == Code::Branch) {
@@ -3427,7 +3441,8 @@ impl Work {
         };
         let text = match text_of {
             Some(path)
-                if needs_text(path) && mode != MODE_GITLINK && size <= MAX_RIGHTS_FILE_BYTES =>
+                if (needs_text(path) && mode != MODE_GITLINK && size <= MAX_RIGHTS_FILE_BYTES)
+                    || (mode == MODE_SYMLINK && size <= MAX_TARGET_BYTES as u64) =>
             {
                 let bytes = self.run_bytes(&["cat-file", "blob", oid], b"").await?;
                 String::from_utf8(bytes).ok()
@@ -3440,6 +3455,99 @@ impl Work {
             size,
             text,
         }))
+    }
+
+    /// Symbolic links (with their target) and submodules of the full tree of `commit`, and the
+    /// symbolic link policy of its own root `.permissions`.
+    async fn upstream_links(&self, commit: &str) -> Result<UpstreamLinks> {
+        let listing = self
+            .run_bytes(&["ls-tree", "-r", "-z", commit], b"")
+            .await?;
+        let mut links = UpstreamLinks::default();
+        let mut targets: Vec<(String, String)> = Vec::new();
+        for row in listing.split(|b| *b == 0).filter(|row| !row.is_empty()) {
+            // "<mode> <type> <oid>\t<path>"
+            let tab = row
+                .iter()
+                .position(|b| *b == b'\t')
+                .context("unreadable tree listing")?;
+            let (meta, path) = (&row[..tab], &row[tab + 1..]);
+            let regular = meta.starts_with(b"100");
+            if regular && path != b".permissions" {
+                continue;
+            }
+            let oid = std::str::from_utf8(meta)?
+                .rsplit(' ')
+                .next()
+                .context("unreadable tree listing")?;
+            let Ok(path) = std::str::from_utf8(path) else {
+                // Pushed paths and link targets are UTF-8, so this entry is unreachable. Decoded
+                // lossily, two names could become one, or name a path that does not exist.
+                continue;
+            };
+            let path = path.to_string();
+            if regular {
+                let text = self.blob_upto(oid, MAX_RIGHTS_FILE_BYTES).await?;
+                links.policy = text
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .and_then(|text| acl::parse_permissions(&path, &text).ok()?.symlinks)
+                    .unwrap_or_default();
+            } else if meta.starts_with(b"120000 ") {
+                targets.push((path, oid.to_string()));
+            } else {
+                links.nodes.insert(path, Node::Other);
+            }
+        }
+        let oids: Vec<&str> = targets.iter().map(|(_, oid)| oid.as_str()).collect();
+        let contents = self.small_blobs(&oids, MAX_TARGET_BYTES as u64).await?;
+        for (path, oid) in targets {
+            let node = Node::Link(contents.get(&oid).cloned());
+            links.nodes.insert(path, node);
+        }
+        Ok(links)
+    }
+
+    /// Content of a blob, or `None` above `max` bytes.
+    async fn blob_upto(&self, oid: &str, max: u64) -> Result<Option<Vec<u8>>> {
+        Ok(self.small_blobs(&[oid], max).await?.remove(oid))
+    }
+
+    /// Contents of the blobs of at most `max` bytes, in a single `cat-file --batch`.
+    async fn small_blobs(&self, oids: &[&str], max: u64) -> Result<HashMap<String, Vec<u8>>> {
+        let sizes = self.sizes(oids).await?;
+        let mut input = String::new();
+        for (oid, _) in sizes.iter().filter(|(_, size)| **size <= max) {
+            input.push_str(oid);
+            input.push('\n');
+        }
+        let mut contents = HashMap::new();
+        if input.is_empty() {
+            return Ok(contents);
+        }
+        let out = self
+            .run_bytes(&["cat-file", "--batch"], input.as_bytes())
+            .await?;
+        // "<oid> blob <size>\n<content>\n", repeated.
+        let mut rest = out.as_slice();
+        while !rest.is_empty() {
+            let end = rest
+                .iter()
+                .position(|b| *b == b'\n')
+                .context("unreadable object")?;
+            let header = std::str::from_utf8(&rest[..end])?;
+            let mut fields = header.split(' ');
+            let (Some(oid), Some("blob"), Some(size)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                bail!("unreadable object");
+            };
+            let size: usize = size.parse().context("unreadable size")?;
+            let body = &rest[end + 1..];
+            anyhow::ensure!(body.len() > size, "truncated object");
+            contents.insert(oid.to_string(), body[..size].to_vec());
+            rest = &body[size + 1..];
+        }
+        Ok(contents)
     }
 
     async fn sizes(&self, oids: &[&str]) -> Result<HashMap<String, u64>> {
@@ -5385,6 +5493,61 @@ Done\n";
         )
         .is_err());
         assert!(parse_raw_diff(b"").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn upstream_links_reads_symlinks_and_skips_their_non_utf8_paths() {
+        let state = std::env::temp_dir().join(format!("git-acl-links-{}", std::process::id()));
+        let work = Work::new(&state, None).await.unwrap();
+        let id = |b: Vec<u8>| String::from_utf8(b).unwrap().trim().to_string();
+        let mut blobs = Vec::new();
+        for text in ["version: 2\nsymlinks: intra-facet\n", "a.md"] {
+            blobs.push(id(work
+                .run_bytes(&["hash-object", "-w", "--stdin"], text.as_bytes())
+                .await
+                .unwrap()));
+        }
+        let (rules, target) = (&blobs[0], &blobs[1]);
+        let submodule = "1".repeat(40);
+        let mut index = format!(
+            "100644 {rules}\t.permissions\0100644 {target}\tdev/a.md\0\
+             120000 {target}\tdev/link\0160000 {submodule}\tdev/module\0"
+        )
+        .into_bytes();
+        // Decoded lossily, the names of each pair would become the same key.
+        for entry in [
+            format!("120000 {target}"),
+            format!("160000 {submodule}"),
+            format!("100644 {target}"),
+        ] {
+            for name in [b"\xfe", b"\xff"] {
+                index.extend_from_slice(format!("{entry}\tdev/{}-", &entry[..6]).as_bytes());
+                index.extend_from_slice(name);
+                index.push(0);
+            }
+        }
+        work.run_index(&["update-index", "-z", "--add", "--index-info"], &index)
+            .await
+            .unwrap();
+        let tree = id(work
+            .run_index(&["write-tree", "--missing-ok"], b"")
+            .await
+            .unwrap());
+        let listed = work
+            .run_bytes(&["ls-tree", "-r", "-z", &tree], b"")
+            .await
+            .unwrap();
+        assert_eq!(listed.iter().filter(|b| **b == 0).count(), 10);
+
+        let links = work.upstream_links(&tree).await.unwrap();
+        assert_eq!(links.policy, acl::SymlinkPolicy::IntraFacet);
+        assert_eq!(
+            links.nodes.into_iter().collect::<Vec<_>>(),
+            [
+                ("dev/link".to_string(), Node::Link(Some(b"a.md".to_vec()))),
+                ("dev/module".to_string(), Node::Other),
+            ]
+        );
     }
 
     #[tokio::test]

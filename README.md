@@ -38,7 +38,7 @@ Decisions: [native engine](docs/adr/ADR-021-materialized-facets-engine.md), [bra
 ### Not supported
 
 - **Git LFS**: its endpoints answer 404, and a pointer file committed with ordinary Git is treated as a normal file.
-- **Submodules and symbolic links**: a push that adds one is refused.
+- **Submodules and symbolic links**: a push that adds one is refused. The root `.permissions` can allow symbolic links that stay among the same readers ([ADR-029](docs/adr/ADR-029-intra-facet-symlinks.md)).
 - **Readable secrets (`secrets.local`)**: the name is reserved and refused.
 - **Service accounts on MCP**: they use Git and `gfct`.
 
@@ -50,7 +50,7 @@ GitHub remains the upstream source of truth. Anyone with direct access to that r
 |---|---|
 | Lean 4.36.0 | 62 theorems about a mathematical model of the rules, history, projection and pushes |
 | Stateright | Every state of six bounded concurrency models (M1–M6): stale rules, tenant separation, push races, and so on |
-| Kani | 17 bounded proofs that run on the Rust code itself |
+| Kani | 22 bounded proofs that run on the Rust code itself |
 | Conformance and Proptest | 40 shared scenarios, plus random comparisons between the Rust code and the Lean model |
 
 These results do not prove the whole product: the YAML parser, Git, PostgreSQL, the web app and GitHub are trusted, not proven. Scope and limits: [`formal/README.md`](formal/README.md).

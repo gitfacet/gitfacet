@@ -3,7 +3,7 @@
 use crate::{
     bloom, commit,
     layout::{FacetRepository, MainRepository},
-    mapping, periods_codec, refs, tree, EngineConfig, EngineError,
+    links, mapping, periods_codec, refs, tree, EngineConfig, EngineError,
 };
 use gitacl_core::{Checkpoint, Oid, ProjectOutcome, ProjectRequest, ProjectionMode, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -502,9 +502,7 @@ fn find_reusable_checkpoint(
         }
         let f2m = refs::read_ref(repo, &refs::f2m_ref(&hash)).ok()??;
         let m2f = refs::read_ref(repo, &refs::m2f_ref(&hash)).ok()??;
-        let mut valid = HashSet::new();
-        mapping::validate_with_repo(repo, f2m, &mut valid).ok()?;
-        mapping::validate_with_repo(repo, m2f, &mut valid).ok()?;
+        facets.valid_mappings.check(repo, hash, f2m, m2f).ok()?;
         if mapping::lookup_m2f(facets.path(), m2f, last_upstream).ok()? != facet_tip {
             return None;
         }
@@ -581,6 +579,7 @@ pub fn project_facet(
     .map_err(|_| EngineError::InvalidRules)?;
     let main_repo = main.open()?;
     let facet_repo = facets.open()?;
+    let generation = facets.valid_mappings.generation()?;
     main_repo
         .find_commit(id(request.target_head))
         .map_err(|_| EngineError::Unavailable)?;
@@ -635,6 +634,7 @@ pub fn project_facet(
     let mut f2m_updates = Vec::new();
     let mut m2f_updates = Vec::new();
     let mut cache = tree::TreeFilterCache::default();
+    let mut links = links::LinkMask::default();
     let mut facet_trees: HashMap<Oid, Oid> = HashMap::new();
     let compiled_rules: Vec<_> = request
         .periods
@@ -691,6 +691,12 @@ pub fn project_facet(
             meta.tree,
             "",
         )?;
+        let filtered = match filtered {
+            Some(tree) if cache.links_seen => {
+                links.mask(&facet_repo, &compiled_rules[rule_idx], meta.tree, tree)?
+            }
+            filtered => filtered,
+        };
         let mut facet_parents = Vec::new();
         let mut seen = HashSet::new();
         for &parent in &meta.parents {
@@ -793,6 +799,10 @@ pub fn project_facet(
         old_f2m,
         old_m2f,
     )?;
+    // Built from nothing or from checked roots, so there is nothing left to check.
+    facets
+        .valid_mappings
+        .insert(generation, *hash, f2m_root, m2f_root);
     if let Ok(mut indices) = facets.active_rules.lock() {
         if indices.len() >= 4096 {
             indices.clear();

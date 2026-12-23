@@ -81,3 +81,57 @@ settle_reason() { # settle_reason <packs> <loose>
 [ "$(settle_reason "$packs" 0)" = deadline ]
 [ "$(settle_reason 0 "$loose")" = deadline ]
 echo "maintenance settle thresholds ok"
+
+# fsck_store: a failure while the store changes is tried again, any other one is damage.
+docker() {
+  case "$*" in
+    *" fsck "*)
+      echo attempt >>"$tmp_dir/fsck-attempts"
+      [ "$(wc -l <"$tmp_dir/fsck-attempts")" -gt "$bad_attempts" ] || { echo "failed to load pack"; return 1; }
+      ;;
+    *)
+      echo state >>"$tmp_dir/fsck-states"
+      seq "$(wc -l <"$tmp_dir/fsck-states")" | head -n "$changes" | tail -n 1
+      ;;
+  esac
+}
+fsck_attempts() { # fsck_attempts <failing attempts> <times the store changes> [deadline]
+  bad_attempts="$1" changes="$(($2 + 1))"
+  : >"$tmp_dir/fsck-attempts"
+  : >"$tmp_dir/fsck-states"
+  FSCK_RETRY_SECS=0 FSCK_DEADLINE_SECS="${3:-60}" \
+    fsck_store unused facets.git "$tmp_dir/fsck.log" 2>/dev/null && rc=0 || rc=$?
+  echo "$rc $(wc -l <"$tmp_dir/fsck-attempts" | tr -d ' ')"
+}
+[ "$(fsck_attempts 0 9)" = "0 1" ]
+[ "$(fsck_attempts 4 9)" = "0 5" ]
+[ "$(fsck_attempts 99 0)" = "1 1" ]
+[ "$(fsck_attempts 99 3)" = "1 4" ]
+grep -Fxq 'failed to load pack' "$tmp_dir/fsck.log"
+[ "$(fsck_attempts 99 9 0)" = "1 1" ]
+grep -Fxq 'the store never stayed unchanged during a fsck attempt' "$tmp_dir/fsck.log"
+echo "store verification attempts ok"
+
+# store_state: facets.git borrows the objects of main.git, so a change there counts too.
+docker() { shift 2 && "$@"; } # docker exec <container> <command...>, run here
+stores="$tmp_dir/stores"
+git init -q --bare "$stores/main.git"
+git init -q --bare "$stores/facets.git"
+echo ../../main.git/objects >"$stores/facets.git/objects/info/alternates"
+state_is_new() { # state_is_new <what changed>: the state of facets.git differs from the last one
+  local state
+  state="$(store_state unused "$stores/facets.git")"
+  [ "$state" != "$last_state" ] || { echo "store_state missed: $1"; return 1; }
+  last_state="$state"
+}
+last_state=""
+state_is_new "first state"
+[ "$(store_state unused "$stores/facets.git")" = "$last_state" ]
+borrowed="$(echo borrowed | git --git-dir="$stores/main.git" hash-object -w --stdin)"
+state_is_new "loose object added to main.git"
+echo "$borrowed" | git --git-dir="$stores/main.git" pack-objects -q "$stores/main.git/objects/pack/pack" >/dev/null
+git --git-dir="$stores/main.git" prune-packed -q
+state_is_new "object of main.git moved to a pack"
+echo own | git --git-dir="$stores/facets.git" hash-object -w --stdin >/dev/null
+state_is_new "loose object added to facets.git"
+echo "store state with borrowed objects ok"

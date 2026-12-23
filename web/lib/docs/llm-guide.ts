@@ -159,7 +159,7 @@ Standard Git clones and pushes go through the \`gfct\` CLI (OAuth for people, cl
   - \`fast-forward\` (\`fetch first\`): run \`gfct sync\` (or \`git pull --rebase --depth=1\` in a shallow clone) and push again; never force-push.
   - \`merge\`: linearize with \`git pull --rebase\` (never \`git pull --no-rebase\`).
   - \`branch\`: tags and multi-ref pushes are refused. Push a visible branch only under the main-governed branch rules.
-  - \`format\`: fix invalid \`.permissions\`/\`.org/*.yaml\`, reserved/ambiguous filename, or disallowed symlink/submodule, amend the offending commit, and push again.
+  - \`format\`: fix invalid \`.permissions\`/\`.org/*.yaml\`, reserved/ambiguous filename, submodule, or symlink (refused unless the root \`.permissions\` says \`symlinks: intra-facet\`; then only relative links to a file every reader of the link can read, or to a folder of plain files with exactly the same readers), amend the offending commit, and push again.
   - \`file-too-large\` (> 100 MiB; Git LFS unsupported) / \`push-too-large\` (> 256 MiB): remove oversized files from every unpushed commit or push in smaller batches.
   - \`rate-limit\` (HTTP \`429\`): wait ~60 s and push fewer batches.
   - \`empty-commit\`: drop empty commits via \`git rebase origin/main\`.

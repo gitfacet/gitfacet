@@ -273,6 +273,7 @@ where
                 taggable_commit(&main, &facets, &policy_, &heads, facet)
             })
             .await?
+            .inspect_err(|_| self.gw.facets.recheck_facets(&key))
             .context(PushStep("tag_target"))?;
             let Some(source) = source else {
                 return refuse(Code::Unauthorized, CREATE_DENIED);

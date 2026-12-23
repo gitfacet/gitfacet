@@ -1181,5 +1181,107 @@
     "originGuardFile": "lib/backup-settings.ts",
     "originGuardSymbol": "backupSettings",
     "notes": "PUT exports the full history of main to a private, empty GitHub repository of a connected account."
+  },
+  {
+    "file": "app/api/org/workspace/runner-pools/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "currentSession",
+    "tenantGuard": "runnerPoolSettings checks isAdmin and scopes every statement to the session organization's workspace",
+    "aclGuard": "n/a",
+    "originGuard": "checkOrigin",
+    "contentExposure": "metadata-only",
+    "notes": "POST returns the first registration token once.",
+    "originGuardFile": "lib/ci-runner-pool-settings.ts",
+    "originGuardSymbol": "runnerPoolSettings"
+  },
+  {
+    "file": "app/api/org/workspace/runner-pools/[poolId]/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "currentSession",
+    "tenantGuard": "runnerPoolSettings checks isAdmin and scopes every statement to the session organization's workspace",
+    "aclGuard": "n/a",
+    "originGuard": "checkOrigin",
+    "contentExposure": "metadata-only",
+    "notes": "DELETE disables the pool. A new encryption key deletes its ciphertexts.",
+    "originGuardFile": "lib/ci-runner-pool-settings.ts",
+    "originGuardSymbol": "runnerPoolSettings"
+  },
+  {
+    "file": "app/api/org/workspace/runner-pools/[poolId]/tokens/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "currentSession",
+    "tenantGuard": "runnerPoolSettings checks isAdmin and scopes every statement to the session organization's workspace",
+    "aclGuard": "n/a",
+    "originGuard": "checkOrigin",
+    "contentExposure": "metadata-only",
+    "notes": "The registration token is returned once and stored hashed.",
+    "originGuardFile": "lib/ci-runner-pool-settings.ts",
+    "originGuardSymbol": "runnerPoolSettings"
+  },
+  {
+    "file": "app/api/org/workspace/runner-pools/[poolId]/runners/[runnerId]/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "currentSession",
+    "tenantGuard": "runnerPoolSettings checks isAdmin and scopes every statement to the session organization's workspace",
+    "aclGuard": "n/a",
+    "originGuard": "checkOrigin",
+    "contentExposure": "metadata-only",
+    "notes": "DELETE revokes a runner.",
+    "originGuardFile": "lib/ci-runner-pool-settings.ts",
+    "originGuardSymbol": "runnerPoolSettings"
+  },
+  {
+    "file": "app/api/v1/runner/register/route.ts",
+    "kind": "api-route",
+    "surface": "internal-ci",
+    "auth": "registerRunner + single-use registration token",
+    "tenantGuard": "pool and workspace come from the token row",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-registration-token",
+    "contentExposure": "none"
+  },
+  {
+    "file": "app/api/v1/runner/poll/route.ts",
+    "kind": "api-route",
+    "surface": "internal-ci",
+    "auth": "authenticateRunner: Ed25519 signature + single-use nonce",
+    "tenantGuard": "leaseJob filters by the runner's workspace and pool",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-runner-signature",
+    "contentExposure": "none"
+  },
+  {
+    "file": "app/api/v1/runner/claim/route.ts",
+    "kind": "api-route",
+    "surface": "internal-ci",
+    "auth": "authenticateRunner: Ed25519 signature + single-use nonce",
+    "tenantGuard": "holdsLease + consumePoolRun bind job, lease, runner, pool and workspace",
+    "aclGuard": "claimVerifiedRun revalidates workflow digest, agent and pusher rights at main",
+    "originGuard": "exempt-runner-signature",
+    "contentExposure": "ci-job-credentials"
+  },
+  {
+    "file": "app/api/oidc/ci/.well-known/openid-configuration/route.ts",
+    "kind": "api-route",
+    "surface": "public",
+    "auth": "none",
+    "tenantGuard": "none-public",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/oidc/ci/.well-known/jwks.json/route.ts",
+    "kind": "api-route",
+    "surface": "public",
+    "auth": "none",
+    "tenantGuard": "none-public",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "metadata-only"
   }
 ]

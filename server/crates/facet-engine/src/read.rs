@@ -5,6 +5,8 @@ use std::path::Path;
 use gitacl_core::{EngineError, FacetBlob, FacetTree, FacetTreeEntry, Oid};
 use gix::bstr::ByteSlice;
 
+use crate::links::LinkMask;
+
 const MAX_BLOB_BYTES: u64 = 2 * 1024 * 1024;
 
 fn safe_path(path: &str) -> bool {
@@ -31,8 +33,10 @@ pub fn share_visible_ancestor(path: &Path, left: Oid, right: Oid) -> Result<bool
 
 fn walk_tree(
     repo: &gix::Repository,
+    root: gix::ObjectId,
     tree_id: gix::ObjectId,
     prefix: &str,
+    links: &mut LinkMask,
     out: &mut Vec<FacetTreeEntry>,
 ) -> Result<(), EngineError> {
     let found = repo
@@ -50,8 +54,24 @@ fn walk_tree(
         } else {
             format!("{prefix}/{name}")
         };
-        if entry.mode.is_link() || entry.mode.is_commit() {
+        if entry.mode.is_commit() {
             return Err(EngineError::CorruptMetadata);
+        }
+        if entry.mode.is_link() {
+            // Described as the file it leads to, which is what reading it returns. A link that
+            // leads nowhere in this facet is not listed, like any path its reader cannot see. Nor
+            // is a link to a folder: that folder is listed once, under its own name, and is the
+            // only place where its files can be read, changed or given other rights.
+            if let Some(file) = links.file(repo, root, &path)? {
+                let (sha, size) = file_entry(repo, file)?;
+                out.push(FacetTreeEntry {
+                    path,
+                    is_dir: false,
+                    size: Some(size),
+                    sha: Some(sha),
+                });
+            }
+            continue;
         }
         if entry.mode.is_tree() {
             out.push(FacetTreeEntry {
@@ -60,20 +80,14 @@ fn walk_tree(
                 size: None,
                 sha: None,
             });
-            walk_tree(repo, entry.oid.to_owned(), &path, out)?;
+            walk_tree(repo, root, entry.oid.to_owned(), &path, links, out)?;
         } else if entry.mode.is_blob() {
-            let size = repo
-                .find_header(entry.oid.to_owned())
-                .map_err(|_| EngineError::CorruptMetadata)?
-                .size();
+            let (sha, size) = file_entry(repo, entry.oid.to_owned())?;
             out.push(FacetTreeEntry {
                 path,
                 is_dir: false,
                 size: Some(size),
-                sha: Some(
-                    Oid::from_hex(&entry.oid.to_string())
-                        .map_err(|_| EngineError::CorruptMetadata)?,
-                ),
+                sha: Some(sha),
             });
         } else {
             return Err(EngineError::CorruptMetadata);
@@ -89,7 +103,9 @@ pub fn tree(path: &Path, facet_commit: Oid) -> Result<FacetTree, EngineError> {
         .map_err(|_| EngineError::CorruptMetadata)?;
     let tree_id = commit.tree_id().map_err(|_| EngineError::CorruptMetadata)?;
     let mut entries = Vec::new();
-    walk_tree(&repo, tree_id.into(), "", &mut entries)?;
+    let root = tree_id.detach();
+    let mut links = LinkMask::default();
+    walk_tree(&repo, root, root, "", &mut links, &mut entries)?;
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(FacetTree { entries })
 }
@@ -129,41 +145,21 @@ fn resolve_blob(
     let commit = repo
         .find_commit(object_id(commit))
         .map_err(|_| EngineError::CorruptMetadata)?;
-    let mut tree = repo
-        .find_tree(commit.tree_id().map_err(|_| EngineError::CorruptMetadata)?)
-        .map_err(|_| EngineError::CorruptMetadata)?;
-    let segments: Vec<&str> = path.split('/').collect();
-    for (index, segment) in segments.iter().enumerate() {
-        let entry = tree
-            .decode()
-            .map_err(|_| EngineError::CorruptMetadata)?
-            .entries
-            .into_iter()
-            .find(|entry| entry.filename.as_bytes() == segment.as_bytes());
-        let Some(entry) = entry else { return Ok(None) };
-        if entry.mode.is_link() || entry.mode.is_commit() {
-            return Ok(None);
-        }
-        if index + 1 == segments.len() {
-            if !entry.mode.is_blob() {
-                return Ok(None);
-            }
-            let oid =
-                Oid::from_hex(&entry.oid.to_string()).map_err(|_| EngineError::CorruptMetadata)?;
-            let size = repo
-                .find_header(entry.oid)
-                .map_err(|_| EngineError::CorruptMetadata)?
-                .size();
-            return Ok(Some((oid, size)));
-        }
-        if !entry.mode.is_tree() {
-            return Ok(None);
-        }
-        tree = repo
-            .find_tree(entry.oid)
-            .map_err(|_| EngineError::CorruptMetadata)?;
-    }
-    Ok(None)
+    let root = commit.tree_id().map_err(|_| EngineError::CorruptMetadata)?;
+    let Some(file) = LinkMask::default().file(repo, root.detach(), path)? else {
+        return Ok(None);
+    };
+    file_entry(repo, file).map(Some)
+}
+
+/// Object id and size of a file.
+fn file_entry(repo: &gix::Repository, file: gix::ObjectId) -> Result<(Oid, u64), EngineError> {
+    let oid = Oid::from_hex(&file.to_string()).map_err(|_| EngineError::CorruptMetadata)?;
+    let size = repo
+        .find_header(file)
+        .map_err(|_| EngineError::CorruptMetadata)?
+        .size();
+    Ok((oid, size))
 }
 
 pub fn blob(

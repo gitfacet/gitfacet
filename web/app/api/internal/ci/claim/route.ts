@@ -8,6 +8,8 @@ import { runnerTarget } from "@/lib/server/ci-secrets";
 import { readableRepo } from "@/lib/server/repo-write";
 import { machineClient } from "@/lib/server/session";
 import { gatewayUrl } from "@/lib/server/env";
+import { CiJobOidcNotConfiguredError } from "@/lib/ci-job-oidc";
+import { mintIdToken } from "@/lib/server/ci-job-oidc";
 
 const input = z.strictObject({ job_id: z.string().regex(/^[0-9A-HJKMNP-TV-Z]{26}$/), oidc_token: z.union([z.string().min(1), z.strictObject({ value: z.string().min(1) })]) });
 const headers = { "Cache-Control": "no-store" };
@@ -43,8 +45,17 @@ export async function POST(req: Request) {
         if (refused.rowCount) await syncCiCheckRun(tx, { ...run, status: "refused" });
       }),
       consume: (...args) => withTransaction(tx => consumeCiRun(tx, ...args)),
+      mintIdToken,
       mintJwt: async (machineId, seconds, claims) => machineClient().mintJwt(machineId, seconds, undefined, claims),
     }, parsed.data);
     return Response.json(result, { headers });
-  } catch (e) { if (e instanceof CiClaimRefused) return Response.json({ error: "claim_refused" }, { status: 403, headers }); throw e; }
+  } catch (e) {
+    if (e instanceof CiClaimRefused) return Response.json({ error: "claim_refused" }, { status: 403, headers });
+    // A key that is set but unusable. The run stays queued until its deadline.
+    if (e instanceof CiJobOidcNotConfiguredError) {
+      console.error("CI job identity unavailable:", e.message);
+      return Response.json({ error: "ci_job_oidc_not_configured" }, { status: 503, headers });
+    }
+    throw e;
+  }
 }

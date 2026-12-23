@@ -230,6 +230,60 @@ fn rejects_symlinks() {
     fs::remove_dir_all(root).expect("remove fixture");
 }
 
+#[cfg(unix)]
+#[test]
+fn accepts_only_intra_facet_symlinks_once_the_root_opts_in() {
+    let root = fixture();
+    let policy = fs::read_to_string(root.join(".permissions")).expect("read policy");
+    fs::write(
+        root.join(".permissions"),
+        format!("{policy}symlinks: intra-facet\n"),
+    )
+    .expect("opt in");
+    fs::write(root.join("target.txt"), "text\n").expect("write target");
+    for (file, text) in [
+        ("skills/review/SKILL.md", "text\n"),
+        ("skills/review/references/a.md", "text\n"),
+        ("ruled/f.md", "text\n"),
+        ("ruled/sub/.permissions", "version: 2\ninherit: true\n"),
+        ("linked/f.md", "text\n"),
+    ] {
+        fs::create_dir_all(root.join(file).parent().unwrap()).expect("create folder");
+        fs::write(root.join(file), text).expect("write file");
+    }
+    std::os::unix::fs::symlink("f.md", root.join("linked/inner")).expect("link in a folder");
+    fs::create_dir(root.join("empty")).expect("create empty folder");
+    let link = root.join("link.txt");
+    for (target, accepted) in [
+        ("target.txt", true),
+        ("missing.txt", false),
+        ("../outside.txt", false),
+        ("/etc/passwd", false),
+        (".permissions", false),
+        ("skills/review", true),
+        ("skills", true),
+        ("skills/", false),
+        ("ruled", false),
+        ("ruled/sub", false),
+        ("linked", false),
+        ("linked/inner", true),
+        ("empty", false),
+        (".org", false),
+        (".", false),
+    ] {
+        std::os::unix::fs::symlink(target, &link).expect("create symlink");
+        let output = Command::new(env!("CARGO_BIN_EXE_gfct"))
+            .args(["validate", root.to_str().unwrap()])
+            .output()
+            .expect("run validator on symlink fixture");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), accepted, "{target}: {stderr}");
+        assert_eq!(stderr.contains("link.txt"), !accepted, "{target}: {stderr}");
+        fs::remove_file(&link).expect("remove symlink");
+    }
+    fs::remove_dir_all(root).expect("remove fixture");
+}
+
 #[test]
 fn rejects_non_utf8_empty_group_admin_undefined_member_and_git_submodule() {
     // Non-UTF-8 policy file.

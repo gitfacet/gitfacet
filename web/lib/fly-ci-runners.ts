@@ -1,5 +1,6 @@
 import { deriveNoSecretRunnerRepo, deriveSecretRunnerRepo, RunnerRepoNotFoundError } from "./ci-runners.ts";
-import { validSecretName } from "./ci-secret-policy.ts";
+import { safeJobEnvName, validSecretName } from "./ci-secret-policy.ts";
+import { DEFAULT_RUNS_ON, type ManagedSize } from "./ci-workflow.ts";
 import { FLY_ORG, type FlyCiConfig } from "./fly-ci-config.ts";
 
 export function deriveFlySecretApp(workspaceId: string, repoId: string, folder: string) {
@@ -9,22 +10,19 @@ export function deriveFlyNoSecretApp(workspaceId: string, repoId: string) {
   return "gfct-" + deriveNoSecretRunnerRepo(workspaceId, repoId);
 }
 
-// Process secrets are present before the first instruction of the runner. Never
-// let a declaration configure its loader, shell, HTTP client or Git transport.
-const reservedNames = new Set([
-  "CI", "PATH", "HOME", "PWD", "OLDPWD", "SHLVL", "SHELLOPTS", "ENV", "IFS", "CDPATH", "PS4",
-  "LANG", "LANGUAGE", "TMPDIR", "TZ", "LOCPATH", "CALLBACK_TOKEN", "ALL_PROXY", "HTTP_PROXY",
-  "HTTPS_PROXY", "NO_PROXY",
-]);
-const reservedPrefixes = /^(?:FLY_|LD_|DYLD_|BASH|GIT_|CURL_|PYTHON|SSL_|LC_|MALLOC_|GCONV_|OPENSSL_)/;
-
-export function safeFlySecret(name: string) {
-  return validSecretName(name) && !reservedNames.has(name) && !reservedPrefixes.test(name);
-}
+// Process secrets are present before the first instruction of the runner: the reserved names
+// protect its loader, shell, HTTP client and Git transport.
+export const safeFlySecret = safeJobEnvName;
 
 export type LaunchInput = {
   jobId: string; image: string; audience: string; ciUrl: string; noSecret: boolean;
-  allowlist: readonly string[]; minSecretsVersion?: number;
+  allowlist: readonly string[]; minSecretsVersion?: number; size?: ManagedSize;
+};
+
+const guests: Record<ManagedSize, { cpu_kind: "shared" | "performance"; cpus: number; memory_mb: number }> = {
+  "managed:small": { cpu_kind: "shared", cpus: 2, memory_mb: 2048 },
+  "managed:medium": { cpu_kind: "performance", cpus: 4, memory_mb: 8192 },
+  "managed:large": { cpu_kind: "performance", cpus: 8, memory_mb: 16384 },
 };
 
 function appPath(app: string) {
@@ -83,7 +81,7 @@ export function createFlyCiClient(config: Pick<FlyCiConfig, "token" | "apiUrl" |
         region: config.region, skip_secrets: input.noSecret, min_secrets_version: input.minSecretsVersion,
         config: {
           image: input.image, auto_destroy: true, restart: { policy: "no" },
-          guest: { cpu_kind: "shared", cpus: 1, memory_mb: 512 },
+          guest: guests[input.size ?? DEFAULT_RUNS_ON],
           env: { GITFACET_CI_URL: input.ciUrl, GITFACET_JOB_ID: input.jobId, GITFACET_OIDC_AUDIENCE: input.audience },
           processes: [{ name: "ci", ignore_app_secrets: true, secrets: names.map(name => ({ env_var: name, name })) }],
         },

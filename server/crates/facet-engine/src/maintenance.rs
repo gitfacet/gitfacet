@@ -1,7 +1,8 @@
 //! Native Git maintenance with reader and writer safety.
 use crate::{layout::FacetRepository, refs, sync::CommandError, EngineError};
 use gitacl_core::{log_id, EngineHealth, Sha256};
-use std::collections::HashSet;
+use gix::ObjectId;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -66,7 +67,6 @@ impl MaintenanceStats {
 pub(crate) enum Event {
     Readers,
     ReaderWaitExpired,
-    Permit,
     Writer,
     Disk,
     Completed,
@@ -81,8 +81,12 @@ pub(crate) struct Run<'a> {
     started: std::time::Instant,
     pub before: RepositoryMeasurement,
     pub after: Option<RepositoryMeasurement>,
+    /// Longest time this pass kept projections waiting.
     pub exclusive_ms: u64,
+    pub slices: u64,
     pub commit_graph_ok: Option<bool>,
+    deferred_readers: bool,
+    deferred_writer: bool,
 }
 
 impl<'a> Run<'a> {
@@ -95,8 +99,30 @@ impl<'a> Run<'a> {
             before: RepositoryMeasurement::default(),
             after: None,
             exclusive_ms: 0,
+            slices: 0,
             commit_graph_ok: None,
+            deferred_readers: false,
+            deferred_writer: false,
         }
+    }
+
+    /// Record why the pass waits, once per wait window.
+    pub fn defer(&mut self, event: Event) {
+        let seen = match event {
+            Event::Readers => &mut self.deferred_readers,
+            _ => &mut self.deferred_writer,
+        };
+        if !std::mem::replace(seen, true) {
+            self.record(event);
+        }
+    }
+
+    pub fn wait_expired(&mut self) {
+        if self.facets.active_readers() != 0 {
+            self.record(Event::ReaderWaitExpired);
+        }
+        self.deferred_readers = false;
+        self.deferred_writer = false;
     }
 
     pub fn record(&self, event: Event) {
@@ -105,7 +131,6 @@ impl<'a> Run<'a> {
         let (reason, counter) = match event {
             Readers => ("readers", Some(&stats.deferred_readers_total)),
             ReaderWaitExpired => ("reader_wait_expired", None),
-            Permit => ("permit", None),
             Writer => ("writer", Some(&stats.deferred_writer_total)),
             Disk => ("disk", Some(&stats.skipped_total)),
             Completed => ("threshold", Some(&stats.runs_total)),
@@ -129,6 +154,7 @@ impl<'a> Run<'a> {
                     loose_before = self.before.loose, loose_after = after.loose,
                     duration_ms = self.started.elapsed().as_millis() as u64,
                     exclusive_ms = self.exclusive_ms,
+                    slices = self.slices,
                     commit_graph_ok = self.commit_graph_ok,
                     runs_total = totals.runs_total,
                     deferred_readers_total = totals.deferred_readers_total,
@@ -154,34 +180,24 @@ pub struct RepositoryMeasurement {
     pub loose: usize,
     /// On-disk size of local loose objects and packs, excluding indexes and alternates.
     pub bytes: u64,
-    largest_pack: u64,
 }
 
-impl RepositoryMeasurement {
-    pub(crate) fn has_repack_space(self, available: u64) -> bool {
-        // Geometric maintenance normally leaves the largest pack in place.
-        // Allow extra space for index files and Git's temporary files.
-        const RESERVE: u64 = 16 * 1024 * 1024;
-        let needed = self
-            .bytes
-            .saturating_sub(self.largest_pack)
-            .saturating_add(RESERVE);
-        available >= needed
-    }
+const MIB: u64 = 1024 * 1024;
+/// Extra space for index files and Git's temporary files.
+const RESERVE: u64 = 16 * MIB;
+/// Pack bytes merged by one command. Larger packs stay as they are, so a merge takes as long on
+/// a large store as on a small one.
+const MERGE_BATCH: u64 = 256 * MIB;
+
+/// Git adds packs smaller than the batch until it is full, so it stays below twice its size.
+fn merge_space(pack_bytes: u64) -> u64 {
+    pack_bytes.min(2 * MERGE_BATCH) + RESERVE
 }
 
 #[test]
-fn disk_gate_excludes_the_largest_pack() {
-    const MIB: u64 = 1024 * 1024;
-    let largest_pack = 100 * 1024 * MIB;
-    let m = RepositoryMeasurement {
-        packs: 3,
-        loose: 12,
-        bytes: largest_pack + 9 * MIB,
-        largest_pack,
-    };
-    assert!(m.has_repack_space(25 * MIB));
-    assert!(!m.has_repack_space(25 * MIB - 1));
+fn merge_space_does_not_grow_with_the_store() {
+    assert_eq!(merge_space(9 * MIB), 25 * MIB);
+    assert_eq!(merge_space(100 * 1024 * MIB), 528 * MIB);
 }
 
 fn packs(path: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
@@ -214,35 +230,109 @@ pub fn measure_repository(path: &Path) -> RepositoryMeasurement {
         let bytes = pack.metadata().map_or(0, |meta| meta.len());
         m.packs += 1;
         m.bytes = m.bytes.saturating_add(bytes);
-        m.largest_pack = m.largest_pack.max(bytes);
     }
-    let hex = |name: &std::ffi::OsStr, len| {
-        name.len() == len && name.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit)
-    };
-    for dir in std::fs::read_dir(path.join("objects"))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        if !hex(&dir.file_name(), 2) {
-            continue;
-        }
-        for file in std::fs::read_dir(dir.path())
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            if hex(&file.file_name(), 38) {
-                m.loose += 1;
-                m.bytes = m
-                    .bytes
-                    .saturating_add(file.metadata().map_or(0, |meta| meta.len()));
-            }
-        }
+    for (_, file) in loose_objects(path) {
+        m.loose += 1;
+        m.bytes = m
+            .bytes
+            .saturating_add(file.metadata().map_or(0, |meta| meta.len()));
     }
     m
 }
 
+/// Local loose objects, one fan-out directory at a time.
+fn loose_objects(path: &Path) -> impl Iterator<Item = (ObjectId, std::fs::DirEntry)> {
+    std::fs::read_dir(path.join("objects"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|dir| dir.file_name().len() == 2)
+        .flat_map(|dir| {
+            let prefix = dir.file_name();
+            std::fs::read_dir(dir.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(move |file| {
+                    let mut id = prefix.clone();
+                    id.push(file.file_name());
+                    let id = ObjectId::from_hex(id.as_encoded_bytes()).ok()?;
+                    Some((id, file))
+                })
+        })
+}
+
+fn loose_path(path: &Path, id: &ObjectId) -> PathBuf {
+    let hex = id.to_hex().to_string();
+    path.join("objects").join(&hex[..2]).join(&hex[2..])
+}
+
+/// Loose objects that the current pass has not put into a pack yet.
+pub(crate) fn backlog(path: &Path, packed: &BTreeSet<ObjectId>) -> Vec<ObjectId> {
+    loose_objects(path)
+        .map(|(id, _)| id)
+        .filter(|id| !packed.contains(id))
+        .collect()
+}
+
+/// Delete the loose copies of `packed` objects while `more` allows it, and forget them.
+///
+/// The caller keeps readers and projections out. gix looks a loose file up twice, and reports a
+/// missing object when the file disappears in between, even though a pack holds the object.
+pub(crate) fn delete_loose(
+    path: &Path,
+    packed: &mut BTreeSet<ObjectId>,
+    more: impl Fn() -> bool,
+) -> Result<(), EngineError> {
+    while more() {
+        let Some(id) = packed.first().copied() else {
+            break;
+        };
+        match std::fs::remove_file(loose_path(path, &id)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(EngineError::Internal)
+            }
+            _ => packed.remove(&id),
+        };
+    }
+    Ok(())
+}
+
+/// A killed Git process leaves its unfinished pack and its lock behind, or an index that names
+/// packs it has just deleted. The lock and such an index would block every later pass. Only
+/// maintenance writes packs here, one pass at a time.
+pub(crate) fn remove_leftovers(path: &Path) {
+    let packs = path.join("objects/pack");
+    for file in std::fs::read_dir(&packs).into_iter().flatten().flatten() {
+        let name = file.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("tmp_") || name.starts_with(".tmp-") || name == "multi-pack-index.lock"
+        {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
+    let index = packs.join("multi-pack-index");
+    let broken = gix::odb::pack::multi_index::File::at(&index, None).is_ok_and(|index| {
+        index.index_names().iter().any(|name| {
+            let file = packs.join(name);
+            !file.exists() || !file.with_extension("pack").exists()
+        })
+    });
+    if broken {
+        // Each pack still has its own index, and the next step writes a common one.
+        let _ = std::fs::remove_file(index);
+    }
+}
+
+pub(crate) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, EngineError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_| EngineError::Internal)
+}
+
+/// Git commands of a pass. They run while readers and projections go on.
 pub(crate) struct Commands<'a> {
     pub program: &'a Path,
     pub timeout: Duration,
@@ -250,7 +340,12 @@ pub(crate) struct Commands<'a> {
 }
 
 impl Commands<'_> {
-    async fn git(&self, path: &Path, args: &[&str]) -> Result<(), CommandError> {
+    async fn git(
+        &self,
+        path: &Path,
+        args: &[&str],
+        stdin: Option<std::fs::File>,
+    ) -> Result<(), CommandError> {
         let mut cmd = TokioCommand::new(self.program);
         cmd.env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -258,6 +353,9 @@ impl Commands<'_> {
             .arg("--git-dir")
             .arg(path)
             .args(args);
+        if let Some(stdin) = stdin {
+            cmd.stdin(stdin);
+        }
         crate::sync::run_bounded_cancelled(cmd, self.timeout, self.cancel.clone())
             .await
             .map(|_| ())
@@ -274,6 +372,7 @@ impl Commands<'_> {
                     "--split",
                     "--changed-paths",
                 ],
+                None,
             )
             .await;
         if let Err(error) = &result {
@@ -284,12 +383,135 @@ impl Commands<'_> {
         result
     }
 
-    pub async fn repack(&self, path: &Path) -> Result<(), CommandError> {
-        self.git(
-            path,
-            &["repack", "--geometric=2", "-d", "-l", "--write-midx"],
-        )
-        .await
+    async fn write_packs(
+        &self,
+        path: &Path,
+        args: &[&str],
+        stdin: Option<std::fs::File>,
+    ) -> Result<(), CommandError> {
+        let result = self.git(path, args, stdin).await;
+        if result.is_err() {
+            let path = path.to_path_buf();
+            blocking(move || remove_leftovers(&path)).await?;
+        }
+        result
+    }
+
+    /// Put loose objects into one new pack, except those that a pack already holds. The loose
+    /// copies stay. Returns `false` when the disk is too full.
+    pub async fn pack_slice(&self, path: &Path, slice: &[ObjectId]) -> Result<bool, CommandError> {
+        let list = blocking({
+            let (path, slice) = (path.to_path_buf(), slice.to_vec());
+            move || {
+                let mut ids = String::with_capacity(slice.len() * 41);
+                let mut bytes = RESERVE;
+                for id in slice {
+                    bytes += std::fs::metadata(loose_path(&path, &id)).map_or(0, |file| file.len());
+                    ids.push_str(&id.to_hex().to_string());
+                    ids.push('\n');
+                }
+                if available(&path) < bytes {
+                    return Ok(None);
+                }
+                let list = path.join("maintenance-slice");
+                std::fs::write(&list, ids)?;
+                let file = std::fs::File::open(&list)?;
+                std::fs::remove_file(&list)?;
+                Ok::<_, std::io::Error>(Some(file))
+            }
+        })
+        .await?
+        .map_err(|_| EngineError::Internal)?;
+        let Some(list) = list else {
+            return Ok(false);
+        };
+        let prefix = path.join("objects/pack/pack");
+        let args = [
+            "pack-objects",
+            "-q",
+            "--delta-base-offset",
+            "--incremental",
+            "--non-empty",
+            &prefix.to_string_lossy(),
+        ];
+        self.write_packs(path, &args, Some(list)).await?;
+        Ok(true)
+    }
+
+    /// Cover every pack with one index, so that a lookup does not open them one by one.
+    pub async fn index(&self, path: &Path) -> Result<(), CommandError> {
+        self.write_packs(path, &["multi-pack-index", "write", "--no-progress"], None)
+            .await
+    }
+
+    /// Copy a batch of small packs into a new one. The old packs stay until [`Commands::expire`].
+    /// Git only copies packs that the index already names, and ranks what the index holds below any
+    /// pack it adds: the new pack wins whatever the dates. Returns `false` when the disk is too full.
+    pub async fn merge(&self, path: &Path) -> Result<bool, CommandError> {
+        let room = blocking({
+            let path = path.to_path_buf();
+            move || {
+                let bytes = packs(&path)
+                    .map(|pack| pack.metadata().map_or(0, |meta| meta.len()))
+                    .sum();
+                available(&path) >= merge_space(bytes)
+            }
+        })
+        .await?;
+        if room {
+            self.index(path).await?;
+            let batch = format!("--batch-size={MERGE_BATCH}");
+            self.write_packs(
+                path,
+                &["multi-pack-index", "repack", &batch, "--no-progress"],
+                None,
+            )
+            .await?;
+        }
+        Ok(room)
+    }
+
+    /// Delete the packs that no entry of the index on disk points at. Readers and projections that
+    /// opened the store before the merge must have ended. Later ones never need these packs, even
+    /// while the index still names them.
+    pub async fn expire(&self, path: &Path) -> Result<(), CommandError> {
+        self.write_packs(path, &["multi-pack-index", "expire", "--no-progress"], None)
+            .await
+    }
+
+    /// The whole pass at once, for a caller that owns the repository.
+    async fn consolidate(&self, path: &Path, slice_objects: usize) -> Result<(), CommandError> {
+        let owned = path.to_path_buf();
+        let loose = blocking(move || {
+            remove_leftovers(&owned);
+            backlog(&owned, &BTreeSet::new())
+        })
+        .await?;
+        for slice in loose.chunks(slice_objects) {
+            if !self.pack_slice(path, slice).await? {
+                return Err(EngineError::Unavailable.into());
+            }
+        }
+        let owned = path.to_path_buf();
+        let mut left = blocking(move || {
+            delete_loose(&owned, &mut loose.into_iter().collect(), || true)?;
+            Ok::<_, EngineError>(packs(&owned).count())
+        })
+        .await??;
+        if left == 1 {
+            self.index(path).await?;
+        }
+        while left > 1 {
+            if !self.merge(path).await? {
+                return Err(EngineError::Unavailable.into());
+            }
+            self.expire(path).await?;
+            let before = std::mem::replace(&mut left, packs(path).count());
+            if left >= before {
+                break;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -303,30 +525,36 @@ pub async fn maintain(path: &Path) -> Result<(), EngineError> {
 
 /// Offline maintenance. The caller owns the repository for the duration.
 pub async fn maintain_report(path: &Path, active_readers: usize) -> MaintenanceReport {
+    let config = crate::EngineConfig::default();
     let commands = Commands {
         program: Path::new("git"),
-        timeout: Duration::from_secs(120),
+        timeout: config.maintenance_command_timeout,
         cancel: None,
     };
-    let graph = commands.graph(path).await;
     let mut report = MaintenanceReport {
-        commit_graph_ok: graph.is_ok(),
-        command_timed_out: matches!(graph, Err(CommandError::Timeout)),
         prune_skipped_readers: active_readers > 0,
         deferred_due_to_readers: active_readers > 0,
         ..Default::default()
     };
     if active_readers == 0 {
-        let repack = commands.repack(path).await;
+        let repack = commands
+            .consolidate(path, config.maintenance_slice_objects)
+            .await;
         report.repack_ok = repack.is_ok();
         report.command_timed_out |= matches!(repack, Err(CommandError::Timeout));
         // Git's verify can succeed when there is no index at all.
         if report.repack_ok && path.join("objects/pack/multi-pack-index").is_file() {
-            let verify = commands.git(path, &["multi-pack-index", "verify"]).await;
+            let verify = commands
+                .git(path, &["multi-pack-index", "verify"], None)
+                .await;
             report.multi_pack_index_ok = verify.is_ok();
             report.command_timed_out |= matches!(verify, Err(CommandError::Timeout));
         }
     }
+    // Reading every commit from a pack takes a fraction of the time it takes from loose files.
+    let graph = commands.graph(path).await;
+    report.commit_graph_ok = graph.is_ok();
+    report.command_timed_out |= matches!(graph, Err(CommandError::Timeout));
     report
 }
 

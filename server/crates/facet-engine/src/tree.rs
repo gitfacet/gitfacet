@@ -20,8 +20,8 @@ fn oid(id: gix::ObjectId) -> Result<Oid, EngineError> {
 }
 
 pub(crate) struct CompiledRule {
-    native: acl::NativePeriodRule,
-    rule_id: Sha256,
+    pub(crate) native: acl::NativePeriodRule,
+    pub(crate) rule_id: Sha256,
     full_passthrough: bool,
     top_level_allowed: Option<HashSet<Vec<u8>>>,
     hidden_root_dirs: HashSet<Vec<u8>>,
@@ -93,6 +93,8 @@ pub(crate) struct TreeFilterCache {
     verified_trees: HashSet<gix::ObjectId>,
     verified_blobs: HashSet<gix::ObjectId>,
     written_trees: HashMap<TreeKey, Oid>,
+    /// Whether any tree kept so far holds a symbolic link: nothing to resolve otherwise.
+    pub(crate) links_seen: bool,
 }
 
 impl TreeFilterCache {
@@ -156,6 +158,7 @@ impl TreeFilterCache {
                     return Ok(false);
                 }
             } else if !entry.mode().is_commit() {
+                self.links_seen |= entry.mode().is_link();
                 self.verify_blob(main, child)?;
             }
         }
@@ -247,6 +250,7 @@ impl TreeFilterCache {
                 // Validate borrowed blobs against the authoritative store, even on passthrough.
                 let entry_id = entry.oid.to_owned();
                 if !entry.mode.is_commit() {
+                    self.links_seen |= entry.mode.is_link();
                     self.verify_blob(main, entry_id)?;
                 }
                 entry_id

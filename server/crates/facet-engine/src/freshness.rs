@@ -139,10 +139,11 @@ impl FreshnessGate {
     pub fn check(
         &self,
         main_repo: &Path,
-        facets_repo: &Path,
+        facets: &FacetRepository,
         request: &FreshnessRequest,
         config: &EngineConfig,
     ) -> Result<FreshnessDecision, EngineError> {
+        let facets_repo = facets.path();
         if self.is_fenced(&request.key) {
             return Ok(decide_freshness(true, true, true, true, false, true, false));
         }
@@ -198,8 +199,10 @@ impl FreshnessGate {
         let f2m = refs::ref_oid(facets_repo, &refs::f2m_ref(&request.key.filter_hash))?;
         let m2f = refs::ref_oid(facets_repo, &refs::m2f_ref(&request.key.filter_hash))?;
         if let (Some(f2m), Some(m2f)) = (f2m, m2f) {
-            if crate::mapping::validate(facets_repo, f2m).is_err()
-                || crate::mapping::validate(facets_repo, m2f).is_err()
+            let mappings = &facets.valid_mappings;
+            if mappings
+                .check(&facets.open()?, request.key.filter_hash, f2m, m2f)
+                .is_err()
             {
                 return Ok(decide_freshness(
                     false, true, false, true, false, true, false,

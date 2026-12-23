@@ -1,7 +1,72 @@
-# Bring your own GitHub Actions runners
+# CI runners
 
-GitFacet SaaS runs CI only in customer-owned GitHub organizations. A workspace without a
-connected runner organization cannot start jobs and returns `ci_runner_not_configured`.
+A job chooses its runner with `runs_on` in `.gitfacet/ci.yaml`:
+
+| `runs_on` | Runner |
+|---|---|
+| `managed:small` (default), `managed:medium`, `managed:large` | A new Fly machine per job with 2, 4 or 8 CPUs and 2, 8 or 16 GB of memory. If the workspace connected a GitHub organization, the job runs there instead |
+| Your own labels | An [external runner pool](#external-runner-pools) on your machines |
+
+Without a matching runner the job is skipped with `ci_runner_not_configured`, and the others start.
+[ADR-030](adr/ADR-030-unified-runner-protocol.md) explains the design.
+
+```yaml
+version: 1
+jobs:
+  train:
+    on: [push:main]
+    as: agent-ci
+    runs_on: [gpu, linux]        # one label or a list: the pool must have them all
+    image: ghcr.io/acme/train:3  # external pools only, on a runner that has Docker
+    env:
+      MODE: full                 # plain text, visible to readers of this file
+    run: [./train.sh]
+```
+
+## External runner pools
+
+The server needs `CI_JOB_OIDC_PRIVATE_KEY` (see [Job identity](#job-identity)).
+
+1. As a workspace admin, open **Workspace Settings → CI runners → External pools** and create a pool
+   with its labels.
+2. Run the displayed `gfct-runner register` command on the machine within 60 minutes, then
+   `gfct-runner run`. The token works for one machine. **Add runner** gives another one.
+3. Use **Add one-job runner** for machines that are discarded after a job. GitFacet revokes such a
+   runner when its job completes, times out or is refused.
+
+Removing a label from a pool also withholds the jobs already waiting for it. A runner registered with
+`--labels` only receives jobs whose labels it has all been given. Without the option, it takes every
+job of its pool.
+
+Anyone who administers a machine of the pool can read the code and secrets of its jobs.
+
+**Secrets.** Deposit them as usual, after a job on `main` reads the folder. They are encrypted on
+your computer for the pool's key, and GitFacet cannot open them. The first runner that is not limited
+to one job gives the pool its key. Until then, jobs with `secrets_from` are skipped. A runner with another key is marked **no secrets** and only
+receives jobs without `secrets_from`. **Use for secrets** switches the pool to that runner's key and
+deletes the stored secrets: deposit them again. Jobs on different runners need separate secrets folders.
+
+## Job identity
+
+Jobs on managed runners and external pools receive `GITFACET_ID_TOKEN`, a signed token that a cloud
+provider can exchange for short-lived credentials. Configure the provider with:
+
+- issuer: `https://<your GitFacet host>/api/oidc/ci`
+- audience: `urn:gitfacet:workspace:<workspace id>`
+- subject: `workspace:<id>:repo:<id>:event:push%3Amain:ref:main:folder:<folder>:job:<name>`
+
+Always test the subject, or at least the repository, event and branch. The audience alone accepts
+every job of the workspace.
+
+Without a signing key in production, managed jobs run without this variable and external pools do not
+start jobs. Create the key once per environment, without writing it to disk:
+
+```bash
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 |
+  gh secret set CI_JOB_OIDC_PRIVATE_KEY --env staging
+```
+
+## GitHub Actions in your organization
 
 GitFacet creates private runner repositories in the connected organization.
 GitHub hosts the ephemeral `ubuntu-latest` machines and charges that organization for Actions usage
@@ -11,9 +76,9 @@ in control of billing, access, retention and Actions policies. Review the
 [GitHub Actions terms](https://docs.github.com/en/site-policy/github-terms/github-terms-for-additional-products-and-features#actions)
 and your agreement before enabling a workload. Ownership alone does not guarantee compliance.
 
-## Configure the server
+### Configure the server
 
-Apply migrations through `0015_ci_fly_machines`. Each CI installation can belong to one
+Apply migrations through `0018_ci_runner_pools`. Each CI installation can belong to one
 workspace. Resolve any duplicate assignments before `0014_ci_runner_installation_owner`.
 
 Create a dedicated public GitHub App for each environment so customers can install it on
@@ -47,7 +112,7 @@ The legacy `GITFACET_CI_OIDC_AUDIENCE` applies when the preferred variable is ab
 blank. Route all Git requests for a CI token to the same gateway process during its
 15-minute lifetime. Replay protection uses process-local state.
 
-## Connect a workspace
+### Connect a workspace
 
 1. Create a dedicated organization you control with `main` as its default branch. Enable Actions
    and GitHub-hosted Linux runners for private repositories. Limit access to trusted administrators.
@@ -79,7 +144,7 @@ workflow history. The claim step intersects explicit bindings with fresh `main` 
 masks each nonempty line and exports values with randomized delimiters. A declaration removal
 blocks export immediately. Reconciliation removes orphaned values after seven days.
 
-## Live smoke test
+### Live smoke test
 
 Use an isolated workspace with disposable values, a closed `app/prod` folder, a service
 `agent-ci` and a test admin who can read all of its inputs. Start with this file on `main`

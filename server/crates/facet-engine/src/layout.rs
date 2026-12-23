@@ -248,10 +248,13 @@ pub struct FacetRepository {
     pub(crate) cold_walk: crate::project::ColdWalk,
     pub(crate) active_rules:
         std::sync::Mutex<std::collections::HashMap<(gitacl_core::Sha256, gitacl_core::Oid), usize>>,
+    pub(crate) valid_mappings: crate::mapping::ValidRoots,
     pub(crate) eviction_lock: Arc<std::sync::Mutex<()>>,
     pub(crate) maintenance_lease: Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
     pub(crate) maintenance_program: std::sync::OnceLock<PathBuf>,
+    #[cfg(test)]
+    pub(crate) before_delete: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 impl std::fmt::Debug for FacetRepository {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -299,11 +302,14 @@ impl FacetRepository {
             writer_lock: main.writer_lock.clone(),
             namespace_locks: std::array::from_fn(|_| Default::default()),
             active_rules: Default::default(),
+            valid_mappings: Default::default(),
             cold_walk: Default::default(),
             eviction_lock: main.eviction_lock.clone(),
             maintenance_lease: main.maintenance_lease.clone(),
             #[cfg(test)]
             maintenance_program: Default::default(),
+            #[cfg(test)]
+            before_delete: Default::default(),
         })
     }
     pub fn path(&self) -> &Path {

@@ -1,7 +1,5 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
 import { buildModel } from "./model.ts";
 import { visibilityMap, type RepoModel } from "./acl.ts";
 import { resolveReaderCore } from "./reader.ts";
@@ -25,25 +23,18 @@ import {
   type McpIdentity,
 } from "./mcp.ts";
 import { pullCommands } from "./pulls.ts";
+import { parityEntries, readParityFile } from "./testing/acl-parity-fixture.ts";
 import { memoryStore } from "./testing/memory-store.ts";
 import { MCP_INSTRUCTIONS, MCP_TOOL_TEXT } from "./mcp-text.ts";
 import type { RepoRecord } from "./store.ts";
 import type { FacetTagsResponse } from "./gateway-facet.ts";
-
-const fixture = path.join(import.meta.dirname, "../../server/crates/acl/tests/fixtures/acl-parity");
-function walk(dir: string, rel = ""): { path: string; type: "file" | "dir"; size?: number; sha?: string }[] {
-  return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
-    const p = rel ? `${rel}/${entry.name}` : entry.name;
-    return entry.isDirectory() ? [{ path: p, type: "dir" as const }, ...walk(path.join(dir, entry.name), p)] : [{ path: p, type: "file" as const }];
-  });
-}
 
 const identity: McpIdentity = { userId: "user_alice", emails: [] };
 const workspace = { id: "ws-1", slug: "acme", name: "Acme" };
 const record: RepoRecord = { id: "repo-1", workspaceId: "ws-1", storageProvider: "byo_github", installationId: 1, githubRepo: "Acme/Brain", githubRepoId: 1, defaultBranch: "main", private: true, enabled: true };
 
 async function modelFor(user: string | null = "alice") {
-  const model = await buildModel(walk(fixture), async (p) => fs.readFileSync(path.join(fixture, p), "utf8"));
+  const model = await buildModel(parityEntries(), async (p) => readParityFile(p));
   return { model, me: user, sha: "a".repeat(40) };
 }
 
@@ -75,7 +66,7 @@ function harness(opts: { repos?: RepoRecord[]; user?: string | null; extra?: (mo
     },
     readFile: async (ctx, entry) => cache.get(entry.sha ?? entry.path, async () => {
       fetched.push(entry.path);
-      return opts.contents?.[entry.path] ?? fs.readFileSync(path.join(fixture, entry.path), "utf8");
+      return opts.contents?.[entry.path] ?? readParityFile(entry.path);
     }),
     now: () => "2026-01-01T00:00:00.000Z",
     log: (line) => logs.push(line),
@@ -553,15 +544,15 @@ test("HTTP connector route: auth, membership, workspace repo scoping, MCP SDK JS
         },
         loadRepo: async () => ({
           sha: "c".repeat(40),
-          model: await buildModel(walk(fixture), async (p) =>
-            p === ".org/users.yaml" ? routeUsersYaml : fs.readFileSync(path.join(fixture, p), "utf8")),
+          model: await buildModel(parityEntries(), async (p) =>
+            p === ".org/users.yaml" ? routeUsersYaml : readParityFile(p)),
         }),
       });
     },
     readBlob: async (_source, blobPath, expectedFacetCommit) => {
       fetchedBlobs.push(blobPath);
       expectedFacetCommits.push(expectedFacetCommit ?? "");
-      return fs.readFileSync(path.join(fixture, blobPath), "utf8");
+      return readParityFile(blobPath);
     },
     rawBlobText: async (_source, sha) => {
       fetchedBlobs.push(sha);
@@ -569,7 +560,7 @@ test("HTTP connector route: auth, membership, workspace repo scoping, MCP SDK JS
     },
     rawText: async (_source, _sha, p) => {
       fetchedBlobs.push(p);
-      return fs.readFileSync(path.join(fixture, p), "utf8");
+      return readParityFile(p);
     },
   });
 

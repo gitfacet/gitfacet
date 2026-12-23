@@ -7,16 +7,19 @@ use serde::Serialize;
 use crate::parse::{group_name, is_directory_path, permissions_dir, MAX_RIGHTS_FILE_BYTES};
 use crate::push_policy::{
     fold, is_permissions_variant, prefixes, rights_kind, validate_directory, validate_group,
-    validate_permissions, NO_ADMIN, NO_LOCAL_ADMIN,
+    validate_permissions, NO_ADMIN, NO_LOCAL_ADMIN, NO_SPECIAL_FILES, UNUSABLE_TARGET,
 };
 use crate::resolve::{base_name, parent_dir};
+use crate::symlink::{is_policy_path, resolve_read_target, Audience, LinkTree, Node};
 use crate::workflow::{is_workflow_variant, parse_workflow, workflow_dir_or_root};
-use crate::Acl;
+use crate::{parse_permissions, Acl, SymlinkPolicy};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TreeFile {
     pub path: String,
+    /// Bytes of the file, or of the target of a symbolic link.
     pub size: u64,
+    /// Text of a policy file, or target of a symbolic link; `None` when it is not UTF-8.
     pub text: Option<String>,
     pub is_symlink: bool,
     pub is_submodule: bool,
@@ -73,6 +76,51 @@ fn recognized(path: &str, strict: bool) -> bool {
     }
 }
 
+/// Symbolic link policy of the root `.permissions` (ADR-029); an unreadable file allows none.
+fn symlink_policy(files: &[TreeFile]) -> SymlinkPolicy {
+    files
+        .iter()
+        .find(|f| f.path == ".permissions" && !f.is_symlink && !f.is_submodule)
+        .and_then(|f| f.text.as_deref())
+        .and_then(|text| parse_permissions(".permissions", text).ok()?.symlinks)
+        .unwrap_or_default()
+}
+
+/// Checks every symbolic link of a repository that allows them. Without valid rules (`acl`
+/// absent), readers cannot be compared: only the targets are.
+fn check_links(files: &[TreeFile], acl: Option<&Acl>, issues: &mut Vec<ValidationIssue>) {
+    let special = files
+        .iter()
+        .filter(|f| f.is_symlink || f.is_submodule)
+        .map(|f| {
+            let node = if f.is_submodule {
+                Node::Other
+            } else {
+                Node::Link(f.text.as_ref().map(|t| t.as_bytes().to_vec()))
+            };
+            (f.path.clone(), node)
+        })
+        .collect();
+    let mut tree = LinkTree::new(files.iter().map(|f| f.path.as_str()).collect(), special);
+    let mut audience = acl.map(Audience::new);
+    for f in files
+        .iter()
+        .filter(|f| f.is_symlink && !is_policy_path(&f.path))
+    {
+        // As for a push: the reason when the target itself is wrong, one answer for the rest.
+        if let Err(why) = resolve_read_target(&f.path, f.size, f.text.as_deref()) {
+            issue(issues, safe_path(&f.path), why.explanation());
+            continue;
+        }
+        let usable = tree
+            .chain(&f.path)
+            .is_ok_and(|chain| audience.as_mut().is_none_or(|a| a.covers(&chain)));
+        if !usable {
+            issue(issues, safe_path(&f.path), UNUSABLE_TARGET);
+        }
+    }
+}
+
 pub fn validate_tree(files: &[TreeFile], opts: &ValidateOptions) -> ValidationReport {
     let strict = opts.strict;
     let mut issues = Vec::new();
@@ -85,18 +133,19 @@ pub fn validate_tree(files: &[TreeFile], opts: &ValidateOptions) -> ValidationRe
         .filter(|f| permissions_dir(&f.path).is_some())
         .count();
 
+    let links_allowed = symlink_policy(files) == SymlinkPolicy::IntraFacet;
+
     if strict {
         let mut folded: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for f in files {
             if f.path.chars().any(char::is_control) {
                 issue(&mut issues, safe_path(&f.path), "control character in path");
             }
-            if f.is_symlink || f.is_submodule || base_name(&f.path) == ".gitmodules" {
-                issue(
-                    &mut issues,
-                    safe_path(&f.path),
-                    "symlinks and submodules are not allowed",
-                );
+            if (f.is_symlink && (!links_allowed || is_policy_path(&f.path)))
+                || f.is_submodule
+                || base_name(&f.path) == ".gitmodules"
+            {
+                issue(&mut issues, safe_path(&f.path), NO_SPECIAL_FILES);
             }
             let name = base_name(&f.path);
             if is_permissions_variant(name) {
@@ -323,6 +372,10 @@ pub fn validate_tree(files: &[TreeFile], opts: &ValidateOptions) -> ValidationRe
         }
     }
 
+    if strict && links_allowed {
+        check_links(files, parsed_acl.as_ref(), &mut issues);
+    }
+
     issues.sort_by(|a, b| (&a.path, &a.code, &a.message).cmp(&(&b.path, &b.code, &b.message)));
     issues.dedup();
     let (identities, repository_admins) = parsed_acl
@@ -351,6 +404,7 @@ fn directory_path_for_report(files: &[&TreeFile]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::symlink::{TargetError, MAX_TARGET_BYTES};
 
     fn file(path: &str, text: &str) -> TreeFile {
         TreeFile {
@@ -527,6 +581,146 @@ mod tests {
             .iter()
             .any(|i| i.message.contains("missing (required)")));
         assert!(!report.issues.iter().any(|i| i.message.contains("UTF-8")));
+    }
+
+    fn link(path: &str, target: &str) -> TreeFile {
+        TreeFile {
+            is_symlink: true,
+            ..file(path, target)
+        }
+    }
+
+    #[test]
+    fn symlink_unreadable_target_reports_its_own_reason() {
+        let unreadable = |size| TreeFile {
+            size,
+            text: None,
+            ..link("dev/raw", "")
+        };
+        let reasons = |size| {
+            let files = [
+                file(
+                    ".permissions",
+                    "version: 2\nsymlinks: intra-facet\ngrants:\n  alice: admin\n",
+                ),
+                unreadable(size),
+                link("dev/outer", "raw"),
+            ];
+            validate_tree(&files, &ValidateOptions::default())
+                .issues
+                .into_iter()
+                .filter(|i| i.path.starts_with("dev/"))
+                .map(|i| (i.path, i.message))
+                .collect::<Vec<_>>()
+        };
+        for (size, why) in [
+            (4, TargetError::Encoding),
+            (MAX_TARGET_BYTES as u64 + 1, TargetError::TooLong),
+        ] {
+            let found = reasons(size);
+            assert!(found.contains(&("dev/raw".into(), why.explanation().into())));
+            assert!(found.contains(&("dev/outer".into(), UNUSABLE_TARGET.into())));
+            assert_eq!(found.len(), 2);
+        }
+    }
+
+    #[test]
+    fn symlink_validation_follows_the_root_policy() {
+        let tree = |root: &str, links: Vec<TreeFile>| {
+            let mut files = vec![
+                file(
+                    ".org/users.yaml",
+                    "version: 2\nusers:\n  alice:\n    sub: alice\n",
+                ),
+                file(
+                    ".permissions",
+                    &format!("version: 2\n{root}grants:\n  alice: admin\n  '@all': read\n"),
+                ),
+                file(
+                    "secret/.permissions",
+                    "version: 2\ninherit: false\ngrants:\n  alice: admin\n",
+                ),
+                file("secret/f", ""),
+                file("docs/f", ""),
+            ];
+            files.extend(links);
+            validate_tree(&files, &ValidateOptions::default())
+        };
+        let ok = || {
+            vec![
+                link("docs/a", "f"),
+                link("b", "docs/a"),
+                link("secret/c", "../b"),
+            ]
+        };
+        for root in ["", "symlinks: forbid\n"] {
+            let report = tree(root, ok());
+            assert_eq!(report.issues.len(), 3, "{report:?}");
+            assert!(report.issues.iter().all(|i| i.message == NO_SPECIAL_FILES));
+        }
+        let report = tree("symlinks: intra-facet\n", ok());
+        assert!(report.valid, "{report:?}");
+        for (bad, why) in [
+            (link("docs/x", "/etc/passwd"), "absolute"),
+            (link("docs/x", "../secret/f"), "readable by everyone"),
+            (link("docs/x", "nope"), "readable by everyone"),
+            (link("docs/x", "../.permissions"), "permissions"),
+            (link("docs/.permissions", "f"), "not allowed"),
+            (link("docs/x", "../secret"), "readable by everyone"),
+            (link("docs/x", "../docs"), "readable by everyone"),
+            (link("docs/x", "sub/"), "trailing"),
+        ] {
+            let report = tree("symlinks: intra-facet\n", vec![bad]);
+            assert!(
+                report.issues.iter().any(|i| i.message.contains(why)),
+                "{why}: {report:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn symlink_validation_accepts_a_folder_with_the_readers_of_its_link() {
+        let inside = |path: &str| format!(".agents/skills/openspec{path}");
+        let validate = |target: &str, extra: Vec<TreeFile>| {
+            let mut files = vec![
+                file(
+                    ".org/users.yaml",
+                    "version: 2\nusers:\n  alice:\n    sub: alice\n",
+                ),
+                file(
+                    ".permissions",
+                    "version: 2\nsymlinks: intra-facet\ngrants:\n  alice: admin\n  '@all': read\n",
+                ),
+                file(&inside("/SKILL.md"), ""),
+                file(&inside("/references/a.md"), ""),
+                link(".claude/skills/openspec", target),
+            ];
+            files.extend(extra);
+            validate_tree(&files, &ValidateOptions::default())
+        };
+        let target = "../../.agents/skills/openspec";
+        let report = validate(target, vec![]);
+        assert!(report.valid, "{report:?}");
+        let closed = "version: 2\ninherit: false\ngrants:\n  alice: admin\n";
+        for extra in [
+            file(&inside("/references/.permissions"), closed),
+            file(&inside("/.permissions"), "version: 2\ninherit: true\n"),
+            link(&inside("/link"), "SKILL.md"),
+        ] {
+            let path = extra.path.clone();
+            let report = validate(target, vec![extra]);
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|i| i.path == ".claude/skills/openspec" && i.message == UNUSABLE_TARGET),
+                "{path}: {report:?}"
+            );
+        }
+        // Through a second link, and to the folder of the directory.
+        let hop = vec![link("hop", ".agents/skills/openspec")];
+        assert_eq!(validate("../../hop", hop).issues.len(), 1);
+        assert_eq!(validate("../../.org", vec![]).issues.len(), 1);
     }
 
     #[test]

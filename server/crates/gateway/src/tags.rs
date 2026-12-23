@@ -142,7 +142,10 @@ where
         })
         .await
         .map_err(|_| TagsError::Unavailable)?
-        .map_err(|_| TagsError::Unavailable)?;
+        .map_err(|_| {
+            facets_store.recheck_facets(&key);
+            TagsError::Unavailable
+        })?;
         if !missing.is_empty()
             && self
                 .gw

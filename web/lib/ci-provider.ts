@@ -3,12 +3,18 @@ import { parseFlyCiConfig } from "./fly-ci-config.ts";
 import { deriveFlyNoSecretApp, deriveFlySecretApp } from "./fly-ci-runners.ts";
 import { deriveNoSecretRunnerRepo, deriveSecretRunnerRepo, type CiRunnerTarget } from "./ci-runners.ts";
 
-export type CiProvider = "fly" | "mock" | "github_byo";
-export type RunnerTarget = CiRunnerTarget & { provider: CiProvider };
+export type CiProvider = "fly" | "mock" | "github_byo" | "pool";
+export type RunnerTarget = CiRunnerTarget & { provider: CiProvider; poolId?: string };
 
 export function runnerName(provider: CiProvider, workspace: string, repo: string, folder?: string) {
   if (provider === "github_byo") return folder ? deriveSecretRunnerRepo(workspace, repo, folder) : deriveNoSecretRunnerRepo(workspace, repo);
   return folder ? deriveFlySecretApp(workspace, repo, folder) : deriveFlyNoSecretApp(workspace, repo);
+}
+
+/** An external pool, or the placeholder of a job whose labels match none. */
+export function poolTarget(poolId?: string): RunnerTarget {
+  // The GitHub columns of ci_runs are NOT NULL.
+  return { provider: "pool", org: "pool", installationId: 0, repoName: `pool-${poolId ?? "none"}`, ...(poolId ? { poolId } : {}) };
 }
 
 export function resolveRunnerTarget(

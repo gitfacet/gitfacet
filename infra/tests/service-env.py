@@ -129,7 +129,7 @@ def web_code(root):
                      if f.is_file() and ".test." not in f.name and "node_modules" not in f.parts)
     required = [(n,) for n in sorted(set(re.findall(rf'requireEnv\(\s*"({NAME})"', code)) |
                                      set(re.findall(rf'["`]({NAME}) is missing', code)))]
-    read = set(re.findall(rf"process\.env\.({NAME})", code)) | set(re.findall(rf"""process\.env\[\s*["']({NAME})["']""", code)) | \
+    read = set(re.findall(rf"\benv\.({NAME})", code)) | set(re.findall(rf"""process\.env\[\s*["']({NAME})["']""", code)) | \
         set(re.findall(rf"""["']({NAME})["']""", code))
     return required, read, set()
 
