@@ -18,6 +18,7 @@ pub mod refs;
 pub mod replay;
 pub mod singleflight;
 pub mod sync;
+pub mod tags;
 pub mod tree;
 pub mod types;
 

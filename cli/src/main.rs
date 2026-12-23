@@ -15,6 +15,7 @@ mod pr;
 mod secret;
 mod store;
 mod sync;
+mod tags;
 mod validate;
 
 use std::process::ExitCode;
@@ -54,6 +55,11 @@ enum Command {
     Clone(clone::CloneArgs),
     /// Inspect local changes, branch sync states and recovery options.
     Status(status::StatusArgs),
+    /// List the tags you can see.
+    Tag {
+        #[command(subcommand)]
+        command: tags::TagCommand,
+    },
     /// Inspect or discard quarantined work.
     Quarantine {
         #[command(subcommand)]
@@ -107,6 +113,7 @@ fn main() -> ExitCode {
         }
         Command::Clone(args) => clone::run(args),
         Command::Status(args) => status::run(args).map(|_| ExitCode::SUCCESS),
+        Command::Tag { command } => tags::run(command).map(|_| ExitCode::SUCCESS),
         Command::Quarantine { command } => quarantine::run(command).map(|_| ExitCode::SUCCESS),
         Command::Internal {
             command: InternalCommand::PreRebaseGuard { upstream, branch },

@@ -38,7 +38,11 @@ fn valid_leaf(name: &[u8]) -> bool {
 }
 
 pub fn lookup(repo_path: &Path, root: Oid, key: Oid) -> Result<Option<Oid>, EngineError> {
-    let r = repo(repo_path)?;
+    lookup_in(&repo(repo_path)?, root, key)
+}
+
+/// [`lookup`] on an open repository, for callers that resolve many keys.
+pub fn lookup_in(r: &gix::Repository, root: Oid, key: Oid) -> Result<Option<Oid>, EngineError> {
     let tree = r
         .find_tree(gix_oid(root))
         .map_err(|_| EngineError::CorruptMetadata)?;

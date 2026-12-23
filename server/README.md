@@ -50,6 +50,7 @@ OIDC deployments use the `identity-oidc` feature and the OIDC variables document
 | `GITACL_MAX_FILE_BYTES` | `104857600` | Maximum pushed file size. |
 | `GITACL_MAX_PUSH_BYTES` | `268435456` | Maximum received push size. |
 | `GITACL_MAX_CONCURRENT_PUSHES` | `8` | Concurrent pushes per repository. |
+| `GITACL_MAX_TAGS` | `5000` | Maximum tags per repository. Above it no tag is served (branches still are) and none can be created. |
 | `GITACL_MAX_CONNECTIONS` | `256` | Concurrent HTTP requests, excluding health probes. |
 | `GITACL_GIT_TIMEOUT_SECS` | `120` | Maximum Git subprocess duration. |
 | `GITACL_UPSTREAM_TIMEOUT_SECS` | `60` | Upstream read timeout. |

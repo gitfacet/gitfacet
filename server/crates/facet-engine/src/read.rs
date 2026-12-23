@@ -98,6 +98,13 @@ pub fn tree(path: &Path, facet_commit: Oid) -> Result<FacetTree, EngineError> {
 /// recursively enumerate files.
 pub fn has_root_entries(path: &Path, facet_commit: Oid) -> Result<bool, EngineError> {
     let repo = gix::open(path).map_err(|_| EngineError::Unavailable)?;
+    has_root_entries_in(&repo, facet_commit)
+}
+
+pub(crate) fn has_root_entries_in(
+    repo: &gix::Repository,
+    facet_commit: Oid,
+) -> Result<bool, EngineError> {
     let commit = repo
         .find_commit(object_id(facet_commit))
         .map_err(|_| EngineError::CorruptMetadata)?;

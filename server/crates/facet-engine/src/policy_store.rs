@@ -891,6 +891,27 @@ fn in_process_renames(
     Ok(result)
 }
 impl PolicyStore for NativePolicyStore {
+    async fn tags(&self, s: &RepoSession) -> Result<Vec<gitacl_core::RemoteTag>> {
+        if self.local_only {
+            return Ok(Vec::new());
+        }
+        crate::tags::list_remote(&self.remote(s), &self.options(s))
+            .await
+            .map_err(Self::engine_error)
+    }
+
+    async fn fetch_tag_objects(
+        &self,
+        s: &RepoSession,
+        wanted: &[gitacl_core::Oid],
+        listed: &BTreeSet<gitacl_core::Oid>,
+    ) -> Result<()> {
+        let main = self.main_repository(s)?;
+        crate::tags::fetch_tag_objects(&main, &self.remote(s), &self.options(s), wanted, listed)
+            .await
+            .map_err(Self::engine_error)
+    }
+
     fn purge_repo(
         &self,
         tenant_id: &str,

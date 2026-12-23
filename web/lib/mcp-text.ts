@@ -10,7 +10,7 @@ To answer a question:
 4. If nothing relevant comes back, search once more with other words (synonyms, the other language the company writes in). Then say plainly that you found nothing they can read on the subject; never guess.
 
 Use list_repositories to see what is available, and list_files to browse a folder.
-Use list_branches to discover the branches visible to the signed-in person. Branches are scoped to that person and never include hidden or suspended refs.
+Use list_branches to discover the branches visible to the signed-in person. Branches are scoped to that person and never include hidden or suspended refs. Use list_tags for its tags, under the same rule.
 
 Use pr_list and pr_view to review visible pull requests. Only use PR write tools with explicit user approval for the specific action and revision. Never retry an uncertain merge.
 
@@ -25,6 +25,13 @@ export const MCP_TOOL_TEXT = {
   list_branches: {
     description:
       "List the branches of a repository that the signed-in person can see, including the default branch and each branch's filtered facet commit.",
+    params: {
+      repo: "Repository (owner/name). Can be omitted when the person can read only one repository.",
+    },
+  },
+  list_tags: {
+    description:
+      "List the tags of a repository that the signed-in person can see, each with its commit and, for an annotated tag, its author and message. A tag on content they cannot read is not listed.",
     params: {
       repo: "Repository (owner/name). Can be omitted when the person can read only one repository.",
     },
