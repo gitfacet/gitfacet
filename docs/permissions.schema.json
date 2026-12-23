@@ -27,7 +27,7 @@
         "intra-facet"
       ],
       "default": "forbid",
-      "description": "Root .permissions only (ADR-029), refused in any folder below. forbid: every symbolic link is refused. intra-facet: relative links whose whole chain stays inside the reader's facet are accepted."
+      "description": "Root .permissions only (ADR-029), refused in any folder below. forbid: every symbolic link is refused. intra-facet: relative links whose whole chain stays inside the reader's facet are accepted, to a file or to a folder with exactly the same readers."
     },
     "secrets": {
       "type": "object",

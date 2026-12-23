@@ -47,7 +47,7 @@ All suffixes below are relative to the collection.
 
 | Method and suffix | Input and output |
 | --- | --- |
-| GET | Optional query parameters `q`, `state` (open, closed, pending or merged), `author`, `reviewer`, `draft` (true or false) and `before`. `author` and `reviewer` take a user ID, or `@me` for yourself. Filters combine. Search matches titles, descriptions and discussion. Returns up to 30 `items` in descending number order, `total` for the filtered range and a nullable `before` for the next page. |
+| GET | Optional query parameters `q`, `state` (open, closed, pending or merged), `author`, `reviewer`, `draft` (true or false) and `before`. `author` and `reviewer` take a user ID, or `@me` for yourself. Filters combine. Search matches titles, descriptions and discussion. Returns up to 30 `items` in descending number order, `total` for the filtered range and a nullable `before` for the next page. `total` is exact for `state=open` and `state=pending`. Other lists include closed or merged requests and count up to 100, where 100 means 100 or more. |
 | POST | `{"source":"docs","title":"Update handbook"}`. Optional `target` defaults to the default branch. Optional `description` and `draft`. Returns `number` and `revision`. |
 | PATCH /{number} | `title`, `description` or both. Returns the new values. |
 | GET /{number} | Title, description, source, target, opener, state, draft flag, creation and update times, revision, writable flag, requested reviewers, feedback and authorized checks. |
@@ -144,15 +144,19 @@ routes return 429 `slow_down` with the wait in seconds in `Retry-After`.
 
 A repository can have up to 500 active pull requests in `open` or `pending`
 state. Further creation while all 500 active slots are in use returns 409
-`limit_exceeded`. Closed and merged requests do not consume active capacity;
-GitFacet retains up to 500 of the highest-numbered closed or merged pull
-requests per repository (keeping a request intact through its own close or
-merge response) and automatically prunes lower-numbered historical records in
-bounded batches — including their revisions, feedback, merge attempts and
-checks — while pull request numbers remain monotonic. A PR retains up to 100
-revisions, including the initial one. If a change requires another revision
-beyond that limit, GitFacet hides that PR and continues to evaluate the other
-requests. It keeps earlier revisions for permission checks.
+`limit_exceeded`. Closed and merged requests do not consume active capacity.
+GitFacet keeps all of them, with their revisions, feedback, merge attempts and
+checks, until the repository is deleted. Storage therefore grows with the
+history. A PR retains up to 100 revisions, including the initial one. If a
+change requires another revision beyond that limit, GitFacet hides that PR and
+continues to evaluate the other requests. It keeps earlier revisions for
+permission checks.
+
+Opening or changing one request checks that request only. A list checks every
+active request. Unless `state` is open or pending, it then checks the closed and
+merged ones from the newest, and stops once its page is complete and 100 visible
+requests match. A search or a filter with fewer matches checks the whole
+history, so it slows down as the history grows.
 
 ## MCP
 

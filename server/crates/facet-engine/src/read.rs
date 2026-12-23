@@ -59,7 +59,9 @@ fn walk_tree(
         }
         if entry.mode.is_link() {
             // Described as the file it leads to, which is what reading it returns. A link that
-            // leads nowhere in this facet is not listed, like any path its reader cannot see.
+            // leads nowhere in this facet is not listed, like any path its reader cannot see. Nor
+            // is a link to a folder: that folder is listed once, under its own name, and is the
+            // only place where its files can be read, changed or given other rights.
             if let Some(file) = links.file(repo, root, &path)? {
                 let (sha, size) = file_entry(repo, file)?;
                 out.push(FacetTreeEntry {

@@ -38,7 +38,7 @@ Decisions: [native engine](docs/adr/ADR-021-materialized-facets-engine.md), [bra
 ### Not supported
 
 - **Git LFS**: its endpoints answer 404, and a pointer file committed with ordinary Git is treated as a normal file.
-- **Submodules and symbolic links**: a push that adds one is refused.
+- **Submodules and symbolic links**: a push that adds one is refused. The root `.permissions` can allow symbolic links that stay among the same readers ([ADR-029](docs/adr/ADR-029-intra-facet-symlinks.md)).
 - **Readable secrets (`secrets.local`)**: the name is reserved and refused.
 - **Service accounts on MCP**: they use Git and `gfct`.
 

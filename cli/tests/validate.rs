@@ -241,6 +241,18 @@ fn accepts_only_intra_facet_symlinks_once_the_root_opts_in() {
     )
     .expect("opt in");
     fs::write(root.join("target.txt"), "text\n").expect("write target");
+    for (file, text) in [
+        ("skills/review/SKILL.md", "text\n"),
+        ("skills/review/references/a.md", "text\n"),
+        ("ruled/f.md", "text\n"),
+        ("ruled/sub/.permissions", "version: 2\ninherit: true\n"),
+        ("linked/f.md", "text\n"),
+    ] {
+        fs::create_dir_all(root.join(file).parent().unwrap()).expect("create folder");
+        fs::write(root.join(file), text).expect("write file");
+    }
+    std::os::unix::fs::symlink("f.md", root.join("linked/inner")).expect("link in a folder");
+    fs::create_dir(root.join("empty")).expect("create empty folder");
     let link = root.join("link.txt");
     for (target, accepted) in [
         ("target.txt", true),
@@ -248,6 +260,16 @@ fn accepts_only_intra_facet_symlinks_once_the_root_opts_in() {
         ("../outside.txt", false),
         ("/etc/passwd", false),
         (".permissions", false),
+        ("skills/review", true),
+        ("skills", true),
+        ("skills/", false),
+        ("ruled", false),
+        ("ruled/sub", false),
+        ("linked", false),
+        ("linked/inner", true),
+        ("empty", false),
+        (".org", false),
+        (".", false),
     ] {
         std::os::unix::fs::symlink(target, &link).expect("create symlink");
         let output = Command::new(env!("CARGO_BIN_EXE_gfct"))

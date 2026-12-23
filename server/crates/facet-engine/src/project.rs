@@ -692,7 +692,9 @@ pub fn project_facet(
             "",
         )?;
         let filtered = match filtered {
-            Some(tree) if cache.links_seen => links.mask(&facet_repo, meta.tree, tree)?,
+            Some(tree) if cache.links_seen => {
+                links.mask(&facet_repo, &compiled_rules[rule_idx], meta.tree, tree)?
+            }
             filtered => filtered,
         };
         let mut facet_parents = Vec::new();

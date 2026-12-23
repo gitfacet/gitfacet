@@ -4458,3 +4458,117 @@ async fn native_symlink_push_follows_the_root_policy_and_masks_hidden_targets() 
     assert!(!ok);
     assert!(!refusal.contains("secret"), "{refusal}");
 }
+
+/// ADR-029 end to end for a link to a folder: accepted when every reader of the link reads all of
+/// it, refused like a missing target otherwise, and gone once part of the folder is restricted.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_symlink_to_a_folder_is_served_only_while_all_of_it_is_readable() {
+    let root = TempDir::new("folder-symlinks");
+    let (seed, bare, _, _) = seed_fixture_upstream(root.path());
+    let closed = Some("version: 2\ninherit: false\ngrants:\n  \"admin\": admin\n");
+    commit_files(
+        &seed,
+        &[
+            (
+                ".permissions",
+                Some("version: 2\nsymlinks: intra-facet\ngrants:\n  \"admin\": admin\n"),
+            ),
+            ("public/skills/review/SKILL.md", Some("review\n")),
+            ("public/box/open.txt", Some("open\n")),
+            ("public/box/private/.permissions", closed),
+            ("public/box/private/flag.txt", Some("hidden\n")),
+        ],
+        "allow links",
+    );
+    git(&seed, &["push", "-q", bare.to_str().unwrap(), "HEAD:main"]);
+    let upstream_addr = start_upstream_http(bare.clone()).await;
+    let (gw_addr, _app, _facets) =
+        start_gateway(root.path(), &format!("http://{upstream_addr}")).await;
+    let url = format!("http://alice:pw@{gw_addr}/org/repo.git");
+    let work = root.path().join("work");
+    git(root.path(), &["clone", "-q", &url, work.to_str().unwrap()]);
+    let push = || {
+        let dir = work.clone();
+        tokio::task::spawn_blocking(move || {
+            let out = git_cmd(&dir, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        })
+    };
+    let reset = || {
+        git(&work, &["fetch", "-q", "origin"]);
+        git(&work, &["reset", "-q", "--hard", "origin/main"]);
+    };
+
+    // A folder with a part hidden from alice, and a missing one: same answer, no name given.
+    let mut answers = Vec::new();
+    for target in ["../box", "../nowhere"] {
+        commit_symlink(&work, "public/agents/link", target);
+        let (ok, refusal) = push().await.unwrap();
+        assert!(!ok, "{target}");
+        assert!(!refusal.contains("private"), "{refusal}");
+        let (_, why) = refusal.split_once("symbolic link target").unwrap();
+        // Up to the commit identifier.
+        answers.push(why.split(';').next().unwrap().to_owned());
+        reset();
+    }
+    assert_eq!(answers[0], answers[1]);
+
+    // Accepted: the upstream holds the very same link, and a clone reads the folder through it.
+    commit_symlink(&work, "public/agents/skills", "../skills");
+    let (ok, refusal) = push().await.unwrap();
+    assert!(ok, "{refusal}");
+    let entry = git(&bare, &["ls-tree", "main", "public/agents/skills"]);
+    assert!(entry.starts_with("120000 blob "), "{entry}");
+    assert_eq!(
+        git(&bare, &["cat-file", "-p", "main:public/agents/skills"]),
+        "../skills"
+    );
+    reset();
+    let through = work.join("public/agents/skills/review/SKILL.md");
+    assert_eq!(std::fs::read_to_string(&through).unwrap(), "review\n");
+
+    // What would make the folder unusable is refused while alice sees the link.
+    commit_symlink(&work, "public/skills/inner", "review/SKILL.md");
+    let (ok, refusal) = push().await.unwrap();
+    assert!(!ok);
+    assert!(refusal.contains("public/agents/skills"), "{refusal}");
+    reset();
+
+    // Part of the folder is closed upstream: the link leaves, the readable files stay.
+    git(&seed, &["pull", "-q", bare.to_str().unwrap(), "main"]);
+    commit_files(
+        &seed,
+        &[
+            ("public/skills/private/.permissions", closed),
+            ("public/skills/private/flag.txt", Some("hidden\n")),
+        ],
+        "close a part",
+    );
+    git(&seed, &["push", "-q", bare.to_str().unwrap(), "HEAD:main"]);
+    reset();
+    assert!(std::fs::symlink_metadata(work.join("public/agents/skills")).is_err());
+    assert!(work.join("public/skills/review/SKILL.md").exists());
+    assert!(!work.join("public/skills/private").exists());
+
+    // The masked link stays upstream, out of alice's reach.
+    commit_files(&work, &[("public/other.txt", Some("other\n"))], "unrelated");
+    let (ok, refusal) = push().await.unwrap();
+    assert!(ok, "{refusal}");
+    assert_eq!(
+        git(&bare, &["cat-file", "-p", "main:public/agents/skills"]),
+        "../skills"
+    );
+    reset();
+    commit_files(
+        &work,
+        &[("public/agents/skills", Some("mine\n"))],
+        "take over",
+    );
+    let (ok, refusal) = push().await.unwrap();
+    assert!(!ok);
+    assert!(!refusal.contains("private"), "{refusal}");
+}

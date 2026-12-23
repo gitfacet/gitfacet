@@ -1,10 +1,10 @@
 import type { Queryable } from "./server/db.ts";
 
+/** Open and pending requests only. Closed and merged ones are kept without a limit. */
 export const MAX_REPO_PULLS = 500;
-export const MAX_CLOSED_PULLS = 500;
+export const PULL_PAGE = 30;
 export const MAX_PULL_REVISIONS = 100;
 export const MAX_PULL_REVIEWERS = 20;
-const PRUNE_CLOSED_BATCH = 64;
 
 export type PullDb = Queryable & { withTransaction<T>(fn: (tx: Queryable) => Promise<T>): Promise<T> };
 export type Evidence = { base: string; head: string; target: string; images: Record<string, string[]> };
@@ -24,6 +24,10 @@ export type Pull = {
   draft?: boolean;
 };
 export type NewPull = { source: string; target: string; title: string; description: string; draft?: boolean };
+export const ACTIVE_STATES: Pull["state"][] = ["open", "pending"];
+export const HISTORY_STATES: Pull["state"][] = ["closed", "merged"];
+/** History has no limit: production code always narrows by number, active states or a page size. */
+export type PullScope = { number?: number; states?: Pull["state"][]; before?: number; limit?: number };
 export type PullFilter = { q: string; state?: string; before?: number; author?: string; reviewer?: string; draft?: boolean };
 export class PullError extends Error {
   status: number;
@@ -46,26 +50,11 @@ export function pullStore(
   repo: string,
   {
     maxPulls = MAX_REPO_PULLS,
-    maxClosedPulls = MAX_CLOSED_PULLS,
     maxRevisions = MAX_PULL_REVISIONS,
-  }: { maxPulls?: number; maxClosedPulls?: number; maxRevisions?: number } = {},
+  }: { maxPulls?: number; maxRevisions?: number } = {},
 ) {
   const tenant = [workspace, repo];
   const args = (n: number) => [...tenant, n];
-  const closedRetention = Math.max(0, Math.trunc(maxClosedPulls));
-  async function pruneClosed(tx: Queryable, keepNumber?: number) {
-    const offset = keepNumber === undefined ? closedRetention : Math.max(0, closedRetention - 1);
-    await tx.query(
-      `DELETE FROM pull_requests
-       WHERE workspace_id=$1 AND repo_id=$2 AND number IN (
-         SELECT number FROM pull_requests
-         WHERE workspace_id=$1 AND repo_id=$2 AND state IN ('closed','merged')
-           AND ($4::int IS NULL OR number <> $4)
-         ORDER BY number DESC OFFSET $3 LIMIT $5 FOR UPDATE SKIP LOCKED
-       )`,
-      [...tenant, offset, keepNumber ?? null, PRUNE_CLOSED_BATCH],
-    );
-  }
   async function save(tx: Queryable, n: number, revision: string, snap: Snapshot) {
     await tx.query(
       `INSERT INTO pull_revisions(workspace_id,repo_id,number,revision,evidence,patch)
@@ -110,12 +99,11 @@ export function pullStore(
           [...tenant, actor.iss, actor.sub, data.source, data.target, data.title, data.description, data.draft ?? false],
         );
         await save(tx, row.number, row.revision, snap);
-        await pruneClosed(tx);
         return row;
       });
     },
     // Never use a guessed public number to select private evidence.
-    async candidates() {
+    async candidates({ number, states, before, limit }: PullScope = {}) {
       return (
         await db.query<Pull>(
           `SELECT p.number,p.source,p.target,p.issuer,p.opener,p.state,p.draft,p.revision,r.evidence,a.intended,
@@ -123,8 +111,10 @@ export function pullStore(
           (h.workspace_id,h.repo_id,h.number)=(p.workspace_id,p.repo_id,p.number)) AS history
         FROM pull_requests p JOIN pull_revisions r USING(workspace_id,repo_id,number,revision)
         LEFT JOIN pull_attempts a ON (a.workspace_id,a.repo_id,a.number)=(p.workspace_id,p.repo_id,p.number) AND a.outcome='pending'
-        WHERE p.workspace_id=$1 AND p.repo_id=$2 ORDER BY p.number DESC`,
-          tenant,
+        WHERE p.workspace_id=$1 AND p.repo_id=$2 AND ($3::bigint IS NULL OR p.number=$3)
+        AND ($4::text[] IS NULL OR p.state=ANY($4)) AND ($5::bigint IS NULL OR p.number<$5)
+        ORDER BY p.number DESC LIMIT $6`,
+          [...tenant, number ?? null, states ?? null, before ?? null, limit ?? null],
         )
       ).rows;
     },
@@ -159,7 +149,7 @@ export function pullStore(
         WHERE $7='' OR strpos(lower(title),lower($7))>0 OR strpos(lower(description),lower($7))>0
         OR EXISTS(SELECT 1 FROM pull_feedback f WHERE f.workspace_id=$1 AND f.repo_id=$2 AND f.number=v.number
           AND strpos(lower(f.body),lower($7))>0)
-        ORDER BY number DESC LIMIT 30`,
+        ORDER BY number DESC LIMIT ${PULL_PAGE}`,
         [
           ...tenant,
           allowed.map((p) => p.number),
@@ -353,13 +343,13 @@ export function pullStore(
       });
     },
     async close(p: Pull) {
-      return locked(p, async (tx) => {
-        const row = (
-          await tx.query(`UPDATE pull_requests SET state='closed', updated_at=now() WHERE ${key} RETURNING state`, args(p.number))
-        ).rows[0];
-        await pruneClosed(tx, p.number);
-        return row;
-      });
+      return locked(
+        p,
+        async (tx) =>
+          (
+            await tx.query(`UPDATE pull_requests SET state='closed', updated_at=now() WHERE ${key} RETURNING state`, args(p.number))
+          ).rows[0],
+      );
     },
     async claim(p: Pull, actor: string, operation: string, strategy: string, intended: string) {
       await locked(p, async (tx) => {
@@ -387,7 +377,6 @@ export function pullStore(
           ...args(p.number),
           outcome === "merged" ? "merged" : "open",
         ]);
-        if (outcome === "merged") await pruneClosed(tx, p.number);
       });
     },
     async runs(p: Pull) {

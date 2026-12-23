@@ -30,7 +30,7 @@ use crate::parse::{
 };
 use crate::resolve::{base_name, parent_dir};
 use crate::symlink::{
-    is_policy_path, resolve_chain, resolve_read_target, Audience, Node, TargetError,
+    is_plain, is_policy_path, resolve_read_target, Chain, LinkTree, Node, TargetError,
 };
 use crate::workflow::{
     is_workflow_path, is_workflow_variant, parse_workflow, workflow_changed_secret_dirs,
@@ -430,9 +430,9 @@ pub struct UpstreamLinks {
 /// Refusal of a symbolic link when the repository does not allow them, and of every submodule.
 pub(crate) const NO_SPECIAL_FILES: &str = "symlinks and submodules are not allowed";
 
-/// One single answer for a missing, hidden, non-regular, looping or too distant target: telling
-/// them apart would say whether a hidden path exists.
-pub(crate) const UNUSABLE_TARGET: &str = "symbolic link target is not allowed: it must be a file readable by everyone who can read the link, at most 8 links away";
+/// One single answer for a missing, hidden, non-regular, looping or too distant target, and for a
+/// folder no link may lead to: telling them apart would say whether a hidden path exists.
+pub(crate) const UNUSABLE_TARGET: &str = "symbolic link target is not allowed: it must be a file readable by everyone who can read the link, at most 8 links away, or a folder with exactly the same readers as the link, all the way down, that holds no link, submodule, .permissions or CI file";
 
 /// True if the gateway must provide this path's text ([`Entry::text`]): permission files
 /// and every file under `.org/`.
@@ -726,7 +726,7 @@ fn hidden_paths_for<'a>(acl: &Acl, user: &str, files: &BTreeSet<&'a str>) -> BTr
 }
 
 /// Lexicographic bounds for descendants whose next path component starts with `p/`.
-fn descendant_bounds(p: &str) -> (String, String) {
+pub(crate) fn descendant_bounds(p: &str) -> (String, String) {
     let mut lower = String::from(p);
     lower.push('/');
     let mut upper = String::from(p);
@@ -841,35 +841,42 @@ pub fn check_push_with_links(
 }
 
 /// Symbolic links of the candidate tree, commit after commit.
-struct LinkState {
+struct LinkState<'a> {
     /// Policy of the branch tree itself (side branches only: it never changes in a push).
     branch_policy: Option<SymlinkPolicy>,
-    nodes: BTreeMap<String, Node>,
+    tree: LinkTree<'a>,
     /// Links that respect the contract, with their chain.
-    usable: BTreeMap<String, Vec<String>>,
+    usable: BTreeMap<String, Chain>,
     /// Links absent from the pusher's facet at H, fixed for the push. Not the complement of
     /// `usable`: a facet shows a link when that very reader, not every one, can read its chain.
     masked: BTreeSet<String>,
 }
 
-impl LinkState {
+impl<'a> LinkState<'a> {
     /// `hidden` holds, on a side branch, every path missing from the pusher's view of it.
     fn new(
         links: &UpstreamLinks,
         main: bool,
-        files: &BTreeSet<&str>,
+        files: &BTreeSet<&'a str>,
         acl: &Acl,
         user: &str,
         hidden: &BTreeSet<&str>,
     ) -> Self {
-        let is_file = |p: &str| files.contains(p);
-        let shown = |link: &str| {
+        let mut tree = LinkTree::new(files.clone(), links.nodes.clone());
+        let reads = |p: &str| acl.file_role(user, p).is_some();
+        let mut shown = |link: &str| {
             if !main {
                 return !hidden.contains(link);
             }
             acl.symlink_policy() == SymlinkPolicy::IntraFacet
-                && chain_of(&links.nodes, is_file, link)
-                    .is_some_and(|chain| chain.iter().all(|p| acl.file_role(user, p).is_some()))
+                && match tree.chain(link) {
+                    Ok(Chain::File(hops)) => hops.iter().all(|p| reads(p)),
+                    // Without a `.permissions` in it, the folder has one role for all it holds.
+                    Ok(Chain::Folder([link, folder])) => {
+                        reads(&link) && acl.dir_role(user, &folder).is_some()
+                    }
+                    Err(_) => false,
+                }
         };
         let masked = links
             .nodes
@@ -879,12 +886,12 @@ impl LinkState {
             .collect();
         let mut state = Self {
             branch_policy: (!main).then_some(links.policy),
-            nodes: links.nodes.clone(),
+            tree,
             usable: BTreeMap::new(),
             masked,
         };
         if state.allowed(acl) {
-            state.usable = usable_links(&state.nodes, is_file, acl);
+            state.usable = state.tree.usable(acl);
         }
         state
     }
@@ -904,48 +911,46 @@ impl LinkState {
         if self.masked.contains(path) {
             return true;
         }
-        if change.new.is_none() || self.nodes.is_empty() {
+        let special = self.tree.special();
+        if change.new.is_none() || special.is_empty() {
             return false;
         }
         let stays = |p: &str| {
-            matches!(self.nodes.get(p), Some(Node::Link(_)))
+            matches!(special.get(p), Some(Node::Link(_)))
                 && (self.masked.contains(p) || !deleted.contains(p))
         };
         let (lower, upper) = descendant_bounds(path);
         prefixes(path).any(|p| (p != path || change.old.is_none()) && stays(p))
-            || self.nodes.range(lower..upper).any(|(p, _)| stays(p))
+            || special.range(lower..upper).any(|(p, _)| stays(p))
     }
 }
 
-/// Every path from `link` to the file it reaches in the tree of `nodes` and regular files.
-fn chain_of(
-    nodes: &BTreeMap<String, Node>,
-    is_file: impl Fn(&str) -> bool,
-    link: &str,
-) -> Option<Vec<String>> {
-    let chain = resolve_chain(link, |p| {
-        let node = nodes.get(p).cloned();
-        Ok::<_, std::convert::Infallible>(node.or_else(|| is_file(p).then_some(Node::File)))
-    });
-    let Ok(chain) = chain;
-    chain.ok()
-}
-
-/// Links of `nodes` whose whole chain is usable under `acl`.
-fn usable_links(
-    nodes: &BTreeMap<String, Node>,
-    is_file: impl Fn(&str) -> bool,
-    acl: &Acl,
-) -> BTreeMap<String, Vec<String>> {
-    let mut audience = Audience::new(acl);
-    nodes
+/// Path of a commit to blame for a link that no longer works: a hop it changes, or what makes the
+/// linked folder unusable. `None` when only the rules can have changed.
+fn breaking_path<'a>(chain: &Chain, pushed: &BTreeMap<&'a str, Option<&Entry>>) -> Option<&'a str> {
+    let hop = chain
+        .hops()
         .iter()
-        .filter(|(_, node)| matches!(node, Node::Link(_)))
-        .filter_map(|(link, _)| {
-            let chain = chain_of(nodes, &is_file, link)?;
-            audience.covers(&chain).then(|| (link.clone(), chain))
-        })
-        .collect()
+        .find_map(|hop| pushed.get_key_value(hop.as_str()));
+    if let Some((path, _)) = hop {
+        return Some(*path);
+    }
+    let Chain::Folder([_, folder]) = chain else {
+        return None;
+    };
+    let (lower, upper) = descendant_bounds(folder);
+    let below = || {
+        pushed.range::<str, _>((
+            std::ops::Bound::Included(lower.as_str()),
+            std::ops::Bound::Excluded(upper.as_str()),
+        ))
+    };
+    let regular = |entry: &Entry| matches!(pushed_node(entry), Node::File);
+    below()
+        .find(|(path, entry)| entry.is_some_and(|e| !is_plain(path, regular(e))))
+        // Otherwise the commit emptied the folder.
+        .or_else(|| below().find(|(_, entry)| entry.is_none()))
+        .map(|(path, _)| *path)
 }
 
 /// Target of a pushed symbolic link, checked on its own.
@@ -1486,7 +1491,8 @@ fn check_push_mode(
                     reasons.add(Some(&commit.id), Refusal::with(&c.path, Code::Format, why));
                 }
             }
-            // An ordinary edit of regular files changes neither a chain nor its readers.
+            // An ordinary edit of regular files changes neither a chain nor its readers, nor what
+            // a linked folder may hold.
             let relevant = !changed.is_empty()
                 || commit.changes.iter().any(|c| {
                     [&c.old, &c.new].into_iter().any(|e| {
@@ -1501,17 +1507,10 @@ fn check_push_mode(
                     .map(|c| (c.path.as_str(), c.new.as_ref()))
                     .collect();
                 for (path, entry) in &pushed {
-                    match entry.map(pushed_node) {
-                        None | Some(Node::File) => state.nodes.remove(*path),
-                        Some(node) => state.nodes.insert(path.to_string(), node),
-                    };
+                    state.tree.set(path, entry.map(pushed_node));
                 }
-                let is_file = |p: &str| match pushed.get(p) {
-                    Some(entry) => entry.is_some(),
-                    None => current_files.contains(p),
-                };
                 let usable = match &post_acl {
-                    Some(acl) if allowed => usable_links(&state.nodes, is_file, acl),
+                    Some(acl) if allowed => state.tree.usable(acl),
                     _ => BTreeMap::new(),
                 };
                 if allowed {
@@ -1520,7 +1519,7 @@ fn check_push_mode(
                         if entry.is_some_and(|e| e.mode == MODE_SYMLINK)
                             && usable
                                 .get(*path)
-                                .is_none_or(|chain| chain.iter().any(|hop| hidden(hop)))
+                                .is_none_or(|chain| chain.hops().iter().any(|hop| hidden(hop)))
                         {
                             reasons.add(
                                 Some(&commit.id),
@@ -1538,10 +1537,7 @@ fn check_push_mode(
                         {
                             continue;
                         }
-                        let culprit = chain
-                            .iter()
-                            .map(String::as_str)
-                            .find(|hop| pushed.contains_key(hop))
+                        let culprit = breaking_path(chain, &pushed)
                             .or_else(|| changed.first().map(|c| c.path.as_str()))
                             .unwrap_or(commit.changes[0].path.as_str());
                         let shown: String = link
@@ -3619,7 +3615,9 @@ mod tests {
             "../rh/direction/nope.md",
             "../rh/direction",
             "../rh/politique-rh.md/x",
-            "sous-dossier",
+            "archives",
+            "../rh",
+            "../dev",
             "module",
             "lien",
         ] {
@@ -3628,6 +3626,206 @@ mod tests {
         let cycle = l.why("bob", vec![link("dev/a", "b"), link("dev/b", "a")]);
         assert_eq!(cycle.len(), 2, "{cycle:?}");
         assert!(cycle.iter().all(|r| r.2 == missing.2));
+    }
+
+    #[test]
+    fn symlink_to_a_folder_of_the_same_readers_is_accepted() {
+        let mut l = Links::new(&[]);
+        let inside = |path: &str| format!(".agents/skills/openspec{path}");
+        l.f.paths
+            .extend([inside("/SKILL.md"), inside("/references/deep/a.md")]);
+        let skill = link(".claude/skills/openspec", "../../.agents/skills/openspec");
+        assert_eq!(l.why("antoine", vec![skill]), vec![]);
+        assert_eq!(l.why("bob", vec![link("dev/lien", "sous-dossier")]), vec![]);
+        // The folder comes in the same commit, or in the one before.
+        let new = || link("dev/lien", "nouveau/x");
+        assert_eq!(
+            l.why("bob", vec![new(), add("dev/nouveau/x/y/f.md", "n")]),
+            vec![]
+        );
+        let folder_first = vec![
+            commit(vec![add("dev/nouveau/x/y/f.md", "n")]),
+            commit(vec![new()]),
+        ];
+        assert_eq!(l.push("bob", folder_first), vec![]);
+        assert_eq!(l.push("bob", vec![commit(vec![new()])]).len(), 1);
+    }
+
+    #[test]
+    fn symlink_to_an_unusable_folder_gets_the_answer_of_a_missing_one() {
+        let mut l = Links::new(&[
+            ("dev/vers-dossier", "sous-dossier"),
+            ("dev/avec-lien/lien", "../notes.md"),
+            ("dev/avec-module/f/module", "x"),
+        ]);
+        l.upstream
+            .nodes
+            .insert("dev/avec-module/f/module".into(), Node::Other);
+        l.f.paths.extend(
+            [
+                "dev/avec-lien/f.md",
+                "dev/avec-module/f.md",
+                "dev/ci/.gitfacet/ci.yaml",
+                "dev/ci/f.md",
+            ]
+            .map(String::from),
+        );
+        let refusal = |user: &str, link: Change| {
+            let path = link.path.clone();
+            let r = l.why(user, vec![link]);
+            assert_eq!(r.len(), 1, "{path}: {r:?}");
+            assert_eq!((r[0].0.as_str(), r[0].1), (path.as_str(), Format));
+            r[0].2.clone()
+        };
+        let missing = refusal("bob", link("dev/lien", "nope"));
+        assert!(missing.starts_with(UNUSABLE_TARGET));
+        for target in [
+            // Its own rules, though the readers are the same.
+            "archives",
+            // Restricted folders below, at any depth, and other readers.
+            "../rh",
+            "../rh/archives",
+            "../rh/direction",
+            "../juridique",
+            // The folder that holds the link, and the root's own content.
+            "../dev",
+            "avec-lien",
+            "avec-module",
+            "ci",
+            // A link to a link to a folder, and a path through such a link.
+            "vers-dossier",
+            "vers-dossier/guide.md",
+        ] {
+            assert_eq!(
+                refusal("bob", link("dev/lien", target)),
+                missing,
+                "{target}"
+            );
+        }
+        // carole reads all of rh/direction, so do not the other readers of rh/.
+        assert_eq!(
+            refusal("carole", link("rh/lien", "direction/annonce-publique")),
+            missing
+        );
+        // Stricter than for a file: every reader of the link reads the folder, but it has more.
+        assert_eq!(
+            refusal("alice", link("users/alice/lien", "../../company-brain")),
+            missing
+        );
+        assert_eq!(
+            refusal("alice", link("users/alice/lien", "../../dev/sous-dossier")),
+            missing
+        );
+        assert_eq!(
+            l.why(
+                "alice",
+                vec![link("users/alice/lien", "../../dev/sous-dossier/guide.md")]
+            ),
+            vec![]
+        );
+        assert!(refusal("bob", link("dev/lien", "../.org")).contains(".org"));
+        // Two folders that hold a link to each other.
+        let mutual = l.why(
+            "bob",
+            vec![
+                add("dev/a/f", "n"),
+                add("dev/b/f", "n"),
+                link("dev/a/b", "../b"),
+                link("dev/b/a", "../a"),
+            ],
+        );
+        assert_eq!(mutual.len(), 2, "{mutual:?}");
+        assert!(mutual.iter().all(|r| r.2 == missing));
+    }
+
+    #[test]
+    fn symlink_to_a_folder_broken_by_its_content_is_refused() {
+        let l = Links::new(&[("dev/lien", "sous-dossier")]);
+        let inside = |path: &str| format!("dev/sous-dossier/{path}");
+        let closed = "version: 2\ninherit: false\ngrants:\n  alice: admin\n";
+        for change in [
+            add_text(&inside(".permissions"), closed),
+            add_text(&inside("x/.permissions"), closed),
+            add_text(&inside(".permissions"), "version: 2\ninherit: true\n"),
+            link(&inside("x/lien"), "../guide.md"),
+            del(&inside("guide.md"), "o"),
+        ] {
+            let path = change.path.clone();
+            let r = l.why("alice", vec![change.clone()]);
+            assert_eq!(r.len(), 1, "{path}: {r:?}");
+            assert_eq!((r[0].0.as_str(), r[0].1), (path.as_str(), Format));
+            assert!(r[0].2.contains("breaks the symbolic link \"dev/lien\""));
+            // Once the link is removed, it is fine.
+            let removed_first = vec![commit(vec![del("dev/lien", "l")]), commit(vec![change])];
+            assert_eq!(l.push("alice", removed_first), vec![]);
+        }
+        // Ordinary changes in the folder are free.
+        for changes in [
+            vec![modify(&inside("guide.md"))],
+            vec![add(&inside("x/y.md"), "n")],
+            vec![del(&inside("guide.md"), "o"), add(&inside("z.md"), "o")],
+        ] {
+            assert_eq!(l.why("bob", changes.clone()), vec![], "{changes:?}");
+        }
+        // Narrowing the link alone also ends the equality.
+        let mut l = Links::new(&[("dev/lien", "../docs")]);
+        l.f.paths.push("docs/f.md".into());
+        let r = l.why("alice", vec![modify_text("dev/.permissions", closed)]);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!((r[0].0.as_str(), r[0].1), ("dev/.permissions", Format));
+        assert!(r[0].2.contains("\"dev/lien\""), "{r:?}");
+    }
+
+    #[test]
+    fn symlink_to_a_folder_is_masked_unless_the_pusher_reads_all_of_it() {
+        let l = Links::new(&[("dev/lien", "sous-dossier"), ("dev/partiel", "../rh")]);
+        for changes in alterations("dev/lien") {
+            assert_eq!(l.why("bob", changes.clone()), vec![], "{changes:?}");
+        }
+        // bob reads rh/ but not all of it; carole does, yet the folder has rules of its own.
+        for changes in alterations("dev/partiel") {
+            let refused = l.why("bob", changes.clone());
+            assert_eq!(refused.len(), changes.len(), "{refused:?}");
+            assert!(refused.iter().all(|r| r.1 == Unauthorized), "{refused:?}");
+        }
+        assert_eq!(
+            l.why("antoine", vec![del("dev/partiel", "l")])
+                .into_iter()
+                .map(|r| (r.0, r.1))
+                .collect::<Vec<_>>(),
+            one("dev/partiel", Unauthorized)
+        );
+    }
+
+    #[test]
+    fn symlink_to_a_folder_on_a_side_branch_obeys_the_rules_of_main() {
+        let l = Links::new(&[]);
+        let push = |paths: &[String], target: &str| {
+            let visible = paths
+                .iter()
+                .map(String::as_str)
+                .filter(|p| l.f.acl.file_role("bob", p).is_some())
+                .collect();
+            check_branch_push_with_links(
+                &l.ctx("bob"),
+                &[commit(vec![link("dev/lien", target)])],
+                "refs/heads/topic",
+                paths,
+                &visible,
+                Some(&l.upstream),
+            )
+        };
+        assert_eq!(push(&l.f.paths, "sous-dossier"), vec![]);
+        let missing = push(&l.f.paths, "nope");
+        assert_eq!(missing.len(), 1);
+        // The branch started before these folders had rules: main still has them.
+        let mut old = l.f.paths.clone();
+        old.retain(|p| !p.ends_with(".permissions") || p == ".permissions");
+        assert_eq!(push(&old, "sous-dossier"), vec![]);
+        assert_eq!(push(&old, "archives"), missing);
+        // Only visible files are left of rh/ on this branch.
+        old.retain(|p| !p.starts_with("rh/direction") && !p.contains("confidentiel"));
+        assert_eq!(push(&old, "../rh"), missing);
     }
 
     #[test]
