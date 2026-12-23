@@ -1,8 +1,9 @@
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
-import { BookOpen, ChevronRight, ExternalLink, Lock, Pencil } from "lucide-react";
+import { BookOpen, ChevronRight, ExternalLink, FileText, Lock, Pencil } from "lucide-react";
 import { FileEditor } from "@/components/reader/file-editor";
 import { Markdown } from "@/components/reader/markdown";
+import { PdfViewer } from "@/components/reader/pdf-viewer";
 import { PermissionsMenu } from "@/components/reader/permissions-menu";
 import { ViewAsRole } from "@/components/reader/view-as";
 import { NodeIcon } from "@/components/reader/reader-sidebar";
@@ -30,6 +31,7 @@ import { GROUP_RE, GROUPS_DIR } from "@/lib/groups";
 import { AddYourself } from "@/components/onboarding/add-yourself";
 import { flashFrom } from "@/components/dashboard/dashboard-view";
 import { githubWebUrl } from "@/lib/server/env";
+import { pdfDisplay, pdfUrl } from "@/lib/reader-pdf";
 import { readerContext, readerView, readFile, readOwnFile } from "@/lib/server/reader";
 import { currentSession } from "@/lib/server/session";
 import { readerPath } from "@/lib/workspace-paths";
@@ -59,6 +61,8 @@ function splitTitle(blocks: Block[]): { title: string | null; body: Block[] } {
 type Doc =
   | { kind: "markdown"; file: string; blocks: Block[]; truncated: boolean }
   | { kind: "text"; text: string; truncated: boolean }
+  | { kind: "pdf"; name: string; href: string }
+  | { kind: "too-large" }
   | { kind: "binary" }
   | { kind: "error"; message?: string };
 
@@ -135,7 +139,11 @@ export default async function ReaderPage({ params, searchParams }: { params: Pro
     );
   }
   let doc: Doc | null = null;
-  if (docNode && canReadFile(ctx.model, me, docNode.path, ctx.facetRoles)) {
+  const pdf = docNode && pdfDisplay(docNode.path, ctx.model.entries.find((e) => e.path === docNode.path)?.size);
+  if (docNode && pdf && canReadFile(ctx.model, me, docNode.path, ctx.facetRoles)) {
+    // The viewer asks for the file itself, and the server checks the rights again then.
+    doc = pdf === "pdf" ? { kind: "pdf", name: docNode.name, href: pdfUrl(ctx.record.id, docNode.path, branchQuery ? ctx.branch : null) } : { kind: "too-large" };
+  } else if (docNode && canReadFile(ctx.model, me, docNode.path, ctx.facetRoles)) {
     try {
       const { text, truncated } = await readFile(ctx.source, ctx.sha, docNode.path);
       if (looksBinary(text)) doc = { kind: "binary" };
@@ -196,6 +204,12 @@ export default async function ReaderPage({ params, searchParams }: { params: Pro
       actions={
         <>
           {editLink}
+          {doc?.kind === "pdf" && (
+            <a href={doc.href} target="_blank" rel="noreferrer noopener" className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 hover:bg-muted hover:text-foreground">
+              <FileText className="size-3.5" />
+              <span className="max-sm:sr-only">Open PDF</span>
+            </a>
+          )}
           {viewing ? <ViewAsRole name={viewing} role={access.role} /> : ctx.branch === ctx.record.defaultBranch && <PermissionsMenu
             key={access.dir}
             access={access}
@@ -260,6 +274,8 @@ export default async function ReaderPage({ params, searchParams }: { params: Pro
 
       {doc?.kind === "markdown" && <Markdown blocks={body} file={doc.file} link={link} />}
       {doc?.kind === "text" && <CodeView text={doc.text} />}
+      {doc?.kind === "pdf" && <PdfViewer key={doc.href} href={doc.href} name={doc.name} />}
+      {doc?.kind === "too-large" && <Notice>This PDF is over 2 MB, so it can&apos;t be shown here. Clone the repository to open it.</Notice>}
       {doc?.kind === "binary" && <Notice>This file isn&apos;t text, so it can&apos;t be shown here. Open it on GitHub or clone the repository.</Notice>}
       {doc?.kind === "error" && <Notice>{doc.message ?? "This page couldn't be read from GitHub. Try again in a moment."}</Notice>}
       {doc && "truncated" in doc && doc.truncated && <Notice>This file is long: only its first 512 KiB are shown.</Notice>}
@@ -286,7 +302,7 @@ function Page({ crumbs, actions, aside, wide = false, readOnly = true, children 
 }) {
   return (
     // The page is its own scroll container (inside the reader shell), so each page opens at the top.
-    <div className="h-full overflow-y-auto overscroll-contain">
+    <div data-reader-scroll className="h-full overflow-y-auto overscroll-contain">
       <div className="sticky top-0 z-10 flex h-11 items-center justify-between gap-4 border-b border-transparent bg-background/90 px-4 backdrop-blur">
         <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-0.5 text-sm text-muted-foreground">
           {crumbs.map((c, i) => (

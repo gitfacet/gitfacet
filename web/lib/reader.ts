@@ -11,6 +11,8 @@ export type ReaderNode = { path: string; name: string; type: "file" | "dir"; chi
 const README = /^readme(\.(md|markdown|mdx|txt))?$/i;
 export const isMarkdown = (path: string) => /\.(md|markdown|mdx)$/i.test(path);
 
+export const isPdf = (path: string) => /\.pdf$/i.test(path);
+
 /** Sort like a document outline: folders first, then files, by name (case-insensitive). */
 function byOutline(a: ReaderNode, b: ReaderNode) {
   if (a.type !== b.type) return a.type === "dir" ? -1 : 1;

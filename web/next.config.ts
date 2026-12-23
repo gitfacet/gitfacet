@@ -35,6 +35,10 @@ const nextConfig: NextConfig = {
   output: "standalone",
   // A second dev server in the same folder needs its own build directory (NEXT_DIST_DIR=.next-x).
   ...(process.env.NEXT_DIST_DIR ? { distDir: process.env.NEXT_DIST_DIR } : {}),
+  // PDF.js: the data files its route serves (app/api/pdfjs), and never its Node-only canvas, a
+  // native binary the server does not use (PDFs are drawn in the browser).
+  outputFileTracingIncludes: { "/api/pdfjs/[[]kind[]]/[[]file[]]": ["./node_modules/pdfjs-dist/{cmaps,standard_fonts,wasm}/*"] },
+  outputFileTracingExcludes: { "/*": ["./node_modules/@napi-rs/**"] },
   devIndicators: false,
   poweredByHeader: false,
   async headers() {
