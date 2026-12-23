@@ -8,7 +8,16 @@ import { storageConfig, storageTokens } from "./github-storage";
 import { githubClient, tokens } from "./github-token";
 import { webhookAccess } from "./webhook-events";
 
-async function runOne(repoId?: string, head?: string) {
+/** Copies in this process take turns: each may fetch a whole history. On `globalThis`, as Next can load this module twice. */
+const turns = globalThis as typeof globalThis & { gitfacetBackupTurn?: Promise<unknown> };
+
+function runOne(repoId?: string, head?: string): Promise<boolean> {
+  const run = (turns.gitfacetBackupTurn ?? Promise.resolve()).then(() => copyNext(repoId, head));
+  turns.gitfacetBackupTurn = run.catch(() => undefined);
+  return run;
+}
+
+async function copyNext(repoId?: string, head?: string): Promise<boolean> {
   const job = await claimBackup(pgPool, repoId);
   if (!job) return false;
   const { source, target } = job;
