@@ -51,6 +51,7 @@ test("AGENT_SKILL covers domain-scoped git config, shallow workflow, moves, rewr
   assert.match(AGENT_SKILL, /quarantine/);
   assert.match(AGENT_SKILL, /--purge-local/);
   assert.doesNotMatch(AGENT_SKILL, /Non-default branches, tags, branch creation\/deletion, and force pushes are refused/);
+  assert.doesNotMatch(AGENT_SKILL, /push only `main`|Pushing a non-default branch/);
   assert.match(AGENT_SKILL, /git pull --rebase/);
   assert.match(AGENT_SKILL, /--no-rebase/);
   assert.match(AGENT_SKILL, /--fork-point/);
