@@ -177,24 +177,25 @@ That is 17 phases. Phases nest in time (for example `acl.rules` inside `acl.view
 | `gitfacet.gateway.body.size` | histogram | By | `operation`, `direction` |
 | `gitfacet.gateway.requests.active` | up-down counter | requests | `operation` (includes waiting for a slot and response streaming) |
 | `process.memory.usage` | gauge | By | none; resident memory, Linux only (read from `/proc/self/status` at each export) |
-| `gitfacet.facet.maintenance.runs_total` | observable counter | successful repacks | none |
+| `gitfacet.facet.maintenance.runs_total` | observable counter | successful maintenance passes | none |
 | `gitfacet.facet.maintenance.deferred_readers_total` | observable counter | waits for readers | none |
 | `gitfacet.facet.maintenance.deferred_writer_total` | observable counter | waits for a writer lock | none |
 | `gitfacet.facet.maintenance.failed_total` | observable counter | failed maintenance passes | none |
-| `gitfacet.facet.maintenance.timed_out_total` | observable counter | repack timeouts | none |
+| `gitfacet.facet.maintenance.timed_out_total` | observable counter | Git command timeouts | none |
 | `gitfacet.facet.maintenance.cancelled_total` | observable counter | cancelled maintenance passes | none |
 | `gitfacet.facet.maintenance.skipped_total` | observable counter | passes skipped for disk space | none |
 
 Maintenance counters accumulate for the lifetime of the engine. Each reader or writer
-deferral counts once per wait window. A pass can defer and later succeed. Repack
+deferral counts once per wait window. A pass can defer and later succeed. Command
 timeouts also count as failures. Cancellation during a wait or a Git command counts
-only as a cancellation. A commit-graph error produces a warning and leaves the repack
-outcome unchanged. Below-threshold checks do not increment the counters.
+only as a cancellation. A commit-graph error produces a warning and leaves the outcome
+of the pass unchanged. Below-threshold checks do not increment the counters.
 
 The scheduler logs `facet maintenance completed`, `deferred`, `skipped` or `failed`
 with a hashed repository identifier, the reason, active reader count, pack and loose
-object counts before and after the pass, and the cumulative counters. `duration_ms`
-includes waiting, while `exclusive_ms` measures the repack inside the writer lock.
+object counts before and after the pass, and the cumulative counters. `slices` counts
+the packs written from loose objects. `duration_ms` includes waiting, while
+`exclusive_ms` is the longest time the pass held the writer lock without a break.
 Repository identifiers and reasons appear only in logs.
 
 Request duration starts when the request arrives, **before** it waits for a slot of the

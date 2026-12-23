@@ -22,10 +22,11 @@ uploads `tests/e2e/.work/endurance/**` together with the GitHub suite logs on ev
 
 The native maintenance implementation is in `server/crates/facet-engine/src/maintenance.rs`.
 The engine now schedules bounded native maintenance after object-writing projections and
-`publish_push_and_fanout`. It coalesces requests per repository, uses geometric repacking under the
-facet writer lock only after readers drain, and exports cumulative scheduler counters. The campaign
-must never compensate by running `git repack` from a shell. The benchmark `sync` command remains the
-explicit maintenance path used for engine CLI verification. Routine geometric maintenance does not
+`publish_push_and_fanout`. It coalesces requests per repository, packs loose objects in slices and
+merges packs in batches while reads and projections go on, and holds the facet writer lock only to
+delete packed loose objects, after readers drain. It exports cumulative scheduler counters. The
+campaign must never compensate by running `git repack` from a shell. The benchmark `sync` command
+remains the explicit maintenance path used for engine CLI verification. Routine maintenance does not
 reclaim unreachable objects from revoked facets, which remains a separate purge policy concern.
 
 ## Dec 11 baseline and launch targets
@@ -99,8 +100,8 @@ branches. Branch creation through the gateway is measured apart, after the burst
 ## 500-facet engine benchmark
 
 Generate the deterministic fixture and run the native engine adapter. The month profile contains
-200,000 commits and 500 facets. The adapter's `sync` step validates namespaces and runs the native
-commit-graph, multi-pack-index and repack maintenance path.
+200,000 commits and 500 facets. The adapter's `sync` step runs the native packing, multi-pack-index and
+commit-graph maintenance path, then validates namespaces.
 
 ```bash
 cd server
@@ -184,7 +185,7 @@ rights history ([issue #332](https://github.com/gitfacet/gitfacet/issues/332)).
 `peak_author` identifies the highest recorded author time. For this single-repository run the
 gateway log timestamp minus `total_ms` estimates when publication began. The first `author_ms`
 of that interval is compared with each completed maintenance pass ending at its log timestamp
-and lasting `duration_ms`. Each match gives the whole pass's `exclusive_ms` and the estimated
+and lasting `duration_ms`. Each match gives the pass's longest `exclusive_ms` and the estimated
 `pass_overlap_ms` with the author phase. The log does not time the writer's actual lock wait
 or locate the exclusive section precisely. An empty list with `timestamp_available=false`
 means the correlation lacks timing evidence.
@@ -195,8 +196,9 @@ Missing maintenance lines are recorded as zero. Store checks record
 pack count, loose object count, byte size, and full fsck status for `main.git` and `facets.git` at
 load completion and after a bounded 180-second settle deadline. The settle result records whether
 both stores reached `below-threshold` or the bounded wait ended with `deadline`. The helper never invokes repack,
-gc, prune, or another mutating Git command. Any fsck error, slotmap/corruption log line, or volume
-use above 12 GiB is a failure reason.
+gc, prune, or another mutating Git command. fsck runs up to three times, because it also fails when
+a maintenance pass deletes packs while it reads them. An error that remains, a slotmap/corruption
+log line, or volume use above 12 GiB is a failure reason.
 
 The cold report labels three interpretations. `one_facet_wall_seconds` is one facet over the full
 history. `facet_count`, `workers`, `graph_write_seconds`, `policy_history_seconds`,
