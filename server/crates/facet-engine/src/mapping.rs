@@ -1,9 +1,10 @@
 //! Git fan-out mapping trees backed by the native gix object database.
 use crate::EngineError;
-use gitacl_core::Oid;
+use gitacl_core::{Oid, Sha256};
 use gix::bstr::ByteSlice;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Mutex;
 
 fn gix_oid(oid: Oid) -> gix::ObjectId {
     gix::ObjectId::from_bytes_or_panic(oid.as_bytes())
@@ -183,10 +184,47 @@ pub fn validate_with_repo(
 ) -> Result<(), EngineError> {
     validate_tree_with_repo(repo, &gix_oid(root), "", valid_blobs)
 }
-pub fn validate(repo_path: &Path, root: Oid) -> Result<(), EngineError> {
-    let r = repo(repo_path)?;
-    let mut valid_blobs = std::collections::HashSet::new();
-    validate_with_repo(&r, root, &mut valid_blobs)
+
+/// The mapping roots (`f2m`, `m2f`) known to be complete, per facet. A root names its whole
+/// content, so one check per process is enough. A reader that still meets a damaged object
+/// calls `clear`, and the next request checks again.
+#[derive(Default)]
+pub(crate) struct ValidRoots(Mutex<HashMap<Sha256, (Oid, Oid)>>);
+
+impl ValidRoots {
+    pub(crate) fn check(
+        &self,
+        repo: &gix::Repository,
+        facet: Sha256,
+        f2m: Oid,
+        m2f: Oid,
+    ) -> Result<(), EngineError> {
+        let known = self.0.lock().map_err(|_| EngineError::Internal)?;
+        if known.get(&facet) == Some(&(f2m, m2f)) {
+            return Ok(());
+        }
+        drop(known);
+        let mut valid_blobs = HashSet::new();
+        validate_with_repo(repo, f2m, &mut valid_blobs)?;
+        validate_with_repo(repo, m2f, &mut valid_blobs)?;
+        self.insert(facet, f2m, m2f);
+        Ok(())
+    }
+
+    pub(crate) fn insert(&self, facet: Sha256, f2m: Oid, m2f: Oid) {
+        if let Ok(mut known) = self.0.lock() {
+            if known.len() >= 4096 {
+                known.clear();
+            }
+            known.insert(facet, (f2m, m2f));
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut known) = self.0.lock() {
+            known.clear();
+        }
+    }
 }
 
 fn lower_oid(current: Oid, candidate: Oid) -> Oid {

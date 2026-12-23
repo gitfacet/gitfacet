@@ -731,6 +731,39 @@ async fn start_blocking_gateway(
     (addr, app, facets)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_facet_damaged_before_a_restart_is_rebuilt_before_it_is_served() {
+    let root = TempDir::new("restart-damaged-facet");
+    let (_seed, bare, _, _) = seed_fixture_upstream(root.path());
+    let upstream = format!("http://{}", start_upstream_http(bare).await);
+    let read = |addr: SocketAddr| {
+        let url = format!("http://alice:pw@{addr}/org/repo.git");
+        git(root.path(), &["ls-remote", &url, "refs/heads/main"])
+    };
+    let (addr, _app, _facets) = start_gateway(root.path(), &upstream).await;
+    let served = read(addr);
+
+    let facets = root.path().join("cache/default/org/repo/facets.git");
+    let mapping = git(
+        &facets,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/facets-meta/*/m2f",
+        ],
+    );
+    let intact = git(&facets, &["rev-parse", &mapping]);
+    let head = git(
+        &facets,
+        &["for-each-ref", "--format=%(objectname)", "refs/namespaces"],
+    );
+    git(&facets, &["update-ref", &mapping, &head]);
+
+    let (addr, _app, _facets) = start_gateway(root.path(), &upstream).await;
+    assert_eq!(read(addr), served);
+    assert_eq!(git(&facets, &["rev-parse", &mapping]), intact);
+}
+
 /// The real gateway push path must release its repository lock before CI dispatch blocks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_push_releases_real_repository_lock_before_blocked_ci_dispatch() {

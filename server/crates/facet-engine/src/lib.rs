@@ -614,16 +614,7 @@ impl FacetEngine {
             )?;
             (Arc::new(main), Arc::new(facet))
         };
-        // Validate persisted facet metadata before exposing the pair. Corrupt namespaces are
-        // removed by the validator and are therefore never handed to request-time readers.
-        let _ = refs::scan_and_validate_namespaces(
-            main.path(),
-            facet.path(),
-            self.config.max_periods,
-            self.config.max_rule_bytes,
-        )?;
         let found = (main, facet);
-        self.hydrate_persisted_fanout(key, &found.1).await?;
         self.repositories
             .lock()
             .expect("repository map poisoned")
@@ -677,70 +668,6 @@ impl FacetEngine {
             return Err(EngineError::Busy);
         }
         Ok(Some(guard))
-    }
-
-    async fn hydrate_persisted_fanout(
-        &self,
-        repo_key: &gitacl_core::RepoKey,
-        facets: &layout::FacetRepository,
-    ) -> Result<(), EngineError> {
-        let output = crate::git_command()
-            .arg("--git-dir")
-            .arg(facets.path())
-            .args(["for-each-ref", "--format=%(refname)", "refs/facets-meta"])
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .output()
-            .map_err(|_| EngineError::Internal)?;
-        if !output.status.success() {
-            return Err(EngineError::Internal);
-        }
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            let Some(hash_text) = line.strip_prefix("refs/facets-meta/") else {
-                continue;
-            };
-            let Some(hash_text) = hash_text.split('/').next() else {
-                continue;
-            };
-            let Ok(hash) = gitacl_core::Sha256::from_hex(hash_text) else {
-                continue;
-            };
-            let Some(periods_oid) = refs::ref_oid(facets.path(), &refs::periods_ref(&hash))? else {
-                continue;
-            };
-            let periods = {
-                let repo = facets.open()?;
-                let blob = repo
-                    .find_blob(gix::ObjectId::from_bytes_or_panic(periods_oid.as_bytes()))
-                    .map_err(|_| EngineError::CorruptMetadata)?;
-                periods_codec::decode_and_verify(
-                    &blob.data,
-                    hash,
-                    self.config.max_periods,
-                    self.config.max_rule_bytes,
-                )?
-            };
-            let branch_prefix = format!("refs/facets-meta/{hash}/upstream/");
-            let branches = crate::git_command()
-                .arg("--git-dir")
-                .arg(facets.path())
-                .args(["for-each-ref", "--format=%(refname)", &branch_prefix])
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .output()
-                .map_err(|_| EngineError::Internal)?;
-            for name in String::from_utf8_lossy(&branches.stdout).lines() {
-                let Some(branch) = name.strip_prefix(&branch_prefix) else {
-                    continue;
-                };
-                let key = FacetKey {
-                    repo: repo_key.clone(),
-                    filter_hash: hash,
-                };
-                self.register_facet_periods(&key, branch, &periods).await;
-            }
-        }
-        Ok(())
     }
 
     /// Creates a policy store backed by this engine's repository registry. Both components then
@@ -1205,7 +1132,18 @@ impl gitacl_core::FacetStore for FacetEngine {
             let Some(root) = refs::ref_oid(facets.path(), &refs::f2m_ref(&key.filter_hash))? else {
                 return Ok(None);
             };
-            mapping::lookup_f2m(facets.path(), root, facet_commit)
+            let found = mapping::lookup_f2m(facets.path(), root, facet_commit);
+            if found.is_err() {
+                facets.valid_mappings.clear();
+            }
+            found
+        }
+    }
+
+    fn recheck_facets(&self, repo: &gitacl_core::RepoKey) {
+        let repositories = self.repositories.lock().expect("repository map poisoned");
+        if let Some((_, facets)) = repositories.get(repo.as_str()) {
+            facets.valid_mappings.clear();
         }
     }
 
@@ -1282,7 +1220,11 @@ impl gitacl_core::FacetStore for FacetEngine {
                     let namespace = facets.namespace_locks[stripe].clone().lock_owned().await;
                     let outcome = tokio::task::spawn_blocking(move || {
                         let _guards = (writer, namespace);
-                        project::project_facet(&config, &main, &facets, request)
+                        let outcome = project::project_facet(&config, &main, &facets, request);
+                        if matches!(outcome, Err(EngineError::CorruptMetadata)) {
+                            facets.valid_mappings.clear();
+                        }
+                        outcome
                     })
                     .await
                     .map_err(|_| EngineError::Internal)??;
@@ -1303,8 +1245,11 @@ impl gitacl_core::FacetStore for FacetEngine {
             let (main, facets) = this.repositories(&request.key.repo).await?;
             this.register_facet_periods(&request.key, &request.branch, &request.periods)
                 .await;
-            this.gate
-                .check(main.path(), facets.path(), &request, &this.config)
+            // The first check of a facet in this process reads both of its mapping trees.
+            let (gate, config) = (this.gate.clone(), this.config.clone());
+            tokio::task::spawn_blocking(move || gate.check(main.path(), &facets, &request, &config))
+                .await
+                .map_err(|_| EngineError::Internal)?
         }
     }
     fn replay_onto_head(
