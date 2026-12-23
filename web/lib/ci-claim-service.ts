@@ -9,6 +9,8 @@ export type CiClaimDeps = {
   loadRun(jobId: string): Promise<CiRun | null>;
   loadMain(run: CiRun): Promise<{ model: RepoModel; workflowText: string; workflowPath: string; cloneUrl: string; upstreamRepo: string; machineId: string }>;
   closeRefused(run: CiRun): Promise<void>;
+  /** Reads what the job needs once every guard has passed. An error stops the claim and keeps the run queued. */
+  beforeConsume?(run: CiRun, allowlist: string[]): Promise<void>;
   consume(run: CiRun, githubRunId: number | null, callbackHash: string, jti: string, now: Date): Promise<boolean>;
   mintJwt(machineId: string, seconds: number, claims: Record<string, unknown>): Promise<{ token: string }>;
   oidc?: CiOidcOptions;
@@ -63,9 +65,11 @@ export async function claimVerifiedRun(deps: Omit<CiClaimDeps, "loadRun">, run: 
   const { token } = await deps.mintJwt(main.machineId, 900, { ci_job_id: run.job_id, ci_head_sha: run.head_sha, ci_workspace_id: run.workspace_id, ci_repo: main.upstreamRepo, jti, ci_single_use: true });
   // Before the run is consumed: a missing signing key must not lose the job.
   const id_token = run.runner_provider === "github_byo" ? undefined : deps.mintIdToken?.(run, now);
+  const allowlist_json = job!.secrets_from ? main.model.perms[job!.secrets_from]?.folder.secrets_ci ?? [] : [];
+  // Outside the refusals above, for the same reason: an error here leaves the run queued.
+  await deps.beforeConsume?.(run, allowlist_json);
   let consumed = false;
   try { consumed = await deps.consume(run, githubRunId, sha256(callback_token), jti, now); } catch (error) { if ((error as { code?: string }).code !== "23505") throw error; }
   if (!consumed) throw new CiClaimRefused();
-  const allowlist_json = job!.secrets_from ? main.model.perms[job!.secrets_from]?.folder.secrets_ci ?? [] : [];
   return { token, clone_url: main.cloneUrl, head_sha: run.head_sha, timeout_minutes: job!.timeout_minutes, commands_b64: encodeCommands(job!.run), allowlist_json, callback_token, id_token, job: job! };
 }

@@ -20,14 +20,10 @@ export async function claimPoolJob(runner: Runner, input: { job_id: string; leas
 
   let sealed: Awaited<ReturnType<typeof sealedPoolSecrets>> = {};
   const { job, id_token, allowlist_json, ...claim } = await claimLeasedRun({ query }, runner, stored ? dbRun(stored) : null, input.lease_id, now, (run) => claimVerifiedRun({
-    async loadMain(current) {
-      const main = await loadMain(current);
-      // Read before the run is consumed: a database error must not lose the job.
-      const declared = current.secrets_from ? main.model.perms[current.secrets_from]?.folder.secrets_ci ?? [] : [];
-      if (current.secrets_from) {
-        sealed = await sealedPoolSecrets({ query }, { workspaceId: runner.workspace_id, poolId: runner.pool_id, repoId: current.repo_id, folder: current.secrets_from }, declared);
-      }
-      return main;
+    loadMain,
+    async beforeConsume(current, allowlist) {
+      if (!current.secrets_from) return;
+      sealed = await sealedPoolSecrets({ query }, { workspaceId: runner.workspace_id, poolId: runner.pool_id, repoId: current.repo_id, folder: current.secrets_from }, allowlist);
     },
     closeRefused: (current) => withTransaction((tx) => refusePoolRun(tx, runner, input.lease_id, current)),
     consume: (current, _githubRunId, hash, jti, at) => withTransaction((tx) => consumePoolRun(tx, runner, input.lease_id, current, hash, jti, at)),

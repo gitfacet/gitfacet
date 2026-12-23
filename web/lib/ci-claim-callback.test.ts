@@ -300,6 +300,10 @@ test("a pool claim passes the same guards, and keeps the run when no identity ca
   assert.deepEqual([claimed.id_token, claimed.job.image, claimed.job.env, claimed.allowlist_json], ["identity", "node:22", { MODE: "live" }, ["STRIPE_LIVE_KEY", "DEPLOY_TOKEN"]]);
   assert.equal(consumed, 1);
   await assert.rejects(claim({}, { mintIdToken: () => { throw new Error("no key"); } }), /no key/);
+  // The hook gets the declared names, before the run is consumed. Its error is neither a refusal nor a start.
+  const seen: [string[], number][] = [];
+  await assert.rejects(claim({}, { beforeConsume: async (_, allowlist) => { seen.push([allowlist, consumed]); throw new Error("database down"); } }), /database down/);
+  assert.deepEqual(seen, [[["STRIPE_LIVE_KEY", "DEPLOY_TOKEN"], 1]]);
   assert.deepEqual([consumed, refused], [1, 0]);
 
   const changed: [Partial<CiRun>, Partial<CiClaimDeps>, string?][] = [
@@ -309,7 +313,8 @@ test("a pool claim passes the same guards, and keeps the run when no identity ca
     // A pusher of the branch who cannot read the secrets folder.
     [{ branch_pushers: ["alice", "mallory"] }, {}],
   ];
-  for (const args of changed) await assert.rejects(claim(...args), CiClaimRefused);
+  const unreachable = { beforeConsume: async () => assert.fail("a refused claim reads no secret") };
+  for (const [change, deps, text] of changed) await assert.rejects(claim(change, { ...unreachable, ...deps }, text), CiClaimRefused);
   // A secret declared after dispatch under a name that `env` already uses.
   const shadowed = await makeModel({ secrets: ["MODE"] });
   await assert.rejects(claim({ workflow_digest: dispatchDigest(job, shadowed, "pool") }, {

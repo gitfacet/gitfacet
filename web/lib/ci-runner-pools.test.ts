@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import test, { after } from "node:test";
 import { PGlite } from "@electric-sql/pglite";
 import { buildModel } from "./model.ts";
-import { CiClaimRefused } from "./ci-claim-service.ts";
+import { CiClaimRefused, claimVerifiedRun } from "./ci-claim-service.ts";
 import { authorizeDispatch, refuseDispatch, type CiRun } from "./ci-dispatch.ts";
 import { poolTarget, resolveRunnerTarget, type RunnerTarget } from "./ci-provider.ts";
 import { runnerPoolSettings, type PoolSettingsDeps } from "./ci-runner-pool-settings.ts";
@@ -406,6 +406,38 @@ test("any refused claim revokes the ephemeral runner that made it, and nothing e
   await assert.rejects(claim(late, next), CiClaimRefused);
   assert.equal(await late.load(), null);
   assert.equal((await read(queued.job_id)).status, "queued", "the job waits for another runner");
+});
+
+test("a database error while reading secrets keeps the job queued and its ephemeral runner active", async () => {
+  const { db, workspace, pool, runner, dispatch, read } = await database();
+  const ws = await workspace();
+  const key = boxKey();
+  const { id } = await pool(ws, "gpu", ["gpu"], key);
+  const at = { workspaceId: ws.id, poolId: id, repoId: ws.repo, folder: "prod" };
+  const sealed = sealSecret(key, "x");
+  await pools.putPoolSecret(db, at, "DEPLOY_KEY", sealed, encryptionKeyId(key));
+  const box = await runner(ws, id, { ephemeral: true, key });
+  const fields = { runs_on: ["gpu"], secrets_from: "prod" };
+  const queued = await dispatch(ws, job(fields));
+  const lease = (await pools.leaseJob(db, box.active, false))!;
+  const workflowText = JSON.stringify({ version: 1, jobs: { build: { on: ["push:main"], as: "agent-ci", run: ["true"], ...fields } } });
+  // The wiring of claimPoolJob, which needs a server to import.
+  let delivered = {};
+  const claim = async (secrets: Queryable) => pools.claimLeasedRun(db, box.active, await read(queued.job_id), lease.lease_id, new Date(), (run) => claimVerifiedRun({
+    loadMain: async () => ({ model, workflowText, workflowPath: ".gitfacet/ci.yaml", cloneUrl: "", upstreamRepo: "", machineId: "mch_ci" }),
+    beforeConsume: async (_, allowlist) => { delivered = await pools.sealedPoolSecrets(secrets, at, allowlist); },
+    closeRefused: (current) => pools.refusePoolRun(db, box.active, lease.lease_id, current),
+    consume: (current, _, hash, jti, now) => pools.consumePoolRun(db, box.active, lease.lease_id, current, hash, jti, now),
+    mintJwt: async () => ({ token: "jwt" }), mintIdToken: () => "identity",
+  }, run, null, new Date()));
+  const down = { query: async () => { throw new Error("connection lost"); } } as unknown as Queryable;
+  await assert.rejects(claim(down), /connection lost/);
+  assert.equal((await read(queued.job_id)).status, "queued");
+  assert.ok(await box.load());
+  // The same lease works once the database is back.
+  assert.equal((await claim(db)).token, "jwt");
+  assert.deepEqual(delivered, { DEPLOY_KEY: { key_id: encryptionKeyId(key), ciphertext_b64: sealed } });
+  assert.equal((await read(queued.job_id)).status, "running");
 });
 
 test("only ciphertext for the current key is stored and delivered", async () => {
