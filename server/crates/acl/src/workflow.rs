@@ -40,7 +40,7 @@ const MAX_LABELS: usize = 8;
 const MAX_ENV_ENTRIES: usize = 50;
 const MAX_ENV_VALUE_BYTES: usize = 4096;
 const MAX_IMAGE_BYTES: usize = 512;
-// Same lists as web/lib/ci-secret-policy.ts: names that configure the runner's loader, shell,
+// Same lists as the TypeScript CI secret policy: names that configure the runner's loader, shell,
 // HTTP client or Git transport. testdata/workflow-v2.json checks both.
 const RESERVED_ENV_NAMES: [&str; 25] = [
     "CI",
@@ -852,7 +852,7 @@ mod tests {
         );
     }
 
-    /// testdata/workflow-v2.json is also read by web/lib/ci-workflow.test.ts.
+    /// testdata/workflow-v2.json is also read by the TypeScript workflow parser tests.
     #[test]
     fn workflow_v2_vectors_match_typescript() {
         let vectors: Value =

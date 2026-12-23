@@ -68,6 +68,12 @@ A present key MUST have a value of the expected type. Only `true` and `false` SH
 ### Requirement: Fields of a .permissions file
 A `.permissions` SHALL accept exactly these keys: `version` (integer, mandatory, only value `2`), `inherit` (boolean) and `grants` (map principal → role, optional). `inherit` MUST be written in every folder's `.permissions` below the root: a pushed file without it is refused with the code `format` and the message `inherit is required: write inherit: true or inherit: false`. Only the root `.permissions`, which has nothing to inherit from, MAY leave it out. On read, a file without `inherit` (written before this rule) is read as `inherit: true`. A file with `inherit: false` MUST grant `admin` to at least one principal, since repository admins don't see inside such a folder and nobody else could change it: otherwise it is refused with the code `format` and the message `inherit: false needs at least one admin in this file: repository admins don't see inside`. `grants` absent or equal to `{}` SHALL mean that the folder gives no right of its own: only inheritance applies. Rights apply to a whole folder (folder granularity, ADR-001); to restrict a file, it is placed in a subfolder whose `.permissions` contains `inherit: false`.
 
+The root `.permissions` MAY also contain `symlinks`, with the value `forbid` or `intra-facet` (ADR-029). Left out, it means `forbid`. Any other value, null included, MUST be refused with the code `format` and the message `symlinks must be forbid or intra-facet`. In any other `.permissions` the key MUST be refused with the message `symlinks is only allowed in the root .permissions: it applies to the whole repository`. A file refused for this reason never enables links.
+
+#### Scenario: symlinks below the root
+- **WHEN** alice pushes a `dev/.permissions` containing `version: 2`, `inherit: true` and `symlinks: intra-facet`
+- **THEN** the push is refused with the `format` code and the message `symlinks is only allowed in the root .permissions: it applies to the whole repository`
+
 #### Scenario: valid minimal file
 - **GIVEN** the file `dev/.permissions` containing `version: 2`, `inherit: true` and `grants: {"@dev": write, "alice": admin}`
 - **WHEN** alice pushes it

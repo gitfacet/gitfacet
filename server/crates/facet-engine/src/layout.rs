@@ -252,6 +252,8 @@ pub struct FacetRepository {
     pub(crate) maintenance_lease: Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
     pub(crate) maintenance_program: std::sync::OnceLock<PathBuf>,
+    #[cfg(test)]
+    pub(crate) before_delete: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 impl std::fmt::Debug for FacetRepository {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -304,6 +306,8 @@ impl FacetRepository {
             maintenance_lease: main.maintenance_lease.clone(),
             #[cfg(test)]
             maintenance_program: Default::default(),
+            #[cfg(test)]
+            before_delete: Default::default(),
         })
     }
     pub fn path(&self) -> &Path {

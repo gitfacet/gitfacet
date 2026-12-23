@@ -6,6 +6,7 @@ mod error;
 pub mod fanout;
 pub mod freshness;
 pub mod layout;
+mod links;
 pub mod maintenance;
 #[cfg(all(test, unix))]
 mod maintenance_tests;
@@ -22,8 +23,8 @@ pub mod tags;
 pub mod tree;
 pub mod types;
 
-use maintenance::{Event, Run};
-use std::collections::{HashMap, HashSet};
+use maintenance::{blocking, Event, Run};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -76,6 +77,10 @@ pub struct EngineConfig {
     pub proactive_max_k: Option<usize>,
     pub maintenance_pack_threshold: usize,
     pub maintenance_loose_threshold: usize,
+    /// Most loose objects put into one new pack by one command.
+    pub maintenance_slice_objects: usize,
+    /// Longest time that deletions keep projections waiting before they let them through.
+    pub maintenance_lock_budget: Duration,
     pub maintenance_reader_wait: Duration,
     pub maintenance_command_timeout: Duration,
     pub maintenance_retry_delay: Duration,
@@ -99,6 +104,8 @@ impl Default for EngineConfig {
             proactive_max_k: None,
             maintenance_pack_threshold: 50,
             maintenance_loose_threshold: 6700,
+            maintenance_slice_objects: 10_000,
+            maintenance_lock_budget: Duration::from_secs(1),
             maintenance_reader_wait: Duration::from_secs(30),
             maintenance_command_timeout: Duration::from_secs(120),
             maintenance_retry_delay: Duration::from_millis(100),
@@ -302,7 +309,6 @@ impl FacetEngine {
         job: &Arc<MaintenanceJob>,
         run: &mut Run<'_>,
     ) -> Result<(), CommandError> {
-        use std::time::Instant;
         let mut cancel = job.cancel_rx.clone();
         let _maintenance_lease = tokio::select! {
             lease = facets.maintenance_lease.clone().lock_owned() => lease,
@@ -315,12 +321,11 @@ impl FacetEngine {
             return Err(CommandError::Cancelled);
         }
         let path = facets.path().to_path_buf();
-        let cheap = tokio::task::spawn_blocking({
+        let cheap = blocking({
             let path = path.clone();
             move || maintenance::cheap_measure_repository(&path)
         })
-        .await
-        .map_err(|_| EngineError::Internal)?;
+        .await?;
         // Below the 1-in-64 sample resolution, a single missed loose object
         // can hide the entire threshold. Use the exact measurement there.
         if cheap.packs < self.config.maintenance_pack_threshold
@@ -329,12 +334,11 @@ impl FacetEngine {
         {
             return Ok(());
         }
-        let before = tokio::task::spawn_blocking({
+        let before = blocking({
             let path = path.clone();
             move || maintenance::measure_repository(&path)
         })
-        .await
-        .map_err(|_| EngineError::Internal)?;
+        .await?;
         if before.packs < self.config.maintenance_pack_threshold
             && before.loose < self.config.maintenance_loose_threshold
         {
@@ -346,138 +350,176 @@ impl FacetEngine {
             timeout: self.config.maintenance_command_timeout,
             cancel: Some(job.cancel_rx.clone()),
         };
-        let mut deadline = tokio::time::Instant::now() + self.config.maintenance_reader_wait;
-        let mut reader_deferred = false;
-        let mut writer_deferred = false;
-
+        blocking({
+            let path = path.clone();
+            move || maintenance::remove_leftovers(&path)
+        })
+        .await?;
+        // Loose objects that a pack holds too: their loose copies are waiting for deletion.
+        let mut packed = BTreeSet::new();
+        // A merge is waiting for the deletion of the packs it copied.
+        let mut merged = false;
+        let mut merged_from = usize::MAX;
         loop {
-            if *job.cancel_rx.borrow() {
-                return Err(CommandError::Cancelled);
-            }
-            while facets.active_readers() != 0 {
-                if *job.cancel_rx.borrow() {
-                    return Err(CommandError::Cancelled);
-                }
-                if !reader_deferred {
-                    reader_deferred = true;
-                    run.record(Event::Readers);
-                }
-                // Register before rechecking the count, as in singleflight.rs.
-                let notified = facets.reader_notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if facets.active_readers() == 0 {
+            // Readers and projections go on during these steps, so the backlog of a full rebuild
+            // is packed while the rebuild still runs.
+            let mut room = true;
+            'pack: loop {
+                let backlog;
+                (packed, backlog) = blocking({
+                    let path = path.clone();
+                    move || {
+                        let backlog = maintenance::backlog(&path, &packed);
+                        (packed, backlog)
+                    }
+                })
+                .await?;
+                if backlog.len() < self.config.maintenance_loose_threshold.max(1) {
                     break;
                 }
-                let mut cancel = job.cancel_rx.clone();
-                tokio::select! {
-                    _ = &mut notified => {},
-                    _ = cancel.changed() => return Err(CommandError::Cancelled),
-                    _ = tokio::time::sleep_until(deadline) => {
-                        run.record(Event::ReaderWaitExpired);
-                        if Self::maintenance_sleep_or_cancel(self.config.maintenance_retry_delay, job).await { return Err(CommandError::Cancelled); }
-                        deadline = tokio::time::Instant::now() + self.config.maintenance_reader_wait;
-                        reader_deferred = false;
+                for slice in backlog.chunks(self.config.maintenance_slice_objects.max(1)) {
+                    let Some(_permit) = self.maintenance_turn(key, facets, job).await? else {
+                        return Ok(());
+                    };
+                    if !commands.pack_slice(&path, slice).await? {
+                        room = false;
+                        break 'pack;
                     }
+                    packed.extend(slice);
+                    run.slices += 1;
                 }
-            }
-            if facets.active_readers() != 0 {
-                continue;
+                commands.index(&path).await?;
             }
             if run.commit_graph_ok.is_none() {
-                let available = tokio::task::spawn_blocking({
-                    let path = facets.path().to_path_buf();
-                    move || maintenance::available(&path)
-                })
-                .await
-                .map_err(|_| EngineError::Internal)?;
-                if !before.has_repack_space(available) {
-                    run.record(Event::Disk);
-                    return Ok(());
-                }
                 let main = path.with_file_name("main.git");
                 let main_ok = commands.graph(&main).await.is_ok();
                 let facet_ok = commands.graph(&path).await.is_ok();
-                run.commit_graph_ok = Some(main_ok && facet_ok);
                 if *job.cancel_rx.borrow() {
                     return Err(CommandError::Cancelled);
                 }
+                run.commit_graph_ok = Some(main_ok && facet_ok);
             }
-            let mut cancel = job.cancel_rx.clone();
-            let permit_result = tokio::select! {
-                result = tokio::time::timeout_at(deadline, self.maintenance_permit.clone().acquire_owned()) => result,
-                _ = cancel.changed() => return Err(CommandError::Cancelled),
-            };
-            let permit = match permit_result {
-                Ok(Ok(permit)) => permit,
-                Ok(Err(_)) => return Err(EngineError::Internal.into()),
-                _ => {
-                    run.record(Event::Permit);
-                    if Self::maintenance_sleep_or_cancel(self.config.maintenance_retry_delay, job)
-                        .await
-                    {
-                        return Err(CommandError::Cancelled);
-                    }
-                    deadline = tokio::time::Instant::now() + self.config.maintenance_reader_wait;
-                    continue;
-                }
-            };
-            let Some(writer) = facets.writer_lock.clone().try_write_owned().ok() else {
-                drop(permit);
-                if !writer_deferred {
-                    writer_deferred = true;
-                    run.record(Event::Writer);
-                }
-                let now = tokio::time::Instant::now();
-                if now >= deadline {
-                    writer_deferred = false;
-                    deadline = now + self.config.maintenance_reader_wait;
-                    continue;
-                }
-                let delay = self.config.maintenance_retry_delay.min(deadline - now);
-                if Self::maintenance_sleep_or_cancel(delay, job).await {
-                    return Err(CommandError::Cancelled);
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    writer_deferred = false;
-                    deadline = tokio::time::Instant::now() + self.config.maintenance_reader_wait;
-                }
-                continue;
-            };
-            writer_deferred = false;
-            if facets.active_readers() != 0 {
-                if !reader_deferred {
-                    reader_deferred = true;
-                    run.record(Event::Readers);
-                }
-                drop(writer);
-                drop(permit);
-                continue;
+            let packs = blocking({
+                let path = path.clone();
+                move || maintenance::cheap_measure_repository(&path).packs
+            })
+            .await?;
+            if !merged
+                && packs > 1
+                && packs >= self.config.maintenance_pack_threshold
+                && packs < merged_from
+            {
+                let Some(_permit) = self.maintenance_turn(key, facets, job).await? else {
+                    return Ok(());
+                };
+                merged = commands.merge(&path).await?;
+                room &= merged;
+                merged_from = packs;
             }
-            // Facet-only repairs share both locks. If main.git itself was rebuilt,
-            // the new pair has different locks and this job must not repack it.
-            if !self.is_registered(key, facets) {
+            if !merged && packed.is_empty() {
+                run.after = Some(blocking(move || maintenance::measure_repository(&path)).await?);
+                run.record(if room { Event::Completed } else { Event::Disk });
                 return Ok(());
             }
-            let exclusive_started = Instant::now();
-            let result = commands.repack(&path).await;
-            drop(writer);
-            drop(permit);
-            run.exclusive_ms = exclusive_started.elapsed().as_millis() as u64;
-            self.maintenance_stats
-                .max_exclusive_ms
-                .fetch_max(run.exclusive_ms, Ordering::Relaxed);
-            if matches!(result, Err(CommandError::Cancelled)) {
-                return result;
+            while merged || !packed.is_empty() {
+                let Some(writer) = self.maintenance_lock(facets, job, run).await? else {
+                    break;
+                };
+                // Facet-only repairs share both locks. If main.git itself was rebuilt,
+                // the new pair has different locks and this job must not touch it.
+                if !self.is_registered(key, facets) {
+                    return Ok(());
+                }
+                if merged {
+                    // At this instant nobody reads or projects, so nobody still uses the index
+                    // from before the merge. The current one no longer points at the old packs.
+                    // They can go without the lock, however long that takes.
+                    drop(writer);
+                    merged = false;
+                    commands.expire(&path).await?;
+                    continue;
+                }
+                let started = std::time::Instant::now();
+                let (path, facets) = (path.clone(), facets.clone());
+                let budget = self.config.maintenance_lock_budget;
+                packed = blocking(move || {
+                    let _writer = writer;
+                    // A reader can arrive at any time: stop before it opens the store.
+                    maintenance::delete_loose(&path, &mut packed, || {
+                        #[cfg(test)]
+                        if let Some(before_delete) = facets.before_delete.get() {
+                            before_delete();
+                        }
+                        facets.active_readers() == 0 && started.elapsed() < budget
+                    })
+                    .map(|()| packed)
+                })
+                .await??;
+                run.exclusive_ms = run.exclusive_ms.max(started.elapsed().as_millis() as u64);
+                self.maintenance_stats
+                    .max_exclusive_ms
+                    .fetch_max(run.exclusive_ms, Ordering::Relaxed);
             }
-            run.after = Some(
-                tokio::task::spawn_blocking(move || maintenance::measure_repository(&path))
-                    .await
-                    .map_err(|_| EngineError::Internal)?,
-            );
-            result?;
-            run.record(Event::Completed);
-            return Ok(());
+        }
+    }
+
+    /// Wait for the right to run a heavy command. `None` when the job's repository is gone.
+    async fn maintenance_turn(
+        &self,
+        key: &str,
+        facets: &Arc<layout::FacetRepository>,
+        job: &MaintenanceJob,
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, CommandError> {
+        let mut cancel = job.cancel_rx.clone();
+        let permit = tokio::select! {
+            permit = self.maintenance_permit.clone().acquire_owned() => permit,
+            _ = cancel.changed() => return Err(CommandError::Cancelled),
+        }
+        .map_err(|_| EngineError::Internal)?;
+        if *cancel.borrow() {
+            return Err(CommandError::Cancelled);
+        }
+        Ok(self.is_registered(key, facets).then_some(permit))
+    }
+
+    /// Wait for an instant without readers or projections, and keep projections out from there.
+    /// `None` after `maintenance_reader_wait`, so that the caller packs what arrived meanwhile.
+    async fn maintenance_lock(
+        &self,
+        facets: &layout::FacetRepository,
+        job: &MaintenanceJob,
+        run: &mut Run<'_>,
+    ) -> Result<Option<tokio::sync::OwnedRwLockWriteGuard<()>>, CommandError> {
+        let mut cancel = job.cancel_rx.clone();
+        let deadline = tokio::time::Instant::now() + self.config.maintenance_reader_wait;
+        loop {
+            if *cancel.borrow() {
+                return Err(CommandError::Cancelled);
+            }
+            // Register before checking the count, as in singleflight.rs.
+            let notified = facets.reader_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if facets.active_readers() != 0 {
+                run.defer(Event::Readers);
+            } else if let Ok(writer) = facets.writer_lock.clone().try_write_owned() {
+                if facets.active_readers() == 0 {
+                    return Ok(Some(writer));
+                }
+                continue;
+            } else {
+                run.defer(Event::Writer);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                run.wait_expired();
+                return Ok(None);
+            }
+            tokio::select! {
+                _ = &mut notified => {},
+                _ = tokio::time::sleep_until(deadline.min(now + self.config.maintenance_retry_delay)) => {},
+                _ = cancel.changed() => return Err(CommandError::Cancelled),
+            }
         }
     }
 

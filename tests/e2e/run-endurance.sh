@@ -124,8 +124,7 @@ verify_facet_integrity() {
     esac
     slug="$(printf '%s' "${repo#/}" | tr '/ ' '__')"
     log_file="$WORK/fsck-${slug}.log"
-    if ! docker exec "$CONT" git --git-dir="$repo" fsck --full --no-dangling --no-progress \
-        >"$log_file" 2>&1; then
+    if ! fsck_store "$CONT" "$repo" "$log_file"; then
       failures=$((failures + 1))
       echo "endurance: repository integrity check failed for $repo" >&2
       cat "$log_file" >&2

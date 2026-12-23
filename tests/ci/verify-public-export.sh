@@ -339,8 +339,12 @@ import pathlib, re, sys
 
 root = pathlib.Path(sys.argv[1])
 pattern = re.compile(r"(^|[^A-Za-z0-9_.-])(web|infra|openspec)/|docs/(security|design)/|\.github")
-# Feature code in push_policy.rs legitimately names customer GitHub workflow paths.
-policy_rel = "server/crates/acl/src/push_policy.rs"
+# The push policy and the symbolic link tests legitimately name customer GitHub workflow paths.
+policy_rel = {
+    "server/crates/acl/src/push_policy.rs",
+    "server/crates/acl/src/symlink.rs",
+    "server/crates/facet-engine/tests/symlink_tests.rs",
+}
 policy_literal = re.compile(r"\.github/(workflows|\.permissions|README\.md)\b")
 
 for path in sorted(root.rglob("*")):
@@ -349,7 +353,7 @@ for path in sorted(root.rglob("*")):
     rel = path.relative_to(root).as_posix()
     text = path.read_text(encoding="utf-8", errors="ignore")
     for lineno, line in enumerate(text.splitlines(), 1):
-        candidate = policy_literal.sub("", line) if rel == policy_rel else line
+        candidate = policy_literal.sub("", line) if rel in policy_rel else line
         if pattern.search(candidate):
             print(f"{path}:{lineno}:{line}")
 PY

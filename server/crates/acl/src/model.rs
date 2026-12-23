@@ -30,6 +30,18 @@ pub enum HistoryOnGrant {
     Full,
 }
 
+/// What the repository does with symbolic links (ADR-029). Declared by the root `.permissions`
+/// only; an absent field means [`SymlinkPolicy::Forbid`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SymlinkPolicy {
+    /// No symbolic link is accepted, projected or read.
+    #[default]
+    Forbid,
+    /// Relative links whose whole chain stays readable by every reader of the link.
+    IntraFacet,
+}
+
 /// A scope: the whole folder, or a `files.<name>` entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {
@@ -49,6 +61,8 @@ pub struct PermFile {
     pub folder: Scope,
     /// Direct child file name → override.
     pub files: BTreeMap<String, Scope>,
+    /// `symlinks:`, accepted in the root file only.
+    pub symlinks: Option<SymlinkPolicy>,
 }
 
 /// All rules for a commit: `.org/` + every `**/.permissions`.
@@ -69,6 +83,14 @@ pub struct Acl {
 }
 
 impl Acl {
+    /// Symbolic link policy of the repository, read from the root `.permissions` only.
+    pub fn symlink_policy(&self) -> SymlinkPolicy {
+        self.perms
+            .get("")
+            .and_then(|root| root.symlinks)
+            .unwrap_or_default()
+    }
+
     /// Whether two ACLs differ in any visibility or authorization rule. CI declaration names are
     /// deliberately excluded so a names-only edit cannot create a facet visibility period.
     pub fn visibility_eq(&self, other: &Self) -> bool {

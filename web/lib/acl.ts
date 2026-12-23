@@ -26,12 +26,17 @@ export interface Scope {
   line?: number; // line of the files["..."] key for a file scope
 }
 
+/** Symbolic links in the repository (ADR-029): refused, or allowed when they stay inside the
+ * reader's facet. Set in the root `.permissions` only; `forbid` when it is left out. */
+export type SymlinkPolicy = "forbid" | "intra-facet";
+
 export interface PermFile {
   dir: string; // "" for root
   path: string; // path to the .permissions file
   version: number;
   folder: Scope;
   files: Record<string, Scope>;
+  symlinks?: SymlinkPolicy; // root only, absent when not written
   errors: string[];
   text?: string; // raw YAML source
 }

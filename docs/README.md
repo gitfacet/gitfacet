@@ -54,7 +54,7 @@ Everything in [`docs/archive/`](archive/README.md) is historical (kept verbatim 
 | `gfct` CLI | Sign-in, credential helper, clone, sync, pull requests, validation ([manual](../cli/README.md)) |
 | MCP connector | One endpoint per workspace, with the signed-in person's own rights ([details](../web/README.md)) |
 | Webhooks and audit log | Signed webhooks limited to what a service account can read, append-only security log ([ADR-032](adr/ADR-032-scoped-webhooks-and-audit-log.md)) |
-| Formal verification | 62 Lean theorems, Stateright models M1–M6, 17 Kani harnesses, conformance and Proptest comparisons. The whole product is not proven ([scope](../formal/README.md)) |
+| Formal verification | 62 Lean theorems, Stateright models M1–M6, 22 Kani harnesses, conformance and Proptest comparisons. The whole product is not proven ([scope](../formal/README.md)) |
 
 ### Out of scope today
 
@@ -62,6 +62,6 @@ Everything in [`docs/archive/`](archive/README.md) is historical (kept verbatim 
 |---|---|
 | Git LFS | Its endpoints answer 404; a committed pointer is an ordinary file |
 | Submodules | A push that adds one is refused |
-| Symbolic links | Refused; a limited form is proposed in [ADR-029](adr/ADR-029-intra-facet-symlinks.md) |
+| Symbolic links to a folder or outside the repository | Refused. Links to files are refused too, unless the root `.permissions` says `symlinks: intra-facet` ([ADR-029](adr/ADR-029-intra-facet-symlinks.md)) |
 | `secrets.local` (secrets readable on a workstation) | Reserved name, refused |
 | Service accounts on MCP | They use Git and `gfct` |
