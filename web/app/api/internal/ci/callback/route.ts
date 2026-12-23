@@ -4,6 +4,8 @@ import { z } from "zod";
 import { callbackCiJob, CiCallbackRefused } from "@/lib/ci-callback-service";
 import { dbRun } from "@/lib/server/ci-db";
 import { query, withTransaction } from "@/lib/server/db";
+import { announceCiRun } from "@/lib/server/webhook-events";
+import { after } from "next/server";
 export async function POST(req: Request) {
   // JSON can encode one byte as six characters (e.g. escaped controls).
   const raw = await readLimited(req, 6 * 1048576 + 1024);
@@ -14,7 +16,11 @@ export async function POST(req: Request) {
   try {
     return Response.json(await callbackCiJob({
       loadRunningByHash: async (hash) => { const r = await query("SELECT * FROM ci_runs WHERE callback_token_hash=$1 AND status='running'", [hash]); return r.rows[0] ? dbRun(r.rows[0] as Record<string, unknown>) : null; },
-      complete: (...args) => withTransaction(tx => completeCiRun(tx, ...args)),
+      complete: async (run, conclusion, ...rest) => {
+        const completed = await withTransaction(tx => completeCiRun(tx, run, conclusion, ...rest));
+        if (completed) after(() => announceCiRun(run, conclusion));
+        return completed;
+      },
     }, req.headers.get("authorization"), parsed.data.conclusion, parsed.data.logs), { headers });
   } catch (e) { if (e instanceof CiCallbackRefused) return Response.json({ error: "callback_refused" }, { status: 403, headers }); throw e; }
 }

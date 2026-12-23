@@ -13,6 +13,8 @@ import { dash, sendEmail } from "@better-auth/infra";
 import { getPool, query } from "@/lib/server/db";
 import { mcpResourceWorkspace } from "@/lib/mcp";
 import { publicOrigin } from "@/lib/origin";
+import { membershipAudit } from "@/lib/audit-membership";
+import { auditOrgAction } from "@/lib/server/audit-request";
 import { sendSmtp, smtpEnabled } from "@/lib/server/mailer";
 import { enrollmentEmail, invitationEmail, otpEmail, type EmailMessage } from "@/lib/email";
 import { deliverEmail, emailBackend, emailFailure, type EmailBackend } from "@/lib/email-delivery";
@@ -319,6 +321,7 @@ function plugins() {
     }),
     jwt({ jwks: { keyPairConfig: { alg: "RS256", modulusLength: 2048 } } }),
     workspaceMembershipGuard(),
+    membershipAudit(auditOrgAction),
     mcpResourceRegistrar(),
     oauthProvider({
       scopes: ["openid", "profile", "email", "offline_access", "pulls:write"],

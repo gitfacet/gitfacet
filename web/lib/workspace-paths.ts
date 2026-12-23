@@ -1,7 +1,7 @@
 // URLs and names of a workspace and its repositories.
 //
 //   /<workspace>                          workspace dashboard
-//   /<workspace>/settings[/team]          workspace settings (so "settings" can never be a repo name)
+//   /<workspace>/settings[/<section>]     workspace settings (so "settings" can never be a repo name)
 //   /<workspace>/integrations             connecting an AI assistant to the workspace (any member)
 //   /<workspace>/<repo>                   GitFacet repository (reserved; none exist yet)
 //   /<workspace>/gh/<gh_owner>/<gh_repo>  replica of a GitHub repository, named <workspace>/gh/<gh_owner>/<gh_repo>
@@ -108,7 +108,7 @@ export function workspaceIntegrationsPath(slug: string): string {
 }
 
 /** Settings of a workspace (`section` is a sub-page, e.g. "team"). */
-export function workspaceSettingsPath(slug: string, section?: "team"): string {
+export function workspaceSettingsPath(slug: string, section?: "team" | "webhooks" | "audit-log"): string {
   return `${workspacePath(slug)}/settings${section ? `/${section}` : ""}`;
 }
 

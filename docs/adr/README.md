@@ -37,6 +37,7 @@ This index was audited against the repository at **December 13, 2026**. The cano
 | [ADR-026](ADR-026-ci-secrets-and-isolated-runners.md) | Write-only CI secrets in `.permissions` and isolated Fly Machines with optional GitHub BYO | Accepted | December 22, 2026 |
 | [ADR-027](ADR-027-formal-verification-architecture.md) | Formal verification architecture, trusted computing base and scope limitations | Proposed | December 21, 2026 |
 | [ADR-029](ADR-029-intra-facet-symlinks.md) | Opt-in strictly intra-facet symbolic links | Proposed; current gateway remains fail-closed | December 21, 2026 |
+| [ADR-032](ADR-032-scoped-webhooks-and-audit-log.md) | Facet-scoped signed webhooks and append-only workspace security audit log | Proposed; implemented with the record | December 22, 2026 |
 
 ADR-022 is reserved by [the external repository proposal](https://github.com/gitfacet/gitfacet/pull/274).
 

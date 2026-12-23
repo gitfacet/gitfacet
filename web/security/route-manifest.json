@@ -310,6 +310,26 @@
     "contentExposure": "metadata-only"
   },
   {
+    "file": "app/[workspace]/settings/audit-log/page.tsx",
+    "kind": "page",
+    "surface": "workspace-admin",
+    "auth": "requireSession via workspaceAccess",
+    "tenantGuard": "workspaceAccess(slug) + org:admin, notFound otherwise",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/[workspace]/settings/webhooks/page.tsx",
+    "kind": "page",
+    "surface": "workspace-admin",
+    "auth": "requireSession via workspaceAccess",
+    "tenantGuard": "workspaceAccess(slug) + org:admin, notFound otherwise",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "metadata-only"
+  },
+  {
     "file": "app/[workspace]/settings/team/page.tsx",
     "kind": "page",
     "surface": "workspace-member",
@@ -756,6 +776,55 @@
     "contentExposure": "metadata-only",
     "originGuardFile": "lib/pull-protection-settings.ts",
     "originGuardSymbol": "pullProtectionSettings"
+  },
+  {
+    "file": "app/api/org/workspace/webhooks/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "currentSession",
+    "tenantGuard": "guard checks isAdmin and scopes every query to the session organization's workspace",
+    "aclGuard": "n/a",
+    "originGuard": "checkOrigin",
+    "contentExposure": "metadata-only",
+    "notes": "POST returns the signing secret once; GET never does.",
+    "originGuardFile": "lib/webhook-settings.ts",
+    "originGuardSymbol": "webhookCollection"
+  },
+  {
+    "file": "app/api/org/workspace/webhooks/[id]/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "currentSession",
+    "tenantGuard": "guard checks isAdmin; the webhook is looked up by workspace and id",
+    "aclGuard": "n/a",
+    "originGuard": "checkOrigin",
+    "contentExposure": "metadata-only",
+    "notes": "The signing secret is never returned.",
+    "originGuardFile": "lib/webhook-settings.ts",
+    "originGuardSymbol": "webhookItem"
+  },
+  {
+    "file": "app/api/org/workspace/webhooks/[id]/deliveries/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "currentSession",
+    "tenantGuard": "guard checks isAdmin; the webhook is looked up by workspace and id",
+    "aclGuard": "redelivery: mayAnnounce for the service account and the configuring admin",
+    "originGuard": "checkOrigin",
+    "contentExposure": "metadata-only",
+    "notes": "History omits payloads. A redelivery passes mayAnnounce again and answers 404 when it no longer does.",
+    "originGuardFile": "lib/webhook-settings.ts",
+    "originGuardSymbol": "webhookDeliveries"
+  },
+  {
+    "file": "app/api/org/workspace/audit-log/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "currentSession",
+    "tenantGuard": "auditLog checks isAdmin and reads the session organization's workspace only",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "metadata-only"
   },
   {
     "file": "app/api/v1/workspaces/[workspace]/repos/[repoId]/ci/runs/[jobId]/logs/route.ts",

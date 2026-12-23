@@ -1,6 +1,6 @@
 # git-acl / GitFacet
 
-**A single company Git repository, where everyone only sees the folders they are entitled to.** git-acl is a gateway placed in front of the company's GitHub repository: each person clones, pulls and will push with real `git`, but receives a filtered version of the repository (files, history and commit messages included), computed from permission files stored in the repository itself.
+**A single company Git repository, where everyone only sees the folders they are entitled to.** git-acl is a gateway placed in front of the company's GitHub repository: each person clones, pulls and pushes with real `git`, but receives a filtered version of the repository (files, history and commit messages included), computed from permission files stored in the repository itself.
 
 ## The problem
 
@@ -9,27 +9,61 @@ Git ties every commit to the complete tree of the repository: you cannot hide a 
 ## How it works
 
 ```text
-git (alice) ──HTTPS──▶ git-acl gateway ──address pinned @H + filter──▶ hardened josh-proxy ──▶ upstream repository (GitHub)
-                         │
-                         ├─ identity    : who is this? (dev or OIDC)
-                         ├─ permissions : .org/ and **/.permissions read at commit H
-                         └─ view        : josh filter specific to alice, history cut at her grants
+git (alice) ──HTTPS──▶ git-acl gateway ──▶ native facet engine ──▶ local Git objects
+                         │                        │
+                         ├─ identity              └──▶ upstream repository (GitHub)
+                         ├─ permissions of the default branch
+                         └─ push checks
 ```
 
-1. **Permissions live in the repository.** `.org/users.yaml` (required directory of people; `admin: true` marks the super-admins), `.org/groups/<name>.yaml` (groups) and one `.permissions` per folder (`read`, `write`, `admin`; `inherit: false` to close a folder). `@all` means any signed-in person. Format: [`format-permissions`](openspec/specs/format-permissions/spec.md).
-2. **One view per person.** [josh-proxy](https://github.com/josh-project/josh) computes a chain of valid Git commits that contains only what the person can read. The gateway reads the head `H` and the rules at that same commit, then serves the view pinned on `H`: a commit that closes a folder is never served with the old rules.
+1. **Permissions live in the repository.** `.org/users.yaml` is the closed list of people, `.org/identities.yaml` declares service accounts, `.org/groups/<name>.yaml` defines groups, and one `.permissions` per folder grants `read`, `write` or `admin` (`inherit: false` closes a folder). Admins of the root `.permissions` administer the repository. `@all` means every declared identity. Format: [`format-permissions`](openspec/specs/format-permissions/spec.md).
+2. **One view per person, called a facet.** The Rust [`facet-engine`](server/README.md), built on the `gix` Git library, computes real Git commits that contain only what the person can read, and stores them on local disk. The rules and the content always come from the same upstream state, so a commit that closes a folder is never served with the old rules.
 3. **History cut in time.** A folder shared at a given date only appears from that date on; a revoked folder also disappears from the history.
-4. **A single branch, `main`.** No other branch or tag is served.
-5. **Controlled push** (specified, not built yet: every push answers 403 today). Each refusal reads `remote: git-acl: refusé : <path> : <code> : <explanation>`, without ever revealing a hidden path.
+4. **Several branches, one source of rules.** People can create, update and delete branches. The default branch (`main`) alone decides who can read and write, on every branch. A branch that contains only hidden changes stays invisible.
+5. **Checked pushes.** The gateway checks every changed path, replays the visible change on the complete repository without touching hidden folders, and writes it upstream. A refusal never reveals a hidden path.
+
+Decisions: [native engine](docs/adr/ADR-021-materialized-facets-engine.md), [branches](docs/adr/ADR-024-main-governed-branches.md).
+
+## What works today
+
+| Feature | What it does |
+|---|---|
+| Pull requests | Native requests on the web, in `gfct` and through MCP. Only someone who can read **every** affected file sees the request. Merge protections (approval by someone else, green CI on chosen paths) are off by default. [Guide](docs/pull-requests.md) |
+| CI | Jobs declared in `.gitfacet/ci.yaml` run in isolated virtual machines, on Fly Machines or in the customer's own GitHub organization. Secrets declared under `secrets.ci` can be set but never read back. [Decision](docs/adr/ADR-026-ci-secrets-and-isolated-runners.md) |
+| `gfct` command line | Sign-in, clone, sync, pull requests and permission validation. [Manual](cli/README.md) |
+| MCP connector | Lets an AI assistant work with a workspace using the signed-in person's own rights. [Details](web/README.md) |
+| Webhooks | Signed requests to your server, sent only when the chosen service account and the admin who set them up can read everything the event touched. [Guide](docs/webhooks.md) |
+| Audit log | Append-only record of team, CI, merge protection and webhook changes, for workspace admins. [Decision](docs/adr/ADR-032-scoped-webhooks-and-audit-log.md) |
+
+### Not supported
+
+- **Git LFS**: its endpoints answer 404, and a pointer file committed with ordinary Git is treated as a normal file.
+- **Submodules and symbolic links**: a push that adds one is refused.
+- **Readable secrets (`secrets.local`)**: the name is reserved and refused.
+- **Service accounts on MCP**: they use Git and `gfct`.
+
+GitHub remains the upstream source of truth. Anyone with direct access to that repository bypasses GitFacet, so restricting that access is the customer's responsibility.
+
+## How it is verified
+
+| Method | What it covers |
+|---|---|
+| Lean 4.36.0 | 62 theorems about a mathematical model of the rules, history, projection and pushes |
+| Stateright | Every state of six bounded concurrency models (M1–M6): stale rules, tenant separation, push races, and so on |
+| Kani | 17 bounded proofs that run on the Rust code itself |
+| Conformance and Proptest | 40 shared scenarios, plus random comparisons between the Rust code and the Lean model |
+
+These results do not prove the whole product: the YAML parser, Git, PostgreSQL, the web app and GitHub are trusted, not proven. Scope and limits: [`formal/README.md`](formal/README.md).
 
 ## Repository layout
 
 | Folder | Contents |
 |---|---|
-| [`server/`](server/README.md) | Rust gateway: `crates/acl` (permissions, pure) and `crates/gateway` (`git-acl-gateway` binary) |
-| [`cli/`](cli/README.md) | `gfct` CLI: sign-in and `git` credential helper |
+| [`server/`](server/README.md) | Rust gateway: `crates/acl` (permissions), `crates/facet-engine` (filtered views), `crates/gateway` (`git-acl-gateway` binary) and pluggable `modules/` |
+| [`formal/`](formal/README.md) | Lean model, bounded state exploration and conformance scenarios |
+| [`cli/`](cli/README.md) | `gfct` CLI: sign-in, `git` credential helper, clone, sync and pull requests |
 | `dist/` | Private production Docker image (Railway target) |
-| [`tests/`](tests/README.md) | Suites: Phase 0 (josh alone), mock identity provider, end-to-end E2E |
+| [`tests/`](tests/README.md) | Suites: Phase 0 (historical josh reference), mock identity provider, end-to-end (E2E) |
 | [`openspec/`](openspec/specs/README.md) | Canonical specifications (`openspec/specs/`) and change proposals (`openspec/changes/`) |
 | [`docs/`](docs/README.md) | Decisions (ADR), architecture, archive |
 | [`web/`](web/) | Unified Next.js public site and SaaS control plane, hosted on Railway at `https://gitfacet.com` |
@@ -46,16 +80,21 @@ git clone https://git.acme.test/acme/company-brain.git
 
 ## Running locally
 
-josh-proxy must be **hardened** (three `uploadpack.allow*SHA1InWant` settings set to `false`); otherwise the gateway refuses to start. Full commands: [`server/README.md`](server/README.md).
+Point the gateway at a local bare repository. All variables: [`server/README.md`](server/README.md).
 
 ```bash
-IDENTITY_PROVIDER=dev GITACL_REPO=etdej/git-acl-demo GITACL_JOSH_URL=http://127.0.0.1:8000 cargo run -p git-acl-gateway
-git clone http://claire:claire@127.0.0.1:8080/etdej/git-acl-demo.git
+cd server
+IDENTITY_PROVIDER=dev \
+GITACL_REPO=acme/brain \
+GITACL_UPSTREAM_URL=file:///tmp/upstream.git \
+GITACL_CACHE_DIR=/tmp/git-acl-cache \
+GITACL_STATE_DIR=/tmp/git-acl-state \
+cargo run -p git-acl-gateway --no-default-features --features tenant-single,identity-dev,upstream-local-git
+
+git clone http://claire:claire@127.0.0.1:8080/acme/brain.git   # in another terminal
 ```
 
 With `IDENTITY_PROVIDER=dev`, the identity is the user name in the address, **without any verification**: reserved for local development and the E2E suite, never exposed.
-
-V1 boundaries are explicit. Service accounts and autonomous agents use Git and `gfct`, not the MCP connector. Git LFS is unsupported: LFS endpoints return 404 and a pointer committed through ordinary Git is treated as a normal file. GitHub remains the upstream source of truth, and direct upstream access is the customer's responsibility.
 
 For a self-contained Docker manual harness covering Sandbox, OIDC, and SaaS wiring, run `bash scripts/local-env/up.sh`. See [`scripts/local-env/README.md`](scripts/local-env/README.md) for modes, personas, reset, and teardown.
 
@@ -66,15 +105,15 @@ tests/run.sh          # all suites
 tests/e2e/run.sh      # E2E suite only
 ```
 
-The E2E suite is **hermetic**: gateway built from `server/`, hardened josh-proxy and local upstream Git repository, all in containers, `dev` identity, no access to GitHub or to a real identity provider. Each scenario is checked on the client side and on the upstream repository side. Catalog of the 72 scenarios: [`tests/e2e/SCENARIOS.md`](tests/e2e/SCENARIOS.md); specification: [`banc-e2e`](openspec/specs/banc-e2e/spec.md).
+The E2E suite is **hermetic**: gateway built from `server/` and local upstream Git repository, all in containers, `dev` identity, no access to GitHub or to a real identity provider. Each scenario is checked on the client side and on the upstream repository side. Scenario catalog: [`tests/e2e/SCENARIOS.md`](tests/e2e/SCENARIOS.md); specification: [`banc-e2e`](openspec/specs/banc-e2e/spec.md).
 
 ## Deploying on Railway
 
-Production runs on Railway with a **private Docker image** built from `dist/Dockerfile` (gateway + hardened josh-proxy), never published to a public registry. Configuration: `IDENTITY_PROVIDER=oidc`, `OIDC_ISSUER`, `OIDC_AUDIENCES`, `ORG_DOMAIN`, `OIDC_CLI_CLIENT_ID`, `PUBLIC_URL`, `GITACL_REPO` and `GITACL_UPSTREAM_TOKEN` (GitHub service token), all as Railway variables. Traffic switches over when `/ready` answers 200. Decision: [ADR-004](docs/adr/ADR-004-packaging-docker-railway.md); specification: [`image-deployable`](openspec/specs/image-deployable/spec.md).
+Production runs on Railway with a **private Docker image** built from `dist/Dockerfile` (gateway with its native engine), never published to a public registry. Configuration: `IDENTITY_PROVIDER=oidc`, `OIDC_ISSUER`, `OIDC_AUDIENCES`, `ORG_DOMAIN`, `OIDC_CLI_CLIENT_ID`, `PUBLIC_URL`, `GITACL_REPO` and `GITACL_UPSTREAM_TOKEN` (GitHub service token), all as Railway variables. Traffic switches over when `/ready` answers 200. Decision: [ADR-004](docs/adr/ADR-004-packaging-docker-railway.md); specification: [`image-deployable`](openspec/specs/image-deployable/spec.md).
 
 ## Documentation
 
-- [`docs/README.md`](docs/README.md): index and progress status.
+- [`docs/README.md`](docs/README.md): index and current status.
 - [`openspec/specs/`](openspec/specs/README.md): expected behavior, source of truth.
 - [`docs/adr/`](docs/adr/README.md): decisions and their rationale.
 - [`docs/architecture-modules.md`](docs/architecture-modules.md): code architecture and pluggable modules.
