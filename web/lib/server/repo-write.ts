@@ -74,7 +74,7 @@ export async function writableRepo(
             author?: { name: string; email: string };
           }
         | {
-            files: { path: string; text: string | null }[];
+            files: { path: string; text: string | null; blob?: string }[];
             message: string;
             author?: { name: string; email: string };
           },

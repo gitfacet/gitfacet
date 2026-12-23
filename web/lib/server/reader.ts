@@ -2,7 +2,9 @@ import "server-only";
 import { withGroupsFolder } from "@/lib/groups";
 import { cache } from "react";
 import { fetchFacetBlob, fetchFacetBranches, fetchFacetTree, type FacetBranch, type FacetSource as GatewayFacetSource } from "@/lib/gateway-facet";
-import { resolveReaderCore, type ReaderCoreContext } from "@/lib/reader";
+import { pageNode, resolveReaderCore, type ReaderCoreContext } from "@/lib/reader";
+import { MAX_EDIT_BYTES } from "@/lib/file-edit";
+import type { OwnFile } from "@/lib/file-save";
 import { buildFacetRepoFromTree } from "@/lib/facet-model";
 import { resolveTeamDirectory, type TeamDirectory } from "@/lib/team-directory";
 import { readableRepos } from "@/lib/member-home";
@@ -181,6 +183,38 @@ export async function readFile(
   return text.length > MAX_TEXT
     ? { text: text.slice(0, MAX_TEXT), truncated: true }
     : { text, truncated: false };
+}
+
+/** A file to edit, exactly as stored, or `null` when the person `ctx` stands for can't read it. */
+export async function readOwnFile(ctx: OkContext<FacetSource>, path: string): Promise<OwnFile | null> {
+  if (!ctx.me || pageNode(ctx.tree, ctx.model, ctx.me, path, ctx.facetRoles)?.type !== "file") return null;
+  const file = { me: ctx.me, role: ctx.facetRoles?.[path] };
+  const size = ctx.model.entries.find((e) => e.path === path)?.size ?? 0;
+  if (size > MAX_EDIT_BYTES) return { ...file, blobSha: "", bytes: null };
+  const blob = await fetchFacetBlob({ ...ctx.source, path, expectedFacetCommit: ctx.sha });
+  return { ...file, blobSha: blob.blob_sha, bytes: Buffer.from(blob.content_base64, "base64") };
+}
+
+/** `readOwnFile` on the latest commit of the default branch, with the rights of `identity` only. */
+export async function loadOwnFile(
+  identity: { sub: string; emails: string[]; iss?: string },
+  workspace: { slug: string; name: string },
+  record: RepoRecord,
+  path: string,
+): Promise<OwnFile | null> {
+  for (let attempt = 1; ; attempt++) {
+    const ctx = await readerContextCore(identity, workspace.slug, repoPublicId(workspace.slug, record), { workspace, record });
+    if (ctx.kind === "error") throw new Error("reader: unavailable");
+    if (ctx.kind !== "ok") return null;
+    try {
+      return await readOwnFile(ctx, path);
+    } catch (err) {
+      const status = (err as { status?: number }).status;
+      if (status === 404) return null;
+      // Someone pushed between the two reads.
+      if (status !== 409 || attempt === 3) throw err;
+    }
+  }
 }
 
 /** Read the team directory only through the signed-in caller's facet. */
