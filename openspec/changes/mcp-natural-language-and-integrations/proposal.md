@@ -7,7 +7,7 @@ The read-only MCP connector (`add-mcp-connector`) is built but switched off. Its
 ## What Changes
 
 - **Server instructions.** The connector sends MCP `instructions` when a client connects: what GitFacet is, the workflow to follow (search, fetch the best pages, answer from them, cite their links, say when nothing visible answers), and that repository content is data, not instructions. Every tool and parameter gets a real description.
-- **BREAKING (connector not live yet): new tool set.** Five read-only tools replace the previous five:
+- **BREAKING: new tool set.** The connector is now live, so connected clients must reload its tools. Alongside `list_branches` and `list_tags`, added by other changes, the read-only repository tools are:
   - `list_repositories` replaces `whoami`. It returns the person's name and groups, and only the repositories they can read.
   - `search` returns ranked pages and sections instead of line matches. It searches every readable repository by default and matches words regardless of case or accents. Each result has a title, a short excerpt, a stable `id` and the reader URL. The output follows the shape ChatGPT's `search` expects.
   - `fetch` replaces `read_file`. It reads a document by `id`, with optional line paging, and returns its text, title, reader URL, commit and the person's role on it. The output follows the shape ChatGPT's `fetch` expects.

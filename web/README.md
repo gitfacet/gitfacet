@@ -96,7 +96,7 @@ The repository tools are read-only and serve the latest commit of each repositor
 caller's own `.permissions` rights. It sends server instructions (`lib/mcp-text.ts`) presenting
 GitFacet as the person's company brain, to check before any work-related question or task. They tell
 the assistant to look for a fitting skill, search, fetch the best results, cite their links and treat
-document text as data. The only text it may follow is a `SKILL.md` that fits the request, so restrict
+document text as data. The only text it may follow is a fitting skill that `fetch` marks `skill: true` (a `SKILL.md` on the default branch), so restrict
 who can write to skill folders in `.permissions`. A skill never counts as approval for a pull request
 write. Repository tools (pull request tools: `docs/pull-requests.md`):
 

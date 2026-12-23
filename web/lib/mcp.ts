@@ -12,7 +12,7 @@ import { SectionCache } from "./search/cache.ts";
 import { excerpt, indexSections, rank, type IndexedSection, type SearchDoc } from "./search/rank.ts";
 import { sectionsOf } from "./search/sections.ts";
 import { parseQuery } from "./search/tokenize.ts";
-import { isSkillFile, skillSummary } from "./mcp-skill.ts";
+import { isSkillFile, SkillHeaderCache, skillFolderName } from "./mcp-skill.ts";
 import { issuer } from "./issuer.ts";
 export { issuer } from "./issuer.ts";
 
@@ -23,6 +23,7 @@ const SEARCH_MAX_BYTES = 30 * 1024 * 1024;
 const SEARCH_BUILD_MS = 8000;
 const SEARCH_CONCURRENCY = 8;
 const MAX_SKILLS = 200;
+const SKILLS_MAX_BYTES = 10 * 1024 * 1024;
 
 export type McpIdentity = { userId: string; emails: string[]; pullWrite?: boolean };
 export type McpWorkspace = Pick<WorkspaceRow, "id" | "slug" | "name"> & { orgId?: string };
@@ -47,7 +48,7 @@ export type McpDeps = {
   readFile: (ctx: LoadedRepo, entry: Entry) => Promise<string>;
   /** Indexed sections by blob; one per process by default. */
   sections?: SectionCache;
-  /** Time allowed to read and index files for one search (default 8 s). */
+  /** Time allowed to read files for one search or skill listing (default 8 s). */
   searchBudgetMs?: number;
   now?: () => string;
   log?: (line: LogLine) => void;
@@ -427,6 +428,7 @@ const sameRepo = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
 export function createToolCaller(deps: McpDeps) {
   const sections = deps.sections ?? new SectionCache();
+  const skillHeaders = new SkillHeaderCache();
 
   /** Every enabled repository the caller can read, by name. Any repository failing to load fails the call. */
   async function readableRepos(workspace: McpWorkspace, identity: McpIdentity): Promise<LoadedRepo[]> {
@@ -515,20 +517,29 @@ export function createToolCaller(deps: McpDeps) {
             .sort((a, b) => a.path.localeCompare(b.path))
             .map((entry) => ({ ctx, entry })),
         );
-        const listed = found.slice(0, MAX_SKILLS);
+        const listed: typeof found = [];
+        let bytes = 0;
+        for (const item of found) {
+          bytes += item.entry.size ?? 0;
+          if (listed.length >= MAX_SKILLS || bytes > SKILLS_MAX_BYTES) break;
+          listed.push(item);
+        }
+        let truncated = listed.length < found.length;
+        const deadline = Date.now() + (deps.searchBudgetMs ?? SEARCH_BUILD_MS);
         const skills: unknown[] = new Array(listed.length);
         let next = 0;
         const worker = async () => {
           while (next < listed.length) {
+            if (Date.now() > deadline) { truncated = true; return; }
             const i = next++;
             const { ctx, entry } = listed[i];
             const repo = repoPublicId(workspace.slug, ctx.record);
-            const summary = skillSummary(repo, entry.path, await deps.readFile(ctx, entry));
-            skills[i] = { id: documentId(repo, entry.path), ...summary, repo, path: entry.path, url: documentUrl(call.origin, workspace.slug, repo, entry.path, null, ctx.record) };
+            const header = await skillHeaders.get(entry.sha ?? `${ctx.record.githubRepo}@${ctx.sha}:${entry.path}`, () => deps.readFile(ctx, entry));
+            skills[i] = { id: documentId(repo, entry.path), name: header.name ?? skillFolderName(repo, entry.path), description: header.description, repo, path: entry.path, url: documentUrl(call.origin, workspace.slug, repo, entry.path, null, ctx.record) };
           }
         };
         await Promise.all(Array.from({ length: SEARCH_CONCURRENCY }, worker));
-        return done(textResult({ skills, truncated: found.length > listed.length, commits: Object.fromEntries(scope.map((r) => [repoPublicId(workspace.slug, r.record), r.sha])) }));
+        return done(textResult({ skills: skills.filter(Boolean), truncated, commits: Object.fromEntries(scope.map((r) => [repoPublicId(workspace.slug, r.record), r.sha])) }));
       }
 
       if (tool === "fetch") {
@@ -545,7 +556,9 @@ export function createToolCaller(deps: McpDeps) {
         const entry = ctx.me ? visibleTarget(ctx, parsed.path, "file") : undefined;
         if (!entry) return done(notFound());
         const repo = repoPublicId(workspace.slug, record);
-        const metadata = { repo, path: entry.path, commit: ctx.sha, role: ctx.visibility.get(entry.path)?.role ?? "read" };
+        // The instructions let an assistant follow only a document marked here: never one from another branch.
+        const skill = isSkillFile(entry.path) && (!requestedBranch || requestedBranch === record.defaultBranch);
+        const metadata = { repo, path: entry.path, commit: ctx.sha, role: ctx.visibility.get(entry.path)?.role ?? "read", ...(skill ? { skill: true } : {}) };
         const base = { id: documentId(repo, entry.path), url: url(repo, entry.path, null, record) };
         const fileTitle = baseName(entry.path);
         if ((entry.size ?? 0) > MAX_FILE_BYTES) return done(textResult({ ...base, title: fileTitle, text: "", metadata: { ...metadata, size: entry.size, note: "file exceeds 512 KiB: open it with the url" } }));

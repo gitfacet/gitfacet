@@ -256,6 +256,8 @@ test("list_skills: names and descriptions from front matter, with a fallback whe
   const contents = {
     "skills/expenses/SKILL.md": "---\nname: expense-report\ndescription: >\n  File an expense\n  report.\n---\n# Steps\nSECRET-STEPS",
     "skills/broken/SKILL.md": "---\nname: [oops\n---\n# Broken",
+    "skills/deep/SKILL.md": `---\nname: ${"[".repeat(8000)}\n---\n`,
+    "skills/huge/SKILL.md": `---\nname: huge-header\nx: ${"[".repeat(200_000)}\n---\n`,
     "skills/list/SKILL.md": "---\n- a\n- b\n---\n# List",
     "skills/plain/skill.md": "# Plain",
     "skills/notes/my-SKILL.md": "---\nname: not-a-skill\n---\n",
@@ -265,16 +267,18 @@ test("list_skills: names and descriptions from front matter, with a fallback whe
   const listed = json(result);
   assert.deepEqual((listed.skills as { name: string; description: string | null }[]).map((s) => [s.name, s.description]), [
     ["broken", null],
+    ["deep", null],
     ["expense-report", "File an expense report."],
+    ["huge", null],
     ["list", null],
     ["plain", null],
   ]);
-  const expense = (listed.skills as Record<string, string>[])[1];
+  const expense = (listed.skills as Record<string, string>[]).find((s) => s.name === "expense-report")!;
   assert.equal(expense.id, "Acme/Brain:skills/expenses/SKILL.md");
   assert.equal(expense.url, "https://app.gitfacet.test/acme/gh/Acme/Brain/read/skills/expenses/SKILL.md");
   assert.equal(listed.truncated, false);
   assert.equal(result.content[0].text.includes("SECRET-STEPS"), false);
-  assert.equal((await caller("fetch", { id: expense.id }, workspace, identity, ORIGIN)).isError, undefined);
+  assert.equal((json(await caller("fetch", { id: expense.id }, workspace, identity, ORIGIN)).metadata as { skill?: boolean }).skill, true);
 
   // A branch argument is ignored: links and content stay on the default branch.
   assert.equal((await caller("list_skills", { branch: "draft" }, workspace, identity, ORIGIN)).content[0].text, result.content[0].text);
@@ -300,6 +304,52 @@ test("list_skills: a hidden skill changes nothing and is never read, and a perso
   const carol = harness({ user: null, contents, extra: withDocs(Object.keys(contents), contents) });
   assert.deepEqual(json(await carol.caller("list_skills", {}, workspace, identity, ORIGIN)), { skills: [], truncated: false, commits: {} });
   assert.deepEqual(carol.fetched, []);
+});
+
+test("fetch marks a skill only on the default branch, and never another document", async () => {
+  const contents = { "skills/open/SKILL.md": "# Open", "policies/holidays.md": docs["policies/holidays.md"] };
+  const built = await modelFor();
+  withDocs(Object.keys(contents), contents)(built.model);
+  const caller = createToolCaller({
+    listRepos: async () => [record],
+    loadRepo: async (r) => ({ record: r, source: {}, sha: built.sha, model: built.model, me: built.me, visibility: visibilityMap(built.model, "alice") }),
+    listBranches: async () => [{ name: "main", facet_commit: "" }, { name: "draft", facet_commit: "" }],
+    readFile: async (_ctx, entry) => contents[entry.path as keyof typeof contents],
+    log: () => {},
+  });
+  const skill = async (path: string, branch?: string) =>
+    (json(await caller("fetch", { id: `Acme/Brain:${path}`, ...(branch ? { branch } : {}) }, workspace, identity, ORIGIN)).metadata as { skill?: boolean }).skill;
+  assert.equal(await skill("skills/open/SKILL.md"), true);
+  assert.equal(await skill("skills/open/SKILL.md", "main"), true);
+  assert.equal(await skill("skills/open/SKILL.md", "draft"), undefined);
+  assert.equal(await skill("policies/holidays.md"), undefined);
+});
+
+test("list_skills: reads each skill once, within a byte and a time budget", async () => {
+  const contents = Object.fromEntries(Array.from({ length: 5 }, (_, i) => [`skills/s${i}/SKILL.md`, "# Skill"]));
+  const small = harness({ contents, extra: withDocs(Object.keys(contents), contents) });
+  await small.caller("list_skills", {}, workspace, identity, ORIGIN);
+  const reads = small.fetched.length;
+  await small.caller("list_skills", {}, workspace, identity, ORIGIN);
+  assert.equal(small.fetched.length, reads);
+
+  // 25 skills of 500 KiB: only the first 10 MiB, in path order, are read.
+  const big = Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`skills/b${String(i).padStart(2, "0")}/SKILL.md`, "x".repeat(500 * 1024)]));
+  const large = harness({ contents: big, extra: withDocs(Object.keys(big), big) });
+  const listed = json(await large.caller("list_skills", {}, workspace, identity, ORIGIN));
+  assert.deepEqual([(listed.skills as unknown[]).length, listed.truncated], [20, true]);
+
+  const built = await modelFor();
+  withDocs(Object.keys(contents), contents)(built.model);
+  const slow = createToolCaller({
+    listRepos: async () => [record],
+    loadRepo: async (r) => ({ record: r, source: {}, sha: built.sha, model: built.model, me: built.me, visibility: visibilityMap(built.model, "alice") }),
+    readFile: async () => "# Skill",
+    searchBudgetMs: -1,
+    log: () => {},
+  });
+  const late = json(await slow("list_skills", {}, workspace, identity, ORIGIN));
+  assert.deepEqual([late.skills, late.truncated], [[], true]);
 });
 
 test("list_skills: at most 200 skills, flagged as truncated", async () => {

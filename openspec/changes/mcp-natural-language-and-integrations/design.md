@@ -24,8 +24,8 @@ Constraints this design has to keep:
 
 ## Decisions
 
-### 1. Five tools, named for ChatGPT compatibility
-The tools are `list_repositories`, `list_skills` (decision 10), `search`, `fetch` and `list_files`. ChatGPT's deep research and company knowledge only call tools named `search` and `fetch`, with fixed shapes:
+### 1. Tools named for ChatGPT compatibility
+The tools are `list_repositories`, `list_skills` (decision 10), `search`, `fetch` and `list_files`. `list_branches` and `list_tags` came with other changes. ChatGPT's deep research and company knowledge only call tools named `search` and `fetch`, with fixed shapes:
 - `search` returns `{ results: [{ id, title, url, ... }] }`;
 - `fetch` returns `{ id, title, text, url, metadata }`.
 
@@ -89,7 +89,7 @@ Vendor menus change often, so the text carries a "last checked" date and a link 
 - The admin dashboard needs nothing: admins reach the page from the menu.
 
 ### 10. Skills are listed by a tool, and are the only text an assistant may follow
-A skill is any readable `SKILL.md`, the convention coding agents already use. `list_skills` returns names and descriptions only, so the assistant picks one cheaply and reads it with `fetch`. Only the default branch is listed, so a skill still in review reaches nobody. The "content is data" rule gets one narrow exception for a skill that fits the person's request.
+A skill is any readable `SKILL.md`, the convention coding agents already use. `list_skills` returns names and descriptions only, so the assistant picks one cheaply and reads it with `fetch`. Only the default branch is listed, so a skill still in review is not offered to anyone. `fetch` sets `skill: true` in its metadata only for a `SKILL.md` on the default branch, and the instructions allow following nothing else, because `fetch` can also read other branches. Listing stops at 200 skills, 10 MiB or 8 s with `truncated: true`, and headers are cached by blob. The "content is data" rule gets one narrow exception for a skill that fits the person's request.
 - *Alternative:* rely on `search`. Rejected: it ranks body text and strips front matter, where a skill says when to use it.
 - *Alternative:* check GitFacet on literally every question. Rejected: it adds slow, useless searches to requests unrelated to work.
 
