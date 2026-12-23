@@ -111,3 +111,27 @@ grep -Fxq 'failed to load pack' "$tmp_dir/fsck.log"
 [ "$(fsck_attempts 99 9 0)" = "1 1" ]
 grep -Fxq 'the store never stayed unchanged during a fsck attempt' "$tmp_dir/fsck.log"
 echo "store verification attempts ok"
+
+# store_state: facets.git borrows the objects of main.git, so a change there counts too.
+docker() { shift 2 && "$@"; } # docker exec <container> <command...>, run here
+stores="$tmp_dir/stores"
+git init -q --bare "$stores/main.git"
+git init -q --bare "$stores/facets.git"
+echo ../../main.git/objects >"$stores/facets.git/objects/info/alternates"
+state_is_new() { # state_is_new <what changed>: the state of facets.git differs from the last one
+  local state
+  state="$(store_state unused "$stores/facets.git")"
+  [ "$state" != "$last_state" ] || { echo "store_state missed: $1"; return 1; }
+  last_state="$state"
+}
+last_state=""
+state_is_new "first state"
+[ "$(store_state unused "$stores/facets.git")" = "$last_state" ]
+borrowed="$(echo borrowed | git --git-dir="$stores/main.git" hash-object -w --stdin)"
+state_is_new "loose object added to main.git"
+echo "$borrowed" | git --git-dir="$stores/main.git" pack-objects -q "$stores/main.git/objects/pack/pack" >/dev/null
+git --git-dir="$stores/main.git" prune-packed -q
+state_is_new "object of main.git moved to a pack"
+echo own | git --git-dir="$stores/facets.git" hash-object -w --stdin >/dev/null
+state_is_new "loose object added to facets.git"
+echo "store state with borrowed objects ok"

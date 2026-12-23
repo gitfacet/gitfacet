@@ -189,7 +189,14 @@ pub fn validate_with_repo(
 /// content, so one check per process is enough. A reader that still meets a damaged object
 /// calls `clear`, and the next request checks again.
 #[derive(Default)]
-pub(crate) struct ValidRoots(Mutex<HashMap<Sha256, (Oid, Oid)>>);
+pub(crate) struct ValidRoots(Mutex<KnownRoots>);
+
+#[derive(Default)]
+struct KnownRoots {
+    /// Number of calls to `clear`. Work started under an older number proves nothing any more.
+    generation: u64,
+    facets: HashMap<Sha256, (Oid, Oid)>,
+}
 
 impl ValidRoots {
     pub(crate) fn check(
@@ -199,30 +206,55 @@ impl ValidRoots {
         f2m: Oid,
         m2f: Oid,
     ) -> Result<(), EngineError> {
-        let known = self.0.lock().map_err(|_| EngineError::Internal)?;
-        if known.get(&facet) == Some(&(f2m, m2f)) {
-            return Ok(());
-        }
-        drop(known);
-        let mut valid_blobs = HashSet::new();
-        validate_with_repo(repo, f2m, &mut valid_blobs)?;
-        validate_with_repo(repo, m2f, &mut valid_blobs)?;
-        self.insert(facet, f2m, m2f);
+        self.check_with(facet, f2m, m2f, || {
+            let mut valid_blobs = HashSet::new();
+            validate_with_repo(repo, f2m, &mut valid_blobs)?;
+            validate_with_repo(repo, m2f, &mut valid_blobs)
+        })
+    }
+
+    fn check_with(
+        &self,
+        facet: Sha256,
+        f2m: Oid,
+        m2f: Oid,
+        validate: impl FnOnce() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        let generation = {
+            let known = self.0.lock().map_err(|_| EngineError::Internal)?;
+            if known.facets.get(&facet) == Some(&(f2m, m2f)) {
+                return Ok(());
+            }
+            known.generation
+        };
+        validate()?;
+        self.insert(generation, facet, f2m, m2f);
         Ok(())
     }
 
-    pub(crate) fn insert(&self, facet: Sha256, f2m: Oid, m2f: Oid) {
+    /// Read it before the objects that `insert` will vouch for.
+    pub(crate) fn generation(&self) -> Result<u64, EngineError> {
+        let known = self.0.lock().map_err(|_| EngineError::Internal)?;
+        Ok(known.generation)
+    }
+
+    /// Remember the roots, unless `clear` was called since `generation` was read.
+    pub(crate) fn insert(&self, generation: u64, facet: Sha256, f2m: Oid, m2f: Oid) {
         if let Ok(mut known) = self.0.lock() {
-            if known.len() >= 4096 {
-                known.clear();
+            if known.generation != generation {
+                return;
             }
-            known.insert(facet, (f2m, m2f));
+            if known.facets.len() >= 4096 {
+                known.facets.clear();
+            }
+            known.facets.insert(facet, (f2m, m2f));
         }
     }
 
     pub(crate) fn clear(&self) {
         if let Ok(mut known) = self.0.lock() {
-            known.clear();
+            known.generation += 1;
+            known.facets.clear();
         }
     }
 }
@@ -378,6 +410,33 @@ mod tests {
         let mut bytes = [0; 20];
         bytes[19] = last;
         Oid(bytes)
+    }
+
+    #[test]
+    fn damage_met_during_a_check_or_a_projection_is_checked_again() {
+        let roots = ValidRoots::default();
+        let facet = Sha256([1; 32]);
+        let check = |validate: &dyn Fn() -> Result<(), EngineError>| {
+            roots.check_with(facet, oid(1), oid(2), validate)
+        };
+        let damaged = || Err(EngineError::CorruptMetadata);
+
+        // A reader meets damage after this check read the object, before it records the roots.
+        check(&|| {
+            roots.clear();
+            Ok(())
+        })
+        .unwrap();
+        assert!(check(&damaged).is_err());
+
+        // The same between the start of a projection and its publication.
+        let started = roots.generation().unwrap();
+        roots.clear();
+        roots.insert(started, facet, oid(1), oid(2));
+        assert!(check(&damaged).is_err());
+
+        check(&|| Ok(())).unwrap();
+        check(&damaged).expect("known roots are not checked again");
     }
 
     #[test]

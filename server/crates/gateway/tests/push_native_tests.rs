@@ -764,6 +764,101 @@ async fn a_facet_damaged_before_a_restart_is_rebuilt_before_it_is_served() {
     assert_eq!(git(&facets, &["rev-parse", &mapping]), intact);
 }
 
+/// A restarted gateway knows no facet until someone reads it, so the push below cannot fence bob's.
+/// His next read and his next push must still follow the rules it brought.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revocation_pushed_after_a_restart_applies_to_a_facet_not_read_since() {
+    let root = TempDir::new("restart-revocation");
+    let (_seed, bare, _, _) = seed_fixture_upstream(root.path());
+    let upstream = format!("http://{}", start_upstream_http(bare.clone()).await);
+    let clone = |addr: SocketAddr, user: &str| {
+        let work = root.path().join(format!("{user}-work"));
+        let url = format!("http://{user}:pw@{addr}/org/repo.git");
+        git(root.path(), &["clone", "-q", &url, work.to_str().unwrap()]);
+        work
+    };
+    let (addr, _app, _facets) = start_gateway(root.path(), &upstream).await;
+    let alice_work = clone(addr, "alice");
+    let bob_work = clone(addr, "bob");
+    let bob_tip = git(&bob_work, &["rev-parse", "HEAD"]);
+    assert!(bob_work.join("secret/flag.txt").exists());
+    let bob_request = |addr: SocketAddr, path: &str, body: Option<String>| {
+        let http = reqwest::Client::new();
+        let url = format!("http://{addr}/org/repo.git/{path}");
+        let request = match body {
+            None => http.get(url),
+            Some(body) => http
+                .post(url)
+                .header(
+                    header::CONTENT_TYPE,
+                    "application/x-git-upload-pack-request",
+                )
+                .body(body),
+        };
+        request
+            .header(header::AUTHORIZATION, basic_auth("bob", "pw"))
+            .send()
+    };
+    let fetch_old_tip = format!("0032want {bob_tip}\n00000009done\n");
+    let served = bob_request(addr, "git-upload-pack", Some(fetch_old_tip.clone()))
+        .await
+        .unwrap();
+    assert_eq!(served.status(), StatusCode::OK);
+
+    let (addr, _app, _facets) = start_gateway(root.path(), &upstream).await;
+    let admin_work = clone(addr, "admin");
+    commit_files(
+        &admin_work,
+        &[
+            (
+                "secret/.permissions",
+                Some("version: 2\ninherit: false\ngrants:\n  \"admin\": admin\n"),
+            ),
+            ("secret/flag.txt", Some("top secret v2\n")),
+        ],
+        "revoke bob",
+    );
+    commit_files(
+        &admin_work,
+        &[("public/readme.txt", Some("public v3\n"))],
+        "public v3",
+    );
+    git(
+        &admin_work,
+        &["push", "-q", "origin", "HEAD:refs/heads/main"],
+    );
+    let head = git(&bare, &["rev-parse", "refs/heads/main"]);
+    assert_eq!(head, git(&admin_work, &["rev-parse", "HEAD"]));
+
+    let advertised = bob_request(addr, "info/refs?service=git-upload-pack", None)
+        .await
+        .unwrap();
+    assert_eq!(advertised.status(), StatusCode::FORBIDDEN);
+    let fetched = bob_request(addr, "git-upload-pack", Some(fetch_old_tip))
+        .await
+        .unwrap();
+    let status = fetched.status();
+    let body = fetched.bytes().await.unwrap();
+    assert!(
+        !body.windows(4).any(|bytes| bytes == b"PACK"),
+        "{status}: bob still got a pack"
+    );
+    commit_files(
+        &bob_work,
+        &[("secret/flag.txt", Some("written by bob\n"))],
+        "bob after the revocation",
+    );
+    let url = format!("http://bob:pw@{addr}/org/repo.git");
+    let pushed = git_cmd(&bob_work, &["push", "-q", &url, "HEAD:refs/heads/main"]);
+    assert!(!pushed.status.success());
+    assert_eq!(git(&bare, &["rev-parse", "refs/heads/main"]), head);
+
+    let url = format!("http://alice:pw@{addr}/org/repo.git");
+    git(&alice_work, &["pull", "-q", &url, "main"]);
+    let readme = std::fs::read_to_string(alice_work.join("public/readme.txt")).unwrap();
+    assert_eq!(readme, "public v3\n");
+}
+
 /// The real gateway push path must release its repository lock before CI dispatch blocks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_push_releases_real_repository_lock_before_blocked_ci_dispatch() {

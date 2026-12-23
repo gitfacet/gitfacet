@@ -171,9 +171,17 @@ fsck_store() {
   done
 }
 
-# Pack files and common index (a rewritten file has a new inode), and number of loose objects.
+# Pack files and common index (a rewritten file has a new inode), and number of loose objects, in
+# the store and in the stores it borrows objects from (facets.git reads those of main.git).
 store_state() {
-  docker exec "$1" sh -c 'stat -c "%i %n" "$1"/objects/pack/*; git --git-dir="$1" count-objects' _ "$2" 2>/dev/null || :
+  docker exec "$1" sh -c '
+    counts="$(git --git-dir="$1" count-objects -v)"
+    echo "$counts"
+    stat -c "%i %n" "$1"/objects/pack/*
+    echo "$counts" | sed -n "s/^alternate: //p" | while IFS= read -r objects; do
+      stat -c "%i %n" "$objects"/pack/*
+      GIT_OBJECT_DIRECTORY="$objects" git --git-dir="$1" count-objects
+    done' _ "$2" 2>/dev/null || :
 }
 
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }

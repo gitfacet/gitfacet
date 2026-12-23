@@ -579,6 +579,7 @@ pub fn project_facet(
     .map_err(|_| EngineError::InvalidRules)?;
     let main_repo = main.open()?;
     let facet_repo = facets.open()?;
+    let generation = facets.valid_mappings.generation()?;
     main_repo
         .find_commit(id(request.target_head))
         .map_err(|_| EngineError::Unavailable)?;
@@ -797,7 +798,9 @@ pub fn project_facet(
         old_m2f,
     )?;
     // Built from nothing or from checked roots, so there is nothing left to check.
-    facets.valid_mappings.insert(*hash, f2m_root, m2f_root);
+    facets
+        .valid_mappings
+        .insert(generation, *hash, f2m_root, m2f_root);
     if let Ok(mut indices) = facets.active_rules.lock() {
         if indices.len() >= 4096 {
             indices.clear();
