@@ -113,7 +113,7 @@ export function workspaceIntegrationsPath(slug: string, section?: "git" | "servi
 }
 
 /** Settings of a workspace (`section` is a sub-page, e.g. "team"). */
-export function workspaceSettingsPath(slug: string, section?: "team" | "webhooks" | "audit-log"): string {
+export function workspaceSettingsPath(slug: string, section?: "repositories" | "team" | "webhooks" | "audit-log"): string {
   return `${workspacePath(slug)}/settings${section ? `/${section}` : ""}`;
 }
 

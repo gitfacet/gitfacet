@@ -54,6 +54,7 @@ test("integrations path, and the names reserved under a workspace", () => {
 test("settings paths", () => {
   assert.equal(workspaceSettingsPath("acme"), "/acme/settings");
   assert.equal(workspaceSettingsPath("acme", "team"), "/acme/settings/team");
+  assert.equal(workspaceSettingsPath("acme", "repositories"), "/acme/settings/repositories");
 });
 
 test("managed and BYO repository names and paths stay public", () => {

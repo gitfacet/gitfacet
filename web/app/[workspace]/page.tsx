@@ -1,21 +1,21 @@
 import { notFound, redirect } from "next/navigation";
-import { DashboardView, flashFrom } from "@/components/dashboard/dashboard-view";
+import { DashboardView } from "@/components/dashboard/dashboard-view";
 import { ActivateWorkspace } from "@/components/workspace/activate-workspace";
 import { MemberWaitingState } from "@/components/workspace/member-waiting-state";
 import { loadOrgView, type OrgView } from "@/lib/org";
 import { classifyMemberWorkspaceState } from "@/lib/member-home";
 import { workspaceAccess } from "@/lib/server/workspace";
 import { store } from "@/lib/server/store";
+import type { RepoRecord } from "@/lib/store";
 import { myReadableRepos } from "@/lib/server/reader";
-import { repoReaderPath } from "@/lib/workspace-paths";
+import { keepQuery, repoReaderPath, workspaceSettingsPath } from "@/lib/workspace-paths";
 
 export const dynamic = "force-dynamic";
 
 type Search = { connected?: string; github?: string; github_error?: string };
 
 /**
- * /<workspace>. An admin gets the workspace dashboard (its GitHub accounts and replicated
- * repositories); a member goes straight to the reader of the first repository they can read.
+ * /<workspace>. An admin gets the workspace dashboard (the repositories it serves); a member goes straight to the reader of the first repository they can read.
  */
 export default async function WorkspacePage({
   params,
@@ -29,7 +29,7 @@ export default async function WorkspacePage({
   if (access.kind === "none") notFound();
   if (access.kind === "switch") return <ActivateWorkspace orgId={access.workspace.orgId} name={access.workspace.name} />;
 
-  const { workspace, orgId, orgRole } = access;
+  const { workspace, userId, orgId, orgRole } = access;
   if (orgRole !== "org:admin") {
     const [repos, readable] = await Promise.all([
       store.listWorkspaceRepos(workspace.id),
@@ -48,8 +48,9 @@ export default async function WorkspacePage({
     );
   }
   let view: OrgView;
+  let repos: RepoRecord[];
   try {
-    view = await loadOrgView(orgId, store);
+    [view, repos] = await Promise.all([loadOrgView(orgId, store), store.listWorkspaceRepos(workspace.id)]);
   } catch (err) {
     console.error("dashboard:", (err as Error).message);
     return (
@@ -60,6 +61,9 @@ export default async function WorkspacePage({
     );
   }
   // An admin with nothing connected yet resumes onboarding.
-  if (orgRole === "org:admin" && view.managedRepos.length === 0 && view.installations.length === 0) redirect("/onboarding");
-  return <DashboardView orgName={workspace.name} view={view} admin={orgRole === "org:admin"} flash={flashFrom(sp)} />;
+  if (view.managedRepos.length === 0 && view.installations.length === 0) redirect("/onboarding");
+  // Back from GitHub: the outcome shows where the account's repositories are chosen.
+  const notice = keepQuery(sp, ["connected", "github", "github_error"]);
+  if (notice) redirect(`${workspaceSettingsPath(workspace.slug, "repositories")}${notice}`);
+  return <DashboardView workspace={workspace} userId={userId} repos={repos} installations={view.installations} />;
 }

@@ -1,12 +1,16 @@
+import { Suspense } from "react";
 import Link from "next/link";
-import { BookOpen, ExternalLink, FolderGit2, GitBranch, Globe, Lock, Plus, Settings } from "lucide-react";
+import { FolderGit2, GitBranch, Globe, Lock, Settings2, TriangleAlert } from "lucide-react";
+import { RepoStats, RepoStatsPlaceholder } from "@/components/dashboard/repo-stats";
+import { ProvisionWorkspace } from "@/components/onboarding/provision-workspace";
 import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button";
-import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
+import { listedRepos, settingUp } from "@/lib/listed-repos";
 import type { OrgView } from "@/lib/org";
-import { managedReaderPath, managedRepoName, managedRepoPath, managedRepoSettingsPath, readerPath, replicaName, replicaPath } from "@/lib/workspace-paths";
-import { InstallationActions, RepoToggle } from "./actions";
-import { ProvisionWorkspace } from "@/components/onboarding/provision-workspace";
+import type { RepoRecord, WorkspaceRow } from "@/lib/store";
+import { cn } from "@/lib/utils";
+import { isManagedRepo, repoDisplayName, repoReaderPath, workspaceSettingsPath } from "@/lib/workspace-paths";
 
 export type Flash = { kind: "ok" | "info" | "error"; text: string } | null;
 
@@ -34,228 +38,128 @@ export function flashFrom(params: { connected?: string; github?: string; github_
   return null;
 }
 
-function since(iso: string | null): string {
-  if (!iso) return "Never synced";
-  const min = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 60_000));
-  if (min < 1) return "Synced just now";
-  if (min < 60) return `Synced ${min} min ago`;
-  const h = Math.round(min / 60);
-  if (h < 48) return `Synced ${h} h ago`;
-  return `Synced ${Math.round(h / 24)} days ago`;
+export function FlashNotice({ flash }: { flash: Flash }) {
+  if (!flash) return null;
+  return (
+    <div
+      role={flash.kind === "error" ? "alert" : "status"}
+      className={
+        flash.kind === "error"
+          ? "rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive"
+          : "rounded-lg border bg-muted px-4 py-3 text-sm"
+      }
+    >
+      {flash.text}
+    </div>
+  );
 }
 
-export function DashboardView({ orgName, view, admin, flash }: { orgName: string; view: OrgView; admin: boolean; flash: Flash }) {
-  const empty = view.installations.length === 0 && view.managedRepos.length === 0;
+/** Visibility and default branch of a repository. */
+export function RepoFacts({ repo }: { repo: { private: boolean; defaultBranch: string } }) {
+  return (
+    <>
+      <span className="inline-flex items-center gap-1">
+        {repo.private ? <Lock className="size-3" /> : <Globe className="size-3" />}
+        {repo.private ? "Private" : "Public"}
+      </span>
+      <span className="inline-flex items-center gap-1">
+        <GitBranch className="size-3" />
+        {repo.defaultBranch}
+      </span>
+    </>
+  );
+}
+
+/**
+ * The workspace's home, for admins: the repositories GitFacet serves, plus managed ones still being
+ * set up. Which repositories are served is chosen in Settings > Repositories.
+ */
+export function DashboardView({ workspace, userId, repos, installations }: {
+  workspace: WorkspaceRow;
+  userId: string;
+  repos: RepoRecord[];
+  installations: OrgView["installations"];
+}) {
+  const shown = listedRepos(repos)
+    .sort((a, b) => Number(isManagedRepo(b)) - Number(isManagedRepo(a)) || repoDisplayName(workspace.slug, a).localeCompare(repoDisplayName(workspace.slug, b)));
+  const settingsHref = workspaceSettingsPath(workspace.slug, "repositories");
+  const troubled = installations.filter((i) => i.status === "suspended" || i.lastSyncError);
   return (
     <main className="mx-auto w-full max-w-4xl space-y-6 px-4 py-8 sm:px-6">
       <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div className="min-w-0 space-y-1">
           <p className="text-sm text-muted-foreground">Workspace</p>
-          <h1 className="truncate text-2xl font-semibold tracking-tight">{orgName}</h1>
+          <h1 className="truncate text-2xl font-semibold tracking-tight">{workspace.name}</h1>
         </div>
+        {shown.length > 0 && (
+          <Link href={settingsHref} className={cn(buttonVariants({ variant: "outline", size: "sm" }))}>
+            <Settings2 />
+            Manage repositories
+          </Link>
+        )}
       </div>
 
-      {flash && (
-        <div
-          role={flash.kind === "error" ? "alert" : "status"}
-          className={
-            flash.kind === "error"
-              ? "rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive"
-              : "rounded-lg border bg-muted px-4 py-3 text-sm"
-          }
-        >
-          {flash.text}
-        </div>
+      {troubled.length > 0 && (
+        <p role="status" className="flex items-center gap-2 rounded-lg border px-4 py-3 text-sm">
+          <TriangleAlert className="size-4 shrink-0 text-destructive" />
+          <span>
+            GitHub connection needs attention: {troubled.map((i) => i.accountLogin).join(", ")}.{" "}
+            <Link href={settingsHref} className="underline underline-offset-4">Check it in Settings</Link>
+          </span>
+        </p>
       )}
 
-      {empty ? (
+      {shown.length === 0 ? (
         <Card>
           <CardContent className="flex flex-col items-center gap-4 py-10 text-center">
             <FolderGit2 className="size-10 text-muted-foreground" />
             <div className="max-w-md space-y-1">
-              <p className="font-medium">No repository yet</p>
-              <p className="text-sm text-muted-foreground">
-                Create a managed repository to get started. Optional GitHub connections can be added later from Settings.
-              </p>
+              <p className="font-medium">No repository served yet</p>
+              <p className="text-sm text-muted-foreground">Choose which repositories GitFacet serves. They will appear here.</p>
             </div>
-            {admin ? (
-              <Link href="/onboarding" className={buttonVariants({ size: "lg" })}>Set up managed storage</Link>
-            ) : (
-              <p className="text-sm text-muted-foreground">Ask a workspace admin to set up the repository.</p>
-            )}
+            <Link href={settingsHref} className={buttonVariants({ size: "lg" })}>Choose repositories</Link>
           </CardContent>
         </Card>
       ) : (
-        <>
-        {view.managedRepos.length > 0 && (
-          <Card>
-            <CardHeader>
-              <CardTitle>Managed storage</CardTitle>
-              <CardDescription>Your repository, stored and served by GitFacet.</CardDescription>
-            </CardHeader>
-            <CardContent>
-              <ul className="divide-y rounded-lg border">
-                {view.managedRepos.map((repo) => {
-                  const name = view.workspace ? managedRepoName(view.workspace.slug, repo.repoSlug) : repo.repoSlug;
-                  const ready = repo.provisioningState === "ready";
-                  const readerHref = view.workspace ? managedReaderPath(view.workspace.slug, repo.repoSlug) : "/";
-                  const repoHref = view.workspace ? managedRepoPath(view.workspace.slug, repo.repoSlug) : "/";
-                  return (
-                    <li key={repo.id} className="flex items-center gap-3 px-3 py-3">
-                      <div className="min-w-0 flex-1">
-                        {view.workspace && ready ? (
-                          <Link
-                            href={ready && repo.enabled ? readerHref : repoHref}
-                            className="block truncate font-mono text-sm font-medium hover:underline"
-                          >
-                            {name}
-                          </Link>
-                        ) : (
-                          <span className="block truncate font-mono text-sm font-medium">{name}</span>
-                        )}
-                        <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
-                          <span>
-                            <Lock className="mr-1 inline size-3" />
-                            {repo.private ? "Private" : "Public"}
-                          </span>
-                          <span>
-                            <GitBranch className="mr-1 inline size-3" />
-                            {repo.defaultBranch}
-                          </span>
-                          {!ready && <Badge variant="secondary">{repo.provisioningState}</Badge>}
-                          {ready && !repo.enabled && <span>Not served</span>}
-                        </div>
-                        {!ready && view.workspace && (
-                          <div className="mt-3">
-                            {admin ? (
-                              <ProvisionWorkspace
-                                workspaceSlug={view.workspace.slug}
-                                repoSlug={repo.repoSlug}
-                                initialState={repo.provisioningState}
-                                initialError={repo.provisioningError}
-                              />
-                            ) : (
-                              <p className="text-sm text-muted-foreground">Setting up repository…</p>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                      {view.workspace && ready && repo.enabled && (
-                        <div className="flex items-center">
-                          <Link
-                            href={readerHref}
-                            aria-label={`Read ${name}`}
-                            title="Read the repository"
-                            className={buttonVariants({ variant: "ghost", size: "icon" })}
-                          >
-                            <BookOpen />
-                          </Link>
-                          <Link
-                            href={repoHref}
-                            aria-label={`Connect with Git to ${name}`}
-                            title="Connect with Git"
-                            className={buttonVariants({ variant: "ghost", size: "icon" })}
-                          >
-                            <FolderGit2 />
-                          </Link>
-                        </div>
-                      )}
-                      {admin && view.workspace && ready && (
-                        <Link
-                          href={managedRepoSettingsPath(view.workspace.slug, repo.repoSlug)}
-                          aria-label={`GitHub backup of ${name}`}
-                          title="GitHub backup"
-                          className={buttonVariants({ variant: "ghost", size: "icon" })}
-                        >
-                          <Settings />
-                        </Link>
-                      )}
-                      {admin && ready && <RepoToggle repoId={repo.id} enabled={repo.enabled} name={name} />}
-                    </li>
-                  );
-                })}
-              </ul>
-            </CardContent>
-          </Card>
-        )}
-        {view.installations.map((inst) => (
-          <Card key={inst.installationId}>
-            <CardHeader>
-              <CardTitle className="flex flex-wrap items-center gap-2">
-                <span className="font-mono">{inst.accountLogin}</span>
-                <Badge variant="outline">{inst.accountType === "Organization" ? "GitHub organization" : "Personal account"}</Badge>
-                {inst.status === "suspended" ? <Badge variant="destructive">Suspended</Badge> : <Badge variant="secondary">Active</Badge>}
-              </CardTitle>
-              <CardDescription className="space-y-1">
-                <span className="block">{inst.lastSyncError ? <span className="text-destructive">{inst.lastSyncError}</span> : since(inst.lastSyncedAt)}</span>
-                <a href={inst.htmlUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 hover:underline">
-                  Manage on GitHub <ExternalLink className="size-3" />
-                </a>
-              </CardDescription>
-              {admin && (
-                <CardAction>
-                  <InstallationActions installationId={inst.installationId} account={inst.accountLogin} />
-                </CardAction>
-              )}
-            </CardHeader>
-            <CardContent>
-              {inst.repos.length === 0 ? (
-                <p className="text-sm text-muted-foreground">No repositories in this installation.</p>
-              ) : (
-                <ul className="divide-y rounded-lg border">
-                  {inst.repos.map((r) => (
-                    <li key={r.id} className="flex items-center gap-3 px-3 py-2.5">
-                      <div className="min-w-0 flex-1">
-                        <Link href={view.workspace ? (r.enabled ? readerPath : replicaPath)(view.workspace.slug, r.githubRepo) : "/"} className="block truncate font-mono text-sm font-medium hover:underline">
-                          {view.workspace ? replicaName(view.workspace.slug, r.githubRepo) : r.githubRepo}
-                        </Link>
-                        <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                          <span className="inline-flex items-center gap-1">
-                            {r.private ? <Lock className="size-3" /> : <Globe className="size-3" />}
-                            {r.private ? "Private" : "Public"}
-                          </span>
-                          <span className="inline-flex items-center gap-1">
-                            <GitBranch className="size-3" />
-                            {r.defaultBranch}
-                          </span>
-                          {!r.enabled && <span>Not served</span>}
-                        </div>
-                      </div>
-                      {view.workspace && r.enabled && (
-                        <div className="flex items-center">
-                          <Link
-                            href={readerPath(view.workspace.slug, r.githubRepo)}
-                            aria-label={`Read ${r.githubRepo}`}
-                            title="Read the repository"
-                            className={buttonVariants({ variant: "ghost", size: "icon" })}
-                          >
-                            <BookOpen />
-                          </Link>
-                          <Link
-                            href={replicaPath(view.workspace.slug, r.githubRepo)}
-                            aria-label={`Connect with Git to ${r.githubRepo}`}
-                            title="Connect with Git"
-                            className={buttonVariants({ variant: "ghost", size: "icon" })}
-                          >
-                            <FolderGit2 />
-                          </Link>
-                        </div>
-                      )}
-                      {admin && <RepoToggle repoId={r.id} enabled={r.enabled} name={r.githubRepo} />}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </CardContent>
-          </Card>
-        ))}
-        </>
-      )}
-      {admin && !empty && (
-        <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-          <Plus className="size-3" />
-          The switch decides whether GitFacet serves a repository. Fine-grained rights stay in the .permissions files.
-        </p>
+        <ul className="divide-y rounded-xl border">
+          {shown.map((repo) => {
+            const name = repoDisplayName(workspace.slug, repo);
+            const pending = settingUp(repo);
+            return (
+              <li key={repo.id} className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:gap-6">
+                <div className="min-w-0 flex-1">
+                  {pending ? (
+                    <span className="block truncate font-mono text-sm font-medium">{name}</span>
+                  ) : (
+                    <Link href={repoReaderPath(workspace.slug, repo)} className="block truncate font-mono text-sm font-medium hover:underline">
+                      {name}
+                    </Link>
+                  )}
+                  <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                    <RepoFacts repo={repo} />
+                    {pending && <Badge variant="secondary">{repo.provisioningState}</Badge>}
+                  </div>
+                  {pending && (
+                    <div className="mt-3">
+                      <ProvisionWorkspace
+                        workspaceSlug={workspace.slug}
+                        repoSlug={repo.repoSlug ?? "workspace"}
+                        initialState={repo.provisioningState!}
+                        initialError={repo.provisioningError ?? null}
+                      />
+                    </div>
+                  )}
+                </div>
+                {!pending && (
+                  // Streamed: the gateway answers for each repository, and must not hold up the list.
+                  <Suspense fallback={<RepoStatsPlaceholder />}>
+                    <RepoStats workspace={workspace} repo={repo} userId={userId} />
+                  </Suspense>
+                )}
+              </li>
+            );
+          })}
+        </ul>
       )}
     </main>
   );
