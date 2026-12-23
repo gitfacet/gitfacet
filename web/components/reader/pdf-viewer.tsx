@@ -143,8 +143,8 @@ export function PdfViewer({ href, name }: { href: string; name: string }) {
                 ))}
               </div>
             </div>
-            <Handle side="left" width={frame} onResize={resize} />
-            <Handle side="right" width={frame} onResize={resize} />
+            <Handle side="left" width={width} onResize={resize} />
+            <Handle side="right" width={width} onResize={resize} />
             <div className="pointer-events-none sticky bottom-6 z-10 mt-4 flex justify-center">
               <div
                 role="toolbar"

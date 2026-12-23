@@ -37,6 +37,7 @@ const nextConfig: NextConfig = {
   ...(process.env.NEXT_DIST_DIR ? { distDir: process.env.NEXT_DIST_DIR } : {}),
   // PDF.js: the data files its route serves (app/api/pdfjs), and never its Node-only canvas, a
   // native binary the server does not use (PDFs are drawn in the browser).
+  // Next.js looks for these patterns anywhere in a route, so "/*" covers nested routes too.
   outputFileTracingIncludes: { "/api/pdfjs/[[]kind[]]/[[]file[]]": ["./node_modules/pdfjs-dist/{cmaps,standard_fonts,wasm}/*"] },
   outputFileTracingExcludes: { "/*": ["./node_modules/@napi-rs/**"] },
   devIndicators: false,
