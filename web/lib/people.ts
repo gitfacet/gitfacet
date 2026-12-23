@@ -123,7 +123,7 @@ export type DirectoryPerson = {
 };
 
 /** How to add someone of the workspace to a repository: a member by their account, an invited person by email. */
-export type Candidate = { key: string; name: string; email: string | null; invited: boolean; userId?: string };
+export type Candidate = { key: string; name: string; email: string | null; invited: boolean; userId?: string; /** A member who never confirmed this email. */ unverified?: boolean };
 
 /** The people of one repository's directory with their accounts, and who of the workspace isn't in it yet. */
 export function directoryPeople(team: { members: Member[]; invitations: Invitation[] }, identities: Identity[], issuer: string): { people: DirectoryPerson[]; candidates: Candidate[] } {
@@ -139,8 +139,24 @@ export function directoryPeople(team: { members: Member[]; invitations: Invitati
     .filter((r) => !r.identities.repo)
     .map((r): Candidate =>
       r.member
-        ? { key: r.key, name: r.member.name, email: r.member.email, invited: false, userId: r.member.userId }
+        ? { key: r.key, name: r.member.name, email: r.member.email, invited: false, userId: r.member.userId, ...(r.member.emailVerified ? {} : { unverified: true }) }
         : { key: r.key, name: r.invitation!.email, email: r.invitation!.email, invited: true },
     );
   return { people, candidates };
+}
+
+/**
+ * Who `email` is, before adding them to a repository: `listed` already there, `candidate` in the workspace
+ * (member or invited) but not in the repository, `unknown` otherwise. Only looks at this workspace: whether
+ * an address has a GitFacet account elsewhere is never told.
+ */
+export type EmailMatch = { kind: "listed"; person: DirectoryPerson } | { kind: "candidate"; candidate: Candidate } | { kind: "unknown" };
+
+export function matchEmail(raw: string, people: DirectoryPerson[], candidates: Candidate[]): EmailMatch {
+  const email = raw.trim().toLowerCase();
+  const same = (other: string | null | undefined) => !!other && other.toLowerCase() === email;
+  const person = people.find((p) => same(p.email) || same(p.person?.member?.email) || same(p.person?.invitation?.email));
+  if (person) return { kind: "listed", person };
+  const candidate = candidates.find((c) => same(c.email));
+  return candidate ? { kind: "candidate", candidate } : { kind: "unknown" };
 }

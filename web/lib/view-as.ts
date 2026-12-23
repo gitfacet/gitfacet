@@ -1,7 +1,7 @@
 // "View as": a workspace admin reads a repository the way someone else would see it. It only ever
 // narrows the admin's own view: a path is shown when both of them can read it (SEC-29). Zero server
 // dependencies: the cookie helpers are shared with the browser.
-import { dirChain, resolve, type Entry, type EntryType, type RepoModel } from "./acl.ts";
+import { dirChain, resolve, type Entry, type EntryType, type RepoModel, type Role } from "./acl.ts";
 import { treeFromEntries, type ReaderCoreContext } from "./reader.ts";
 
 export type OkContext<Source = unknown> = Extract<ReaderCoreContext<Source>, { kind: "ok" }>;
@@ -87,4 +87,19 @@ export function contextAs<Source>(ctx: OkContext<Source>, policy: OkContext, use
   );
   const entries = candidates.filter((e) => shown.has(e.path));
   return { ...ctx, me: user, model: { entries, perms, org }, facetRoles, isRepoAdmin: false, tree: treeFromEntries(entries) };
+}
+
+/**
+ * What the person `ctx` stands for can do in each folder it shows, by path. A folder they only pass through,
+ * to reach something deeper, has no entry. Only from resolved rights: working them out from the rules the
+ * person can read would miss the ones they can't.
+ */
+export function folderRoles(ctx: OkContext): Record<string, Role> {
+  const out: Record<string, Role> = {};
+  for (const e of ctx.model.entries) {
+    if (e.type !== "dir" || !e.path) continue;
+    const role = ctx.facetRoles?.[e.path];
+    if (role === "read" || role === "write" || role === "admin") out[e.path] = role;
+  }
+  return out;
 }

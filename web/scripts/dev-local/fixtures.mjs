@@ -35,7 +35,8 @@ export const REPOS = {
     id: 900001,
     enabled: true,
     files: {
-      ".org/identities.yaml": identities(["ada", "alice", "bob"]),
+      // Flora has no account: try "Invite to GitFacet" at /read/.org/identities.
+      ".org/identities.yaml": identities(["ada", "alice", "bob", "flora"]),
       ".permissions": 'version: 2\ngrants:\n  "@all": read\n  ada: admin\n',
       "README.md": "# Acme handbook\n\nEverything a new hire needs.\n\n## Contents\n\n- [Onboarding](onboarding.md)\n- [Holidays](policies/holidays.md)\n",
       "onboarding.md": "# Onboarding\n\nWelcome to Acme. Your first week, day by day.\n",

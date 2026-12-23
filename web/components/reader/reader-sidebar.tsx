@@ -3,10 +3,12 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
-import { BookOpen, Check, ChevronRight, ChevronsUpDown, DatabaseBackup, Eye, FileCode, FileText, Folder, GitPullRequest, IdCard, KeyRound, PlugZap, Terminal, type LucideIcon } from "lucide-react";
+import { BookOpen, Check, ChevronRight, ChevronsUpDown, DatabaseBackup, Eye, FileCode, FileText, Folder, GitPullRequest, IdCard, KeyRound, Pencil, PlugZap, ShieldCheck, Terminal, type LucideIcon } from "lucide-react";
+import { ROLE_PLAIN } from "@/components/access";
 import { ViewAsSelect } from "@/components/reader/view-as";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
+import type { Role } from "@/lib/acl";
 import type { ReaderNode } from "@/lib/reader";
 import { cn } from "@/lib/utils";
 import type { ViewAs } from "@/lib/view-as";
@@ -37,8 +39,22 @@ export function NodeIcon({ node, open, className }: { node: ReaderNode; open?: b
   return isDoc(node.name) ? <FileText className={className} /> : <FileCode className={className} />;
 }
 
-function Row({ node, depth, base, query, current, open, toggle }: {
+const ROLE_ICON: Record<Role, LucideIcon> = { admin: ShieldCheck, write: Pencil, read: Eye };
+
+/** What the person can do in a folder: full access, edit or view. */
+function FolderRole({ role, folder }: { role: Role; folder: string }) {
+  const Icon = ROLE_ICON[role];
+  const { label, desc } = ROLE_PLAIN[role];
+  return (
+    <span role="img" aria-label={`${folder}: ${label}`} title={`${label}: ${desc.toLowerCase()}`} className="flex size-5 shrink-0 items-center justify-center text-muted-foreground/70">
+      <Icon className="size-3.5" />
+    </span>
+  );
+}
+
+function Row({ node, roles, depth, base, query, current, open, toggle }: {
   node: ReaderNode;
+  roles: Record<string, Role>;
   depth: number;
   base: string;
   query: string;
@@ -80,6 +96,7 @@ function Row({ node, depth, base, query, current, open, toggle }: {
           <NodeIcon node={node} open={isOpen} className="size-4 shrink-0 text-muted-foreground" />
           <span className="truncate">{node.name}</span>
         </Link>
+        {roles[node.path] && <FolderRole role={roles[node.path]} folder={node.name} />}
       </div>
       {node.type === "dir" && isOpen && (
         <ul>
@@ -88,7 +105,7 @@ function Row({ node, depth, base, query, current, open, toggle }: {
               No pages inside
             </li>
           ) : (
-            node.children!.map((c) => <Row key={c.path} node={c} depth={depth + 1} base={base} query={query} current={current} open={open} toggle={toggle} />)
+            node.children!.map((c) => <Row key={c.path} node={c} roles={roles} depth={depth + 1} base={base} query={query} current={current} open={open} toggle={toggle} />)
           )}
         </ul>
       )}
@@ -163,8 +180,8 @@ function RepositorySettings({ links }: { links: { href: string; label: string; i
   };
   return (
     <Collapsible open={open} onOpenChange={change} className="shrink-0 border-b px-2 py-2">
-      <CollapsibleTrigger className="flex w-full items-center gap-1 rounded-md px-1 py-1 text-xs font-medium text-foreground/80 hover:bg-foreground/[0.055]">
-        <ChevronRight className={cn("size-3.5 text-muted-foreground transition-transform", open && "rotate-90")} />
+      <CollapsibleTrigger className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm font-medium text-foreground/80 hover:bg-foreground/[0.055] hover:text-foreground">
+        <ChevronRight className={cn("size-4 shrink-0 text-muted-foreground transition-transform", open && "rotate-90")} />
         Repository settings
       </CollapsibleTrigger>
       <CollapsibleContent className="pt-1">
@@ -184,8 +201,10 @@ function RepositorySettings({ links }: { links: { href: string; label: string; i
   );
 }
 
-export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, peopleHref, secretsHref, backupHref, pullsHref, connectHref, assistantHref, repos, current: currentRepo, viewAs, branch, defaultBranch }: {
+export function ReaderSidebar({ tree, roles, base, title, workspace, workspaceHref, peopleHref, secretsHref, backupHref, pullsHref, connectHref, assistantHref, repos, current: currentRepo, viewAs, branch, defaultBranch }: {
   tree: ReaderNode;
+  /** What the person the tree is for can do in each folder. */
+  roles: Record<string, Role>;
   base: string;
   title: string;
   workspace: string;
@@ -288,7 +307,7 @@ export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, peo
         ) : (
           <ul>
             {tree.children!.map((c) => (
-              <Row key={c.path} node={c} depth={0} base={base} query={query} current={current} open={open} toggle={toggle} />
+              <Row key={c.path} node={c} roles={roles} depth={0} base={base} query={query} current={current} open={open} toggle={toggle} />
             ))}
           </ul>
         )}

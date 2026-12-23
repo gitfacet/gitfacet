@@ -4,7 +4,7 @@ import { directoryFile } from "@/lib/reader";
 import { myReadableRepos, readerView, type FacetSource } from "@/lib/server/reader";
 import { currentSession } from "@/lib/server/session";
 import { store } from "@/lib/server/store";
-import type { OkContext } from "@/lib/view-as";
+import { folderRoles, type OkContext } from "@/lib/view-as";
 import { isManagedRepo, managedRepoSettingsPath, repoPublicId, repoReaderPath, repoShortName, repoWebPath, workspacePath } from "@/lib/workspace-paths";
 
 /**
@@ -32,6 +32,7 @@ export async function RepositoryShell({ ctx, children }: { ctx: OkContext<FacetS
       <div className="flex min-h-0 flex-1">
         <ReaderSidebar
           tree={shown.tree}
+          roles={folderRoles(shown)}
           base={base}
           title={repoShortName(record)}
           workspace={workspace.name}
