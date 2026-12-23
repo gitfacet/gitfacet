@@ -3,7 +3,7 @@ import type { BackupStatus } from "./backup-store.ts";
 /** One sentence on where a backup stands, for admins. */
 export function backupStatusText(b: BackupStatus): string {
   if (!b.active) return "Paused. Check the repository and GitHub installation.";
-  if (b.running) return "Checking backup…";
+  if (b.running) return b.lastSuccessAt ? "Checking backup…" : "Copying main to GitHub for the first time…";
   if (b.queued) return "Queued for backup";
   switch (b.lastError) {
     case "diverged": return "The backup has different commits. Review both histories before retrying.";

@@ -8,8 +8,8 @@ import { storageConfig, storageTokens } from "./github-storage";
 import { githubClient, tokens } from "./github-token";
 import { webhookAccess } from "./webhook-events";
 
-async function runOne() {
-  const job = await claimBackup(pgPool);
+async function runOne(repoId?: string) {
+  const job = await claimBackup(pgPool, repoId);
   if (!job) return false;
   const { source, target } = job;
   const [org, storageRepoName] = source.fullName.split("/");
@@ -43,6 +43,15 @@ async function runOne() {
   await finishBackup(pgPool, job, result);
   if ("error" in result) console.warn(JSON.stringify({ event: "github_backup.failed", reason: result.error }));
   return true;
+}
+
+/** Copies main now instead of at the worker's next turn. The lease keeps the two apart; if this one fails, the worker retries. */
+export async function backUpNow(repoId: string): Promise<void> {
+  try {
+    await runOne(repoId);
+  } catch {
+    console.warn('{"event":"github_backup.first_copy_unavailable"}');
+  }
 }
 
 /** One job at a time per replica. A crashed worker's lease expires in Postgres. */

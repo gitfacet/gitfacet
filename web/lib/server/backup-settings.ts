@@ -1,4 +1,5 @@
 import "server-only";
+import { after } from "next/server";
 import { mayExport, type BackupSettingsDeps, type DestinationChoice } from "@/lib/backup-settings";
 import { configureOwnBackup, listBackups, removeBackup, retryBackup } from "@/lib/backup-store";
 import { GitHubHttpError } from "@/lib/github-app";
@@ -8,6 +9,7 @@ import type { WorkspaceRow } from "@/lib/store";
 import { auditRequest } from "./audit-request";
 import { pgPool } from "./db";
 import { githubApiUrl } from "./env";
+import { backUpNow } from "./github-backup";
 import { githubClient, tokens } from "./github-token";
 import { findOrgRepoById } from "./repo-access";
 import type { Session } from "./session";
@@ -73,6 +75,8 @@ export function backupSettingsDeps(req: Request, session: Session | null): Backu
       return inspectDestination(targetId, accountId, token, { apiUrl: githubApiUrl().replace(/\/+$/, ""), fetch });
     },
     configure: (input) => pgPool.withTransaction((tx) => configureOwnBackup(tx, input)),
+    // Once the answer is sent: a long history takes longer than a request should.
+    start: (repoId) => after(() => backUpNow(repoId)),
     remove: (workspaceId, repoId) => removeBackup(pgPool, workspaceId, repoId),
     retry: (workspaceId, repoId) => retryBackup(pgPool, workspaceId, repoId),
     forget: (workspaceId, target) => purgeGateway({ operation: "repository", tenant_id: workspaceId, repo: target }),

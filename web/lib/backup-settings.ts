@@ -30,6 +30,8 @@ export type BackupSettingsDeps = {
   installation(workspaceId: string, installationId: number): Promise<{ accountId: number } | null>;
   inspect(installationId: number, accountId: number, targetId: number): Promise<Destination>;
   configure(input: OwnBackupInput): Promise<OwnBackupResult>;
+  /** Starts copying main without waiting for it. */
+  start(repoId: string): void;
   remove(workspaceId: string, repoId: string): Promise<boolean>;
   retry(workspaceId: string, repoId: string): Promise<void>;
   /** The gateway forgets a destination it may have served. */
@@ -82,5 +84,6 @@ export async function backupSettings(req: Request, repoId: string, deps: BackupS
   if (result !== "ok") return fail(409, result);
   await deps.forget(repo.workspaceId, target.name).catch(() => undefined);
   await deps.audit("backup.configured", repo.id, { target: target.name });
+  deps.start(repo.id);
   return { status: 201, body: { target: target.name } };
 }

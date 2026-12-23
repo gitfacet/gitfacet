@@ -252,6 +252,12 @@ private repository. Migration or linking an installation alone MUST NOT enable e
 - **AND** the destination has the same commit ID, including `.org/` and `.permissions`
 - **AND** the managed write succeeds independently of backup availability
 
+#### Scenario: an admin sets up a backup
+
+- **WHEN** a workspace admin binds a managed repository to a new, empty private repository
+- **THEN** the first copy of `main` starts right away, without waiting for a commit or the next reconciliation
+- **AND** Settings follows it until it succeeds or fails
+
 #### Scenario: a backup changes independently
 
 - **WHEN** the external repository receives a push or its installation gains access to more repositories

@@ -37,6 +37,7 @@ function setup(overrides: Partial<BackupSettingsDeps> = {}) {
     installation: async (_ws, id) => (id === 7 ? { accountId: 22 } : null),
     inspect: async (installationId, accountId, targetId) => { calls.push(`inspect ${installationId} ${accountId} ${targetId}`); return { name: "acme/backup" }; },
     configure: async (input) => { calls.push(`configure ${JSON.stringify(input)}`); return "ok"; },
+    start: (id) => { calls.push(`start ${id}`); },
     remove: async () => { calls.push("remove"); return true; },
     retry: async () => { calls.push("retry"); },
     forget: async (_ws, target) => { calls.push(`forget ${target}`); },
@@ -55,11 +56,11 @@ test("an admin who can read everything binds the name GitHub reports, and it is 
   assert.deepEqual(s.calls, [
     "inspect 7 22 9",
     `configure ${JSON.stringify({ workspaceId: "ws", repoId, installationId: 7, targetId: 9, target: "acme/backup", userId: "user_alice" })}`,
-    "forget acme/backup", "backup.configured",
+    "forget acme/backup", "backup.configured", `start ${repoId}`,
   ]);
   assert.equal((await s.send("POST")).status, 200);
   assert.equal((await s.send("DELETE")).status, 200);
-  assert.deepEqual(s.calls.slice(4), ["retry", "remove", "backup.removed"]);
+  assert.deepEqual(s.calls.slice(5), ["retry", "remove", "backup.removed"]);
 });
 
 test("nobody else can read, choose, retry or stop a backup", async () => {
@@ -93,12 +94,14 @@ test("consent, the installation and the destination are all required", async () 
   }
   const used = setup({ configure: async () => "in_use" });
   assert.deepEqual(await used.send("PUT", BODY), { status: 409, body: { error: "in_use" } });
-  assert.ok(!used.calls.includes("backup.configured"));
+  assert.ok(!used.calls.some((c) => c === "backup.configured" || c.startsWith("start")));
 });
 
 test("status text covers a lost right and a paused backup", () => {
   assert.match(backupStatusText({ ...status, lastError: "access" }), /can no longer read every file/);
   assert.match(backupStatusText({ ...status, active: false, lastError: "diverged" }), /^Paused/);
+  assert.match(backupStatusText({ ...status, running: true }), /first time/);
+  assert.equal(backupStatusText({ ...status, running: true, lastSuccessAt: "2026-12-23T00:00:00.000Z" }), "Checking backup…");
   assert.equal(backupStatusText(status), "Waiting for the first check");
   assert.equal(backupStatusText({ ...status, lastSuccessAt: "2026-12-23T00:00:00.000Z" }), "Backup verified");
 });

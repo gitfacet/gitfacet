@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ExternalLink, Loader2, RefreshCw } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useAction } from "@/components/dashboard/actions";
@@ -42,13 +42,26 @@ export function BackupPanel({ backup, url }: { backup: BackupStatus; url: string
   const retry = useAction();
   const stop = useAction();
   const [confirming, setConfirming] = useState(false);
+  const router = useRouter();
+  // Follows a copy until it ends.
+  const pending = backup.active && (backup.running || backup.queued);
+  useEffect(() => {
+    if (!pending) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) router.refresh();
+    }, 3_000);
+    return () => window.clearInterval(timer);
+  }, [pending, router]);
   return (
     <div className="space-y-4 text-sm">
       <div className="space-y-1">
         <a href={url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-mono font-medium hover:underline">
           {backup.target} <ExternalLink className="size-3" />
         </a>
-        <p role="status">{backupStatusText(backup)}</p>
+        <p role="status" className="flex items-center gap-1.5">
+          {pending && <Loader2 className="size-3.5 animate-spin" />}
+          {backupStatusText(backup)}
+        </p>
         <p className="text-muted-foreground">Last successful check: {backup.lastSuccessAt ? new Date(backup.lastSuccessAt).toUTCString() : "None yet"}</p>
       </div>
       {confirming ? (

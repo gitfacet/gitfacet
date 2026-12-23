@@ -175,17 +175,18 @@ export async function listBackups(db: Queryable, workspaceId: string): Promise<B
   }));
 }
 
-/** One short statement, no connection or transaction held across GitHub calls. */
-export async function claimBackup(db: Queryable) {
+/** The next due copy, or `repoId`'s if it is due. One short statement, no connection or transaction held across GitHub calls. */
+export async function claimBackup(db: Queryable, repoId: string | null = null) {
   const { rows } = await db.query(
     `WITH job AS (
        SELECT b.repo_id, r.github_repo, r.storage_installation_id, r.storage_repo_id, i.account_id, i.org_id
-       ${eligible} AND b.next_run_at <= now() AND (b.lease_until IS NULL OR b.lease_until <= now())
+       ${eligible} AND b.next_run_at <= now() AND ($1::uuid IS NULL OR b.repo_id = $1) AND (b.lease_until IS NULL OR b.lease_until <= now())
        ORDER BY b.next_run_at LIMIT 1 FOR UPDATE OF b SKIP LOCKED
      )
      UPDATE github_backups b SET lease_id = gen_random_uuid(), lease_until = now() + interval '5 minutes'
      FROM job WHERE job.repo_id = b.repo_id
      RETURNING b.*, job.github_repo, job.storage_installation_id, job.storage_repo_id, job.account_id, job.org_id`,
+    [repoId],
   );
   const row = rows[0];
   if (!row) return null;

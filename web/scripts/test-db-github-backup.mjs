@@ -118,7 +118,10 @@ try {
   assert.equal((await db.query("SELECT backup_only FROM github_installations WHERE installation_id = 124")).rows[0].backup_only, false);
   const [listed] = await listBackups(db, workspaceId);
   assert.deepEqual([listed.repoId, listed.target, listed.active, listed.queued], [managed, "acme/new-backup", true, true]);
-  const firstCopy = await claimBackup(db);
+  // Setup copies this repository right away, never another one, and not twice at once.
+  assert.equal(await claimBackup(db, "00000000-0000-4000-8000-000000000009"), null);
+  const firstCopy = await claimBackup(db, managed);
+  assert.equal(await claimBackup(db), null);
   assert.equal(firstCopy.first, true);
   assert.deepEqual(firstCopy.admin, { userId: "user_a", orgId: "org_ok", workspaceId });
   assert.equal(await stillAuthorized(db, firstCopy), true);
