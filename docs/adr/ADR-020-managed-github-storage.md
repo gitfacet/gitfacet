@@ -109,6 +109,11 @@ identity private.
     [migration runbook](../runbooks/migrate-byo-to-managed-storage.md) for opt-in and recovery.
     Other installations serving legacy repositories are outside this conversion.
 
+    > **Update (23 Dec 2026):** a workspace admin can also bind any managed repository to a new, empty
+    > private GitHub repository, without reserving the installation. Because the copy holds every
+    > restricted file, that admin must be able to read every path of `main`, at setup and again
+    > before each copy, as for webhooks ([ADR-032](ADR-032-scoped-webhooks-and-audit-log.md)).
+
 ## Consequences
 
 - Product CI and customer data have separate GitHub organizations, installations, permissions, and

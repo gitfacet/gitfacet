@@ -1,5 +1,5 @@
 import "server-only";
-import { lockServingInstallation } from "@/lib/backup-store";
+import { isBackupTarget, lockServingInstallation } from "@/lib/backup-store";
 import type {
   InstallationDetachImpact,
   InstallationRow,
@@ -488,6 +488,8 @@ function makeStore(db: Queryable, inTx: boolean): Store {
     },
     async upsertRepo(inst, repo, enabledIfNew) {
       if (!(await lockServingInstallation(db, inst.installationId, inst.workspaceId))) return "conflict";
+      // A backup holds every restricted file: it is never served.
+      if (await isBackupTarget(db, repo.githubRepoId)) return "ok";
       const [migrated] = await q(
         `SELECT workspace_id FROM workspace_repos WHERE migrated_from_github_repo_id = $1`,
         [repo.githubRepoId],

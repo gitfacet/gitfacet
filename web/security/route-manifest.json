@@ -1057,5 +1057,28 @@
     "aclGuard": "n/a",
     "originGuard": "exempt-read-only",
     "contentExposure": "none"
+  },
+  {
+    "file": "app/[workspace]/[repo]/settings/page.tsx",
+    "kind": "page",
+    "surface": "workspace-admin",
+    "auth": "requireSession via workspaceAccess",
+    "tenantGuard": "workspaceAccess(slug) + org:admin + findOrgManagedRepo, notFound otherwise",
+    "aclGuard": "setup shown only when canExport: the caller can read every path",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/org/repos/[id]/backup/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "currentSession",
+    "tenantGuard": "guard checks isAdmin and that the managed repository belongs to the session organization",
+    "aclGuard": "PUT: mayExport requires the caller to read every path of main, checked again by the worker before every copy",
+    "originGuard": "checkOrigin",
+    "contentExposure": "metadata-only",
+    "originGuardFile": "lib/backup-settings.ts",
+    "originGuardSymbol": "backupSettings",
+    "notes": "PUT exports the full history of main to a private, empty GitHub repository of a connected account."
   }
 ]

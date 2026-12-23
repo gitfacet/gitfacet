@@ -1,10 +1,10 @@
 import Link from "next/link";
-import { BookOpen, ExternalLink, FolderGit2, GitBranch, Globe, KeyRound, Lock, Plus } from "lucide-react";
+import { BookOpen, ExternalLink, FolderGit2, GitBranch, Globe, KeyRound, Lock, Plus, Settings } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import type { OrgView } from "@/lib/org";
-import { managedReaderPath, managedRepoName, managedRepoPath, readerPath, replicaName, replicaPath } from "@/lib/workspace-paths";
+import { managedReaderPath, managedRepoName, managedRepoPath, managedRepoSettingsPath, readerPath, replicaName, replicaPath } from "@/lib/workspace-paths";
 import { InstallationActions, RepoToggle } from "./actions";
 import { ProvisionWorkspace } from "@/components/onboarding/provision-workspace";
 
@@ -159,6 +159,16 @@ export function DashboardView({ orgName, view, admin, flash }: { orgName: string
                             <KeyRound />
                           </Link>
                         </div>
+                      )}
+                      {admin && view.workspace && ready && (
+                        <Link
+                          href={managedRepoSettingsPath(view.workspace.slug, repo.repoSlug)}
+                          aria-label={`Settings and backup of ${name}`}
+                          title="Settings and backup"
+                          className={buttonVariants({ variant: "ghost", size: "icon" })}
+                        >
+                          <Settings />
+                        </Link>
                       )}
                       {admin && ready && <RepoToggle repoId={repo.id} enabled={repo.enabled} name={name} />}
                     </li>

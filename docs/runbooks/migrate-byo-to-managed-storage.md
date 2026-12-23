@@ -55,6 +55,15 @@ Clients switch from the legacy BYO replica URL to the managed repository URL:
 
 ## Enable an outbound backup of main
 
+Workspace admins can set up a backup themselves, for any managed repository, to a **new empty
+private** GitHub repository: workspace page → settings icon next to the repository. The admin must
+be able to read every path of `main`. The worker checks that again before each copy and pauses with
+`access` when it is no longer true. The check covers the current tree: the copied history can still
+hold files that were deleted, or restricted, earlier. A destination is never served by GitFacet.
+Pushing files under `.github/workflows/` needs the GitHub App's `Workflows` permission.
+
+The operator procedure below is for a migrated repository and its existing GitHub original.
+
 Migration alone never enables export. Confirm that the workspace owner authorizes **every reader
 of the original private GitHub repository** to see all files and history, including restricted
 paths, deleted files, `.org/`, and `.permissions`. Check GitHub access, organization policies,

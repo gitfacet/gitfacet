@@ -1,10 +1,12 @@
 import "server-only";
 import { claimBackup, finishBackup, stillAuthorized } from "@/lib/backup-store";
+import { mayExport } from "@/lib/backup-settings";
 import { backUpMain } from "@/lib/github-backup";
 import { pgPool } from "./db";
 import { githubApiUrl, githubWebUrl } from "./env";
 import { storageConfig, storageTokens } from "./github-storage";
 import { githubClient, tokens } from "./github-token";
+import { webhookAccess } from "./webhook-events";
 
 async function runOne() {
   const job = await claimBackup(pgPool);
@@ -29,6 +31,14 @@ async function runOne() {
       })).token;
     },
     authorized: () => stillAuthorized(pgPool, job),
+    async mayExport(sha) {
+      if (!job.admin) return false;
+      const access = webhookAccess({ id: job.admin.workspaceId, orgId: job.admin.orgId });
+      const acl = await access.acl(job.id);
+      // The rules must be those of the copied commit: main moved, so try again later.
+      if (acl && acl.sha !== sha) throw new Error("main moved");
+      return !!acl && mayExport(acl, await access.personName(job.admin.userId, acl));
+    },
   });
   await finishBackup(pgPool, job, result);
   if ("error" in result) console.warn(JSON.stringify({ event: "github_backup.failed", reason: result.error }));

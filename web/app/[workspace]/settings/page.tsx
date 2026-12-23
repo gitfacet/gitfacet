@@ -1,7 +1,9 @@
 import { managedFlyAvailable } from "@/lib/fly-ci-config";
 import { revalidatePath } from "next/cache";
-import { query } from "@/lib/server/db";
+import { backupStatusText } from "@/lib/backup-status";
+import { listBackups, retryBackup as queueRetry } from "@/lib/backup-store";
 import { headers } from "next/headers";
+import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -15,6 +17,7 @@ import { pgPool } from "@/lib/server/db";
 import { gatewayUrl, githubWebUrl } from "@/lib/server/env";
 import { store } from "@/lib/server/store";
 import { workspaceAccess } from "@/lib/server/workspace";
+import { managedRepoSettingsPath } from "@/lib/workspace-paths";
 
 export const dynamic = "force-dynamic";
 
@@ -40,30 +43,13 @@ export default async function GeneralSettingsPage({ params, searchParams }: {
   const protectionRepos = admin ? await store.listWorkspaceRepos(workspace.id) : [];
   const protectionRows = admin ? await listMergeProtections(pgPool, workspace.id) : [];
   const protectionByRepo = new Map(protectionRows.map((row) => [row.repoId, row.policy]));
-  const backups = admin ? (await query<{
-    repo_id: string; repo_slug: string; target_repo: string; last_error: string | null;
-    last_success_at: Date | null; running: boolean; active: boolean; queued: boolean;
-  }>(`SELECT b.repo_id, r.repo_slug, b.target_repo, b.last_error, b.last_success_at,
-             coalesce(b.lease_until > now(), false) AS running,
-             b.next_run_at <= now() OR b.next_run_at <= b.last_checked_at + interval '30 seconds' AS queued,
-             i.status = 'active' AND i.backup_only AND i.account_login = split_part(b.target_repo, '/', 1)
-               AND r.enabled AND r.private AND r.provisioning_state = 'ready' AND r.default_branch = 'main'
-               AND r.migrated_from_github_repo_id = b.target_repo_id AS active
-        FROM github_backups b JOIN workspace_repos r ON r.id = b.repo_id
-        JOIN github_installations i ON i.installation_id = b.installation_id
-       WHERE b.workspace_id = $1 ORDER BY r.repo_slug`, [workspace.id])).rows : [];
+  const backups = admin ? await listBackups(pgPool, workspace.id) : [];
 
   async function retryBackup(form: FormData) {
     "use server";
     const caller = await workspaceAccess(slug);
     if (caller.kind !== "active" || caller.orgRole !== "org:admin" || caller.workspace.id !== workspace.id) return;
-    await query(
-      `UPDATE github_backups
-          SET next_run_at = LEAST(next_run_at, GREATEST(now(), last_checked_at + interval '30 seconds'))
-        WHERE workspace_id = $1 AND repo_id::text = $2 AND (lease_until IS NULL OR lease_until <= now())
-          AND next_run_at > now()`,
-      [caller.workspace.id, String(form.get("repo") ?? "")],
-    );
+    await queueRetry(pgPool, caller.workspace.id, String(form.get("repo") ?? ""));
     revalidatePath(`/${slug}/settings`);
   }
   const githubConfigured = [
@@ -128,19 +114,16 @@ export default async function GeneralSettingsPage({ params, searchParams }: {
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3 text-sm">
-            {backups.length === 0 && <p>No automatic backups configured. Connecting an account alone does not start a copy.</p>}
+            {backups.length === 0 && <p>No automatic backups configured. Connecting an account alone does not start a copy. Set one up from the settings icon next to a repository on the workspace page.</p>}
             {backups.map((backup) => (
-              <div key={backup.repo_id} className="space-y-2 border-b pb-3">
-                <p className="font-medium">{backup.repo_slug} → {backup.target_repo}</p>
-                <p role="status">{!backup.active ? "Paused. Check the repository and GitHub installation." :
-                  backup.running ? "Checking backup…" : backup.queued ? "Queued for backup" :
-                  backup.last_error === "diverged" ? "The backup has different commits. Review both histories before retrying." :
-                  backup.last_error === "identity" ? "Check the destination, owner, branch and private visibility." :
-                  backup.last_error ? "Backup failed. GitFacet will retry automatically." :
-                  backup.last_success_at ? "Backup verified" : "Waiting for the first check"}</p>
-                <p className="text-muted-foreground">Last successful check: {backup.last_success_at?.toUTCString() ?? "None yet"}</p>
+              <div key={backup.repoId} className="space-y-2 border-b pb-3">
+                <p className="font-medium">
+                  <Link href={managedRepoSettingsPath(slug, backup.repoSlug)} className="hover:underline">{backup.repoSlug}</Link> → {backup.target}
+                </p>
+                <p role="status">{backupStatusText(backup)}</p>
+                <p className="text-muted-foreground">Last successful check: {backup.lastSuccessAt ? new Date(backup.lastSuccessAt).toUTCString() : "None yet"}</p>
                 <form action={retryBackup}>
-                  <Button type="submit" name="repo" value={backup.repo_id} size="sm" variant="outline"
+                  <Button type="submit" name="repo" value={backup.repoId} size="sm" variant="outline"
                     disabled={!backup.active || backup.running || backup.queued}>Check again</Button>
                 </form>
               </div>
