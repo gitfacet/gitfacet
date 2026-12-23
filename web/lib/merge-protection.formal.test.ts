@@ -113,12 +113,13 @@ test("the generalized fields are not accepted by production yet", () => {
   }
 });
 
-// A file name that itself starts with "*" consumes the pattern's star as a literal and escapes
-// the pattern. Remove these entries once the production matcher tries the wildcard first.
-const KNOWN_DIVERGENCES = new Set(["docs/*x.md", "docs/**.md"]);
-
 test("Lean merge protection parity: protected path patterns", () => {
   for (const { pattern, path, expected } of vectors.path_checks) {
-    assert.equal(matchesProtectedPath(path, [pattern]), KNOWN_DIVERGENCES.has(path) ? !expected : expected, `${pattern} ${path}`);
+    assert.equal(matchesProtectedPath(path, [pattern]), expected, `${pattern} ${path}`);
+  }
+  // A file name that itself starts with "*" does not escape the pattern.
+  for (const path of ["docs/*x.md", "docs/**.md"]) {
+    assert.ok(vectors.path_checks.some((c) => c.path === path && c.expected), path);
+    assert.equal(matchesProtectedPath(path, ["docs/*.md"]), true, path);
   }
 });

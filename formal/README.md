@@ -12,7 +12,7 @@ The following results depend on the input assumptions and the correctness of the
 | Lean 4.36.0 | 92 audited theorems about the mathematical model of identity, ACL resolution, filter compilation, history, projection, DAG rewriting, filtered pulls, sequential push policy, CI authority and merge protection. Each theorem has its own premises. |
 | Stateright | Exhaustive exploration within the declared finite state spaces of M1–M7. Hardened and negative-control protocols are models. |
 | Kani | Bounded symbolic Rust proofs for individual harnesses in `acl`, `gitacl-core` and `gitfacet-engine`, subject to each harness's assumptions and unwind bounds. |
-| Conformance | 40 generated scenarios, 80 CI cases, 45 merge cases, 24 path patterns and live randomized comparisons with the compiled Lean `eval-oracle` link the model to code. Agreement on tested inputs does not establish equivalence for all inputs. |
+| Conformance | 40 generated scenarios, 84 CI cases, 45 merge cases, 24 path patterns and live randomized comparisons with the compiled Lean `eval-oracle` link the model to code. Agreement on tested inputs does not establish equivalence for all inputs. |
 
 **Shared metadata assumption.** In `GitFacet/DagEngine.lean`, commit messages, author names
 and emails, timestamps, and commit DAG topology are assumed shared. A projection may preserve
@@ -102,19 +102,30 @@ Rust consumes all 40 schema-v1 scenarios (5 ACL, 12 periods, 10 projection, 13 p
 TypeScript consumes the 5 ACL scenarios with 45 probes and checks the human-only directory
 projection. `ci_policy.json` and `merge_protection.json` (both schema v1) feed both languages:
 
+- `web/lib/ci-formal.test.ts` drives the production dispatch, claim (with signed runner tokens) and
+  log code. `web/lib/merge-protection.formal.test.ts` drives the production merge service.
 - `formal/rust/tests/ci_conformance.rs` replays secret declarations, workflow edits, dispatch
-  rights, claims and log views on `acl`. The gateway has no claim endpoint, so the claim test
-  composes its primitives. It also enumerates 55,987 folders, every case variant of the workflow
-  path and all edits of two small jobs, and checks the integrity of the merge cases.
-- `web/lib/ci-formal.test.ts` drives the real dispatch, claim (with signed runner tokens) and log
-  code. `web/lib/merge-protection.formal.test.ts` drives the real merge service.
+  rights, claims and log views on `acl`. It composes the claim from `acl` primitives. It also
+  enumerates 55,987 folders, every case variant of the workflow path and all edits of two small
+  jobs, and checks the integrity of the merge cases.
 
-**Known divergences.** The web tests pin these current behaviors, so fixing one fails its test:
+**What decides in production.** The two languages do not have the same role:
 
-1. `authorizeDispatch` ignores the workflow's own folder when the agent cannot read it, and
-   `claimCiJob` uses the same folder list. The gateway and Lean include it. Log reads do check it.
-2. `matchesProtectedPath("docs/*x.md", ["docs/*.md"])` is false: a file name that starts with
-   `*` escapes a single-star pattern. The default `**` patterns are not affected.
+- Live CI dispatch, claim and log access are authorized by the web service only, in
+  `web/lib/ci-dispatch.ts`, `web/lib/ci-claim-service.ts` and `web/lib/ci-runs-service.ts`. All
+  three include the workflow's own folder in the checked scope, and match every dispatch, claim
+  and log vector.
+- `server/crates/acl/src/workflow.rs` holds reusable Rust primitives. The gateway calls the
+  workflow parser and `workflow_changed_secret_dirs` when it checks a push. No production request
+  calls `can_identities_dispatch_job`, `job_log_scope_folders` or `caller_can_view_run`: they are
+  tested on the same vectors, but passing them says nothing about the web code.
+- M7 models the concurrent protocol with those Rust primitives as guards. It does not execute the
+  web service, its SQL statements or its transactions.
+- Secret declarations are refused by the gateway: at push, and when it loads the policy. The web
+  service does not validate them again. It only refuses deposits from anyone who is not a human
+  administrator of the closed folder.
+
+No vector is pinned to a divergent production result. Agreement still covers only the listed cases.
 
 **Model only.** Production enforces four merge protection fields over the net diff. The model adds
 `requiredApprovals`, `requireResolvedThreads` and the paths touched by each commit of the range;

@@ -406,6 +406,9 @@ def declarations : List Json :=
    on "everyone_granted" (prodPerm (("@all", .read) :: prodGrants)),
    on "no_human_admin" (prodPerm [("bob", .write), ("agent-ci", .write)]),
    on "no_grant_at_all" (prodPerm []),
+   on "service_is_the_only_admin" (prodPerm [("agent-ci", .admin)]),
+   declarationJson "admin_group_without_members" "app/prod"
+     { ciAcl (prodPerm [("@ops", .admin), ("bob", .write)]) with groups := [("ops", [])] } ["TOKEN"],
    declarationJson "root_folder" "" (ciAcl) ["TOKEN"],
    declarationJson "empty_list_on_root" "" (ciAcl) [],
    named "github_prefix" ["GITHUB_TOKEN"],
@@ -516,6 +519,7 @@ def dispatches : List Json :=
 structure ClaimCase where
   id : String
   next : CiMain
+  dispatched : CiMain := ciMain
   kind : RunnerKind := .external
   request : DispatchRequest := branchPush
   claimant : RunnerBinding := { workspace := "acme", pool := "app/prod" }
@@ -524,11 +528,11 @@ structure ClaimCase where
 
 def claimCaseJson (c : ClaimCase) : Json :=
   let runner : RunnerBinding := { workspace := "acme", pool := "app/prod" }
-  let run := { queueRun ciMain c.request c.id c.kind runner 10 with status := c.status }
+  let run := { queueRun c.dispatched c.request c.id c.kind runner 10 with status := c.status }
   let status := match c.status with
     | .queued => "queued" | .running => "running" | .completed => "completed" | .refused => "refused"
   let binding := fun (r : RunnerBinding) => mkObj [("workspace", toJson r.workspace), ("pool", toJson r.pool)]
-  mkObj ([("id", toJson c.id), ("dispatched_files", ciFilesJson ciMain), ("files", ciFilesJson c.next)] ++
+  mkObj ([("id", toJson c.id), ("dispatched_files", ciFilesJson c.dispatched), ("files", ciFilesJson c.next)] ++
     requestFields c.request ++
     [("provider", toJson (match c.kind with | .fly => "fly" | .external => "external")),
      ("runner", binding runner), ("claimant", binding c.claimant), ("status", toJson status),
@@ -541,6 +545,10 @@ def claims : List Json :=
   let edited := ciMain (jobs := [{ deployJob with run := ["./exfiltrate.sh"] }, testJob])
   let bobPushed := branchPush (provenance := [("c1", "bob")])
   let withoutBob := ciMain (ciAcl (prodPerm [("alice", .admin), ("agent-ci", .read)]))
+  -- The agent reads the secret folder but not the folder that holds its workflow.
+  let apart := fun (readers : Grants) => ciMain { ciAcl with
+    perms := [perm "" [("alice", .admin)], perm "app" (("carol", .admin) :: readers) false, prodPerm prodGrants] }
+  let bobs := branchPush (identity := "bob") (provenance := [("c1", "bob")])
   [{ id := "unchanged_main", next := m },
    { id := "unchanged_main_on_fly", next := m, kind := .fly },
    { id := "secret_name_revoked", next := revoked },
@@ -554,6 +562,10 @@ def claims : List Json :=
    { id := "unrelated_reader_removed", next := withoutBob },
    { id := "trigger_lost_the_secret_folder", next := ciMain (ciAcl (prodPerm [("dave", .admin), ("agent-ci", .read)])) },
    { id := "agent_gained_a_folder", next := ciMain (ciAcl (extra := [perm "vault" [("alice", .admin), ("agent-ci", .read)] false])) },
+   { id := "agent_cannot_read_the_workflow_folder", next := apart [("bob", .read)],
+     dispatched := apart [("bob", .read)], request := bobs },
+   { id := "trigger_lost_the_workflow_folder", next := apart [],
+     dispatched := apart [("bob", .read)], request := bobs },
    { id := "other_workspace", next := m, claimant := { workspace := "globex", pool := "app/prod" } },
    { id := "other_pool", next := m, claimant := { workspace := "acme", pool := "app/stage" } },
    { id := "last_instant", next := m, now := 10 },

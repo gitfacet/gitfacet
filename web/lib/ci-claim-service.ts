@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { verifyFlyCiOidcToken, verifyCiOidcToken, type CiOidcOptions } from "./ci-oidc.ts";
-import { foldersReadableBy, parseCiWorkflow } from "./ci-workflow.ts";
+import { jobScopeFolders, parseCiWorkflow } from "./ci-workflow.ts";
 import { resolve, type RepoModel } from "./acl.ts";
 import { runnerName } from "./ci-provider.ts";
 import { dispatchDigest, type CiRun } from "./ci-dispatch.ts";
@@ -40,10 +40,11 @@ export async function claimCiJob(deps: CiClaimDeps, input: { job_id: string; oid
   let job;
   try { job = parseCiWorkflow(main.workflowPath, main.workflowText, run.workflow_dir).jobs[run.job_name]; } catch { job = undefined; }
   const expectedRepo = runnerName(run.runner_provider, run.workspace_id, run.repo_id, run.secrets_from);
-  const recordedScope = new Set(run.log_scope_folders);
+  // Log reads always check the workflow folder, so runs recorded without it stay claimable.
+  const recordedScope = new Set([run.workflow_dir, ...run.log_scope_folders]);
   const invalid = !job || job.as !== run.agent_identity || (job.secrets_from ?? undefined) !== (run.secrets_from ?? undefined) || dispatchDigest(job, main.model, run.runner_provider) !== run.workflow_digest || run.runner_repo !== expectedRepo ||
     (job.secrets_from && resolve(main.model, job.as, job.secrets_from, "dir").role === "none") ||
-    foldersReadableBy(main.model, job?.as ?? "").some((folder) => !recordedScope.has(folder) || [run.trigger_identity, ...(run.branch_pushers ?? [])].some((identity) => resolve(main.model, identity, folder, "dir").role === "none"));
+    jobScopeFolders(main.model, job?.as ?? "", run.workflow_dir).some((folder) => !recordedScope.has(folder) || [run.trigger_identity, ...(run.branch_pushers ?? [])].some((identity) => resolve(main.model, identity, folder, "dir").role === "none"));
   if (invalid) { await deps.closeRefused(run); throw new CiClaimRefused(); }
   const callback_token = randomBytes(32).toString("base64url"); const jti = randomBytes(16).toString("hex");
   const { token } = await deps.mintJwt(main.machineId, 900, { ci_job_id: run.job_id, ci_head_sha: run.head_sha, ci_workspace_id: run.workspace_id, ci_repo: main.upstreamRepo, jti, ci_single_use: true });

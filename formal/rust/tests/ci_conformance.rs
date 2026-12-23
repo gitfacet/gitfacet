@@ -129,7 +129,7 @@ fn identities(request: &Request) -> Vec<String> {
 #[test]
 fn secret_declarations() {
     let cases = ci_vectors().declarations;
-    assert_eq!(cases.len(), 19);
+    assert_eq!(cases.len(), 21);
     for c in cases {
         let tree: Vec<TreeFile> = c
             .files
@@ -148,6 +148,9 @@ fn secret_declarations() {
             "{}: {:?}",
             c.id, report.issues
         );
+        // The loader that serves reads refuses them too, not only the push validator.
+        let loaded = Acl::from_files(c.files.iter().map(|(p, t)| (p.as_str(), t.as_str())));
+        assert_eq!(loaded.is_ok(), c.expected_valid, "{}: {loaded:?}", c.id);
         if report.valid {
             let declared = &acl(&c.id, &c.files).perms[&c.folder].folder.secrets_ci;
             assert_eq!(declared, &c.names.into_iter().collect(), "{}", c.id);
@@ -347,7 +350,7 @@ fn job_ids_are_bounded() {
 #[test]
 fn claims() {
     let cases = ci_vectors().claims;
-    assert_eq!(cases.len(), 20);
+    assert_eq!(cases.len(), 22);
     for c in cases {
         let dir = &c.request.workflow_dir;
         let before = acl(&c.id, &c.dispatched_files);

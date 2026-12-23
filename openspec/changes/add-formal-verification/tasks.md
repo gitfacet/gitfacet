@@ -41,8 +41,8 @@
 - [x] 3.3 Add `formal/rust/tests/proptest_differential.rs` over generated trees, policies,
   histories and pushes, with 256 cases per property against one live Lean process.
 - [x] 3.4 Enforce schema v1 for 40 Rust scenarios and the five shared Web ACL scenarios.
-- [x] 3.5 Check the CI and merge vectors against the production Rust and Web code, and pin every
-  known divergence in the tests.
+- [x] 3.5 Check the CI and merge vectors against the production Rust and Web code, with no
+  divergence pinned in the tests.
 
 ## 4. Structural all-paths-covered enforcement
 

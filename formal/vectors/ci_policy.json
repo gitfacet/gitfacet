@@ -958,6 +958,34 @@
    "expected_valid": false,
    "expected_admins": []},
   {"names": ["TOKEN"],
+   "id": "service_is_the_only_admin",
+   "folder": "app/prod",
+   "files":
+   {"app/prod/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  agent-ci: admin\nsecrets:\n  ci: [\"TOKEN\"]\n",
+    "app/.permissions": "version: 2\ninherit: true\ngrants:\n  carol: admin\n",
+    ".permissions":
+    "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: read\n  carol: read\n  agent-ci: read\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n  carol:\n    type: user\n    iss: https://idp.example.test\n    sub: user_carol\n    email: carol@example.test\n  dave:\n    type: user\n    iss: https://idp.example.test\n    sub: user_dave\n    email: dave@example.test\n  agent-ci:\n    type: service\n    iss: https://idp.example.test\n    sub: mch_ci_001\n    owner: alice\n  agent-bot:\n    type: service\n    iss: https://idp.example.test\n    sub: mch_bot_001\n    owner: alice\n",
+    ".org/groups/ops.yaml": "version: 1\nmembers:\n  - alice\n  - carol\n"},
+   "expected_valid": false,
+   "expected_admins": []},
+  {"names": ["TOKEN"],
+   "id": "admin_group_without_members",
+   "folder": "app/prod",
+   "files":
+   {"app/prod/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  \"@ops\": admin\n  bob: write\nsecrets:\n  ci: [\"TOKEN\"]\n",
+    "app/.permissions": "version: 2\ninherit: true\ngrants:\n  carol: admin\n",
+    ".permissions":
+    "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: read\n  carol: read\n  agent-ci: read\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n  carol:\n    type: user\n    iss: https://idp.example.test\n    sub: user_carol\n    email: carol@example.test\n  dave:\n    type: user\n    iss: https://idp.example.test\n    sub: user_dave\n    email: dave@example.test\n  agent-ci:\n    type: service\n    iss: https://idp.example.test\n    sub: mch_ci_001\n    owner: alice\n  agent-bot:\n    type: service\n    iss: https://idp.example.test\n    sub: mch_bot_001\n    owner: alice\n",
+    ".org/groups/ops.yaml": "version: 1\nmembers: []\n"},
+   "expected_valid": false,
+   "expected_admins": []},
+  {"names": ["TOKEN"],
    "id": "root_folder",
    "folder": "",
    "files":
@@ -1858,6 +1886,85 @@
     "version: 1\njobs:\n  deploy:\n    on: [push:main, push:branch]\n    paths: [\"app/**\"]\n    as: agent-ci\n    secrets_from: app/prod\n    run:\n      - \"./deploy.sh\"\n    timeout_minutes: 20\n  test:\n    on: [push:main, push:branch, pull_request]\n    as: agent-ci\n    run:\n      - \"make test\"\n    timeout_minutes: 15\n",
     ".permissions":
     "version: 2\ninherit: true\ngrants:\n  alice: admin\n  bob: read\n  carol: read\n  agent-ci: read\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n  carol:\n    type: user\n    iss: https://idp.example.test\n    sub: user_carol\n    email: carol@example.test\n  dave:\n    type: user\n    iss: https://idp.example.test\n    sub: user_dave\n    email: dave@example.test\n  agent-ci:\n    type: service\n    iss: https://idp.example.test\n    sub: mch_ci_001\n    owner: alice\n  agent-bot:\n    type: service\n    iss: https://idp.example.test\n    sub: mch_bot_001\n    owner: alice\n",
+    ".org/groups/ops.yaml": "version: 1\nmembers:\n  - alice\n  - carol\n"},
+   "deadline": 10,
+   "commits": ["c1"],
+   "claimant": {"workspace": "acme", "pool": "app/prod"},
+   "approved": false},
+  {"workflow_dir": "app",
+   "used_minutes": 0,
+   "truncated": false,
+   "trigger": "push:branch",
+   "status": "queued",
+   "runner": {"workspace": "acme", "pool": "app/prod"},
+   "provider": "external",
+   "provenance": [["c1", "bob"]],
+   "now": 0,
+   "minute_limit": 2000,
+   "job": "deploy",
+   "identity": "bob",
+   "id": "agent_cannot_read_the_workflow_folder",
+   "files":
+   {"app/prod/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  alice: admin\n  bob: read\n  agent-ci: read\nsecrets:\n  ci: [\"DEPLOY_TOKEN\", \"STRIPE_KEY\"]\n",
+    "app/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  carol: admin\n  bob: read\n",
+    "app/.gitfacet/ci.yaml":
+    "version: 1\njobs:\n  deploy:\n    on: [push:main, push:branch]\n    paths: [\"app/**\"]\n    as: agent-ci\n    secrets_from: app/prod\n    run:\n      - \"./deploy.sh\"\n    timeout_minutes: 20\n  test:\n    on: [push:main, push:branch, pull_request]\n    as: agent-ci\n    run:\n      - \"make test\"\n    timeout_minutes: 15\n",
+    ".permissions": "version: 2\ninherit: true\ngrants:\n  alice: admin\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n  carol:\n    type: user\n    iss: https://idp.example.test\n    sub: user_carol\n    email: carol@example.test\n  dave:\n    type: user\n    iss: https://idp.example.test\n    sub: user_dave\n    email: dave@example.test\n  agent-ci:\n    type: service\n    iss: https://idp.example.test\n    sub: mch_ci_001\n    owner: alice\n  agent-bot:\n    type: service\n    iss: https://idp.example.test\n    sub: mch_bot_001\n    owner: alice\n",
+    ".org/groups/ops.yaml": "version: 1\nmembers:\n  - alice\n  - carol\n"},
+   "expected_allowlist": ["DEPLOY_TOKEN", "STRIPE_KEY"],
+   "dispatched_files":
+   {"app/prod/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  alice: admin\n  bob: read\n  agent-ci: read\nsecrets:\n  ci: [\"DEPLOY_TOKEN\", \"STRIPE_KEY\"]\n",
+    "app/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  carol: admin\n  bob: read\n",
+    "app/.gitfacet/ci.yaml":
+    "version: 1\njobs:\n  deploy:\n    on: [push:main, push:branch]\n    paths: [\"app/**\"]\n    as: agent-ci\n    secrets_from: app/prod\n    run:\n      - \"./deploy.sh\"\n    timeout_minutes: 20\n  test:\n    on: [push:main, push:branch, pull_request]\n    as: agent-ci\n    run:\n      - \"make test\"\n    timeout_minutes: 15\n",
+    ".permissions": "version: 2\ninherit: true\ngrants:\n  alice: admin\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n  carol:\n    type: user\n    iss: https://idp.example.test\n    sub: user_carol\n    email: carol@example.test\n  dave:\n    type: user\n    iss: https://idp.example.test\n    sub: user_dave\n    email: dave@example.test\n  agent-ci:\n    type: service\n    iss: https://idp.example.test\n    sub: mch_ci_001\n    owner: alice\n  agent-bot:\n    type: service\n    iss: https://idp.example.test\n    sub: mch_bot_001\n    owner: alice\n",
+    ".org/groups/ops.yaml": "version: 1\nmembers:\n  - alice\n  - carol\n"},
+   "deadline": 10,
+   "commits": ["c1"],
+   "claimant": {"workspace": "acme", "pool": "app/prod"},
+   "approved": false},
+  {"workflow_dir": "app",
+   "used_minutes": 0,
+   "truncated": false,
+   "trigger": "push:branch",
+   "status": "queued",
+   "runner": {"workspace": "acme", "pool": "app/prod"},
+   "provider": "external",
+   "provenance": [["c1", "bob"]],
+   "now": 0,
+   "minute_limit": 2000,
+   "job": "deploy",
+   "identity": "bob",
+   "id": "trigger_lost_the_workflow_folder",
+   "files":
+   {"app/prod/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  alice: admin\n  bob: read\n  agent-ci: read\nsecrets:\n  ci: [\"DEPLOY_TOKEN\", \"STRIPE_KEY\"]\n",
+    "app/.permissions": "version: 2\ninherit: false\ngrants:\n  carol: admin\n",
+    "app/.gitfacet/ci.yaml":
+    "version: 1\njobs:\n  deploy:\n    on: [push:main, push:branch]\n    paths: [\"app/**\"]\n    as: agent-ci\n    secrets_from: app/prod\n    run:\n      - \"./deploy.sh\"\n    timeout_minutes: 20\n  test:\n    on: [push:main, push:branch, pull_request]\n    as: agent-ci\n    run:\n      - \"make test\"\n    timeout_minutes: 15\n",
+    ".permissions": "version: 2\ninherit: true\ngrants:\n  alice: admin\n",
+    ".org/identities.yaml":
+    "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n  carol:\n    type: user\n    iss: https://idp.example.test\n    sub: user_carol\n    email: carol@example.test\n  dave:\n    type: user\n    iss: https://idp.example.test\n    sub: user_dave\n    email: dave@example.test\n  agent-ci:\n    type: service\n    iss: https://idp.example.test\n    sub: mch_ci_001\n    owner: alice\n  agent-bot:\n    type: service\n    iss: https://idp.example.test\n    sub: mch_bot_001\n    owner: alice\n",
+    ".org/groups/ops.yaml": "version: 1\nmembers:\n  - alice\n  - carol\n"},
+   "expected_allowlist": null,
+   "dispatched_files":
+   {"app/prod/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  alice: admin\n  bob: read\n  agent-ci: read\nsecrets:\n  ci: [\"DEPLOY_TOKEN\", \"STRIPE_KEY\"]\n",
+    "app/.permissions":
+    "version: 2\ninherit: false\ngrants:\n  carol: admin\n  bob: read\n",
+    "app/.gitfacet/ci.yaml":
+    "version: 1\njobs:\n  deploy:\n    on: [push:main, push:branch]\n    paths: [\"app/**\"]\n    as: agent-ci\n    secrets_from: app/prod\n    run:\n      - \"./deploy.sh\"\n    timeout_minutes: 20\n  test:\n    on: [push:main, push:branch, pull_request]\n    as: agent-ci\n    run:\n      - \"make test\"\n    timeout_minutes: 15\n",
+    ".permissions": "version: 2\ninherit: true\ngrants:\n  alice: admin\n",
     ".org/identities.yaml":
     "version: 3\nidentities:\n  alice:\n    type: user\n    iss: https://idp.example.test///\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    iss: https://idp.example.test\n    email: bob@example.test\n  carol:\n    type: user\n    iss: https://idp.example.test\n    sub: user_carol\n    email: carol@example.test\n  dave:\n    type: user\n    iss: https://idp.example.test\n    sub: user_dave\n    email: dave@example.test\n  agent-ci:\n    type: service\n    iss: https://idp.example.test\n    sub: mch_ci_001\n    owner: alice\n  agent-bot:\n    type: service\n    iss: https://idp.example.test\n    sub: mch_bot_001\n    owner: alice\n",
     ".org/groups/ops.yaml": "version: 1\nmembers:\n  - alice\n  - carol\n"},

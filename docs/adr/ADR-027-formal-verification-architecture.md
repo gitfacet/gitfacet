@@ -13,7 +13,7 @@ the Next.js/TypeScript web and MCP surfaces.
 The 92 audited Lean 4 theorems hold for the modeled functions under their stated premises.
 Stateright exhaustively checks finite protocol models. Kani proves bounded symbolic properties
 of selected Rust harnesses. The link to the production implementation consists of 40 canonical
-vectors, 149 CI and merge protection cases, and randomized differential tests against the compiled Lean `eval-oracle`. These tests
+vectors, 153 CI and merge protection cases, and randomized differential tests against the compiled Lean `eval-oracle`. These tests
 sample inputs and cannot establish general implementation equivalence.
 
 **Shared metadata assumption.** `DagEngine.lean` treats commit messages, author names and
@@ -128,7 +128,12 @@ across six properties with 256 cases each. It checks nested ACL resolution, revo
 periods, projections with hidden mutations, sequential default/side-branch pushes, CI dispatch
 with log rights, and the secret folders exposed by a workflow edit. The CI and merge protection
 cases also run in `ci_conformance.rs`, `ci-formal.test.ts` and `merge-protection.formal.test.ts`.
-The web tests pin two known divergences, listed in the formal README, instead of hiding them.
+Live CI dispatch, claim and log access are authorized only by `web/lib/ci-dispatch.ts`,
+`web/lib/ci-claim-service.ts` and `web/lib/ci-runs-service.ts`, which match every dispatch, claim and
+log vector. `server/crates/acl/src/workflow.rs` holds reusable Rust primitives tested on the same
+vectors: the gateway uses its parser and changed-secret-folder check at push, while its dispatch and
+log functions have no production caller. M7 models the concurrent protocol with those primitives and
+does not execute the web service. No divergence is pinned in the tests.
 A missing binary, decoding error or discrepancy fails the test.
 
 ### Pillar 4 — Structural all-paths-covered enforcement
