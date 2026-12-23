@@ -313,10 +313,10 @@ pub(crate) fn remove_leftovers(path: &Path) {
     }
     let index = packs.join("multi-pack-index");
     let broken = gix::odb::pack::multi_index::File::at(&index, None).is_ok_and(|index| {
-        index
-            .index_names()
-            .iter()
-            .any(|name| !packs.join(name).exists())
+        index.index_names().iter().any(|name| {
+            let file = packs.join(name);
+            !file.exists() || !file.with_extension("pack").exists()
+        })
     });
     if broken {
         // Each pack still has its own index, and the next step writes a common one.
@@ -445,7 +445,8 @@ impl Commands<'_> {
     }
 
     /// Copy a batch of small packs into a new one. The old packs stay until [`Commands::expire`].
-    /// Returns `false` when the disk is too full.
+    /// Git only copies packs that the index already names, and ranks what the index holds below any
+    /// pack it adds: the new pack wins whatever the dates. Returns `false` when the disk is too full.
     pub async fn merge(&self, path: &Path) -> Result<bool, CommandError> {
         let room = blocking({
             let path = path.to_path_buf();
@@ -470,7 +471,7 @@ impl Commands<'_> {
         Ok(room)
     }
 
-    /// Delete the packs that the index on disk no longer points at. Readers and projections that
+    /// Delete the packs that no entry of the index on disk points at. Readers and projections that
     /// opened the store before the merge must have ended. Later ones never need these packs, even
     /// while the index still names them.
     pub async fn expire(&self, path: &Path) -> Result<(), CommandError> {

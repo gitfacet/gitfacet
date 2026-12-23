@@ -936,59 +936,95 @@ async fn merged_packs_are_deleted_while_reads_and_projections_go_on() {
     fsck(f.facets.path());
 }
 
-/// Git deletes the merged packs first and rewrites the index that names them afterwards.
-#[tokio::test]
-async fn reads_and_maintenance_survive_an_interrupted_pack_deletion() {
-    let f = Fixture::new().await;
-    let path = f.facets.path();
-    let pack_dir = path.join("objects/pack");
-    let blobs = ["first", "second"].map(|text| {
-        let kind = gix::object::Kind::Blob;
-        let id = gix::objs::compute_hash(gix::hash::Kind::Sha1, kind, text.as_bytes());
-        (id.unwrap(), text)
-    });
-    let old: Vec<_> = fs::read_dir(&pack_dir)
-        .unwrap()
-        .map(|file| file.unwrap().path())
-        .collect();
-    for file in &old {
-        // Git prefers the newest copy of an object, and compares seconds.
-        let minute_ago = std::time::SystemTime::now() - Duration::from_secs(60);
-        fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
-        let file = fs::File::options().write(true).open(file).unwrap();
-        file.set_modified(minute_ago).unwrap();
-    }
-    let commands = crate::maintenance::Commands {
+fn commands() -> crate::maintenance::Commands<'static> {
+    crate::maintenance::Commands {
         program: Path::new("git"),
         timeout: Duration::from_secs(10),
         cancel: None,
-    };
-    assert!(commands.merge(path).await.unwrap());
-    for file in &old {
-        fs::remove_file(file).unwrap();
     }
-    let index = gix::odb::pack::multi_index::File::at(pack_dir.join("multi-pack-index"), None);
-    assert_eq!(index.unwrap().num_indices(), 3);
-    assert_eq!(measure_repository(path).packs, 1);
-    let read = || {
-        let repo = f.facets.open().unwrap();
-        for (id, text) in &blobs {
-            assert_eq!(repo.find_blob(*id).unwrap().data, text.as_bytes());
-            assert_eq!(git(path, &["cat-file", "blob", &id.to_string()]), *text);
+}
+
+/// Give the store's packs a date this far ahead of the clock, and list their files.
+fn date_packs(path: &Path, ahead: Duration) -> Vec<PathBuf> {
+    let date = std::time::SystemTime::now() + ahead;
+    let files = fs::read_dir(path.join("objects/pack")).unwrap();
+    let files: Vec<_> = files.map(|file| file.unwrap().path()).collect();
+    for file in &files {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+        let file = fs::File::options().write(true).open(file).unwrap();
+        file.set_modified(date).unwrap();
+    }
+    files
+}
+
+fn pack_index(path: &Path) -> gix::odb::pack::multi_index::File {
+    let file = path.join("objects/pack/multi-pack-index");
+    gix::odb::pack::multi_index::File::at(file, None).unwrap()
+}
+
+/// Both blobs of [`Fixture::new`], through each library that reads the store.
+fn read_blobs(f: &Fixture) {
+    let repo = f.facets.open().unwrap();
+    for text in ["first", "second"] {
+        let kind = gix::object::Kind::Blob;
+        let id = gix::objs::compute_hash(gix::hash::Kind::Sha1, kind, text.as_bytes()).unwrap();
+        assert_eq!(repo.find_blob(id).unwrap().data, text.as_bytes());
+        let id = id.to_string();
+        assert_eq!(git(f.facets.path(), &["cat-file", "blob", &id]), text);
+    }
+}
+
+/// Git keeps the newest copy of an object when it finds two, and compares whole seconds. The
+/// index must still leave the merged packs, which are about to be deleted, for the new one.
+#[tokio::test]
+async fn a_merge_wins_over_packs_of_the_same_second_or_later() {
+    for ahead in [Duration::ZERO, Duration::from_secs(3600)] {
+        let f = Fixture::new().await;
+        let path = f.facets.path();
+        let old = date_packs(path, ahead);
+        assert!(commands().merge(path).await.unwrap());
+        let index = pack_index(path);
+        assert_eq!((index.num_indices(), index.num_objects()), (3, 2));
+        for object in 0..index.num_objects() {
+            let (pack, _) = index.pack_id_and_pack_offset_at_index(object).unwrap();
+            let pack = &index.index_names()[pack as usize];
+            assert!(!old.contains(&path.join("objects/pack").join(pack)));
         }
-    };
-    read();
-    f.push_pack(&f.work(), 0);
-    f.schedule();
-    f.idle().await;
-    assert_eq!(
-        f.engine.maintenance_stats(),
-        Stats {
-            runs_total: 1,
-            ..Stats::default()
+        commands().expire(path).await.unwrap();
+        assert_eq!(measure_repository(path).packs, 1);
+        read_blobs(&f);
+    }
+}
+
+/// Git deletes the merged packs first and rewrites the index that names them afterwards.
+#[tokio::test]
+async fn reads_and_maintenance_survive_an_interrupted_pack_deletion() {
+    for deleted in [&["idx", "pack"][..], &["pack"]] {
+        let f = Fixture::new().await;
+        let path = f.facets.path();
+        let old = date_packs(path, Duration::ZERO);
+        assert!(commands().merge(path).await.unwrap());
+        for file in &old {
+            if deleted.contains(&file.extension().unwrap().to_str().unwrap()) {
+                fs::remove_file(file).unwrap();
+            }
         }
-    );
-    assert_eq!(measure_repository(path).packs, 1);
-    read();
-    fsck(path);
+        assert_eq!(pack_index(path).num_indices(), 3);
+        assert_eq!(measure_repository(path).packs, 1);
+        read_blobs(&f);
+        f.push_pack(&f.work(), 0);
+        f.schedule();
+        f.idle().await;
+        assert_eq!(
+            f.engine.maintenance_stats(),
+            Stats {
+                runs_total: 1,
+                ..Stats::default()
+            },
+            "{deleted:?}"
+        );
+        assert_eq!(measure_repository(path).packs, 1);
+        read_blobs(&f);
+        fsck(path);
+    }
 }

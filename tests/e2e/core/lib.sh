@@ -149,6 +149,20 @@ facet_engine_maintenance() {
 # ---------------------------------------------------------------------------
 # Gateways (on host): main, 1 MiB file limit (X12), pause relay (X15).
 # ---------------------------------------------------------------------------
+# fsck_store <container> <repository> <log file>: `git fsck` also fails when a maintenance pass
+# deletes packs while it reads them. Only real damage is still there at the next attempts.
+fsck_store() {
+  local attempt rc
+  for attempt in 1 2 3; do
+    rc=0
+    docker exec "$1" git --git-dir="$2" fsck --full --no-dangling --no-progress >"$3" 2>&1 || rc=$?
+    [ "$rc" -ne 0 ] || return 0
+    echo "fsck attempt $attempt failed for $2: $(head -n 3 "$3")" >&2
+    [ "$attempt" -eq 3 ] || sleep "${FSCK_RETRY_SECS:-5}"
+  done
+  return "$rc"
+}
+
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
 # Host processes (gateways, pause relay) are also listed in $WORK/host.pids, so that run-core.sh
 # can stop those of a parallel worker killed before its own clean-up (core_down) could run.

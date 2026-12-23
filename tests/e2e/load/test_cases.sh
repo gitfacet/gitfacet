@@ -81,3 +81,20 @@ settle_reason() { # settle_reason <packs> <loose>
 [ "$(settle_reason "$packs" 0)" = deadline ]
 [ "$(settle_reason 0 "$loose")" = deadline ]
 echo "maintenance settle thresholds ok"
+
+# fsck_store: a failure during a pack deletion goes away, damage does not.
+docker() {
+  echo attempt >>"$tmp_dir/fsck-attempts"
+  [ "$(wc -l <"$tmp_dir/fsck-attempts")" -gt "$bad_attempts" ] || { echo "failed to load pack"; return 1; }
+}
+fsck_attempts() { # fsck_attempts <failing attempts>
+  bad_attempts="$1"
+  : >"$tmp_dir/fsck-attempts"
+  FSCK_RETRY_SECS=0 fsck_store unused facets.git "$tmp_dir/fsck.log" 2>/dev/null && rc=0 || rc=$?
+  echo "$rc $(wc -l <"$tmp_dir/fsck-attempts" | tr -d ' ')"
+}
+[ "$(fsck_attempts 0)" = "0 1" ]
+[ "$(fsck_attempts 2)" = "0 3" ]
+[ "$(fsck_attempts 3)" = "1 3" ]
+grep -Fxq 'failed to load pack' "$tmp_dir/fsck.log"
+echo "store verification attempts ok"

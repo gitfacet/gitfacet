@@ -4022,9 +4022,16 @@ mod push_maintenance {
             assert_eq!(self.engine.maintenance_stats().failed_total, 0);
         }
 
-        fn check(&self) {
+        /// `fsck` also fails when a later pass deletes packs while it reads them. Only real damage
+        /// is still there at the next attempts.
+        async fn check(&self) {
             for path in [&self.main, &self.facets] {
-                git(path, &["fsck", "--full", "--no-dangling"]);
+                until(|| {
+                    let out = git_cmd(path, &["fsck", "--full", "--no-dangling"]);
+                    eprint!("{}", String::from_utf8_lossy(&out.stderr));
+                    out.status.success()
+                })
+                .await;
             }
         }
     }
@@ -4073,7 +4080,7 @@ mod push_maintenance {
             (store.packs, store.loose) == (1, 0)
         })
         .await;
-        f.check();
+        f.check().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4103,7 +4110,7 @@ mod push_maintenance {
                 &["cat-file", "-e", &format!("{upstream}^{{commit}}")],
             );
         }
-        f.check();
+        f.check().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4145,7 +4152,7 @@ mod push_maintenance {
                 "maintenance={enabled} main={main_time:?} topic={topic_time:?} other={other_time:?} max_exclusive_ms={}",
                 f.engine.maintenance_stats_handle().max_exclusive_ms()
             );
-            f.check();
+            f.check().await;
         }
     }
 }
