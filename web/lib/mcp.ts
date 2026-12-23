@@ -11,6 +11,7 @@ import { SectionCache } from "./search/cache.ts";
 import { excerpt, indexSections, rank, type IndexedSection, type SearchDoc } from "./search/rank.ts";
 import { sectionsOf } from "./search/sections.ts";
 import { parseQuery } from "./search/tokenize.ts";
+import { isSkillFile, skillSummary } from "./mcp-skill.ts";
 import { issuer } from "./issuer.ts";
 export { issuer } from "./issuer.ts";
 
@@ -20,6 +21,7 @@ const SEARCH_MAX_FILES = 3000;
 const SEARCH_MAX_BYTES = 30 * 1024 * 1024;
 const SEARCH_BUILD_MS = 8000;
 const SEARCH_CONCURRENCY = 8;
+const MAX_SKILLS = 200;
 
 export type McpIdentity = { userId: string; emails: string[]; pullWrite?: boolean };
 export type McpWorkspace = Pick<WorkspaceRow, "id" | "slug" | "name"> & { orgId?: string };
@@ -50,7 +52,7 @@ export type McpDeps = {
 };
 
 export const MCP_TOOL_ANNOTATIONS = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
-export const MCP_TOOL_NAMES = ["list_repositories", "list_branches", "search", "fetch", "list_files"] as const;
+export const MCP_TOOL_NAMES = ["list_repositories", "list_branches", "list_skills", "search", "fetch", "list_files"] as const;
 
 export { publicOrigin };
 
@@ -193,6 +195,15 @@ export async function handleMcpRequest<W extends McpWorkspace>(
       annotations: MCP_TOOL_ANNOTATIONS,
     },
     run("list_branches"),
+  );
+  mcp.registerTool(
+    "list_skills",
+    {
+      description: MCP_TOOL_TEXT.list_skills.description,
+      inputSchema: { repo: z.string().optional().describe(param("list_skills", "repo")) },
+      annotations: MCP_TOOL_ANNOTATIONS,
+    },
+    run("list_skills"),
   );
   mcp.registerTool(
     "search",
@@ -469,6 +480,37 @@ export function createToolCaller(deps: McpDeps) {
         repoName = repoPublicId(workspace.slug, ctx.record);
         sha = ctx.sha;
         return done(textResult({ repo: repoName, default_branch: ctx.record.defaultBranch, branches: await listBranches(ctx.record) }));
+      }
+
+      if (tool === "list_skills") {
+        // Default branch only: an assistant may follow a skill, so one still in review is not listed.
+        const readable = await readableRepos(workspace, identity);
+        const requested = safeString(args, "repo");
+        const scope = requested ? readable.filter((r) => sameRepo(repoPublicId(workspace.slug, r.record), requested)) : readable;
+        if (requested && !scope.length) return done(repoError(readable, workspace.slug));
+        repoName = scope.map((r) => repoPublicId(workspace.slug, r.record)).join(",");
+        sha = scope.map((r) => r.sha).join(",");
+        // Only files the caller can read are considered, so the cap and the flag reveal nothing hidden.
+        const found = scope.flatMap((ctx) =>
+          ctx.model.entries
+            .filter((e) => e.type === "file" && isSkillFile(e.path) && ctx.visibility.get(e.path)?.vis === "full" && (e.size ?? 0) <= MAX_FILE_BYTES)
+            .sort((a, b) => a.path.localeCompare(b.path))
+            .map((entry) => ({ ctx, entry })),
+        );
+        const listed = found.slice(0, MAX_SKILLS);
+        const skills: unknown[] = new Array(listed.length);
+        let next = 0;
+        const worker = async () => {
+          while (next < listed.length) {
+            const i = next++;
+            const { ctx, entry } = listed[i];
+            const repo = repoPublicId(workspace.slug, ctx.record);
+            const summary = skillSummary(repo, entry.path, await deps.readFile(ctx, entry));
+            skills[i] = { id: documentId(repo, entry.path), ...summary, repo, path: entry.path, url: documentUrl(call.origin, workspace.slug, repo, entry.path, null, ctx.record) };
+          }
+        };
+        await Promise.all(Array.from({ length: SEARCH_CONCURRENCY }, worker));
+        return done(textResult({ skills, truncated: found.length > listed.length, commits: Object.fromEntries(scope.map((r) => [repoPublicId(workspace.slug, r.record), r.sha])) }));
       }
 
       if (tool === "fetch") {

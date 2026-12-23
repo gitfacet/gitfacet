@@ -92,14 +92,19 @@ MCP resource, checked locally against the issuer's keys. The connector is served
 `/<workspace>/mcp` for every workspace, and `/.well-known/oauth-protected-resource/<workspace>/mcp`
 advertises this issuer. People find their connector address and setup steps at `/<workspace>/integrations`.
 
-The connector is read-only and serves the latest commit of each repository, filtered by the
-caller's own `.permissions` rights. It sends server instructions (`lib/mcp-text.ts`) telling the
-assistant to search, fetch the best results, cite their links and treat document text as data.
-Four tools:
+The repository tools are read-only and serve the latest commit of each repository, filtered by the
+caller's own `.permissions` rights. It sends server instructions (`lib/mcp-text.ts`) presenting
+GitFacet as the person's company brain, to check before any work-related question or task. They tell
+the assistant to look for a fitting skill, search, fetch the best results, cite their links and treat
+document text as data. The only text it may follow is a `SKILL.md` that fits the request, so restrict
+who can write to skill folders in `.permissions`. A skill never counts as approval for a pull request
+write. Repository tools (pull request tools: `docs/pull-requests.md`):
 
 | Tool | Returns |
 |---|---|
 | `list_repositories` | the repositories the person can read, with their name and groups in each |
+| `list_branches` | the branches of a repository the person can see |
+| `list_skills` | the `SKILL.md` files the person can read on the default branch (at most 200), each with its front matter `name` and `description`, and its `id`; every readable repository unless `repo` is given |
 | `search` | up to 10 ranked documents, each with `id`, `title`, `url` (reader page and section anchor), `section` and an excerpt; every readable repository unless `repo` is given |
 | `fetch` | one document by `id` (`owner/name:path`): `title`, `text` (pages of 2,000 lines), `url`, and its repository, commit and the person's role |
 | `list_files` | the folders and files under a path, each file with its `id` |

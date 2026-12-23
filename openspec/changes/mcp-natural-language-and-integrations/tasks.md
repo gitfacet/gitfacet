@@ -27,6 +27,7 @@
 - [x] 4.7 Reader URLs: build `<public origin>/<workspace>/gh/<owner>/<repo>/read/<path>#<anchor>` with the existing `readerPath` and `publicOrigin`. Verify with a test that a search result's anchor matches the id the reader renders for that heading.
 - [x] 4.8 Call log: log the id for `fetch` and the query for `search`, never excerpts or result lists. Verify with the existing log test updated for the new tools.
 - [x] 4.9 Update `web/README.md` (MCP connector section) with the new tool list and how search ranks. Verify the README names exactly the four registered tools.
+- [x] 4.10 `list_skills` and company brain instructions: list readable `SKILL.md` files with front matter name and description, and allow the assistant to follow only a fitting skill. Verify with tests for malformed front matter, a hidden skill, a person without rights and the 200 cap.
 
 ## 5. Integrations page
 
@@ -51,5 +52,5 @@
 ## Workflow follow-up
 
 - Archive `add-mcp-connector` before archiving this change, so the `mcp-connector` delta applies to an existing spec.
-- Archive this change after review, then verify `openspec/specs/mcp-connector/spec.md` lists the four tools and `openspec/specs/assistant-integrations/spec.md` exists.
+- Archive this change after review, then verify `openspec/specs/mcp-connector/spec.md` lists the five tools and `openspec/specs/assistant-integrations/spec.md` exists.
 - Later, separately: decide on semantic search (provider and compliance) before any work on embeddings.
