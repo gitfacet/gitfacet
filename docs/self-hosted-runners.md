@@ -129,13 +129,17 @@ pool has several runners, or single-use runners, give all of them the same key:*
 
    ```bash
    # A second long-lived machine
+   read -rs GFCT_RUNNER_TOKEN && export GFCT_RUNNER_TOKEN
    gfct-runner register --url https://gitfacet.com --name builder-2 --encryption-key-file pool.key
+   unset GFCT_RUNNER_TOKEN
    rm pool.key
    gfct-runner run
 
    # A single-use VM
+   read -rs GFCT_RUNNER_TOKEN && export GFCT_RUNNER_TOKEN
    gfct-runner register --url https://gitfacet.com --name "$(hostname)" --ephemeral \
      --encryption-key-file pool.key
+   unset GFCT_RUNNER_TOKEN
    rm pool.key
    gfct-runner run --executor sandbox-shell
    ```
