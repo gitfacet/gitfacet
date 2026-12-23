@@ -153,8 +153,9 @@ ID validation in `replay.rs`, group-version validation in `parse.rs`, and a term
 
 The bounded models allow testing candidate protocols independently of rollout. Pinning
 Web reads in production, validating deployment behavior, and assuring the CI executor and secret
-store require separate evidence. The approval count, resolved threads and per-commit paths of the
-generalized merge policy are proven in the model and not implemented in production. The filtered-pull model checks visibility of supplied revision
+store require separate evidence. Production now has its own approval count and resolved
+threads rules, which apply to every merge and are not compared with the generalized merge policy of the
+model. Per-commit paths are proven in the model and not implemented in production. The filtered-pull model checks visibility of supplied revision
 images. It assumes correct extraction and reachability information.
 
 ## Consequences
