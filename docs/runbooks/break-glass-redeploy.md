@@ -60,7 +60,7 @@ infra/scripts/break-glass-redeploy.sh --web-image "$WEB" --gateway-image "$GATEW
 infra/scripts/break-glass-redeploy.sh --web-image "$WEB" --gateway-image "$GATEWAY"
 ```
 
-Note the current images it prints: they are the way back.
+Note the current images it prints: they are the way back. With `--method tofu` they come from the OpenTofu state (while `--method railway-api` reads Railway directly), so after an unreconciled `--method railway-api` rollback, check Railway before treating them as the live images.
 
 A refused plan names what else would change, never a value. `secret variables -NAME` or `variables (NAME)` means that `NAME` is missing or different on this machine; `deploy (registry_credentials)` means another registry token than the deployed one. Fix the value, or use `--method railway-api`, which leaves every setting but the image alone.
 
@@ -84,7 +84,7 @@ Then open `https://gitfacet.com/api/health`: the smoke check covers the gateway 
 
 ## After the incident
 
-1. **Only after `--method railway-api`:** run the same images with `--method tofu --execute` as soon as the deployment values are available. It records them in the state without a new deployment. Until then, the next failed `cd-saas` deployment would "roll back" to the bad images.
+1. **Only after `--method railway-api`:** run the same images with `--method tofu --execute` as soon as the deployment values are available. Because the state still holds the old digests, OpenTofu records the new digests and starts a rolling deployment of those same images. Until then, the next failed `cd-saas` deployment would "roll back" to the bad images.
 2. Revert the bad commit on `main` first: the next `cd-saas` run deploys the head of `main`.
 3. Re-enable deployments: `gh variable set SAAS_CD_ENABLED --repo gitfacet/gitfacet --body true`.
 4. Record the start and end times, the images before and after, and the method used.
