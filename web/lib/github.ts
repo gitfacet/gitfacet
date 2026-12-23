@@ -1,4 +1,4 @@
-// Reading a GitHub repository for the permissions explorer (server only).
+// Reading a GitHub repository for the web app (server only).
 // The repository, branch, and a read-only installation token (`contents: read`) are provided
 // by the caller, after verifying that the repository belongs to the active organization.
 // The model is cached in memory per (repo, commit): a commit is immutable.

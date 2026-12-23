@@ -90,7 +90,7 @@ queue and transfer time. Consecutive commits can travel together. The worker doe
 a push webhook. It retries failures after ten minutes. A terminated worker releases its job by
 lease expiry after five minutes. No backup failure blocks the managed write.
 
-Check **Workspace Settings → GitHub backups** for the last verified time and any error. **Check
+Check **Settings → GitHub backups** for the last verified time and any error. **Check
 again** schedules a retry, at most once per 30 seconds. On divergence, preserve both histories
 and investigate out of band. Never merge from the backup or force-reset it automatically.
 For missing access, verify the installation, branch protection, workflow permissions and

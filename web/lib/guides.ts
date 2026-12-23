@@ -132,7 +132,7 @@ const startingPoints: StartingPoint[] = [
     outcomes: ["One source of truth for shared rules and skills", "Separate human and service account access for each team"],
     prepare: [
       "List the URLs or local paths for your repositories. For example, map company-knowledge to knowledge/company/, sales-agent to sales/, ops-agent to ops/, finance-docs to finance/ and hr-handbook to hr/.",
-      "For each destination, list the owner, readers, editors and jobs that need it. Note what each job must never see. Give each independent agent its own service account in team settings.",
+      "For each destination, list the owner, readers, editors and jobs that need it. Note what each job must never see. Give each independent agent its own service account, on the repository's People & service accounts page.",
       "Choose two sources for a first trial. Keep existing repositories and jobs running until you have checked the new clones.",
     ],
     task: `Ask for the list of source repository URLs or paths, target folders, owners, teams, readers, editors, and the agent-* service accounts that need access. For each default-branch snapshot, propose a destination folder and access table. Consolidate them into ONE GitFacet repository and replace repository boundaries with folder .permissions. Unify safe instructions in one root AGENTS.md and deduplicate shared skills/. Keep restricted playbooks inside their team folders. Flag conflicting decisions and fix cross-repository links without exposing private paths. Map each job to its own agent-* service account with only required access, including inherited and group grants. Test each facet using separate clones before proposing a cutover. Leave old repositories and jobs intact.`,
@@ -179,7 +179,7 @@ export const guides = startingPoints.map((point) => ({
   agent: { prompt: setupPrompt(point, false) },
   starter: { prompt: setupPrompt(point, true) },
   verification: [
-    "Check that GitFacet accepted the .permissions push. In the repository’s View as selector, compare each folder’s grants with your plan.",
+    "Check that GitFacet accepted the .permissions push. In the web reader, use View as (under Repository settings) to compare what each person can open with your plan.",
     "Ask a teammate with limited rights to make a fresh clone under their own sign-in. Check that shared content is present and private folders and history are absent. For automation, repeat with each service account in isolation. If working solo, do this before sharing.",
     "Open the GitFacet web reader and check a saved page. Only changes pushed to GitFacet are backed up there.",
     point.check,

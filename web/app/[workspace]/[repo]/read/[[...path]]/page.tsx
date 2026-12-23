@@ -1,14 +1,18 @@
 import Link from "next/link";
-import { notFound } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 import { BookOpen, ChevronRight, Lock } from "lucide-react";
 import { Markdown } from "@/components/reader/markdown";
 import { PermissionsMenu } from "@/components/reader/permissions-menu";
+import { ViewAsRole } from "@/components/reader/view-as";
 import { NodeIcon } from "@/components/reader/reader-sidebar";
 import { folderAccess } from "@/lib/folder-access";
+import { IdentitiesSection } from "@/components/reader/identities-section";
+import { DIRECTORY_ALIAS, isDirectoryPath } from "@/lib/identities";
 import { GroupsSection } from "@/components/reader/groups-section";
 import { GROUP_RE, GROUPS_DIR } from "@/lib/groups";
 import {
   canReadFile,
+  directoryFile,
   findNode,
   isMarkdown,
   isSafePath,
@@ -21,8 +25,8 @@ import {
   type Block,
   type ReaderNode,
 } from "@/lib/reader";
-import { managedReaderContext, readFile } from "@/lib/server/reader";
-import { managedReaderPath, managedRepoPath, RESERVED_WORKSPACE_SECTIONS } from "@/lib/workspace-paths";
+import { managedReaderContext, readerView, readFile } from "@/lib/server/reader";
+import { managedReaderPath, RESERVED_WORKSPACE_SECTIONS } from "@/lib/workspace-paths";
 
 export const dynamic = "force-dynamic";
 
@@ -73,8 +77,11 @@ export default async function ManagedReaderPage({
   const sp = await searchParams;
   if (RESERVED_WORKSPACE_SECTIONS.has(repoSlug.toLowerCase())) notFound();
 
-  const ctx = await managedReaderContext(slug, repoSlug, sp.branch);
-  if (ctx.kind !== "ok") notFound();
+  const caller = await managedReaderContext(slug, repoSlug, sp.branch);
+  if (caller.kind !== "ok") notFound();
+  // Everything below uses `ctx`: when an admin views as someone else, it only holds what both can read.
+  const { ctx, viewAs } = await readerView(caller, () => managedReaderContext(slug, repoSlug));
+  const viewing = viewAs?.current ?? null;
 
   const raw = segments.join("/");
   const decoded = segments.map(decode).join("/");
@@ -85,6 +92,9 @@ export default async function ManagedReaderPage({
   const name = ctx.record.repoSlug ?? repoSlug;
   const branchQuery = ctx.branch !== ctx.record.defaultBranch ? `?branch=${encodeURIComponent(ctx.branch)}` : "";
   const link = (target: string, hash = "") => `${managedReaderPath(ctx.workspace.slug, name, target)}${branchQuery}${hash}`;
+  // Only a file the reader sees is named here: anyone else gets the usual "No page here".
+  const directory = directoryFile(ctx.tree);
+  if (path === DIRECTORY_ALIAS && directory) redirect(link(directory));
   const node = pageNode(ctx.tree, ctx.model, me, path, ctx.facetRoles);
   if (!node) {
     return (
@@ -92,7 +102,7 @@ export default async function ManagedReaderPage({
         <div className="flex flex-col items-start gap-3 pt-10">
           <Lock className="size-10 text-muted-foreground" />
           <h1 className="text-3xl font-bold">No page here</h1>
-          <p className="text-muted-foreground">This page doesn't exist, or your rights don't let you read it.</p>
+          <p className="text-muted-foreground">{viewing ? `This page doesn't exist, or ${viewing} can't read it.` : "This page doesn't exist, or your rights don't let you read it."}</p>
           <Link href={link("")} className="text-sm underline">
             Back to {name}
           </Link>
@@ -134,6 +144,17 @@ export default async function ManagedReaderPage({
     }
   }
 
+  // The directory of identities on the served branch gets its own page; other branches show the file.
+  if (node.type === "file" && isDirectoryPath(path) && doc?.kind === "text" && ctx.branch === ctx.record.defaultBranch) {
+    return (
+      <Page crumbs={crumbs(path, name, link)} wide readOnly={!groupAdmin}>
+        <IdentitiesSection caller={caller} viewing={viewing}>
+          <CodeView text={doc.text} />
+        </IdentitiesSection>
+      </Page>
+    );
+  }
+
   let title = path === "" ? name : pageTitle(path);
   let body: Block[] = [];
   if (doc?.kind === "markdown") {
@@ -147,12 +168,11 @@ export default async function ManagedReaderPage({
     <Page
       crumbs={crumbs(path, name, link)}
       actions={
-        ctx.branch === ctx.record.defaultBranch ? <PermissionsMenu
+        viewing ? <ViewAsRole name={viewing} role={access.role} /> : ctx.branch === ctx.record.defaultBranch ? <PermissionsMenu
           key={access.dir}
           access={access}
           repoName={name}
           url={`/api/org/repos/${ctx.record.id}/permissions`}
-          explorerHref={`${managedRepoPath(ctx.workspace.slug, name)}?${new URLSearchParams({ ...(path ? { path } : {}), ...(branchQuery ? { branch: ctx.branch } : {}) }).toString()}`}
         /> : null
       }
       aside={

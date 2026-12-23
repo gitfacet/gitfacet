@@ -16,22 +16,6 @@ export type FacetRepo = {
 
 const emptyModel = (): RepoModel => ({ entries: [], perms: {}, org: { admins: [], groups: {} } });
 
-/** Formats a group's summary line without claiming empty or partial membership when its `.org/groups/` file is hidden. */
-export function formatGroupSummary(model: RepoModel, principal: string): string {
-  if (principal === "@all") return "Everyone signed in to the workspace";
-  const name = principal.slice(1);
-  const members = model.org.groups[name];
-  if (!members) return "Unknown group: no file in .org/groups/";
-  const hasGroupFile = model.entries.some(
-    (entry) => entry.type === "file" && (entry.path === `.org/groups/${name}.yaml` || entry.path === `.org/groups/${name}.yml`),
-  );
-  if (!hasGroupFile) return "Group";
-  if (members.length === 0) return "Group · no members";
-  const shown = members.slice(0, 4).join(", ");
-  const more = members.length > 4 ? ` and ${members.length - 4} more` : "";
-  return `Group · ${members.length} ${members.length === 1 ? "member" : "members"}: ${shown}${more}`;
-}
-
 /** Converts the gateway's caller-scoped facet response into the model shared by the reader and MCP. */
 export async function buildFacetRepoFromTree(response: FacetTreeResponse): Promise<FacetRepo> {
   const emptyTree = treeFromEntries([]);

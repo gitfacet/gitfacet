@@ -2,7 +2,7 @@
 //
 //   /<workspace>                          workspace dashboard
 //   /<workspace>/settings[/<section>]     workspace settings (so "settings" can never be a repo name)
-//   /<workspace>/integrations             connecting an AI assistant to the workspace (any member)
+//   /<workspace>/integrations[/<section>] AI assistant, Git, service accounts, tokens (any member)
 //   /<workspace>/<repo>                   GitFacet repository (reserved; none exist yet)
 //   /<workspace>/gh/<gh_owner>/<gh_repo>  replica of a GitHub repository, named <workspace>/gh/<gh_owner>/<gh_repo>
 //
@@ -107,9 +107,9 @@ export function managedReaderPath(slug: string, repoSlug: string, path = ""): st
  */
 export const RESERVED_WORKSPACE_SECTIONS: ReadonlySet<string> = new Set(["settings", "integrations", "gh", "mcp"]);
 
-/** Where a member connects an AI assistant (Claude, ChatGPT, any MCP client) to a workspace. */
-export function workspaceIntegrationsPath(slug: string): string {
-  return `${workspacePath(slug)}/integrations`;
+/** Integrations of a workspace: connecting an AI assistant (no `section`), Git, service accounts or tokens. */
+export function workspaceIntegrationsPath(slug: string, section?: "git" | "service-accounts" | "tokens"): string {
+  return `${workspacePath(slug)}/integrations${section ? `/${section}` : ""}`;
 }
 
 /** Settings of a workspace (`section` is a sub-page, e.g. "team"). */

@@ -10,27 +10,15 @@ import { flashFrom } from "@/components/dashboard/dashboard-view";
 import { AddYourself } from "@/components/onboarding/add-yourself";
 import { CopyUserId } from "@/components/team/copy-user-id";
 import { InviteForm } from "@/components/team/invite-form";
-import {
-  IdentitiesPanel,
-  type PanelRepo,
-} from "@/components/team/identities-panel";
+import type { PanelRepo } from "@/components/team/add-to-repos";
 import { PeoplePanel } from "@/components/team/people-panel";
-import {
-  AddServiceAccount,
-  ServiceAccountsPanel,
-  type ServiceAccount,
-} from "@/components/team/service-accounts-panel";
-import { TeamTabs } from "@/components/team/team-tabs";
 import type { TeamDirectory as Directory } from "@/lib/team-directory";
-import { IDENTITIES_PATH, USERS_PATH } from "@/lib/identities";
+import { DIRECTORY_ALIAS } from "@/lib/identities";
 import { issuer } from "@/lib/issuer";
 import { mergePeople } from "@/lib/people";
 import type { RepoRecord } from "@/lib/store";
-import { teamTab, type TeamTab } from "@/lib/team";
-import { repoCloneUrl } from "@/lib/commands";
-import { repoPublicId, workspaceSettingsPath } from "@/lib/workspace-paths";
+import { repoPublicId, repoReaderPath, workspaceSettingsPath } from "@/lib/workspace-paths";
 import { teamClient } from "@/lib/server/session";
-import { gatewayUrl } from "@/lib/server/env";
 import { readTeamDirectory } from "@/lib/server/reader";
 import { store } from "@/lib/server/store";
 import { workspaceAccess } from "@/lib/server/workspace";
@@ -51,9 +39,8 @@ async function directoryFor(repo: RepoRecord, workspaceSlug: string): Promise<Di
 }
 
 /**
- * /<workspace>/settings/team, in three tabs: the workspace's people, the service accounts with their
- * client secrets, and who both are in each repository. Names a repository lists that this workspace
- * doesn't manage are left out.
+ * /<workspace>/settings/team: the people of the workspace, and the repositories each of them is in.
+ * Who they are there, and service accounts, are managed in the repository (`.org/identities`).
  */
 export default async function TeamSettingsPage({
   params,
@@ -61,14 +48,12 @@ export default async function TeamSettingsPage({
 }: {
   params: Promise<{ workspace: string }>;
   searchParams: Promise<{
-    tab?: string | string[];
     setup?: string;
     github_error?: string;
   }>;
 }) {
   const { workspace: slug } = await params;
   const sp = await searchParams;
-  const initial = teamTab(sp.tab);
   const access = await workspaceAccess(slug);
   if (access.kind !== "active") notFound();
   const { userId, orgId, orgRole, workspace } = access;
@@ -102,15 +87,9 @@ export default async function TeamSettingsPage({
         .filter(({ repo, dir }) => repo.storageProvider !== "managed_github" && dir.kind === "unlisted")
         .map(({ repo }) => repo)
     : [];
-  const legacy = visible
-    .filter(({ dir }) => dir.legacy && dir.superAdmin)
-    .map(({ repo }) => repoPublicId(workspace.slug, repo))
-    .join(", ");
-  const panelRepos: PanelRepo[] = visible.map(({ repo, dir }) => ({
+  const panelRepos: PanelRepo[] = visible.filter(({ dir }) => dir.superAdmin).map(({ repo, dir }) => ({
     id: repo.id,
     name: repoPublicId(workspace.slug, repo),
-    superAdmin: dir.superAdmin,
-    myName: dir.me,
     takenNames: dir.identities.map((i) => i.name),
     ...(dir.newcomerSees !== undefined
       ? { newcomerSees: dir.newcomerSees }
@@ -124,26 +103,8 @@ export default async function TeamSettingsPage({
     })),
     issuer(),
   );
-  const agents = visible.flatMap(({ repo, dir }) =>
-    dir.services
-      .filter((s) => s.registered)
-      .map((s) => ({ repoId: repo.id, name: s.name, owner: s.owner })),
-  );
-
-  /** Where the reader may create service accounts. */
-  const addable = visible
-    .filter(({ dir }) => dir.superAdmin)
-    .map(({ repo, dir }) => ({
-      id: repo.id,
-      name: repoPublicId(workspace.slug, repo),
-      me: dir.me,
-      people: dir.identities
-        .filter((i) => i.type === "user")
-        .map((i) => i.name),
-    }));
-
-  /** Repositories left out of the tables below, and why. Both tabs are mounted: only the open one resumes a GitHub check. */
-  const notices = (tab: TeamTab) => (
+  /** Repositories the reader can't see the people of, and why. */
+  const notices = (
     <>
       {repos.length === 0 && (
         <p className="text-sm text-muted-foreground">
@@ -165,8 +126,8 @@ export default async function TeamSettingsPage({
                 <AddYourself
                   repoId={repo.id}
                   repoName={repoPublicId(workspace.slug, repo)}
-                  from={`${workspaceSettingsPath(workspace.slug, "team")}?tab=${tab}`}
-                  resume={sp.setup === repo.id && tab === initial}
+                  from={workspaceSettingsPath(workspace.slug, "team")}
+                  resume={sp.setup === repo.id}
                   error={
                     flashFrom({ github_error: sp.github_error })?.text ?? null
                   }
@@ -211,126 +172,45 @@ export default async function TeamSettingsPage({
   );
 
   return (
-    <TeamTabs
-      initial={initial}
-      people={
-        <>
-          {admin && (
-            <Card>
-              <CardHeader>
-                <CardTitle>Add members</CardTitle>
-                <CardDescription>
-                  Email them an invitation to join the workspace, or add them
-                  without an email and share the link yourself. They&apos;re
-                  added to the repository if you select it.
-                </CardDescription>
-              </CardHeader>
-              <CardContent>
-                <InviteForm repos={panelRepos.filter((r) => r.superAdmin)} />
-              </CardContent>
-            </Card>
-          )}
-          <Card>
-            <CardHeader>
-              <CardTitle>People</CardTitle>
-              <CardDescription>
-                Who can sign in to this workspace. What they can open is set per
-                repository, under Identities.
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              <PeoplePanel rows={rows} me={userId} workspaceAdmin={admin} />
-            </CardContent>
-          </Card>
-        </>
-      }
-      services={
-        <>
-          {addable.length > 0 && (
-            <Card>
-              <CardHeader>
-                <CardTitle>Add a service account</CardTitle>
-                <CardDescription>
-                  For a CI job or an agent that uses a repository without a
-                  person signing in.
-                </CardDescription>
-              </CardHeader>
-              <CardContent>
-                <AddServiceAccount repos={addable} />
-              </CardContent>
-            </Card>
-          )}
-          <Card>
-            <CardHeader>
-              <CardTitle>Service accounts</CardTitle>
-              <CardDescription>
-                Each one belongs to a single repository, and signs in with its
-                client ID and a client secret.
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-6">
-              {notices("services")}
-              {visible.map(({ repo, dir }) => (
-                <section
-                  key={repo.id}
-                  aria-label={repoPublicId(workspace.slug, repo)}
-                  className="space-y-2"
-                >
-                  <h3 className="font-mono text-sm font-medium">
-                    {repoPublicId(workspace.slug, repo)}
-                  </h3>
-                  <ServiceAccountsPanel
-                    repoId={repo.id}
-                    repoName={repoPublicId(workspace.slug, repo)}
-                    accounts={dir.services}
-                    me={dir.me}
-                    superAdmin={dir.superAdmin}
-                    cloneUrl={repoCloneUrl(gatewayUrl(), workspace.slug, repo)}
-                  />
-                </section>
-              ))}
-            </CardContent>
-          </Card>
-        </>
-      }
-      identities={
+    <>
+      {admin && (
         <Card>
           <CardHeader>
-            <CardTitle>Identities</CardTitle>
+            <CardTitle>Add members</CardTitle>
             <CardDescription>
-              Who the people and service accounts of this workspace are in each
-              repository. To get files, a person needs both a place in the
-              workspace and a name in the repository.
+              Email them an invitation to join the workspace, or add them
+              without an email and share the link yourself. They&apos;re
+              added to the repository if you select it.
             </CardDescription>
           </CardHeader>
-          <CardContent className="space-y-4">
-            {notices("identities")}
-            {legacy && (
-              <p className="rounded-lg border border-dashed px-3 py-2 text-xs text-muted-foreground">
-                Still using <code>{USERS_PATH}</code>:{" "}
-                <span className="font-mono">{legacy}</span>. Your first change
-                there renames it to <code>{IDENTITIES_PATH}</code> in the same
-                commit.
-              </p>
-            )}
-            {visible.length > 0 && (
-              <>
-                <IdentitiesPanel
-                  people={rows}
-                  agents={agents}
-                  me={userId}
-                  repos={panelRepos}
-                />
-                <p className="text-xs text-muted-foreground">
-                  Names come from the repository&apos;s{" "}
-                  <code>{IDENTITIES_PATH}</code>. Each change is one commit
-                  pushed to its served branch.
-                </p>
-              </>
-            )}
+          <CardContent>
+            <InviteForm repos={panelRepos} />
           </CardContent>
         </Card>
-      }
-    />
+      )}
+      <Card>
+        <CardHeader>
+          <CardTitle>People</CardTitle>
+          <CardDescription>
+            Who can sign in to this workspace, and the name each person has in
+            the repositories you can see. Open a repository to add or remove
+            people there.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <PeoplePanel
+            rows={rows}
+            me={userId}
+            workspaceAdmin={admin}
+            repos={visible.map(({ repo }) => ({
+              id: repo.id,
+              name: repoPublicId(workspace.slug, repo),
+              href: repoReaderPath(workspace.slug, repo, DIRECTORY_ALIAS),
+            }))}
+          />
+          {notices}
+        </CardContent>
+      </Card>
+    </>
   );
 }

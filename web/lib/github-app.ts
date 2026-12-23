@@ -391,7 +391,7 @@ export function createTokenProvider(deps: TokenProviderDeps) {
       return { token: e.token, expiresAt: e.expiresAt };
     },
 
-    /** `contents: read` token scoped to a single repository, for the permissions explorer. */
+    /** `contents: read` token scoped to a single repository. */
     async readToken(target: { installationId: number; githubRepoId: number; githubRepo: string }): Promise<string> {
       const repoName = target.githubRepo.split("/")[1];
       const e = await issue(

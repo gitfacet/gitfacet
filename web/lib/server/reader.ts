@@ -8,7 +8,9 @@ import { resolveTeamDirectory, type TeamDirectory } from "@/lib/team-directory";
 import { readableRepos } from "@/lib/member-home";
 import type { RepoRecord } from "@/lib/store";
 import { isValidRepo } from "@/lib/repo-token";
-import { currentIdentity } from "./session";
+import { cookies } from "next/headers";
+import { contextAs, viewAsState, VIEW_AS_COOKIE, type OkContext, type ViewAs } from "@/lib/view-as";
+import { currentIdentity, currentSession } from "./session";
 import { issuerUrl } from "./auth";
 import { findOrgManagedRepo, findOrgRepo } from "./repo-access";
 import { repoPublicId } from "../workspace-paths";
@@ -72,6 +74,25 @@ export const readerContext = cache(
     }
   },
 );
+
+/**
+ * The context the reader pages show: the caller's own, or the part of it that the person a workspace
+ * admin chose to "view as" can read too. `onDefault` loads the caller's context on the default
+ * branch, whose `.permissions` govern every branch.
+ */
+export async function readerView(
+  caller: OkContext<FacetSource>,
+  onDefault: () => Promise<ReaderContext>,
+): Promise<{ ctx: OkContext<FacetSource>; viewAs: ViewAs | null }> {
+  if ((await currentSession())?.orgRole !== "org:admin") return { ctx: caller, viewAs: null };
+  const policy = caller.branch === caller.record.defaultBranch ? caller : await onDefault();
+  // Never fall back to the admin's own view here: the page would claim to be someone else's.
+  if (policy.kind !== "ok") throw new Error("reader: default branch unavailable");
+  const viewAs = viewAsState(policy, true, (await cookies()).get(VIEW_AS_COOKIE)?.value);
+  if (!viewAs?.current) return { ctx: caller, viewAs };
+  const ctx = contextAs(caller, policy, viewAs.current);
+  return { ctx: { ...ctx, tree: withGroupsFolder(ctx.tree) }, viewAs };
+}
 
 /**
  * The workspace's repositories in which the signed-in person can read at least one page, by their
@@ -175,6 +196,11 @@ export async function readTeamDirectory(
     repoPublicId(workspaceSlug, repo),
     { workspace: { slug: workspaceSlug, name: workspaceSlug }, record: repo },
   );
+  return teamDirectoryOf(ctx);
+}
+
+/** The directory behind a reader context already loaded for the caller, with their own rights. */
+export function teamDirectoryOf(ctx: ReaderCoreContext<FacetSource>): Promise<TeamDirectory> {
   return resolveTeamDirectory(
     ctx,
     async (_, path) => {

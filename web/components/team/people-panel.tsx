@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { Badge } from "@/components/ui/badge";
 import type { PersonRow } from "@/lib/people";
 import { CopyInviteLink } from "./copy-user-id";
@@ -6,8 +7,8 @@ import { Person } from "./person";
 import { RoleHint } from "./role-hint";
 import { RevokeInvitation } from "./revoke-invitation";
 
-/** Members and pending invitations of the workspace. Who they are in repositories is in IdentitiesPanel. */
-export function PeoplePanel({ rows, me, workspaceAdmin }: { rows: PersonRow[]; me: string; workspaceAdmin: boolean }) {
+/** Members and pending invitations of the workspace. `repos`: those whose people the reader can see, linked to the page that manages them. */
+export function PeoplePanel({ rows, me, workspaceAdmin, repos }: { rows: PersonRow[]; me: string; workspaceAdmin: boolean; repos: { id: string; name: string; href: string }[] }) {
   return (
     <div className="overflow-x-auto rounded-lg border">
       <table className="w-full text-left text-sm">
@@ -19,6 +20,9 @@ export function PeoplePanel({ rows, me, workspaceAdmin }: { rows: PersonRow[]; m
             <th scope="col" className="px-3 py-2 font-medium">
               Workspace
             </th>
+            <th scope="col" className="px-3 py-2 font-medium">
+              Repositories
+            </th>
           </tr>
         </thead>
         <tbody className="divide-y">
@@ -29,6 +33,19 @@ export function PeoplePanel({ rows, me, workspaceAdmin }: { rows: PersonRow[]; m
               </th>
               <td className="px-3 py-2.5">
                 <Workspace row={row} admin={workspaceAdmin} me={me} />
+              </td>
+              <td className="px-3 py-2.5 text-xs">
+                <ul className="space-y-1">
+                  {repos.filter((r) => row.identities[r.id]).map((r) => (
+                    <li key={r.id}>
+                      <Link href={r.href} className="font-mono underline-offset-4 hover:underline">
+                        {r.name}
+                      </Link>{" "}
+                      <span className="text-muted-foreground">as {row.identities[r.id].name}</span>
+                    </li>
+                  ))}
+                </ul>
+                {!repos.some((r) => row.identities[r.id]) && <span className="text-muted-foreground">–</span>}
               </td>
             </tr>
           ))}

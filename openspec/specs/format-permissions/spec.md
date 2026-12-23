@@ -194,7 +194,7 @@ Background (GitHub, for reference): repository roles are Read (`pull` in the API
 
 #### Scenario: repository admin shown with Full access
 - **GIVEN** `/.permissions` grants `etienne: admin`
-- **WHEN** etienne's identity is listed in the team settings
+- **WHEN** etienne's identity is listed on the People & service accounts page
 - **THEN** it carries the badge "Full access", and his access to `/` is shown as "Full access · via etienne on /"
 
 ### Requirement: Built-in @all group

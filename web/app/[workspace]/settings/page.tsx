@@ -4,7 +4,7 @@ import { backupStatusText } from "@/lib/backup-status";
 import { listBackups, retryBackup as queueRetry } from "@/lib/backup-store";
 import { headers } from "next/headers";
 import Link from "next/link";
-import { notFound } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { GeneralSettingsForm } from "@/components/settings/general-form";
@@ -17,7 +17,7 @@ import { pgPool } from "@/lib/server/db";
 import { gatewayUrl, githubWebUrl } from "@/lib/server/env";
 import { store } from "@/lib/server/store";
 import { workspaceAccess } from "@/lib/server/workspace";
-import { managedRepoSettingsPath } from "@/lib/workspace-paths";
+import { managedRepoSettingsPath, workspaceSettingsPath } from "@/lib/workspace-paths";
 
 export const dynamic = "force-dynamic";
 
@@ -32,6 +32,7 @@ export default async function GeneralSettingsPage({ params, searchParams }: {
 
   const { workspace, orgRole } = access;
   const admin = orgRole === "org:admin";
+  if (!admin) redirect(workspaceSettingsPath(workspace.slug, "team")); // nothing here for members
   const ci = admin ? ciRunnerConfig() : null;
   const managed = admin && managedFlyAvailable();
   const runner = admin ? await readCiInstallation(workspace.orgId) : null;

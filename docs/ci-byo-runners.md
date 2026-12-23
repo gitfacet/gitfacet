@@ -52,7 +52,7 @@ blank. Route all Git requests for a CI token to the same gateway process during 
 1. Create a dedicated organization you control with `main` as its default branch. Enable Actions
    and GitHub-hosted Linux runners for private repositories. Limit access to trusted administrators.
    They can modify workflows and see logs. Avoid organization-wide secrets in this organization.
-2. As a workspace admin, open **Workspace Settings → CI runners**. For a dedicated organization,
+2. As a workspace admin, open **Settings → CI runners**. For a dedicated organization,
    select **Connect GitHub runner organization**. Sign in as a GitHub organization owner and
    install the CI App for **All repositories** so it can access new runner repositories.
    Complete authorization in the same browser and workspace within ten minutes. GitFacet checks

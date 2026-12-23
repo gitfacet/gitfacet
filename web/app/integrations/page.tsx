@@ -5,7 +5,7 @@ import { workspaceIntegrationsPath } from "@/lib/workspace-paths";
 
 export const dynamic = "force-dynamic";
 
-/** /integrations: the active workspace's integrations page (the workspace menu links here). */
+/** /integrations: the active workspace's integrations page (the top bar links here). */
 export default async function IntegrationsRedirect() {
   const { orgId } = await requireSession();
   const ws = orgId ? await store.getWorkspaceByOrg(orgId) : null;

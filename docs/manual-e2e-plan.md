@@ -114,12 +114,17 @@ GitFacet enforces a one-workspace-per-GitHub-installation binding (otherwise red
 - [ ] Click **Set up your access** (or **Add yourself** on `/<workspace>/gh/<owner>/<repo>`).
 - [ ] **Expected**: The preview shows only your own added lines (without disclosing other existing directory entries) and grants `<your-name>: admin` on root `.permissions` (the directory itself marks no admins, ADR-019); committing preserves existing rules and members.
 
-### 2.3 Web Explorer & Team Settings Verification
+### 2.3 Web Reader, Members & Integrations Verification
 - [ ] Open `/<workspace>/gh/<owner>/qa-link-existing` and browse files via `/read/...`.
-- [ ] Open `/<workspace>/settings/team` and verify all three tabs:
-  - **People** (`?tab=people`): workspace members and invitations.
-  - **Service accounts** (`?tab=services`): `agent-*` creation and per-job secret minting/revocation.
-  - **Identities** (`?tab=identities`): per-repository mapping to `.org/identities.yaml`.
+- [ ] As a workspace admin, under **Repository settings** pick someone in **View as**: a bar names them, and the tree and pages only show what they can open. **Back to my view** restores yours. A plain member has no **View as**.
+- [ ] Open `/<workspace>/settings/team` (**Members**): workspace members, invitations, and the repositories each person is in.
+- [ ] In the repository sidebar, open **People & service accounts** (`/read/.org/identities`) and verify:
+  - **People**: each name with its GitFacet account; add someone from the workspace, and **Link account** on an entry that only has an email.
+  - **Service accounts**: `agent-*` creation and per-job secret minting/revocation.
+  - Someone without Full access on the root sees the page without any of these actions, and someone who can't read the root gets "No page here".
+  - **View as** also lists the repository's service accounts.
+- [ ] Open **Integrations** in the top bar and verify its four pages: **AI assistant**, **Git** (the repository picker changes the clone command), **Service accounts**, and **Tokens** (coming soon).
+- [ ] As a plain member, the workspace menu has **Members** but no **Settings**, `/<workspace>/settings` opens Members, and the Git page only offers repositories they can read.
 
 ---
 
@@ -144,8 +149,8 @@ gfct auth whoami
 
 ### 3.2 Configure Test ACL Zones & a Second Identity
 - [ ] Create the restricted second identity in the web UI first (so its commit to `.org/identities.yaml` lands on `main` before you clone):
-  - **Option A — Service Account** *(fastest, single-browser)*: open `/<workspace>/settings/team?tab=services`, select the repository and owner, enter only the suffix `qa` in the **Name** input (the `agent-` prefix is fixed and produces `agent-qa`), submit to commit, then click **Add a secret** and save `GITFACET_CLIENT_ID` and `GITFACET_CLIENT_SECRET`. *(Remember: `@all` excludes `type: service` accounts, so you must explicitly grant `agent-qa: read` at the root and `agent-qa: write` on `dev/`.)*
-  - **Option B — Second human user**: accept the workspace invitation from Step 1.6, then add that person to `.org/identities.yaml` (via `?tab=identities` or Git) as `bob`, without Full access on the root `.permissions`.
+  - **Option A — Service Account** *(fastest, single-browser)*: open `/<workspace>/gh/<owner>/<repo>/read/.org/identities`, select the owner, enter only the suffix `qa` in the **Name** input (the `agent-` prefix is fixed and produces `agent-qa`), submit to commit, then click **Add a secret** and save `GITFACET_CLIENT_ID` and `GITFACET_CLIENT_SECRET`. *(Remember: `@all` excludes `type: service` accounts, so you must explicitly grant `agent-qa: read` at the root and `agent-qa: write` on `dev/`.)*
+  - **Option B — Second human user**: accept the workspace invitation from Step 1.6, then add that person to `.org/identities.yaml` (via the same page or Git) as `bob`, without Full access on the root `.permissions`.
 - [ ] Clone as your repository admin profile and configure the ACL zones on `main`:
   ```bash
   git clone "$URL" /tmp/gfct-manual-admin
@@ -241,7 +246,7 @@ GIT_TERMINAL_PROMPT=0 git -c credential.helper= -C /tmp/gfct-manual-admin ls-rem
 - [ ] **Expected**:
   - `--all` removes **both** stored profiles (the admin profile and `qa-writer`) for that gateway origin and unsets its Git credential helper (`gfct auth logout --url "$URL"` without `--all` would fall back to `qa-writer`, keeping Git reads working); `gfct auth whoami --url "$URL"` exits non-zero with `not logged in to https://git-staging.gitfacet.com`.
   - `GIT_TERMINAL_PROMPT=0 git -c credential.helper= -C /tmp/gfct-manual-admin ls-remote origin` fails authentication (`401` / terminal prompt suppressed, without falling back to an OS keychain helper).
-- [ ] *(If testing Option A Service Account)*: in `/<workspace>/settings/team?tab=services`, click **Revoke** on the secret created in Section 3.2 and confirm `GITFACET_CLIENT_ID=... GITFACET_CLIENT_SECRET=... gfct auth login --url "$URL"` fails.
+- [ ] *(If testing Option A Service Account)*: in `/<workspace>/gh/<owner>/<repo>/read/.org/identities`, click **Revoke** on the secret created in Section 3.2 and confirm `GITFACET_CLIENT_ID=... GITFACET_CLIENT_SECRET=... gfct auth login --url "$URL"` fails.
 
 ---
 

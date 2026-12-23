@@ -3,10 +3,13 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
-import { BookOpen, Check, ChevronRight, ChevronsUpDown, FileCode, FileText, Folder, Lock, PlugZap, Terminal } from "lucide-react";
+import { BookOpen, Check, ChevronRight, ChevronsUpDown, Eye, FileCode, FileText, Folder, IdCard, Lock, PlugZap, Terminal } from "lucide-react";
+import { ViewAsSelect } from "@/components/reader/view-as";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import type { ReaderNode } from "@/lib/reader";
 import { cn } from "@/lib/utils";
+import type { ViewAs } from "@/lib/view-as";
 
 const isDoc = (name: string) => /\.(md|markdown|mdx|txt)$/i.test(name);
 
@@ -135,7 +138,76 @@ function RepoSwitcher({ workspace, workspaceHref, repos, current }: {
   );
 }
 
-export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, connectHref, integrationsHref, repos, current: currentRepo, me, branch, defaultBranch }: {
+const SETTINGS_CLOSED = "gitfacet:reader-settings-closed";
+const settingsRow = "flex items-center gap-2 rounded-md px-2 py-1.5 text-xs text-muted-foreground";
+
+/** How to use the repository and whose rights it shows, above the tree. Folded or not is remembered on this device. */
+function RepositorySettings({ peopleHref, connectHref, integrationsHref, me, viewAs }: { peopleHref?: string; connectHref?: string; integrationsHref: string; me: string | null; viewAs: ViewAs | null }) {
+  const [open, setOpen] = useState(true);
+  useEffect(() => {
+    try {
+      if (localStorage.getItem(SETTINGS_CLOSED)) setOpen(false);
+    } catch {
+      // Storage is blocked: the block starts open.
+    }
+  }, []);
+  const change = (next: boolean) => {
+    setOpen(next);
+    try {
+      if (next) localStorage.removeItem(SETTINGS_CLOSED);
+      else localStorage.setItem(SETTINGS_CLOSED, "1");
+    } catch {
+      // Not remembered.
+    }
+  };
+  return (
+    <Collapsible open={open} onOpenChange={change} className="shrink-0 border-b px-2 py-2">
+      <CollapsibleTrigger className="flex w-full items-center gap-1 rounded-md px-1 py-1 text-xs font-medium text-foreground/80 hover:bg-foreground/[0.055]">
+        <ChevronRight className={cn("size-3.5 text-muted-foreground transition-transform", open && "rotate-90")} />
+        Repository settings
+      </CollapsibleTrigger>
+      <CollapsibleContent className="pt-1">
+        {peopleHref && (
+          <Link href={peopleHref} className={cn(settingsRow, "hover:bg-foreground/[0.055] hover:text-foreground")}>
+            <IdCard className="size-3.5 shrink-0" />
+            People &amp; service accounts
+          </Link>
+        )}
+        {connectHref && (
+          <Link href={connectHref} className={cn(settingsRow, "hover:bg-foreground/[0.055] hover:text-foreground")}>
+            <Terminal className="size-3.5 shrink-0" />
+            Connect with Git
+          </Link>
+        )}
+        <Link href={integrationsHref} className={cn(settingsRow, "hover:bg-foreground/[0.055] hover:text-foreground")}>
+          <PlugZap className="size-3.5 shrink-0" />
+          Connect your AI assistant
+        </Link>
+        {viewAs && (
+          <div className={cn(settingsRow, "py-1")}>
+            <Eye className="size-3.5 shrink-0" />
+            <span className="shrink-0">View as</span>
+            <ViewAsSelect viewAs={viewAs} />
+          </div>
+        )}
+        <div className={settingsRow}>
+          <Lock className="size-3.5 shrink-0" />
+          <span className="truncate">
+            {viewAs?.current ? (
+              <>Read-only · rights of <span className="font-medium text-foreground/80">{viewAs.current}</span></>
+            ) : me ? (
+              <>Read-only · your rights as <span className="font-medium text-foreground/80">{me}</span></>
+            ) : (
+              "Read-only"
+            )}
+          </span>
+        </div>
+      </CollapsibleContent>
+    </Collapsible>
+  );
+}
+
+export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, peopleHref, connectHref, integrationsHref, repos, current: currentRepo, me, viewAs, branch, defaultBranch }: {
   tree: ReaderNode;
   base: string;
   title: string;
@@ -145,11 +217,15 @@ export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, con
   /** Repositories to switch between; empty when there's only one. */
   repos: { name: string; href: string }[];
   current: string;
-  /** Repository connection section (`#connect`), for CLI setup and agent prompt. */
+  /** The page of `.org/identities.yaml`, when the reader sees that file. */
+  peopleHref?: string;
+  /** The Git integration page, on this repository. */
   connectHref?: string;
   /** The workspace's integrations page, to use these pages from an AI assistant. */
   integrationsHref: string;
   me: string | null;
+  /** Whose rights the tree shows, for workspace admins; `null` when they can't change it. */
+  viewAs: ViewAs | null;
   branch?: string;
   defaultBranch?: string;
 }) {
@@ -179,6 +255,7 @@ export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, con
 
   return (
     <aside className="hidden h-full w-64 shrink-0 flex-col border-r bg-muted/40 md:flex">
+      <RepositorySettings peopleHref={peopleHref} connectHref={connectHref} integrationsHref={integrationsHref} me={me} viewAs={viewAs} />
       <div className="px-3 pt-3 pb-2">
         {repos.length > 1 ? (
           <RepoSwitcher workspace={workspace} workspaceHref={workspaceHref} repos={repos} current={currentRepo} />
@@ -202,7 +279,7 @@ export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, con
       </div>
       <nav aria-label="Pages" className="min-h-0 flex-1 overflow-y-auto px-2 pb-4">
         {tree.children!.length === 0 ? (
-          <p className="px-3 py-2 text-xs text-muted-foreground">Nothing you can read here.</p>
+          <p className="px-3 py-2 text-xs text-muted-foreground">Nothing {viewAs?.current ?? "you"} can read here.</p>
         ) : (
           <ul>
             {tree.children!.map((c) => (
@@ -211,26 +288,6 @@ export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, con
           </ul>
         )}
       </nav>
-      {connectHref && (
-        <Link
-          href={connectHref}
-          className="flex items-center gap-2 border-t px-4 py-2.5 text-xs text-muted-foreground hover:bg-foreground/[0.055] hover:text-foreground"
-        >
-          <Terminal className="size-3.5 shrink-0" />
-          Connect with Git
-        </Link>
-      )}
-      <Link
-        href={integrationsHref}
-        className="flex items-center gap-2 border-t px-4 py-2.5 text-xs text-muted-foreground hover:bg-foreground/[0.055] hover:text-foreground"
-      >
-        <PlugZap className="size-3.5 shrink-0" />
-        Use with your AI assistant
-      </Link>
-      <div className="flex items-center gap-2 border-t px-4 py-3 text-xs text-muted-foreground">
-        <Lock className="size-3.5 shrink-0" />
-        <span className="truncate">{me ? <>Read-only · your rights as <span className="font-medium text-foreground/80">{me}</span></> : "Read-only"}</span>
-      </div>
     </aside>
   );
 }

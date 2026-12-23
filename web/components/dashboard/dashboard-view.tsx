@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { BookOpen, ExternalLink, FolderGit2, GitBranch, Globe, KeyRound, Lock, Plus, Settings } from "lucide-react";
+import { BookOpen, ExternalLink, FolderGit2, GitBranch, Globe, Lock, Plus, Settings } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -75,7 +75,7 @@ export function DashboardView({ orgName, view, admin, flash }: { orgName: string
             <div className="max-w-md space-y-1">
               <p className="font-medium">No repository yet</p>
               <p className="text-sm text-muted-foreground">
-                Create a managed repository to get started. Optional GitHub connections can be added later from Workspace settings.
+                Create a managed repository to get started. Optional GitHub connections can be added later from Settings.
               </p>
             </div>
             {admin ? (
@@ -99,13 +99,13 @@ export function DashboardView({ orgName, view, admin, flash }: { orgName: string
                   const name = view.workspace ? managedRepoName(view.workspace.slug, repo.repoSlug) : repo.repoSlug;
                   const ready = repo.provisioningState === "ready";
                   const readerHref = view.workspace ? managedReaderPath(view.workspace.slug, repo.repoSlug) : "/";
-                  const explorerHref = view.workspace ? managedRepoPath(view.workspace.slug, repo.repoSlug) : "/";
+                  const repoHref = view.workspace ? managedRepoPath(view.workspace.slug, repo.repoSlug) : "/";
                   return (
                     <li key={repo.id} className="flex items-center gap-3 px-3 py-3">
                       <div className="min-w-0 flex-1">
                         {view.workspace && ready ? (
                           <Link
-                            href={ready && repo.enabled ? readerHref : explorerHref}
+                            href={ready && repo.enabled ? readerHref : repoHref}
                             className="block truncate font-mono text-sm font-medium hover:underline"
                           >
                             {name}
@@ -151,12 +151,12 @@ export function DashboardView({ orgName, view, admin, flash }: { orgName: string
                             <BookOpen />
                           </Link>
                           <Link
-                            href={explorerHref}
-                            aria-label={`Explore the permissions of ${name}`}
-                            title="Permissions explorer"
+                            href={repoHref}
+                            aria-label={`Repository page of ${name}`}
+                            title="Repository page"
                             className={buttonVariants({ variant: "ghost", size: "icon" })}
                           >
-                            <KeyRound />
+                            <FolderGit2 />
                           </Link>
                         </div>
                       )}
@@ -233,11 +233,11 @@ export function DashboardView({ orgName, view, admin, flash }: { orgName: string
                           </Link>
                           <Link
                             href={replicaPath(view.workspace.slug, r.githubRepo)}
-                            aria-label={`Explore the permissions of ${r.githubRepo}`}
-                            title="Permissions explorer"
+                            aria-label={`Repository page of ${r.githubRepo}`}
+                            title="Repository page"
                             className={buttonVariants({ variant: "ghost", size: "icon" })}
                           >
-                            <KeyRound />
+                            <FolderGit2 />
                           </Link>
                         </div>
                       )}

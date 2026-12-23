@@ -33,7 +33,7 @@ export interface PermFile {
   folder: Scope;
   files: Record<string, Scope>;
   errors: string[];
-  text?: string; // raw YAML source, shown as-is in the explorer
+  text?: string; // raw YAML source
 }
 
 export interface Org {

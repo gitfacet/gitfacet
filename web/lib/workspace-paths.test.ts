@@ -45,6 +45,7 @@ test("keepQuery keeps only the listed string params", () => {
 
 test("integrations path, and the names reserved under a workspace", () => {
   assert.equal(workspaceIntegrationsPath("acme"), "/acme/integrations");
+  assert.equal(workspaceIntegrationsPath("acme", "git"), "/acme/integrations/git");
   for (const s of ["settings", "integrations"]) assert.ok(RESERVED_WORKSPACE_SECTIONS.has(s), s);
   // /integrations redirects to the active workspace's page, so it can't be a workspace slug either.
   assert.ok(isReservedWorkspaceSlug("integrations"));

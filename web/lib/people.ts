@@ -78,10 +78,6 @@ export function suggestName(m: Pick<Member, "name" | "email">, taken: string[]):
 }
 
 /**
- * The change adding a member of the workspace to a directory. The browser only names the member: the
- * account and its email come from the workspace's own member list. `null` if they aren't a member.
- */
-/**
  * Fills in the account of each person added by email, when this workspace knows it: a member with that
  * verified email, or a pending invitation (which made the account, lib/team.ts). Anyone else stays an
  * email-only entry. Never reads an account from the request.
@@ -98,15 +94,53 @@ export function bindAccounts<C extends Extract<DirectoryChange, { action: "add_u
   return (change.action === "add_users" ? { ...change, people: change.people.map(bind) } : bind(change)) as C;
 }
 
-export function memberChange(req: Extract<IdentityRequest, { action: "add_member" }>, members: Member[], issuer: string): DirectoryChange | null {
+/**
+ * The change adding a member of the workspace to a directory, or linking an entry to them. The browser
+ * only names the member: the account and its email come from the workspace's own member list. `null`
+ * if they aren't a member.
+ */
+export function memberChange(req: Extract<IdentityRequest, { action: "add_member" | "link_member" }>, members: Member[], issuer: string): DirectoryChange | null {
   const m = members.find((x) => x.userId === req.userId);
   if (!m) return null;
-  return {
-    action: "add_member",
-    name: req.name,
-    access: req.access,
+  const account = {
     sub: m.userId,
     ...(issuer ? { iss: issuer } : {}),
     ...(m.email && m.emailVerified ? { email: m.email.toLowerCase() } : {}),
   };
+  return req.action === "link_member" ? { action: "link_member", name: req.name, ...account } : { action: "add_member", name: req.name, access: req.access, ...account };
+}
+
+/** An entry of one repository's directory, and the person of the workspace it recognizes. */
+export type DirectoryPerson = {
+  name: string;
+  admin: boolean;
+  /** `null`: nobody of this workspace. */
+  person: PersonRow | null;
+  /** `unlinked`: no account yet; `outside`: an account that isn't in this workspace. */
+  state: LinkState | "unlinked" | "outside";
+  /** The email written in the entry, when it has one. */
+  email?: string;
+};
+
+/** How to add someone of the workspace to a repository: a member by their account, an invited person by email. */
+export type Candidate = { key: string; name: string; email: string | null; invited: boolean; userId?: string };
+
+/** The people of one repository's directory with their accounts, and who of the workspace isn't in it yet. */
+export function directoryPeople(team: { members: Member[]; invitations: Invitation[] }, identities: Identity[], issuer: string): { people: DirectoryPerson[]; candidates: Candidate[] } {
+  const rows = mergePeople(team, [{ id: "repo", identities }], issuer);
+  const byName = new Map(rows.flatMap((r) => (r.identities.repo ? [[r.identities.repo.name, r] as const] : [])));
+  const people = identities
+    .filter((i) => i.type === "user")
+    .map((i): DirectoryPerson => {
+      const person = byName.get(i.name) ?? null;
+      return { name: i.name, admin: i.admin, person, state: person ? person.identities.repo.state : i.sub ? "outside" : "unlinked", ...(i.email ? { email: i.email } : {}) };
+    });
+  const candidates = rows
+    .filter((r) => !r.identities.repo)
+    .map((r): Candidate =>
+      r.member
+        ? { key: r.key, name: r.member.name, email: r.member.email, invited: false, userId: r.member.userId }
+        : { key: r.key, name: r.invitation!.email, email: r.invitation!.email, invited: true },
+    );
+  return { people, candidates };
 }

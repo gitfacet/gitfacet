@@ -1,12 +1,14 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
+import { directoryFile } from "@/lib/reader";
 import { ReaderSidebar } from "@/components/reader/reader-sidebar";
+import { ViewAsBar } from "@/components/reader/view-as";
 import { ActivateWorkspace } from "@/components/workspace/activate-workspace";
-import { managedReaderContext, myReadableRepos } from "@/lib/server/reader";
+import { managedReaderContext, myReadableRepos, readerView } from "@/lib/server/reader";
 import { currentSession } from "@/lib/server/session";
 import { store } from "@/lib/server/store";
-import { managedReaderPath, managedRepoName, managedRepoPath, repoPublicId, repoReaderPath, RESERVED_WORKSPACE_SECTIONS } from "@/lib/workspace-paths";
+import { managedReaderPath, managedRepoName, managedRepoPath, repoPublicId, repoReaderPath, RESERVED_WORKSPACE_SECTIONS, workspaceIntegrationsPath } from "@/lib/workspace-paths";
 
 export const dynamic = "force-dynamic";
 
@@ -62,24 +64,32 @@ export default async function ManagedReaderLayout({
     name: repoPublicId(ctx.workspace.slug, repo),
     href: repoReaderPath(ctx.workspace.slug, repo),
   }));
+  const { ctx: shown, viewAs } = await readerView(ctx, async () => ctx);
   const admin = (await currentSession())?.orgRole === "org:admin";
 
+  const directory = directoryFile(shown.tree);
+
   return (
-    <div className="fixed inset-x-0 top-[49px] bottom-0 flex overflow-hidden">
-      <ReaderSidebar
-        tree={ctx.tree}
-        base={managedReaderPath(ctx.workspace.slug, ctx.record.repoSlug ?? repoSlug)}
-        title={ctx.record.repoSlug ?? repoSlug}
-        workspace={ctx.workspace.name}
-        workspaceHref={admin ? `/${encodeURIComponent(ctx.workspace.slug)}` : null}
-        repos={repos.length > 1 ? repos : []}
-        current={repoPublicId(ctx.workspace.slug, ctx.record)}
-        connectHref={`${managedRepoPath(ctx.workspace.slug, ctx.record.repoSlug ?? repoSlug)}#connect`}
-        integrationsHref={`/${encodeURIComponent(ctx.workspace.slug)}/integrations`}
-        me={ctx.me}
-        defaultBranch={ctx.record.defaultBranch}
-      />
-      <div className="h-full min-w-0 flex-1">{children}</div>
+    <div className="fixed inset-x-0 top-[75px] bottom-0 sm:top-[49px] flex flex-col overflow-hidden">
+      {viewAs?.current && <ViewAsBar repoId={viewAs.repoId} name={viewAs.current} />}
+      <div className="flex min-h-0 flex-1">
+        <ReaderSidebar
+          tree={shown.tree}
+          base={managedReaderPath(ctx.workspace.slug, ctx.record.repoSlug ?? repoSlug)}
+          title={ctx.record.repoSlug ?? repoSlug}
+          workspace={ctx.workspace.name}
+          workspaceHref={admin ? `/${encodeURIComponent(ctx.workspace.slug)}` : null}
+          repos={repos.length > 1 ? repos : []}
+          current={repoPublicId(ctx.workspace.slug, ctx.record)}
+          peopleHref={directory && repoReaderPath(ctx.workspace.slug, ctx.record, directory)}
+          connectHref={`${workspaceIntegrationsPath(ctx.workspace.slug, "git")}?repo=${encodeURIComponent(ctx.record.id)}`}
+          integrationsHref={workspaceIntegrationsPath(ctx.workspace.slug)}
+          me={ctx.me}
+          viewAs={viewAs}
+          defaultBranch={ctx.record.defaultBranch}
+        />
+        <div className="h-full min-w-0 flex-1">{children}</div>
+      </div>
     </div>
   );
 }
