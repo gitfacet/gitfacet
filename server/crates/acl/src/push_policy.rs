@@ -24,9 +24,14 @@ use unicode_normalization::UnicodeNormalization;
 use yaml_serde::Value;
 
 use crate::compile::check as filter_path_ok;
-use crate::model::{Acl, Role, ALL_GROUP};
-use crate::parse::{group_name, is_directory_path, permissions_dir, IDENTITIES_PATH, USERS_PATH};
+use crate::model::{Acl, Role, SymlinkPolicy, ALL_GROUP};
+use crate::parse::{
+    group_name, is_directory_path, parse_symlinks, permissions_dir, IDENTITIES_PATH, USERS_PATH,
+};
 use crate::resolve::{base_name, parent_dir};
+use crate::symlink::{
+    is_policy_path, resolve_chain, resolve_read_target, Audience, Node, TargetError,
+};
 use crate::workflow::{
     is_workflow_path, is_workflow_variant, parse_workflow, workflow_changed_secret_dirs,
     workflow_dir_or_root, workflow_variant_dir,
@@ -379,7 +384,8 @@ pub struct Entry {
     /// Size in bytes.
     pub size: u64,
     /// File text, provided for permission files ([`needs_text`]) of at most
-    /// [`MAX_RIGHTS_FILE_BYTES`] valid UTF-8 bytes; `None` otherwise.
+    /// [`MAX_RIGHTS_FILE_BYTES`] valid UTF-8 bytes, and for symbolic links (their target) of at
+    /// most [`crate::symlink::MAX_TARGET_BYTES`]; `None` otherwise.
     pub text: Option<String>,
 }
 
@@ -411,6 +417,22 @@ pub struct PushContext<'a> {
     /// Maximum size of a pushed file, in bytes.
     pub max_file_bytes: u64,
 }
+
+/// Symbolic links and submodules of the upstream tree the push applies to (ADR-029).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpstreamLinks {
+    /// Policy of the root `.permissions` of that very tree: a side branch carries its own.
+    pub policy: SymlinkPolicy,
+    /// Every entry of the tree that is not a regular file. The caller may not see all of them.
+    pub nodes: BTreeMap<String, Node>,
+}
+
+/// Refusal of a symbolic link when the repository does not allow them, and of every submodule.
+pub(crate) const NO_SPECIAL_FILES: &str = "symlinks and submodules are not allowed";
+
+/// One single answer for a missing, hidden, non-regular, looping or too distant target: telling
+/// them apart would say whether a hidden path exists.
+pub(crate) const UNUSABLE_TARGET: &str = "symbolic link target is not allowed: it must be a file readable by everyone who can read the link, at most 8 links away";
 
 /// True if the gateway must provide this path's text ([`Entry::text`]): permission files
 /// and every file under `.org/`.
@@ -512,7 +534,7 @@ impl Readers {
 }
 
 /// All identities named by rules: repository admins, group members, principals.
-fn universe(acl: &Acl) -> BTreeSet<String> {
+pub(crate) fn universe(acl: &Acl) -> BTreeSet<String> {
     let mut u: BTreeSet<String> = acl.admins.iter().cloned().collect();
     for m in acl.groups.values() {
         u.extend(m.iter().cloned());
@@ -751,12 +773,27 @@ fn can_reveal_dir(base_acl: &Acl, acl_before: &Acl, user: &str, dir: &str) -> bo
 
 /// Side branches never participate in policy evaluation. Reject the entire range before
 /// parsing any proposed grant, even when the caller administers the repository.
+///
+/// Without [`UpstreamLinks`] every symbolic link is refused.
 pub fn check_branch_push(
     ctx: &PushContext<'_>,
     commits: &[PushCommit],
     branch_ref: &str,
     main_paths: &[String],
     visible_base: &BTreeSet<&str>,
+) -> Vec<Refusal> {
+    check_branch_push_with_links(ctx, commits, branch_ref, main_paths, visible_base, None)
+}
+
+/// [`check_branch_push`], accepting the symbolic links allowed both by the default branch's
+/// rules and by the branch's own root `.permissions`.
+pub fn check_branch_push_with_links(
+    ctx: &PushContext<'_>,
+    commits: &[PushCommit],
+    branch_ref: &str,
+    main_paths: &[String],
+    visible_base: &BTreeSet<&str>,
+    links: Option<&UpstreamLinks>,
 ) -> Vec<Refusal> {
     let changes = || commits.iter().flat_map(|commit| &commit.changes);
     if changes().any(|change| {
@@ -786,18 +823,150 @@ pub fn check_branch_push(
     }) {
         return vec![Refusal::new(branch_ref, Code::Unauthorized)];
     }
-    check_push_mode(ctx, commits, false)
+    check_push_mode(ctx, commits, false, links, &hidden)
 }
 
-/// Full push validation.
+/// Full push validation. Without [`UpstreamLinks`] every symbolic link is refused.
 pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal> {
-    check_push_mode(ctx, commits, true)
+    check_push_with_links(ctx, commits, None)
+}
+
+/// [`check_push`], accepting symbolic links when the root `.permissions` allows them.
+pub fn check_push_with_links(
+    ctx: &PushContext<'_>,
+    commits: &[PushCommit],
+    links: Option<&UpstreamLinks>,
+) -> Vec<Refusal> {
+    check_push_mode(ctx, commits, true, links, &BTreeSet::new())
+}
+
+/// Symbolic links of the candidate tree, commit after commit.
+struct LinkState {
+    /// Policy of the branch tree itself (side branches only: it never changes in a push).
+    branch_policy: Option<SymlinkPolicy>,
+    nodes: BTreeMap<String, Node>,
+    /// Links that respect the contract, with their chain.
+    usable: BTreeMap<String, Vec<String>>,
+    /// Links absent from the pusher's facet at H, fixed for the push. Not the complement of
+    /// `usable`: a facet shows a link when that very reader, not every one, can read its chain.
+    masked: BTreeSet<String>,
+}
+
+impl LinkState {
+    /// `hidden` holds, on a side branch, every path missing from the pusher's view of it.
+    fn new(
+        links: &UpstreamLinks,
+        main: bool,
+        files: &BTreeSet<&str>,
+        acl: &Acl,
+        user: &str,
+        hidden: &BTreeSet<&str>,
+    ) -> Self {
+        let is_file = |p: &str| files.contains(p);
+        let shown = |link: &str| {
+            if !main {
+                return !hidden.contains(link);
+            }
+            acl.symlink_policy() == SymlinkPolicy::IntraFacet
+                && chain_of(&links.nodes, is_file, link)
+                    .is_some_and(|chain| chain.iter().all(|p| acl.file_role(user, p).is_some()))
+        };
+        let masked = links
+            .nodes
+            .iter()
+            .filter(|(p, node)| matches!(node, Node::Link(_)) && !shown(p))
+            .map(|(p, _)| p.clone())
+            .collect();
+        let mut state = Self {
+            branch_policy: (!main).then_some(links.policy),
+            nodes: links.nodes.clone(),
+            usable: BTreeMap::new(),
+            masked,
+        };
+        if state.allowed(acl) {
+            state.usable = usable_links(&state.nodes, is_file, acl);
+        }
+        state
+    }
+
+    fn allowed(&self, acl: &Acl) -> bool {
+        acl.symlink_policy() == SymlinkPolicy::IntraFacet
+            && self
+                .branch_policy
+                .is_none_or(|p| p == SymlinkPolicy::IntraFacet)
+    }
+
+    /// The change would alter, replace or go through a link the pusher was not shown, or put a
+    /// file where a visible link stays. The diff is no proof that the pusher saw a link: merging
+    /// a pull request compares full upstream trees.
+    fn covers_masked(&self, change: &Change, deleted: &BTreeSet<&str>) -> bool {
+        let path = change.path.as_str();
+        if self.masked.contains(path) {
+            return true;
+        }
+        if change.new.is_none() || self.nodes.is_empty() {
+            return false;
+        }
+        let stays = |p: &str| {
+            matches!(self.nodes.get(p), Some(Node::Link(_)))
+                && (self.masked.contains(p) || !deleted.contains(p))
+        };
+        let (lower, upper) = descendant_bounds(path);
+        prefixes(path).any(|p| (p != path || change.old.is_none()) && stays(p))
+            || self.nodes.range(lower..upper).any(|(p, _)| stays(p))
+    }
+}
+
+/// Every path from `link` to the file it reaches in the tree of `nodes` and regular files.
+fn chain_of(
+    nodes: &BTreeMap<String, Node>,
+    is_file: impl Fn(&str) -> bool,
+    link: &str,
+) -> Option<Vec<String>> {
+    let chain = resolve_chain(link, |p| {
+        let node = nodes.get(p).cloned();
+        Ok::<_, std::convert::Infallible>(node.or_else(|| is_file(p).then_some(Node::File)))
+    });
+    let Ok(chain) = chain;
+    chain.ok()
+}
+
+/// Links of `nodes` whose whole chain is usable under `acl`.
+fn usable_links(
+    nodes: &BTreeMap<String, Node>,
+    is_file: impl Fn(&str) -> bool,
+    acl: &Acl,
+) -> BTreeMap<String, Vec<String>> {
+    let mut audience = Audience::new(acl);
+    nodes
+        .iter()
+        .filter(|(_, node)| matches!(node, Node::Link(_)))
+        .filter_map(|(link, _)| {
+            let chain = chain_of(nodes, &is_file, link)?;
+            audience.covers(&chain).then(|| (link.clone(), chain))
+        })
+        .collect()
+}
+
+/// Target of a pushed symbolic link, checked on its own.
+fn pushed_target(link: &str, entry: &Entry) -> Result<String, TargetError> {
+    resolve_read_target(link, entry.size, entry.text.as_deref())
+}
+
+fn pushed_node(entry: &Entry) -> Node {
+    match entry.mode {
+        MODE_SYMLINK => Node::Link(entry.text.as_ref().map(|t| t.as_bytes().to_vec())),
+        MODE_GITLINK => Node::Other,
+        _ => Node::File,
+    }
 }
 
 fn check_push_mode(
     ctx: &PushContext<'_>,
     commits: &[PushCommit],
     workflow_authority: bool,
+    links: Option<&UpstreamLinks>,
+    hidden_links: &BTreeSet<&str>,
 ) -> Vec<Refusal> {
     let user = ctx.user;
     let base_acl = ctx.base;
@@ -862,6 +1031,16 @@ fn check_push_mode(
     let mut hidden_current: Option<BTreeSet<&str>> = None;
     let mut rights_acl_valid = true;
     let mut commit_states: Vec<(bool, Option<Acl>)> = Vec::with_capacity(commits.len());
+    let mut link_state = links.map(|links| {
+        LinkState::new(
+            links,
+            workflow_authority,
+            &base_files,
+            base_acl,
+            user,
+            hidden_links,
+        )
+    });
 
     for commit in commits {
         let atomic_admin = is_atomic_repository_admin_commit(&current_acl, user, commit);
@@ -885,6 +1064,12 @@ fn check_push_mode(
                     .iter()
                     .any(|q| q.starts_with(&prefix) && !commit_deleted.contains(q))
         };
+
+        // Links are judged with the rules this commit leaves behind. Unless they can be allowed,
+        // the refusal does not wait for them.
+        let links_possible = link_state.as_ref().is_some_and(|state| {
+            state.allowed(&current_acl) || commit.changes.iter().any(|c| c.path == ".permissions")
+        });
 
         // 1. Per-path checks against the effective ACL and file tree produced by the previous commit.
         let mut commit_unauthorized = false;
@@ -916,6 +1101,9 @@ fn check_push_mode(
             };
             let wf_variant = workflow_authority && is_workflow_variant(p);
             let collides = touches_hidden_now(p)
+                || link_state
+                    .as_ref()
+                    .is_some_and(|state| state.covers_masked(c, &commit_deleted))
                 || (c.new.is_some() && is_github_workflow_path(p) && workflow_collision(p))
                 || prefixes(p)
                     .filter(|q| {
@@ -982,10 +1170,14 @@ fn check_push_mode(
                         Refusal::with(&shown, Code::Format, "control character in path"),
                     );
                 }
-                if new.mode == MODE_SYMLINK || new.mode == MODE_GITLINK || name == ".gitmodules" {
+                let special = match new.mode {
+                    MODE_SYMLINK => !links_possible || is_policy_path(p),
+                    mode => mode == MODE_GITLINK,
+                };
+                if special || name == ".gitmodules" {
                     reasons.add(
                         Some(&commit.id),
-                        Refusal::with(p, Code::Format, "symlinks and submodules are not allowed"),
+                        Refusal::with(p, Code::Format, NO_SPECIAL_FILES),
                     );
                 }
                 if p.starts_with(".org/") && rights_kind(p).is_none() {
@@ -1270,6 +1462,103 @@ fn check_push_mode(
                         Refusal::with(dst.as_str(), Code::Format, UNSUPPORTED),
                     );
                 }
+            }
+        }
+
+        // 1c. Symbolic links, against the whole tree this commit produces.
+        if let Some(state) = &mut link_state {
+            let allowed = post_acl.as_ref().is_some_and(|acl| state.allowed(acl));
+            for c in &commit.changes {
+                let Some(new) = c.new.as_ref().filter(|e| e.mode == MODE_SYMLINK) else {
+                    continue;
+                };
+                if unauthorized_paths.contains(c.path.as_str()) {
+                    continue;
+                }
+                let why = if allowed {
+                    pushed_target(&c.path, new)
+                        .err()
+                        .map(TargetError::explanation)
+                } else {
+                    Some(NO_SPECIAL_FILES)
+                };
+                if let Some(why) = why {
+                    reasons.add(Some(&commit.id), Refusal::with(&c.path, Code::Format, why));
+                }
+            }
+            // An ordinary edit of regular files changes neither a chain nor its readers.
+            let relevant = !changed.is_empty()
+                || commit.changes.iter().any(|c| {
+                    [&c.old, &c.new].into_iter().any(|e| {
+                        e.as_ref()
+                            .is_none_or(|e| matches!(e.mode, MODE_SYMLINK | MODE_GITLINK))
+                    })
+                });
+            if relevant && !commit_unauthorized {
+                let pushed: BTreeMap<&str, Option<&Entry>> = commit
+                    .changes
+                    .iter()
+                    .map(|c| (c.path.as_str(), c.new.as_ref()))
+                    .collect();
+                for (path, entry) in &pushed {
+                    match entry.map(pushed_node) {
+                        None | Some(Node::File) => state.nodes.remove(*path),
+                        Some(node) => state.nodes.insert(path.to_string(), node),
+                    };
+                }
+                let is_file = |p: &str| match pushed.get(p) {
+                    Some(entry) => entry.is_some(),
+                    None => current_files.contains(p),
+                };
+                let usable = match &post_acl {
+                    Some(acl) if allowed => usable_links(&state.nodes, is_file, acl),
+                    _ => BTreeMap::new(),
+                };
+                if allowed {
+                    let hidden = |p: &str| touches_hidden_now(p) || touches_hidden(hidden_links, p);
+                    for (path, entry) in &pushed {
+                        if entry.is_some_and(|e| e.mode == MODE_SYMLINK)
+                            && usable
+                                .get(*path)
+                                .is_none_or(|chain| chain.iter().any(|hop| hidden(hop)))
+                        {
+                            reasons.add(
+                                Some(&commit.id),
+                                Refusal::with(*path, Code::Format, UNUSABLE_TARGET),
+                            );
+                        }
+                    }
+                    // A link that worked before the commit and no longer does. Hidden from the
+                    // caller, it is left alone: every facet masks it from this commit on.
+                    for (link, chain) in &state.usable {
+                        if usable.contains_key(link)
+                            || pushed.contains_key(link.as_str())
+                            || hidden(link)
+                            || current_acl.file_role(user, link).is_none()
+                        {
+                            continue;
+                        }
+                        let culprit = chain
+                            .iter()
+                            .map(String::as_str)
+                            .find(|hop| pushed.contains_key(hop))
+                            .or_else(|| changed.first().map(|c| c.path.as_str()))
+                            .unwrap_or(commit.changes[0].path.as_str());
+                        let shown: String = link
+                            .chars()
+                            .map(|ch| if ch.is_control() { '?' } else { ch })
+                            .collect();
+                        reasons.add(
+                            Some(&commit.id),
+                            Refusal::with(
+                                culprit,
+                                Code::Format,
+                                format!("this change breaks the symbolic link \"{shown}\": update or remove that link first"),
+                            ),
+                        );
+                    }
+                }
+                state.usable = usable;
             }
         }
 
@@ -1598,8 +1887,12 @@ pub(crate) fn validate_permissions(
     groups: &BTreeSet<String>,
     root: bool,
 ) -> Result<(), String> {
-    check_keys(map, &["version", "inherit", "grants", "secrets"])?;
+    check_keys(
+        map,
+        &["version", "inherit", "grants", "secrets", "symlinks"],
+    )?;
     check_version(map, 2)?;
+    parse_symlinks(root, 2, get(map, "symlinks"))?;
     match get(map, "inherit") {
         None | Some(Value::Bool(_)) => {}
         Some(_) => return Err("inherit must be true or false".into()),
@@ -3111,6 +3404,450 @@ mod tests {
             ]
         )[0]
         .contains("format: ambiguous name"));
+    }
+
+    /// Fixture whose root `.permissions` allows symbolic links, over an upstream tree that may
+    /// already hold some.
+    struct Links {
+        f: Fx,
+        upstream: UpstreamLinks,
+    }
+
+    impl Links {
+        fn new(existing: &[(&str, &str)]) -> Links {
+            let mut f = fx();
+            let root = format!("{}symlinks: intra-facet\n", f.rights[".permissions"]);
+            f.rights.insert(".permissions".into(), root);
+            f.acl =
+                Acl::from_files(f.rights.iter().map(|(p, t)| (p.as_str(), t.as_str()))).unwrap();
+            f.paths.extend(existing.iter().map(|(p, _)| p.to_string()));
+            let upstream = UpstreamLinks {
+                policy: SymlinkPolicy::IntraFacet,
+                nodes: existing
+                    .iter()
+                    .map(|(p, t)| (p.to_string(), Node::Link(Some(t.as_bytes().to_vec()))))
+                    .collect(),
+            };
+            Links { f, upstream }
+        }
+
+        fn ctx<'a>(&'a self, user: &'a str) -> PushContext<'a> {
+            PushContext {
+                user,
+                base: &self.f.acl,
+                base_rights: &self.f.rights,
+                upstream_paths: &self.f.paths,
+                max_file_bytes: 1000,
+            }
+        }
+
+        fn push(&self, user: &str, commits: Vec<PushCommit>) -> Vec<Refusal> {
+            check_push_with_links(&self.ctx(user), &commits, Some(&self.upstream))
+        }
+
+        /// Refusals as `(path, code, explanation without the commit and help suffix)`.
+        fn why(&self, user: &str, changes: Vec<Change>) -> Vec<(String, Code, String)> {
+            self.push(user, vec![commit(changes)])
+                .into_iter()
+                .map(|r| (r.path, r.code, r.explanation))
+                .collect()
+        }
+    }
+
+    fn link(path: &str, target: &str) -> Change {
+        let mut c = add_text(path, target);
+        c.new.as_mut().unwrap().mode = MODE_SYMLINK;
+        c
+    }
+    fn relink(path: &str, target: &str) -> Change {
+        let mut c = link(path, target);
+        c.old = c.new.clone();
+        c
+    }
+
+    #[test]
+    fn symlink_refusal_is_unchanged_without_the_opt_in() {
+        let mut l = Links::new(&[]);
+        let f = fx();
+        let forbid = |line: &str| {
+            let mut rights = f.rights.clone();
+            let root = format!("{}{line}", rights[".permissions"]);
+            rights.insert(".permissions".into(), root);
+            rights
+        };
+        let push = |l: &Links, links: Option<&UpstreamLinks>| {
+            check_push_with_links(
+                &l.ctx("bob"),
+                &[commit(vec![link("dev/lien", "notes.md")])],
+                links,
+            )
+        };
+        let expected = vec![Refusal::with(
+            "dev/lien",
+            Format,
+            "symlinks and submodules are not allowed",
+        )];
+        // The opt-in without the upstream links: the caller cannot check them, so none passes.
+        assert_eq!(push(&l, None), expected);
+        for line in ["", "symlinks: forbid\n"] {
+            l.f.rights = forbid(line);
+            l.f.acl =
+                Acl::from_files(l.f.rights.iter().map(|(p, t)| (p.as_str(), t.as_str()))).unwrap();
+            assert_eq!(push(&l, Some(&l.upstream)), expected);
+            assert_eq!(push(&l, None), expected);
+        }
+    }
+
+    #[test]
+    fn symlink_opt_in_is_read_from_the_root_only() {
+        let l = Links::new(&[]);
+        let dev = format!("{}symlinks: intra-facet\n", l.f.rights["dev/.permissions"]);
+        let r = l.why("alice", vec![modify_text("dev/.permissions", &dev)]);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!((r[0].0.as_str(), r[0].1), ("dev/.permissions", Format));
+        assert!(r[0].2.contains("only allowed in the root"), "{r:?}");
+        for (value, ok) in [
+            ("intra-facet", true),
+            ("forbid", true),
+            ("yes", false),
+            ("null", false),
+            ("", false),
+            ("[forbid]", false),
+        ] {
+            let root = format!("{}symlinks: {value}\n", fx().rights[".permissions"]);
+            let r = l.why("antoine", vec![modify_text(".permissions", &root)]);
+            assert_eq!(r.is_empty(), ok, "{value}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn symlink_in_the_same_push_as_the_opt_in() {
+        let f = fx();
+        let root = format!("{}symlinks: intra-facet\n", f.rights[".permissions"]);
+        let on = || commit(vec![modify_text(".permissions", &root)]);
+        let add = || commit(vec![link("lien", "README.md")]);
+        let l = Links {
+            f,
+            upstream: UpstreamLinks::default(),
+        };
+        assert_eq!(l.push("antoine", vec![on(), add()]), vec![]);
+        assert_eq!(l.push("antoine", vec![add(), on()]).len(), 1);
+        let both = commit(vec![
+            modify_text(".permissions", &root),
+            link("lien", "README.md"),
+        ]);
+        assert_eq!(l.push("antoine", vec![both]), vec![]);
+    }
+
+    #[test]
+    fn symlink_chains_within_the_depth_are_accepted() {
+        let l = Links::new(&[("dev/upstream", "notes.md")]);
+        assert_eq!(l.why("bob", vec![link("dev/lien", "notes.md")]), vec![]);
+        assert_eq!(l.why("bob", vec![link("dev/lien", "upstream")]), vec![]);
+        assert_eq!(
+            l.why("bob", vec![link("dev/sous-dossier/l", "../../README.md")]),
+            vec![]
+        );
+        // Target added by the same commit, then a chain of exactly eight links.
+        let mut changes = vec![add("dev/new.md", "x"), link("dev/l1", "new.md")];
+        for i in 2..=8 {
+            changes.push(link(&format!("dev/l{i}"), &format!("l{}", i - 1)));
+        }
+        assert_eq!(l.why("bob", changes.clone()), vec![]);
+        changes.push(link("dev/l9", "l8"));
+        let r = l.why("bob", changes);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(r[0].0, "dev/l9");
+        assert!(r[0].2.starts_with(UNUSABLE_TARGET));
+    }
+
+    #[test]
+    fn symlink_targets_outside_the_contract_are_refused() {
+        let l = Links::new(&[]);
+        for (target, why) in [
+            ("../../x", "leaves the repository"),
+            ("/etc/passwd", "must be relative"),
+            ("a\0b", "control character"),
+            ("a\nb", "control character"),
+            ("../.git/config", ".git"),
+            ("../.GIT/config", ".git"),
+            ("../.Git/config", ".git"),
+            ("../.org/users.yaml", "permissions"),
+            (".permissions", "permissions"),
+            ("../.gitfacet/ci.yaml", "permissions"),
+            ("../.github/workflows/ci.yml", "permissions"),
+            ("", "is empty"),
+        ] {
+            let r = l.why("bob", vec![link("dev/lien", target)]);
+            assert_eq!(r.len(), 1, "{target:?}: {r:?}");
+            assert_eq!((r[0].0.as_str(), r[0].1), ("dev/lien", Format));
+            assert!(r[0].2.contains(why), "{target:?}: {r:?}");
+        }
+        let mut long = link("dev/lien", "x");
+        long.new.as_mut().unwrap().size = 4097;
+        long.new.as_mut().unwrap().text = None;
+        assert!(l.why("bob", vec![long])[0].2.contains("longer"));
+        let mut binary = link("dev/lien", "x");
+        binary.new.as_mut().unwrap().text = None;
+        assert!(l.why("bob", vec![binary])[0].2.contains("UTF-8"));
+        // A policy path is never a link itself.
+        let r = l.why("alice", vec![link("dev/x/.permissions", "../notes.md")]);
+        assert!(r.iter().any(|r| r.2.starts_with(NO_SPECIAL_FILES)), "{r:?}");
+        // Submodules stay refused.
+        let mut module = add("dev/sm", "x");
+        module.new.as_mut().unwrap().mode = MODE_GITLINK;
+        assert!(l.why("bob", vec![module])[0]
+            .2
+            .starts_with(NO_SPECIAL_FILES));
+    }
+
+    #[test]
+    fn symlink_refusal_never_tells_a_hidden_target_from_a_missing_one() {
+        let mut l = Links::new(&[("rh/direction/link", "grille-salaires.md")]);
+        l.upstream.nodes.insert("dev/module".into(), Node::Other);
+        l.f.paths.push("dev/module".into());
+        let refusal = |target: &str| {
+            let r = l.why("bob", vec![link("dev/lien", target)]);
+            assert_eq!(r.len(), 1, "{target}: {r:?}");
+            (r[0].0.clone(), r[0].1, r[0].2.clone())
+        };
+        let missing = refusal("nope.md");
+        assert_eq!(missing.1, Format);
+        for target in [
+            "../rh/direction/grille-salaires.md",
+            "../rh/direction/link",
+            "../rh/direction/nope.md",
+            "../rh/direction",
+            "../rh/politique-rh.md/x",
+            "sous-dossier",
+            "module",
+            "lien",
+        ] {
+            assert_eq!(refusal(target), missing, "{target}");
+        }
+        let cycle = l.why("bob", vec![link("dev/a", "b"), link("dev/b", "a")]);
+        assert_eq!(cycle.len(), 2, "{cycle:?}");
+        assert!(cycle.iter().all(|r| r.2 == missing.2));
+    }
+
+    #[test]
+    fn symlink_audience_covers_readers_the_pusher_is_not() {
+        // carole reads both files; most readers of rh/ do not read rh/direction/.
+        let l = Links::new(&[]);
+        let r = l.why(
+            "carole",
+            vec![link("rh/lien", "direction/grille-salaires.md")],
+        );
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!((r[0].0.as_str(), r[0].1), ("rh/lien", Format));
+        assert!(r[0].2.starts_with(UNUSABLE_TARGET));
+        // The other way round, every reader of the link reads its target.
+        assert_eq!(
+            l.why(
+                "carole",
+                vec![link("rh/direction/lien", "../politique-rh.md")]
+            ),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn symlink_broken_by_a_visible_change_is_refused() {
+        let l = Links::new(&[("dev/lien", "notes.md"), ("dev/outer", "lien")]);
+        for changes in [
+            vec![del("dev/notes.md", "o")],
+            vec![del("dev/notes.md", "o"), add("dev/moved.md", "o")],
+        ] {
+            let r = l.why("bob", changes);
+            assert_eq!(r.len(), 1, "{r:?}");
+            assert_eq!((r[0].0.as_str(), r[0].1), ("dev/notes.md", Format));
+            assert!(r[0].2.contains("breaks the symbolic link \"dev/"), "{r:?}");
+        }
+        // Moving the target with its links, or removing the links, is fine.
+        let moved = vec![
+            del("dev/notes.md", "o"),
+            add("dev/moved.md", "o"),
+            relink("dev/lien", "moved.md"),
+        ];
+        assert_eq!(l.why("bob", moved), vec![]);
+        let removed = vec![
+            del("dev/notes.md", "o"),
+            del("dev/lien", "l"),
+            del("dev/outer", "l"),
+        ];
+        assert_eq!(l.why("bob", removed), vec![]);
+        // An edit of the target is not a move.
+        assert_eq!(l.why("bob", vec![modify("dev/notes.md")]), vec![]);
+    }
+
+    #[test]
+    fn symlink_broken_by_narrowing_is_refused_to_its_reader() {
+        let l = Links::new(&[("lien", "dev/notes.md")]);
+        let closed = "version: 2\ninherit: false\ngrants:\n  alice: admin\n";
+        let r = l.why("alice", vec![modify_text("dev/.permissions", closed)]);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!((r[0].0.as_str(), r[0].1), ("dev/.permissions", Format));
+        assert!(r[0].2.contains("\"lien\""), "{r:?}");
+    }
+
+    #[test]
+    fn symlink_hidden_from_the_pusher_is_never_mentioned() {
+        // bob may delete dev/notes.md and cannot read alice's link to it.
+        let l = Links::new(&[("users/alice/lien", "../../dev/notes.md")]);
+        assert_eq!(l.why("bob", vec![del("dev/notes.md", "o")]), vec![]);
+        assert_eq!(l.why("alice", vec![del("dev/notes.md", "o")]).len(), 1);
+    }
+
+    #[test]
+    fn symlink_masked_in_the_facet_cannot_be_overwritten() {
+        // Broken upstream, so no facet shows it: the pusher only sees a free name.
+        let l = Links::new(&[("dev/x/masked", "nope")]);
+        for change in [
+            add("dev/x/masked", "n"),
+            link("dev/x/masked", "../notes.md"),
+            add("dev/x/masked/f", "n"),
+            add("dev/x", "n"),
+        ] {
+            let path = change.path.clone();
+            assert_eq!(
+                l.why("bob", vec![change])
+                    .into_iter()
+                    .map(|r| (r.0, r.1))
+                    .collect::<Vec<_>>(),
+                one(&path, Unauthorized)
+            );
+        }
+        assert_eq!(l.why("bob", vec![add("dev/x/other", "n")]), vec![]);
+    }
+
+    /// Every way to alter the link at `path` when the diff base holds it, as in a pull request.
+    fn alterations(path: &str) -> Vec<Vec<Change>> {
+        let child = format!("{path}/f");
+        let mut file = relink(path, "x");
+        file.new = add(path, "n").new;
+        vec![
+            vec![file],
+            vec![relink(path, "./notes.md")],
+            vec![del(path, "l")],
+            vec![del(path, "l"), add(&child, "n")],
+        ]
+    }
+
+    #[test]
+    fn symlink_masked_from_the_pusher_is_never_altered_even_when_the_diff_shows_it() {
+        // The target is hidden from bob, then the link is broken for everyone.
+        let shared = Links::new(&[
+            ("dev/hidden", "../rh/direction/grille-salaires.md"),
+            ("dev/broken", "nope"),
+        ]);
+        // Without the opt-in, even a well-formed link is masked, for an administrator too.
+        let mut forbid = Links::new(&[("dev/lien", "notes.md")]);
+        let f = fx();
+        (forbid.f.rights, forbid.f.acl) = (f.rights, f.acl);
+        forbid.upstream.policy = SymlinkPolicy::Forbid;
+        for (l, user, path) in [
+            (&shared, "bob", "dev/hidden"),
+            (&shared, "bob", "dev/broken"),
+            (&forbid, "bob", "dev/lien"),
+            (&forbid, "antoine", "dev/lien"),
+        ] {
+            for changes in alterations(path) {
+                let expected: Vec<_> = changes
+                    .iter()
+                    .map(|c| (c.path.clone(), Unauthorized))
+                    .collect();
+                let refused: Vec<_> = l
+                    .why(user, changes.clone())
+                    .into_iter()
+                    .map(|r| (r.0, r.1))
+                    .collect();
+                assert_eq!(refused, expected, "{user} {changes:?}");
+            }
+            // A folder of the link cannot become a file either.
+            let r = l.why(user, vec![del(path, "l"), add("dev", "n")]);
+            assert_eq!(r.len(), 2, "{user} {path}: {r:?}");
+        }
+        // Turning links off does not hide, within the push, those the pusher already had.
+        let l = Links::new(&[("dev/lien", "notes.md")]);
+        let off = commit(vec![modify_text(
+            ".permissions",
+            &fx().rights[".permissions"],
+        )]);
+        let clean = commit(vec![del("dev/lien", "l")]);
+        assert_eq!(l.push("antoine", vec![off, clean]), vec![]);
+    }
+
+    #[test]
+    fn symlink_shown_to_the_pusher_can_be_altered() {
+        let l = Links::new(&[
+            ("dev/lien", "notes.md"),
+            ("rh/lien", "direction/grille-salaires.md"),
+        ]);
+        for changes in alterations("dev/lien") {
+            assert_eq!(l.why("bob", changes.clone()), vec![], "{changes:?}");
+        }
+        // Not every reader of rh/lien reads its target, so most facets mask it. The facet of
+        // carole shows it, so carole can repair or remove it.
+        assert_eq!(l.why("carole", vec![del("rh/lien", "l")]), vec![]);
+        assert_eq!(
+            l.why("carole", vec![relink("rh/lien", "politique-rh.md")]),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn symlink_on_a_side_branch_is_masked_when_the_pusher_does_not_see_it() {
+        let l = Links::new(&[("dev/lien", "notes.md")]);
+        for seen in [true, false] {
+            let visible: BTreeSet<&str> =
+                l.f.paths
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|p| l.f.acl.file_role("bob", p).is_some() && (seen || *p != "dev/lien"))
+                    .collect();
+            for changes in alterations("dev/lien") {
+                let refused = check_branch_push_with_links(
+                    &l.ctx("bob"),
+                    &[commit(changes.clone())],
+                    "refs/heads/topic",
+                    &l.f.paths,
+                    &visible,
+                    Some(&l.upstream),
+                );
+                assert_eq!(refused.is_empty(), seen, "{changes:?}: {refused:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn symlink_on_a_side_branch_needs_both_policies() {
+        let mut l = Links::new(&[]);
+        let visible: BTreeSet<&str> =
+            l.f.paths
+                .iter()
+                .map(String::as_str)
+                .filter(|p| l.f.acl.file_role("bob", p).is_some() && *p != "dev/choix-tech.md")
+                .collect();
+        let visible: BTreeSet<String> = visible.into_iter().map(String::from).collect();
+        let push = |l: &Links, target: &str, links: bool| {
+            let visible = visible.iter().map(String::as_str).collect();
+            check_branch_push_with_links(
+                &l.ctx("bob"),
+                &[commit(vec![link("dev/lien", target)])],
+                "refs/heads/topic",
+                &l.f.paths,
+                &visible,
+                links.then_some(&l.upstream),
+            )
+        };
+        assert_eq!(push(&l, "notes.md", true), vec![]);
+        // Kept out of the caller's branch view by its history: same answer as a missing file.
+        let masked = push(&l, "choix-tech.md", true);
+        assert_eq!(masked.len(), 1);
+        assert_eq!(masked, push(&l, "nope.md", true));
+        assert_eq!(push(&l, "notes.md", false).len(), 1);
+        l.upstream.policy = SymlinkPolicy::Forbid;
+        assert_eq!(push(&l, "notes.md", true).len(), 1);
     }
 
     #[test]

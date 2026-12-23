@@ -212,6 +212,8 @@ where
             impacted = impacted.into_iter().take(k).collect();
         }
     }
+    // Read by every projection to decide whether symbolic links are served.
+    let root_rules_changed = changed.iter().any(|path| path == ".permissions");
     let semaphore = Arc::new(Semaphore::new(config.fanout_concurrency.max(1)));
     let mut tasks = Vec::new();
     for target in request.targets {
@@ -220,7 +222,11 @@ where
             target.key.filter_hash,
             target.branch.clone(),
         );
-        if target.periods.is_none() && !changed.is_empty() && !impacted.contains(&tuple) {
+        if target.periods.is_none()
+            && !changed.is_empty()
+            && !root_rules_changed
+            && !impacted.contains(&tuple)
+        {
             continue;
         }
         let permit = semaphore

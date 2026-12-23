@@ -169,6 +169,12 @@ impl Paths {
         if rule.include_dirs.iter().any(|d| !d.ends_with('/')) {
             return None;
         }
+        let key = |path: &str| {
+            (
+                murmur(path.as_bytes(), 0x293a_e76f),
+                murmur(path.as_bytes(), 0x7e64_6e2c),
+            )
+        };
         let mut paths = Vec::new();
         for path in rule.include_dirs.iter().chain(&rule.include_files) {
             let path = path.trim_matches('/');
@@ -176,12 +182,15 @@ impl Paths {
             if path.is_empty() || !path.is_ascii() {
                 return None;
             }
-            paths.push((
-                murmur(path.as_bytes(), 0x293a_e76f),
-                murmur(path.as_bytes(), 0x7e64_6e2c),
-            ));
+            paths.push(key(path));
         }
-        (!paths.is_empty()).then_some(Self(paths))
+        if paths.is_empty() {
+            return None;
+        }
+        // The root `.permissions` says whether symbolic links are projected: a commit that only
+        // changes it can still change the facet of someone who cannot read it.
+        paths.push(key(".permissions"));
+        Some(Self(paths))
     }
 }
 

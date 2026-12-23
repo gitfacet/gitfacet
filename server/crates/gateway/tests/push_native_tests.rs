@@ -4189,3 +4189,144 @@ mod push_maintenance {
         }
     }
 }
+
+/// Commits a symbolic link holding exactly `target`.
+#[cfg(unix)]
+fn commit_symlink(dir: &Path, link: &str, target: &str) -> String {
+    let full = dir.join(link);
+    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+    let _ = std::fs::remove_file(&full);
+    std::os::unix::fs::symlink(target, &full).unwrap();
+    commit_staged(dir, &format!("link {link}"))
+}
+
+/// ADR-029 end to end: refused by default, accepted once the root opts in, never usable to learn
+/// about a hidden path, and masked with its target when the upstream moves.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_symlink_push_follows_the_root_policy_and_masks_hidden_targets() {
+    let root = TempDir::new("symlinks");
+    let (seed, bare, _, _) = seed_fixture_upstream(root.path());
+    let upstream_addr = start_upstream_http(bare.clone()).await;
+    let (gw_addr, _app, _facets) =
+        start_gateway(root.path(), &format!("http://{upstream_addr}")).await;
+    let url = format!("http://alice:pw@{gw_addr}/org/repo.git");
+    let work = root.path().join("work");
+    git(root.path(), &["clone", "-q", &url, work.to_str().unwrap()]);
+    let push = |dir: PathBuf| {
+        tokio::task::spawn_blocking(move || {
+            let out = git_cmd(&dir, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        })
+    };
+    let reset = |dir: &Path| {
+        git(dir, &["fetch", "-q", "origin"]);
+        git(dir, &["reset", "-q", "--hard", "origin/main"]);
+    };
+
+    // Default policy: refused as before the ADR.
+    commit_symlink(&work, "public/link", "readme.txt");
+    let (ok, refusal) = push(work.clone()).await.unwrap();
+    assert!(!ok);
+    assert!(refusal.contains("format"), "{refusal}");
+
+    // The root opts in; the change lands upstream, outside the gateway.
+    commit_files(
+        &seed,
+        &[(
+            ".permissions",
+            Some("version: 2\nsymlinks: intra-facet\ngrants:\n  \"admin\": admin\n"),
+        )],
+        "allow links",
+    );
+    git(&seed, &["push", "-q", bare.to_str().unwrap(), "HEAD:main"]);
+    reset(&work);
+
+    // Out of contract, whatever the pusher's rights.
+    for target in [
+        "/etc/passwd",
+        "../../outside",
+        "../.git/config",
+        ".permissions",
+    ] {
+        commit_symlink(&work, "public/link", target);
+        let (ok, refusal) = push(work.clone()).await.unwrap();
+        assert!(!ok, "{target}");
+        assert!(refusal.contains("format"), "{target}: {refusal}");
+        reset(&work);
+    }
+
+    // A hidden target and a missing one get the same answer.
+    let mut answers = Vec::new();
+    for target in ["../secret/flag.txt", "../secret/none.txt", "../nowhere.txt"] {
+        commit_symlink(&work, "public/link", target);
+        let commit = git(&work, &["rev-parse", "HEAD"]);
+        let (ok, refusal) = push(work.clone()).await.unwrap();
+        assert!(!ok, "{target}");
+        assert!(!refusal.contains("secret"), "{refusal}");
+        // The refusal alone: the push rate of this test may add an unrelated notice.
+        let denied: Vec<String> = refusal
+            .lines()
+            .filter(|line| line.contains("denied: "))
+            .map(|line| {
+                line.replace(&commit, "COMMIT")
+                    .replace(&commit[..12], "COMMIT")
+                    .replace(&commit[..8], "COMMIT")
+                    .replace(&commit[..7], "COMMIT")
+            })
+            .collect();
+        assert_eq!(denied.len(), 1, "{refusal}");
+        answers.push(denied);
+        reset(&work);
+    }
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(answers[0], answers[2]);
+
+    // Accepted: mode and target bytes reach the upstream untouched.
+    commit_symlink(&work, "public/link", "./readme.txt");
+    let (ok, refusal) = push(work.clone()).await.unwrap();
+    assert!(ok, "{refusal}");
+    let entry = git(&bare, &["ls-tree", "main", "public/link"]);
+    assert!(entry.starts_with("120000 blob "), "{entry}");
+    assert_eq!(
+        git(&bare, &["cat-file", "-p", "main:public/link"]),
+        "./readme.txt"
+    );
+    reset(&work);
+    assert_eq!(
+        std::fs::read_link(work.join("public/link")).unwrap(),
+        Path::new("./readme.txt")
+    );
+
+    // The pusher cannot break a link they are shown.
+    commit_files(&work, &[("public/readme.txt", None)], "drop the target");
+    let (ok, refusal) = push(work.clone()).await.unwrap();
+    assert!(!ok);
+    assert!(refusal.contains("public/link"), "{refusal}");
+    reset(&work);
+
+    // The target leaves the caller's facet upstream: the link leaves with it.
+    git(&seed, &["pull", "-q", bare.to_str().unwrap(), "main"]);
+    git(&seed, &["rm", "-q", "public/link"]);
+    commit_symlink(&seed, "public/link", "../secret/flag.txt");
+    git(&seed, &["push", "-q", bare.to_str().unwrap(), "HEAD:main"]);
+    reset(&work);
+    assert!(std::fs::symlink_metadata(work.join("public/link")).is_err());
+
+    // An unrelated push keeps the masked link upstream, and its path cannot be taken over.
+    commit_files(&work, &[("public/other.txt", Some("other\n"))], "unrelated");
+    let (ok, refusal) = push(work.clone()).await.unwrap();
+    assert!(ok, "{refusal}");
+    assert_eq!(
+        git(&bare, &["cat-file", "-p", "main:public/link"]),
+        "../secret/flag.txt"
+    );
+    reset(&work);
+    commit_files(&work, &[("public/link", Some("mine\n"))], "take over");
+    let (ok, refusal) = push(work.clone()).await.unwrap();
+    assert!(!ok);
+    assert!(!refusal.contains("secret"), "{refusal}");
+}

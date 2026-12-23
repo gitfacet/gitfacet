@@ -12,7 +12,8 @@ use serde::{
 use yaml_serde::Value;
 
 use crate::model::{
-    Acl, HistoryOnGrant, IdentityKind, PermFile, PushMode, Role, Scope, UserEntry, ALL_GROUP,
+    Acl, HistoryOnGrant, IdentityKind, PermFile, PushMode, Role, Scope, SymlinkPolicy, UserEntry,
+    ALL_GROUP,
 };
 
 #[derive(Deserialize)]
@@ -27,6 +28,9 @@ struct RawPerm {
     grants: BTreeMap<String, Role>,
     files: Option<BTreeMap<String, RawFileEntry>>,
     secrets: Option<RawSecrets>,
+    /// Only declared so the field is known: its value is checked by `parse_symlinks`.
+    #[allow(dead_code)]
+    symlinks: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -390,6 +394,33 @@ fn scope(
     }
 }
 
+/// `symlinks:` (ADR-029): root `.permissions`, version 2, `forbid` or `intra-facet`. A null or
+/// unknown value is an error, never a silent default.
+pub(crate) fn parse_symlinks(
+    root: bool,
+    version: u64,
+    value: Option<&Value>,
+) -> Result<Option<SymlinkPolicy>, &'static str> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if !root {
+        return Err(SYMLINKS_ROOT_ONLY);
+    }
+    if version != 2 {
+        return Err("symlinks requires version: 2");
+    }
+    match value.as_str() {
+        Some("forbid") => Ok(Some(SymlinkPolicy::Forbid)),
+        Some("intra-facet") => Ok(Some(SymlinkPolicy::IntraFacet)),
+        _ => Err("symlinks must be forbid or intra-facet"),
+    }
+}
+
+/// Refusal of `symlinks:` below the repository root.
+pub(crate) const SYMLINKS_ROOT_ONLY: &str =
+    "symlinks is only allowed in the root .permissions: it applies to the whole repository";
+
 fn parse_secrets(
     path: &str,
     raw: Option<RawSecrets>,
@@ -471,6 +502,16 @@ pub fn parse_permissions(path: &str, text: &str) -> Result<PermFile, AclErrors> 
             );
         }
     }
+    // Read from the raw mapping: serde turns an explicit null into an absent field.
+    let symlinks = parse_symlinks(
+        path == ".permissions",
+        raw.version.into(),
+        value.get("symlinks"),
+    )
+    .unwrap_or_else(|why| {
+        errors.push(format!("{path}: {why}"));
+        None
+    });
     let folder_secrets = parse_secrets(path, raw.secrets, &mut errors);
     if !folder_secrets.is_empty() {
         let dir = permissions_dir(path).unwrap_or("");
@@ -507,6 +548,7 @@ pub fn parse_permissions(path: &str, text: &str) -> Result<PermFile, AclErrors> 
             folder_secrets,
         ),
         files,
+        symlinks,
     })
 }
 
@@ -709,6 +751,35 @@ impl Acl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symlinks_field_is_root_only_and_fail_closed() {
+        let parse = |path: &str, text: &str| parse_permissions(path, text).map(|p| p.symlinks);
+        assert_eq!(parse(".permissions", "version: 2\n"), Ok(None));
+        for (value, policy) in [
+            ("forbid", SymlinkPolicy::Forbid),
+            ("intra-facet", SymlinkPolicy::IntraFacet),
+        ] {
+            let text = format!("version: 2\nsymlinks: {value}\n");
+            assert_eq!(parse(".permissions", &text), Ok(Some(policy)));
+            let nested = parse("dev/.permissions", &text).unwrap_err().0;
+            assert_eq!(nested.len(), 1);
+            assert!(nested[0].starts_with("dev/.permissions: symlinks is only allowed in the root"));
+        }
+        for text in [
+            "version: 2\nsymlinks:\n",
+            "version: 2\nsymlinks: null\n",
+            "version: 2\nsymlinks: Intra-Facet\n",
+            "version: 2\nsymlinks: true\n",
+            "version: 2\nsymlinks: [intra-facet]\n",
+            "version: 1\nsymlinks: intra-facet\n",
+            "version: 2\nsymlinks: forbid\nsymlinks: intra-facet\n",
+            "version: 2\nfiles:\n  a:\n    symlinks: intra-facet\n",
+        ] {
+            assert!(parse(".permissions", text).is_err(), "{text:?}");
+        }
+        assert_eq!(Acl::default().symlink_policy(), SymlinkPolicy::Forbid);
+    }
 
     #[test]
     fn group_version_must_match_push_policy() {

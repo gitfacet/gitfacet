@@ -9,6 +9,7 @@ mod parse;
 mod periods;
 pub mod push_policy;
 mod resolve;
+pub mod symlink;
 pub mod validate;
 pub mod workflow;
 #[cfg(kani)]
@@ -18,7 +19,8 @@ pub use compile::{check as check_filter_path, CompileError, ACL_FILTER, ALL};
 pub use directory::{Claimed, DirectoryError, Person};
 pub use facet_periods::{NativePeriodRule, NativeView};
 pub use model::{
-    Acl, HistoryOnGrant, IdentityKind, PermFile, PushMode, Role, Scope, UserEntry, ALL_GROUP,
+    Acl, HistoryOnGrant, IdentityKind, PermFile, PushMode, Role, Scope, SymlinkPolicy, UserEntry,
+    ALL_GROUP,
 };
 pub use parse::{
     is_directory_path, is_policy_file, is_valid_name, parse_permissions, permissions_dir,

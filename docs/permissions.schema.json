@@ -21,6 +21,14 @@
     "grants": {
       "$ref": "#/$defs/grants"
     },
+    "symlinks": {
+      "enum": [
+        "forbid",
+        "intra-facet"
+      ],
+      "default": "forbid",
+      "description": "Root .permissions only (ADR-029), refused in any folder below. forbid: every symbolic link is refused. intra-facet: relative links whose whole chain stays inside the reader's facet are accepted."
+    },
     "secrets": {
       "type": "object",
       "additionalProperties": false,

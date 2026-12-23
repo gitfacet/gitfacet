@@ -91,7 +91,7 @@ skills/<name>/SKILL.md      A repeatable task
           </dl>
           <p className="gf-note">
             Open the same cloned folder in any of these tools. Create the two skill links locally in each clone and
-            ignore them in Git. GitFacet rejects new symlinks on push. If Windows blocks links, list the skill paths in AGENTS.md.
+            ignore them in Git. GitFacet rejects symlinks on push by default. If Windows blocks links, list the skill paths in AGENTS.md.
           </p>
         </div>
       </section>

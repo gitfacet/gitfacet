@@ -171,9 +171,14 @@ fn collect_files(root: &Path) -> Result<Vec<TreeFile>> {
         };
         let symlink = meta.file_type().is_symlink();
         let submodule = submodules.contains(&rel);
-        let size = if meta.is_file() { meta.len() } else { 0 };
-        let text = if !symlink
-            && !submodule
+        let mut size = if meta.is_file() { meta.len() } else { 0 };
+        let text = if symlink {
+            let target = std::fs::read_link(&full)
+                .with_context(|| format!("cannot read symbolic link {}", full.display()))?
+                .into_os_string();
+            size = target.as_encoded_bytes().len() as u64;
+            target.into_string().ok()
+        } else if !submodule
             && meta.is_file()
             && needs_text(&rel)
             && size <= acl::MAX_RIGHTS_FILE_BYTES
@@ -220,4 +225,38 @@ fn collect_plain(root: &Path, dir: &Path, out: &mut BTreeSet<String>) -> Result<
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn validate_reports_a_non_utf8_symlink_target_as_an_encoding_error() {
+        let root = std::env::temp_dir().join(format!("gfct-link-encoding-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join(".permissions"),
+            "version: 2\nsymlinks: intra-facet\ngrants:\n  alice: admin\n",
+        )
+        .unwrap();
+        let target = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+        std::os::unix::fs::symlink(target, root.join("link")).unwrap();
+
+        let files = collect_files(&root);
+        std::fs::remove_dir_all(&root).unwrap();
+        let files = files.unwrap();
+        let link = files.iter().find(|f| f.path == "link").unwrap();
+        assert!(link.is_symlink);
+        assert_eq!((link.size, link.text.as_deref()), (8, None));
+        let report = acl::validate_tree(&files, &ValidateOptions::default());
+        let why: Vec<&str> = report
+            .issues
+            .iter()
+            .filter(|i| i.path == "link")
+            .map(|i| i.message.as_str())
+            .collect();
+        assert_eq!(why, [acl::symlink::TargetError::Encoding.explanation()]);
+    }
 }
