@@ -72,6 +72,8 @@ A link to a folder is refused: what is behind it would change with each file add
 - A push replays onto the full upstream tree, so masked links stay there untouched.
 - The tree and file read APIs show a link as the file it leads to, resolved inside the caller's
   facet. A link that does not resolve gets the answer of a missing path.
+- Pull request diffs show any change to a link as `Symbolic link change`, like submodules, without its
+  target: a stored diff is served to every reader, also after later rights changes.
 - `gfct validate` applies the same rules to a local folder.
 
 ## Consequences

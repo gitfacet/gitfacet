@@ -139,6 +139,19 @@ impl Work {
                 result.push(json!({"path":path,"diff":"Submodule change"}));
                 continue;
             }
+            // A stored patch is served to every reader, also after later rights changes: the
+            // target may name a file some of them cannot see (ADR-029).
+            if [entry.new_mode, entry.old_mode].contains(&MODE_SYMLINK) {
+                result.push(json!({"path":path,"diff":"Symbolic link change"}));
+                continue;
+            }
+            // A pathspec also matches what is below it. When a file replaces a folder or the
+            // other way round, only this entry has this status.
+            let status = match (entry.old_mode, entry.new_mode) {
+                (0, _) => "--diff-filter=A",
+                (_, 0) => "--diff-filter=D",
+                _ => "--diff-filter=MT",
+            };
             let ids: Vec<_> = [entry.old_oid.as_str(), entry.new_oid.as_str()]
                 .into_iter()
                 .filter(|id| *id != ZERO_ID)
@@ -156,6 +169,7 @@ impl Work {
                             "--no-textconv",
                             "--no-renames",
                             "--no-color",
+                            status,
                             &evidence.base,
                             &evidence.head,
                             "--",
