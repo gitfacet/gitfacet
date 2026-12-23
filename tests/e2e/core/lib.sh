@@ -150,17 +150,30 @@ facet_engine_maintenance() {
 # Gateways (on host): main, 1 MiB file limit (X12), pause relay (X15).
 # ---------------------------------------------------------------------------
 # fsck_store <container> <repository> <log file>: `git fsck` also fails when a maintenance pass
-# deletes packs while it reads them. Only real damage is still there at the next attempts.
+# deletes objects while it reads them. A failure counts as damage only if the store did not change
+# from the start of the attempt to a few seconds after its end. Otherwise it tries again.
 fsck_store() {
-  local attempt rc
-  for attempt in 1 2 3; do
+  local rc before after started="$SECONDS"
+  before="$(store_state "$1" "$2")"
+  while true; do
     rc=0
     docker exec "$1" git --git-dir="$2" fsck --full --no-dangling --no-progress >"$3" 2>&1 || rc=$?
     [ "$rc" -ne 0 ] || return 0
-    echo "fsck attempt $attempt failed for $2: $(head -n 3 "$3")" >&2
-    [ "$attempt" -eq 3 ] || sleep "${FSCK_RETRY_SECS:-5}"
+    sleep "${FSCK_RETRY_SECS:-5}"
+    after="$(store_state "$1" "$2")"
+    [ "$after" != "$before" ] || return "$rc"
+    echo "fsck failed while $2 was changing: $(head -n 3 "$3")" >&2
+    if [ "$((SECONDS - started))" -ge "${FSCK_DEADLINE_SECS:-900}" ]; then
+      echo "the store never stayed unchanged during a fsck attempt" >>"$3"
+      return "$rc"
+    fi
+    before="$after"
   done
-  return "$rc"
+}
+
+# Pack files and common index (a rewritten file has a new inode), and number of loose objects.
+store_state() {
+  docker exec "$1" sh -c 'stat -c "%i %n" "$1"/objects/pack/*; git --git-dir="$1" count-objects' _ "$2" 2>/dev/null || :
 }
 
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }

@@ -196,9 +196,10 @@ Missing maintenance lines are recorded as zero. Store checks record
 pack count, loose object count, byte size, and full fsck status for `main.git` and `facets.git` at
 load completion and after a bounded 180-second settle deadline. The settle result records whether
 both stores reached `below-threshold` or the bounded wait ended with `deadline`. The helper never invokes repack,
-gc, prune, or another mutating Git command. fsck runs up to three times, because it also fails when
-a maintenance pass deletes packs while it reads them. An error that remains, a slotmap/corruption
-log line, or volume use above 12 GiB is a failure reason.
+gc, prune, or another mutating Git command. fsck also fails when a maintenance
+pass deletes objects while it reads them, so an attempt that fails while the store changes is
+repeated, for 15 minutes at most. An error on a store that did not change, a slotmap/corruption log
+line, or volume use above 12 GiB is a failure reason.
 
 The cold report labels three interpretations. `one_facet_wall_seconds` is one facet over the full
 history. `facet_count`, `workers`, `graph_write_seconds`, `policy_history_seconds`,
