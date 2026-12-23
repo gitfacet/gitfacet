@@ -131,7 +131,12 @@ try {
   assert.deepEqual(await listBackups(db, other), []);
   assert.equal(await removeBackup(db, other, managed), false);
   assert.equal(await removeBackup(db, workspaceId, managed), true);
-  assert.equal(await isBackupTarget(db, 900), false);
+  // Stopping, then losing the installation, must not let a sync serve the copy.
+  assert.equal((await db.query("SELECT * FROM github_backups")).rowCount, 0);
+  assert.equal(await isBackupTarget(db, 900), true);
+  await db.query("DELETE FROM github_installations WHERE installation_id = 124");
+  assert.equal(await isBackupTarget(db, 900), true);
+  assert.equal(await isBackupTarget(db, 902), false);
   console.log("OK: opt-in, ownership, leases, revocation and detach preserve the managed repository");
 } finally {
   await db.end();

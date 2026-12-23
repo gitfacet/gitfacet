@@ -53,7 +53,7 @@ export function BackupPanel({ backup, url }: { backup: BackupStatus; url: string
       </div>
       {confirming ? (
         <div className="space-y-3 rounded-lg border p-3">
-          <p>Stop copying to this repository? What GitHub already has stays there. To back up again, you&apos;ll need a new empty repository.</p>
+          <p>Stop copying to this repository? What GitHub already has stays there, and GitFacet never serves that copy. To back up again, you&apos;ll need a new empty repository.</p>
           <div className="flex gap-2">
             <Button variant="destructive" size="sm" disabled={stop.busy} onClick={() => stop.run(() => send(backup.repoId, "DELETE"))}>Stop backup</Button>
             <Button variant="ghost" size="sm" disabled={stop.busy} onClick={() => setConfirming(false)}>Cancel</Button>

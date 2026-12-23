@@ -103,12 +103,13 @@ export async function configureOwnBackup(db: Queryable, input: OwnBackupInput): 
     [input.workspaceId, input.repoId, input.installationId, input.targetId, input.target, input.userId],
   );
   if (!saved.rows.length) return "in_use";
+  await db.query("INSERT INTO github_backup_destinations (github_repo_id) VALUES ($1) ON CONFLICT DO NOTHING", [input.targetId]);
   await db.query("DELETE FROM workspace_repos WHERE github_repo_id = $1 AND workspace_id = $2 AND storage_provider = 'byo_github'",
     [input.targetId, input.workspaceId]);
   return "ok";
 }
 
-/** Stops future copies. What GitHub already received stays there. */
+/** Stops future copies. What GitHub already received stays there, and is still never served. */
 export async function removeBackup(db: Queryable, workspaceId: string, repoId: string): Promise<boolean> {
   const { rows } = await db.query("DELETE FROM github_backups WHERE workspace_id = $1 AND repo_id = $2 RETURNING repo_id", [workspaceId, repoId]);
   return rows.length > 0;
@@ -125,9 +126,14 @@ export async function retryBackup(db: Queryable, workspaceId: string, repoId: st
   );
 }
 
-/** Whether a GitHub repository is a backup destination, which must never be served. */
+/** Whether a GitHub repository is, or was, a backup destination: it must never be served. */
 export async function isBackupTarget(db: Queryable, githubRepoId: number): Promise<boolean> {
-  return (await db.query("SELECT 1 FROM github_backups WHERE target_repo_id = $1", [githubRepoId])).rows.length > 0;
+  const { rows } = await db.query(
+    `SELECT 1 FROM github_backups WHERE target_repo_id = $1
+      UNION ALL SELECT 1 FROM github_backup_destinations WHERE github_repo_id = $1`,
+    [githubRepoId],
+  );
+  return rows.length > 0;
 }
 
 const joins = `FROM github_backups b
