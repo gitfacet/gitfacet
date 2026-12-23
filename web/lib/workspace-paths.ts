@@ -91,6 +91,11 @@ export function managedRepoPath(slug: string, repoSlug: string): string {
   return `${workspacePath(slug)}/${encodeURIComponent(repoSlug)}`;
 }
 
+/** Settings of a managed repository (its GitHub backup), for workspace admins. */
+export function managedRepoSettingsPath(slug: string, repoSlug: string): string {
+  return `${managedRepoPath(slug, repoSlug)}/settings`;
+}
+
 export function managedReaderPath(slug: string, repoSlug: string, path = ""): string {
   const tail = path ? `/${path.split("/").map(encodeURIComponent).join("/")}` : "";
   return `${managedRepoPath(slug, repoSlug)}/read${tail}`;

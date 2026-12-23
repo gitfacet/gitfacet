@@ -4,13 +4,14 @@ import { execFileSync } from "node:child_process";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { backUpMain } from "./github-backup.ts";
+import { backUpMain, inspectDestination } from "./github-backup.ts";
 import { gitMirrorEnv } from "./storage-migration.ts";
 
 const job = {
   id: "repo", lease: "lease",
   source: { fullName: "shard/r-0123456789abcdefghjkmnpqrs", id: 5, installationId: 10 },
   target: { fullName: "team/original", ownerId: 22, id: 6, installationId: 11 },
+  admin: null, first: false,
 };
 
 function setup(overrides: object = {}) {
@@ -113,4 +114,86 @@ test("real Git copies complete main history, including restricted files, and nev
   assert.equal(s.calls.filter((c) => c === "push").length, 1);
   assert.equal(run(dst, "rev-parse", "main"), different);
   assert.equal(run(src, "rev-parse", "main"), head);
+});
+
+const own = { ...job, first: true, admin: { userId: "user_a", orgId: "org_a", workspaceId: "ws" } };
+
+/** GitHub's answers for a repository without commits: 409 on refs, any default branch. */
+function emptyTarget(s: ReturnType<typeof setup>, isEmpty: () => boolean) {
+  const inner = s.deps.fetch;
+  s.deps.fetch = async (url, opts) => {
+    if (!String(url).includes("/repositories/6") || !isEmpty()) return inner(url, opts);
+    if (String(url).endsWith("/git/ref/heads/main")) return Response.json({ message: "Git Repository is empty." }, { status: 409 });
+    return Response.json({ ...(await (await inner(url, opts)).json()), default_branch: "trunk" });
+  };
+}
+
+test("the first copy fills an empty repository, only while its admin may read everything", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "gf-backup-test-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const src = join(dir, "source");
+  const dst = join(dir, "backup.git");
+  const run = (cwd: string, ...args: string[]) => execFileSync("git", args, {
+    cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...gitMirrorEnv("fixture"), GIT_ALLOW_PROTOCOL: "file" },
+  }).trim();
+  run(dir, "init", "-q", "-b", "main", src);
+  run(src, "-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "--allow-empty", "-qm", "root");
+  run(dir, "init", "-q", "--bare", "-b", "main", dst);
+  const head = run(src, "rev-parse", "HEAD");
+  let empty = true;
+  const s = setup();
+  s.heads(head, head);
+  emptyTarget(s, () => empty);
+  s.deps.git = async (args, cwd) => {
+    s.calls.push(args[0]);
+    run(cwd, ...args.map((arg) => arg === `https://example.test/${job.source.fullName}.git` ? src : arg === `https://example.test/${job.target.fullName}.git` ? dst : arg));
+    if (args[0] === "push") empty = false;
+  };
+
+  s.deps.mayExport = async () => false;
+  assert.deepEqual(await backUpMain(own, s.deps), { error: "access" });
+  delete s.deps.mayExport;
+  assert.deepEqual(await backUpMain(own, s.deps), { error: "access" });
+  assert.deepEqual(s.calls, []);
+
+  s.deps.mayExport = async (sha) => sha === head;
+  // Once a copy exists, or for an operator's binding, an empty destination is a failure.
+  assert.deepEqual(await backUpMain({ ...own, first: false }, s.deps), { error: "identity" });
+  assert.deepEqual(s.calls, []);
+  assert.deepEqual(await backUpMain(own, s.deps), { sha: head });
+  assert.equal(run(dst, "rev-parse", "main"), head);
+  assert.deepEqual(s.calls, ["init", "fetch", "push"]);
+});
+
+test("a destination that got a commit since it was chosen is never overwritten", async () => {
+  const s = setup();
+  s.deps.mayExport = async () => true;
+  s.deps.git = async (args) => { s.calls.push(args[0]); if (args[0] === "merge-base") throw new Error("not an ancestor"); };
+  assert.deepEqual(await backUpMain(own, s.deps), { error: "diverged" });
+  // A commit that lands during the fetch.
+  let empty = true;
+  const race = setup();
+  emptyTarget(race, () => empty);
+  race.deps.mayExport = async () => true;
+  race.deps.git = async (args) => { race.calls.push(args[0]); if (args[0] === "fetch") empty = false; };
+  assert.deepEqual(await backUpMain(own, race.deps), { error: "diverged" });
+  assert.ok(!s.calls.includes("push") && !race.calls.includes("push"));
+});
+
+test("a destination must be private, empty and owned by the connected account", async () => {
+  const inspect = (change: object, ref = 409, status = 200) => inspectDestination(6, 22, "t", {
+    apiUrl: "https://api.example.test",
+    fetch: async (url) => String(url).endsWith("/git/ref/heads/main") ? Response.json({}, { status: ref })
+      : Response.json({ id: 6, full_name: "Team/New", private: true, visibility: "private", owner: { id: 22 }, ...change }, { status }),
+  });
+  assert.deepEqual(await inspect({}), { name: "team/new" });
+  assert.deepEqual(await inspect({ visibility: "internal" }), { error: "not_private" });
+  assert.deepEqual(await inspect({ private: false }), { error: "not_private" });
+  assert.deepEqual(await inspect({ owner: { id: 1 } }), { error: "not_found" });
+  assert.deepEqual(await inspect({ archived: true }), { error: "not_found" });
+  assert.deepEqual(await inspect({}, 409, 404), { error: "not_found" });
+  // With main, or with commits on another branch only.
+  assert.deepEqual(await inspect({}, 200), { error: "not_empty" });
+  assert.deepEqual(await inspect({}, 404), { error: "not_empty" });
+  await assert.rejects(inspect({}, 500));
 });

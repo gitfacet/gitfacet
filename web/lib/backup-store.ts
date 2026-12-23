@@ -1,5 +1,6 @@
-// The operator binds one migrated repository to its own private original.
-// The public API can request a retry, but cannot select or change a destination.
+// Outbound copies of a managed repository's main. Two ways to bind a destination:
+// an operator binds a migrated repository to its own private original (configureBackup), and a
+// workspace admin binds any managed repository to a new, empty one (configureOwnBackup).
 import type { Queryable } from "./server/db.ts";
 import { isValidRepo } from "./repo-token.ts";
 
@@ -57,25 +58,134 @@ export async function configureBackup(db: Queryable, input: BackupBinding) {
   await db.query("UPDATE github_installations SET backup_only = true, updated_at = now() WHERE installation_id = $1", [input.installationId]);
 }
 
-const eligible = `FROM github_backups b
+export type OwnBackupInput = {
+  workspaceId: string;
+  repoId: string;
+  installationId: number;
+  target: string;
+  targetId: number;
+  userId: string;
+};
+export type OwnBackupResult = "ok" | "not_ready" | "already_configured" | "in_use";
+
+/**
+ * Run inside a transaction, once the destination was verified on GitHub (empty, private, in this
+ * installation) and the admin's rights were checked. The destination stops being served.
+ */
+export async function configureOwnBackup(db: Queryable, input: OwnBackupInput): Promise<OwnBackupResult> {
+  if (!isValidRepo(input.target) || ![input.targetId, input.installationId].every((id) => Number.isSafeInteger(id) && id > 0))
+    throw new BackupConfigurationError("Invalid backup destination");
+  // The installation lock keeps a concurrent sync from adding the destination back (upsertRepo).
+  const { rows } = await db.query(
+    `SELECT 1 FROM workspace_repos r JOIN github_installations i ON i.workspace_id = r.workspace_id
+      WHERE r.id = $1 AND r.workspace_id = $2 AND i.installation_id = $3 AND i.account_login = $4
+        AND i.status = 'active' AND r.storage_provider = 'managed_github' AND r.provisioning_state = 'ready'
+        AND r.enabled AND r.private AND r.default_branch = 'main'
+        AND r.storage_repo_id <> $5 AND r.storage_installation_id <> $3
+      FOR UPDATE OF i, r`,
+    [input.repoId, input.workspaceId, input.installationId, input.target.split("/")[0], input.targetId],
+  );
+  if (rows.length !== 1) return "not_ready";
+  if ((await db.query("SELECT 1 FROM github_backups WHERE repo_id = $1", [input.repoId])).rows.length) return "already_configured";
+  // Never the original of another repository, nor one that service accounts already use.
+  const used = await db.query(
+    `SELECT 1 FROM workspace_repos r
+      WHERE (r.migrated_from_github_repo_id = $1 AND r.id <> $2)
+         OR (r.github_repo_id = $1 AND (r.workspace_id <> $3 OR r.storage_provider <> 'byo_github'
+             OR EXISTS (SELECT 1 FROM workspace_service_accounts s WHERE s.repo_id = r.id)))
+      LIMIT 1`,
+    [input.targetId, input.repoId, input.workspaceId],
+  );
+  if (used.rows.length) return "in_use";
+  const saved = await db.query(
+    `INSERT INTO github_backups (workspace_id, repo_id, installation_id, target_repo_id, target_repo, configured_by)
+     VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING RETURNING repo_id`,
+    [input.workspaceId, input.repoId, input.installationId, input.targetId, input.target, input.userId],
+  );
+  if (!saved.rows.length) return "in_use";
+  await db.query("INSERT INTO github_backup_destinations (github_repo_id) VALUES ($1) ON CONFLICT DO NOTHING", [input.targetId]);
+  await db.query("DELETE FROM workspace_repos WHERE github_repo_id = $1 AND workspace_id = $2 AND storage_provider = 'byo_github'",
+    [input.targetId, input.workspaceId]);
+  return "ok";
+}
+
+/** Stops future copies. What GitHub already received stays there, and is still never served. */
+export async function removeBackup(db: Queryable, workspaceId: string, repoId: string): Promise<boolean> {
+  const { rows } = await db.query("DELETE FROM github_backups WHERE workspace_id = $1 AND repo_id = $2 RETURNING repo_id", [workspaceId, repoId]);
+  return rows.length > 0;
+}
+
+/** Queues another check, at most once per 30 seconds. */
+export async function retryBackup(db: Queryable, workspaceId: string, repoId: string): Promise<void> {
+  await db.query(
+    `UPDATE github_backups
+        SET next_run_at = LEAST(next_run_at, GREATEST(now(), last_checked_at + interval '30 seconds'))
+      WHERE workspace_id = $1 AND repo_id::text = $2 AND (lease_until IS NULL OR lease_until <= now())
+        AND next_run_at > now()`,
+    [workspaceId, repoId],
+  );
+}
+
+/** Whether a GitHub repository is, or was, a backup destination: it must never be served. */
+export async function isBackupTarget(db: Queryable, githubRepoId: number): Promise<boolean> {
+  const { rows } = await db.query(
+    `SELECT 1 FROM github_backups WHERE target_repo_id = $1
+      UNION ALL SELECT 1 FROM github_backup_destinations WHERE github_repo_id = $1`,
+    [githubRepoId],
+  );
+  return rows.length > 0;
+}
+
+const joins = `FROM github_backups b
   JOIN workspace_repos r ON r.id = b.repo_id AND r.workspace_id = b.workspace_id
-  JOIN github_installations i ON i.installation_id = b.installation_id AND i.workspace_id = b.workspace_id
-  WHERE i.backup_only AND i.status = 'active' AND r.enabled AND r.private
+  JOIN github_installations i ON i.installation_id = b.installation_id AND i.workspace_id = b.workspace_id`;
+const active = `(i.status = 'active' AND r.enabled AND r.private
     AND r.storage_provider = 'managed_github' AND r.provisioning_state = 'ready' AND r.default_branch = 'main'
-    AND r.migrated_from_github_repo_id = b.target_repo_id AND r.storage_repo_id <> b.target_repo_id
-    AND r.storage_installation_id <> b.installation_id AND i.account_login = split_part(b.target_repo, '/', 1)`;
+    AND (b.configured_by IS NOT NULL OR (i.backup_only AND r.migrated_from_github_repo_id = b.target_repo_id))
+    AND r.storage_repo_id <> b.target_repo_id
+    AND r.storage_installation_id <> b.installation_id AND i.account_login = split_part(b.target_repo, '/', 1))`;
+const eligible = `${joins} WHERE ${active}`;
+
+export type BackupStatus = {
+  repoId: string;
+  repoSlug: string;
+  target: string;
+  /** `active` is false when the repository or the GitHub installation can't be used right now. */
+  active: boolean;
+  running: boolean;
+  queued: boolean;
+  lastError: BackupFailure | null;
+  lastSuccessAt: string | null;
+};
+
+export async function listBackups(db: Queryable, workspaceId: string): Promise<BackupStatus[]> {
+  const { rows } = await db.query(
+    `SELECT b.repo_id, r.repo_slug, b.target_repo, b.last_error, b.last_success_at,
+            coalesce(b.lease_until > now(), false) AS running,
+            coalesce(b.next_run_at <= now() OR b.next_run_at <= b.last_checked_at + interval '30 seconds', false) AS queued,
+            coalesce(${active}, false) AS active
+       ${joins} WHERE b.workspace_id = $1 ORDER BY r.repo_slug`,
+    [workspaceId],
+  );
+  return rows.map((row) => ({
+    repoId: String(row.repo_id), repoSlug: String(row.repo_slug), target: String(row.target_repo),
+    active: Boolean(row.active), running: Boolean(row.running), queued: Boolean(row.queued),
+    lastError: (row.last_error as BackupFailure | null) ?? null,
+    lastSuccessAt: row.last_success_at ? new Date(row.last_success_at as string).toISOString() : null,
+  }));
+}
 
 /** One short statement, no connection or transaction held across GitHub calls. */
 export async function claimBackup(db: Queryable) {
   const { rows } = await db.query(
     `WITH job AS (
-       SELECT b.repo_id, r.github_repo, r.storage_installation_id, r.storage_repo_id, i.account_id
+       SELECT b.repo_id, r.github_repo, r.storage_installation_id, r.storage_repo_id, i.account_id, i.org_id
        ${eligible} AND b.next_run_at <= now() AND (b.lease_until IS NULL OR b.lease_until <= now())
        ORDER BY b.next_run_at LIMIT 1 FOR UPDATE OF b SKIP LOCKED
      )
      UPDATE github_backups b SET lease_id = gen_random_uuid(), lease_until = now() + interval '5 minutes'
      FROM job WHERE job.repo_id = b.repo_id
-     RETURNING b.*, job.github_repo, job.storage_installation_id, job.storage_repo_id, job.account_id`,
+     RETURNING b.*, job.github_repo, job.storage_installation_id, job.storage_repo_id, job.account_id, job.org_id`,
   );
   const row = rows[0];
   if (!row) return null;
@@ -83,11 +193,15 @@ export async function claimBackup(db: Queryable) {
     id: String(row.repo_id), lease: String(row.lease_id),
     source: { fullName: String(row.github_repo), id: Number(row.storage_repo_id), installationId: Number(row.storage_installation_id) },
     target: { fullName: String(row.target_repo), id: Number(row.target_repo_id), installationId: Number(row.installation_id), ownerId: Number(row.account_id) },
+    // Set for a destination chosen by an admin: their rights bound every copy, and the first one
+    // goes to an empty repository.
+    admin: row.configured_by == null ? null : { userId: String(row.configured_by), orgId: String(row.org_id), workspaceId: String(row.workspace_id) },
+    first: row.configured_by != null && row.last_sha == null,
   };
 }
 
 export type BackupJob = NonNullable<Awaited<ReturnType<typeof claimBackup>>>;
-export type BackupFailure = "identity" | "diverged" | "unavailable";
+export type BackupFailure = "identity" | "diverged" | "unavailable" | "access";
 
 export async function stillAuthorized(db: Queryable, job: BackupJob) {
   const { rows } = await db.query(

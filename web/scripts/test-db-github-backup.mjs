@@ -1,7 +1,7 @@
 // Runs in the disposable database created by test-migrations.sh.
 import assert from "node:assert/strict";
 import pg from "pg";
-import { lockServingInstallation, configureBackup, claimBackup, finishBackup, stillAuthorized } from "../lib/backup-store.ts";
+import { lockServingInstallation, configureBackup, configureOwnBackup, claimBackup, finishBackup, isBackupTarget, listBackups, removeBackup, stillAuthorized } from "../lib/backup-store.ts";
 
 const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 if (new URL(process.env.DATABASE_URL).hostname !== "127.0.0.1") throw new Error("Local test database required");
@@ -79,6 +79,64 @@ try {
   await db.query("DELETE FROM github_installations WHERE installation_id = 123");
   assert.equal((await db.query("SELECT * FROM github_backups")).rowCount, 0);
   assert.equal((await db.query("SELECT * FROM workspace_repos WHERE storage_repo_id = 556 AND enabled")).rowCount, 1);
+
+  // A destination an admin chose: a serving installation, no provenance, a new empty repository.
+  await db.query(`INSERT INTO github_installations
+    (installation_id, workspace_id, org_id, account_id, account_login, account_type, repository_selection,
+     html_url, installed_by_user_id, installed_by_github_id, installed_by_github_login)
+    SELECT 124, id, org_id, 322, 'acme', 'Organization', 'all', 'test', 'user_a', 1, 'a'
+    FROM workspaces WHERE slug = 'acme'`);
+  const managed = (await db.query("SELECT id FROM workspace_repos WHERE repo_slug = 'workspace' AND workspace_id = $1", [workspaceId])).rows[0].id;
+  await db.query("UPDATE workspace_repos SET default_branch = 'main' WHERE id = $1", [managed]);
+  for (const [id, name] of [[900, "acme/new-backup"], [901, "acme/served"]])
+    await db.query(`INSERT INTO workspace_repos (workspace_id, github_repo, github_app_installation_id, github_repo_id, default_branch, private, enabled, storage_provider, provisioning_state)
+      VALUES ($1, $2, 124, $3, 'main', true, true, 'byo_github', 'ready')`, [workspaceId, name, id]);
+  await db.query(`INSERT INTO workspace_service_accounts (machine_id, workspace_id, repo_id)
+    SELECT 'mch_backup901', workspace_id, id FROM workspace_repos WHERE github_repo_id = 901`);
+  const mine = { workspaceId, repoId: managed, installationId: 124, target: "acme/new-backup", targetId: 900, userId: "user_a" };
+  const own = async (change = {}) => {
+    const tx = await db.connect();
+    try {
+      await tx.query("BEGIN");
+      const result = await configureOwnBackup(tx, { ...mine, ...change });
+      await tx.query("COMMIT");
+      return result;
+    } finally {
+      tx.release();
+    }
+  };
+  const other = (await db.query("SELECT id FROM workspaces WHERE slug = 'other'")).rows[0].id;
+  assert.equal(await own({ workspaceId: other }), "not_ready");
+  assert.equal(await own({ target: "elsewhere/new-backup" }), "not_ready");
+  assert.equal(await own({ targetId: 555, target: "acme/byo-promote" }), "in_use");
+  assert.equal(await own({ targetId: 901, target: "acme/served" }), "in_use");
+  assert.equal((await db.query("SELECT * FROM github_backups")).rowCount, 0);
+  assert.equal(await own(), "ok");
+  assert.equal(await own({ targetId: 902, target: "acme/second" }), "already_configured");
+  assert.equal(await isBackupTarget(db, 900), true);
+  assert.equal((await db.query("SELECT * FROM workspace_repos WHERE github_repo_id = 900")).rowCount, 0);
+  assert.equal((await db.query("SELECT backup_only FROM github_installations WHERE installation_id = 124")).rows[0].backup_only, false);
+  const [listed] = await listBackups(db, workspaceId);
+  assert.deepEqual([listed.repoId, listed.target, listed.active, listed.queued], [managed, "acme/new-backup", true, true]);
+  const firstCopy = await claimBackup(db);
+  assert.equal(firstCopy.first, true);
+  assert.deepEqual(firstCopy.admin, { userId: "user_a", orgId: "org_ok", workspaceId });
+  assert.equal(await stillAuthorized(db, firstCopy), true);
+  await finishBackup(db, firstCopy, { sha: "d".repeat(40) });
+  await db.query("UPDATE github_backups SET next_run_at = now()");
+  const secondCopy = await claimBackup(db);
+  assert.equal(secondCopy.first, false);
+  await finishBackup(db, secondCopy, { error: "access" });
+  assert.equal((await listBackups(db, workspaceId))[0].lastError, "access");
+  assert.deepEqual(await listBackups(db, other), []);
+  assert.equal(await removeBackup(db, other, managed), false);
+  assert.equal(await removeBackup(db, workspaceId, managed), true);
+  // Stopping, then losing the installation, must not let a sync serve the copy.
+  assert.equal((await db.query("SELECT * FROM github_backups")).rowCount, 0);
+  assert.equal(await isBackupTarget(db, 900), true);
+  await db.query("DELETE FROM github_installations WHERE installation_id = 124");
+  assert.equal(await isBackupTarget(db, 900), true);
+  assert.equal(await isBackupTarget(db, 902), false);
   console.log("OK: opt-in, ownership, leases, revocation and detach preserve the managed repository");
 } finally {
   await db.end();

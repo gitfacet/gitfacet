@@ -60,6 +60,9 @@ export type GhRepo = {
   name: string;
   private: boolean;
   default_branch: string;
+  archived?: boolean;
+  /** In kilobytes: 0 for an empty repository, and for some very small ones. */
+  size?: number;
 };
 
 /** What a person, not the App, may do on a repository. */

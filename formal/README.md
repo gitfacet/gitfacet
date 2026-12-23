@@ -127,9 +127,10 @@ projection. `ci_policy.json` and `merge_protection.json` (both schema v1) feed b
 
 No vector is pinned to a divergent production result. Agreement still covers only the listed cases.
 
-**Model only.** Production enforces four merge protection fields over the net diff. The model adds
-`requiredApprovals`, `requireResolvedThreads` and the paths touched by each commit of the range;
-`expected_v1` holds the production answer, and `generalized_protection_refines_v1` proves that
+**Model only.** The vectors replay the four v1 merge protection fields over the net diff. The model adds
+`requiredApprovals`, `requireResolvedThreads` and the paths touched by each commit of the range.
+Production has fields with the first two names, but applies them to every merge: they are not compared.
+`expected_v1` holds the production answer for a v1 policy, and `generalized_protection_refines_v1` proves that
 the general policy never allows a merge that v1 refuses. Until the history is examined in
 production, a protected file changed and then reverted inside a pull request does not trigger
 protection. Every gate, including approvals and threads, applies only to merges that touch a

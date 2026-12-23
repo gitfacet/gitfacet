@@ -1,5 +1,6 @@
-// Lean merge protection cases, replayed on the production merge service. Production enforces the
-// v1 policy, so `expected_v1` is compared. The two generalized fields exist in the model only.
+// Lean merge protection cases, replayed on the production merge service. The replayed
+// policies hold the v1 fields only, so `expected_v1` is compared. Production's own rules for required
+// approvals and resolved threads are tested in pull-collaboration.test.ts, not against the model.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -105,12 +106,11 @@ for (const c of vectors.merges) {
   });
 }
 
-test("the generalized fields are not accepted by production yet", () => {
+test("a v1 policy leaves the generalized fields off", () => {
   const v1 = { enabled: true, protectedPaths: ["**"], requireThirdPartyApproval: true, requireGreenCi: true };
-  assert.ok(mergeProtectionPolicySchema.safeParse(v1).success);
-  for (const field of [{ requiredApprovals: 2 }, { requireResolvedThreads: true }]) {
-    assert.ok(!mergeProtectionPolicySchema.safeParse({ ...v1, ...field }).success);
-  }
+  const parsed = mergeProtectionPolicySchema.parse(v1);
+  assert.equal(parsed.requiredApprovals, 0);
+  assert.equal(parsed.requireResolvedThreads, false);
 });
 
 test("Lean merge protection parity: protected path patterns", () => {
