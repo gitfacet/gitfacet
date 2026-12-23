@@ -54,7 +54,7 @@ Everything in [`docs/archive/`](archive/README.md) is historical (kept verbatim 
 | `gfct` CLI | Sign-in, credential helper, clone, sync, pull requests, validation ([manual](../cli/README.md)) |
 | MCP connector | One endpoint per workspace, with the signed-in person's own rights ([details](../web/README.md)) |
 | Webhooks and audit log | Signed webhooks limited to what a service account can read, append-only security log ([ADR-032](adr/ADR-032-scoped-webhooks-and-audit-log.md)) |
-| Formal verification | 62 Lean theorems, Stateright models M1–M6, 17 Kani harnesses, conformance and Proptest comparisons. The whole product is not proven ([scope](../formal/README.md)) |
+| Formal verification | 62 Lean theorems, Stateright models M1–M6, 22 Kani harnesses, conformance and Proptest comparisons. The whole product is not proven ([scope](../formal/README.md)) |
 
 ### Out of scope today
 
