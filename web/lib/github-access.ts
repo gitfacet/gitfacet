@@ -31,7 +31,7 @@ export type AccessDeps = {
 };
 
 /** Pages that offer "Add yourself": the Members page, a repository and its reader. */
-const RETURN_PATH = /^\/[a-z0-9-]+\/(?:settings\/team\?tab=(?:services|identities)|gh\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+(?:\/read)?)$/;
+const RETURN_PATH = /^\/[a-z0-9-]+\/(?:settings\/team|gh\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+(?:\/read)?)$/;
 
 /** `from` when it is one of those pages, else `null`: never a path the caller made up. */
 export const returnPath = (from: string | null | undefined): string | null => (from && RETURN_PATH.test(from) ? from : null);

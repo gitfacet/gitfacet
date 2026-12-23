@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { RequestCookies } from "next/dist/server/web/spec-extension/cookies.js";
 import { buildModel } from "./model.ts";
 import { resolve } from "./acl.ts";
 import { canReadFile, findNode, pageNode, visibleTree } from "./reader.ts";
@@ -122,8 +123,10 @@ test("another branch follows the default branch's rules", async () => {
 });
 
 test("the cookie round-trips and clears", () => {
-  const value = /^gitfacet_view_as=([^;]*);/.exec(viewAsCookie("repo-1", "alice"))![1];
-  assert.equal(viewAsChoice(decodeURIComponent(value), "repo-1"), "alice");
+  // Read the way the server does: `cookies()` percent-decodes values.
+  const sent = viewAsCookie("repo-1", "alice").split(";")[0];
+  const read = new RequestCookies(new Headers({ cookie: sent })).get(VIEW_AS_COOKIE)?.value;
+  assert.equal(viewAsChoice(read, "repo-1"), "alice");
   assert.equal(viewAsChoice(undefined, "repo-1"), null);
   assert.match(viewAsCookie("repo-1", null), new RegExp(`^${VIEW_AS_COOKIE}=;.*Max-Age=0$`));
 });
