@@ -2,9 +2,10 @@
 //!
 //! The author and committer of a pushed commit are rewritten with the authenticated identity
 //! (`push/author.rs`). This event is the second, independent record of who wrote: it also covers
-//! refused writes, deletions and commits that were already upstream. It is the single exception to the pseudonymised standard
-//! output (`log_id`): it names the person and the repository on purpose. It never holds an e-mail
-//! field, a branch name, a path, a commit message or file content (`docs/observability.md`).
+//! refused writes, deletions, tags and commits that were already upstream. It is the single
+//! exception to the pseudonymised standard output (`log_id`): it names the person and the
+//! repository on purpose. It never holds an e-mail field, a branch or tag name, a path, a message
+//! or file content (`docs/observability.md`).
 //!
 //! The gateway only emits the event. Retention and immutability belong to the operator's log sink.
 
@@ -12,6 +13,7 @@ use acl::push_policy::Code;
 use gitacl_core::{AuthenticatedIdentity, TenantContext};
 
 pub(crate) struct Write<'a> {
+    /// `push` for a branch, `tag_push` for a tag, `merge` for a pull request.
     pub(crate) operation: &'static str,
     /// `accepted`, `refused` or `unknown` for a push; `merged`, `refused` or `pending` for a merge.
     pub(crate) result: &'static str,
@@ -19,7 +21,7 @@ pub(crate) struct Write<'a> {
     pub(crate) identity: &'a AuthenticatedIdentity,
     /// Name in the directory, the one the permissions were checked for. `None`: not listed.
     pub(crate) person: Option<&'a str>,
-    /// `None`: refused before the ref command was read.
+    /// `None`: a tag, or refused before the ref command was read.
     pub(crate) default_branch: Option<bool>,
     pub(crate) head_before: Option<&'a str>,
     /// Set only when the write is confirmed upstream.

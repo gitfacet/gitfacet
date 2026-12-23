@@ -4854,6 +4854,66 @@ mod recorded_identity {
         }
     }
 
+    #[tokio::test]
+    async fn tag_pushes_have_their_own_operation_and_never_give_the_tag_name() {
+        const ZERO: &str = "0000000000000000000000000000000000000000";
+        let root = TempDir::new("audit-tag");
+        let (bare, work, address) = bob(&root, "pw").await;
+        write_flag(&work, "tagged\n");
+        commit(&work, "tagged");
+        accepted(&work, "HEAD:main", None).await;
+        let main = git(&bare, &["rev-parse", "main"]);
+        let created = accepted(&work, "HEAD:refs/tags/canary-tag", None).await;
+
+        let logs = CaptureGuard::start();
+        let refused = |out: std::process::Output| {
+            assert!(!out.status.success(), "{out:?}");
+            logs.take()
+        };
+        let moved = refused(run_git(&work, &["push", "origin", ":refs/tags/canary-tag"]).await);
+        // Refused from the ref commands alone, before the push is processed.
+        let two = [
+            "push",
+            "origin",
+            "HEAD:refs/tags/canary-a",
+            "HEAD:refs/tags/canary-b",
+        ];
+        let several = refused(run_git(&work, &two).await);
+        let url = format!("http://admin:pw@{address}/org/repo.git");
+        let out = run_git(&work, &["push", &url, ":refs/tags/canary-tag"]).await;
+        assert!(out.status.success(), "{out:?}");
+        let deleted = logs.take();
+        assert!(git(&bare, &["tag"]).is_empty());
+
+        for (log, expected) in [
+            (
+                created,
+                format!(
+                    r#"result="accepted" person="bob" subject="bob" tenant="default" repo="org/repo" head_before="{ZERO}" head_after="{main}""#
+                ),
+            ),
+            (
+                moved,
+                r#"result="refused" person="bob" subject="bob" tenant="default" repo="org/repo" refusal_codes="unauthorized""#.into(),
+            ),
+            (
+                several,
+                r#"result="refused" person="bob" subject="bob" tenant="default" repo="org/repo" refusal_codes="branch""#.into(),
+            ),
+            (
+                deleted,
+                format!(
+                    r#"result="accepted" person="admin" subject="admin" tenant="default" repo="org/repo" head_before="{main}" head_after="{ZERO}""#
+                ),
+            ),
+        ] {
+            let event = audit_event(&log);
+            let expected = format!(r#"operation="tag_push" {expected}"#);
+            assert!(event.contains(&expected), "{expected} missing from {event}");
+            assert!(!event.contains("canary"), "{event}");
+        }
+    }
+
     /// Merges `topic`, whose only commit reached the upstream with another author, as `admin`.
     /// Returns the merged commit's author and committer with their dates, and the source's date.
     async fn merge(strategy: &str) -> (String, String) {

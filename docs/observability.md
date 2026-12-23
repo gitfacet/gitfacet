@@ -337,7 +337,7 @@ exported signals.
 | `proxy.rs` and `push.rs` | raw commit/tree SHAs, branch tips and paths are omitted |
 | `proxy.rs`, upstream rejection lines | only fixed error kinds and HTTP status codes are logged |
 | `push.rs`, upstream write, token eviction and validation failures | only fixed `error_kind`, `tenant`, refusal codes and booleans are logged |
-| `audit.rs`, target `gitfacet::audit` | the [audit event](#audit-event): person, subject, repository and upstream heads in clear; no e-mail field, path, branch name or commit message |
+| `audit.rs`, target `gitfacet::audit` | the [audit event](#audit-event): person, subject, repository and upstream heads in clear; no e-mail field, path, branch name, tag name or message |
 | `core/src/acl_store.rs` | tenant, file counts, limits and fixed alert messages remain; commit/tree details and parse errors are omitted |
 | `modules/identity-oidc/src/lib.rs` | startup warns with `error_kind = "oidc_issuer_unreachable"`; token verification logs keyed `user_id` and `sub_id` without raw names, subjects or e-mail domains |
 | `modules/tenant-saas/src/lib.rs` | control-plane retries/errors and upstream token eviction log fixed `error_kind` / `tenant` without repository paths or HTTP transport details |
@@ -347,21 +347,21 @@ exported signals.
 The gateway rewrites the `author` and `committer` of pushed commits with the authenticated identity
 ([how](../openspec/specs/controle-push/spec.md)). It also records who wrote in one line per write, with
 the tracing target `gitfacet::audit` and the fixed message `repository write`. That second record covers
-what the commits cannot show: refused pushes, branch deletions, and who fast-forwarded a branch to
-commits that were already upstream. It is separate from the workspace audit log
+what the commits cannot show: refused pushes, branch deletions, every tag creation, move and deletion,
+and who fast-forwarded a branch to commits that were already upstream. It is separate from the workspace audit log
 ([ADR-032](adr/ADR-032-scoped-webhooks-and-audit-log.md)), which lists actions taken in the web app.
 The pseudonyms of the other lines cannot be resolved after a restart, which is why this event names the
 person.
 
 | Field | Content |
 |---|---|
-| `operation` | `push`, or `merge` for a pull request merge |
-| `result` | `accepted`, `refused` or `unknown` for a push; `merged`, `refused` or `pending` for a merge |
+| `operation` | `push` for a branch, `tag_push` for a tag, `merge` for a pull request merge |
+| `result` | `accepted`, `refused` or `unknown` for a branch or tag push; `merged`, `refused` or `pending` for a merge |
 | `person` | the person's name in the repository directory (`.org/`), absent when the directory does not know them |
 | `subject` | the stable subject given by the identity provider. Some OIDC issuers put an e-mail address there; Clerk and Google do not |
 | `tenant`, `repo` | the tenant id, and the upstream repository as `owner/name` |
-| `default_branch` | whether the target is the default branch; absent when the push is refused before its target is read |
-| `head_before`, `head_after` | upstream commits, when known (all zeros when a branch is created or deleted). `head_after` is present only for a confirmed write |
+| `default_branch` | whether the target is the default branch; absent for a tag, and when the push is refused before its target is read |
+| `head_before`, `head_after` | upstream commits, when known (all zeros when a branch or tag is created or deleted). For an annotated tag, the id of the upstream tag object. `head_after` is present only for a confirmed write |
 | `refusal_codes` | codes only, for example `unauthorized` |
 
 `unknown` and `pending` mean that the upstream did not confirm the write: it may or may not have landed.

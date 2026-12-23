@@ -372,9 +372,9 @@ where
             Ok(w) => w,
             Err(r) => return r,
         };
-        let audit_refused = |code: Code, default_branch: Option<bool>| {
+        let audit_refused = |code: Code, (operation, default_branch)| {
             audit::Write {
-                operation: "push",
+                operation,
                 result: "refused",
                 tenant: &s.tenant,
                 identity,
@@ -408,7 +408,7 @@ where
             limit.min(NO_WRITE_BODY_CAP)
         };
         let refuse_no_write = |branch_ref: &str| {
-            audit_refused(Code::Unauthorized, None);
+            audit_refused(Code::Unauthorized, ("push", None));
             text(
                 StatusCode::FORBIDDEN,
                 &Refusal::new(branch_ref, Code::Unauthorized).line(),
@@ -514,7 +514,10 @@ where
         let command = request.commands[0].clone();
         let is_default = command.name == branch_ref;
         let refuse = |refusal: Refusal| {
-            audit_refused(refusal.code, Some(is_default));
+            audit_refused(
+                refusal.code,
+                audited(&command.name, s.tenant.default_branch()),
+            );
             outcome.respond(&[refusal])
         };
         if request.push_options
@@ -627,15 +630,14 @@ where
             Ok(Verdict::Http(_)) | Err(_) => None,
         };
         if let Some((result, head_after, refusals)) = verdict {
+            let (operation, default_branch) = audited(&command.name, s.tenant.default_branch());
             audit::Write {
-                operation: "push",
+                operation,
                 result,
                 tenant: &s.tenant,
                 identity,
                 person: seen.person.get().map(String::as_str),
-                default_branch: Some(
-                    command_branch(&command.name) == Some(s.tenant.default_branch()),
-                ),
+                default_branch,
                 head_before: seen.head.get().map(String::as_str),
                 head_after,
                 refusals,
@@ -2552,12 +2554,21 @@ fn validate_linear_chain(
     expected_parent == new_tip
 }
 
-/// What [`App::run_push`] knew when it gave its verdict, for the audit event.
+/// Audit operation of a ref command, and whether it targets the default branch (`None`: a tag).
+fn audited(ref_name: &str, default_branch: &str) -> (&'static str, Option<bool>) {
+    if ref_name.starts_with("refs/tags/") {
+        return ("tag_push", None);
+    }
+    let is_default = command_branch(ref_name) == Some(default_branch);
+    ("push", Some(is_default))
+}
+
+/// What a push knew when it gave its verdict, for the audit event.
 #[derive(Default)]
 struct Seen {
     /// Directory name used for the permission checks.
     person: OnceLock<String>,
-    /// Upstream tip of the pushed branch before the push (zero id for a creation).
+    /// Upstream value of the pushed branch or tag before the push (zero id for a creation).
     head: OnceLock<String>,
 }
 
