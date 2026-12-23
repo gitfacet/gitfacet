@@ -1,10 +1,12 @@
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
-import { BookOpen, ChevronRight, Lock } from "lucide-react";
+import { BookOpen, ChevronRight, Lock, Pencil } from "lucide-react";
+import { FileEditor } from "@/components/reader/file-editor";
 import { Markdown } from "@/components/reader/markdown";
 import { PermissionsMenu } from "@/components/reader/permissions-menu";
 import { ViewAsRole } from "@/components/reader/view-as";
 import { NodeIcon } from "@/components/reader/reader-sidebar";
+import { canEditFile, editableText } from "@/lib/file-edit";
 import { folderAccess } from "@/lib/folder-access";
 import { IdentitiesSection } from "@/components/reader/identities-section";
 import { DIRECTORY_ALIAS, isDirectoryPath } from "@/lib/identities";
@@ -25,7 +27,7 @@ import {
   type Block,
   type ReaderNode,
 } from "@/lib/reader";
-import { managedReaderContext, readerView, readFile } from "@/lib/server/reader";
+import { managedReaderContext, readerView, readFile, readOwnFile } from "@/lib/server/reader";
 import { managedReaderPath, RESERVED_WORKSPACE_SECTIONS } from "@/lib/workspace-paths";
 
 export const dynamic = "force-dynamic";
@@ -71,7 +73,7 @@ export default async function ManagedReaderPage({
   searchParams,
 }: {
   params: Promise<{ workspace: string; repo: string; path?: string[] }>;
-  searchParams: Promise<{ group?: string; branch?: string }>;
+  searchParams: Promise<{ group?: string; branch?: string; edit?: string }>;
 }) {
   const { workspace: slug, repo: repoSlug, path: segments = [] } = await params;
   const sp = await searchParams;
@@ -123,6 +125,26 @@ export default async function ManagedReaderPage({
     );
   }
   const docNode: ReaderNode | null = node.type === "file" ? node : readmeOf(node);
+  // Only to offer the editor: the server and the gateway check the caller's rights again on save.
+  const mayEdit = !!docNode && !viewing && !!ctx.me && ctx.branch === ctx.record.defaultBranch && canEditFile(ctx.facetRoles?.[docNode.path], docNode.path);
+  if (sp.edit !== undefined && mayEdit && node.type === "file") {
+    const file = await readOwnFile(ctx, path).catch(() => null);
+    const editable = file && editableText(file.bytes);
+    return (
+      <Page crumbs={crumbs(path, name, link)} wide readOnly={false}>
+        {editable?.ok ? (
+          <FileEditor key={path} url={`/api/org/repos/${ctx.record.id}/file`} path={path} text={editable.text} branch={ctx.branch} doneHref={link(path)} />
+        ) : (
+          <Notice>
+            {editable ? editable.reason : "This file couldn't be opened right now. Reload to try again."}{" "}
+            <Link href={link(path)} className="underline underline-offset-4">
+              Back to the file
+            </Link>
+          </Notice>
+        )}
+      </Page>
+    );
+  }
   let doc: Doc | null = null;
   if (docNode && canReadFile(ctx.model, me, docNode.path, ctx.facetRoles)) {
     try {
@@ -164,16 +186,28 @@ export default async function ManagedReaderPage({
   }
   const headings = doc?.kind === "markdown" ? outline(body).filter((heading) => heading.level <= 3) : [];
 
+  const editLink =
+    mayEdit && docNode && doc && "truncated" in doc && !doc.truncated ? (
+      <Link href={`${link(docNode.path)}?edit=1`} prefetch={false} className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 hover:bg-muted hover:text-foreground">
+        <Pencil className="size-3.5" />
+        {node.type === "dir" ? `Edit ${docNode.name}` : "Edit"}
+      </Link>
+    ) : null;
+
   return (
     <Page
+      readOnly={!editLink}
       crumbs={crumbs(path, name, link)}
       actions={
-        viewing ? <ViewAsRole name={viewing} role={access.role} /> : ctx.branch === ctx.record.defaultBranch ? <PermissionsMenu
+        <>
+          {editLink}
+          {viewing ? <ViewAsRole name={viewing} role={access.role} /> : ctx.branch === ctx.record.defaultBranch ? <PermissionsMenu
           key={access.dir}
           access={access}
           repoName={name}
           url={`/api/org/repos/${ctx.record.id}/permissions`}
-        /> : null
+        /> : null}
+        </>
       }
       aside={
         headings.length >= 3 ? (

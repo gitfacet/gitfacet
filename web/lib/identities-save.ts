@@ -18,7 +18,7 @@ export type IdentityDeps = {
   headSha(): Promise<string>;
   createCommit(
     parent: string,
-    change: { files: { path: string; text: string | null }[]; message: string; author?: { name: string; email: string } },
+    change: { files: { path: string; text: string | null; blob?: string }[]; message: string; author?: { name: string; email: string } },
   ): Promise<{ sha: string }>;
   compareAndSwap(before: string, after: string): Promise<void>;
   /** Thrown errors that carry an HTTP status from GitHub (0: unreachable). */
