@@ -268,6 +268,49 @@ fn ref_oid_distinguishes_missing_packed_and_failed_reads() {
     ));
 }
 
+/// The gateway logs the engine error text: a read the operating system refused must not be
+/// reported as corruption. A self-referencing symlink and a directory in place of the file fail
+/// to read even for root.
+#[cfg(unix)]
+#[test]
+fn ref_oid_reports_io_failures_apart_from_corruption() {
+    use gitfacet_engine::EngineError;
+    use std::os::unix::fs::symlink;
+
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("refs.git");
+    assert!(Command::new("git")
+        .args(["init", "--bare", repo.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+
+    std::fs::write(repo.join("refs/heads/corrupt"), b"not-an-object-id\n").unwrap();
+    assert_eq!(
+        refs::ref_oid(&repo, "refs/heads/corrupt"),
+        Err(EngineError::CorruptMetadata)
+    );
+
+    symlink("unreadable", repo.join("refs/heads/unreadable")).unwrap();
+    assert_eq!(
+        refs::ref_oid(&repo, "refs/heads/unreadable"),
+        Err(EngineError::Unavailable)
+    );
+
+    std::fs::write(repo.join("packed-refs"), b"not a packed ref line\n").unwrap();
+    assert_eq!(
+        refs::ref_oid(&repo, "refs/heads/absent"),
+        Err(EngineError::CorruptMetadata)
+    );
+
+    std::fs::remove_file(repo.join("packed-refs")).unwrap();
+    std::fs::create_dir(repo.join("packed-refs")).unwrap();
+    assert_eq!(
+        refs::ref_oid(&repo, "refs/heads/absent"),
+        Err(EngineError::Unavailable)
+    );
+}
+
 fn git_commit(repo: &std::path::Path) -> Oid {
     let tree = std::process::Command::new("git")
         .arg("--git-dir")

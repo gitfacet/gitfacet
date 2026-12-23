@@ -14,11 +14,34 @@ fn oid(id: gix::ObjectId) -> Result<Oid, EngineError> {
     Ok(Oid(bytes))
 }
 
+/// Whether the operating system refused a read, as opposed to malformed content. Logs the cause:
+/// the kind and the raw code are fixed vocabularies, so no path or reference name can leak.
+fn is_io_failure(error: &gix::Error, step: &'static str) -> bool {
+    let Some(io) = error.downcast_any_ref::<std::io::Error>() else {
+        return false;
+    };
+    tracing::warn!(
+        error_kind = "facet_ref_io_failure",
+        step,
+        io_kind = ?io.kind(),
+        os_error = io.raw_os_error(),
+        "facet reference read failed"
+    );
+    true
+}
+
 /// Read a reference without spawning Git. A missing reference is a normal result, while any
-/// failure to inspect the repository or decode the reference is surfaced to fail closed.
+/// failure to inspect the repository or decode the reference is surfaced to fail closed. A read
+/// refused by the operating system is `Unavailable`; only malformed content is `CorruptMetadata`.
 pub(crate) fn read_ref(repo: &gix::Repository, name: &str) -> Result<Option<Oid>, EngineError> {
     repo.try_find_reference(name)
-        .map_err(|_| EngineError::CorruptMetadata)?
+        .map_err(|error| {
+            if is_io_failure(&error, "ref_read") {
+                EngineError::Unavailable
+            } else {
+                EngineError::CorruptMetadata
+            }
+        })?
         .map(|reference| {
             oid(reference
                 .try_id()
@@ -180,7 +203,10 @@ pub fn ref_oid(repo: &Path, name: &str) -> Result<Option<Oid>, EngineError> {
     if !name.starts_with("refs/") || !valid_head_name(name) {
         return Err(EngineError::InvalidRules);
     }
-    let repository = gix::open(repo).map_err(|_| EngineError::Internal)?;
+    let repository = gix::open(repo).map_err(|error| {
+        is_io_failure(&error, "repository_open");
+        EngineError::Internal
+    })?;
     read_ref(&repository, name)
 }
 #[allow(clippy::too_many_arguments)]
