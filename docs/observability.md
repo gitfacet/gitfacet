@@ -344,10 +344,14 @@ exported signals.
 
 ### Audit event
 
-GitFacet never rewrites, compares or annotates the `author` and `committer` of a pushed commit, so the
-commit does not prove who pushed it. The gateway records that in one line per write, with the tracing
-target `gitfacet::audit` and the fixed message `repository write`. The pseudonyms of the other lines
-cannot be resolved after a restart, which is why this event names the person.
+The gateway rewrites the `author` and `committer` of pushed commits with the authenticated identity
+([how](../openspec/specs/controle-push/spec.md)). It also records who wrote in one line per write, with
+the tracing target `gitfacet::audit` and the fixed message `repository write`. That second record covers
+what the commits cannot show: refused pushes, branch deletions, and who fast-forwarded a branch to
+commits that were already upstream. It is separate from the workspace audit log
+([ADR-032](adr/ADR-032-scoped-webhooks-and-audit-log.md)), which lists actions taken in the web app.
+The pseudonyms of the other lines cannot be resolved after a restart, which is why this event names the
+person.
 
 | Field | Content |
 |---|---|

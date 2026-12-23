@@ -264,8 +264,9 @@ D() { echo "$WORK/c/$SC/$1"; }
 clone() { # clone <identity> <dir name> [url]
   local dir; dir="$(D "$2")"; rm -rf "$dir"; mkdir -p "$(dirname "$dir")"
   g "$1" clone -q "${3:-$URL}" "$dir"
+  # Identity the gateway records for a `dev` identity: commit ids survive the push.
   git -C "$dir" config user.name "$1" 2>/dev/null
-  git -C "$dir" config user.email "$1@example.test" 2>/dev/null
+  git -C "$dir" config user.email "$1@users.noreply.gitfacet.com" 2>/dev/null
   return $RC
 }
 # put <dir> <path> <content>: writes a file inside a clone.

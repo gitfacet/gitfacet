@@ -294,10 +294,19 @@ sc_M01() {
   check "exact content" up_contains dev/notes.md MARQUEUR-M01
   local meta; meta="$(up_git log -1 --format='%s|%an|%ae|%aI' main | tr -d '\r')"
   case "$meta" in # %aI: "+00:00" or "Z" depending on git version
-    "M01: notes|bob|bob@example.test|2026-03-04T05:06:07+00:00" | \
-      "M01: notes|bob|bob@example.test|2026-03-04T05:06:07Z") ok ;;
+    "M01: notes|bob|bob@users.noreply.gitfacet.com|2026-03-04T05:06:07+00:00" | \
+      "M01: notes|bob|bob@users.noreply.gitfacet.com|2026-03-04T05:06:07Z") ok ;;
     *) ko "message/author/date" "$meta" ;;
   esac
+  # Another declared author: replaced by the pusher, date kept, and the client is told to sync.
+  clone bob f; put f dev/notes.md "foreign author"
+  GIT_AUTHOR_NAME='Carole Petit' GIT_AUTHOR_EMAIL=carole@example.test \
+    GIT_AUTHOR_DATE='1772600767 -0930' git -C "$(D f)" commit -qam "M01: foreign author" >/dev/null
+  push bob f; expect_rc0 "M01 foreign author"
+  expect_out "M01 foreign author" "identity bob <bob@users.noreply.gitfacet.com> as author"
+  meta="$(up_git log -1 --format='%s|%an|%ae|%ad|%cn|%ce' --date=raw main | tr -d '\r')"
+  if [ "$meta" = "M01: foreign author|bob|bob@users.noreply.gitfacet.com|1772600767 -0930|bob|bob@users.noreply.gitfacet.com" ]; then ok
+  else ko "foreign author replaced" "$meta"; fi
 }
 sc_M02() {
   clone bob b

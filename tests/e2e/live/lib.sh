@@ -60,7 +60,7 @@ gw_git() {
   GW_OUT="$(GF_CONFIG_DIR="$WORK/gf-$id" GIT_TERMINAL_PROMPT=0 \
     git -c credential.helper= \
     -c "credential.helper=!'$GFCT_BIN' auth git-credential" \
-    -c user.name="$id CD" -c user.email="$id@externe.example" \
+    -c user.name="$id" -c user.email="$id@externe.example" \
     "$@" 2>&1)" || rc=$?
   printf '### [%s] git %s (code %s)\n%s\n' "$id" "$*" "$rc" "$GW_OUT" | redact >>"$WORK/client-output.log"
   return "$rc"

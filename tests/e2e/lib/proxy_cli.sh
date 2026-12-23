@@ -297,7 +297,7 @@ self_test() {
 
   local before
   before=$(upstream_head)
-  git -C "$E2E_WORK/self-alice" config user.email alice@example.test
+  git -C "$E2E_WORK/self-alice" config user.email alice@users.noreply.gitfacet.com
   git -C "$E2E_WORK/self-alice" config user.name alice
   printf 'self-test\n' >>"$E2E_WORK/self-alice/users/alice/notes.md"
   git -C "$E2E_WORK/self-alice" add users/alice/notes.md

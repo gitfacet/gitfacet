@@ -339,7 +339,7 @@ impl IdentityProvider for TestIdentity {
             person: person.to_owned(),
             external_subject: person.to_owned(),
             issuer: (secret == "bound").then(|| "https://issuer.test".to_owned()),
-            email: None,
+            email: (secret == "mail").then(|| format!("{person}@example.test")),
             machine: false,
             secret_id: None,
             ci_scope: None,
@@ -378,6 +378,35 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
+/// `-c` arguments naming the author. In a clone from the gateway, the identity it records for that
+/// user, so that a push keeps the commit ids; elsewhere, someone GitFacet does not know.
+fn author_config(dir: &Path) -> [String; 4] {
+    let remote = git_cmd(dir, &["config", "remote.origin.url"]);
+    let url = String::from_utf8_lossy(&remote.stdout).into_owned();
+    let user = url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split_once(":pw@"))
+        .map(|(user, _)| user);
+    let (name, email) = match user {
+        Some(user) => (user, format!("{user}@users.noreply.gitfacet.com")),
+        None => ("Test User", "test@example.invalid".to_owned()),
+    };
+    [
+        "-c".to_owned(),
+        format!("user.name={name}"),
+        "-c".to_owned(),
+        format!("user.email={email}"),
+    ]
+}
+
+fn commit(dir: &Path, message: &str) -> String {
+    let author = author_config(dir);
+    let mut args: Vec<&str> = author.iter().map(String::as_str).collect();
+    args.extend(["commit", "-qm", message]);
+    git(dir, &args);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
 fn commit_files(dir: &Path, files: &[(&str, Option<&str>)], message: &str) -> String {
     for (rel, content) in files {
         let full = dir.join(rel);
@@ -394,19 +423,7 @@ fn commit_files(dir: &Path, files: &[(&str, Option<&str>)], message: &str) -> St
             }
         }
     }
-    git(
-        dir,
-        &[
-            "-c",
-            "user.name=Test User",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "-qm",
-            message,
-        ],
-    );
-    git(dir, &["rev-parse", "HEAD"])
+    commit(dir, message)
 }
 
 fn write_incompressible(path: &Path, size: usize, seed: u64) {
@@ -426,19 +443,7 @@ fn write_incompressible(path: &Path, size: usize, seed: u64) {
 
 fn commit_staged(dir: &Path, message: &str) -> String {
     git(dir, &["add", "--all"]);
-    git(
-        dir,
-        &[
-            "-c",
-            "user.name=Test User",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "-qm",
-            message,
-        ],
-    );
-    git(dir, &["rev-parse", "HEAD"])
+    commit(dir, message)
 }
 
 fn gateway_config(root: &Path, upstream_url: &str) -> GatewayConfig {
@@ -1198,7 +1203,7 @@ mod log_capture {
             static GLOBAL: Once = Once::new();
             GLOBAL.call_once(|| {
                 let subscriber = tracing_subscriber::fmt()
-                    .with_env_filter("gitacl_gateway=trace")
+                    .with_env_filter("gitacl_gateway=trace,gitfacet::audit=info")
                     .without_time()
                     .with_ansi(false)
                     .with_writer(|| ThreadWriter)
@@ -4573,48 +4578,79 @@ async fn native_symlink_to_a_folder_is_served_only_while_all_of_it_is_readable()
     assert!(!refusal.contains("private"), "{refusal}");
 }
 
-/// Audit event of pushes and merges (`gitfacet::audit`), read from the real log output under the
-/// default filter of the binaries. Single-threaded runtimes, so that the thread's subscriber sees
-/// every task; git therefore runs on a blocking thread.
-mod audit_event {
+/// Audit event of pushes and merges (`gitfacet::audit`), and Git identity recorded on the commits
+/// (Q-67). Single-threaded runtimes, so that the capture sees every task; git therefore runs on a
+/// blocking thread.
+mod recorded_identity {
     use super::*;
+    use log_capture::CaptureGuard;
 
-    #[derive(Clone, Default)]
-    struct Logs(Arc<Mutex<Vec<u8>>>);
+    const BOB: &str = "bob <bob@users.noreply.gitfacet.com>";
+    const BOB_MAIL: &str = "bob <bob@example.test>";
+    const DIFFERS: &str = "your view of the written commit differs";
 
-    impl std::io::Write for Logs {
-        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(data);
-            Ok(data.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
+    /// The only audit event in the log output `text`.
+    fn audit_event(text: &str) -> String {
+        let events: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains("gitfacet::audit"))
+            .collect();
+        assert_eq!(events.len(), 1, "one audit event expected in:\n{text}");
+        println!("{}", events[0]);
+        events[0].to_owned()
     }
 
-    impl Logs {
-        fn capture() -> (Logs, tracing::subscriber::DefaultGuard) {
-            let logs = Logs::default();
-            let writer = logs.clone();
-            let subscriber = tracing_subscriber::fmt()
-                .with_env_filter("info")
-                .with_ansi(false)
-                .with_writer(move || writer.clone())
-                .finish();
-            (logs, tracing::subscriber::set_default(subscriber))
+    /// Output of an accepted push, after checking the author warning against `recorded_as` and
+    /// that no projection fault is reported, to the client or in the log.
+    async fn accepted(work: &Path, refspec: &str, recorded_as: Option<&str>) -> String {
+        let logs = CaptureGuard::start();
+        let pushed = run_git(work, &["push", "origin", refspec]).await;
+        assert!(pushed.status.success(), "{pushed:?}");
+        let logs = logs.take();
+        let stderr = String::from_utf8(pushed.stderr).unwrap();
+        match recorded_as {
+            Some(identity) => {
+                let warning = format!("your authenticated identity {identity} as author");
+                assert!(stderr.contains(&warning), "{stderr}");
+                assert!(stderr.contains("run gfct sync"), "{stderr}");
+            }
+            None => assert!(!stderr.contains("warning"), "{stderr}"),
         }
+        assert!(!stderr.contains(DIFFERS), "{stderr}");
+        assert!(!logs.contains("ALERT"), "{logs}");
+        let field = format!("author_rewritten={}", recorded_as.is_some());
+        assert!(logs.contains(&field), "{field} missing from {logs}");
+        logs
+    }
 
-        /// The only audit event since the last call.
-        fn event(&self) -> String {
-            let text = String::from_utf8(std::mem::take(&mut *self.0.lock().unwrap())).unwrap();
-            let events: Vec<_> = text
-                .lines()
-                .filter(|line| line.contains("gitfacet::audit"))
-                .collect();
-            assert_eq!(events.len(), 1, "one audit event expected in:\n{text}");
-            println!("{}", events[0]);
-            events[0].to_owned()
-        }
+    fn write_flag(work: &Path, text: &str) {
+        std::fs::write(work.join("secret/flag.txt"), text).unwrap();
+        git(work, &["add", "--all"]);
+    }
+
+    /// Commits the index as somebody else, with dates in unusual timezones.
+    fn commit_as_carole(work: &Path, message: &str) {
+        let out = std::process::Command::new("git")
+            .current_dir(work)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Carole Petit")
+            .env("GIT_AUTHOR_EMAIL", "carole@example.invalid")
+            .env("GIT_AUTHOR_DATE", "1700000000 -0930")
+            .env("GIT_COMMITTER_NAME", "Carole Petit")
+            .env("GIT_COMMITTER_EMAIL", "carole@example.invalid")
+            .env("GIT_COMMITTER_DATE", "1700003600 +0545")
+            .args(["commit", "-qm", message])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    fn people(dir: &Path, revision: &str) -> String {
+        git(
+            dir,
+            &["log", "-1", "--format=%an <%ae>|%cn <%ce>", revision],
+        )
     }
 
     async fn run_git(dir: &Path, args: &[&str]) -> std::process::Output {
@@ -4628,40 +4664,59 @@ mod audit_event {
     }
 
     /// Gateway over the shared fixture, with a clone of bob's view: he writes in `secret/` and
-    /// does not see `public/`.
-    async fn bob(root: &TempDir) -> (PathBuf, PathBuf, SocketAddr) {
+    /// does not see `public/`. The `mail` secret gives him a verified email.
+    async fn bob(root: &TempDir, secret: &str) -> (PathBuf, PathBuf, SocketAddr) {
         let (_seed, bare, _, _) = seed_fixture_upstream(root.path());
         let upstream = start_upstream_http(bare.clone()).await;
         let (address, _, _) = start_gateway(root.path(), &format!("http://{upstream}")).await;
         let work = root.path().join("bob");
-        let url = format!("http://bob:pw@{address}/org/repo.git");
+        let url = format!("http://bob:{secret}@{address}/org/repo.git");
         let cloned = run_git(root.path(), &["clone", "-q", &url, work.to_str().unwrap()]).await;
         assert!(cloned.status.success(), "{cloned:?}");
         (bare, work, address)
     }
 
     #[tokio::test]
-    async fn accepted_push_names_the_pusher_and_keeps_the_commit_author() {
-        let root = TempDir::new("audit-accepted");
-        let (bare, work, _) = bob(&root).await;
-        std::fs::write(work.join("secret/flag.txt"), "top secret v2\n").unwrap();
-        git(&work, &["config", "user.name", "Carole Petit"]);
-        git(&work, &["config", "user.email", "carole@example.invalid"]);
-        git(&work, &["commit", "-qam", "canary-message"]);
+    async fn a_declared_author_is_replaced_by_the_pusher_upstream_and_in_the_views() {
+        let root = TempDir::new("author-replaced");
+        let (bare, work, address) = bob(&root, "mail").await;
+        write_flag(&work, "top secret v2\n");
+        commit_as_carole(&work, "canary-message\n\nauthor Carole Petit <c@x> 1 +0000");
         let before = git(&bare, &["rev-parse", "main"]);
-
-        let (logs, _guard) = Logs::capture();
-        let pushed = run_git(&work, &["push", "-q", "origin", "HEAD:main"]).await;
-        assert!(pushed.status.success(), "{pushed:?}");
+        let logs = accepted(&work, "HEAD:main", Some(BOB_MAIL)).await;
 
         let after = git(&bare, &["rev-parse", "main"]);
-        assert_ne!(before, after);
-        assert_eq!(
-            git(&bare, &["log", "-1", "--format=%an <%ae>, %cn <%ce>%n%B"]),
-            "Carole Petit <carole@example.invalid>, Carole Petit <carole@example.invalid>\n\
-             canary-message"
+        let headers = format!(
+            "author {BOB_MAIL} 1700000000 -0930\ncommitter {BOB_MAIL} 1700003600 +0545\n\n\
+             canary-message\n\nauthor Carole Petit <c@x> 1 +0000"
         );
-        let event = logs.event();
+        let tree = git(&bare, &["rev-parse", "main^{tree}"]);
+        assert_eq!(
+            git(&bare, &["cat-file", "commit", "main"]),
+            format!("tree {tree}\nparent {before}\n{headers}")
+        );
+        assert_eq!(
+            git(&bare, &["show", "main:secret/flag.txt"]),
+            "top secret v2"
+        );
+        assert_eq!(git(&bare, &["show", "main:public/readme.txt"]), "public v2");
+
+        // Bob's own view: his commit, with only the identity replaced.
+        assert!(run_git(&work, &["fetch", "-q"]).await.status.success());
+        let tree = git(&work, &["rev-parse", "HEAD^{tree}"]);
+        let parent = git(&work, &["rev-parse", "HEAD^"]);
+        assert_eq!(
+            git(&work, &["cat-file", "commit", "origin/main"]),
+            format!("tree {tree}\nparent {parent}\n{headers}")
+        );
+        // Another reader's view.
+        let url = format!("http://admin:pw@{address}/org/repo.git");
+        let admin = root.path().join("admin");
+        let args = ["clone", "-q", &url, admin.to_str().unwrap()];
+        assert!(run_git(root.path(), &args).await.status.success());
+        assert!(git(&admin, &["cat-file", "commit", "HEAD"]).ends_with(&headers));
+
+        let event = audit_event(&logs);
         for field in [
             r#"operation="push" result="accepted" person="bob" subject="bob" tenant="default""#,
             r#"repo="org/repo" default_branch=true"#,
@@ -4681,19 +4736,100 @@ mod audit_event {
     }
 
     #[tokio::test]
+    async fn a_push_with_the_recorded_identity_keeps_the_commit_ids() {
+        let root = TempDir::new("author-kept");
+        let (bare, work, _) = bob(&root, "pw").await;
+        for text in ["one\n", "two\n"] {
+            write_flag(&work, text);
+            commit(&work, text);
+        }
+        accepted(&work, "HEAD:main", None).await;
+        assert_eq!(people(&bare, "main"), format!("{BOB}|{BOB}"));
+        assert!(run_git(&work, &["fetch", "-q"]).await.status.success());
+        let head = git(&work, &["rev-parse", "HEAD"]);
+        assert_eq!(git(&work, &["rev-parse", "origin/main"]), head);
+        // No sync needed before the next push.
+        write_flag(&work, "three\n");
+        commit(&work, "three");
+        accepted(&work, "HEAD:main", None).await;
+    }
+
+    #[tokio::test]
+    async fn a_new_branch_changes_ids_only_from_the_first_replaced_author() {
+        let root = TempDir::new("author-branch");
+        let (bare, work, _) = bob(&root, "pw").await;
+        write_flag(&work, "one\n");
+        let first = commit(&work, "one");
+        write_flag(&work, "two\n");
+        commit_as_carole(&work, "two");
+        write_flag(&work, "three\n");
+        commit(&work, "three");
+        accepted(&work, "HEAD:refs/heads/topic", Some(BOB)).await;
+        for revision in ["topic~2", "topic~1", "topic"] {
+            assert_eq!(
+                people(&bare, revision),
+                format!("{BOB}|{BOB}"),
+                "{revision}"
+            );
+        }
+        assert_eq!(
+            git(&bare, &["log", "--format=%s", "main..topic"]),
+            "three\ntwo\none"
+        );
+        assert!(run_git(&work, &["fetch", "-q"]).await.status.success());
+        assert_eq!(git(&work, &["rev-parse", "origin/topic~2"]), first);
+        assert_ne!(
+            git(&work, &["rev-parse", "origin/topic"]),
+            git(&work, &["rev-parse", "HEAD"])
+        );
+        assert!(git(&work, &["diff", "HEAD", "origin/topic"]).is_empty());
+        // Force-push of a rebased branch: replaced again.
+        git(&work, &["reset", "-q", "--hard", "origin/main"]);
+        write_flag(&work, "rebased\n");
+        commit_as_carole(&work, "rebased");
+        accepted(&work, "+HEAD:refs/heads/topic", Some(BOB)).await;
+        assert_eq!(people(&bare, "topic"), format!("{BOB}|{BOB}"));
+        assert_eq!(
+            git(&bare, &["rev-parse", "topic^"]),
+            git(&bare, &["rev-parse", "main"])
+        );
+    }
+
+    #[tokio::test]
+    async fn fast_forwarding_to_another_branch_keeps_the_authors_already_upstream() {
+        let root = TempDir::new("author-fast-forward");
+        let (bare, work, _) = bob(&root, "pw").await;
+        let seed = root.path().join("seed");
+        commit_files(&seed, &[("secret/colleague.txt", Some("x\n"))], "colleague");
+        git(&seed, &["push", "-q", bare.to_str().unwrap(), "HEAD:topic"]);
+        assert!(run_git(&work, &["fetch", "-q"]).await.status.success());
+        git(&work, &["reset", "-q", "--hard", "origin/topic"]);
+        write_flag(&work, "mine\n");
+        commit_as_carole(&work, "mine");
+        accepted(&work, "HEAD:main", Some(BOB)).await;
+        let colleague = "Test User <test@example.invalid>";
+        assert_eq!(people(&bare, "main"), format!("{BOB}|{BOB}"));
+        assert_eq!(people(&bare, "main^"), format!("{colleague}|{colleague}"));
+        assert_eq!(
+            git(&bare, &["rev-parse", "main^"]),
+            git(&bare, &["rev-parse", "topic"])
+        );
+    }
+
+    #[tokio::test]
     async fn refused_push_gives_the_code_without_path_branch_or_message() {
         let root = TempDir::new("audit-refused");
-        let (bare, work, _) = bob(&root).await;
+        let (bare, work, _) = bob(&root, "pw").await;
         commit_files(
             &work,
             &[("public/canary-path.txt", Some("canary-content\n"))],
             "canary-message",
         );
 
-        let (logs, _guard) = Logs::capture();
+        let logs = CaptureGuard::start();
         let pushed = run_git(&work, &["push", "-q", "origin", "HEAD:canary-branch"]).await;
         assert!(!pushed.status.success());
-        let event = logs.event();
+        let event = audit_event(&logs.take());
         for field in [
             r#"operation="push" result="refused" person="bob""#,
             r#"default_branch=false"#,
@@ -4709,7 +4845,7 @@ mod audit_event {
         // Refused from the ref command alone, before the push is processed.
         let deleted = run_git(&work, &["push", "-q", "origin", ":main"]).await;
         assert!(!deleted.status.success());
-        let event = logs.event();
+        let event = audit_event(&logs.take());
         for field in [
             r#"operation="push" result="refused" person="bob""#,
             r#"default_branch=true refusal_codes="branch""#,
@@ -4718,31 +4854,34 @@ mod audit_event {
         }
     }
 
-    #[tokio::test]
-    async fn merge_names_the_person_who_merged() {
+    /// Merges `topic`, whose only commit reached the upstream with another author, as `admin`.
+    /// Returns the merged commit's author and committer with their dates, and the source's date.
+    async fn merge(strategy: &str) -> (String, String) {
         let root = TempDir::new("audit-merge");
-        let (bare, _, address) = bob(&root).await;
+        let (bare, _, address) = bob(&root, "pw").await;
         let seed = root.path().join("seed");
         commit_files(&seed, &[("public/pull.txt", Some("pull\n"))], "source");
         git(&seed, &["push", "-q", bare.to_str().unwrap(), "HEAD:topic"]);
         let before = git(&bare, &["rev-parse", "main"]);
-        let call = |item: Value, nonce: &'static str| {
+        let call = |item: Value, step: &str| {
+            let nonce = format!("audit-merge-{strategy}-{step}-001");
             let caller = json!({"sub": "user_admin", "emails": ["admin@example.test"]});
             let body = json!({"repo_path": "org/repo", "caller": caller, "items": [item]});
-            async move { signed_internal_post(address, body, nonce).await.1 }
+            async move { signed_internal_post(address, body, &nonce).await.1 }
         };
         let mut item = json!({"source": "topic", "target": "main"});
-        let current = call(item.clone(), "audit-merge-current-001").await;
+        let current = call(item.clone(), "current").await;
         item["expected"] = current[0]["evidence"].clone();
-        item["strategy"] = "squash".into();
-        let prepared = call(item.clone(), "audit-merge-prepare-001").await;
+        item["strategy"] = strategy.into();
+        let prepared = call(item.clone(), "prepare").await;
         item["publish"] = prepared[0]["intended"].clone();
 
-        let (logs, _guard) = Logs::capture();
-        let merged = call(item, "audit-merge-publish-001").await;
+        let logs = CaptureGuard::start();
+        let merged = call(item, "publish").await;
         assert_eq!(merged[0]["outcome"], "merged", "{merged}");
         let after = git(&bare, &["rev-parse", "main"]);
-        let event = logs.event();
+        assert_eq!(prepared[0]["intended"], after.as_str());
+        let event = audit_event(&logs.take());
         for field in [
             r#"operation="merge" result="merged" person="admin" subject="user_admin""#,
             &format!(r#"default_branch=true head_before="{before}" head_after="{after}""#),
@@ -4752,5 +4891,28 @@ mod audit_event {
         for absent in ["example.test", "topic", "pull.txt"] {
             assert!(!event.contains(absent), "{absent} found in {event}");
         }
+        (
+            git(
+                &bare,
+                &["log", "-1", "--format=%an <%ae> %at|%cn <%ce> %ct", "main"],
+            ),
+            git(&bare, &["log", "-1", "--format=%ct", "topic"]),
+        )
+    }
+
+    #[tokio::test]
+    async fn squash_and_merge_commits_name_the_person_who_merged() {
+        for strategy in ["squash", "merge"] {
+            let (people, date) = merge(strategy).await;
+            let admin = format!("admin <admin@example.test> {date}");
+            assert_eq!(people, format!("{admin}|{admin}"), "{strategy}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rebase_merges_keep_the_authors_already_upstream() {
+        let (people, date) = merge("rebase").await;
+        let source = format!("Test User <test@example.invalid> {date}");
+        assert_eq!(people, format!("{source}|{source}"));
     }
 }

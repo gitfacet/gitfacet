@@ -292,7 +292,9 @@ atomically. A pre-unlock revocation fence MUST prevent a stale authorization fro
 
 ### Requirement: Pusher invariant and read-back
 
-Every accepted ordinary push MUST satisfy `pusher_facet_tip == cmd.new`. If the pushed commit changes
+Every accepted ordinary push whose commits already declare the pusher's recorded identity MUST satisfy
+`pusher_facet_tip == cmd.new`. Otherwise the pusher facet tip MUST be `cmd.new` with only the author and
+committer replaced (`controle-push` capability, "Author and committer set by the gateway"). If the pushed commit changes
 the pusher's own rights and deterministic projection necessarily changes its tip, the upstream write
 MAY succeed with fixed `VIEW_DIFFERS` warning and the new namespace is published. A CAS refusal,
 read-back uncertainty or post-CAS race MUST never be reported as success without proof and MUST NOT

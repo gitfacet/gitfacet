@@ -203,8 +203,8 @@ Modifying existing files, multi-file commits, all-or-nothing, modifying `.permis
 
 | ID | Status | Actor | Membership / context | Exact action | Expected client-side | Expected upstream-side |
 |---|---|---|---|---|---|---|
-| **M01** | `[ ]` | `bob` | `write` on `dev/` | Modifies `dev/notes.md` + push | **Accepted**; message, author, and date preserved; `git fetch` without divergence | `HEAD` +1; exact new content; other trees unchanged |
-| **M02** | `[ ]` | `bob` | `write` on `dev/` (multiple commits in 1 push) | Commit 1 modifies `dev/choix-tech.md`, commit 2 modifies `dev/notes.md` + push | **Accepted** | `HEAD` +2 linear commits; messages/authors/dates preserved |
+| **M01** | `[ ]` | `bob` | `write` on `dev/` | Modifies `dev/notes.md` + push | **Accepted**; message and date preserved, author `bob`; `git fetch` without divergence. With another declared author: author and committer replaced by `bob`, warning to run `gfct sync` | `HEAD` +1; exact new content; other trees unchanged |
+| **M02** | `[ ]` | `bob` | `write` on `dev/` (multiple commits in 1 push) | Commit 1 modifies `dev/choix-tech.md`, commit 2 modifies `dev/notes.md` + push | **Accepted** | `HEAD` +2 linear commits; messages/dates preserved |
 | **M03** | `[ ]` | `julien`, `bob`, `alice` | `read` only on target | `julien` modifies `rh/politique-rh.md`; `bob` modifies `README.md`; `alice` modifies `juridique/statuts.md` + push | **Denied**: `unauthorized` | `HEAD` unchanged |
 | **M04** | `[ ]` | `bob` | 2 files in the **same directory** (`write`) | 1 commit modifying `dev/choix-tech.md` and `dev/notes.md` + push | **Accepted** | `HEAD` +1; both files modified |
 | **M05** | `[ ]` | `antoine` | 2 files in **2 different directories with the same readers** (`@all`) | 1 commit modifying `dev/notes.md` and `rh/politique-rh.md` + push | **Accepted** | `HEAD` +1; both files modified |

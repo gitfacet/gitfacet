@@ -393,7 +393,11 @@ where
         })
         .await;
         match done.outcome {
-            PushOutcome::Accepted => Ok(Verdict::Accepted { tip, note }),
+            PushOutcome::Accepted => Ok(Verdict::Accepted {
+                tip,
+                note,
+                recorded_as: None,
+            }),
             PushOutcome::Unknown => Ok(Verdict::Unknown),
             PushOutcome::Refused { .. } if done.failure == UpstreamFailure::Conflict => refuse(
                 Code::Branch,

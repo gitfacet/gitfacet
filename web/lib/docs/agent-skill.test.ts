@@ -67,6 +67,7 @@ test("AGENT_SKILL covers domain-scoped git config, shallow workflow, moves, rewr
     "rate-limit",
     "empty-commit",
     "VIEW_DIFFERS",
+    "recorded with your authenticated identity",
   ]) {
     assert.ok(AGENT_SKILL.includes(code), `expected AGENT_SKILL to mention ${code}`);
   }

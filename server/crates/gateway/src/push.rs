@@ -21,6 +21,7 @@
 //! shutdown deadline) aborts the task before the upstream write starts, as a dropped handler
 //! was cancelled before; after that, the task runs to its outcome and logs it ([`PushTask`]).
 
+mod author;
 mod pulls;
 mod tags;
 
@@ -48,6 +49,7 @@ use gitacl_core::{
     FanoutRequest, FanoutTarget, IdentityProvider, Oid, PolicyStore, ProjectRequest,
     ProjectionMode, RepoSession, Secret, TenantContext, TenantResolver,
 };
+use ring::digest;
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -641,9 +643,18 @@ where
             .record();
         }
         match pushed {
-            Ok(Verdict::Accepted { note, .. }) => {
-                tracing::info!(user_id = %log_id(user), "push accepted");
-                let mut messages: Vec<String> = note.iter().map(|n| n.to_string()).collect();
+            Ok(Verdict::Accepted {
+                note, recorded_as, ..
+            }) => {
+                tracing::info!(
+                    user_id = %log_id(user), author_rewritten = recorded_as.is_some(),
+                    "push accepted"
+                );
+                let mut messages: Vec<String> = recorded_as
+                    .map(|identity| author::rewritten_warning(&identity))
+                    .into_iter()
+                    .chain(note.map(str::to_string))
+                    .collect();
                 if let Some(notice) = self.envelope_notice(&s.tenant).await {
                     messages.push(notice);
                 }
@@ -871,6 +882,8 @@ where
         let mut rewrite = false;
         let mut replay_parent = head.clone();
         let mut pushed = Vec::new();
+        // Leading pushed commits that another branch visible to the caller already contains.
+        let mut published = 0;
         if !cmd.is_delete() {
             // Import the union once. Git may omit objects reachable from any advertised tip
             // when sending a thin pack, including a rewrite rebased onto a new main.
@@ -1006,6 +1019,14 @@ where
                 };
             } else if base != cmd.old {
                 return refuse(Code::FastForward);
+            } else if tips.len() > 1 {
+                // Fast-forwarding a branch to another one adds no commit of the caller: what is
+                // already upstream keeps its author and its id. The chain is linear, so these
+                // commits come first.
+                let mut list = vec!["rev-list", "--count", &cmd.new, "--not"];
+                list.extend(tips.iter().copied());
+                let new: usize = work.run(&list).await?.trim().parse()?;
+                published = commits.len().saturating_sub(new);
             }
 
             for (id, parent) in &commits {
@@ -1107,12 +1128,21 @@ where
         let direct_write = direct_upstream.is_some();
         let write_upstream = git_url(direct_upstream.as_deref().unwrap_or(&s.repo_url()));
         let replay_started = Instant::now();
-        let tip = if cmd.is_delete() {
-            ZERO_ID.to_string()
+        let author = author::canonical_identity(branch_user, identity.email.as_deref());
+        let Replayed {
+            tip,
+            view_tip,
+            author_rewritten,
+        } = if cmd.is_delete() {
+            Replayed {
+                tip: ZERO_ID.to_string(),
+                view_tip: ZERO_ID.to_string(),
+                author_rewritten: false,
+            }
         } else {
             telemetry::timed(
                 Phase::PushReplay,
-                work.replay_on(&replay_parent, &pushed),
+                work.replay_on(&replay_parent, &pushed, published, &author),
                 |r| {
                     if r.is_ok() {
                         PhaseOutcome::Ok
@@ -1124,6 +1154,7 @@ where
             .await
             .context(PushStep("replay"))?
         };
+        let recorded_as = author_rewritten.then_some(author);
         let replay_ms = replay_started.elapsed().as_millis() as u64;
         // Branch provenance is durable and fail-closed. It must be recorded before any upstream write.
         let mut unmerged_commits = Vec::<String>::new();
@@ -1398,7 +1429,7 @@ where
                                         identity,
                                         branch_user,
                                         &tip,
-                                        &cmd.new,
+                                        &view_tip,
                                         target_branch,
                                         fresh.main_head != policy.main_head,
                                         &fresh,
@@ -1414,7 +1445,11 @@ where
                         notify,
                     )
                     .await;
-                    return Ok(Verdict::Accepted { tip, note });
+                    return Ok(Verdict::Accepted {
+                        tip,
+                        note,
+                        recorded_as,
+                    });
                 }
                 // Synchronize and publish while the push lock is still held. Readers must never
                 // observe a new upstream head with an old policy snapshot. Fan-out is deferred
@@ -1653,13 +1688,17 @@ where
                         identity,
                         branch_user,
                         &tip,
-                        &cmd.new,
+                        &view_tip,
                         target_branch,
                         rights_changed,
                         &policy,
                     )
                     .await;
-                Ok(Verdict::Accepted { tip, note })
+                Ok(Verdict::Accepted {
+                    tip,
+                    note,
+                    recorded_as,
+                })
             }
             PushOutcome::Unknown => Ok(Verdict::Unknown),
             PushOutcome::Refused { .. } => {
@@ -1729,9 +1768,9 @@ where
     }
 
     /// After an accepted push: the identity's view of the written commit C (`tip`) should be
-    /// the client's commit. A mismatch no longer turns a written push into a refusal (#83): it
-    /// is logged and the client gets a fixed warning. If the view cannot be computed, only a
-    /// log line.
+    /// `expected`, the client's commit or its copy with a rewritten author. A mismatch no longer
+    /// turns a written push into a refusal (#83): it is logged and the client gets a fixed
+    /// warning. If the view cannot be computed, only a log line.
     #[allow(clippy::too_many_arguments)]
     async fn view_check(
         &self,
@@ -1739,7 +1778,7 @@ where
         identity: &AuthenticatedIdentity,
         user: &str,
         tip: &str,
-        new: &str,
+        expected: &str,
         branch: &str,
         rights_changed: bool,
         policy: &crate::proxy::MainPolicySnapshot,
@@ -1756,7 +1795,7 @@ where
                 tracing::warn!(user_id = %log_id(user), error_kind = "view_unavailable", "view of the written commit not computable after an accepted push");
                 None
             }
-            Some(a) if a == new => None,
+            Some(a) if a == expected => None,
             Some(_) => {
                 if rights_changed {
                     tracing::warn!(
@@ -2524,10 +2563,12 @@ struct Seen {
 
 enum Verdict {
     /// Written: the upstream tip is the replayed commit (`tip`, zero id for a deletion). `note`:
-    /// fixed warning for the client.
+    /// fixed warning for the client. `recorded_as`: the caller's canonical Git identity, when it
+    /// replaced the author or committer of a pushed commit (Q-67).
     Accepted {
         tip: String,
         note: Option<&'static str>,
+        recorded_as: Option<String>,
     },
     Refused(Vec<Refusal>),
     /// A write was attempted and the upstream tip could not confirm or rule it out (#83).
@@ -3214,13 +3255,19 @@ impl Work {
         .await
     }
 
-    /// Replays pushed commits onto `head`'s full tree: each commit keeps its headers
-    /// (author, dates, message…) and gets its replayed parent's tree modified only by its own
-    /// changes; the first commit has `head` as its sole parent. Deletions run first (a file
-    /// replaced by a directory or vice versa); a file colliding with an existing directory
-    /// (or vice versa) fails replay instead of overwriting content from H. Returns the final
-    /// commit SHA.
-    async fn replay_on(&self, head: &str, pushed: &[PushCommit]) -> Result<String> {
+    /// Replays pushed commits onto `head`'s full tree: each commit keeps its dates and message,
+    /// takes `identity` as author and committer, and gets its replayed parent's tree modified
+    /// only by its own changes; the first commit has `head` as its sole parent. The first
+    /// `published` commits are already upstream and keep their author. Deletions run first (a
+    /// file replaced by a directory or vice versa); a file colliding with an existing directory
+    /// (or vice versa) fails replay instead of overwriting content from H.
+    async fn replay_on(
+        &self,
+        head: &str,
+        pushed: &[PushCommit],
+        published: usize,
+        identity: &str,
+    ) -> Result<Replayed> {
         self.run_index(&["read-tree", head], b"")
             .await
             .context("reading H tree")?;
@@ -3230,7 +3277,9 @@ impl Work {
             tree.insert(&String::from_utf8_lossy(path));
         }
         let mut parent = head.to_string();
-        for c in pushed {
+        let mut view_tip = String::new();
+        let mut author_rewritten = false;
+        for (position, c) in pushed.iter().enumerate() {
             let mut list = Vec::new();
             for ch in c.changes.iter().filter(|ch| ch.new.is_none()) {
                 tree.remove(&ch.path);
@@ -3257,13 +3306,32 @@ impl Work {
             let tree = self.run_index(&["write-tree"], b"").await?;
             let tree = String::from_utf8(tree)?.trim().to_string();
             let raw = self.run_bytes(&["cat-file", "commit", &c.id], b"").await?;
-            let object = rewrite_commit(&raw, &tree, &parent)?;
+            let identity = (position >= published).then_some(identity);
+            let (object, changed) = rewrite_commit(&raw, &tree, &parent, identity)?;
             let id = self
                 .run_bytes(&["hash-object", "-t", "commit", "-w", "--stdin"], &object)
                 .await?;
             parent = String::from_utf8(id)?.trim().to_string();
+            // The pusher's view of a rewritten commit is the pushed commit with the same rewrite,
+            // on top of the view of the previous one.
+            let view_parent = if author_rewritten {
+                view_tip
+            } else {
+                commit_header(&raw, "parent").unwrap_or_default().to_owned()
+            };
+            author_rewritten |= changed;
+            view_tip = if author_rewritten {
+                let view_tree = commit_header(&raw, "tree").context("commit tree missing")?;
+                commit_id(&rewrite_commit(&raw, view_tree, &view_parent, identity)?.0)
+            } else {
+                c.id.clone()
+            };
         }
-        Ok(parent)
+        Ok(Replayed {
+            tip: parent,
+            view_tip,
+            author_rewritten,
+        })
     }
 
     /// Indexes the received packfile: objects validated (`--strict`, including links), size bounded.
@@ -3669,9 +3737,50 @@ impl PathSet {
     }
 }
 
-/// Commit object `raw` with a different tree and a single parent; everything else (author,
-/// dates, message, other headers) unchanged.
-fn rewrite_commit(raw: &[u8], tree: &str, parent: &str) -> Result<Vec<u8>> {
+/// Result of [`Work::replay_on`].
+struct Replayed {
+    /// Upstream tip.
+    tip: String,
+    /// What the pusher's view of `tip` should be: the pushed tip, or its copy with the rewritten
+    /// authors.
+    view_tip: String,
+    /// At least one commit declared another author or committer than the pusher.
+    author_rewritten: bool,
+}
+
+/// Value of the first `name` header of commit object `raw`.
+fn commit_header<'a>(raw: &'a [u8], name: &str) -> Option<&'a str> {
+    raw.split(|byte| *byte == b'\n')
+        .take_while(|line| !line.is_empty())
+        .find_map(|line| {
+            line.strip_prefix(name.as_bytes())?
+                .strip_prefix(b" ")
+                .and_then(|value| std::str::from_utf8(value).ok())
+        })
+}
+
+/// Git id of commit object `raw`, without writing it.
+fn commit_id(raw: &[u8]) -> String {
+    let mut sha = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
+    sha.update(format!("commit {}\0", raw.len()).as_bytes());
+    sha.update(raw);
+    let id = sha.finish();
+    id.as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Commit object `raw` with a different tree and a single parent. `identity` (`Name <email>`)
+/// replaces the author and the committer, each keeping its own timestamp and timezone; the
+/// returned boolean says whether one of them changed. Encoding and message are unchanged, other
+/// headers (signatures included) are dropped.
+fn rewrite_commit(
+    raw: &[u8],
+    tree: &str,
+    parent: &str,
+    identity: Option<&str>,
+) -> Result<(Vec<u8>, bool)> {
     let separator = raw
         .windows(2)
         .position(|window| window == b"\n\n")
@@ -3680,6 +3789,7 @@ fn rewrite_commit(raw: &[u8], tree: &str, parent: &str) -> Result<Vec<u8>> {
     let message = &raw[separator + 2..];
     let mut out = format!("tree {tree}\nparent {parent}\n").into_bytes();
     let mut current_allowed = false;
+    let mut author_rewritten = false;
     for line in headers.split(|byte| *byte == b'\n') {
         if line.first() == Some(&b' ') {
             if current_allowed {
@@ -3692,6 +3802,14 @@ fn rewrite_commit(raw: &[u8], tree: &str, parent: &str) -> Result<Vec<u8>> {
             continue;
         };
         let name = &line[..separator];
+        if let (Some(identity), b"author" | b"committer") = (identity, name) {
+            let (declared, date) = author::split_identity(&line[separator + 1..])?;
+            author_rewritten |= declared != identity.as_bytes();
+            current_allowed = false;
+            out.extend_from_slice(&[name, identity.as_bytes(), date].join(&b' '));
+            out.push(b'\n');
+            continue;
+        }
         current_allowed = matches!(name, b"author" | b"committer" | b"encoding");
         if current_allowed {
             out.extend_from_slice(line);
@@ -3700,7 +3818,7 @@ fn rewrite_commit(raw: &[u8], tree: &str, parent: &str) -> Result<Vec<u8>> {
     }
     out.extend_from_slice(b"\n");
     out.extend_from_slice(message);
-    Ok(out)
+    Ok((out, author_rewritten))
 }
 
 /// One line of `git diff-tree --raw -z`.
@@ -5495,17 +5613,33 @@ Done\n";
     #[test]
     fn commit_rewrite_keeps_headers_and_message() {
         let raw = b"tree aaaa\nparent bbbb\nauthor A <a@x> 1 +0000\ncommitter C <c@x> 2 +0100\n\nmessage\n\nbody\n";
-        let out = rewrite_commit(raw, "tttt", "pppp").unwrap();
+        let (out, rewritten) = rewrite_commit(raw, "tttt", "pppp", None).unwrap();
+        assert!(!rewritten);
         assert_eq!(
             out,
             b"tree tttt\nparent pppp\nauthor A <a@x> 1 +0000\ncommitter C <c@x> 2 +0100\n\nmessage\n\nbody\n"
         );
         let root = b"tree aaaa\nauthor A <a@x> 1 +0000\ncommitter A <a@x> 1 +0000\n\nm\n";
         assert_eq!(
-            rewrite_commit(root, "t", "p").unwrap(),
+            rewrite_commit(root, "t", "p", None).unwrap().0,
             b"tree t\nparent p\nauthor A <a@x> 1 +0000\ncommitter A <a@x> 1 +0000\n\nm\n"
         );
-        assert!(rewrite_commit(b"tree a", "t", "p").is_err());
+        assert!(rewrite_commit(b"tree a", "t", "p", None).is_err());
+    }
+
+    #[test]
+    fn commit_rewrite_replaces_the_author_and_committer_but_not_their_dates() {
+        let raw = b"tree aaaa\nparent bbbb\nauthor Eve <eve@x> 1 -0930\ncommitter A <a@x> 2 +0100\ngpgsig x\n y\nencoding ISO-8859-1\n\nauthor Eve <eve@x> 3 +0000\n";
+        let expected = b"tree t\nparent p\nauthor A <a@x> 1 -0930\ncommitter A <a@x> 2 +0100\nencoding ISO-8859-1\n\nauthor Eve <eve@x> 3 +0000\n";
+        let (out, rewritten) = rewrite_commit(raw, "t", "p", Some("A <a@x>")).unwrap();
+        assert!(rewritten);
+        assert_eq!(out, expected);
+        // Already canonical: same bytes, nothing reported.
+        let (again, rewritten) = rewrite_commit(&out, "t", "p", Some("A <a@x>")).unwrap();
+        assert!(!rewritten);
+        assert_eq!(again, expected);
+        let undated = b"tree a\nauthor A <a@x>\ncommitter A <a@x> 1 +0000\n\nm\n";
+        assert!(rewrite_commit(undated, "t", "p", Some("A <a@x>")).is_err());
     }
 
     #[test]
@@ -5677,7 +5811,12 @@ Done\n";
                 change("dev/notes.md", entry(&new_notes)),
             ],
         }];
-        let tip = work.replay_on(&head, &pushed).await.unwrap();
+        let Replayed {
+            tip,
+            view_tip,
+            author_rewritten,
+        } = work.replay_on(&head, &pushed, 0, "A <a@x>").await.unwrap();
+        assert_eq!((view_tip, author_rewritten), (pushed_c.clone(), false));
         let parent = work.run(&["rev-parse", &format!("{tip}^")]).await.unwrap();
         assert_eq!(parent.trim(), head);
         let files = work
@@ -5707,12 +5846,15 @@ Done\n";
             id: pushed_c.clone(),
             changes: vec![change("rh/direction", entry(&extra))],
         }];
-        assert!(work.replay_on(&head, &collide).await.is_err());
+        assert!(work.replay_on(&head, &collide, 0, "A <a@x>").await.is_err());
         let non_utf8_collision = vec![PushCommit {
             id: pushed_c.clone(),
             changes: vec![change("x", entry(&extra))],
         }];
-        assert!(work.replay_on(&head, &non_utf8_collision).await.is_err());
+        assert!(work
+            .replay_on(&head, &non_utf8_collision, 0, "A <a@x>")
+            .await
+            .is_err());
         drop(work);
         let _ = std::fs::remove_dir_all(&state);
     }

@@ -53,6 +53,7 @@ test("LLM guide covers domain-scoped git config, shallow workflow, moves, rewrit
     "rate-limit",
     "empty-commit",
     "VIEW_DIFFERS",
+    "recorded with your authenticated identity",
   ]) {
     assert.ok(LLM_GUIDE.includes(code), `expected LLM_GUIDE to mention ${code}`);
   }

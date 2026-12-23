@@ -1,7 +1,8 @@
 //! Audit event: who wrote to the upstream repository, and with what result.
 //!
-//! Commits keep the author and committer chosen by the client, so this event is the record of the
-//! authenticated person behind a write. It is the single exception to the pseudonymised standard
+//! The author and committer of a pushed commit are rewritten with the authenticated identity
+//! (`push/author.rs`). This event is the second, independent record of who wrote: it also covers
+//! refused writes, deletions and commits that were already upstream. It is the single exception to the pseudonymised standard
 //! output (`log_id`): it names the person and the repository on purpose. It never holds an e-mail
 //! field, a branch name, a path, a commit message or file content (`docs/observability.md`).
 //!

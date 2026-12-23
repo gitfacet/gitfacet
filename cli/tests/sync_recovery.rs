@@ -362,6 +362,43 @@ fn retry_after_stale_tip_recovers_first_fetch_old_oid() {
     assert_eq!(git(&f.client, &["rev-parse", "HEAD^"]), new);
 }
 
+/// The gateway records a pushed commit under the authenticated identity (Q-67), so its id differs
+/// from the one `git push` left in the tracking ref.
+#[test]
+fn pushed_commit_recorded_under_another_author_is_never_replayed() {
+    for later_edit in [false, true] {
+        let f = Fixture::new();
+        let pushed = commit(&f.client, "added", "local edit");
+        git(
+            &f.client,
+            &["update-ref", "refs/remotes/origin/main", &pushed],
+        );
+        git(&f.seed, &["fetch", "-q", "../client", "main"]);
+        git(&f.seed, &["reset", "-q", "--hard", "FETCH_HEAD"]);
+        git(
+            &f.seed,
+            &[
+                "commit",
+                "-q",
+                "--amend",
+                "--no-edit",
+                "--author=user <user@test>",
+            ],
+        );
+        let recorded = f.publish();
+        assert_ne!(recorded, pushed);
+        if later_edit {
+            commit(&f.client, "added", "second edit");
+            assert_eq!(f.run(false, 0, "rebased")["replayed"], 1);
+            assert_eq!(git(&f.client, &["rev-parse", "HEAD^"]), recorded);
+            assert_eq!(git(&f.client, &["show", "HEAD:added"]), "second edit");
+        } else {
+            assert_eq!(f.run(false, 0, "realigned")["replayed"], 0);
+            f.assert_clean(&recorded);
+        }
+    }
+}
+
 #[test]
 fn rewind_with_no_local_work_realigns_and_purges_in_one_run() {
     let f = Fixture::new();
