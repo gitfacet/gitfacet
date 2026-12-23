@@ -1,0 +1,59 @@
+# /etc/systemd/system/gfct-runner.service: long-lived runner, one Docker container per job.
+# When the pool has several machines, also give `register` the pool's key: --encryption-key-file.
+#
+#   sudo useradd --system --home-dir /var/lib/gfct-runner --shell /usr/sbin/nologin gfct-runner
+#   sudo install -d -o gfct-runner -g gfct-runner -m 0700 /var/lib/gfct-runner
+#   read -rs GFCT_RUNNER_TOKEN && export GFCT_RUNNER_TOKEN
+#   sudo --preserve-env=GFCT_RUNNER_TOKEN -u gfct-runner gfct-runner register \
+#     --url https://gitfacet.com --name "$(hostname)" --config /var/lib/gfct-runner/config.json
+#   sudo systemctl enable --now gfct-runner
+[Unit]
+Description=GitFacet self-hosted runner
+Documentation=https://github.com/gitfacet/gitfacet/blob/main/docs/self-hosted-runners.md
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+ExecStart=/usr/local/bin/gfct-runner run --executor docker
+Environment=GFCT_RUNNER_CONFIG=/var/lib/gfct-runner/config.json
+# Not /tmp: PrivateTmp hides it from the Docker daemon.
+Environment=GFCT_RUNNER_WORK_DIR=/var/lib/gfct-runner/work
+User=gfct-runner
+Group=gfct-runner
+# Access to the Docker socket is equivalent to root: dedicate the machine to CI.
+SupplementaryGroups=docker
+StateDirectory=gfct-runner gfct-runner/work
+StateDirectoryMode=0700
+UMask=0077
+
+Restart=always
+RestartSec=10
+# Signal the runner only: it stops the job itself, then reports it as cancelled.
+KillMode=mixed
+TimeoutStopSec=90
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectClock=true
+ProtectControlGroups=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectProc=invisible
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target
