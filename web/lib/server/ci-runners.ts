@@ -2,6 +2,7 @@ import "server-only";
 import { parseFlyCiConfig } from "../fly-ci-config";
 import { createFlyCiClient } from "../fly-ci-runners";
 import type { RunnerTarget } from "../ci-provider";
+import type { ManagedSize } from "../ci-workflow";
 import { parsePrivateKey } from "@/lib/github-app";
 import { InstallationMutationQueue, type StorageTokenProvider } from "@/lib/github-storage";
 import { parseCiRunnerConfig } from "@/lib/github-ci-config";
@@ -158,7 +159,7 @@ export function runnerBackend(target: RunnerTarget) {
       provision: (noSecret: boolean, names: string[]) => github.provisionRunner(target, noSecret, names),
       list: () => github.listSecrets(target),
       remove: (name: string) => github.deleteSecret(target, name),
-      async dispatch(jobId: string, _noSecret: boolean, _names: string[]) {
+      async dispatch(jobId: string, _noSecret: boolean, _names: string[], _size?: ManagedSize) {
         await github.dispatchWorkflow(target, jobId);
         return null;
       },
@@ -183,10 +184,10 @@ export function runnerBackend(target: RunnerTarget) {
       const deleted = await client.deleteSecret(app, name);
       if (deleted.version !== undefined) await recordFlySecretsVersion(app, deleted.version);
     },
-    async dispatch(jobId: string, noSecret: boolean, allowlist: string[]) {
+    async dispatch(jobId: string, noSecret: boolean, allowlist: string[], size?: ManagedSize) {
       const minSecretsVersion = noSecret ? undefined : await readFlySecretsVersion(app);
       return client.launchMachine(app, {
-        jobId, noSecret, allowlist, minSecretsVersion, audience: config.audience, ciUrl: appUrl(), image: config.image,
+        jobId, noSecret, allowlist, minSecretsVersion, size, audience: config.audience, ciUrl: appUrl(), image: config.image,
       });
     },
   };

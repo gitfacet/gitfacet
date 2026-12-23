@@ -18,7 +18,73 @@ pub struct JobSpec {
     pub secrets_from: Option<String>,
     pub run: Vec<String>,
     pub timeout_minutes: u8,
+    /// Requested runner labels, all required. `None` means [`DEFAULT_RUNS_ON`].
+    pub runs_on: Option<Vec<String>>,
+    /// OCI image the job runs in (external runner pools only).
+    pub image: Option<String>,
+    /// Non-secret environment of the job.
+    pub env: Option<BTreeMap<String, String>>,
 }
+
+impl JobSpec {
+    /// Whether the job uses a workflow v2 field, which selects the v2 digest.
+    pub fn uses_v2_fields(&self) -> bool {
+        self.runs_on.is_some() || self.image.is_some() || self.env.is_some()
+    }
+}
+
+/// Runner label of a job without `runs_on`.
+pub const DEFAULT_RUNS_ON: &str = "managed:small";
+const MANAGED_SIZES: [&str; 3] = ["managed:small", "managed:medium", "managed:large"];
+const MAX_LABELS: usize = 8;
+const MAX_ENV_ENTRIES: usize = 50;
+const MAX_ENV_VALUE_BYTES: usize = 4096;
+const MAX_IMAGE_BYTES: usize = 512;
+// Same lists as web/lib/ci-secret-policy.ts: names that configure the runner's loader, shell,
+// HTTP client or Git transport. testdata/workflow-v2.json checks both.
+const RESERVED_ENV_NAMES: [&str; 25] = [
+    "CI",
+    "UID",
+    "EUID",
+    "PPID",
+    "FTP_PROXY",
+    "PATH",
+    "HOME",
+    "PWD",
+    "OLDPWD",
+    "SHLVL",
+    "SHELLOPTS",
+    "ENV",
+    "IFS",
+    "CDPATH",
+    "PS4",
+    "LANG",
+    "LANGUAGE",
+    "TMPDIR",
+    "TZ",
+    "LOCPATH",
+    "CALLBACK_TOKEN",
+    "ALL_PROXY",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+];
+const RESERVED_ENV_PREFIXES: [&str; 14] = [
+    "GITHUB_",
+    "GITFACET_",
+    "FLY_",
+    "LD_",
+    "DYLD_",
+    "BASH",
+    "GIT_",
+    "CURL_",
+    "PYTHON",
+    "SSL_",
+    "LC_",
+    "MALLOC_",
+    "GCONV_",
+    "OPENSSL_",
+];
 
 /// A normalized CI workflow.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +233,9 @@ pub fn parse_workflow(
                 "secrets_from",
                 "run",
                 "timeout_minutes",
+                "runs_on",
+                "image",
+                "env",
             ]
             .contains(&k)
             {
@@ -236,6 +305,19 @@ pub fn parse_workflow(
                 )))
             }
         };
+        let runs_on = parse_runs_on(get("runs_on"), id)?;
+        let image = match get("image") {
+            None => None,
+            Some(Value::String(s)) if valid_image(s) => Some(s.clone()),
+            Some(_) => {
+                return Err(WorkflowError(format!(
+                    "job \"{id}\": image must be an OCI image reference"
+                )))
+            }
+        };
+        // A name also declared in `secrets_from` is not an error here: secrets are declared without
+        // touching the workflow. The control plane skips or refuses such a run.
+        let env = parse_env(get("env"), id)?;
         out.insert(
             id.to_string(),
             JobSpec {
@@ -245,6 +327,9 @@ pub fn parse_workflow(
                 secrets_from,
                 run,
                 timeout_minutes,
+                runs_on,
+                image,
+                env,
             },
         );
     }
@@ -440,8 +525,192 @@ fn parse_run(v: Option<&Value>, id: &str) -> Result<Vec<String>, WorkflowError> 
     }
 }
 
-/// Canonical digest used to bind dispatch and claim to the exact normalized job.
+fn valid_label(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes().enumerate().all(|(i, b)| {
+            b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || i > 0 && matches!(b, b'.' | b'_' | b':' | b'-')
+        })
+}
+fn parse_runs_on(v: Option<&Value>, id: &str) -> Result<Option<Vec<String>>, WorkflowError> {
+    let refused = |what: &str| WorkflowError(format!("job \"{id}\": {what}"));
+    let labels = match v {
+        None => return Ok(None),
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Sequence(xs)) if (1..=MAX_LABELS).contains(&xs.len()) => xs
+            .iter()
+            .map(|x| x.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| refused("runs_on entries must be label strings"))?,
+        _ => {
+            return Err(refused(
+                "runs_on must be a label or a list of 1 to 8 labels",
+            ))
+        }
+    };
+    if labels.iter().any(|label| !valid_label(label)) {
+        return Err(refused("runs_on has an invalid label"));
+    }
+    if labels.iter().collect::<BTreeSet<_>>().len() != labels.len() {
+        return Err(refused("runs_on has a duplicate label"));
+    }
+    if labels.iter().any(|label| label.starts_with("managed:"))
+        && !(labels.len() == 1 && MANAGED_SIZES.contains(&labels[0].as_str()))
+    {
+        return Err(refused(
+            "a managed runner is exactly one of managed:small, managed:medium, managed:large",
+        ));
+    }
+    Ok(Some(labels))
+}
+
+/// `[host[:port]/]path[:tag][@sha256:hex]`, the OCI distribution grammar in ASCII. No character
+/// outside it is accepted, so the reference can never carry a flag, a space or shell syntax.
+fn valid_image(s: &str) -> bool {
+    if s.is_empty() || s.len() > MAX_IMAGE_BYTES {
+        return false;
+    }
+    let name = match s.split_once('@') {
+        None => s,
+        Some((name, digest)) => {
+            let hex = digest.strip_prefix("sha256:").unwrap_or("");
+            if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return false;
+            }
+            name
+        }
+    };
+    let (host, path) = match name.split_once('/') {
+        Some((first, rest)) if first == "localhost" || first.contains(['.', ':']) => {
+            (Some(first), rest)
+        }
+        _ => (None, name),
+    };
+    if host.is_some_and(|host| !valid_image_host(host)) {
+        return false;
+    }
+    let path = match path.split_once(':') {
+        None => path,
+        Some((path, tag)) => {
+            let ok = (1..=128).contains(&tag.len())
+                && tag.bytes().enumerate().all(|(i, b)| {
+                    b.is_ascii_alphanumeric() || b == b'_' || i > 0 && matches!(b, b'.' | b'-')
+                });
+            if !ok {
+                return false;
+            }
+            path
+        }
+    };
+    path.split('/').all(valid_image_component)
+}
+fn valid_image_host(s: &str) -> bool {
+    let (host, port) = match s.split_once(':') {
+        None => (s, None),
+        Some((host, port)) => (host, Some(port)),
+    };
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) && port.is_none_or(|p| (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+}
+/// `[a-z0-9]+` runs joined by `.`, `_`, `__` or any number of `-`.
+fn valid_image_component(s: &str) -> bool {
+    let alnum = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    s.starts_with(alnum)
+        && s.ends_with(alnum)
+        && s.split(alnum).all(|separator| {
+            matches!(separator, "" | "." | "_" | "__") || separator.bytes().all(|b| b == b'-')
+        })
+}
+
+fn valid_env_name(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .enumerate()
+            .all(|(i, b)| b.is_ascii_uppercase() || i > 0 && (b.is_ascii_digit() || b == b'_'))
+        && !RESERVED_ENV_NAMES.contains(&s)
+        && !RESERVED_ENV_PREFIXES.iter().any(|p| s.starts_with(p))
+}
+fn parse_env(
+    v: Option<&Value>,
+    id: &str,
+) -> Result<Option<BTreeMap<String, String>>, WorkflowError> {
+    let refused = |what: &str| WorkflowError(format!("job \"{id}\": {what}"));
+    let map = match v {
+        None => return Ok(None),
+        Some(Value::Mapping(m)) if m.len() <= MAX_ENV_ENTRIES => m,
+        _ => return Err(refused("env must be a mapping of at most 50 entries")),
+    };
+    let mut out = BTreeMap::new();
+    for (name, value) in map {
+        let name = name
+            .as_str()
+            .filter(|name| valid_env_name(name))
+            .ok_or_else(|| refused("env has an invalid or reserved name"))?;
+        let value = value
+            .as_str()
+            .filter(|value| {
+                value.len() <= MAX_ENV_VALUE_BYTES
+                    && !value
+                        .chars()
+                        .any(|c| c < ' ' && c != '\n' && c != '\t' || c == '\u{7f}')
+            })
+            .ok_or_else(|| {
+                refused(&format!(
+                    "env \"{name}\" must be a string of at most 4096 bytes without control characters"
+                ))
+            })?;
+        out.insert(name.to_string(), value.to_string());
+    }
+    Ok(Some(out))
+}
+
+/// v2 layout: `gitfacet.workflow.v2\0`, then for each field its label, its number of values, and
+/// each value preceded by its byte length, all NUL-terminated. Lengths make the encoding injective.
+fn workflow_digest_v2(job: &JobSpec) -> String {
+    let timeout = [job.timeout_minutes.to_string()];
+    let env: Vec<String> = job
+        .env
+        .iter()
+        .flatten()
+        .flat_map(|(name, value)| [name.clone(), value.clone()])
+        .collect();
+    let fields: [(&str, &[String]); 9] = [
+        ("on", &job.on),
+        ("paths", &job.paths),
+        ("run", &job.run),
+        ("as", std::slice::from_ref(&job.as_identity)),
+        ("secrets_from", job.secrets_from.as_slice()),
+        ("timeout_minutes", &timeout),
+        ("runs_on", job.runs_on.as_deref().unwrap_or(&[])),
+        ("image", job.image.as_slice()),
+        ("env", &env),
+    ];
+    let mut bytes = b"gitfacet.workflow.v2\0".to_vec();
+    for (label, values) in fields {
+        bytes.extend_from_slice(format!("{label}\0{}\0", values.len()).as_bytes());
+        for value in values {
+            bytes.extend_from_slice(format!("{}\0{value}\0", value.len()).as_bytes());
+        }
+    }
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Canonical digest used to bind dispatch and claim to the exact normalized job. A job without a
+/// v2 field keeps its v1 digest.
 pub fn workflow_digest(job: &JobSpec) -> String {
+    if job.uses_v2_fields() {
+        return workflow_digest_v2(job);
+    }
     let mut bytes = Vec::new();
     bytes.extend_from_slice(b"gitfacet.workflow.v1\0");
     for (label, values) in [("on", &job.on), ("paths", &job.paths), ("run", &job.run)] {
@@ -581,6 +850,58 @@ mod tests {
             workflow_changed_secret_dirs(Some(old), Some(&new)),
             vec!["app/prod"]
         );
+    }
+
+    /// testdata/workflow-v2.json is also read by web/lib/ci-workflow.test.ts.
+    #[test]
+    fn workflow_v2_vectors_match_typescript() {
+        let vectors: Value =
+            yaml_serde::from_str(include_str!("../testdata/workflow-v2.json")).unwrap();
+        let list = |name: &str| vectors[name].as_sequence().unwrap().clone();
+        let parse = |fields: &str| {
+            let text = format!(
+                "version: 1\njobs:\n  deploy: {{on: push:main, as: agent-deploy, run: [./deploy.sh], {fields}}}\n"
+            );
+            parse_workflow("app/.gitfacet/ci.yaml", &text, "app", &acl())
+        };
+        for vector in list("digests") {
+            let fields = vector["fields"].as_str().unwrap();
+            let workflow = parse(fields).unwrap_or_else(|e| panic!("{fields}: {e}"));
+            assert_eq!(
+                workflow_digest(&workflow.jobs["deploy"]),
+                vector["digest"].as_str().unwrap(),
+                "{fields}"
+            );
+        }
+        for fields in list("rejected") {
+            let fields = fields.as_str().unwrap();
+            assert!(parse(fields).is_err(), "{fields}");
+        }
+        for image in list("images") {
+            assert!(valid_image(image.as_str().unwrap()), "{image:?}");
+        }
+        for image in list("rejected_images") {
+            assert!(!valid_image(image.as_str().unwrap()), "{image:?}");
+        }
+        for name in list("rejected_env_names") {
+            assert!(!valid_env_name(name.as_str().unwrap()), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn workflow_v2_env_has_limits() {
+        let parse = |fields: String| {
+            let text = format!("version: 1\njobs:\n  deploy: {{on: push:main, as: agent-deploy, run: [./deploy.sh], {fields}}}\n");
+            parse_workflow("app/.gitfacet/ci.yaml", &text, "app", &acl())
+        };
+        let entries = |n: usize| {
+            let list: Vec<String> = (0..n).map(|i| format!("V{i}: x")).collect();
+            format!("env: {{{}}}", list.join(", "))
+        };
+        assert!(parse(entries(50)).is_ok());
+        assert!(parse(entries(51)).is_err());
+        assert!(parse(format!("env: {{A: {}}}", "x".repeat(4096))).is_ok());
+        assert!(parse(format!("env: {{A: {}}}", "x".repeat(4097))).is_err());
     }
 
     #[test]

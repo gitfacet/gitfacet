@@ -236,6 +236,13 @@ jobs:
       GH_CI_APP_SLUG: ${{ vars.GH_CI_APP_SLUG }}
       GH_CI_MODE: ${{ vars.GH_CI_MODE }}
       GH_CI_OIDC_AUDIENCE: ${{ vars.GH_CI_OIDC_AUDIENCE }}
+      CI_JOB_OIDC_PRIVATE_KEY: ${{ secrets.CI_JOB_OIDC_PRIVATE_KEY }}
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      FLY_CI_MODE: ${{ vars.FLY_CI_MODE }}
+      FLY_CI_ORG: ${{ vars.FLY_CI_ORG }}
+      FLY_CI_RUNNER_IMAGE: ${{ vars.FLY_CI_RUNNER_IMAGE }}
+      FLY_CI_REGION: ${{ vars.FLY_CI_REGION }}
+      FLY_CI_OIDC_AUDIENCE: ${{ vars.FLY_CI_OIDC_AUDIENCE }}
       GH_STORAGE_MODE: ${{ vars.GH_STORAGE_MODE }}
       GH_STORAGE_APP_ID: ${{ secrets.GH_STORAGE_APP_ID }}
       GH_STORAGE_APP_PRIVATE_KEY: ${{ secrets.GH_STORAGE_APP_PRIVATE_KEY }}

@@ -22,7 +22,7 @@ Everything in [`docs/archive/`](archive/README.md) is historical (kept verbatim 
 | [`webhooks.md`](webhooks.md) | Outbound webhooks: events, payloads, signature verification |
 | [`../formal/README.md`](../formal/README.md) | Formal verification: what is proven, what is tested, what is trusted |
 | [`security/threat-model.md`](security/threat-model.md) | Threat model, with the [audit findings](security/audit-findings.md) |
-| [`ci-byo-runners.md`](ci-byo-runners.md) | Customer-owned CI runner organizations, installation and live smoke tests |
+| [`ci-byo-runners.md`](ci-byo-runners.md) | CI runners: managed sizes, external pools, job identity, and customer-owned GitHub organizations |
 | [`ci.md`](ci.md) | Continuous integration: tasks, Turborepo graph and result cache, parallel run on one machine, measures, switching to a larger machine |
 | [`runbooks/postgres-backup-restore.md`](runbooks/postgres-backup-restore.md) | PostgreSQL encrypted backups, R2 export, restore drill, and disaster recovery |
 | [`ai-reviewer.md`](ai-reviewer.md) | OpenRouter pull-request reviewer, secret setup, and runner cost comparison |

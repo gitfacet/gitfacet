@@ -1,0 +1,131 @@
+{
+  "digests": [
+    {
+      "fields": "timeout_minutes: 15",
+      "digest": "b033d5698e1105596ce8d19d2df9864083baed76e409ed6bde9c88f2836e5705"
+    },
+    {
+      "fields": "runs_on: managed:small",
+      "digest": "13e00246c6f94d4984439969f4955a0edb3f7de5f16d534826e8308ff3bd2290"
+    },
+    {
+      "fields": "runs_on: [linux, gpu:a100]",
+      "digest": "36108e0b0772deb4ded98479ce4bea8affbb8300fe43161befea1d2a1c614c47"
+    },
+    {
+      "fields": "runs_on: linux, image: 'ghcr.io/acme/build:1.2@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
+      "digest": "caee93efe99bce3a208e157f9dddd77055a2ffff2e8bbb1da12446c9aaf97a53"
+    },
+    {
+      "fields": "env: {}",
+      "digest": "06670d36e1de953240c0f60dd94842e78893f7525769a560f433f139c4963493"
+    },
+    {
+      "fields": "secrets_from: app/prod, runs_on: linux, env: {ZED: '1', A_B: \"h\u00e9llo\\nworld\", A1: ''}",
+      "digest": "8bd787160c5d0883819371a50ce8e283dc77ee9391f95a102d88608d1c41d3f7"
+    },
+    {
+      "fields": "secrets_from: app/prod, env: {DEPLOY_TOKEN: x}",
+      "digest": "e83ebe3889bae0ee63edd9c174185ce1a63c89d17518c8ba629e5c56ad1c3e47"
+    }
+  ],
+  "rejected": [
+    "runs_on: []",
+    "runs_on: 1",
+    "runs_on: Linux",
+    "runs_on: -linux",
+    "runs_on: [linux, linux]",
+    "runs_on: [a, b, c, d, e, f, g, h, i]",
+    "runs_on: [linux, 1]",
+    "runs_on: managed:huge",
+    "runs_on: [managed:small, linux]",
+    "runs_on: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
+    "image: ''",
+    "image: 1",
+    "image: [node]",
+    "env: []",
+    "env: {A: 1}",
+    "env: {A: true}",
+    "env: {a: x}",
+    "env: {A: \"x\\0y\"}",
+    "env: {A: \"x\\e[0m\"}",
+    "runner: linux"
+  ],
+  "images": [
+    "node",
+    "node:22",
+    "node:22-alpine",
+    "library/node",
+    "ghcr.io/acme/build",
+    "localhost/x",
+    "localhost:5000/a/b:latest",
+    "registry:5000/x",
+    "node@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "a.b.c/x__y/z--w:T_1.2-3",
+    "1/2"
+  ],
+  "rejected_images": [
+    "",
+    "-node",
+    "--privileged",
+    "node latest",
+    "node;id",
+    "$(id)",
+    "`id`",
+    "node\n",
+    "node:",
+    "node:-x",
+    "node@sha256:abc",
+    "node@sha512:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "Node",
+    "acme//x",
+    "/node",
+    "node/",
+    "a..b",
+    "a___b",
+    "node|x",
+    "ghcr.io/",
+    "ghcr.io:/x",
+    "-h.io/x",
+    "h-.io/x",
+    "ghcr.io:123456/x",
+    "node:a:b",
+    "caf\u00e9",
+    "https://ghcr.io/x",
+    "node:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  ],
+  "rejected_env_names": [
+    "FTP_PROXY",
+    "UID",
+    "EUID",
+    "PPID",
+    "PATH",
+    "HOME",
+    "CI",
+    "ENV",
+    "IFS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "CALLBACK_TOKEN",
+    "GITFACET_ID_TOKEN",
+    "GITHUB_TOKEN",
+    "FLY_APP_NAME",
+    "LD_PRELOAD",
+    "DYLD_INSERT_LIBRARIES",
+    "BASH_ENV",
+    "GIT_SSH_COMMAND",
+    "CURL_HOME",
+    "PYTHONPATH",
+    "SSL_CERT_FILE",
+    "LC_ALL",
+    "1A",
+    "_A",
+    "a",
+    "A-B",
+    "",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  ]
+}

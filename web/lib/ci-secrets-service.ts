@@ -1,5 +1,6 @@
 import { safeFlySecret } from "./fly-ci-runners.ts";
 import { z } from "zod";
+import { validCiphertext } from "./ci-runner-pools.ts";
 import { StaleCiPublicKeyError, validSecretName } from "./ci-secret-policy.ts";
 
 export const opaqueSecretResponse = () => Response.json({ error: "not_found", message: "Not found" }, { status: 404, headers: { "Cache-Control": "no-store" } });
@@ -10,7 +11,9 @@ const putSchema = z.union([
 ]);
 const deleteSchema = z.strictObject({ folder: folderSchema, name: z.string() });
 
-export type SecretContext = { mode?: "fly_vault" | "sealed_box"; folder: string; names: string[]; target: unknown; repoId: string; repo?: unknown };
+export type SecretContext = { mode?: "fly_vault" | "sealed_box"; folder: string; names: string[]; target: unknown; repoId: string; repo?: unknown;
+  /** External pool: the value becomes an environment variable of the runner, as on Fly. */
+  reservedNames?: boolean };
 export type SecretServiceDeps = {
   authorize: (folder: string) => Promise<SecretContext | null>;
   folders?: () => Promise<string[] | null>;
@@ -65,7 +68,8 @@ export async function handleSecretsPut(request: Request, deps: SecretServiceDeps
   const context = await deps.authorize(parsed.data.folder);
   if (!context) return opaqueSecretResponse();
   if ((context.mode === "fly_vault") !== ("value" in parsed.data)) return invalid();
-  if ("value" in parsed.data && !safeFlySecret(parsed.data.name)) return invalid();
+  if (("value" in parsed.data || context.reservedNames) && !safeFlySecret(parsed.data.name)) return invalid();
+  if (context.reservedNames && !("value" in parsed.data) && !validCiphertext(parsed.data.encrypted_value)) return invalid();
   if (!context.names.includes(parsed.data.name) && context.names.length >= 100) return noStore({ error: "quota", message: "A folder may declare at most 100 CI secrets." }, { status: 422 });
   try {
     await deps.runner.provision(context); await deps.record?.(context);

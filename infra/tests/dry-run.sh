@@ -1208,6 +1208,26 @@ ci_env_invalid() {
     grep -q 'GH_CI_MODE.*github.*disabled' "$work/ci-invalid.err"
 }
 check "tofu-env.sh: invalid CI mode fails with allowed modes" ci_env_invalid
+fly_env() {
+  # shellcheck disable=SC2016 # read the exported variables in the isolated child
+  env -i PATH="$PATH" HOME="${HOME:-/tmp}" "$@" bash -c '
+    source "$1"
+    jq -cn "[env.TF_VAR_ci_job_oidc_private_key, env.TF_VAR_fly_api_token, env.TF_VAR_fly_ci_org, env.TF_VAR_fly_ci_runner_image, env.TF_VAR_fly_ci_region, env.TF_VAR_fly_ci_oidc_audience]"
+  ' _ "$root/infra/scripts/tofu-env.sh"
+}
+fly_values=(FLY_API_TOKEN=canary-token FLY_CI_ORG=ci-org FLY_CI_RUNNER_IMAGE=ghcr.io/gitfacet/ci-runner:v2)
+fly_env_modes() {
+  local off='[null,null,null,null,null,null]' key_only='["canary-key",null,null,null,null,null]'
+  [[ $(fly_env) == "$off" &&
+     $(fly_env CI_JOB_OIDC_PRIVATE_KEY=canary-key) == "$key_only" &&
+     $(fly_env FLY_CI_MODE=disabled CI_JOB_OIDC_PRIVATE_KEY=canary-key "${fly_values[@]}") == "$key_only" &&
+     $(fly_env CI_JOB_OIDC_PRIVATE_KEY=canary-key FLY_CI_REGION=fra "${fly_values[@]}") == \
+       '["canary-key","canary-token","ci-org","ghcr.io/gitfacet/ci-runner:v2","fra",""]' &&
+     $(fly_env "${fly_values[@]}" 2>"$work/fly-partial.err") == "$off" ]] &&
+    [[ $(cat "$work/fly-partial.err") == "Warning: managed CI disabled; missing CI_JOB_OIDC_PRIVATE_KEY" ]] &&
+    ! fly_env FLY_CI_MODE=mock >/dev/null 2>&1
+}
+check "tofu-env.sh: managed CI needs its three settings and the job identity key" fly_env_modes
 ci_workflow_env() {
   python3 - "$1" "$2" <<'PY2'
 import json, subprocess, sys
@@ -1227,10 +1247,15 @@ for job, env in jobs.items():
             name = "GH_CI_" + key
             if env.get(name) != "${{ %s.%s }}" % (source, name):
                 sys.exit(f"{job}: expected {source}.{name}")
+    for source, names in (("secrets", ("CI_JOB_OIDC_PRIVATE_KEY", "FLY_API_TOKEN")),
+                          ("vars", ("FLY_CI_MODE", "FLY_CI_ORG", "FLY_CI_RUNNER_IMAGE", "FLY_CI_REGION", "FLY_CI_OIDC_AUDIENCE"))):
+        for name in names:
+            if env.get(name) != "${{ %s.%s }}" % (source, name):
+                sys.exit(f"{job}: expected {source}.{name}")
 PY2
 }
-check "cd-saas.yml: each storage job passes all seven CI settings" ci_workflow_env "$wf/cd-saas.yml" 4
-check "infra-ci.yml: each storage job passes all seven CI settings" ci_workflow_env "$wf/infra-ci.yml" 1
+check "cd-saas.yml: each storage job passes all CI settings" ci_workflow_env "$wf/cd-saas.yml" 4
+check "infra-ci.yml: each storage job passes all CI settings" ci_workflow_env "$wf/infra-ci.yml" 1
 no_forbidden_github_secrets() {
   ! grep -Eq '(secrets|vars)\.(GITHUB_APP_|GITHUB_STORAGE_|GITHUB_CI_)|set_secret GITHUB_|set_variable GITHUB_|gh (secret|variable) set GITHUB_' \
     "$wf/infra-ci.yml" "$wf/cd-saas.yml" "$root/infra/github-app/create-app.sh" "$root/infra/github-app/create-storage-app.sh"
@@ -2293,7 +2318,7 @@ for env in staging prod; do
   check "$env: planned variable names match what the images require and read" \
     python3 "$root/infra/tests/service-env.py" "$dir/variable-names.json" "$root"
   check "$env: no CI names on web without an App" jq -e \
-    '.web | all(startswith("GITHUB_CI_") | not)' "$dir/variable-names.json"
+    '.web | all(startswith("GITHUB_CI_") or startswith("FLY_") or startswith("CI_JOB_") | not)' "$dir/variable-names.json"
   check "$env: web variables remain visible without an App" jq -e \
     '.resource_changes[] | select(.type == "railway_service" and .name == "web") |
      .change.after_sensitive.variables != true' "$dir/show.json"
@@ -2326,6 +2351,25 @@ for env in staging prod; do
     check "$env: partial GitHub CI App setting $ci_trigger is refused (rc=$ci_rc)" \
       test "$ci_rc" = 1
   done
+  fly_plan() {
+    TF_VAR_ci_job_oidc_private_key=fly-canary-key TF_VAR_fly_api_token=${1-fly-canary-token} TF_VAR_fly_ci_org=ci-org \
+      TF_VAR_fly_ci_runner_image=ghcr.io/gitfacet/ci-runner:v2 \
+      "$tofu_bin" -chdir="$dir" plan -refresh=false -input=false -target=module.railway \
+        -var-file=dry.tfvars.json -out=fly.plan -no-color >"$dir/fly-plan.out" 2>&1 &&
+      "$tofu_bin" -chdir="$dir" show -json fly.plan >"$dir/fly-show.json" 2>>"$work/tofu.log" &&
+      jq '.planned_values.outputs.variable_names.value' "$dir/fly-show.json" >"$dir/variable-names-fly.json"
+  }
+  added_to_web() {
+    jq -es --argjson names "$1" '.[1] == (.[0] | .web |= (. + $names | sort))' "$dir/variable-names.json" "$dir/variable-names-fly.json"
+  }
+  check "$env: plan with a job identity key and no Fly token" fly_plan ""
+  check "$env: only the job identity key is added to web" added_to_web '["CI_JOB_OIDC_PRIVATE_KEY"]'
+  check "$env: plan with managed Fly CI" fly_plan
+  check "$env: only the managed CI names are added to web" added_to_web \
+    '["CI_JOB_OIDC_PRIVATE_KEY", "FLY_API_TOKEN", "FLY_CI_MODE", "FLY_CI_ORG", "FLY_CI_RUNNER_IMAGE"]'
+  check "$env: managed CI variable names pass service-env.py" \
+    python3 "$root/infra/tests/service-env.py" "$dir/variable-names-fly.json" "$root"
+  check "$env: managed CI secret canaries are absent from plan text" plan_text_omits "$dir" fly.plan fly-canary-
   # Exercise the non-empty Grafana configuration as well as the default-empty path. The header
   # is sensitive in OpenTofu, so the plan must succeed while redacting its base64 token.
   otel_plan="$dir/otel.plan"

@@ -18,7 +18,8 @@ done
 callback_token=$(jq -er '.callback_token' <<<"$claim")
 conclusion=failure
 output=
-masks=("$callback_token" "$oidc")
+id_token=$(jq -r '.id_token // empty' <<<"$claim")
+masks=("$callback_token" "$oidc" "$id_token")
 
 # Called indirectly by the EXIT trap on every path after claim.
 # shellcheck disable=SC2317
@@ -53,7 +54,16 @@ while IFS= read -r name; do
   allowed["$name"]=1
   masks+=("${!name-}")
 done < <(jq -r '.allowlist_json[]' <<<"$claim")
-unset claim token raw oidc
+# Applied to the job's shell only, never to this script. GITFACET_ID_TOKEN comes last and wins.
+job_env=()
+while read -r name value; do
+  [[ $name =~ ^[A-Z][A-Z0-9_]{0,63}$ && $name != GITFACET_* && ! ${allowed[$name]+yes} ]] || exit 1
+  # The trailing dot keeps final newlines, which a command substitution would drop.
+  value=$(printf '%s' "$value" | base64 --decode; printf .)
+  job_env+=("$name=${value%.}")
+done < <(jq -r '(.env // {}) | to_entries[] | "\(.key) \(.value | @base64)"' <<<"$claim")
+if [[ -n $id_token ]]; then job_env+=("GITFACET_ID_TOKEN=$id_token"); fi
+unset claim token raw oidc id_token value
 
 # GitFacet's single-use token pins HEAD to the service facet for head_sha.
 # Its filtered commit can have a different object id than the upstream commit.
@@ -72,7 +82,7 @@ done < <(compgen -e)
 # draining excess output so a verbose job never fails with SIGPIPE.
 set +e
 tmp_out=$(mktemp)
-timeout --kill-after=5s "${timeout_minutes}m" bash -euo pipefail -c "$commands" 2>&1 |
+timeout --kill-after=5s "${timeout_minutes}m" env "${job_env[@]}" bash -euo pipefail -c "$commands" 2>&1 |
   python3 -I -c '
 import base64, os, re, sys
 with os.fdopen(3, "rb") as mf:
