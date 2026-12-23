@@ -95,32 +95,100 @@ fn two_runners_with_the_pool_key_both_decrypt_the_same_secret() {
 }
 
 #[test]
+fn the_pool_key_never_reaches_the_job_or_the_logs() {
+    let mock = Mock::start();
+    let path = mock.dir.path().join("pool.key");
+    let public = public_key(&keygen(&path));
+    let private = std::fs::read_to_string(&path).unwrap().trim().to_owned();
+    let registered = mock
+        .runner(&["register", "--url", &mock.url, "--name", "x", "--ephemeral"])
+        .args(["--token", REGISTRATION_TOKEN, "--encryption-key-file"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_ok(&registered);
+    let identity: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(mock.config()).unwrap()).unwrap();
+    assert_eq!(identity["encryption_private_key_b64"], private);
+    // As the documentation requires with sandbox-shell: the job has the runner's user id.
+    std::fs::remove_file(&path).unwrap();
+
+    // The log filter does not know the runner's keys, so a leaked key would show up here.
+    mock.offer(
+        r#"env
+find .. -type f -not -path '*/.git/objects/*' -exec cat {} +
+echo "dumped ${#KEY}""#,
+        json!({ "allowlist_json": ["KEY"], "sealed_secrets": { "KEY": seal_for(&public, "value") } }),
+    );
+    let ran = mock
+        .runner(&["run", "--executor", "sandbox-shell"])
+        .output()
+        .unwrap();
+    assert_ok(&ran);
+    let (conclusion, logs) = mock.callback();
+    assert_eq!(conclusion, "success", "{logs}");
+    // The dump did cover the environment and the files of the job.
+    for expected in ["KEY=[REDACTED]", "hello from the repo", "dumped 5"] {
+        assert!(logs.contains(expected), "{expected}: {logs}");
+    }
+
+    let signing = identity["signing_private_key_b64"].as_str().unwrap();
+    let hex = |key: &str| -> String {
+        let bytes = STANDARD.decode(key).unwrap();
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    };
+    let printed = [registered.stdout, registered.stderr, ran.stdout, ran.stderr].concat();
+    let printed = String::from_utf8(printed).unwrap();
+    for key in [private.clone(), hex(&private), signing.into(), hex(signing)] {
+        assert!(!logs.contains(&key), "a private key reached the job");
+        assert!(!printed.contains(&key), "a private key was printed");
+    }
+}
+
+#[test]
+fn without_a_key_file_each_runner_makes_its_own_encryption_key() {
+    let mock = Mock::start();
+    mock.register(&[]);
+    mock.register(&["--ephemeral"]);
+    let state = mock.state.lock().unwrap();
+    let key = |runner: usize| &state.registrations[runner]["encryption_public_key_b64"];
+    assert!(key(0).is_string());
+    assert_ne!(key(0), key(1));
+}
+
+#[test]
 fn an_unsafe_or_invalid_key_file_is_refused_before_registration() {
     let mock = Mock::start();
     let path = mock.dir.path().join("pool.key");
     public_key(&keygen(&path));
     let private = std::fs::read_to_string(&path).unwrap();
-    let refused = |mode: u32, message: &str| {
+    let set_mode = |mode: u32| {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let refused = |case: &str, message: &str| {
         let output = mock
             .runner(&["register", "--url", &mock.url, "--name", "x"])
             .args(["--token", REGISTRATION_TOKEN, "--encryption-key-file"])
             .arg(&path)
             .output()
             .unwrap();
-        assert!(!output.status.success(), "{mode:o}");
+        assert!(!output.status.success(), "{case}");
         let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.contains(message), "{mode:o}: {stderr}");
+        assert!(stderr.contains(message), "{case}: {stderr}");
         assert!(!stderr.contains(private.trim()));
     };
-    for mode in [0o640, 0o604, 0o620] {
-        refused(mode, "accessible to other users");
+    for mode in [0o644, 0o640, 0o604, 0o620] {
+        set_mode(mode);
+        refused(&format!("{mode:o}"), "accessible to other users");
     }
+    set_mode(0o600);
     std::fs::write(&path, "c2hvcnQ=\n").unwrap();
-    refused(0o600, "keygen-encryption");
+    refused("short key", "keygen-encryption");
     std::fs::remove_file(&path).unwrap();
+    refused("missing file", "cannot read");
     std::fs::create_dir(&path).unwrap();
-    refused(0o700, "cannot read");
+    set_mode(0o700);
+    refused("directory", "cannot read");
 
     // The single-use registration token was not spent.
     assert!(mock.state.lock().unwrap().registrations.is_empty());
