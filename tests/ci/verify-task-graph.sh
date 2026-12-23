@@ -184,7 +184,7 @@ echo "ok  CI_HEAVY_RUNNER change: re-runs all $(printf '%s\n' $ALL | wc -l | tr 
   }
   both="acl-integration acl-unit"
   check_acl server/crates/core/src/person_id_vectors.json ""
-  check_acl server/crates/acl/tests/fixtures/demo/.permissions acl-integration
+  check_acl server/crates/acl/tests/fixtures/demo/.permissions.fixture acl-integration
   check_acl server/crates/acl/tests/compile.rs acl-integration
   check_acl server/crates/acl/src/resolve.rs "$both"
   check_acl server/crates/acl/Cargo.toml "$both"

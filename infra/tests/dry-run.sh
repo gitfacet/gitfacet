@@ -8,6 +8,7 @@
 # rejections before any API call).
 # Step 8: OpenTofu root validity and unified Railway web domain contract.
 # Step 10: Cloudflare invariants of the workflows and scripts (no GoDaddy left).
+# Step 17c: break-glass-redeploy.sh against a fake tofu and the Railway mock.
 # Step 19: railway-inventory.sh against the mock, and infra-ci.yml inventory gating.
 # Step 20: the frozen oss-demo root remains covered by offline plans.
 # Step 21: modules/railway domain switch (existing roots unchanged), stress root, teardown guard,
@@ -2797,6 +2798,125 @@ check "assert-railway-deployments.sh: Railway unreachable fails closed (rc=$rc)"
 health /nonexistent
 # shellcheck disable=SC2016 # expanded by eval
 check "assert-railway-deployments.sh: unreadable state fails closed (rc=$rc)" eval '[[ $rc == 1 ]] && grep -q "cannot read the Railway services" "$work/health.out"'
+
+# ---------------------------------------------------------------- 17c. break-glass redeployment
+# break-glass-redeploy.sh, run from an operator's machine when cd-saas.yml cannot be: changes nothing
+# without --execute and the project name, accepts only a plan that changes the images of web and
+# gateway, never prints a secret, and its Railway API fallback stops at the first failed deployment.
+echo "== 17c. break-glass-redeploy.sh"
+bg_image() { printf 'ghcr.io/gitfacet/gitfacet-%s@sha256:%s' "$1" "$(printf "$2%.0s" {1..64})"; }
+bg_web_old=$(bg_image web 2) bg_web_new=$(bg_image web 4) bg_web_dead=$(bg_image web d)
+bg_gw_old=$(bg_image gateway-saas 1) bg_gw_new=$(bg_image gateway-saas 3)
+cat >"$fake_bin/bg-tofu" <<'FAKETOFU'
+#!/usr/bin/env bash
+# Fake tofu: `show -json <plan>` answers BG_PLAN, `show -json` the state BG_STATE; calls are logged.
+echo "$*" >>"${BG_LOG:?}"
+case "$*" in
+  "version -json") jq -n --arg v "${BG_TOFU_VERSION:?}" '{terraform_version: $v}' ;;
+  *" output "*"deployed_images") jq -n --arg w "$BG_WEB_OLD" --arg g "$BG_GW_OLD" '{web: $w, gateway: $g}' ;;
+  *" show -json") cat "$BG_STATE" ;;
+  *" show "*"-json "*) cat "$BG_PLAN" ;;
+  *" plan "*) if [[ -n ${BG_PLAN_FAILS:-} ]]; then echo "Error: $RAILWAY_API_TOKEN refused by $PG_CONN_STR"; exit 1; fi ;;
+  *" init "* | *" apply "*) echo "module.railway.railway_service.web: fake" ;;
+  *) echo "fake tofu: unexpected call: $*" >&2; exit 1 ;;
+esac
+FAKETOFU
+chmod +x "$fake_bin/bg-tofu"
+# shellcheck disable=SC2016 # expanded by the generated script
+printf '#!/usr/bin/env bash\necho "smoke $*" >>"%s"\nexit "${BG_SMOKE_RC:-0}"\n' "$work/bg.log" >"$work/bg-smoke.sh"
+railway_state "$work/bg-state.json" svc-status-SUCCESS-gateway svc-status-SUCCESS-web
+bg_plan() { # bg_plan <jq filter changing the accepted plan>
+  jq -n --arg wo "$bg_web_old" --arg wn "$bg_web_new" --arg go "$bg_gw_old" --arg gn "$bg_gw_new" '
+    def service($name; $old; $new): {address: "module.railway.railway_service.\($name)", mode: "managed", type: "railway_service",
+      change: ({variables: {PORT: "1"}, secret_variable_names: ["A", "B"], live_changes: [],
+          deploy: {registry_credentials: {password: "canary-plan"}}} as $s
+        | {actions: ["update"], before: ($s + {source: {image: {image: $old}}}), after: ($s + {source: {image: {image: $new}}}), after_unknown: {}})};
+    {format_version: "1.2", errored: false, resource_changes: [service("web"; $wo; $wn), service("gateway"; $go; $gn),
+      {address: "module.railway.railway_database.postgres", mode: "managed", change: {actions: ["no-op"]}}]}' | jq "$1" >"$work/bg-plan.json"
+}
+bg() { # bg <arguments…> -> output in $work/bg.out, rc in $rc, fake tofu and smoke calls in $work/bg.log
+  : >"$work/bg.log"
+  env RAILWAY_API_TOKEN=canary-railway RAILWAY_WORKSPACE_ID=ws-break-glass PG_CONN_STR=postgres://u:canary-pg@db.test/state \
+    CLOUDFLARE_API_TOKEN=canary-cloudflare CLOUDFLARE_ZONE_ID=z GHCR_PULL_USERNAME=u GHCR_PULL_TOKEN=canary-ghcr \
+    BETTER_AUTH_SECRET=canary-auth GH_APP_ID=1 GH_APP_PRIVATE_KEY=canary-key \
+    TOFU="$fake_bin/bg-tofu" BG_LOG="$work/bg.log" BG_PLAN="$work/bg-plan.json" BG_STATE="$work/bg-state.json" \
+    BG_WEB_OLD="$bg_web_old" BG_GW_OLD="$bg_gw_old" BG_TOFU_VERSION="$(sed -n 's/^OPENTOFU_VERSION=//p' "$root/infra/versions.tofu.env")" \
+    BREAK_GLASS_SMOKE="$work/bg-smoke.sh" BREAK_GLASS_POLL_INTERVAL=0 \
+    bash "$root/infra/scripts/break-glass-redeploy.sh" "$@" >"$work/bg.out" 2>&1 && rc=0 || rc=$?
+  ! grep -q canary "$work/bg.out" || ko "break-glass: a secret was printed by: $*"
+}
+bg_confirm=(--execute --confirm gitfacet-saas-prod)
+bg_applied() { grep -q ' apply ' "$work/bg.log"; }
+bg_mutations() { since "$n" | jq -sc '[.[] | select(.kind == "mutation") | .operation]'; }
+
+n=$(ncalls)
+bg --web-image "$bg_web_new" --gateway-image "$bg_gw_new" --offline
+check "break-glass: offline dry run accepted, nothing contacted (rc=$rc)" test "$rc" = 0 -a "$(ncalls)" = "$n" -a "$(grep -vc 'version -json' "$work/bg.log")" = 0
+bg_usage=''
+for args in "" "--web-image $bg_gw_new" "--gateway-image $bg_web_new" "--web-image ghcr.io/gitfacet/gitfacet-web:latest" \
+  "--web-image $bg_web_new --execute" "--web-image $bg_web_new --execute --confirm gitfacet-saas" \
+  "--web-image $bg_web_new --dry-run ${bg_confirm[*]}" "--web-image $bg_web_new --env demo" "--web-image $bg_web_new --method ssh"; do
+  # shellcheck disable=SC2086 # one word per argument
+  bg $args
+  bg_usage+="$rc "
+done
+check "break-glass: swapped or tag-only images, execution without the exact project name, unknown values: usage error" \
+  test "$bg_usage" = "64 64 64 64 64 64 64 64 64 "
+check "break-glass: usage errors contact nothing" test "$(ncalls)" = "$n"
+
+bg_plan .
+bg --web-image "$bg_web_new" --gateway-image "$bg_gw_new"
+# shellcheck disable=SC2016 # expanded by eval
+check "break-glass: dry run is the default, shows old and new images, applies nothing (rc=$rc)" \
+  eval '[[ $rc == 0 ]] && grep -Fq "web: $bg_web_old -> $bg_web_new" "$work/bg.out" && grep -Fq "gateway: $bg_gw_old -> $bg_gw_new" "$work/bg.out" && ! bg_applied && ! grep -q "^smoke" "$work/bg.log"'
+# shellcheck disable=SC2016 # expanded by eval
+check "break-glass: dry run takes no state lock and creates no state" \
+  eval 'grep -q " plan .*-lock=false" "$work/bg.log" && grep -q " init .*skip_schema_creation=true" "$work/bg.log"'
+bg --web-image "$bg_web_new" --gateway-image "$bg_gw_new" "${bg_confirm[@]}"
+# shellcheck disable=SC2016 # expanded by eval
+check "break-glass: --execute applies the checked plan file, then runs the smoke check (rc=$rc)" \
+  eval '[[ $rc == 0 ]] && grep -Eq " apply .*/plan\.bin$" "$work/bg.log" && [[ $(tail -n 1 "$work/bg.log") == "smoke https://git.gitfacet.com https://gitfacet.com/api/auth gfct" ]]'
+BG_SMOKE_RC=1 bg --web-image "$bg_web_new" --gateway-image "$bg_gw_new" "${bg_confirm[@]}"
+check "break-glass: redeployed but not answering: exit 3 (rc=$rc)" test "$rc" = 3
+BG_PLAN_FAILS=1 bg --web-image "$bg_web_new" "${bg_confirm[@]}"
+# shellcheck disable=SC2016 # expanded by eval
+check "break-glass: OpenTofu error shown with secrets masked, nothing applied (rc=$rc)" \
+  eval '[[ $rc == 1 ]] && grep -Fq "Error: *** refused by" "$work/bg.out" && ! bg_applied'
+
+bg_refused_for() { [[ $rc == 1 ]] && grep -Fq "$1" "$work/bg.out" && ! bg_applied; }
+bg_refused() { # bg_refused <label> <jq filter> <reason>
+  bg_plan "$2"
+  bg --web-image "$bg_web_new" --gateway-image "$bg_gw_new" "${bg_confirm[@]}"
+  check "break-glass: plan refused: $1 (rc=$rc)" bg_refused_for "$3"
+}
+bg_refused "a deployment variable missing on this machine" 'del(.resource_changes[0].change.after.variables.PORT)' 'would also change variables (PORT)'
+bg_refused "a secret missing on this machine" '.resource_changes[0].change.after.secret_variable_names = ["A"]' 'would also change secret variables -B'
+bg_refused "another registry token" '.resource_changes[1].change.after.deploy.registry_credentials.password = "canary-other"' 'would also change deploy (registry_credentials)'
+bg_refused "an image other than the requested one" '.resource_changes[0].change.after.source.image.image = "x"' 'the planned image is not the requested one'
+bg_refused "a value unknown until the apply" '.resource_changes[0].change.after_unknown = {variables: true}' 'variables is unknown until the apply'
+bg_refused "a service replaced" '.resource_changes[1].change.actions = ["delete", "create"]' 'only an in-place update is accepted'
+bg_refused "another resource changed" '.resource_changes[2].change.actions = ["update"]' 'only web and gateway may change'
+bg_refused "a service absent from the plan" 'del(.resource_changes[1])' 'railway_service.gateway: not in the plan'
+bg_refused "an errored plan" '.errored = true' 'not a complete plan'
+
+n=$(ncalls)
+bg --method railway-api --web-image "$bg_web_new" --gateway-image "$bg_gw_new"
+# shellcheck disable=SC2016 # expanded by eval
+check "break-glass railway-api: dry run reads the current images and mutates nothing (rc=$rc)" \
+  eval '[[ $rc == 0 && $(bg_mutations) == "[]" ]] && grep -Fq "web: $bg_web_old -> $bg_web_new" "$work/bg.out"'
+n=$(ncalls)
+bg --method railway-api --web-image "$bg_web_dead" --gateway-image "$bg_gw_new" "${bg_confirm[@]}"
+# shellcheck disable=SC2016 # expanded by eval
+check "break-glass railway-api: web fails, the gateway is not touched (rc=$rc)" \
+  eval '[[ $rc == 1 && $(bg_mutations) == "[\"ServiceInstanceUpdate\",\"ServiceInstanceDeployV2\"]" ]] && grep -q "web: deployment .* is FAILED" "$work/bg.out" && [[ ! -s $work/bg.log ]]'
+n=$(ncalls)
+bg --method railway-api --web-image "$bg_web_new" --gateway-image "$bg_gw_new" "${bg_confirm[@]}"
+# shellcheck disable=SC2016 # expanded by eval
+check "break-glass railway-api: both services redeployed, smoke check, state warning (rc=$rc)" \
+  eval '[[ $rc == 0 && $(bg_mutations) == "[\"ServiceInstanceUpdate\",\"ServiceInstanceDeployV2\",\"ServiceInstanceUpdate\",\"ServiceInstanceDeployV2\"]" ]] && grep -q "state still records the previous images" "$work/bg.out" && grep -q "^smoke" "$work/bg.log"'
+bg --method railway-api --web-image "$bg_web_new"
+# shellcheck disable=SC2016 # expanded by eval
+check "break-glass railway-api: the new image is the one recorded on Railway" eval 'grep -Fq "web: $bg_web_new -> $bg_web_new" "$work/bg.out"'
 
 # ---------------------------------------------------------------- 19. Railway inventory
 # railway-inventory.sh against the mock: readable table, one read-only query with no secret-bearing

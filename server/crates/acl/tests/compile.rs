@@ -5,6 +5,17 @@ use std::path::Path;
 
 use acl::{Acl, Claimed, DirectoryError, Role};
 
+/// Fixture rules are stored as `.permissions.fixture`: GitFacet would enforce a tracked
+/// `.permissions` as a real rule of this repository.
+fn tree_name(name: String) -> String {
+    assert_ne!(name, ".permissions", "store it as .permissions.fixture");
+    if name == ".permissions.fixture" {
+        ".permissions".into()
+    } else {
+        name
+    }
+}
+
 fn load(root: &Path) -> Acl {
     fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, String)>) {
         for e in std::fs::read_dir(dir).unwrap() {
@@ -13,6 +24,7 @@ fn load(root: &Path) -> Acl {
             if name == ".git" {
                 continue;
             }
+            let name = tree_name(name);
             let p = if rel.is_empty() {
                 name.clone()
             } else {
