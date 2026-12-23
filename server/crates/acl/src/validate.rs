@@ -10,15 +10,16 @@ use crate::push_policy::{
     validate_permissions, NO_ADMIN, NO_LOCAL_ADMIN, NO_SPECIAL_FILES, UNUSABLE_TARGET,
 };
 use crate::resolve::{base_name, parent_dir};
-use crate::symlink::{is_policy_path, resolve_chain, Audience, Broken, Node};
+use crate::symlink::{is_policy_path, resolve_chain, resolve_read_target, Audience, Node};
 use crate::workflow::{is_workflow_variant, parse_workflow, workflow_dir_or_root};
 use crate::{parse_permissions, Acl, SymlinkPolicy};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TreeFile {
     pub path: String,
+    /// Bytes of the file, or of the target of a symbolic link.
     pub size: u64,
-    /// Text of a policy file, or target of a symbolic link.
+    /// Text of a policy file, or target of a symbolic link; `None` when it is not UTF-8.
     pub text: Option<String>,
     pub is_symlink: bool,
     pub is_submodule: bool,
@@ -106,17 +107,19 @@ fn check_links(files: &[TreeFile], acl: Option<&Acl>, issues: &mut Vec<Validatio
         .iter()
         .filter(|f| f.is_symlink && !is_policy_path(&f.path))
     {
+        // As for a push: the reason when the target itself is wrong, one answer for the rest.
+        if let Err(why) = resolve_read_target(&f.path, f.size, f.text.as_deref()) {
+            issue(issues, safe_path(&f.path), why.explanation());
+            continue;
+        }
         let chain = resolve_chain(&f.path, |p| {
             Ok::<_, std::convert::Infallible>(nodes.get(p).cloned())
         });
         let Ok(chain) = chain;
-        let why = match chain {
-            Err(Broken::Target(why)) => why.explanation(),
-            Err(_) => UNUSABLE_TARGET,
-            Ok(chain) if audience.as_mut().is_some_and(|a| !a.covers(&chain)) => UNUSABLE_TARGET,
-            Ok(_) => continue,
-        };
-        issue(issues, safe_path(&f.path), why);
+        let usable = chain.is_ok_and(|chain| audience.as_mut().is_none_or(|a| a.covers(&chain)));
+        if !usable {
+            issue(issues, safe_path(&f.path), UNUSABLE_TARGET);
+        }
     }
 }
 
@@ -403,6 +406,7 @@ fn directory_path_for_report(files: &[&TreeFile]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::symlink::{TargetError, MAX_TARGET_BYTES};
 
     fn file(path: &str, text: &str) -> TreeFile {
         TreeFile {
@@ -585,6 +589,40 @@ mod tests {
         TreeFile {
             is_symlink: true,
             ..file(path, target)
+        }
+    }
+
+    #[test]
+    fn symlink_unreadable_target_reports_its_own_reason() {
+        let unreadable = |size| TreeFile {
+            size,
+            text: None,
+            ..link("dev/raw", "")
+        };
+        let reasons = |size| {
+            let files = [
+                file(
+                    ".permissions",
+                    "version: 2\nsymlinks: intra-facet\ngrants:\n  alice: admin\n",
+                ),
+                unreadable(size),
+                link("dev/outer", "raw"),
+            ];
+            validate_tree(&files, &ValidateOptions::default())
+                .issues
+                .into_iter()
+                .filter(|i| i.path.starts_with("dev/"))
+                .map(|i| (i.path, i.message))
+                .collect::<Vec<_>>()
+        };
+        for (size, why) in [
+            (4, TargetError::Encoding),
+            (MAX_TARGET_BYTES as u64 + 1, TargetError::TooLong),
+        ] {
+            let found = reasons(size);
+            assert!(found.contains(&("dev/raw".into(), why.explanation().into())));
+            assert!(found.contains(&("dev/outer".into(), UNUSABLE_TARGET.into())));
+            assert_eq!(found.len(), 2);
         }
     }
 

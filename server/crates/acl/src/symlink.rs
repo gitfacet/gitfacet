@@ -82,6 +82,19 @@ enum Step<K> {
     Link(K),
 }
 
+/// [`resolve_target`] of a link as read from a tree: `size` bytes, and `text` when they are short
+/// enough and valid UTF-8.
+pub(crate) fn resolve_read_target(
+    link: &str,
+    size: u64,
+    text: Option<&str>,
+) -> Result<String, TargetError> {
+    if size > MAX_TARGET_BYTES as u64 {
+        return Err(TargetError::TooLong);
+    }
+    resolve_target(link, text.ok_or(TargetError::Encoding)?.as_bytes())
+}
+
 /// Path a link points to, normalized from the repository root.
 pub fn resolve_target(link: &str, target: &[u8]) -> Result<String, TargetError> {
     let parts = normalize(parent_dir(link).as_bytes(), target)?;

@@ -29,7 +29,9 @@ use crate::parse::{
     group_name, is_directory_path, parse_symlinks, permissions_dir, IDENTITIES_PATH, USERS_PATH,
 };
 use crate::resolve::{base_name, parent_dir};
-use crate::symlink::{is_policy_path, resolve_chain, resolve_target, Audience, Node, TargetError};
+use crate::symlink::{
+    is_policy_path, resolve_chain, resolve_read_target, Audience, Node, TargetError,
+};
 use crate::workflow::{
     is_workflow_path, is_workflow_variant, parse_workflow, workflow_changed_secret_dirs,
     workflow_dir_or_root, workflow_variant_dir,
@@ -906,11 +908,7 @@ fn usable_links(
 
 /// Target of a pushed symbolic link, checked on its own.
 fn pushed_target(link: &str, entry: &Entry) -> Result<String, TargetError> {
-    if entry.size > crate::symlink::MAX_TARGET_BYTES as u64 {
-        return Err(TargetError::TooLong);
-    }
-    let target = entry.text.as_deref().ok_or(TargetError::Encoding)?;
-    resolve_target(link, target.as_bytes())
+    resolve_read_target(link, entry.size, entry.text.as_deref())
 }
 
 fn pushed_node(entry: &Entry) -> Node {
