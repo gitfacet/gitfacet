@@ -6,6 +6,7 @@
 import { reviewedDigest } from "@/lib/commit-preview";
 import { MAX_EDIT_BYTES } from "@/lib/file-edit";
 import { parseFileSave, previewFileSave, saveFile, type FileSaveFailure } from "@/lib/file-save";
+import { readLimited } from "@/lib/internal-api";
 import { checkOrigin } from "@/lib/org";
 import { PUSH_FAILURE_TEXT } from "@/lib/permissions-edit";
 import { githubWebUrl } from "@/lib/server/env";
@@ -24,17 +25,24 @@ const refused = ({ status, ok: _, ...body }: FileSaveFailure) => noStore(body, s
 
 export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
   if (!checkOrigin(req.headers.get("origin"), process.env.APP_URL)) return fail(403, "bad_origin", "Request refused (unexpected origin).");
-  if (Number(req.headers.get("content-length") ?? 0) > MAX_BODY) return fail(413, "too_large", "The text is too long to save here (more than 512 KiB).");
   const { id } = await ctx.params;
-  const body = (await req.json().catch(() => null)) as { preview?: unknown } | null;
-  const change = parseFileSave(body);
-  if (!change) return fail(400, "invalid", "Malformed request");
-  const digest = reviewedDigest(body);
-
   const session = await currentSession();
   if (!session?.orgId) return fail(404, "not_found", "Not found");
   const caller = await currentIdentity();
   if (!caller) return fail(401, "unauthenticated", "Sign in again to save.");
+
+  // Only for someone signed in, and with a limit that holds without a Content-Length.
+  const raw = await readLimited(req, MAX_BODY);
+  if (raw === null) return fail(413, "too_large", "The text is too long to save here (more than 512 KiB).");
+  let body: { preview?: unknown } | null = null;
+  try {
+    body = JSON.parse(new TextDecoder().decode(raw)) as { preview?: unknown } | null;
+  } catch {
+    // Refused as malformed below.
+  }
+  const change = parseFileSave(body);
+  if (!change) return fail(400, "invalid", "Malformed request");
+  const digest = reviewedDigest(body);
   if (body?.preview !== true && !digest) return fail(422, "invalid", "Review the changes before committing.");
 
   try {

@@ -87,6 +87,13 @@ test("saving a file uses the caller's own rights, resolved by the gateway", asyn
   assert.equal((await post({ path: "docs/a.md", baseText: "old\n", text: "new\n" })).status, 422);
   assert.deepEqual(commits, []);
 
+  // The size limit holds for a streamed body, which has no Content-Length, and stops reading it.
+  let sent = 0;
+  const endless = new ReadableStream<Uint8Array>({ pull: (c) => (sent++ < 100 ? c.enqueue(new Uint8Array(1024 * 1024).fill(32)) : c.close()) });
+  const large = await POST(new Request(`${env.APP_URL}/api/org/repos/${REPO}/file`, { method: "POST", headers: { origin: env.APP_URL }, body: endless, duplex: "half" } as RequestInit), { params: Promise.resolve({ id: REPO }) });
+  assert.equal(large.status, 413);
+  assert.ok(sent < 10, `${sent} chunks read`);
+
   const change = { path: "docs/a.md", baseText: "old\n", text: "new\n" };
   const preview = await post({ ...change, preview: true });
   assert.equal(preview.status, 200);
