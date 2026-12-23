@@ -124,7 +124,23 @@ pool has several runners, or single-use runners, give all of them the same key:*
    `pool-key-runner.json`, which contains a copy of the key. The pool keeps its public key. If the pool
    already had another key, first choose **Use for secrets** next to this runner in GitFacet: it
    deletes the secrets already stored for the pool, so deposit them again.
-3. Register every other runner with `--encryption-key-file`, single-use ones included.
+3. Register every other runner with `--encryption-key-file`, single-use ones included. Each one needs a
+   registration token of its own in `GFCT_RUNNER_TOKEN`:
+
+   ```bash
+   # A second long-lived machine
+   gfct-runner register --url https://gitfacet.com --name builder-2 --encryption-key-file pool.key
+   rm pool.key
+   gfct-runner run
+
+   # A single-use VM
+   gfct-runner register --url https://gitfacet.com --name "$(hostname)" --ephemeral \
+     --encryption-key-file pool.key
+   rm pool.key
+   gfct-runner run --executor sandbox-shell
+   ```
+
+   Both decrypt the same secrets, and each keeps its own signing key.
 
 The key file must be readable by its owner only (`chmod 600`). One exception: a file that belongs to
 root and that a group can only read, because that is how Kubernetes mounts a Secret for a pod that
