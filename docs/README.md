@@ -22,9 +22,10 @@ Everything in [`docs/archive/`](archive/README.md) is historical (kept verbatim 
 | [`webhooks.md`](webhooks.md) | Outbound webhooks: events, payloads, signature verification |
 | [`../formal/README.md`](../formal/README.md) | Formal verification: what is proven, what is tested, what is trusted |
 | [`security/threat-model.md`](security/threat-model.md) | Threat model, with the [audit findings](security/audit-findings.md) |
-| [`ci-byo-runners.md`](ci-byo-runners.md) | Customer-owned CI runner organizations, installation and live smoke tests |
+| [`ci-byo-runners.md`](ci-byo-runners.md) | CI runners: managed sizes, external pools, job identity, and customer-owned GitHub organizations |
 | [`ci.md`](ci.md) | Continuous integration: tasks, Turborepo graph and result cache, parallel run on one machine, measures, switching to a larger machine |
 | [`runbooks/postgres-backup-restore.md`](runbooks/postgres-backup-restore.md) | PostgreSQL encrypted backups, R2 export, restore drill, and disaster recovery |
+| [`runbooks/break-glass-redeploy.md`](runbooks/break-glass-redeploy.md) | Emergency redeployment of exact image digests from an operator's machine, when `cd-saas` or GitFacet itself is down |
 | [`ai-reviewer.md`](ai-reviewer.md) | OpenRouter pull-request reviewer, secret setup, and runner cost comparison |
 | [`permissions.schema.json`](permissions.schema.json) | JSON Schema of a strict-format `.permissions` (for input assistance in an editor) |
 | [`josh-filtres.html`](josh-filtres.html) | Historical: how the former josh-based reading worked, in diagrams |
@@ -53,7 +54,7 @@ Everything in [`docs/archive/`](archive/README.md) is historical (kept verbatim 
 | `gfct` CLI | Sign-in, credential helper, clone, sync, pull requests, validation ([manual](../cli/README.md)) |
 | MCP connector | One endpoint per workspace, with the signed-in person's own rights ([details](../web/README.md)) |
 | Webhooks and audit log | Signed webhooks limited to what a service account can read, append-only security log ([ADR-032](adr/ADR-032-scoped-webhooks-and-audit-log.md)) |
-| Formal verification | 62 Lean theorems, Stateright models M1–M6, 17 Kani harnesses, conformance and Proptest comparisons. The whole product is not proven ([scope](../formal/README.md)) |
+| Formal verification | 62 Lean theorems, Stateright models M1–M6, 22 Kani harnesses, conformance and Proptest comparisons. The whole product is not proven ([scope](../formal/README.md)) |
 
 ### Out of scope today
 
@@ -61,6 +62,6 @@ Everything in [`docs/archive/`](archive/README.md) is historical (kept verbatim 
 |---|---|
 | Git LFS | Its endpoints answer 404; a committed pointer is an ordinary file |
 | Submodules | A push that adds one is refused |
-| Symbolic links | Refused; a limited form is proposed in [ADR-029](adr/ADR-029-intra-facet-symlinks.md) |
+| Symbolic links to a folder or outside the repository | Refused. Links to files are refused too, unless the root `.permissions` says `symlinks: intra-facet` ([ADR-029](adr/ADR-029-intra-facet-symlinks.md)) |
 | `secrets.local` (secrets readable on a workstation) | Reserved name, refused |
 | Service accounts on MCP | They use Git and `gfct` |

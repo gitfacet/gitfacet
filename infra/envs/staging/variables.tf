@@ -253,6 +253,50 @@ variable "github_ci_oidc_audience" {
   nullable    = false
 }
 
+variable "ci_job_oidc_private_key" {
+  description = "PEM key (P-256 or RSA) that signs the identity tokens of CI jobs. Omit to keep managed CI and external runner pools disabled."
+  type        = string
+  default     = ""
+  nullable    = false
+  sensitive   = true
+}
+
+variable "fly_api_token" {
+  description = "Fly.io organization token for managed CI. Managed CI stays off unless the token, organization, image and job identity key are all set."
+  type        = string
+  default     = ""
+  nullable    = false
+  sensitive   = true
+}
+
+variable "fly_ci_org" {
+  description = "Fly.io organization of the managed CI machines."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "fly_ci_runner_image" {
+  description = "CI runner image with a version tag or a SHA-256 digest."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "fly_ci_region" {
+  description = "Optional three-letter Fly.io region."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "fly_ci_oidc_audience" {
+  description = "Optional audience of the Fly.io machine identity."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
 variable "github_app" {
   description = "Environment GitHub App values written by infra/github-app/create-app.sh."
   type = object({

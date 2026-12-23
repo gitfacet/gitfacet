@@ -6,6 +6,7 @@ import { RunnerRepoNotFoundError } from "@/lib/ci-runners";
 import { runnerTarget } from "@/lib/server/ci-secrets";
 import { readableRepo } from "@/lib/server/repo-write";
 import { store } from "@/lib/server/store";
+import { purgeUndeclaredPoolSecrets } from "@/lib/server/ci-runner-pools";
 import { query, type Queryable } from "@/lib/server/db";
 
 export function createPostgresOrphanStore(db: Queryable = { query }): Pick<ReconcileBackend, "getOrphan" | "recordOrphan" | "clearOrphan"> {
@@ -40,6 +41,7 @@ export async function reconcileRepositoryCiSecrets(workspaceSlug: string, repoId
   const targetRepo = await readableRepo(workspace.orgId, repoId);
   if (targetRepo instanceof Response) return { inspected: 0, recorded: 0, deleted: 0, cleared: 0 };
   const head = await targetRepo.deps.loadHead();
+  await purgeUndeclaredPoolSecrets({ query }, workspace.id, targetRepo.repo.id, head.model);
   const orphanStore = createPostgresOrphanStore();
   const current = await runnerTarget(targetRepo.repo);
   let total = { inspected: 0, recorded: 0, deleted: 0, cleared: 0 };

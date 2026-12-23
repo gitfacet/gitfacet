@@ -1920,3 +1920,242 @@ async fn facet_tags_endpoint_lists_only_the_callers_tags_and_enforces_hmac() {
         );
     }
 }
+
+/// The read routes follow a link only inside the caller's facet: a member without rights on a hop
+/// gets the answer of a missing path, for the link as for its target.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn facet_reads_follow_a_symlink_only_inside_the_callers_facet() {
+    let fixture = start_fixture(false).await;
+    let seed = fixture._root.path().join("seed");
+    for (link, target) in [
+        ("eng/link.md", "doc.md"),
+        ("eng/hop.md", "link.md"),
+        ("eng/leak.txt", "../secret/flag.txt"),
+        ("eng/outside", "/etc/passwd"),
+    ] {
+        std::os::unix::fs::symlink(target, seed.join(link)).unwrap();
+        git(&seed, &["add", "--", link]);
+    }
+    commit_files(
+        &seed,
+        &[(
+            ".permissions",
+            "version: 2\nsymlinks: intra-facet\ngrants:\n  alice: admin\n  carol: read\n",
+        )],
+        "links",
+    );
+    let bare = fixture._root.path().join("upstream.git");
+    git(&seed, &["push", "-q", bare.to_str().unwrap(), "HEAD:main"]);
+
+    // (caller, path, content served in base64, or None for the answer of a missing path)
+    let cases = [
+        ("bob", "eng/link.md", Some("IyBFbmdpbmVlcmluZyBEb2MK")),
+        ("bob", "eng/hop.md", Some("IyBFbmdpbmVlcmluZyBEb2MK")),
+        ("bob", "eng/leak.txt", None),
+        ("bob", "eng/outside", None),
+        ("bob", "eng/none.md", None),
+        ("carol", "eng/link.md", None),
+        ("carol", "eng/hop.md", None),
+        ("eve", "eng/link.md", None),
+        ("alice", "eng/link.md", Some("IyBFbmdpbmVlcmluZyBEb2MK")),
+        ("alice", "eng/outside", None),
+    ];
+    let mut refusals = Vec::new();
+    for (i, (name, path, expected)) in cases.into_iter().enumerate() {
+        let (tree_status, tree) = post_signed(
+            fixture.address,
+            "/internal/facet/tree",
+            json!({ "repo_path": "org/repo", "branch": "main", "caller": caller(name) }),
+            &format!("symlink-tree-{i:04}"),
+        )
+        .await;
+        if tree_status == StatusCode::OK {
+            assert_eq!(has_entry(&tree, path), expected.is_some(), "{name} {path}");
+        }
+        let (status, blob) = post_signed(
+            fixture.address,
+            "/internal/facet/blob",
+            json!({ "repo_path": "org/repo", "branch": "main", "caller": caller(name), "path": path }),
+            &format!("symlink-blob-{i:04}"),
+        )
+        .await;
+        match expected {
+            Some(text) => assert_eq!(blob["content_base64"], text, "{name} {path}: {blob}"),
+            None => {
+                assert_ne!(status, StatusCode::OK, "{name} {path}: {blob}");
+                assert!(!blob.to_string().contains("secret"), "{blob}");
+                if name == "bob" {
+                    refusals.push((status, blob));
+                }
+            }
+        }
+    }
+    assert!(refusals.windows(2).all(|pair| pair[0] == pair[1]));
+}
+
+/// A pull request built upstream may carry changes to a link its merger is not shown. Merging it
+/// must leave that link as it is, whatever the strategy, while visible links stay editable.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_merge_never_touches_a_masked_symlink() {
+    let f = start_fixture(false).await;
+    let seed = f._root.path().join("seed");
+    let bare = f._root.path().join("upstream.git");
+    let push = |refspec: &str| git(&seed, &["push", "-q", bare.to_str().unwrap(), refspec]);
+    for (link, target) in [
+        ("eng/link.md", "doc.md"),
+        ("eng/leak", "../secret/flag.txt"),
+    ] {
+        std::os::unix::fs::symlink(target, seed.join(link)).unwrap();
+        git(&seed, &["add", "--", link]);
+    }
+    let base = commit_files(
+        &seed,
+        &[(
+            ".permissions",
+            "version: 2\nsymlinks: intra-facet\ngrants:\n  alice: admin\n  carol: read\n",
+        )],
+        "links",
+    );
+    push("HEAD:main");
+
+    // The link each branch removes, and the file it adds.
+    let branches = [
+        ("overwrite", "eng/leak", Some("eng/leak")),
+        ("delete", "eng/leak", None),
+        ("folder", "eng/leak", Some("eng/leak/file.md")),
+        ("visible", "eng/link.md", Some("eng/link.md")),
+    ];
+    for (branch, link, file) in branches {
+        git(&seed, &["reset", "-q", "--hard", &base]);
+        git(&seed, &["rm", "-q", "--", link]);
+        // A second file, so that the change is never only about the link.
+        let mut files = vec![("eng/doc.md", "edited")];
+        files.extend(file.map(|path| (path, "replaced")));
+        commit_files(&seed, &files, branch);
+        push(&format!("HEAD:{branch}"));
+    }
+    let prepare = |who: &'static str, branch: &'static str, strategy: &'static str| {
+        let f = &f;
+        async move {
+            let mut item = json!({"source":branch,"target":"main"});
+            item["expected"] = pr(f, who, item.clone()).await["evidence"].clone();
+            assert!(item["expected"].is_object(), "{who} {branch}");
+            item["strategy"] = json!(strategy);
+            (pr(f, who, item.clone()).await, item)
+        }
+    };
+    for strategy in ["rebase", "squash", "merge"] {
+        for branch in ["overwrite", "delete", "folder"] {
+            let (refused, _) = prepare("dave", branch, strategy).await;
+            assert_eq!(
+                refused,
+                json!({"outcome":"refused"}),
+                "dave {branch} {strategy}"
+            );
+            // Alice reads the target too: that facet shows the link, so Alice may repair it.
+            let (prepared, _) = prepare("alice", branch, strategy).await;
+            assert!(
+                prepared["intended"].is_string(),
+                "alice {branch} {strategy}: {prepared}"
+            );
+        }
+    }
+    assert_eq!(git(&bare, &["rev-parse", "main"]), base);
+
+    let (prepared, mut item) = prepare("dave", "visible", "merge").await;
+    item["publish"] = prepared["intended"].clone();
+    assert_eq!(pr(&f, "dave", item).await["outcome"], "merged");
+    let entry = |path: &str| git(&bare, &["ls-tree", "main", "--", path]);
+    assert!(entry("eng/link.md").starts_with("100644 "));
+    assert!(entry("eng/leak").starts_with("120000 "));
+    assert_eq!(git(&bare, &["show", "main:eng/leak"]), "../secret/flag.txt");
+}
+
+/// The web app stores a pull request diff once and serves it to every reader, so no reader's
+/// diff may carry the target of a link, even when that very reader can see it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_patch_never_shows_a_symlink_target() {
+    let f = start_fixture(false).await;
+    let seed = f._root.path().join("seed");
+    let bare = f._root.path().join("upstream.git");
+    let push = |refspec: &str| git(&seed, &["push", "-q", bare.to_str().unwrap(), refspec]);
+    let link = |path: &str, target: &str| {
+        let full = seed.join(path);
+        let _ = std::fs::remove_file(&full);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, full).unwrap();
+        git(&seed, &["add", "-A", "--", path]);
+    };
+    let secret = "../secret/flag.txt";
+    link("eng/old", secret);
+    link("eng/folder/link", "../../secret/flag.txt");
+    let base = commit_files(&seed, &[("eng/file", "plain\n")], "links");
+    push("HEAD:main");
+
+    let marker = Some("Symbolic link change");
+    // Expected diff of each path; None for an ordinary text diff.
+    type Expected = Vec<(&'static str, Option<&'static str>)>;
+    let cases: Vec<(&str, Expected)> = vec![
+        ("create", vec![("eng/new", marker)]),
+        ("edit", vec![("eng/old", marker)]),
+        ("delete", vec![("eng/old", marker)]),
+        ("link-to-file", vec![("eng/old", marker)]),
+        ("file-to-link", vec![("eng/file", marker)]),
+        // Git also matches what is below a path, on either side of the comparison.
+        (
+            "file-to-folder",
+            vec![("eng/file", None), ("eng/file/link", marker)],
+        ),
+        (
+            "folder-to-file",
+            vec![("eng/folder", None), ("eng/folder/link", marker)],
+        ),
+    ];
+    for (branch, expected) in cases {
+        git(&seed, &["reset", "-q", "--hard", &base]);
+        match branch {
+            "create" => link("eng/new", secret),
+            "edit" => link("eng/old", "./../secret/flag.txt"),
+            "delete" => {
+                git(&seed, &["rm", "-q", "--", "eng/old"]);
+            }
+            "link-to-file" => {
+                git(&seed, &["rm", "-q", "--", "eng/old"]);
+                std::fs::write(seed.join("eng/old"), "text\n").unwrap();
+            }
+            "file-to-link" => link("eng/file", secret),
+            "file-to-folder" => {
+                git(&seed, &["rm", "-q", "--", "eng/file"]);
+                link("eng/file/link", "../../secret/flag.txt");
+            }
+            "folder-to-file" => {
+                git(&seed, &["rm", "-rq", "--", "eng/folder"]);
+                std::fs::write(seed.join("eng/folder"), "text\n").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        git(&seed, &["add", "-A"]);
+        commit_files(&seed, &[], branch);
+        push(&format!("HEAD:{branch}"));
+        for who in ["alice", "dave"] {
+            let result = pr(&f, who, json!({"source":branch,"target":"main"})).await;
+            assert!(
+                !result.to_string().contains("secret"),
+                "{who} {branch}: {result}"
+            );
+            let patch = result["patch"].as_array().unwrap();
+            assert_eq!(patch.len(), expected.len(), "{who} {branch}: {result}");
+            for (file, (path, diff)) in patch.iter().zip(&expected) {
+                assert_eq!(file["path"], *path, "{who} {branch}");
+                let text = file["diff"].as_str().unwrap();
+                match diff {
+                    Some(marker) => assert_eq!(text, *marker, "{who} {branch}"),
+                    None => assert!(text.contains("@@ "), "{who} {branch}: {text}"),
+                }
+            }
+        }
+    }
+}

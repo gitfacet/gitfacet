@@ -149,7 +149,7 @@ fn mapping_lookup_and_incremental_updates_preserve_untouched_buckets() {
         Some(second_value)
     );
     assert_eq!(mapping::enumerate(main.path(), next).unwrap().len(), 2);
-    mapping::validate(main.path(), next).unwrap();
+    mapping::validate_with_repo(&main.open().unwrap(), next, &mut HashSet::new()).unwrap();
 }
 
 #[test]

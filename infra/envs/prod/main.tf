@@ -48,6 +48,21 @@ locals {
     GITHUB_CI_APP_CLIENT_SECRET = var.github_ci_app.client_secret
   } : {}
 
+  # Managed CI on Fly Machines. Its jobs carry an identity token, so it needs the signing key too.
+  fly_ci_enabled = nonsensitive(alltrue([
+    for value in [var.fly_api_token, var.fly_ci_org, var.fly_ci_runner_image, var.ci_job_oidc_private_key] : value != ""
+  ]))
+  web_fly_ci_variables = local.fly_ci_enabled ? {
+    for k, v in {
+      FLY_CI_MODE          = "fly"
+      FLY_CI_ORG           = var.fly_ci_org
+      FLY_CI_RUNNER_IMAGE  = var.fly_ci_runner_image
+      FLY_CI_REGION        = var.fly_ci_region
+      FLY_CI_OIDC_AUDIENCE = var.fly_ci_oidc_audience
+    } : k => v if v != ""
+  } : {}
+  web_fly_ci_secrets = local.fly_ci_enabled ? { FLY_API_TOKEN = var.fly_api_token } : {}
+
   web_storage_variables = {
     for k, v in {
       GITHUB_STORAGE_MODE                     = var.github_storage_mode
@@ -67,6 +82,7 @@ locals {
       SLACK_BOT_TOKEN                = var.slack_bot_token
       GITHUB_STORAGE_APP_ID          = var.github_storage_app_id
       GITHUB_STORAGE_APP_PRIVATE_KEY = var.github_storage_app_private_key
+      CI_JOB_OIDC_PRIVATE_KEY        = var.ci_job_oidc_private_key
     } : k => v if v != ""
   }
 }
@@ -112,7 +128,7 @@ module "railway" {
     GITHUB_APP_SLUG        = var.github_app.slug
     GOOGLE_CLIENT_ID       = var.google_client_id
     GITHUB_OAUTH_CLIENT_ID = var.github_oauth_client_id
-  }, local.web_email_variables, local.web_admin_variables, local.web_storage_variables, local.web_ci_variables)
+  }, local.web_email_variables, local.web_admin_variables, local.web_storage_variables, local.web_ci_variables, local.web_fly_ci_variables)
   web_secret_variables = merge({
     BETTER_AUTH_SECRET         = var.better_auth_secret
     GOOGLE_CLIENT_SECRET       = var.google_client_secret
@@ -122,7 +138,7 @@ module "railway" {
     GITHUB_WEBHOOK_SECRET      = var.github_app.webhook_secret
     GITHUB_APP_CLIENT_ID       = var.github_app.client_id
     GITHUB_APP_CLIENT_SECRET   = var.github_app.client_secret
-  }, local.web_optional_secrets, local.web_ci_secrets)
+  }, local.web_optional_secrets, local.web_ci_secrets, local.web_fly_ci_secrets)
 }
 
 # Public names: git.gitfacet.com serves the Railway gateway with DNS-only records, and the

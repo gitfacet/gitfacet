@@ -395,3 +395,34 @@ async fn the_tag_limit_stops_creation_then_hides_every_tag() {
     // Branches stay available.
     git(&alice, &["fetch", "-q", "origin", "main"]);
 }
+
+/// Delete the part of the `f2m` or `m2f` mapping that holds `commit`.
+fn damage_mapping(f: &Fixture, mapping: &str, commit: &str) {
+    let facets = f.root.path().join("cache/default/org/repo/facets.git");
+    let pattern = format!("refs/facets-meta/*/{mapping}");
+    let root = git(&facets, &["for-each-ref", "--format=%(refname)", &pattern]);
+    let part = git(&facets, &["rev-parse", &format!("{root}:{}", &commit[..2])]);
+    let (dir, file) = part.split_at(2);
+    std::fs::remove_file(facets.join("objects").join(dir).join(file)).unwrap();
+}
+
+/// Only tags need these parts, so the damage is found after the check at the start of a request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_mapping_met_by_a_tag_is_rebuilt_for_the_next_request() {
+    let f = fixture().await;
+    let alice = f.clone_as("alice");
+    let first = git(&f.seed, &["rev-parse", "HEAD~1"]);
+    publish_tag(&f, "v1", &first);
+    let served = advertised(&f, "alice");
+    assert_eq!(served.len(), 1);
+
+    damage_mapping(&f, "m2f", &first);
+    assert!(advertised(&f, "alice").is_empty());
+    assert_eq!(advertised(&f, "alice"), served);
+
+    damage_mapping(&f, "f2m", &git(&alice, &["rev-parse", "HEAD"]));
+    let push = ["push", "-q", "origin", "HEAD:refs/tags/v2"];
+    assert!(!git_cmd(&alice, &push).status.success());
+    assert_eq!(upstream_tag(&f, "v2"), None);
+    git(&alice, &push);
+}

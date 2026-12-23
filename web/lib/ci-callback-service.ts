@@ -14,7 +14,7 @@ export async function callbackCiJob(deps: CiCallbackDeps, authorization: string 
   if (!match) throw new CiCallbackRefused();
   const run = await deps.loadRunningByHash(tokenHash(match[1]));
   if (!run || run.status !== "running" || !run.started_at) throw new CiCallbackRefused();
-  if (logs !== undefined && ((run.runner_provider !== "fly" && run.runner_provider !== "mock") ||
+  if (logs !== undefined && (run.runner_provider === "github_byo" ||
       typeof logs !== "string" || Buffer.byteLength(logs) > 1048576)) throw new CiCallbackRefused();
   const now = deps.now?.() ?? new Date(); const elapsed = Math.max(0, now.getTime() - run.started_at.getTime());
   const used = Math.min(run.timeout_minutes, Math.max(1, Math.ceil(elapsed / 60000)));

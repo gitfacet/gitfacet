@@ -1,7 +1,7 @@
 // YAML parsing for .permissions and .org/ files (server only), with line numbers.
 import { parseIdentities } from "./identities.ts";
 import { LineCounter, parseDocument, isMap, isScalar, type YAMLMap } from "yaml";
-import type { DirectoryEntry, GrantRule, PermFile, Role, Scope } from "./acl.ts";
+import type { DirectoryEntry, GrantRule, PermFile, Role, Scope, SymlinkPolicy } from "./acl.ts";
 
 const ROLES = new Set(["read", "write", "admin"]);
 
@@ -50,6 +50,19 @@ function readScope(map: YAMLMap, lc: LineCounter, label: string, errors: string[
   };
 }
 
+/** `symlinks:` (ADR-029), with the refusals of server/crates/acl/src/parse.rs: a null, unknown or
+ * misplaced value is an error, never a silent default. */
+function readSymlinks(root: YAMLMap, dir: string, version: number, errors: string[]): SymlinkPolicy | undefined {
+  const pair = findPair(root, "symlinks");
+  if (!pair) return undefined;
+  const value = isScalar(pair.value) ? pair.value.value : null;
+  if (dir !== "") errors.push("symlinks is only allowed in the root .permissions: it applies to the whole repository");
+  else if (version !== 2) errors.push("symlinks requires version: 2");
+  else if (value === "forbid" || value === "intra-facet") return value;
+  else errors.push("symlinks must be forbid or intra-facet");
+  return undefined;
+}
+
 export function parsePermissions(dir: string, path: string, text: string): PermFile {
   const lc = new LineCounter();
   const doc = parseDocument(text, { lineCounter: lc });
@@ -78,7 +91,8 @@ export function parsePermissions(dir: string, path: string, text: string): PermF
       }
     }
   }
-  return { dir, path, version, folder, files, errors, text };
+  const symlinks = readSymlinks(root, dir, version, errors);
+  return { dir, path, version, folder, files, ...(symlinks ? { symlinks } : {}), errors, text };
 }
 
 export function parseList(text: string, key: string): string[] {

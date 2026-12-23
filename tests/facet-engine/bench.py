@@ -163,7 +163,7 @@ def engine(engine_bin, command, repo, **kwargs):
     started = time.perf_counter()
     # Sync also verifies and repacks all 500 mapping trees on the month profile.
     proc = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          timeout=1800 if command == "sync" else 600)
+                          timeout=3600 if command == "sync" else 600)
     return proc.returncode, proc.stdout, proc.stderr, time.perf_counter() - started
 
 

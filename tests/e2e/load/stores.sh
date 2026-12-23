@@ -31,8 +31,7 @@ store_checks() {
     measure "${kind}_store_loose_object_count_${phase}" "$loose"
     measure "${kind}_store_bytes_${phase}" "$bytes" bytes
     fsck_rc=0
-    docker exec "$GW_CONT" git --git-dir="$repo" fsck --full --no-dangling --no-progress \
-      >"$WORK/fsck-${kind}-${phase}.log" 2>&1 || fsck_rc=$?
+    fsck_store "$GW_CONT" "$repo" "$WORK/fsck-${kind}-${phase}.log" || fsck_rc=$?
     measure "${kind}_store_fsck_${phase}" "$fsck_rc"
     if [ "$fsck_rc" -ne 0 ]; then
       fail_reason store-fsck "git fsck failed for $repo" "$(cat "$WORK/fsck-${kind}-${phase}.log")"

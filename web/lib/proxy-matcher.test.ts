@@ -46,13 +46,13 @@ test("guides are public only under their reserved path segment", () => {
 
 test("pages and API routes go through the middleware", () => {
   for (const p of ["/", "/acme", "/acme/settings", "/onboarding", "/api/org/repos", "/api/org/repos/x.json", "/api/org/repos/1/permissions",
-    "/api/github/install", "/api/healthz", "/api/internalx", "/api/oauth", "/api/oauth/tokens", "/api/oauth/authorize", "/api/authx", "/.well-known/openid-configuration/api/authx", "/api/github/webhooks", "/logos", "/logos/ditto.svg", "/logos/other.svg", "/logos/ditto.svg/x", "/_next"]) {
+    "/api/github/install", "/api/healthz", "/api/internalx", "/api/oauth", "/api/oauth/tokens", "/api/oauth/authorize", "/api/authx", "/api/v1/runner", "/api/v1/runner/other", "/api/v1/runner/poll/x", "/api/v1/runnerx/poll", "/api/oidc/ci", "/api/oidc/ci/.well-known/other", "/.well-known/openid-configuration/api/authx", "/api/github/webhooks", "/logos", "/logos/ditto.svg", "/logos/other.svg", "/logos/ditto.svg/x", "/_next"]) {
     assert.ok(runs(p), p);
   }
 });
 
 test("only Next.js internals, real public files and self-authenticated routes skip it", () => {
-  for (const p of ["/_next/static/chunks/chunk.js", "/_next/static/css/app.css", "/_next/image", "/api/internal/repo-token", "/api/github/webhook", "/api/health", "/api/oauth/token", "/api/auth/sign-in/email", "/api/auth/oauth2/token", "/api/auth/jwks",
+  for (const p of ["/_next/static/chunks/chunk.js", "/_next/static/css/app.css", "/_next/image", "/api/internal/repo-token", "/api/github/webhook", "/api/health", "/api/oauth/token", "/api/v1/runner/register", "/api/v1/runner/poll", "/api/v1/runner/claim", "/api/oidc/ci/.well-known/openid-configuration", "/api/oidc/ci/.well-known/jwks.json", "/api/auth/sign-in/email", "/api/auth/oauth2/token", "/api/auth/jwks",
     "/.well-known/oauth-authorization-server/api/auth", "/.well-known/openid-configuration/api/auth",
     "/.well-known/oauth-protected-resource/acme/mcp", "/.well-known/oauth-protected-resource/a-2/mcp/",
     "/.well-known/oauth-protected-resource/Acme/mcp", "/.well-known/oauth-protected-resource/Acme/mcp/",
@@ -106,6 +106,11 @@ test("every page and route handler under app/ runs through the session check exc
     "app/api/internal/ci/dispatch/route.ts",
     "app/api/internal/ci/claim/route.ts",
     "app/api/internal/ci/callback/route.ts",
+    "app/api/v1/runner/register/route.ts",
+    "app/api/v1/runner/poll/route.ts",
+    "app/api/v1/runner/claim/route.ts",
+    "app/api/oidc/ci/.well-known/openid-configuration/route.ts",
+    "app/api/oidc/ci/.well-known/jwks.json/route.ts",
     "app/api/github/webhook/route.ts",
     "app/api/health/route.ts",
     "app/api/oauth/token/route.ts",

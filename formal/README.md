@@ -56,7 +56,7 @@ Run `bash formal/scripts/verify-kani.sh` locally with Kani installed. The combin
 uses Kani when available, with `RUN_KANI=1` to require it or `SKIP_KANI=1` to omit it.
 A successful combined run without Kani provides no Kani result.
 
-The frozen inventory in `verify-kani.sh` holds 19 harnesses: 12 in `acl`, 2 in `gitacl-core` and 5
+The frozen inventory in `verify-kani.sh` holds 22 harnesses: 15 in `acl`, 2 in `gitacl-core` and 5
 in `gitfacet-engine`. Two of them cover the CI workflow code (`workflow_kani.rs`):
 
 - `kani_workflow_short_path_accepts_only_the_root`: among all ASCII paths of 17 bytes, the

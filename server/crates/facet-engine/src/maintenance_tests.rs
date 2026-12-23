@@ -1,6 +1,6 @@
 use crate::{
     layout::FacetRepository,
-    maintenance::{measure_repository, MaintenanceStatsSnapshot as Stats},
+    maintenance::{backlog, delete_loose, measure_repository, MaintenanceStatsSnapshot as Stats},
     periods_codec, EngineConfig, EngineError, FacetEngine,
 };
 use gitacl_core::{
@@ -8,6 +8,7 @@ use gitacl_core::{
     ProjectionMode, RepoSession, Sha256, TenantContext, UpstreamAccess,
 };
 use std::{
+    collections::BTreeSet,
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -45,6 +46,24 @@ impl Fixture {
         });
         let key = tenant("org/repo").cache_key();
         let (_, facets) = engine.repositories(&key).await.unwrap();
+        // Two packs, so that a pass has something to merge.
+        let path = facets.path();
+        for n in ["first", "second"] {
+            let blob = facets.open().unwrap().write_blob(n).unwrap().detach();
+            let list = dir.path().join("list");
+            fs::write(&list, format!("{blob}\n")).unwrap();
+            let status = crate::git_command()
+                .arg("--git-dir")
+                .arg(path)
+                .args(["pack-objects", "-q"])
+                .arg(path.join("objects/pack/pack"))
+                .stdin(fs::File::open(list).unwrap())
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        git(path, &["prune-packed", "-q"]);
         Self {
             dir,
             engine,
@@ -60,17 +79,24 @@ impl Fixture {
             r#"#!/bin/sh
 dir=$(dirname "$0")
 log=$dir/log
+name=$3
+if [ "$name" = multi-pack-index ]; then name=$4; fi
 touch "$log"
-while read -r event name pid; do
+while read -r event _ pid; do
     if [ "$event" = start ] && kill -0 "$pid" 2>/dev/null; then echo overlap >> "$log"; fi
 done < "$log"
-echo "start $3 $$" >> "$log"
-if [ -f "$dir/hold" ] && { [ ! -s "$dir/hold" ] || [ "$(cat "$dir/hold")" = "$3" ]; }; then
+echo "start $name $$" >> "$log"
+if [ -f "$dir/hold" ] && { [ ! -s "$dir/hold" ] || [ "$(cat "$dir/hold")" = "$name" ]; }; then
     # A descendant that survives a leader-only kill leaves evidence on release.
     (while [ -f "$dir/hold" ]; do sleep 0.01; done; echo released >> "$log") &
+    echo "held $name $$" >> "$log"
     wait
 fi
-if [ -f "$dir/fail-$3" ]; then exit 1; fi
+if [ -f "$dir/fail-$name" ]; then exit 1; fi
+if [ -f "$dir/stall-second-$name" ] && [ "$(grep -c "^start $name " "$log")" -gt 1 ]; then
+    touch "$2/objects/pack/tmp_pack_stalled"
+    exec sleep 60
+fi
 git "$@"
 status=$?
 echo "end $$" >> "$log"
@@ -95,7 +121,7 @@ exit "$status"
         self.program();
         fs::write(self.dir.path().join("hold"), command).unwrap();
         self.schedule();
-        let prefix = format!("start {command} ");
+        let prefix = format!("held {command} ");
         wait_for(|| self.log().contains(&prefix)).await;
         self.log()
             .lines()
@@ -138,6 +164,19 @@ exit "$status"
     }
 }
 
+/// Settings under which only the loose backlog triggers maintenance.
+fn slices_of(f: &mut Fixture, objects: usize) {
+    f.engine.config.maintenance_pack_threshold = usize::MAX;
+    f.engine.config.maintenance_loose_threshold = 2;
+    f.engine.config.maintenance_slice_objects = objects;
+}
+
+fn write_blobs(repo: &gix::Repository, range: std::ops::Range<usize>) -> Vec<gix::ObjectId> {
+    range
+        .map(|n| repo.write_blob(format!("blob {n}\n")).unwrap().detach())
+        .collect()
+}
+
 fn git(cwd: &Path, args: &[&str]) -> String {
     let output = crate::git_command()
         .arg("-C")
@@ -151,6 +190,26 @@ fn git(cwd: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
+}
+
+/// Stops blocking workers when dropped.
+struct Stop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Whether the latest `command` in the log of [`Fixture::program`] is still running.
+fn running(log: &Path, command: &str) -> bool {
+    let log = fs::read_to_string(log).unwrap_or_default();
+    let start = format!("start {command} ");
+    let Some((_, after)) = log.rsplit_once(&start) else {
+        return false;
+    };
+    let pid = after.lines().next().unwrap_or_default();
+    !after.lines().any(|line| line == format!("end {pid}"))
 }
 
 async fn wait_for<F: Fn() -> bool>(f: F) {
@@ -188,6 +247,7 @@ fn fsck(path: &Path) {
 async fn past_threshold_projection_triggers_maintenance() {
     let mut f = Fixture::new().await;
     f.engine.config.maintenance_pack_threshold = 4;
+    f.engine.config.maintenance_loose_threshold = 1;
     let work = f.work();
     for n in 0..4 {
         f.push_pack(&work, n);
@@ -290,7 +350,7 @@ async fn sustained_writer_is_counted_and_retried() {
     f.schedule();
     wait_for(|| f.engine.maintenance_stats().deferred_writer_total == 1).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!f.log().contains("repack"));
+    assert!(!f.log().contains("start expire"));
     drop(writer);
     f.idle().await;
     assert_eq!(f.log().matches("start commit-graph").count(), 2);
@@ -307,7 +367,7 @@ async fn sustained_writer_is_counted_and_retried() {
 
 #[tokio::test]
 async fn purge_waits_for_a_running_git_command() {
-    for command in ["commit-graph", "repack"] {
+    for command in ["commit-graph", "repack", "expire"] {
         let f = Fixture::new().await;
         let pid = f.hold(command).await;
         f.engine.purge_repo("tenant", "org/repo").await.unwrap();
@@ -418,10 +478,11 @@ async fn burst_of_triggers_runs_once_then_one_follow_up() {
     }
     f.release();
     f.idle().await;
+    assert_eq!(f.log().matches("start commit-graph").count(), 4);
     assert_eq!(
         f.log().matches("start repack").count(),
-        2,
-        "expected exactly two repacks"
+        1,
+        "the follow-up had nothing left to merge"
     );
     assert!(!f.log().contains("overlap"));
     assert_eq!(f.engine.maintenance_stats().runs_total, 2);
@@ -487,35 +548,42 @@ async fn main_rebuild_during_prechecks_prevents_stale_repack() {
     f.release();
     f.idle().await;
     assert!(!f.log().contains("start repack"));
+    assert!(!f.log().contains("start expire"));
 }
 
 // Exercise the window after the final reader check. Leave the drain count at
 // zero so continuous reads cannot starve the scheduler. The only holder of
-// the writer lock in this fixture is the scheduler's actual Git repack.
+// the writer lock in this fixture is the scheduler, while it deletes packs.
 async fn race_readers(duration: Duration) {
     use std::sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Mutex,
     };
 
     let f = Fixture::new().await;
+    f.program();
     let work = f.work();
     let first = f.push_pack(&work, 0);
     let latest = Arc::new(Mutex::new((first, 0)));
     let stop = Arc::new(AtomicBool::new(false));
     let mut readers = Vec::new();
-    for kind in ["retained", "fresh", "upload-pack"] {
+    let overlaps: [Arc<AtomicUsize>; 3] = Default::default();
+    for (kind, overlapping) in ["retained", "fresh", "upload-pack"]
+        .into_iter()
+        .zip(&overlaps)
+    {
         let facets = f.facets.clone();
+        let log = f.dir.path().join("log");
+        let overlapping = overlapping.clone();
         let latest = latest.clone();
         let stop = stop.clone();
         readers.push(tokio::task::spawn_blocking(move || {
             let repo = facets.open().unwrap();
             let mut reads = 0;
-            let mut overlapping = 0;
             while !stop.load(Ordering::Acquire) {
                 let (oid, n) = *latest.lock().unwrap();
                 let expected = format!("contents {n}\n");
-                let during = facets.writer_lock.try_read().is_err();
+                let during = running(&log, "expire");
                 match kind {
                     "retained" => {
                         let commit = repo
@@ -555,27 +623,22 @@ async fn race_readers(duration: Duration) {
                     }
                 }
                 reads += 1;
-                overlapping += usize::from(during);
+                overlapping.fetch_add(usize::from(during), Ordering::Relaxed);
             }
-            (kind, reads, overlapping)
+            (kind, reads)
         }));
     }
 
     // Stop all blocking workers even when a Git command or an assertion fails.
-    struct Stop(Arc<AtomicBool>);
-    impl Drop for Stop {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
     let guard = Stop(stop);
     let start = std::time::Instant::now();
     let mut repacks = 0;
-    while repacks < 20 || start.elapsed() < duration {
+    let overlapped = || overlaps.iter().all(|n| n.load(Ordering::Relaxed) > 0);
+    while repacks < 20 || start.elapsed() < duration || (!overlapped() && repacks < 500) {
         if readers.iter().any(|reader| reader.is_finished()) {
             break;
         }
-        // Two equal-sized new packs guarantee geometric consolidation each time.
+        // Two new packs guarantee a merge each time.
         for n in [2 * repacks + 1, 2 * repacks + 2] {
             let oid = f.push_pack(&work, n);
             *latest.lock().unwrap() = (oid, n);
@@ -589,16 +652,15 @@ async fn race_readers(duration: Duration) {
     }
     drop(guard);
     let mut total = 0;
-    let mut overlaps = 0;
-    for reader in readers {
-        let (kind, reads, overlapping) = reader.await.unwrap();
+    for (reader, overlapping) in readers.into_iter().zip(&overlaps) {
+        let (kind, reads) = reader.await.unwrap();
+        let overlapping = overlapping.load(Ordering::Relaxed);
         eprintln!("{kind}: reads={reads} overlapping={overlapping}");
-        assert!(overlapping > 0, "no {kind} read started during repack");
+        assert!(overlapping > 0, "no {kind} read started during a deletion");
         total += reads;
-        overlaps += overlapping;
     }
     fsck(f.facets.path());
-    eprintln!("repacks={repacks} reads={total} overlapping={overlaps} failures=0");
+    eprintln!("repacks={repacks} reads={total} failures=0");
 }
 
 #[tokio::test]
@@ -646,13 +708,13 @@ async fn repack_exit_error_is_one_failure_without_timeout() {
 }
 
 #[tokio::test]
-async fn reader_arriving_during_graph_defers_repack() {
+async fn reader_arriving_during_graph_defers_deletions() {
     let f = Fixture::new().await;
     f.hold("commit-graph").await;
     let reader = f.facets.reader_guard();
     f.release();
     wait_for(|| f.engine.maintenance_stats().deferred_readers_total == 1).await;
-    assert!(!f.log().contains("start repack"));
+    assert!(!f.log().contains("start expire"));
     drop(reader);
     f.idle().await;
     assert_eq!(
@@ -669,14 +731,20 @@ async fn reader_arriving_during_graph_defers_repack() {
 async fn offline_report_only_claims_an_index_when_present_and_verified() {
     let f = Fixture::new().await;
     let path = f.facets.path();
-    let empty = crate::maintenance::maintain_report(path, 0).await;
-    assert!(!empty.multi_pack_index_ok);
+    let empty = tenant("org/empty").cache_key();
+    let (_, empty) = f.engine.repositories(&empty).await.unwrap();
+    let empty = crate::maintenance::maintain_report(empty.path(), 0).await;
+    assert!(empty.repack_ok && !empty.multi_pack_index_ok);
     let work = f.work();
     f.push_pack(&work, 0);
     f.push_pack(&work, 1);
+    write_blobs(&f.facets.open().unwrap(), 0..3);
     let report = crate::maintenance::maintain_report(path, 0).await;
     assert!(report.repack_ok && report.commit_graph_ok && report.multi_pack_index_ok);
     git(path, &["multi-pack-index", "verify"]);
+    let after = measure_repository(path);
+    assert_eq!((after.loose, after.packs), (0, 1));
+    fsck(path);
 }
 
 #[tokio::test]
@@ -693,4 +761,270 @@ async fn stale_job_cannot_absorb_or_replace_a_fresh_trigger() {
     f.idle().await;
     assert!(!f.log().contains("start"));
     assert_eq!(f.engine.maintenance_stats().runs_total, 1);
+}
+
+#[tokio::test]
+async fn backlog_is_packed_during_reads_and_projections_and_deleted_after() {
+    let mut f = Fixture::new().await;
+    slices_of(&mut f, 100);
+    let path = f.facets.path();
+    let opened_before = f.facets.open().unwrap();
+    let blobs = write_blobs(&opened_before, 0..350);
+    let reader = f.facets.reader_guard();
+    let projection = f.facets.writer_lock.read().await;
+    f.schedule();
+    wait_for(|| f.engine.maintenance_stats().deferred_readers_total == 1).await;
+    let packed = measure_repository(path);
+    assert_eq!((packed.loose, packed.packs), (350, 2 + 4));
+    drop(reader);
+    wait_for(|| f.engine.maintenance_stats().deferred_writer_total == 1).await;
+    assert_eq!(measure_repository(path).loose, 350);
+    drop(projection);
+    f.idle().await;
+    let after = measure_repository(path);
+    assert_eq!((after.loose, after.packs), (0, 2 + 4));
+    assert_eq!(
+        f.engine.maintenance_stats(),
+        Stats {
+            runs_total: 1,
+            deferred_readers_total: 1,
+            deferred_writer_total: 1,
+            ..Stats::default()
+        }
+    );
+    for (n, blob) in blobs.into_iter().enumerate() {
+        assert_eq!(
+            opened_before.find_blob(blob).unwrap().data,
+            format!("blob {n}\n").as_bytes()
+        );
+    }
+    fsck(path);
+}
+
+#[tokio::test]
+async fn packs_are_merged_during_reads_and_projections_and_deleted_after() {
+    let f = Fixture::new().await;
+    let packs = || measure_repository(f.facets.path()).packs;
+    let reader = f.facets.reader_guard();
+    let projection = f.facets.writer_lock.read().await;
+    f.schedule();
+    wait_for(|| f.engine.maintenance_stats().deferred_readers_total == 1).await;
+    assert_eq!(packs(), 2 + 1);
+    drop((reader, projection));
+    f.idle().await;
+    assert_eq!(packs(), 1);
+    fsck(f.facets.path());
+}
+
+#[tokio::test]
+async fn a_long_wait_packs_the_objects_that_arrive_meanwhile() {
+    let mut f = Fixture::new().await;
+    slices_of(&mut f, 100);
+    f.engine.config.maintenance_reader_wait = Duration::from_millis(50);
+    let repo = f.facets.open().unwrap();
+    let packs = || measure_repository(f.facets.path()).packs;
+    let reader = f.facets.reader_guard();
+    write_blobs(&repo, 0..50);
+    f.schedule();
+    wait_for(|| packs() == 2 + 1).await;
+    write_blobs(&repo, 50..100);
+    wait_for(|| packs() == 2 + 2).await;
+    drop(reader);
+    f.idle().await;
+    let after = measure_repository(f.facets.path());
+    assert_eq!((after.loose, after.packs), (0, 2 + 2));
+}
+
+#[tokio::test]
+async fn deletion_stops_when_asked_and_keeps_the_rest() {
+    let f = Fixture::new().await;
+    let path = f.facets.path();
+    let mut packed: BTreeSet<_> = write_blobs(&f.facets.open().unwrap(), 0..10)
+        .into_iter()
+        .collect();
+    let calls = std::cell::Cell::new(0);
+    delete_loose(path, &mut packed, || calls.replace(calls.get() + 1) < 3).unwrap();
+    assert_eq!(packed.len(), 7);
+    assert_eq!(backlog(path, &BTreeSet::new()).len(), 7);
+    assert!(backlog(path, &packed).is_empty());
+}
+
+#[tokio::test]
+async fn timed_out_slice_keeps_the_previous_ones() {
+    let mut f = Fixture::new().await;
+    slices_of(&mut f, 100);
+    f.engine.config.maintenance_command_timeout = Duration::from_secs(3);
+    f.program();
+    let stall = f.dir.path().join("stall-second-pack-objects");
+    fs::write(&stall, "").unwrap();
+    write_blobs(&f.facets.open().unwrap(), 0..250);
+    f.schedule();
+    f.idle().await;
+    let path = f.facets.path();
+    let after = measure_repository(path);
+    assert_eq!((after.loose, after.packs), (250, 2 + 1));
+    assert!(!path.join("objects/pack/tmp_pack_stalled").exists());
+    let failed = Stats {
+        failed_total: 1,
+        timed_out_total: 1,
+        ..Stats::default()
+    };
+    assert_eq!(f.engine.maintenance_stats(), failed);
+    fs::remove_file(stall).unwrap();
+    // A process killed with its server leaves this lock behind.
+    fs::write(path.join("objects/pack/multi-pack-index.lock"), "").unwrap();
+    f.schedule();
+    f.idle().await;
+    assert_eq!(
+        f.engine.maintenance_stats(),
+        Stats {
+            runs_total: 1,
+            ..failed
+        }
+    );
+    let counts = git(path, &["count-objects", "-v"]);
+    assert!(counts.contains("count: 0\n"), "{counts}");
+    assert!(
+        counts.contains(&format!("in-pack: {}\n", 2 + 250)),
+        "an object was packed twice: {counts}"
+    );
+    fsck(path);
+}
+
+#[tokio::test]
+async fn a_reader_that_arrives_during_a_deletion_stops_it() {
+    let mut f = Fixture::new().await;
+    slices_of(&mut f, 600);
+    f.engine.config.maintenance_lock_budget = Duration::from_secs(60);
+    write_blobs(&f.facets.open().unwrap(), 0..600);
+    let loose = || measure_repository(f.facets.path()).loose;
+    let reader = Arc::new(std::sync::Mutex::new(None));
+    let (facets, arrived) = (Arc::downgrade(&f.facets), reader.clone());
+    let deleted = std::sync::atomic::AtomicUsize::new(0);
+    let arrive = move || {
+        if deleted.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 100 {
+            *arrived.lock().unwrap() = Some(facets.upgrade().unwrap().reader_guard());
+        }
+    };
+    assert!(f.facets.before_delete.set(Box::new(arrive)).is_ok());
+    f.schedule();
+    wait_for(|| f.engine.maintenance_stats().deferred_readers_total == 1).await;
+    assert_eq!(loose(), 500);
+    reader.lock().unwrap().take();
+    f.idle().await;
+    assert_eq!(loose(), 0);
+    assert_eq!(f.engine.maintenance_stats().runs_total, 1);
+}
+
+#[tokio::test]
+async fn merged_packs_are_deleted_while_reads_and_projections_go_on() {
+    let f = Fixture::new().await;
+    f.hold("expire").await;
+    let projection = f.facets.writer_lock.try_read();
+    assert!(projection.is_ok(), "the deletion keeps projections out");
+    let _reader = f.facets.reader_guard();
+    f.release();
+    wait_for(|| measure_repository(f.facets.path()).packs == 1).await;
+    f.idle().await;
+    assert_eq!(
+        f.engine.maintenance_stats(),
+        Stats {
+            runs_total: 1,
+            ..Stats::default()
+        }
+    );
+    fsck(f.facets.path());
+}
+
+fn commands() -> crate::maintenance::Commands<'static> {
+    crate::maintenance::Commands {
+        program: Path::new("git"),
+        timeout: Duration::from_secs(10),
+        cancel: None,
+    }
+}
+
+/// Give the store's packs a date this far ahead of the clock, and list their files.
+fn date_packs(path: &Path, ahead: Duration) -> Vec<PathBuf> {
+    let date = std::time::SystemTime::now() + ahead;
+    let files = fs::read_dir(path.join("objects/pack")).unwrap();
+    let files: Vec<_> = files.map(|file| file.unwrap().path()).collect();
+    for file in &files {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+        let file = fs::File::options().write(true).open(file).unwrap();
+        file.set_modified(date).unwrap();
+    }
+    files
+}
+
+fn pack_index(path: &Path) -> gix::odb::pack::multi_index::File {
+    let file = path.join("objects/pack/multi-pack-index");
+    gix::odb::pack::multi_index::File::at(file, None).unwrap()
+}
+
+/// Both blobs of [`Fixture::new`], through each library that reads the store.
+fn read_blobs(f: &Fixture) {
+    let repo = f.facets.open().unwrap();
+    for text in ["first", "second"] {
+        let kind = gix::object::Kind::Blob;
+        let id = gix::objs::compute_hash(gix::hash::Kind::Sha1, kind, text.as_bytes()).unwrap();
+        assert_eq!(repo.find_blob(id).unwrap().data, text.as_bytes());
+        let id = id.to_string();
+        assert_eq!(git(f.facets.path(), &["cat-file", "blob", &id]), text);
+    }
+}
+
+/// Git keeps the newest copy of an object when it finds two, and compares whole seconds. The
+/// index must still leave the merged packs, which are about to be deleted, for the new one.
+#[tokio::test]
+async fn a_merge_wins_over_packs_of_the_same_second_or_later() {
+    for ahead in [Duration::ZERO, Duration::from_secs(3600)] {
+        let f = Fixture::new().await;
+        let path = f.facets.path();
+        let old = date_packs(path, ahead);
+        assert!(commands().merge(path).await.unwrap());
+        let index = pack_index(path);
+        assert_eq!((index.num_indices(), index.num_objects()), (3, 2));
+        for object in 0..index.num_objects() {
+            let (pack, _) = index.pack_id_and_pack_offset_at_index(object).unwrap();
+            let pack = &index.index_names()[pack as usize];
+            assert!(!old.contains(&path.join("objects/pack").join(pack)));
+        }
+        commands().expire(path).await.unwrap();
+        assert_eq!(measure_repository(path).packs, 1);
+        read_blobs(&f);
+    }
+}
+
+/// Git deletes the merged packs first and rewrites the index that names them afterwards.
+#[tokio::test]
+async fn reads_and_maintenance_survive_an_interrupted_pack_deletion() {
+    for deleted in [&["idx", "pack"][..], &["pack"]] {
+        let f = Fixture::new().await;
+        let path = f.facets.path();
+        let old = date_packs(path, Duration::ZERO);
+        assert!(commands().merge(path).await.unwrap());
+        for file in &old {
+            if deleted.contains(&file.extension().unwrap().to_str().unwrap()) {
+                fs::remove_file(file).unwrap();
+            }
+        }
+        assert_eq!(pack_index(path).num_indices(), 3);
+        assert_eq!(measure_repository(path).packs, 1);
+        read_blobs(&f);
+        f.push_pack(&f.work(), 0);
+        f.schedule();
+        f.idle().await;
+        assert_eq!(
+            f.engine.maintenance_stats(),
+            Stats {
+                runs_total: 1,
+                ..Stats::default()
+            },
+            "{deleted:?}"
+        );
+        assert_eq!(measure_repository(path).packs, 1);
+        read_blobs(&f);
+        fsck(path);
+    }
 }

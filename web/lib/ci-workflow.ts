@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { isAlias, isCollection, isScalar, parseDocument, visit } from "yaml";
 import type { RepoModel } from "./acl.ts";
 import { resolve } from "./acl.ts";
+import { safeJobEnvName } from "./ci-secret-policy.ts";
 
 export type CiTrigger = "push:main" | "push:branch" | "pull_request";
 export type CiJob = {
@@ -12,10 +13,29 @@ export type CiJob = {
   secrets_from?: string;
   run: string[];
   timeout_minutes: number;
+  /** Workflow v2. Every label is required; absent means DEFAULT_RUNS_ON. */
+  runs_on?: string[];
+  /** Workflow v2. OCI image, external runner pools only. */
+  image?: string;
+  /** Workflow v2. Non-secret environment. */
+  env?: Record<string, string>;
 };
 export type CiWorkflow = { version: 1; jobs: Record<string, CiJob> };
 export class CiWorkflowError extends Error { constructor(message: string) { super(message); this.name = "CiWorkflowError"; } }
 const MAX_BYTES = 64 * 1024;
+export const DEFAULT_RUNS_ON = "managed:small";
+export const MANAGED_SIZES = ["managed:small", "managed:medium", "managed:large"] as const;
+export type ManagedSize = (typeof MANAGED_SIZES)[number];
+export const RUNNER_LABEL = /^[a-z0-9][a-z0-9._:-]{0,63}$/;
+export const MAX_RUNNER_LABELS = 8;
+const MAX_ENV_ENTRIES = 50;
+const MAX_ENV_VALUE_BYTES = 4096;
+// [host[:port]/]path[:tag][@sha256:hex]: the OCI distribution grammar in ASCII. The first segment
+// is a host only when it is "localhost" or contains "." or ":".
+const HOST = "[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?";
+const COMPONENT = "[a-z0-9]+(?:(?:\\.|__?|-+)[a-z0-9]+)*";
+const IMAGE = new RegExp(`^(?:(?=localhost/|[^/]*[.:])${HOST}(?:\\.${HOST})*(?::[0-9]{1,5})?/)?${COMPONENT}(?:/${COMPONENT})*(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@sha256:[0-9a-f]{64})?$`);
+export const validImage = (value: unknown): value is string => typeof value === "string" && value.length <= 512 && IMAGE.test(value);
 const triggers = new Set<CiTrigger>(["push:main", "push:branch", "pull_request"]);
 const scalar = (v: unknown): v is string | number | boolean => ["string", "number", "boolean"].includes(typeof v);
 function plain(doc: ReturnType<typeof parseDocument>) {
@@ -58,6 +78,35 @@ function parseRun(raw: unknown, id: string): string[] {
   if (Array.isArray(raw) && raw.length && raw.every((x) => typeof x === "string" && x.trim())) return raw as string[];
   throw new CiWorkflowError(`job "${id}": run must be a non-empty string or list`);
 }
+function parseRunsOn(raw: unknown, id: string): string[] {
+  const labels = typeof raw === "string" ? [raw] : raw;
+  if (!Array.isArray(labels) || !labels.length || labels.length > MAX_RUNNER_LABELS) throw new CiWorkflowError(`job "${id}": runs_on must be a label or a list of 1 to ${MAX_RUNNER_LABELS} labels`);
+  if (labels.some((label) => typeof label !== "string" || !RUNNER_LABEL.test(label))) throw new CiWorkflowError(`job "${id}": runs_on has an invalid label`);
+  if (new Set(labels).size !== labels.length) throw new CiWorkflowError(`job "${id}": runs_on has a duplicate label`);
+  if (labels.some((label) => label.startsWith("managed:")) && !(labels.length === 1 && MANAGED_SIZES.includes(labels[0]))) throw new CiWorkflowError(`job "${id}": a managed runner is exactly one of ${MANAGED_SIZES.join(", ")}`);
+  return labels;
+}
+function parseEnv(raw: unknown, id: string): Record<string, string> {
+  const entries = Object.entries(object(raw, `job "${id}": env`));
+  if (entries.length > MAX_ENV_ENTRIES) throw new CiWorkflowError(`job "${id}": env must have at most ${MAX_ENV_ENTRIES} entries`);
+  for (const [name, value] of entries) {
+    if (!safeJobEnvName(name)) throw new CiWorkflowError(`job "${id}": env has an invalid or reserved name`);
+    // eslint-disable-next-line no-control-regex
+    if (typeof value !== "string" || Buffer.byteLength(value) > MAX_ENV_VALUE_BYTES || /[\x00-\x08\x0b-\x1f\x7f]/.test(value)) throw new CiWorkflowError(`job "${id}": env "${name}" must be a string of at most ${MAX_ENV_VALUE_BYTES} bytes without control characters`);
+  }
+  return Object.fromEntries(entries) as Record<string, string>;
+}
+export const jobRunsOn = (job: CiJob): string[] => job.runs_on ?? [DEFAULT_RUNS_ON];
+/** The managed machine size of a job, or null when it targets an external runner pool. */
+export function managedSize(job: CiJob): ManagedSize | null {
+  const [label] = jobRunsOn(job);
+  return MANAGED_SIZES.find((size) => size === label) ?? null;
+}
+/** `env` must not hide a secret of `secrets_from`. Declarations change without the workflow. */
+export function envShadowsSecret(job: CiJob, model: RepoModel): boolean {
+  const declared = job.secrets_from ? model.perms[job.secrets_from]?.folder.secrets_ci ?? [] : [];
+  return declared.some((name) => Object.hasOwn(job.env ?? {}, name));
+}
 export function workflowDir(path: string): string | null {
   if (path === ".gitfacet/ci.yaml") return "";
   const p = path.match(/^(.*)\/.gitfacet\/ci\.yaml$/)?.[1];
@@ -79,7 +128,7 @@ export function parseCiWorkflow(path: string, text: string, workflowDirOverride?
   for (const [id, raw] of Object.entries(jobs)) {
     if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(id)) throw new CiWorkflowError(`invalid job id "${id}"`);
     const item = object(raw, `job "${id}"`);
-    keys(item, ["on", "paths", "as", "secrets_from", "run", "timeout_minutes"], `job "${id}"`);
+    keys(item, ["on", "paths", "as", "secrets_from", "run", "timeout_minutes", "runs_on", "image", "env"], `job "${id}"`);
     const onRaw = typeof item.on === "string" ? [item.on] : item.on;
     if (!Array.isArray(onRaw) || !onRaw.length || onRaw.some((x: unknown) => typeof x !== "string" || !triggers.has(x as CiTrigger))) throw new CiWorkflowError(`job "${id}": invalid trigger`);
     const on = onRaw as CiTrigger[];
@@ -89,11 +138,31 @@ export function parseCiWorkflow(path: string, text: string, workflowDirOverride?
     if (secrets_from !== undefined && (typeof secrets_from !== "string" || !validFolder(secrets_from))) throw new CiWorkflowError(`job "${id}": invalid secrets_from folder`);
     const timeout: number = item.timeout_minutes === undefined ? 15 : typeof item.timeout_minutes === "number" ? item.timeout_minutes : NaN;
     if (!Number.isInteger(timeout) || timeout < 1 || timeout > 60) throw new CiWorkflowError(`job "${id}": timeout_minutes must be between 1 and 60`);
-    out[id] = { id, on, paths: parsePaths(item.paths, dir), as: item.as, ...(secrets_from === undefined ? {} : { secrets_from }), run: parseRun(item.run, id), timeout_minutes: timeout };
+    if (item.image !== undefined && !validImage(item.image)) throw new CiWorkflowError(`job "${id}": image must be an OCI image reference`);
+    const v2 = {
+      ...(item.runs_on === undefined ? {} : { runs_on: parseRunsOn(item.runs_on, id) }),
+      ...(item.image === undefined ? {} : { image: item.image as string }),
+      ...(item.env === undefined ? {} : { env: parseEnv(item.env, id) }),
+    };
+    out[id] = { id, on, paths: parsePaths(item.paths, dir), as: item.as, ...(secrets_from === undefined ? {} : { secrets_from }), run: parseRun(item.run, id), timeout_minutes: timeout, ...v2 };
   }
   return { version: 1, jobs: out };
 }
+/** v2 layout, identical to workflow_digest_v2 in Rust: each field's label, its number of values,
+ * and each value preceded by its byte length, all NUL-terminated. */
+function workflowDigestV2(job: CiJob): string {
+  const env = Object.entries(job.env ?? {}).sort(([a], [b]) => (a < b ? -1 : 1)).flat();
+  const fields: [string, string[]][] = [
+    ["on", job.on], ["paths", job.paths], ["run", job.run], ["as", [job.as]],
+    ["secrets_from", job.secrets_from === undefined ? [] : [job.secrets_from]],
+    ["timeout_minutes", [String(job.timeout_minutes)]], ["runs_on", job.runs_on ?? []],
+    ["image", job.image === undefined ? [] : [job.image]], ["env", env],
+  ];
+  const text = fields.map(([label, values]) => `${label}\0${values.length}\0` + values.map((value) => `${Buffer.byteLength(value)}\0${value}\0`).join("")).join("");
+  return createHash("sha256").update("gitfacet.workflow.v2\0" + text, "utf8").digest("hex");
+}
 export function workflowDigest(job: CiJob): string {
+  if (job.runs_on || job.image !== undefined || job.env) return workflowDigestV2(job);
   const bytes: string[] = ["gitfacet.workflow.v1\0"];
   for (const [label, values] of [["on", job.on], ["paths", job.paths], ["run", job.run]] as [string, string[]][]) { bytes.push(`${label}\0`); for (const value of values) bytes.push(`${value}\0`); }
   bytes.push("as\0", job.as, "\0", "secrets_from\0", job.secrets_from ?? "", "\0", "timeout_minutes\0", String(job.timeout_minutes));

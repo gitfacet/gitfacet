@@ -281,7 +281,7 @@ A pushed path MUST be refused with the code `unauthorized` and the single explan
 - **THEN** the push is refused with the code `unauthorized`
 
 ### Requirement: Ambiguous names, symbolic links and submodules refused
-Two paths of the same push that differ only by case or Unicode form MUST be refused with the code `format` and the explanation `ambiguous name`. Symbolic links and submodules (the `.gitmodules` file included) MUST be refused everywhere with the code `format` and the explanation `symlinks and submodules are not allowed`. the legacy runtime forwarded a symbolic link as is and silently ignores the entry of a submodule (scenario 17).
+Two paths of the same push that differ only by case or Unicode form MUST be refused with the code `format` and the explanation `ambiguous name`. Submodules (the `.gitmodules` file included) MUST be refused everywhere with the code `format` and the explanation `symlinks and submodules are not allowed`. Symbolic links MUST be refused the same way unless the root `.permissions` says `symlinks: intra-facet` (next requirement). the legacy runtime forwarded a symbolic link as is and silently ignores the entry of a submodule (scenario 17).
 
 #### Scenario: two names that differ only by case
 - **WHEN** bob pushes in the same push `dev/Notes.md` and `dev/notes.md`, absent from the upstream repository
@@ -294,6 +294,24 @@ Two paths of the same push that differ only by case or Unicode form MUST be refu
 #### Scenario: submodule refused (17)
 - **WHEN** bob pushes a `.gitmodules` and a submodule entry `dev/sm`
 - **THEN** the push is refused with the code `format` for each of the two paths, and nothing is written
+
+### Requirement: Opt-in intra-facet symbolic links
+When the root `.permissions` of the tree a commit produces says `symlinks: intra-facet` (on a branch other than `main`: when both `main` and that branch say so), the gateway MUST accept a pushed symbolic link only if its target is a relative, non-empty UTF-8 path of at most 4096 bytes, without control character or `.git` component (in any case), that stays inside the repository and leads, through at most 8 links and without a cycle, to a regular file. No hop may be `.org`, a path under `.org/`, a `.permissions`, a `.gitfacet/ci.yaml`, `.github/workflows` or a path under it, in any case or Unicode form. Every reader of the link MUST be a reader of every hop. All other links MUST be refused with the code `format`. A target that is missing, hidden from the pusher, a folder, a submodule, part of a cycle, too many links away or readable by fewer people MUST get one single explanation (ADR-029).
+
+A commit that breaks a link the pusher can see, by moving or deleting a hop or by narrowing its readers, MUST be refused with the code `format` until that link is updated or removed. A broken link the pusher cannot see MUST NOT be mentioned: the push goes through and the link leaves every facet. Changing, replacing or deleting a link that is masked for the pusher MUST be refused with the code `unauthorized`, in a push as in the merge of a pull request. A pusher whose facet shows a link MUST be able to change it, even when other readers of its folder do not see it.
+
+#### Scenario: link to a sibling file accepted
+- **GIVEN** the root `.permissions` says `symlinks: intra-facet` and bob has `write` on `dev/`
+- **WHEN** bob pushes `dev/link` which points to `stack.md`
+- **THEN** the push is accepted and the upstream repository holds `dev/link` with mode `120000` and the same target bytes
+
+#### Scenario: hidden and missing targets get the same answer
+- **WHEN** bob pushes `dev/link` which points to `../rh/direction/grille-salaires.md`, then to `../rh/direction/none.md`
+- **THEN** both pushes are refused with the code `format` and the same explanation, which names neither target
+
+#### Scenario: target moved while a visible link points to it
+- **WHEN** bob deletes `dev/stack.md` and leaves `dev/link`
+- **THEN** the push is refused with the code `format` and an explanation that names `dev/link`
 
 ### Requirement: GitHub workflow paths are repository-governed
 The gateway MUST treat `.github/workflows` and every descendant, after case-folding and Unicode

@@ -177,6 +177,10 @@ pub trait FacetStore: Send + Sync {
         facet_commit: Oid,
     ) -> impl Future<Output = Result<Option<Oid>, EngineError>> + Send;
 
+    /// Report damage met while reading the repository's facets by path: their metadata is checked
+    /// again before the next request is served.
+    fn recheck_facets(&self, _repo: &crate::types::RepoKey) {}
+
     /// Registered facet namespaces for one repository. Readers use this list when a policy
     /// change requires fencing every previously materialized identity view.
     fn registered_facets(

@@ -1,7 +1,9 @@
 "use client";
 
 import { useState } from "react";
+import { RunnerPools } from "@/components/settings/runner-pools";
 import { Button, buttonVariants } from "@/components/ui/button";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ciRunnerCopy } from "@/lib/ci-runner-copy";
 import type { CiInstallation } from "@/lib/ci-runner-settings";
 
@@ -13,14 +15,50 @@ const errors: Record<string, string> = {
   unavailable: "Could not verify or save these settings. Try again.",
 };
 
-export function CiRunnerForm({ initial, installUrl, disabled, managed, oauth, connectionFailed }: {
+type Props = {
   initial: CiInstallation | null;
   installUrl?: string;
   oauth: boolean;
   connectionFailed: boolean;
   disabled: boolean;
   managed: boolean;
-}) {
+};
+
+export function CiRunnerForm(props: Props) {
+  const { initial, managed, connectionFailed } = props;
+  return (
+    <Tabs defaultValue={connectionFailed || initial ? "github" : managed ? "managed" : "pools"}>
+      <TabsList>
+        <TabsTrigger value="managed">Managed</TabsTrigger>
+        <TabsTrigger value="pools">External pools</TabsTrigger>
+        <TabsTrigger value="github">GitHub Actions (legacy)</TabsTrigger>
+      </TabsList>
+      <TabsContent value="managed"><ManagedRunners available={managed} replaced={initial !== null} /></TabsContent>
+      <TabsContent value="pools"><RunnerPools /></TabsContent>
+      <TabsContent value="github"><GithubRunnerForm {...props} /></TabsContent>
+    </Tabs>
+  );
+}
+
+function ManagedRunners({ available, replaced }: { available: boolean; replaced: boolean }) {
+  return (
+    <div className="space-y-3 text-sm">
+      <p role="status">
+        {replaced ? "Jobs without an external pool run on your GitHub organization instead of managed runners." :
+          available ? "Managed runners are on. Each job gets a new virtual machine, deleted when it ends." :
+            "Managed runners are unavailable on this server."}
+      </p>
+      <p>Choose a size with <code>runs_on</code> in <code>.gitfacet/ci.yaml</code>:</p>
+      <ul className="list-disc space-y-1 pl-5">
+        <li><code>managed:small</code> (default): 2 shared CPUs, 2 GB of memory</li>
+        <li><code>managed:medium</code>: 4 dedicated CPUs, 8 GB of memory</li>
+        <li><code>managed:large</code>: 8 dedicated CPUs, 16 GB of memory</li>
+      </ul>
+    </div>
+  );
+}
+
+function GithubRunnerForm({ initial, installUrl, disabled, managed, oauth, connectionFailed }: Props) {
   const copy = ciRunnerCopy(managed, disabled);
   const [runner, setRunner] = useState(initial);
   const [org, setOrg] = useState(initial?.org ?? "");

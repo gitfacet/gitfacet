@@ -242,6 +242,7 @@ mod tests {
                                 version: 2,
                                 folder: scope,
                                 files: std::collections::BTreeMap::new(),
+                                symlinks: None,
                             },
                         );
                         let mut child_grants = std::collections::BTreeMap::new();
@@ -269,6 +270,7 @@ mod tests {
                                     grants: child_grants,
                                 },
                                 files,
+                                symlinks: None,
                             },
                         );
                         assert!(!acl.scope_admins(&acl.perms[""].folder).contains("agent-ci"));

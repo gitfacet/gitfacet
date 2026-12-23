@@ -6,8 +6,9 @@ import { getPool, query, withTransaction } from "@/lib/server/db";
 import { requireEnv } from "@/lib/server/env";
 import { issuerUrl } from "@/lib/server/auth";
 import { readableRepo } from "@/lib/server/repo-write";
-import { parseCiWorkflow, matchesJobPaths, workflowDir } from "@/lib/ci-workflow";
-import { authorizeDispatch } from "@/lib/ci-dispatch";
+import { managedSize, parseCiWorkflow, matchesJobPaths, workflowDir } from "@/lib/ci-workflow";
+import { authorizeDispatch, refuseDispatch } from "@/lib/ci-dispatch";
+import { jobRunner, recordPoolRequest } from "@/lib/server/ci-runner-pools";
 import { runnerBackend, recordCiRunnerRepo } from "@/lib/server/ci-runners";
 import { runnerTarget, runnerErrorResponse, declaredSecrets } from "@/lib/server/ci-secrets";
 import { expireTimedOutCiRuns } from "@/lib/server/ci-db";
@@ -60,19 +61,22 @@ export async function POST(req: Request) {
     let parsed; try { parsed = parseCiWorkflow(wf.path, await targetRepo.deps.readText(head.sha, wf.path), wf.dir); } catch { continue; }
     for (const [name, job] of Object.entries(parsed.jobs)) {
       if (!job.on.includes(envelope.request.trigger_event) || !matchesJobPaths(wf.dir, job.paths, envelope.request.changed_paths)) continue;
-      const runner = await runnerTarget(targetRepo.repo, job.secrets_from ?? "").catch(runnerErrorResponse);
-      if (runner instanceof Response) return runner;
+      const selected = await jobRunner({ query }, row.workspace_id, job, head.model, () => runnerTarget(targetRepo.repo, job.secrets_from ?? "")).catch(runnerErrorResponse);
+      if (selected instanceof Response) return selected;
+      const { runner, refusal } = selected;
       const pusherRows = envelope.request.unmerged_commits.length ? (await query("SELECT commit_sha,pusher_identity FROM ci_branch_pushers WHERE repo_id=$1 AND commit_sha=ANY($2::text[])", [row.id, envelope.request.unmerged_commits])).rows : [];
       const result = await withTransaction(async (tx) => {
         await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`ci:${row.workspace_id}`]);
         const usage = await tx.query<{ used: number; reserved: number }>("SELECT COALESCE(SUM(ci_minutes_used),0)::int AS used, COALESCE(SUM(ci_minutes_reserved),0)::int AS reserved FROM ci_runs WHERE workspace_id=$1 AND created_at >= date_trunc('month', now())", [row.workspace_id]);
         const auth = authorizeDispatch({ model: { ...head.model, workspaceId: row.workspace_id, repoId: row.id, workspace: { id: row.workspace_id, ci_monthly_minutes_limit: Number(row.ci_monthly_minutes_limit) } }, job: { ...job, id: name }, workflowDir: wf.dir, workspaceId: row.workspace_id, repoId: row.id, ref: envelope.request.ref, headSha: envelope.request.head_sha, triggerEvent: envelope.request.trigger_event, triggerIdentity: envelope.request.trigger_identity, unmergedCommits: envelope.request.unmerged_commits, unmergedCommitsTruncated: envelope.request.unmerged_commits_truncated, branchPushers: pusherRows as { commit_sha: string; pusher_identity: string }[], explicitApproval: envelope.request.explicitApproval && envelope.request.explicit_head_sha === envelope.request.head_sha, runner, monthlyLimit: Number(row.ci_monthly_minutes_limit), usedThisMonth: Number(usage.rows[0]?.used ?? 0), inFlightReserved: Number(usage.rows[0]?.reserved ?? 0), pr_number: envelope.request.pr_number });
-        const run = auth.run;
+        const { run, dispatched } = refuseDispatch(auth, refusal);
         await insertCiRun(tx, run);
-        return { auth, run };
+        await recordPoolRequest(tx, run, runner, job);
+        return { dispatched, run };
       });
       created.push(result.run);
-      if (result.auth.dispatched) {
+      // A pool job waits for one of the pool's runners to poll.
+      if (result.dispatched && runner.provider !== "pool") {
         let stage = "provision";
         try {
           const names = job.secrets_from ? declaredSecrets(head.model, job.secrets_from) : [];
@@ -81,7 +85,7 @@ export async function POST(req: Request) {
           stage = "record";
           await recordCiRunnerRepo(row.id, runner);
           stage = "dispatch";
-          const machine = await backend.dispatch(result.run.job_id, !job.secrets_from, names);
+          const machine = await backend.dispatch(result.run.job_id, !job.secrets_from, names, managedSize(job) ?? undefined);
           if (machine) await bindFlyMachine({ query }, result.run, machine.machineId);
         } catch (error) {
           const status = (error as { status?: unknown })?.status;

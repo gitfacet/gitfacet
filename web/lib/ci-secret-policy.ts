@@ -14,6 +14,20 @@ export function validSecretName(name: unknown): name is string {
   return typeof name === "string" && SECRET_NAME.test(name) && !name.startsWith("GITHUB_") && !name.startsWith("GITFACET_");
 }
 
+// Never let a declared secret or a workflow `env` configure the runner's loader, shell, HTTP
+// client or Git transport. Same lists as server/crates/acl/src/workflow.rs.
+const RESERVED_ENV_NAMES = new Set([
+  "CI", "UID", "EUID", "PPID", "PATH", "HOME", "PWD", "OLDPWD", "SHLVL", "SHELLOPTS", "ENV", "IFS", "CDPATH", "PS4",
+  "LANG", "LANGUAGE", "TMPDIR", "TZ", "LOCPATH", "CALLBACK_TOKEN", "ALL_PROXY", "FTP_PROXY", "HTTP_PROXY",
+  "HTTPS_PROXY", "NO_PROXY",
+]);
+const RESERVED_ENV_PREFIXES = /^(?:FLY_|LD_|DYLD_|BASH|GIT_|CURL_|PYTHON|SSL_|LC_|MALLOC_|GCONV_|OPENSSL_)/;
+
+/** A name a job may receive as an environment variable, from `env` or from a secret. */
+export function safeJobEnvName(name: unknown): name is string {
+  return validSecretName(name) && !RESERVED_ENV_NAMES.has(name) && !RESERVED_ENV_PREFIXES.test(name);
+}
+
 export function declaredSecrets(model: RepoModel, folder: string): string[] {
   return [...(model.perms[folder]?.folder.secrets_ci || [])];
 }

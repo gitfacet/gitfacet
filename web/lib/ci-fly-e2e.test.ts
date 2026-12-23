@@ -20,6 +20,7 @@ import { resolveRunnerTarget } from "./ci-provider.ts";
 import { parseFlyCiConfig } from "./fly-ci-config.ts";
 import { createFlyCiClient } from "./fly-ci-runners.ts";
 import { claimCiJob } from "./ci-claim-service.ts";
+import { claimIdToken } from "./ci-job-oidc.ts";
 import { callbackCiJob } from "./ci-callback-service.ts";
 import { CiRunNotFound, getCiRunLogs } from "./ci-runs-service.ts";
 import { bindFlyMachine, completeCiRun, consumeCiRun, insertCiRun, purgeCiLogs, readCiLogs } from "./server/ci-lifecycle.ts";
@@ -55,7 +56,7 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
   const pg = new PGlite();
   t.after(() => pg.close());
   await pg.exec("CREATE TABLE workspaces(id uuid PRIMARY KEY); CREATE TABLE workspace_repos(id uuid PRIMARY KEY, workspace_id uuid, UNIQUE(id,workspace_id))");
-  for (const migration of ["0011_pull_requests", "0012_ci_runner_settings", "0013_ci_runs", "0015_ci_fly_machines", "0016_pull_merge_protections", "0019_pr_parity_and_rulesets"]) {
+  for (const migration of ["0011_pull_requests", "0012_ci_runner_settings", "0013_ci_runs", "0015_ci_fly_machines", "0016_pull_merge_protections", "0018_ci_runner_pools", "0019_pr_parity_and_rulesets"]) {
     await pg.exec(readFileSync(new URL("../db/migrations/" + migration + ".sql", import.meta.url), "utf8"));
   }
   await pg.query("INSERT INTO workspace_repos VALUES($1,$2)", [repo, workspace]);
@@ -83,7 +84,8 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
   git("-C", "repo", "add", "source.txt");
   git("-C", "repo", "-c", "user.name=CI", "-c", "user.email=ci@example.test", "commit", "-qm", "source");
   const head = git("-C", "repo", "rev-parse", "HEAD");
-  const token = randomUUID();
+  const token = randomUUID(), idToken = randomUUID();
+  const jobEnv = { GREETING: "it's $HOME\n\ttwo lines\n", EMPTY: "" };
   const basic = Buffer.from("gfct:" + token).toString("base64");
   let packs = 0;
   const gitUrl = await listen(async (req, res) => {
@@ -161,6 +163,8 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
           assert.equal(claims.ci_head_sha, head);
           return { token };
         },
+        // The failing job runs in a production deployment that has no identity key.
+        mintIdToken: (current, now) => current.job_name === "fail" ? claimIdToken(current, { issuer: "https://app.example.test", now }, { NODE_ENV: "production" }) : idToken,
         flyAudience: audience,
         oidc: { fetch: async (url, init) => {
           assert.equal(url, issuer + "/.well-known/jwks.json");
@@ -231,15 +235,19 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
   for (const version of ["v1", "v2"]) {
     const failing = version === "v1";
     const name = failing ? "fail" : "deploy";
-    const commands = failing ? "false\necho DEPLOY" : [
+    const commands = failing ? "[[ ! -v GITFACET_ID_TOKEN ]] && echo NO_IDENTITY\nfalse\necho DEPLOY" : [
       '[[ ! -v ORPHAN && ! -v GITFACET_JOB_ID && ! -v CALLBACK_TOKEN && ! -v GITFACET_TOKEN ]]',
       '! (exec 3<&3) 2>/dev/null',
       '[[ $(cat source.txt) == pinned && $(git rev-parse HEAD) == ' + head + ' ]]',
       '[[ $(printf %s "$SSH_KEY" | sha256sum | cut -d" " -f1) == ' + sha(pem) + ' ]]',
+      '[[ $(printf %s "$GREETING" | sha256sum | cut -d" " -f1) == ' + sha(jobEnv.GREETING) + ' && -v EMPTY && -z $EMPTY ]]',
+      '[[ $(printf %s "$GITFACET_ID_TOKEN" | sha256sum | cut -d" " -f1) == ' + sha(idToken) + ' ]]',
+      'echo "$GITFACET_ID_TOKEN"',
       'printf %s "$SSH_KEY" >&2', 'echo ' + token, 'echo ' + basic, "echo OK",
       'python3 -c \'import os,sys; sys.stdout.write("A"*1048540 + os.environ["SSH_KEY"].splitlines()[1] + "B"*2000000)\'',
     ].join("\n");
-    workflowText = JSON.stringify({ version: 1, jobs: { [name]: { on: ["pull_request"], as: "agent-ci", secrets_from: "prod", run: [commands] } } });
+    workflowText = JSON.stringify({ version: 1, jobs: { [name]: { on: ["pull_request"], as: "agent-ci", secrets_from: "prod", run: [commands],
+      ...(failing ? {} : { runs_on: "managed:medium", env: jobEnv }) } } });
     const env = { FLY_CI_ORG: "ci-org", FLY_API_TOKEN: "test", FLY_CI_API_URL: apiUrl + "/v1",
       FLY_CI_OIDC_AUDIENCE: audience, FLY_CI_RUNNER_IMAGE: "ghcr.io/gitfacet/ci-runner:" + version };
     const cfg = parseFlyCiConfig(env);
@@ -277,9 +285,10 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
     const logs = Buffer.from(await getCiRunLogs(deps, "alice", run.job_id)).toString();
     assert.equal(logs, received);
     assert.doesNotMatch(logs, /DEPLOY/);
+    if (failing) assert.equal(logs.trim(), "NO_IDENTITY");
     if (!failing) {
       const secretLines = pem.trim().split("\n");
-      for (const line of [...secretLines, token, basic]) assert.ok(!logs.includes(line));
+      for (const line of [...secretLines, token, basic, idToken]) assert.ok(!logs.includes(line));
       assert.ok(!logs.includes(secretLines[1].slice(0, 6)));
       assert.ok(Buffer.byteLength(logs, "utf8") <= 1048576);
       assert.ok((logs.match(/\[REDACTED\]/g)?.length ?? 0) >= secretLines.length + 2);
