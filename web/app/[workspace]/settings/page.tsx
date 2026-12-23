@@ -115,7 +115,7 @@ export default async function GeneralSettingsPage({ params, searchParams }: {
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3 text-sm">
-            {backups.length === 0 && <p>No automatic backups configured. Connecting an account alone does not start a copy. Set one up from the settings icon next to a repository on the workspace page.</p>}
+            {backups.length === 0 && <p>No automatic backups configured. Connecting an account alone does not start a copy. Set one up from GitHub backup, next to a repository in <Link href={workspaceSettingsPath(slug, "repositories")} className="underline underline-offset-4">Repositories</Link>.</p>}
             {backups.map((backup) => (
               <div key={backup.repoId} className="space-y-2 border-b pb-3">
                 <p className="font-medium">

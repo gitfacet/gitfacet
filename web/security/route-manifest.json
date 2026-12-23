@@ -345,7 +345,7 @@
     "surface": "workspace-member",
     "auth": "requireSession",
     "tenantGuard": "workspaceAccess + loadOrgView(orgId)",
-    "aclGuard": "myReadableRepos for non-admins",
+    "aclGuard": "myReadableRepos for non-admins; repository stats with the caller's own rights",
     "originGuard": "exempt-read-only",
     "contentExposure": "metadata-only"
   },
@@ -361,6 +361,16 @@
   },
   {
     "file": "app/[workspace]/settings/audit-log/page.tsx",
+    "kind": "page",
+    "surface": "workspace-admin",
+    "auth": "requireSession via workspaceAccess",
+    "tenantGuard": "workspaceAccess(slug) + org:admin, notFound otherwise",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/[workspace]/settings/repositories/page.tsx",
     "kind": "page",
     "surface": "workspace-admin",
     "auth": "requireSession via workspaceAccess",

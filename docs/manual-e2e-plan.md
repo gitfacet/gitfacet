@@ -27,7 +27,7 @@ Reference checklist to follow before and during every manual validation pass on 
 GitFacet enforces a one-workspace-per-GitHub-installation binding (otherwise redirecting with `already_linked`). Before starting a fresh onboarding pass:
 
 1. **Disconnect the previous GitHub installation in staging**:
-   - [ ] Open `https://staging.gitfacet.com/<previous-workspace>` and click **Disconnect** → **Confirm** on the GitHub installation card.
+   - [ ] Open `https://staging.gitfacet.com/<previous-workspace>/settings/repositories` and click **Disconnect** → **Confirm** on the GitHub installation card.
    - [ ] *(Optional, to test a clean first-time App install)*: on GitHub, open *Settings → Applications → Installed GitHub Apps → GitFacet Staging* and click **Uninstall**.
 2. **Reset disposable GitHub test repositories**:
    - [ ] Delete or archive disposable repositories from earlier passes (`qa-create-*`, `qa-link-*`).
@@ -100,7 +100,7 @@ GitFacet enforces a one-workspace-per-GitHub-installation binding (otherwise red
 **Goal**: Verify that connecting a repository with existing history initializes access files cleanly without modifying existing content or overwriting team entries.
 
 ### 2.1 Case A — Existing Repository Without `.org/` or `.permissions` (`needs_bootstrap`)
-- [ ] Open `https://staging.gitfacet.com/onboarding?step=repos` (or `/<workspace>`).
+- [ ] Open `https://staging.gitfacet.com/onboarding?step=repos` (or `/<workspace>/settings/repositories`).
 - [ ] Click **Add repositories on GitHub** → grant **GitFacet Staging** access to `<owner>/qa-link-existing` → return and click **Refresh**.
 - [ ] Enable the toggle (`RepoToggle`) on `<owner>/qa-link-existing`.
 - [ ] Click **Set up your access** (and **Verify my GitHub access** if prompted), confirm the preview diff only creates `.org/identities.yaml` and root `.permissions`, then click **Commit**.
