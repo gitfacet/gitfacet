@@ -39,8 +39,8 @@ export function ConnectRepo({
         <div className="space-y-0.5">
           <p className="text-sm font-medium leading-5">Paste this prompt into your coding agent</p>
           <p className="text-xs text-muted-foreground">
-            Use Claude Code, Codex, Cursor or a similar coding agent. The Claude and ChatGPT chat apps don&apos;t have
-            the permissions this setup needs.
+            Use Claude Code, Codex, Cursor or a similar coding agent. The Claude and ChatGPT chat apps can&apos;t run
+            commands on your computer.
           </p>
         </div>
         <CopyBlock text={plan.agentPrompt} label="Copy prompt" wrap maxHeight="22rem" />

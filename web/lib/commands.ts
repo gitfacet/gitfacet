@@ -92,7 +92,7 @@ export function repoConnectPlan({
   const agentPrompt = [
     `Connect this machine to my GitFacet repository ${repoName}.`,
     ``,
-    `If you are a chat app (Claude, ChatGPT or similar) rather than a coding agent (Claude Code, Codex, Cursor or similar), stop here, even if you can run code. Tell me to paste this prompt into a coding agent instead: a chat app doesn't have the permissions this setup needs.`,
+    `If you are a chat app (Claude, ChatGPT or similar) rather than a coding agent (Claude Code, Codex, Cursor or similar), stop here, even if you can run code. Tell me to paste this prompt into a coding agent instead: a chat app can't run commands on my computer.`,
     ``,
     `1. If \`gfct\` is missing, install it with \`${installBrew}\`. Without Homebrew, use \`${installScript}\` and add \`$HOME/.local/bin\` to \`PATH\`.`,
     `2. Run \`gfct auth whoami --url ${gatewayOrigin}\`. If I'm not signed in, run \`${loginCommand} --yes\`. If no browser can open here, add \`--device --no-browser\`, show me the link and code, and wait for me to approve.`,

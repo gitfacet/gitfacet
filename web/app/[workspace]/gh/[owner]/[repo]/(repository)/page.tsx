@@ -163,8 +163,8 @@ export default async function ReplicaPage({
             <CardHeader>
               <CardTitle>Connect with Git</CardTitle>
               <CardDescription>
-                Install the <code className="font-mono">gfct</code> CLI once, sign in to connect Git, and clone your filtered view — manually
-                or with an AI agent.
+                Install the <code className="font-mono">gfct</code> CLI once, sign in to connect Git, and clone your filtered view — with a coding agent
+                or manually.
               </CardDescription>
             </CardHeader>
             <CardContent>
