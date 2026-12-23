@@ -113,7 +113,7 @@ branch pushers no longer satisfy the dispatch rules.
 ### Requirement: One job per ephemeral runner
 
 An ephemeral runner SHALL receive at most one job, and SHALL be revoked when it completes, times
-out or is refused at claim.
+out, or when any claim the runner makes is refused. Revoking it MUST NOT affect another runner's lease.
 
 #### Scenario: a second poll
 
@@ -149,8 +149,8 @@ offer jobs with secrets only to runners that hold this key, and MUST deliver onl
 ### Requirement: Federated job identity
 
 Managed and pool jobs SHALL receive a signed JWT whose audience names their workspace and whose
-subject names the repository, event, branch, folder and job. In production GitFacet MUST NOT start a
-job without a configured signing key.
+subject names the repository, event, branch, folder and job. In production without a signing key,
+GitFacet MUST NOT start a pool job, and SHALL start managed jobs without an identity.
 
 #### Scenario: a branch named like another field
 
@@ -159,5 +159,10 @@ job without a configured signing key.
 
 #### Scenario: a missing key
 
-- **WHEN** a runner claims a job in production and no signing key is set
+- **WHEN** a pool runner claims a job in production and no signing key is set
 - **THEN** the claim fails with `503` and the job stays queued
+
+#### Scenario: a managed job without a key
+
+- **WHEN** a Fly machine claims a job in production and no signing key is set
+- **THEN** the job runs without `GITFACET_ID_TOKEN`

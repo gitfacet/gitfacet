@@ -20,6 +20,7 @@ import { resolveRunnerTarget } from "./ci-provider.ts";
 import { parseFlyCiConfig } from "./fly-ci-config.ts";
 import { createFlyCiClient } from "./fly-ci-runners.ts";
 import { claimCiJob } from "./ci-claim-service.ts";
+import { claimIdToken } from "./ci-job-oidc.ts";
 import { callbackCiJob } from "./ci-callback-service.ts";
 import { CiRunNotFound, getCiRunLogs } from "./ci-runs-service.ts";
 import { bindFlyMachine, completeCiRun, consumeCiRun, insertCiRun, purgeCiLogs, readCiLogs } from "./server/ci-lifecycle.ts";
@@ -162,7 +163,8 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
           assert.equal(claims.ci_head_sha, head);
           return { token };
         },
-        mintIdToken: () => idToken,
+        // The failing job runs in a production deployment that has no identity key.
+        mintIdToken: (current, now) => current.job_name === "fail" ? claimIdToken(current, { issuer: "https://app.example.test", now }, { NODE_ENV: "production" }) : idToken,
         flyAudience: audience,
         oidc: { fetch: async (url, init) => {
           assert.equal(url, issuer + "/.well-known/jwks.json");
@@ -233,7 +235,7 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
   for (const version of ["v1", "v2"]) {
     const failing = version === "v1";
     const name = failing ? "fail" : "deploy";
-    const commands = failing ? "false\necho DEPLOY" : [
+    const commands = failing ? "[[ ! -v GITFACET_ID_TOKEN ]] && echo NO_IDENTITY\nfalse\necho DEPLOY" : [
       '[[ ! -v ORPHAN && ! -v GITFACET_JOB_ID && ! -v CALLBACK_TOKEN && ! -v GITFACET_TOKEN ]]',
       '! (exec 3<&3) 2>/dev/null',
       '[[ $(cat source.txt) == pinned && $(git rev-parse HEAD) == ' + head + ' ]]',
@@ -283,6 +285,7 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
     const logs = Buffer.from(await getCiRunLogs(deps, "alice", run.job_id)).toString();
     assert.equal(logs, received);
     assert.doesNotMatch(logs, /DEPLOY/);
+    if (failing) assert.equal(logs.trim(), "NO_IDENTITY");
     if (!failing) {
       const secretLines = pem.trim().split("\n");
       for (const line of [...secretLines, token, basic, idToken]) assert.ok(!logs.includes(line));

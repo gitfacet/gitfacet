@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import test, { after } from "node:test";
 import { PGlite } from "@electric-sql/pglite";
 import { buildModel } from "./model.ts";
+import { CiClaimRefused } from "./ci-claim-service.ts";
 import { authorizeDispatch, refuseDispatch, type CiRun } from "./ci-dispatch.ts";
 import { poolTarget, resolveRunnerTarget, type RunnerTarget } from "./ci-provider.ts";
 import { runnerPoolSettings, type PoolSettingsDeps } from "./ci-runner-pool-settings.ts";
@@ -346,26 +347,57 @@ test("an ephemeral runner that never reports is revoked when its job times out",
   assert.ok(await waiting.load());
 });
 
-test("a refused claim closes the job and revokes its ephemeral runner, only for the lease holder", async () => {
+test("a refused claim closes the job, only for the lease holder", async () => {
   const { db, workspace, pool, runner, dispatch, read } = await database();
   const ws = await workspace();
   const { id } = await pool(ws);
-  const box = await runner(ws, id, { ephemeral: true }), lasting = await runner(ws, id);
+  const box = await runner(ws, id), other = await runner(ws, id);
   await dispatch(ws, job());
   const lease = (await pools.leaseJob(db, box.active, false))!;
-  const refuse = async (holder: typeof box, leaseId: string, jobId: string) => pools.refusePoolRun(db, holder.active, leaseId, await read(jobId));
-  await refuse(box, randomUUID(), lease.job_id);
-  await refuse(lasting, lease.lease_id, lease.job_id);
+  const refuse = async (holder: typeof box, leaseId: string) => pools.refusePoolRun(db, holder.active, leaseId, await read(lease.job_id));
+  await refuse(box, randomUUID());
+  await refuse(other, lease.lease_id);
   assert.equal((await read(lease.job_id)).status, "queued");
-  assert.ok(await box.load());
-  await refuse(box, lease.lease_id, lease.job_id);
-  assert.deepEqual([(await read(lease.job_id)).status, (await read(lease.job_id)).reason], ["refused", "claim_refused"]);
-  assert.equal(await box.load(), null);
+  await refuse(box, lease.lease_id);
+  const { status, reason } = await read(lease.job_id);
+  assert.deepEqual([status, reason], ["refused", "claim_refused"]);
+});
+
+test("any refused claim revokes the ephemeral runner that made it, and nothing else", async () => {
+  const { db, workspace, pool, runner, dispatch, read, consume } = await database();
+  const ws = await workspace();
+  const { id } = await pool(ws);
+  type Box = Awaited<ReturnType<typeof runner>>;
+  const claim = async (box: Box, lease: { job_id: string; lease_id: string }) =>
+    pools.claimLeasedRun(db, box.active, await read(lease.job_id), lease.lease_id, new Date(), async () => {
+      if (!await consume(box.active, lease)) throw new CiClaimRefused();
+      return "claimed";
+    });
+  const holder = await runner(ws, id, { ephemeral: true }), thief = await runner(ws, id, { ephemeral: true }), lasting = await runner(ws, id);
   await dispatch(ws, job());
-  const next = (await pools.leaseJob(db, lasting.active, false))!;
-  await refuse(lasting, next.lease_id, next.job_id);
-  assert.equal((await read(next.job_id)).status, "refused");
+  const lease = (await pools.leaseJob(db, holder.active, false))!;
+
+  // Not the lease holder: only the caller goes. The holder keeps its lease and its job.
+  await assert.rejects(claim(thief, lease), CiClaimRefused);
+  await assert.rejects(claim(lasting, lease), CiClaimRefused);
+  assert.equal(await thief.load(), null);
   assert.ok(await lasting.load());
+  // An outage is not a refusal: the runner can try again.
+  await assert.rejects(pools.claimLeasedRun(db, holder.active, await read(lease.job_id), lease.lease_id, new Date(), async () => { throw new Error("outage"); }), /outage/);
+  assert.equal(await claim(holder, lease), "claimed");
+  // A repeated claim is refused, and the job it started can still report.
+  await assert.rejects(claim(holder, lease), CiClaimRefused);
+  assert.equal(await holder.load(), null);
+  assert.ok(await completeCiRun(db, await read(lease.job_id), "success", 1, new Date(), "done"));
+
+  // The lease is valid when read, and the label goes before the job is consumed.
+  const late = await runner(ws, id, { ephemeral: true });
+  const queued = await dispatch(ws, job());
+  const next = (await pools.leaseJob(db, late.active, false))!;
+  await pools.updatePool(db, ws.id, id, { labels: ["linux"] });
+  await assert.rejects(claim(late, next), CiClaimRefused);
+  assert.equal(await late.load(), null);
+  assert.equal((await read(queued.job_id)).status, "queued", "the job waits for another runner");
 });
 
 test("only ciphertext for the current key is stored and delivered", async () => {

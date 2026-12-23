@@ -78,7 +78,7 @@ All routes are `POST` with JSON bodies of at most 16 KiB.
   agent can read, and moves `queued` to `running` in one statement that also tests the runner, pool,
   workspace and lease. The Git token lasts 15 minutes, works once and is tied to one commit.
 - **Ephemeral runner**: gets one job in its lifetime. It is revoked when that job completes,
-  times out without a report, or is refused at claim.
+  times out without a report, or as soon as any claim it makes is refused.
 - **Isolation**: every statement is scoped by workspace and pool. Composite foreign keys make a run
   attached to another workspace's pool impossible to store.
 
@@ -105,8 +105,10 @@ for it with a NaCl sealed box before sending it, and the database holds only the
 - Other claims: `workspace_id`, `repo_id`, `workflow_dir`, `job_name`, `agent_identity`,
   `secrets_from`, `ref`, `head_sha`, `trigger_event`, `jti`.
 - Lifetime: the job's timeout plus 5 minutes.
-- Key: `CI_JOB_OIDC_PRIVATE_KEY`, P-256 (ES256) or RSA of at least 2048 bits (RS256). In production a
-  missing key refuses the claim before the job is consumed. Elsewhere the process generates one.
+- Key: `CI_JOB_OIDC_PRIVATE_KEY`, P-256 (ES256) or RSA of at least 2048 bits (RS256). In production
+  without a key, managed jobs start without an identity, as they did before, and a pool's claim fails
+  before the job is consumed. A key that is set but unusable fails both. Elsewhere the process
+  generates one.
 
 The token is masked in logs. Neither `env` nor a secret can replace it. GitHub BYO jobs do not get
 one: GitHub would print it in the log of the run step, and offers its own identity.
@@ -120,7 +122,8 @@ one: GitHub would print it in the log of the run step, and offers its own identi
   deletes its tokens and secrets, and cancels waiting jobs.
 - Replacing the job identity key has no overlap: tokens already issued stop verifying once the
   provider refreshes the key document, which GitFacet serves as `no-store`. Replace it while no job needs it.
-- Managed Fly stays off until its token, organization, image and the identity key are all set.
+- OpenTofu keeps managed Fly off until its token, organization, image and the identity key are all set.
+  A deployment configured by hand works without the key.
 
 ## Rejected alternatives
 

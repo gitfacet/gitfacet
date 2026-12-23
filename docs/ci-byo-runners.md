@@ -58,7 +58,8 @@ provider can exchange for short-lived credentials. Configure the provider with:
 Always test the subject, or at least the repository, event and branch. The audience alone accepts
 every job of the workspace.
 
-Create the signing key once per environment, without writing it to disk:
+Without a signing key in production, managed jobs run without this variable and external pools do not
+start jobs. Create the key once per environment, without writing it to disk:
 
 ```bash
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 |

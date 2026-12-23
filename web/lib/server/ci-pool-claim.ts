@@ -5,7 +5,7 @@ import type { CiRun } from "../ci-dispatch";
 import { mintIdToken } from "./ci-job-oidc";
 import { appUrl } from "./auth";
 import { dbRun } from "./ci-db";
-import { consumePoolRun, holdsLease, refusePoolRun, sealedPoolSecrets, type Runner } from "./ci-runner-pools";
+import { claimLeasedRun, consumePoolRun, refusePoolRun, sealedPoolSecrets, type Runner } from "./ci-runner-pools";
 import { query, withTransaction } from "./db";
 import { gatewayUrl } from "./env";
 import { readableRepo } from "./repo-write";
@@ -17,11 +17,9 @@ type RepoRow = { org_id: string; slug: string; storage_provider: string; storage
 export async function claimPoolJob(runner: Runner, input: { job_id: string; lease_id: string }) {
   const now = new Date();
   const { rows: [stored] } = await query("SELECT * FROM ci_runs WHERE job_id=$1 AND workspace_id=$2 AND runner_pool_id=$3", [input.job_id, runner.workspace_id, runner.pool_id]);
-  const run = stored ? dbRun(stored) : null;
-  if (!holdsLease(run, runner, input.lease_id, now)) throw new CiClaimRefused();
 
   let sealed: Awaited<ReturnType<typeof sealedPoolSecrets>> = {};
-  const { job, id_token, allowlist_json, ...claim } = await claimVerifiedRun({
+  const { job, id_token, allowlist_json, ...claim } = await claimLeasedRun({ query }, runner, stored ? dbRun(stored) : null, input.lease_id, now, (run) => claimVerifiedRun({
     async loadMain(current) {
       const main = await loadMain(current);
       // Read before the run is consumed: a database error must not lose the job.
@@ -35,7 +33,7 @@ export async function claimPoolJob(runner: Runner, input: { job_id: string; leas
     consume: (current, _githubRunId, hash, jti, at) => withTransaction((tx) => consumePoolRun(tx, runner, input.lease_id, current, hash, jti, at)),
     mintJwt: async (machineId, seconds, claims) => machineClient().mintJwt(machineId, seconds, undefined, claims),
     mintIdToken,
-  }, run, null, now);
+  }, run, null, now));
   const names = allowlist_json.filter(safeJobEnvName);
   return {
     ...claim,

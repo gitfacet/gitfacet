@@ -40,6 +40,15 @@ export function jobOidcKey(env: Record<string, string | undefined> = process.env
   return key;
 }
 
+/**
+ * The identity a claim delivers. Managed runners predate it: in production without a key, their jobs
+ * start without one. Pools require it, and a key that is set but unusable is an error for both.
+ */
+export function claimIdToken(run: CiRun, options: { issuer: string; now: Date }, env: Record<string, string | undefined> = process.env): string | undefined {
+  if (run.runner_provider !== "pool" && env.NODE_ENV === "production" && !env.CI_JOB_OIDC_PRIVATE_KEY?.trim()) return undefined;
+  return mintJobIdToken(run, { ...options, key: jobOidcKey(env) });
+}
+
 export const jobOidcIssuer = (appUrl: string) => `${appUrl.replace(/\/+$/, "")}/api/oidc/ci`;
 export const jobOidcAudience = (workspaceId: string) => `urn:gitfacet:workspace:${workspaceId}`;
 

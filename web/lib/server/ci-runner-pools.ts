@@ -5,6 +5,7 @@ import type { CiRun, RunnerRefusal } from "../ci-dispatch.ts";
 import { envShadowsSecret, jobRunsOn, managedSize, type CiJob } from "../ci-workflow.ts";
 import type { RepoModel } from "../acl.ts";
 import { CiRunnerNotConfiguredError } from "../github-ci-config.ts";
+import { CiClaimRefused } from "../ci-claim-service.ts";
 import {
   encryptionKeyId, LEASE_SECONDS, matchesLabels, newRegistrationToken, POOL_QUEUE_MINUTES,
   REGISTRATION_TOKEN_MINUTES, registrationTokenHash, type RegisterInput,
@@ -161,6 +162,21 @@ export function holdsLease(run: CiRun | null, runner: Runner, leaseId: string, n
     (!run.secrets_from || runner.opens_secrets);
 }
 
+/**
+ * Runs a claim for the runner that holds the job's lease. A one-job runner gets a single claim: any
+ * refusal revokes it. That never touches another runner's lease, nor a job it already started, whose
+ * callback has its own token. Other errors leave it active, so it can try again.
+ */
+export async function claimLeasedRun<T>(db: Queryable, runner: Runner, run: CiRun | null, leaseId: string, now: Date, claim: (run: CiRun) => Promise<T>): Promise<T> {
+  try {
+    if (!holdsLease(run, runner, leaseId, now)) throw new CiClaimRefused();
+    return await claim(run);
+  } catch (error) {
+    if (error instanceof CiClaimRefused) await revokeEphemeralRunners(db, [runner.id]);
+    throw error;
+  }
+}
+
 /** queued → running, for the runner that holds the lease, is still active and still has the labels. */
 export async function consumePoolRun(tx: Queryable, runner: Runner, leaseId: string, run: CiRun, callbackHash: string, jti: string, now: Date): Promise<boolean> {
   // Locks the runner: two claims of an ephemeral runner, or a claim and its revocation, are ordered.
@@ -180,14 +196,12 @@ export async function consumePoolRun(tx: Queryable, runner: Runner, leaseId: str
   return rows.length === 1;
 }
 
-/** Closes a job whose claim was refused, for the runner that holds its lease. A one-job runner has had its job. */
+/** Closes a job whose claim was refused, for the runner that holds its lease. */
 export async function refusePoolRun(tx: Queryable, runner: Runner, leaseId: string, run: CiRun) {
   const { rows } = await tx.query(
     `UPDATE ci_runs SET status='refused', conclusion='refused', reason='claim_refused', ci_minutes_reserved=0, finished_at=now()
      WHERE job_id=$1 AND status='queued' AND runner_id=$2 AND lease_id=$3 RETURNING job_id`, [run.job_id, runner.id, leaseId]);
-  if (!rows.length) return;
-  await revokeEphemeralRunners(tx, [runner.id]);
-  await syncCiCheckRun(tx, { ...run, status: "refused" });
+  if (rows.length) await syncCiCheckRun(tx, { ...run, status: "refused" });
 }
 
 /** Turns an inserted run into a pool request, in the same transaction. */

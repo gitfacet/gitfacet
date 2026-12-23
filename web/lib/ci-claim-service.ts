@@ -13,8 +13,8 @@ export type CiClaimDeps = {
   mintJwt(machineId: string, seconds: number, claims: Record<string, unknown>): Promise<{ token: string }>;
   oidc?: CiOidcOptions;
   flyAudience?: string;
-  /** Mints the federated identity of the job. GitHub Actions has its own. */
-  mintIdToken?(run: CiRun, now: Date): string;
+  /** Mints the federated identity of the job, if it gets one. GitHub Actions has its own. */
+  mintIdToken?(run: CiRun, now: Date): string | undefined;
   now?: () => Date;
 };
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
