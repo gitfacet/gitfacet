@@ -489,6 +489,10 @@ start_gateway phase2 GITFACET_MEMBERSHIP_TTL_SECS=2
 # no fixed pack ceiling and uses ReaderGuard to protect readers during repack.
 clone user_alice "$REPO_A" "$P/m09-a"; r_a=$RC
 clone user_bob "$REPO_B" "$P/m09-b0"; r_b=$RC
+# The gateway records the authenticated identity as author and committer. Committing with that same
+# identity keeps the commit ids, so each push builds on the previous one without a fetch.
+git -C "$P/m09-a" config user.name user_alice
+git -C "$P/m09-a" config user.email user_alice@users.noreply.gitfacet.com
 [ "$r_a$r_b" = 00 ] || fail M09 "initial clones $r_a/$r_b: $OUT"
 : >"$WORK/m09-bob"
 touch "$WORK/m09-run"
@@ -512,7 +516,7 @@ bob_runs="$(wc -l <"$WORK/m09-bob" | tr -d ' ')"; bob_fail="$(awk '$1 != 0' "$WO
 if [ "$push_fail" = 0 ] && [ "$bob_runs" -ge 1 ] && [ "$bob_fail" = 0 ] && [ "$bob_max" -lt 20000 ]; then
   pass M09 "writes and concurrent reads remained stable during native maintenance"
 else
-  fail M09 "failed pushes $push_fail, bob $bob_fail/$bob_runs (max ${bob_max} ms)"
+  fail M09 "failed pushes $push_fail, bob $bob_fail/$bob_runs (max ${bob_max} ms); last push: $(grep -v '^hint:' "$WORK/m09-push.log" | tr '\n' ' ')"
 fi
 
 # M12 — control plane stopped: /ready 503, uncached repo 503 (not 401 or 404).

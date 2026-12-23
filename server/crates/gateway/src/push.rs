@@ -407,11 +407,19 @@ where
         } else {
             limit.min(NO_WRITE_BODY_CAP)
         };
-        let refuse_no_write = |branch_ref: &str| {
-            audit_refused(Code::Unauthorized, ("push", None));
+        // Refused while the body is still being received: the audited target is the one named by
+        // the ref command, at the start of the part already received.
+        let refuse_no_write = |received: &Path, gzip: bool| {
+            let target = received_target(received, gzip);
+            audit_refused(
+                Code::Unauthorized,
+                target.map_or(("push", None), |name| {
+                    audited(&name, s.tenant.default_branch())
+                }),
+            );
             text(
                 StatusCode::FORBIDDEN,
-                &Refusal::new(branch_ref, Code::Unauthorized).line(),
+                &Refusal::new(&branch_ref, Code::Unauthorized).line(),
             )
         };
         let raw_path = work.dir.join("incoming");
@@ -430,7 +438,7 @@ where
             Ok(()) => {}
             Err(BodyError::TooBig) if !may_write => {
                 tracing::info!(user_id = %log_id(user), "push refused: no write permission (body not read)");
-                return refuse_no_write(&branch_ref);
+                return refuse_no_write(&raw_path, gzip);
             }
             Err(BodyError::TooBig) => {
                 tracing::info!(user_id = %log_id(user), "push too large");
@@ -446,7 +454,7 @@ where
             let (src, dst) = (raw_path.clone(), plain.clone());
             match tokio::task::spawn_blocking(move || gunzip_file(&src, &dst, cap)).await {
                 Ok(Ok(())) => {}
-                Ok(Err(BodyError::TooBig)) if !may_write => return refuse_no_write(&branch_ref),
+                Ok(Err(BodyError::TooBig)) if !may_write => return refuse_no_write(&plain, false),
                 Ok(Err(BodyError::TooBig)) => return too_big(&branch_ref),
                 Ok(Err(BodyError::Io(_e))) => {
                     tracing::info!(user_id = %log_id(user), error_kind = "push_unreadable", "unreadable push");
@@ -2458,6 +2466,10 @@ async fn read_body_to_file(body: Body, path: &Path, cap: u64) -> Result<(), Body
         written += data.len() as u64;
         telemetry::add_bytes_in(data.len() as u64);
         if written > cap {
+            // The part under the cap is kept: the ref command is at its start.
+            let kept = data.len() - (written - cap) as usize;
+            let _ = file.write_all(&data[..kept]).await;
+            let _ = file.flush().await;
             return Err(BodyError::TooBig);
         }
         file.write_all(&data)
@@ -2502,6 +2514,22 @@ fn read_head(path: &Path, max: usize) -> std::io::Result<Vec<u8>> {
         .take(max as u64)
         .read_to_end(&mut buf)?;
     Ok(buf)
+}
+
+/// Ref named by the first command of a body received in part; `None` when it cannot be read.
+fn received_target(path: &Path, gzip: bool) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let source: Box<dyn Read> = if gzip {
+        Box::new(flate2::read::GzDecoder::new(file))
+    } else {
+        Box::new(file)
+    };
+    let mut head = Vec::new();
+    // A truncated gzip stream ends with an error: what was decompressed before it is enough.
+    let _ = source.take(COMMANDS_SLACK as u64).read_to_end(&mut head);
+    let request = pktline::parse_receive_request(&head).ok()?;
+    request.commands.first().map(|command| command.name.clone())
 }
 
 fn too_big(branch_ref: &str) -> Response<Body> {

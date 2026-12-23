@@ -4914,6 +4914,92 @@ mod recorded_identity {
         }
     }
 
+    /// A caller without any write access is refused while the body is still being received. The
+    /// event must name the ref of the push, never assume the default branch.
+    #[tokio::test]
+    async fn a_refusal_before_the_end_of_the_body_audits_the_ref_of_the_push() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write as _;
+
+        let root = TempDir::new("audit-early");
+        let (seed, bare, _, _) = seed_fixture_upstream(root.path());
+        let users = ["admin", "alice", "bob", "member"]
+            .map(|name| format!("  {name}:\n    email: {name}@example.test\n"))
+            .concat();
+        let users = format!("version: 2\nusers:\n{users}");
+        let grants = "version: 2\ngrants:\n  admin: admin\n  member: read\n";
+        let files = [
+            (".org/users.yaml", Some(users.as_str())),
+            (".permissions", Some(grants)),
+        ];
+        commit_files(&seed, &files, "read-only member");
+        git(&seed, &["push", "-q", bare.to_str().unwrap(), "main"]);
+        let upstream = start_upstream_http(bare.clone()).await;
+        let (_, app, _) = start_gateway(root.path(), &format!("http://{upstream}")).await;
+        let (status, _) = direct_receive_advertise(app.clone(), "member").await;
+        assert_eq!(status, StatusCode::OK);
+        let refs = git(&bare, &["for-each-ref"]);
+        let head = git(&bare, &["rev-parse", "main"]);
+
+        let body = |commands: &[u8]| {
+            let mut body = commands.to_vec();
+            body.resize(5 << 20, 0); // above the cap applied to a caller without write access
+            body
+        };
+        let push = |reference: &str| {
+            let mut commands = Vec::new();
+            let command = format!("{head} {head} {reference}\0report-status\n");
+            pktline::push_data(&mut commands, command.as_bytes());
+            pktline::push_flush(&mut commands);
+            body(&commands)
+        };
+        let gzip = |body: Vec<u8>, level: Compression| {
+            let mut encoder = GzEncoder::new(Vec::new(), level);
+            encoder.write_all(&body).unwrap();
+            encoder.finish().unwrap()
+        };
+        let main = ("push", " default_branch=true");
+        let branch = ("push", " default_branch=false");
+        let tag = ("tag_push", "");
+        for (label, encoding, body, (operation, target)) in [
+            ("main", "identity", push("refs/heads/main"), main),
+            ("branch", "identity", push("refs/heads/canary"), branch),
+            ("tag", "identity", push("refs/tags/canary"), tag),
+            // Over the cap once decompressed, then already over it on the wire.
+            (
+                "small gzip",
+                "gzip",
+                gzip(push("refs/tags/canary"), Compression::fast()),
+                tag,
+            ),
+            (
+                "large gzip",
+                "gzip",
+                gzip(push("refs/heads/main"), Compression::none()),
+                main,
+            ),
+            ("unreadable", "identity", body(b"canary"), ("push", "")),
+        ] {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/org/repo.git/git-receive-pack")
+                .header(header::AUTHORIZATION, basic_auth("member", "pw"))
+                .header(header::CONTENT_ENCODING, encoding)
+                .body(Body::from(body))
+                .unwrap();
+            let logs = CaptureGuard::start();
+            let response = router(app.clone()).oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{label}");
+            let event = audit_event(&logs.take());
+            let expected = format!(
+                r#"operation="{operation}" result="refused" person="member" subject="member" tenant="default" repo="org/repo"{target} refusal_codes="unauthorized""#
+            );
+            assert!(event.contains(&expected), "{label}: {event}");
+            assert!(!event.contains("canary"), "{label}: {event}");
+        }
+        assert_eq!(git(&bare, &["for-each-ref"]), refs);
+    }
+
     #[tokio::test]
     async fn a_declared_tagger_is_replaced_by_the_pusher_and_kept_when_already_right() {
         let root = TempDir::new("tagger");
