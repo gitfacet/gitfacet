@@ -548,6 +548,20 @@ fn freshness_gate_reports_serve_update_corruption_fence_and_identity() {
         gate.check(fixture.main.path(), fixture.facets.path(), &request, &EngineConfig::default()).unwrap(),
         FreshnessDecision::ServeNow { facet_tip, .. } if facet_tip == outcome.facet_tip
     ));
+    let mut invalid_rules = request.clone();
+    invalid_rules.key.filter_hash = Sha256([9; 32]);
+    assert!(matches!(
+        gate.check(
+            fixture.main.path(),
+            fixture.facets.path(),
+            &invalid_rules,
+            &EngineConfig::default()
+        ),
+        Ok(FreshnessDecision::NeverServe {
+            reason: NeverServeReason::InvalidRules,
+            ..
+        })
+    ));
     let mut update = request.clone();
     update.remote_head = newer_head;
     assert!(matches!(

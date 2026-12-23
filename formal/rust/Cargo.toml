@@ -15,3 +15,7 @@ gitacl-core = { path = "../../server/crates/core" }
 
 [dev-dependencies]
 proptest = "1"
+gitfacet-engine = { path = "../../server/crates/facet-engine" }
+tempfile = "3"
+gix = { version = "0.91.0", default-features = false, features = ["revision", "sha1"] }
+tracing = "0.1"

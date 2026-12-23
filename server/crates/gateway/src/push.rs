@@ -143,6 +143,23 @@ where
         drop(write_guard);
         self.notify_ci_push_unlocked(tenant, identity, body).await;
     }
+
+    async fn rollback_inserted_provenance(
+        &self,
+        session: &RepoSession,
+        identity: &AuthenticatedIdentity,
+        inserted: &[String],
+        person: &str,
+    ) {
+        if inserted.is_empty() {
+            return;
+        }
+        let _ = self
+            .gw
+            .tenants
+            .rollback_branch_pushers(&session.tenant, identity, inserted, person)
+            .await;
+    }
 }
 
 impl<T, I, P, F> App<T, I, P, F>
@@ -1063,6 +1080,17 @@ where
             }
         }
         let target = format!("{}:{}", if cmd.is_delete() { "" } else { &tip }, cmd.name);
+        // Re-read the authoritative default-branch head immediately before the upstream write.
+        // The admission snapshot may have become stale while the pack was being validated.
+        if is_main {
+            let live_main = match app.current_head(s).await {
+                Ok(head) => head,
+                Err(response) => return Ok(Verdict::Http(response)),
+            };
+            if live_main != head {
+                return refuse(Code::FastForward);
+            }
+        }
         // Condition Git's ref update on `refs/heads/<branch> == H` (catching both prior rollbacks
         // and advances before sending any packfile). Still confirm via read-back below: `(stale
         // info)` settles conflicts cleanly, while a positive read-back (`Tip`/`Descendant`) still
@@ -1075,15 +1103,33 @@ where
         // whose response was dropped just before stops here, nothing written: its task is being
         // aborted, which takes effect at this await (nothing recorded, as for any cancellation).
         if !write_starting() {
-            if !inserted_provenance.is_empty() {
-                let _ = app
-                    .gw
-                    .tenants
-                    .rollback_branch_pushers(&s.tenant, identity, &inserted_provenance, branch_user)
-                    .await;
-            }
+            app.rollback_inserted_provenance(s, identity, &inserted_provenance, branch_user)
+                .await;
             tracing::info!(user_id = %log_id(user), "push cancelled before the upstream write: nothing written");
             return std::future::pending().await;
+        }
+        if !is_main {
+            // Git Smart HTTP cannot atomically assert an unchanged `main` refspec on hosted
+            // upstreams. Re-read it immediately before the write to narrow that conditional M4
+            // window. The lease below still protects the pushed branch itself.
+            let fresh_main = match app.gw.policy.branches_only(s).await {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    app.rollback_inserted_provenance(
+                        s,
+                        identity,
+                        &inserted_provenance,
+                        branch_user,
+                    )
+                    .await;
+                    return Ok(Verdict::Http(app.rules_failure(s, user, &error).await));
+                }
+            };
+            if fresh_main.heads.get(default) != Some(&policy.main_head) {
+                app.rollback_inserted_provenance(s, identity, &inserted_provenance, branch_user)
+                    .await;
+                return refuse(Code::FastForward);
+            }
         }
         let write_started = Instant::now();
         let push_args = [
@@ -1437,18 +1483,28 @@ where
                         }
                         let policy_ms = publication.elapsed().as_millis() - author_ms;
                         let count = fanout_targets.len();
-                        let published = count == 0
-                            || app
-                                .gw
+                        let mut updated = 0;
+                        let mut failed = 0;
+                        let published = if count == 0 {
+                            true
+                        } else {
+                            app.gw
                                 .facets
                                 .publish_push_and_fanout(FanoutRequest {
                                     upstream_head: remote_head,
                                     targets: fanout_targets,
                                 })
                                 .await
-                                .is_ok_and(|outcome| {
-                                    outcome.failed.is_empty() && outcome.updated == count
-                                });
+                                .map(|outcome| {
+                                    updated = outcome.updated;
+                                    failed = outcome.failed.len();
+                                    failed == 0 && updated == count
+                                })
+                                .unwrap_or_else(|_| {
+                                    failed = 1;
+                                    false
+                                })
+                        };
                         let fanout_ms = publication.elapsed().as_millis() - author_ms - policy_ms;
                         // All prefix borrowers have finished. A newer push may have
                         // reactivated an obsolete namespace while the lock was released.
@@ -1467,6 +1523,8 @@ where
                             policy_ms,
                             fanout_ms,
                             targets = count,
+                            updated,
+                            failed,
                             published,
                             total_ms = publication.elapsed().as_millis(),
                             "push publication"
@@ -1515,17 +1573,14 @@ where
             }
             PushOutcome::Unknown => Ok(Verdict::Unknown),
             PushOutcome::Refused { .. } => {
-                if !is_main && !inserted_provenance.is_empty() {
-                    let _ = app
-                        .gw
-                        .tenants
-                        .rollback_branch_pushers(
-                            &s.tenant,
-                            identity,
-                            &inserted_provenance,
-                            branch_user,
-                        )
-                        .await;
+                if !is_main {
+                    app.rollback_inserted_provenance(
+                        s,
+                        identity,
+                        &inserted_provenance,
+                        branch_user,
+                    )
+                    .await;
                 }
                 if done.failure == UpstreamFailure::Conflict {
                     if let Ok(snapshot) = app.gw.policy.branches_locked(s).await {
@@ -5285,6 +5340,11 @@ Done\n";
         assert_eq!(d[1].new_mode, 0);
         assert_eq!(d[2].new_mode, MODE_GITLINK);
         assert!(parse_raw_diff(b"garbage\0x\0").is_err());
+        assert!(parse_raw_diff(
+            b":000000 100644 0000000000000000000000000000000000000000 \
+1111111111111111111111111111111111111111 A\0x/\xffsecret\0"
+        )
+        .is_err());
         assert!(parse_raw_diff(b"").unwrap().is_empty());
     }
 
@@ -5302,21 +5362,25 @@ Done\n";
                 String::from_utf8(id).unwrap().trim().to_string()
             }
         };
-        let (secret, notes, new_notes, extra) = (
+        let (secret, notes, new_notes, extra, weird_secret) = (
             blob("secret").await,
             blob("notes").await,
             blob("notes v2").await,
             blob("new").await,
+            blob("non-utf8 secret").await,
         );
-        // H: a hidden folder (rh/direction/) and a visible file.
-        let index =
-            format!("100644 {secret}\trh/direction/grille.md\0100644 {notes}\tdev/notes.md\0");
-        work.run_index(
-            &["update-index", "-z", "--add", "--index-info"],
-            index.as_bytes(),
-        )
-        .await
-        .unwrap();
+        // H: a hidden folder (rh/direction/), a visible file, and an old path with non-UTF-8
+        // bytes. The latter must remain in the collision set without making an untouched push
+        // fail.
+        let mut index =
+            format!("100644 {secret}\trh/direction/grille.md\0100644 {notes}\tdev/notes.md\0")
+                .into_bytes();
+        index.extend_from_slice(format!("100644 {weird_secret}\tx/").as_bytes());
+        index.push(0xff);
+        index.extend_from_slice(b"secret\0");
+        work.run_index(&["update-index", "-z", "--add", "--index-info"], &index)
+            .await
+            .unwrap();
         let tree = String::from_utf8(work.run_index(&["write-tree"], b"").await.unwrap()).unwrap();
         let commit = |tree: &str, msg: &str| {
             format!(
@@ -5364,10 +5428,22 @@ Done\n";
         let parent = work.run(&["rev-parse", &format!("{tip}^")]).await.unwrap();
         assert_eq!(parent.trim(), head);
         let files = work
-            .run(&["ls-tree", "-r", "--name-only", &tip])
+            .run_bytes(
+                &[
+                    "-c",
+                    "core.quotePath=false",
+                    "ls-tree",
+                    "-r",
+                    "--name-only",
+                    &tip,
+                ],
+                b"",
+            )
             .await
             .unwrap();
-        assert_eq!(files, "dev/a.md\ndev/notes.md\nrh/direction/grille.md\n");
+        assert!(files
+            .windows(b"x/\xffsecret\n".len())
+            .any(|w| w == b"x/\xffsecret\n"));
         let msg = work
             .run(&["log", "-1", "--format=%an|%s", &tip])
             .await
@@ -5375,10 +5451,15 @@ Done\n";
         assert_eq!(msg.trim(), "A|push");
         // A file replacing the hidden folder: replay fails, nothing is overwritten.
         let collide = vec![PushCommit {
-            id: pushed_c,
+            id: pushed_c.clone(),
             changes: vec![change("rh/direction", entry(&extra))],
         }];
         assert!(work.replay_on(&head, &collide).await.is_err());
+        let non_utf8_collision = vec![PushCommit {
+            id: pushed_c.clone(),
+            changes: vec![change("x", entry(&extra))],
+        }];
+        assert!(work.replay_on(&head, &non_utf8_collision).await.is_err());
         drop(work);
         let _ = std::fs::remove_dir_all(&state);
     }

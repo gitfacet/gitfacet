@@ -1,9 +1,12 @@
 //! Native Git maintenance with reader and writer safety.
-use crate::{layout::FacetRepository, refs, EngineError};
+use crate::{layout::FacetRepository, refs, sync::CommandError, EngineError};
 use gitacl_core::{log_id, EngineHealth, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::process::Command as TokioCommand;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MaintenanceReport {
@@ -12,68 +15,321 @@ pub struct MaintenanceReport {
     pub repack_ok: bool,
     pub prune_skipped_readers: bool,
     pub deferred_due_to_readers: bool,
+    pub command_timed_out: bool,
 }
-fn run(path: &Path, args: &[&str]) -> bool {
-    crate::git_command()
-        .arg("--git-dir")
-        .arg(path)
-        .args(args)
-        .status()
-        .is_ok_and(|s| s.success())
+
+/// Cumulative native maintenance counters. The snapshot is cheap to obtain and suitable for
+/// request-independent telemetry callbacks.
+#[derive(Debug, Default)]
+pub struct MaintenanceStats {
+    pub(crate) max_exclusive_ms: AtomicU64,
+    pub runs_total: AtomicU64,
+    pub deferred_readers_total: AtomicU64,
+    pub deferred_writer_total: AtomicU64,
+    pub failed_total: AtomicU64,
+    pub timed_out_total: AtomicU64,
+    pub cancelled_total: AtomicU64,
+    pub skipped_total: AtomicU64,
 }
-pub fn maintain(path: &Path) -> Result<(), EngineError> {
-    let _ = maintain_report(path, 0);
-    Ok(())
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MaintenanceStatsSnapshot {
+    pub runs_total: u64,
+    pub deferred_readers_total: u64,
+    pub deferred_writer_total: u64,
+    pub failed_total: u64,
+    pub timed_out_total: u64,
+    pub cancelled_total: u64,
+    pub skipped_total: u64,
 }
-pub fn maintain_report(path: &Path, active_readers: usize) -> MaintenanceReport {
-    let graph = run(
-        path,
-        [
-            "commit-graph",
-            "write",
-            "--reachable",
-            "--split",
-            "--changed-paths",
-        ]
-        .as_ref(),
-    );
-    if !graph {
-        tracing::warn!(repo_id = %log_id(&path.to_string_lossy()), fallback=true, "commit graph maintenance fell back");
+
+impl MaintenanceStats {
+    pub fn max_exclusive_ms(&self) -> u64 {
+        self.max_exclusive_ms.load(Ordering::Relaxed)
     }
-    let midx = run(path, ["multi-pack-index", "write", "--bitmap"].as_ref());
-    if !midx {
-        tracing::warn!(repo_id = %log_id(&path.to_string_lossy()), fallback=true, "multi-pack-index maintenance fell back");
+
+    pub fn snapshot(&self) -> MaintenanceStatsSnapshot {
+        MaintenanceStatsSnapshot {
+            runs_total: self.runs_total.load(Ordering::Relaxed),
+            deferred_readers_total: self.deferred_readers_total.load(Ordering::Relaxed),
+            deferred_writer_total: self.deferred_writer_total.load(Ordering::Relaxed),
+            failed_total: self.failed_total.load(Ordering::Relaxed),
+            timed_out_total: self.timed_out_total.load(Ordering::Relaxed),
+            cancelled_total: self.cancelled_total.load(Ordering::Relaxed),
+            skipped_total: self.skipped_total.load(Ordering::Relaxed),
+        }
     }
-    let skipped = active_readers > 0;
-    let repack = if skipped {
-        tracing::warn!(repo_id = %log_id(&path.to_string_lossy()), active_readers, "repack deferred while readers hold pack descriptors");
-        false
-    } else {
-        run(path, ["repack", "-Adl"].as_ref())
+}
+
+/// A single event increments at most one primary counter. Timeouts are a
+/// subset of failures. Waiting for the permit has no dedicated counter.
+pub(crate) enum Event {
+    Readers,
+    ReaderWaitExpired,
+    Permit,
+    Writer,
+    Disk,
+    Completed,
+    Timeout,
+    Failed,
+}
+
+pub(crate) struct Run<'a> {
+    key: &'a str,
+    stats: &'a MaintenanceStats,
+    facets: &'a FacetRepository,
+    started: std::time::Instant,
+    pub before: RepositoryMeasurement,
+    pub after: Option<RepositoryMeasurement>,
+    pub exclusive_ms: u64,
+    pub commit_graph_ok: Option<bool>,
+}
+
+impl<'a> Run<'a> {
+    pub fn new(key: &'a str, stats: &'a MaintenanceStats, facets: &'a FacetRepository) -> Self {
+        Self {
+            key,
+            stats,
+            facets,
+            started: std::time::Instant::now(),
+            before: RepositoryMeasurement::default(),
+            after: None,
+            exclusive_ms: 0,
+            commit_graph_ok: None,
+        }
+    }
+
+    pub fn record(&self, event: Event) {
+        use Event::*;
+        let stats = self.stats;
+        let (reason, counter) = match event {
+            Readers => ("readers", Some(&stats.deferred_readers_total)),
+            ReaderWaitExpired => ("reader_wait_expired", None),
+            Permit => ("permit", None),
+            Writer => ("writer", Some(&stats.deferred_writer_total)),
+            Disk => ("disk", Some(&stats.skipped_total)),
+            Completed => ("threshold", Some(&stats.runs_total)),
+            Timeout => {
+                stats.timed_out_total.fetch_add(1, Ordering::Relaxed);
+                ("timeout", Some(&stats.failed_total))
+            }
+            Failed => ("command", Some(&stats.failed_total)),
+        };
+        if let Some(counter) = counter {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        let totals = stats.snapshot();
+        let after = self.after.unwrap_or(self.before);
+        macro_rules! log {
+            ($level:ident, $message:literal) => {
+                tracing::$level!(
+                    repo_id = %log_id(self.key), reason,
+                    active_readers = self.facets.active_readers(),
+                    packs_before = self.before.packs, packs_after = after.packs,
+                    loose_before = self.before.loose, loose_after = after.loose,
+                    duration_ms = self.started.elapsed().as_millis() as u64,
+                    exclusive_ms = self.exclusive_ms,
+                    commit_graph_ok = self.commit_graph_ok,
+                    runs_total = totals.runs_total,
+                    deferred_readers_total = totals.deferred_readers_total,
+                    deferred_writer_total = totals.deferred_writer_total,
+                    failed_total = totals.failed_total, skipped_total = totals.skipped_total,
+                    timed_out_total = totals.timed_out_total, cancelled_total = totals.cancelled_total,
+                    $message
+                )
+            };
+        }
+        match event {
+            Completed => log!(info, "facet maintenance completed"),
+            Disk => log!(warn, "facet maintenance skipped"),
+            Failed | Timeout => log!(error, "facet maintenance failed"),
+            _ => log!(warn, "facet maintenance deferred"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RepositoryMeasurement {
+    pub packs: usize,
+    pub loose: usize,
+    /// On-disk size of local loose objects and packs, excluding indexes and alternates.
+    pub bytes: u64,
+    largest_pack: u64,
+}
+
+impl RepositoryMeasurement {
+    pub(crate) fn has_repack_space(self, available: u64) -> bool {
+        // Geometric maintenance normally leaves the largest pack in place.
+        // Allow extra space for index files and Git's temporary files.
+        const RESERVE: u64 = 16 * 1024 * 1024;
+        let needed = self
+            .bytes
+            .saturating_sub(self.largest_pack)
+            .saturating_add(RESERVE);
+        available >= needed
+    }
+}
+
+#[test]
+fn disk_gate_excludes_the_largest_pack() {
+    const MIB: u64 = 1024 * 1024;
+    let largest_pack = 100 * 1024 * MIB;
+    let m = RepositoryMeasurement {
+        packs: 3,
+        loose: 12,
+        bytes: largest_pack + 9 * MIB,
+        largest_pack,
     };
-    let _ = if skipped {
-        true
-    } else {
-        run(path, ["prune", "--expire=1.hour.ago"].as_ref())
+    assert!(m.has_repack_space(25 * MIB));
+    assert!(!m.has_repack_space(25 * MIB - 1));
+}
+
+fn packs(path: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
+    std::fs::read_dir(path.join("objects/pack"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "pack"))
+}
+
+pub fn cheap_measure_repository(path: &Path) -> RepositoryMeasurement {
+    let objects = path.join("objects");
+    let samples = ["17", "34", "51", "68"];
+    let files: usize = samples
+        .iter()
+        .map(|name| {
+            std::fs::read_dir(objects.join(name)).map_or(0, |entries| entries.flatten().count())
+        })
+        .sum();
+    RepositoryMeasurement {
+        packs: packs(path).count(),
+        loose: files.saturating_mul(256) / samples.len(),
+        ..Default::default()
+    }
+}
+
+pub fn measure_repository(path: &Path) -> RepositoryMeasurement {
+    let mut m = RepositoryMeasurement::default();
+    for pack in packs(path) {
+        let bytes = pack.metadata().map_or(0, |meta| meta.len());
+        m.packs += 1;
+        m.bytes = m.bytes.saturating_add(bytes);
+        m.largest_pack = m.largest_pack.max(bytes);
+    }
+    let hex = |name: &std::ffi::OsStr, len| {
+        name.len() == len && name.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit)
     };
-    MaintenanceReport {
-        commit_graph_ok: graph,
-        multi_pack_index_ok: midx,
-        repack_ok: repack,
-        prune_skipped_readers: skipped,
-        deferred_due_to_readers: skipped,
+    for dir in std::fs::read_dir(path.join("objects"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if !hex(&dir.file_name(), 2) {
+            continue;
+        }
+        for file in std::fs::read_dir(dir.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if hex(&file.file_name(), 38) {
+                m.loose += 1;
+                m.bytes = m
+                    .bytes
+                    .saturating_add(file.metadata().map_or(0, |meta| meta.len()));
+            }
+        }
+    }
+    m
+}
+
+pub(crate) struct Commands<'a> {
+    pub program: &'a Path,
+    pub timeout: Duration,
+    pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+impl Commands<'_> {
+    async fn git(&self, path: &Path, args: &[&str]) -> Result<(), CommandError> {
+        let mut cmd = TokioCommand::new(self.program);
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .arg("--git-dir")
+            .arg(path)
+            .args(args);
+        crate::sync::run_bounded_cancelled(cmd, self.timeout, self.cancel.clone())
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn graph(&self, path: &Path) -> Result<(), CommandError> {
+        let result = self
+            .git(
+                path,
+                &[
+                    "commit-graph",
+                    "write",
+                    "--reachable",
+                    "--split",
+                    "--changed-paths",
+                ],
+            )
+            .await;
+        if let Err(error) = &result {
+            if !matches!(error, CommandError::Cancelled) {
+                tracing::warn!(repo_id = %log_id(&path.to_string_lossy()), ?error, "commit graph unavailable, falling back to object reads");
+            }
+        }
+        result
+    }
+
+    pub async fn repack(&self, path: &Path) -> Result<(), CommandError> {
+        self.git(
+            path,
+            &["repack", "--geometric=2", "-d", "-l", "--write-midx"],
+        )
+        .await
     }
 }
-pub async fn maintain_facet_repository(
-    repo: &FacetRepository,
-) -> Result<MaintenanceReport, EngineError> {
-    let _writer = repo.writer_lock.write().await;
-    let main = repo.path().with_file_name("main.git");
-    if main.is_dir() {
-        crate::sync::write_commit_graph(&main, std::time::Duration::from_secs(30)).await;
+
+pub async fn maintain(path: &Path) -> Result<(), EngineError> {
+    if maintain_report(path, 0).await.repack_ok {
+        Ok(())
+    } else {
+        Err(EngineError::Unavailable)
     }
-    Ok(maintain_report(repo.path(), repo.active_readers()))
 }
+
+/// Offline maintenance. The caller owns the repository for the duration.
+pub async fn maintain_report(path: &Path, active_readers: usize) -> MaintenanceReport {
+    let commands = Commands {
+        program: Path::new("git"),
+        timeout: Duration::from_secs(120),
+        cancel: None,
+    };
+    let graph = commands.graph(path).await;
+    let mut report = MaintenanceReport {
+        commit_graph_ok: graph.is_ok(),
+        command_timed_out: matches!(graph, Err(CommandError::Timeout)),
+        prune_skipped_readers: active_readers > 0,
+        deferred_due_to_readers: active_readers > 0,
+        ..Default::default()
+    };
+    if active_readers == 0 {
+        let repack = commands.repack(path).await;
+        report.repack_ok = repack.is_ok();
+        report.command_timed_out |= matches!(repack, Err(CommandError::Timeout));
+        // Git's verify can succeed when there is no index at all.
+        if report.repack_ok && path.join("objects/pack/multi-pack-index").is_file() {
+            let verify = commands.git(path, &["multi-pack-index", "verify"]).await;
+            report.multi_pack_index_ok = verify.is_ok();
+            report.command_timed_out |= matches!(verify, Err(CommandError::Timeout));
+        }
+    }
+    report
+}
+
 pub fn purge_orphaned_facets(
     repo: &FacetRepository,
     active_filter_hashes: &HashSet<Sha256>,
@@ -165,7 +421,7 @@ fn prune_empty_dirs(path: &Path) {
     }
     let _ = std::fs::remove_dir(path);
 }
-fn available(path: &Path) -> u64 {
+pub(crate) fn available(path: &Path) -> u64 {
     Command::new("df")
         .args(["-Pk", path.to_string_lossy().as_ref()])
         .output()

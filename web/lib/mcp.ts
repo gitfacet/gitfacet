@@ -595,9 +595,11 @@ export function createToolCaller(deps: McpDeps) {
       }
 
       return done(textResult("unknown tool", true));
-    } catch {
+    } catch (error) {
       logCall(identity, workspace.slug, tool, target, repoName, sha, "unavailable", deps);
-      return errorUnavailable();
+      return (error as { status?: number }).status === 409
+        ? textResult("repository changed while reading; retry fetch", true)
+        : errorUnavailable();
     }
   };
 }
@@ -611,7 +613,7 @@ export function createServerMcpCaller<S = McpSource>(deps: {
     verified: { workspace: { slug: string; name: string }; record: RepoRecord },
     branch?: string,
   ) => Promise<ReaderCoreContext<S>>;
-  readBlob?: (source: S, path: string) => Promise<string>;
+  readBlob?: (source: S, path: string, expectedFacetCommit?: string) => Promise<string>;
   rawBlobText?: (source: S, sha: string) => Promise<string>;
   rawText?: (source: S, sha: string, path: string) => Promise<string>;
   listBranches?: (record: RepoRecord, identity: McpIdentity, workspace: McpWorkspace) => Promise<{ name: string; facet_commit: string }[]>;
@@ -654,7 +656,7 @@ export function createServerMcpCaller<S = McpSource>(deps: {
       return source.branches ?? [{ name: record.defaultBranch, facet_commit: "" }];
     }),
     readFile: async (ctx, entry) => {
-      if (deps.readBlob) return blobCache.get(entry.sha ?? `${ctx.sha}:${entry.path}`, () => deps.readBlob!(ctx.source as S, entry.path));
+      if (deps.readBlob) return blobCache.get(entry.sha ?? `${ctx.sha}:${entry.path}`, () => deps.readBlob!(ctx.source as S, entry.path, ctx.sha));
       if (entry.sha && deps.rawBlobText) return blobCache.get(entry.sha, () => deps.rawBlobText!(ctx.source as S, entry.sha!));
       if (deps.rawText) return deps.rawText(ctx.source as S, ctx.sha, entry.path);
       throw new Error("facet blob reader is not configured");

@@ -8,7 +8,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 fn ioerr(_: impl std::fmt::Debug) -> EngineError {
     EngineError::Internal
@@ -122,10 +122,12 @@ fn configure_facet_repository(path: &Path, content: &[u8]) -> Result<(), EngineE
 #[derive(Clone)]
 pub struct ReaderGuard {
     readers: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
 }
 impl Drop for ReaderGuard {
     fn drop(&mut self) {
         self.readers.fetch_sub(1, Ordering::AcqRel);
+        self.notify.notify_waiters();
     }
 }
 
@@ -136,7 +138,10 @@ pub struct MainRepository {
     path: PathBuf,
     pub push_lock: Arc<Mutex<()>>,
     pub fetch_lock: Arc<Mutex<()>>,
+    writer_lock: Arc<tokio::sync::RwLock<()>>,
+    maintenance_lease: Arc<Mutex<()>>,
     readers: Arc<AtomicUsize>,
+    reader_notify: Arc<Notify>,
     pub(crate) eviction_lock: Arc<std::sync::Mutex<()>>,
 }
 impl std::fmt::Debug for MainRepository {
@@ -165,7 +170,10 @@ impl MainRepository {
             path,
             push_lock: Arc::new(Mutex::new(())),
             fetch_lock: Arc::new(Mutex::new(())),
+            writer_lock: Default::default(),
+            maintenance_lease: Default::default(),
             readers: Arc::new(AtomicUsize::new(0)),
+            reader_notify: Arc::new(Notify::new()),
             eviction_lock: Arc::new(std::sync::Mutex::new(())),
         })
     }
@@ -196,7 +204,10 @@ impl MainRepository {
             path,
             push_lock: Arc::new(Mutex::new(())),
             fetch_lock: Arc::new(Mutex::new(())),
+            writer_lock: Default::default(),
+            maintenance_lease: Default::default(),
             readers: Arc::new(AtomicUsize::new(0)),
+            reader_notify: Arc::new(Notify::new()),
             eviction_lock: Arc::new(std::sync::Mutex::new(())),
         })
     }
@@ -214,6 +225,7 @@ impl MainRepository {
         self.readers.fetch_add(1, Ordering::AcqRel);
         ReaderGuard {
             readers: self.readers.clone(),
+            notify: self.reader_notify.clone(),
         }
     }
     pub fn active_readers(&self) -> usize {
@@ -230,12 +242,16 @@ impl MainRepository {
 pub struct FacetRepository {
     path: PathBuf,
     readers: Arc<AtomicUsize>,
+    pub(crate) reader_notify: Arc<Notify>,
     pub writer_lock: Arc<tokio::sync::RwLock<()>>,
     pub(crate) namespace_locks: [Arc<Mutex<()>>; 256],
     pub(crate) cold_walk: crate::project::ColdWalk,
     pub(crate) active_rules:
         std::sync::Mutex<std::collections::HashMap<(gitacl_core::Sha256, gitacl_core::Oid), usize>>,
     pub(crate) eviction_lock: Arc<std::sync::Mutex<()>>,
+    pub(crate) maintenance_lease: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
+    pub(crate) maintenance_program: std::sync::OnceLock<PathBuf>,
 }
 impl std::fmt::Debug for FacetRepository {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -245,6 +261,14 @@ impl std::fmt::Debug for FacetRepository {
     }
 }
 impl FacetRepository {
+    pub(crate) fn maintenance_git(&self) -> &Path {
+        #[cfg(test)]
+        if let Some(program) = self.maintenance_program.get() {
+            return program;
+        }
+        Path::new("git")
+    }
+
     /// Open or initialize a facet repository next to an existing main repository.
     pub fn from_existing(
         main: &MainRepository,
@@ -271,11 +295,15 @@ impl FacetRepository {
         Ok(Self {
             path,
             readers: main.readers.clone(),
-            writer_lock: Default::default(),
+            reader_notify: main.reader_notify.clone(),
+            writer_lock: main.writer_lock.clone(),
             namespace_locks: std::array::from_fn(|_| Default::default()),
             active_rules: Default::default(),
             cold_walk: Default::default(),
             eviction_lock: main.eviction_lock.clone(),
+            maintenance_lease: main.maintenance_lease.clone(),
+            #[cfg(test)]
+            maintenance_program: Default::default(),
         })
     }
     pub fn path(&self) -> &Path {
@@ -289,6 +317,7 @@ impl FacetRepository {
         self.readers.fetch_add(1, Ordering::AcqRel);
         ReaderGuard {
             readers: self.readers.clone(),
+            notify: self.reader_notify.clone(),
         }
     }
     pub fn active_readers(&self) -> usize {

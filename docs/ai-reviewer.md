@@ -284,5 +284,6 @@ repository.
 GitHub announced on December 16, 2025 a $0.002/min platform fee on third-party and self-hosted
 runners, then suspended it the next day; it does not apply as of this writing.
 
-The isolated `ai-review` job shares the repository's `GITFACET_CI_RUNNER` workflow variable
-(`ubuntu-latest` by default), so changing that variable moves it alongside the other CI jobs.
+The `ai-review` job has its own workflow variable, `GITFACET_REVIEW_RUNNER` (`ubuntu-latest` by
+default). This repository sets it to the self-hosted `mba-m1-arm64` runner; see
+[Continuous integration](ci.md) for what that changes.

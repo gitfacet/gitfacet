@@ -400,8 +400,8 @@ fn scan_and_validate_namespaces_rejects_corrupt_mapping_trees() {
     }
 }
 
-#[test]
-fn maintain_repack_does_not_duplicate_main_blobs() {
+#[tokio::test]
+async fn maintain_repack_does_not_duplicate_main_blobs() {
     let dir = tempdir().unwrap();
     let main = MainRepository::new(dir.path(), "tenant", "org/repo").unwrap();
     let facets = FacetRepository::new(&main).unwrap();
@@ -419,7 +419,7 @@ fn maintain_repack_does_not_duplicate_main_blobs() {
             }],
         })
         .unwrap();
-    let report = gitfacet_engine::maintenance::maintain_report(facets.path(), 0);
+    let report = gitfacet_engine::maintenance::maintain_report(facets.path(), 0).await;
     assert!(report.repack_ok || !facets.path().join("objects/pack").exists());
     let packed = std::fs::read_dir(facets.path().join("objects/pack"))
         .ok()
@@ -444,9 +444,8 @@ async fn maintain_defers_repack_for_active_readers() {
     let main = MainRepository::new(dir.path(), "tenant", "org/repo").unwrap();
     let facets = FacetRepository::new(&main).unwrap();
     let _reader = facets.reader_guard();
-    let report = gitfacet_engine::maintenance::maintain_facet_repository(&facets)
-        .await
-        .unwrap();
+    let report =
+        gitfacet_engine::maintenance::maintain_report(facets.path(), facets.active_readers()).await;
     assert!(report.deferred_due_to_readers);
     assert!(report.prune_skipped_readers);
 }

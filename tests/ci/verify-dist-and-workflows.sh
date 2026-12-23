@@ -20,6 +20,7 @@
 #    - cd-public-pr and cd-public-verify are manual workflow_dispatch only (publication suspended)
 #    - the live scope is extracted from cd-e2e-live and exercised with a stubbed gh API
 #    - AI reviewer unit tests (scripts/ai-review/tests, standard library only)
+#    - load campaign parsers, statistics and shell helpers (tests/facet-engine, tests/e2e/load; no container)
 # 3. If VERIFY_DOCKER_IMAGE is set: container smoke tests (without GITACL_REPO, GITHUB_REPO URL
 #    without .git, and hosted OIDC profile with OIDC_ORG_ID without ORG_DOMAIN or OIDC_AUDIENCES).
 #    VERIFY_IMAGE_ONLY=1 runs only this part (the CI task `dist-checks`; parts 1 and 2 run in the
@@ -265,16 +266,60 @@ assert ci_job.get("permissions") == {"contents": "read"}
 assert review_job.get("runs-on") == review_runner and review_job.get("timeout-minutes") == 60
 assert review_job.get("permissions") == {"contents": "read", "pull-requests": "write"}
 assert "github.event_name == 'pull_request'" in str(review_job.get("if") or "")
-for job_id, job in ci_jobs.items():
-    assert job.get("continue-on-error") in (None, False), f"ci.yml:{job_id} continue-on-error"
-    for step in job.get("steps") or []:
-        assert step.get("continue-on-error") in (None, False), f"ci.yml:{job_id}: step continue-on-error"
-        if str(step.get("uses") or "").startswith("actions/checkout"):
-            assert (step.get("with") or {}).get("persist-credentials") is False, f"ci.yml:{job_id}: checkout credentials"
-        assert "${{" not in str(step.get("run") or ""), f"ci.yml:{job_id}: direct interpolation in run"
-        uses = str(step.get("uses") or "")
-        if uses and not uses.startswith(("./", "docker://")):
-            assert SHA.match(uses), f"ci.yml:{job_id}: action not pinned by SHA: {uses}"
+
+# The load campaign never uses a billed GitHub-hosted runner, not even as a fallback.
+load_jobs = workflows["load.yml"]["jobs"]
+assert set(load_jobs) == {"selection_guard", "p1_scenario", "engine_cli", "gateway_http"}
+for job_id, job in load_jobs.items():
+    expected = "${{ vars.GITFACET_CI_RUNNER }}" if job_id == "selection_guard" else "${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER }}"
+    assert job["runs-on"] == expected, f"load.yml:{job_id}: runs-on {job['runs-on']!r}"
+    if job_id != "selection_guard":
+        assert any("require-free-disk.sh" in str(s.get("run") or "") for s in job["steps"]), f"load.yml:{job_id}: no free disk check"
+
+# Kani and the backups run on the self-hosted machine only: no billed GitHub-hosted fallback.
+kani_wf = workflows["formal-kani.yml"]
+events = kani_wf.get("on", kani_wf.get(True))
+kani_paths = [".github/workflows/formal-kani.yml", "formal/**", "server/**"]
+assert set(events) == {"pull_request", "push", "workflow_dispatch"}
+assert events["pull_request"] == {"paths": kani_paths}, "formal-kani.yml: pull_request paths"
+assert events["push"] == {"branches": ["main"], "paths": kani_paths}, "formal-kani.yml: push paths"
+assert set(kani_wf["jobs"]) == {"formal-kani"}
+kani_job = kani_wf["jobs"]["formal-kani"]
+assert kani_job["runs-on"] == "${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER }}"
+assert kani_job["timeout-minutes"] == 90
+for job_id, job in workflows["backup-postgres.yml"]["jobs"].items():
+    assert job["runs-on"] == "${{ vars.GITFACET_CD_RUNNER || vars.GITFACET_CI_RUNNER }}", f"backup-postgres.yml:{job_id}: runner"
+    # A dump killed halfway must not survive in /tmp on the persistent machine.
+    for step in job["steps"]:
+        if "run" in step:
+            assert step["env"].get("TMPDIR") == "${{ runner.temp }}", f"backup-postgres.yml:{job_id}: TMPDIR"
+assert kani_wf["permissions"] == kani_job["permissions"] == {"contents": "read"}
+verify_steps = [s for s in kani_job["steps"] if "formal/scripts/verify-kani.sh" in str(s.get("run"))]
+assert len(verify_steps) == 1 and not verify_steps[0].get("if"), "formal-kani.yml: the proofs always run"
+assert verify_steps[0]["run"].splitlines()[-1] == "bash formal/scripts/verify-kani.sh"
+kani_text = json.dumps(kani_job)
+for needle in ("KANI_SHA256_ARM64", "sha256sum --strict", "flock 9", "wait-for-quiet-machine.sh", "kani-v2-"):
+    assert needle in kani_text, f"formal-kani.yml missing {needle}"
+assert kani_text.index("flock 9") < kani_text.index("apt-get"), "formal-kani.yml: apt must run under the lock"
+# Another runner of the same machine may be using the shared Rust toolchains.
+for name in ("KANI_HOME", "RUSTUP_HOME", "CARGO_TARGET_DIR"):
+    assert kani_job["env"][name].startswith("${{ github.workspace }}/"), f"formal-kani.yml: {name} must stay in the workspace"
+assert "toolchain uninstall" not in kani_text, "formal-kani.yml: never uninstall a toolchain by name"
+for step in kani_job["steps"]:
+    if step.get("uses", "").startswith("actions/cache/save@"):
+        assert "github.event_name == 'push' && github.ref == 'refs/heads/main'" in step.get("if", "")
+
+for workflow, jobs in (("ci.yml", ci_jobs), ("formal-kani.yml", kani_wf["jobs"])):
+    for job_id, job in jobs.items():
+        assert job.get("continue-on-error") in (None, False), f"{workflow}:{job_id} continue-on-error"
+        for step in job.get("steps") or []:
+            assert step.get("continue-on-error") in (None, False), f"{workflow}:{job_id}: step continue-on-error"
+            if str(step.get("uses") or "").startswith("actions/checkout"):
+                assert (step.get("with") or {}).get("persist-credentials") is False, f"{workflow}:{job_id}: checkout credentials"
+            assert "${{" not in str(step.get("run") or ""), f"{workflow}:{job_id}: direct interpolation in run"
+            uses = str(step.get("uses") or "")
+            if uses and not uses.startswith(("./", "docker://")):
+                assert SHA.match(uses), f"{workflow}:{job_id}: action not pinned by SHA: {uses}"
 
 ci_text = json.dumps(ci_job)
 review_text = json.dumps(review_job)
@@ -895,6 +940,10 @@ trap - EXIT
 
 echo "=== 2c. AI reviewer unit tests (scripts/ai-review) ==="
 python3 -m unittest discover -s scripts/ai-review/tests
+
+echo "=== 2e. Load campaign tooling tests (tests/facet-engine, tests/e2e/load) ==="
+python3 -m unittest discover -s tests/facet-engine
+bash tests/e2e/load/test_cases.sh
 fi
 
 IMG="${VERIFY_DOCKER_IMAGE:-}"

@@ -1,36 +1,47 @@
-//! M5: generation-tagged SaaS fetches and bounded HMAC nonce replay protection.
+//! M5a: scoped purge generations. M5b: bounded nonce replay protection.
 use stateright::{Model, Property};
 use std::collections::BTreeMap;
+
+// Two tenants share a repository name. One tenant also has a second repository.
+type Key = (u8, u8);
+const KEYS: [Key; 3] = [(0, 0), (0, 1), (1, 0)];
+
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
 pub struct Fetch {
-    pub started_gen: u8,
-    pub observed_member: bool,
+    key: Key,
+    started_gen: u8,
+    observed_member: bool,
 }
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
 pub struct Cache {
-    pub member: bool,
-    pub expires: u8,
-    pub generation: u8,
+    member: bool,
+    expires: u8,
+    generation: u8,
+}
+#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
+pub struct Repo {
+    control_plane_member: bool,
+    purge_gen: u8,
+    cache: Option<Cache>,
 }
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
 pub struct SaasState {
-    pub control_plane_member: bool,
-    pub purge_gen: u8,
-    pub cache: Option<Cache>,
-    pub in_flight: [Option<Fetch>; 2],
-    pub now: u8,
-    pub stale_resurrection: bool,
-    pub unauthorized_cache_use: bool,
-    pub events: u8,
+    repos: BTreeMap<Key, Repo>,
+    in_flight: [Option<Fetch>; 2],
+    now: u8,
+    stale_resurrection: bool,
+    unauthorized_cache_use: bool,
+    unrelated_invalidation: bool,
+    events: u8,
 }
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
 pub enum SaasAction {
-    StartFetch(usize),
-    RevokeAtControlPlane,
-    InternalCachePurge,
+    StartFetch(Key, usize),
+    RevokeAtControlPlane(Key),
+    InternalCachePurge(Key),
     FinishFetch(usize),
     Tick,
-    GatewayAuthorize,
+    GatewayAuthorize(Key),
 }
 #[derive(Debug, Clone, Copy)]
 pub struct SaasPurgeModel {
@@ -45,14 +56,18 @@ impl Model for SaasPurgeModel {
     type State = SaasState;
     type Action = SaasAction;
     fn init_states(&self) -> Vec<SaasState> {
-        vec![SaasState {
+        let initial = Repo {
             control_plane_member: true,
             purge_gen: 0,
             cache: None,
+        };
+        vec![SaasState {
+            repos: KEYS.map(|k| (k, initial)).into(),
             in_flight: [None, None],
             now: 0,
             stale_resurrection: false,
             unauthorized_cache_use: false,
+            unrelated_invalidation: false,
             events: 0,
         }]
     }
@@ -60,18 +75,22 @@ impl Model for SaasPurgeModel {
         if s.events >= 6 {
             return;
         }
-        for i in 0..2 {
-            if s.in_flight[i].is_none() {
-                a.push(SaasAction::StartFetch(i));
+        for (slot, fetch) in s.in_flight.iter().enumerate() {
+            if fetch.is_some() {
+                a.push(SaasAction::FinishFetch(slot));
             } else {
-                a.push(SaasAction::FinishFetch(i));
+                a.extend(KEYS.map(|key| SaasAction::StartFetch(key, slot)));
             }
         }
-        a.extend([
-            SaasAction::RevokeAtControlPlane,
-            SaasAction::InternalCachePurge,
-            SaasAction::GatewayAuthorize,
-        ]);
+        for (&key, repo) in &s.repos {
+            if repo.control_plane_member {
+                a.push(SaasAction::RevokeAtControlPlane(key));
+            }
+            if repo.cache.is_some() {
+                a.push(SaasAction::GatewayAuthorize(key));
+            }
+            a.push(SaasAction::InternalCachePurge(key));
+        }
         if s.now < 4 {
             a.push(SaasAction::Tick);
         }
@@ -80,43 +99,52 @@ impl Model for SaasPurgeModel {
         let mut n = s.clone();
         n.events += 1;
         match action {
-            SaasAction::StartFetch(i) => {
-                if n.in_flight[i].is_none() {
-                    n.in_flight[i] = Some(Fetch {
-                        started_gen: n.purge_gen,
-                        observed_member: n.control_plane_member,
-                    });
-                }
+            SaasAction::StartFetch(key, slot) => {
+                let repo = s.repos[&key];
+                n.in_flight[slot] = Some(Fetch {
+                    key,
+                    started_gen: repo.purge_gen,
+                    observed_member: repo.control_plane_member,
+                });
             }
-            SaasAction::RevokeAtControlPlane => n.control_plane_member = false,
-            SaasAction::InternalCachePurge => {
-                n.purge_gen += 1;
-                n.cache = None;
+            SaasAction::RevokeAtControlPlane(key) => {
+                n.repos.get_mut(&key)?.control_plane_member = false
             }
-            SaasAction::FinishFetch(i) => {
-                if let Some(f) = n.in_flight[i].take() {
-                    if !self.hardened || f.started_gen == n.purge_gen {
-                        n.cache = Some(Cache {
-                            member: f.observed_member,
-                            expires: n.now + 2,
-                            generation: f.started_gen,
-                        });
-                        if f.started_gen < n.purge_gen && f.observed_member {
-                            n.stale_resurrection = true;
-                        }
+            SaasAction::InternalCachePurge(target) => {
+                // The negative control uses a global generation and unguarded publication.
+                for (&key, repo) in &mut n.repos {
+                    if !self.hardened || key == target {
+                        repo.purge_gen += 1;
+                        repo.cache = None;
                     }
+                }
+                // Compare both cached values and generations: a generation bump alone
+                // can suppress a valid in-flight result for an unrelated repository.
+                n.unrelated_invalidation |= s
+                    .repos
+                    .iter()
+                    .any(|(key, before)| *key != target && n.repos[key] != *before);
+            }
+            SaasAction::FinishFetch(slot) => {
+                let f = n.in_flight[slot].take()?;
+                let repo = n.repos.get_mut(&f.key)?;
+                if !self.hardened || f.started_gen == repo.purge_gen {
+                    repo.cache = Some(Cache {
+                        member: f.observed_member,
+                        expires: n.now + 2,
+                        generation: f.started_gen,
+                    });
+                    n.stale_resurrection |= f.started_gen != repo.purge_gen;
                 }
             }
             SaasAction::Tick => n.now += 1,
-            SaasAction::GatewayAuthorize => {
-                if let Some(c) = n.cache {
-                    if c.expires >= n.now
+            SaasAction::GatewayAuthorize(key) => {
+                let repo = s.repos[&key];
+                if let Some(c) = repo.cache {
+                    n.unauthorized_cache_use |= c.expires >= n.now
                         && c.member
-                        && !n.control_plane_member
-                        && c.generation < n.purge_gen
-                    {
-                        n.unauthorized_cache_use = true;
-                    }
+                        && !repo.control_plane_member
+                        && c.generation < repo.purge_gen;
                 }
             }
         }
@@ -126,16 +154,30 @@ impl Model for SaasPurgeModel {
         vec![
             Property::<Self>::always("no_stale_membership_resurrection", |_, s| {
                 !s.stale_resurrection
+                    && s.repos
+                        .values()
+                        .all(|r| r.cache.is_none_or(|c| c.generation == r.purge_gen))
             }),
             Property::<Self>::always("cache_never_authorizes_revoked_member", |_, s| {
                 !s.unauthorized_cache_use
             }),
-            Property::<Self>::sometimes("fetch_purge_and_gateway_race_is_reachable", |_, s| {
-                s.purge_gen > 0 && (!s.in_flight.iter().all(Option::is_none) || s.cache.is_some())
+            Property::<Self>::always("purge_leaves_other_tenants_and_repos_unchanged", |_, s| {
+                !s.unrelated_invalidation
             }),
+            Property::<Self>::sometimes(
+                "scoped_purge_races_with_fetch_and_preserves_neighbors",
+                |_, s| {
+                    s.in_flight
+                        .iter()
+                        .flatten()
+                        .any(|f| f.key == KEYS[0] && f.started_gen < s.repos[&f.key].purge_gen)
+                        && KEYS[1..].iter().all(|k| s.repos[k].cache.is_some())
+                },
+            ),
         ]
     }
 }
+
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
 pub struct NonceState {
     pub now: u8,
@@ -248,8 +290,9 @@ mod tests {
         for hardened in [false, true] {
             let model = SaasPurgeModel::new(hardened);
             let mut s = model.init_states().pop().unwrap();
-            s.control_plane_member = false;
-            s.cache = Some(Cache {
+            let repo = s.repos.get_mut(&KEYS[0]).unwrap();
+            repo.control_plane_member = false;
+            repo.cache = Some(Cache {
                 member: true,
                 expires: 2,
                 generation: 0,
@@ -257,20 +300,25 @@ mod tests {
             // Inject a stale entry to exercise the observer even when the
             // hardened publication guard makes this state unreachable.
             for (purge_gen, now, violation) in [(0, 0, false), (1, 2, true), (1, 3, false)] {
-                s.purge_gen = purge_gen;
+                s.repos.get_mut(&KEYS[0]).unwrap().purge_gen = purge_gen;
                 s.now = now;
-                let next = model.next_state(&s, SaasAction::GatewayAuthorize).unwrap();
+                let next = model
+                    .next_state(&s, SaasAction::GatewayAuthorize(KEYS[0]))
+                    .unwrap();
                 assert_eq!(next.unauthorized_cache_use, violation);
             }
         }
     }
 
     #[test]
-    fn as_is_finds_fetch_and_nonce_counterexamples() {
+    fn negative_controls_find_fetch_invalidation_and_nonce_counterexamples() {
         let c = SaasPurgeModel::new(false).checker().spawn_bfs().join();
         assert!(c.discovery("no_stale_membership_resurrection").is_some());
         assert!(c
             .discovery("cache_never_authorizes_revoked_member")
+            .is_some());
+        assert!(c
+            .discovery("purge_leaves_other_tenants_and_repos_unchanged")
             .is_some());
         let c = HmacNonceModel::new(false).checker().spawn_bfs().join();
         assert!(c.discovery("no_nonce_replay_is_accepted").is_some());

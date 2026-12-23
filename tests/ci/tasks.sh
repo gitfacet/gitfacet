@@ -356,7 +356,7 @@ web_npm_ci_unlocked() {
 }
 
 # Release the install lock before joining the compute queue. Other web tasks
-# reuse the same lockfile stamp. Kani runs separately on a hosted runner.
+# reuse the same lockfile stamp. Kani runs in its own workflow.
 task_formal() {
   (cd web && locked web-npm web_npm_ci_unlocked)
   SKIP_KANI=1 compute 4 bash formal/scripts/verify.sh

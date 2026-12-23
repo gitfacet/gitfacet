@@ -60,7 +60,40 @@ fn hardened_async(cmd: &mut TokioCommand, opts: &SyncOptions) {
         cmd.env("GIT_CONFIG_VALUE_0", format!("Authorization: {auth}"));
     }
 }
-async fn run_bounded(mut cmd: TokioCommand, timeout: Duration) -> Result<Output, EngineError> {
+pub(crate) async fn run_bounded(
+    cmd: TokioCommand,
+    timeout: Duration,
+) -> Result<Output, EngineError> {
+    run_bounded_cancelled(cmd, timeout, None)
+        .await
+        .map_err(|error| match error {
+            CommandError::Failed(error) => error,
+            CommandError::Timeout | CommandError::Cancelled => EngineError::Unavailable,
+        })
+}
+
+#[derive(Debug)]
+pub(crate) enum CommandError {
+    Failed(EngineError),
+    Timeout,
+    Cancelled,
+}
+
+impl From<EngineError> for CommandError {
+    fn from(error: EngineError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+/// Run a command in an isolated process group and terminate and reap it when cancellation wins.
+pub(crate) async fn run_bounded_cancelled(
+    mut cmd: TokioCommand,
+    timeout: Duration,
+    mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<Output, CommandError> {
+    if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Err(CommandError::Cancelled);
+    }
     #[cfg(unix)]
     cmd.process_group(0);
     let mut child = cmd
@@ -71,70 +104,52 @@ async fn run_bounded(mut cmd: TokioCommand, timeout: Duration) -> Result<Output,
         .map_err(|_| EngineError::Internal)?;
     let mut process_group = ProcessGroupGuard::new(child.id());
     let mut stdout = child.stdout.take().ok_or(EngineError::Internal)?;
-    let stdout_task = tokio::spawn(async move {
+    let mut stdout_task = tokio::spawn(async move {
         let mut bytes = Vec::new();
         stdout.read_to_end(&mut bytes).await.map(|_| bytes)
     });
     let mut stderr = child.stderr.take().ok_or(EngineError::Internal)?;
-    let stderr_task = tokio::spawn(async move {
+    let mut stderr_task = tokio::spawn(async move {
         let mut bytes = Vec::new();
         stderr.read_to_end(&mut bytes).await.map(|_| bytes)
     });
-    let stdout_abort = stdout_task.abort_handle();
-    let stderr_abort = stderr_task.abort_handle();
-    let wait_all = async {
-        let status = child.wait().await.map_err(|_| EngineError::Internal)?;
-        let stdout = stdout_task
-            .await
-            .map_err(|_| EngineError::Internal)?
-            .map_err(|_| EngineError::Internal)?;
-        let stderr = stderr_task
-            .await
-            .map_err(|_| EngineError::Internal)?
-            .map_err(|_| EngineError::Internal)?;
-        Ok::<Output, EngineError>(Output {
-            status,
-            stdout,
-            stderr,
-        })
-    };
-    let output = match tokio::time::timeout(timeout, wait_all).await {
-        Ok(res) => match res {
-            Ok(out) => {
-                process_group.disarm();
-                out
+    let result = tokio::select! {
+        result = async {
+            let status = child.wait().await.map_err(|_| EngineError::Internal)?;
+            let stdout = (&mut stdout_task).await.map_err(|_| EngineError::Internal)?.map_err(|_| EngineError::Internal)?;
+            let stderr = (&mut stderr_task).await.map_err(|_| EngineError::Internal)?.map_err(|_| EngineError::Internal)?;
+            Ok::<Output, EngineError>(Output { status, stdout, stderr })
+        } => result.map_err(CommandError::Failed),
+        _ = tokio::time::sleep(timeout) => Err(CommandError::Timeout),
+        _ = async {
+            if let Some(ref mut receiver) = cancel {
+                if *receiver.borrow() || receiver.changed().await.is_ok() && *receiver.borrow() {
+                    return;
+                }
             }
-            Err(err) => {
-                process_group.kill();
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-                process_group.disarm();
-                stdout_abort.abort();
-                stderr_abort.abort();
-                return Err(err);
-            }
-        },
-        Err(_) => {
-            process_group.kill();
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            process_group.disarm();
-            stdout_abort.abort();
-            stderr_abort.abort();
-            return Err(EngineError::Unavailable);
-        }
+            std::future::pending::<()>().await
+        } => Err(CommandError::Cancelled),
     };
+    if result.is_err() {
+        process_group.kill();
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        stdout_task.abort();
+        stderr_task.abort();
+    }
+    process_group.disarm();
+    let output = result?;
     if output.status.success() {
         return Ok(output);
     }
     let err = String::from_utf8_lossy(&output.stderr);
     if err.contains("401") {
-        return Err(EngineError::UpstreamDenied(401));
+        return Err(EngineError::UpstreamDenied(401).into());
     }
     if err.contains("403") {
-        return Err(EngineError::UpstreamDenied(403));
+        return Err(EngineError::UpstreamDenied(403).into());
     }
-    Err(EngineError::Unavailable)
+    Err(EngineError::Unavailable.into())
 }
 
 /// Return current remote branch heads without fetching objects.

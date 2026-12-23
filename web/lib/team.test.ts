@@ -18,15 +18,17 @@ function fakeClient() {
   };
   const invitations: Record<string, Invitation[]> = { org_a: [{ id: "Ab3dE5fG7hJ9kL1mN3pQ5rS7", email: "bob@acme.io", role: "org:member", createdAt: 1 }], org_b: [{ id: "Zx9wV7uT5sR3qP1oN9mL7kJ5", email: "x@b.io", role: "org:member", createdAt: 1 }] };
   const sent: { org: string; email: string; role: string }[] = [];
+  const silent: string[] = [];
   const reserved: string[] = [];
   const revoked: string[] = [];
   const roles: { org: string; userId: string; role: string }[] = [];
   const client: TeamClient = {
     listMembers: async (o) => members[o] ?? [],
     listInvitations: async (o) => invitations[o] ?? [],
-    invite: async (org, _u, email, role) => {
+    invite: async (org, _u, email, role, notify) => {
       if (email === "taken@acme.io") return "duplicate";
       sent.push({ org, email, role });
+      if (!notify) silent.push(email);
       return "ok";
     },
     reserveAccount: async (email) => void reserved.push(email),
@@ -37,7 +39,7 @@ function fakeClient() {
       if (m) m.role = role;
     },
   };
-  return { client, sent, reserved, revoked, roles };
+  return { client, sent, silent, reserved, revoked, roles };
 }
 
 test("splitting and validating addresses", () => {
@@ -146,4 +148,19 @@ test("each invitation sent reserves an account for its email, and only those", a
   const member = { session: { userId: "user_m", orgId: "org_a", orgRole: "org:member" }, origin: APP, appUrl: APP };
   await inviteMembers(member, { emails: ["other@acme.io"] }, client);
   assert.deepEqual(reserved, ["new@acme.io"], "a member can't make accounts");
+});
+
+test("notify: false makes the invitation and its account without an email; the default emails", async () => {
+  const { client, sent, silent, reserved } = fakeClient();
+  const ctx = { session: admin, origin: APP, appUrl: APP };
+  assert.equal((await inviteMembers(ctx, { emails: ["loud@acme.io"] }, client)).status, 200);
+  const r = await inviteMembers(ctx, { emails: ["quiet@acme.io"], notify: false }, client);
+  assert.deepEqual(r, { status: 200, body: { sent: ["quiet@acme.io"], skipped: [] } });
+  assert.deepEqual(sent.map((s) => s.email), ["loud@acme.io", "quiet@acme.io"]);
+  assert.deepEqual(silent, ["quiet@acme.io"]);
+  assert.deepEqual(reserved, ["loud@acme.io", "quiet@acme.io"]);
+  assert.equal((await inviteMembers(ctx, { emails: ["x@acme.io"], notify: "false" }, client)).status, 400);
+  const asMember = { session: member, origin: APP, appUrl: APP };
+  assert.equal((await inviteMembers(asMember, { emails: ["x@acme.io"], notify: false }, client)).status, 403);
+  assert.equal(sent.length, 2);
 });
