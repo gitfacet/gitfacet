@@ -1,8 +1,9 @@
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
-import { BookOpen, ChevronRight, Lock, Pencil } from "lucide-react";
+import { BookOpen, ChevronRight, FileText, Lock, Pencil } from "lucide-react";
 import { FileEditor } from "@/components/reader/file-editor";
 import { Markdown } from "@/components/reader/markdown";
+import { PdfViewer } from "@/components/reader/pdf-viewer";
 import { PermissionsMenu } from "@/components/reader/permissions-menu";
 import { ViewAsRole } from "@/components/reader/view-as";
 import { NodeIcon } from "@/components/reader/reader-sidebar";
@@ -27,6 +28,7 @@ import {
   type Block,
   type ReaderNode,
 } from "@/lib/reader";
+import { pdfDisplay, pdfUrl } from "@/lib/reader-pdf";
 import { managedReaderContext, readerView, readFile, readOwnFile } from "@/lib/server/reader";
 import { managedReaderPath, RESERVED_WORKSPACE_SECTIONS } from "@/lib/workspace-paths";
 
@@ -35,6 +37,8 @@ export const dynamic = "force-dynamic";
 type Doc =
   | { kind: "markdown"; file: string; blocks: Block[]; truncated: boolean }
   | { kind: "text"; text: string; truncated: boolean }
+  | { kind: "pdf"; name: string; href: string }
+  | { kind: "too-large" }
   | { kind: "binary" }
   | { kind: "error"; message?: string };
 
@@ -146,7 +150,11 @@ export default async function ManagedReaderPage({
     );
   }
   let doc: Doc | null = null;
-  if (docNode && canReadFile(ctx.model, me, docNode.path, ctx.facetRoles)) {
+  const pdf = docNode && pdfDisplay(docNode.path, ctx.model.entries.find((e) => e.path === docNode.path)?.size);
+  if (docNode && pdf && canReadFile(ctx.model, me, docNode.path, ctx.facetRoles)) {
+    // The viewer asks for the file itself, and the server checks the rights again then.
+    doc = pdf === "pdf" ? { kind: "pdf", name: docNode.name, href: pdfUrl(ctx.record.id, docNode.path, branchQuery ? ctx.branch : null) } : { kind: "too-large" };
+  } else if (docNode && canReadFile(ctx.model, me, docNode.path, ctx.facetRoles)) {
     try {
       const result = await readFile(ctx.source, ctx.sha, docNode.path);
       if (looksBinary(result.text)) {
@@ -201,6 +209,12 @@ export default async function ManagedReaderPage({
       actions={
         <>
           {editLink}
+          {doc?.kind === "pdf" && (
+            <a href={doc.href} target="_blank" rel="noreferrer noopener" className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 hover:bg-muted hover:text-foreground">
+              <FileText className="size-3.5" />
+              <span className="max-sm:sr-only">Open PDF</span>
+            </a>
+          )}
           {viewing ? <ViewAsRole name={viewing} role={access.role} /> : ctx.branch === ctx.record.defaultBranch ? <PermissionsMenu
           key={access.dir}
           access={access}
@@ -254,6 +268,8 @@ export default async function ManagedReaderPage({
       )}
       {doc?.kind === "markdown" && <Markdown blocks={body} file={doc.file} link={link} />}
       {doc?.kind === "text" && <CodeView text={doc.text} />}
+      {doc?.kind === "pdf" && <PdfViewer key={doc.href} href={doc.href} name={doc.name} />}
+      {doc?.kind === "too-large" && <Notice>This PDF is over 2 MB, so it can&apos;t be shown here. Clone the repository to open it.</Notice>}
       {doc?.kind === "binary" && <Notice>This file isn't text, so it can't be shown here.</Notice>}
       {doc?.kind === "error" && <Notice>{doc.message ?? "This page couldn't be read right now. Try again in a moment."}</Notice>}
       {doc && "truncated" in doc && doc.truncated && <Notice>This file is long. Only its first 512 KiB are shown.</Notice>}
@@ -279,7 +295,7 @@ function Page({
   children: React.ReactNode;
 }) {
   return (
-    <div className="h-full overflow-y-auto overscroll-contain">
+    <div data-reader-scroll className="h-full overflow-y-auto overscroll-contain">
       <div className="sticky top-0 z-10 flex h-11 items-center justify-between gap-4 border-b border-transparent bg-background/90 px-4 backdrop-blur">
         <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-0.5 text-sm text-muted-foreground">
           {items.map((item, index) => (

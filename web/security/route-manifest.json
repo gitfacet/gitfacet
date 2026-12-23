@@ -634,6 +634,17 @@
     "contentExposure": "none"
   },
   {
+    "file": "app/api/pdfjs/[kind]/[file]/route.ts",
+    "kind": "api-route",
+    "surface": "public",
+    "auth": "none",
+    "tenantGuard": "none-public",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "none",
+    "notes": "Serves only allowlisted data files of the pdfjs-dist package."
+  },
+  {
     "file": "app/api/org/handle-available/route.ts",
     "kind": "api-route",
     "surface": "auth",
@@ -764,6 +775,16 @@
     "aclGuard": "mayMintToken checks service owner or root admin at head",
     "originGuard": "checkOrigin",
     "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/org/repos/[id]/pdf/route.ts",
+    "kind": "api-route",
+    "surface": "repo-acl",
+    "auth": "currentSession + currentIdentity",
+    "tenantGuard": "findOrgRepoById via session.orgId",
+    "aclGuard": "caller facet via readerContextCore, narrowed by readerView, then pageNode in pdfResponse before readBytes",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "filtered-facet-only"
   },
   {
     "file": "app/api/org/repos/[id]/permissions/route.ts",

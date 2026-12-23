@@ -185,6 +185,12 @@ export async function readFile(
     : { text, truncated: false };
 }
 
+/** Bytes of a file the caller already checked the person may read. */
+export async function readBytes(source: FacetSource, sha: string, path: string): Promise<Uint8Array<ArrayBuffer>> {
+  const blob = await fetchFacetBlob({ ...source, path, expectedFacetCommit: sha });
+  return new Uint8Array(Buffer.from(blob.content_base64, "base64"));
+}
+
 /** A file to edit, exactly as stored, or `null` when the person `ctx` stands for can't read it. */
 export async function readOwnFile(ctx: OkContext<FacetSource>, path: string): Promise<OwnFile | null> {
   if (!ctx.me || pageNode(ctx.tree, ctx.model, ctx.me, path, ctx.facetRoles)?.type !== "file") return null;

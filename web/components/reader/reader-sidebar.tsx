@@ -13,7 +13,7 @@ import type { ReaderNode } from "@/lib/reader";
 import { cn } from "@/lib/utils";
 import type { ViewAs } from "@/lib/view-as";
 
-const isDoc = (name: string) => /\.(md|markdown|mdx|txt)$/i.test(name);
+const isDoc = (name: string) => /\.(md|markdown|mdx|txt|pdf)$/i.test(name);
 
 /** Repository path shown by the current URL, below `base` (".../read"). */
 function currentPath(pathname: string, base: string): string {
