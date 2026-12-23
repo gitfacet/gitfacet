@@ -4914,6 +4914,73 @@ mod recorded_identity {
         }
     }
 
+    #[tokio::test]
+    async fn a_declared_tagger_is_replaced_by_the_pusher_and_kept_when_already_right() {
+        let root = TempDir::new("tagger");
+        let (bare, work, address) = bob(&root, "mail").await;
+        write_flag(&work, "tagged\n");
+        commit_as_carole(&work, "tagged");
+        accepted(&work, "HEAD:main", Some(BOB_MAIL)).await;
+        assert!(run_git(&work, &["fetch", "-q"]).await.status.success());
+        let main = git(&bare, &["rev-parse", "main"]);
+        // Annotated tag `name` on bob's view of main, declared by `tagger`.
+        let push_tag = |name: &'static str, tagger: &str| {
+            let target = git(&work, &["rev-parse", "origin/main"]);
+            let body = format!(
+                "object {target}\ntype commit\ntag {name}\ntagger {tagger} 1700000000 -0930\n\nnotes\n\ntagger x\n"
+            );
+            let file = root.path().join(name);
+            std::fs::write(&file, body).unwrap();
+            let file = file.to_str().unwrap();
+            let id = git(&work, &["hash-object", "-t", "tag", "-w", file]);
+            git(&work, &["update-ref", &format!("refs/tags/{name}"), &id]);
+            let work = work.clone();
+            async move {
+                let logs = CaptureGuard::start();
+                let out = run_git(&work, &["push", "origin", name]).await;
+                let stderr = String::from_utf8(out.stderr).unwrap();
+                assert!(out.status.success(), "{stderr}");
+                (id, stderr, logs.take())
+            }
+        };
+        let upstream = |name: &str| {
+            format!(
+                "object {main}\ntype commit\ntag {name}\ntagger {BOB_MAIL} 1700000000 -0930\n\nnotes\n\ntagger x"
+            )
+        };
+
+        let (declared, stderr, logs) =
+            push_tag("v1", "Carole Petit <carole@example.invalid>").await;
+        for text in [
+            &format!("your authenticated identity {BOB_MAIL} as tagger"),
+            "git fetch --force origin tag v1",
+        ] {
+            assert!(stderr.contains(text), "{text} missing from {stderr}");
+        }
+        assert!(!stderr.contains("gfct sync"), "{stderr}");
+        assert!(logs.contains("author_rewritten=true"), "{logs}");
+        assert_eq!(git(&bare, &["cat-file", "tag", "v1"]), upstream("v1"));
+        // The command of the warning replaces the local tag with the recorded one.
+        let fetch = ["fetch", "-q", "--force", "origin", "tag", "v1"];
+        assert!(run_git(&work, &fetch).await.status.success());
+        assert_ne!(git(&work, &["rev-parse", "v1"]), declared);
+        let shown = git(&work, &["cat-file", "tag", "v1"]);
+        assert!(
+            shown.contains(&format!("tagger {BOB_MAIL} 1700000000 -0930\n")),
+            "{shown}"
+        );
+
+        let (declared, stderr, logs) = push_tag("v2", BOB_MAIL).await;
+        assert!(!stderr.contains("warning"), "{stderr}");
+        assert!(logs.contains("author_rewritten=false"), "{logs}");
+        assert_eq!(git(&bare, &["cat-file", "tag", "v2"]), upstream("v2"));
+        let url = format!("http://bob:mail@{address}/org/repo.git");
+        let listed = run_git(root.path(), &["ls-remote", &url, "refs/tags/v2"]).await;
+        assert!(String::from_utf8(listed.stdout)
+            .unwrap()
+            .starts_with(&declared));
+    }
+
     /// Merges `topic`, whose only commit reached the upstream with another author, as `admin`.
     /// Returns the merged commit's author and committer with their dates, and the source's date.
     async fn merge(strategy: &str) -> (String, String) {

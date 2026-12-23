@@ -257,7 +257,7 @@ where
         outgoing
             .borrow_objects_from_path(&main.join("objects"))
             .context(PushStep("replay_setup"))?;
-        let mut note = None;
+        let (mut note, mut recorded_as) = (None, None);
         let tip = if cmd.is_delete() {
             ZERO_ID.to_string()
         } else {
@@ -265,7 +265,7 @@ where
             work.import_facet_commits(&facets, &tips)
                 .await
                 .context(PushStep("import_view"))?;
-            let proposed = match work
+            let mut proposed = match work
                 .proposed_tag(cmd, name, pack, self.gw.cfg.max_push_bytes)
                 .await?
             {
@@ -291,9 +291,15 @@ where
                     return refuse(Code::Branch, TOO_MANY_TAGS);
                 }
             }
-            match &proposed.object {
+            match &mut proposed.object {
                 None => source.to_hex(),
                 Some(object) => {
+                    let declared = object.tagger.take().context("validated tagger")?;
+                    let (who, date) = author::split_identity(declared.as_bytes())?;
+                    let tagger =
+                        author::canonical_identity(&policy.person, identity.email.as_deref());
+                    object.tagger = Some(format!("{tagger} {}", std::str::from_utf8(date)?));
+                    recorded_as = (who != tagger.as_bytes()).then_some(tagger);
                     let body = object
                         .rewrite(name, source)
                         .context("validated tag message")?;
@@ -396,7 +402,7 @@ where
             PushOutcome::Accepted => Ok(Verdict::Accepted {
                 tip,
                 note,
-                recorded_as: None,
+                recorded_as,
             }),
             PushOutcome::Unknown => Ok(Verdict::Unknown),
             PushOutcome::Refused { .. } if done.failure == UpstreamFailure::Conflict => refuse(

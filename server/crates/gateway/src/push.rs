@@ -653,7 +653,10 @@ where
                     "push accepted"
                 );
                 let mut messages: Vec<String> = recorded_as
-                    .map(|identity| author::rewritten_warning(&identity))
+                    .map(|identity| match tags::command_tag(&command.name) {
+                        Some(tag) => author::rewritten_tagger_warning(&identity, tag),
+                        None => author::rewritten_warning(&identity),
+                    })
                     .into_iter()
                     .chain(note.map(str::to_string))
                     .collect();
@@ -2575,7 +2578,7 @@ struct Seen {
 enum Verdict {
     /// Written: the upstream tip is the replayed commit (`tip`, zero id for a deletion). `note`:
     /// fixed warning for the client. `recorded_as`: the caller's canonical Git identity, when it
-    /// replaced the author or committer of a pushed commit (Q-67).
+    /// replaced the author or committer of a pushed commit, or the tagger of a tag (Q-67).
     Accepted {
         tip: String,
         note: Option<&'static str>,

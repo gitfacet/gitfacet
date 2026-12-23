@@ -344,7 +344,8 @@ exported signals.
 
 ### Audit event
 
-The gateway rewrites the `author` and `committer` of pushed commits with the authenticated identity
+The gateway rewrites the `author` and `committer` of pushed commits, and the `tagger` of pushed annotated
+tags, with the authenticated identity
 ([how](../openspec/specs/controle-push/spec.md)). It also records who wrote in one line per write, with
 the tracing target `gitfacet::audit` and the fixed message `repository write`. That second record covers
 what the commits cannot show: refused pushes, branch deletions, every tag creation, move and deletion,

@@ -14,6 +14,7 @@
 - [x] 2.3 Add `GITACL_MAX_TAGS`.
 - [x] 2.4 Add `POST /internal/facet/tags` and classify the route.
 - [x] 2.5 Update the tests that expected tags to be refused. Keep `refs/notes/*` refused.
+- [x] 2.6 Record the authenticated identity as tagger (Q-67) and each tag push in the audit event.
 
 ## 3. Web, MCP and CLI
 

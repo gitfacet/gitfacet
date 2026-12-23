@@ -68,9 +68,9 @@ fn annotate(dir: &Path, name: &str, target: &str) {
         dir,
         &[
             "-c",
-            "user.name=Alice",
+            "user.name=alice",
             "-c",
-            "user.email=alice@example.test",
+            "user.email=alice@users.noreply.gitfacet.com",
             "tag",
             "-a",
             "-m",
@@ -216,7 +216,7 @@ async fn writers_create_tags_only_on_commits_they_could_have_written() {
     git(&alice, &["push", "origin", "noted"]);
     let upstream = git(&f.bare, &["cat-file", "tag", "noted"]);
     assert!(upstream.starts_with(&format!("object {}\ntype commit\ntag noted\n", f.main)));
-    assert!(upstream.contains("tagger Alice <alice@example.test>"));
+    assert!(upstream.contains("tagger alice <alice@users.noreply.gitfacet.com>"));
     assert!(upstream.ends_with("release notes"));
     // What was pushed is exactly what is read back.
     assert_eq!(
@@ -239,6 +239,10 @@ async fn writers_create_tags_only_on_commits_they_could_have_written() {
         "{text}"
     );
     assert!(!git(&f.bare, &["cat-file", "tag", "signed"]).contains("PGP"));
+    assert!(
+        text.contains("recorded with your authenticated identity"),
+        "{text}"
+    );
 
     // The first commit also changed files Alice cannot write. Same answer as for commits she
     // cannot see, or that do not exist.

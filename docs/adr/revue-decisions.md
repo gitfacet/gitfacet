@@ -89,7 +89,7 @@ The following decisions are the canonical V1 scope. They supersede exploratory w
 | Q-62 | Losing access revokes file history across Git-tracked renames and moves. The physical limit is a disjoint delete followed by a later recreate, which Git cannot prove is the same file. |
 | Q-63 | Neutral commit messages may remain visible when the commit also changes a visible path. V1 makes no promise that a hidden folder name can never occur in a historical message. |
 | Q-64 | Closing an `@all` folder rewrites the history for every affected reader. Clients must re-fetch or re-clone, and local cleanup remains the client's responsibility. |
-| Q-67 | The gateway rewrites the Git `author` and `committer` of every pushed commit with the authenticated identity (directory name and verified email), keeping the dates, the message and the encoding. Commits that are already upstream keep their author. The gateway log also records the authenticated person of each push and merge (`gitfacet::audit`), as defence in depth; retention and immutability come from the operator's log sink. |
+| Q-67 | The gateway rewrites the Git `author` and `committer` of every pushed commit with the authenticated identity (directory name and verified email), keeping the dates, the message and the encoding. Commits that are already upstream keep their author. The same rule applies to the `tagger` of a pushed annotated tag ([ADR-031](ADR-031-filtered-git-tags.md)). The gateway log also records the authenticated person of each branch push, tag push and merge (`gitfacet::audit`), as defence in depth; retention and immutability come from the operator's log sink. |
 
 ### Operational roadmap and staging gates
 

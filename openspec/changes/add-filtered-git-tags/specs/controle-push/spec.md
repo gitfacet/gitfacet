@@ -44,7 +44,7 @@ The gateway SHALL accept a new tag only if its target is a facet commit whose ta
 #### Scenario: writer tags a visible commit
 - **GIVEN** bob writes in `dev/` and a commit on `main` only changed `dev/notes.md`
 - **WHEN** bob pushes an annotated tag on it
-- **THEN** the upstream tag points at the upstream commit, with bob's tagger line and message, and bob's next fetch returns the tag he pushed
+- **THEN** the upstream tag points at the upstream commit, with bob's recorded identity as tagger, his date and his message, and if his Git configuration already carries that identity his next fetch returns the exact tag he pushed
 
 #### Scenario: commit that also changed a folder the caller cannot write
 - **GIVEN** a commit visible to bob changed `dev/notes.md` and `rh/direction/grille.md`
@@ -70,6 +70,12 @@ Only a repository admin SHALL move or delete a tag. The old value sent by the cl
 
 ### Requirement: Tag push content
 A tag push SHALL carry at most the tag object. The gateway MUST refuse a pack with any other object, a tag object that does not directly target a commit, has a name different from its ref, an invalid tagger, or a message over 64 KiB. It MUST NOT forward a client object upstream. If the tag was signed, it SHALL remove the signature and warn the client.
+
+The gateway SHALL write the authenticated identity as tagger, in the form defined by "Author and committer set by the gateway", and keep the timestamp and timezone sent by the client. When this changes the tag, the push SHALL succeed with a warning that gives the recorded identity and the command that replaces the local tag. A tag that is already upstream MUST keep its tagger.
+
+#### Scenario: declared tagger different
+- **WHEN** bob pushes an annotated tag `v1` whose declared tagger is "Carole Petit"
+- **THEN** the upstream tag and every view of it name bob as tagger with the date and message he sent, and `git push` displays the recorded identity and `git fetch --force origin tag v1`
 
 #### Scenario: tag on an unpublished commit
 - **GIVEN** bob has a local commit that is on no visible branch

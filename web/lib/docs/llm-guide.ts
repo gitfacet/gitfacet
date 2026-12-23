@@ -164,7 +164,7 @@ Standard Git clones and pushes go through the \`gfct\` CLI (OAuth for people, cl
   - \`rate-limit\` (HTTP \`429\`): wait ~60 s and push fewer batches.
   - \`empty-commit\`: drop empty commits via \`git rebase origin/main\`.
   - \`VIEW_DIFFERS\` warning: push **succeeded**, but your view SHA changed — run \`gfct sync\` before your next push.
-  - \`recorded with your authenticated identity\` warning: push **succeeded**, but GitFacet replaced the commit author and committer with your signed-in identity, so the SHAs changed — run \`gfct sync\` before your next push, and set \`user.name\` and \`user.email\` in this repository to the name and email shown.
+  - \`recorded with your authenticated identity\` warning: push **succeeded**, but GitFacet replaced the commit author and committer with your signed-in identity, so the SHAs changed — run \`gfct sync\` before your next push, and set \`user.name\` and \`user.email\` in this repository to the name and email shown. For an annotated tag, run the \`git fetch --force origin tag <name>\` command shown instead.
   - HTTP \`401\` / \`403\` / \`503\`: on \`401\` re-run \`gfct auth login\` (check service-account env vars); on \`403\` check \`gfct auth whoami\` / \`GF_PROFILE\` or \`.org/identities.yaml\`; on \`503\` wait briefly and retry (Git keeps your token on \`503\`; if \`access rules unavailable\` persists, an admin must fix invalid rules on \`main\`).
 
 ## Setup and migration guides

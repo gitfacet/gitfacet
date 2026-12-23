@@ -60,9 +60,17 @@ One ref command per push, as for branches. The name must be a valid Git ref name
 
 The gateway translates the facet commit back to the upstream commit that produced it. It never
 forwards an object from the client: it builds the upstream tag object itself, from the validated
-tagger and message. A push may carry the tag object and nothing else, so a commit must be on a
-visible branch before it can be tagged. If the client signed the tag, the push succeeds with a warning
-that the signature was removed.
+message and the date of the tagger line. A push may carry the tag object and nothing else, so a commit
+must be on a visible branch before it can be tagged. If the client signed the tag, the push succeeds
+with a warning that the signature was removed.
+
+The name and email of the tagger are declared by the client, like the author of a commit. The gateway
+replaces them with the authenticated identity, by the same rule as for commits (Q-67), and keeps the
+date. When that changes the tag, its id changes too, and the push succeeds with a warning that gives
+the recorded identity and the command that replaces the local copy. A tag already upstream keeps its
+tagger. A lightweight tag has no tagger: the audit event of the gateway log
+([observability](../observability.md#audit-event)) says who created it, and who moved or deleted any
+tag.
 
 Each upstream write uses an exact expected value, then an uncached read-back, exactly like a branch
 write. `refs/notes/*` and all other namespaces stay refused.
