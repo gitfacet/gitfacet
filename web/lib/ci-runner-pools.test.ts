@@ -9,7 +9,7 @@ import { authorizeDispatch, refuseDispatch, type CiRun } from "./ci-dispatch.ts"
 import { poolTarget, resolveRunnerTarget, type RunnerTarget } from "./ci-provider.ts";
 import { runnerPoolSettings, type PoolSettingsDeps } from "./ci-runner-pool-settings.ts";
 import {
-  canonicalRunnerRequest, createPoolSchema, encryptionKeyId, matchesLabels, registerSchema, validCiphertext, verifyEd25519,
+  canonicalRunnerRequest, createPoolSchema, encryptionKeyId, matchesLabels, readRunnerSignature, registerSchema, validCiphertext, verifyEd25519,
 } from "./ci-runner-pools.ts";
 import { parseCiWorkflow, type CiJob } from "./ci-workflow.ts";
 import { CiRunnerNotConfiguredError } from "./github-ci-config.ts";
@@ -114,6 +114,15 @@ test("the signature vector published with gfct-runner verifies", () => {
   assert.ok(!verifyEd25519("A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=", message("1766440001"), signature));
 });
 
+test("a runner request is valid for 60 seconds either way", () => {
+  const headers = new Headers({
+    "X-GitFacet-Runner-Id": randomUUID(), "X-GitFacet-Timestamp": "1766440000", "X-GitFacet-Nonce": "0".repeat(32),
+    "X-GitFacet-Signature": `ed25519=${Buffer.alloc(64).toString("base64")}`,
+  });
+  for (const drift of [-60, 0, 60]) assert.ok(readRunnerSignature(headers, 1766440000 + drift), String(drift));
+  for (const drift of [-61, 61]) assert.equal(readRunnerSignature(headers, 1766440000 + drift), null, String(drift));
+});
+
 test("a runner request is accepted once, inside its window, for its exact method, path and body", async () => {
   const { db, workspace, pool, runner } = await database();
   const ws = await workspace();
@@ -139,8 +148,7 @@ test("a runner request is accepted once, inside its window, for its exact method
   assert.equal(await send({ nonce }), null);
   assert.equal(await send({ body: '{"capabilities":{"docker":true}}' }), null);
   assert.equal(await send({ signedPath: "/api/v1/runner/claim" }), null);
-  assert.equal(await send({ age: 62 }), null);
-  assert.equal(await send({ age: -62 }), null);
+  for (const age of [600, -600]) assert.equal(await send({ age }), null);
   assert.ok(await pools.revokeRunner(db, ws.id, poolId, box.id));
   assert.equal(await send(), null);
 });
