@@ -38,7 +38,7 @@ export function parseCiRunnerConfig(env: Record<string, string | undefined> = pr
 export const CI_ORG = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}$/i;
 
 export class CiRunnerNotConfiguredError extends Error {
-  constructor(message = "No CI runner configured. Ask a workspace admin to connect a GitHub runner organization in Workspace Settings.") {
+  constructor(message = "No CI runner configured. Ask a workspace admin to connect a GitHub runner organization or add an external pool in Workspace Settings.") {
     super(message);
     this.name = "CiRunnerNotConfiguredError";
   }
