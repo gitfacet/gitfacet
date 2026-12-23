@@ -3480,7 +3480,12 @@ impl Work {
                 .rsplit(' ')
                 .next()
                 .context("unreadable tree listing")?;
-            let path = String::from_utf8_lossy(path).into_owned();
+            let Ok(path) = std::str::from_utf8(path) else {
+                // Pushed paths and link targets are UTF-8, so this entry is unreachable. Decoded
+                // lossily, two names could become one, or name a path that does not exist.
+                continue;
+            };
+            let path = path.to_string();
             if regular {
                 let text = self.blob_upto(oid, MAX_RIGHTS_FILE_BYTES).await?;
                 links.policy = text
@@ -5488,6 +5493,61 @@ Done\n";
         )
         .is_err());
         assert!(parse_raw_diff(b"").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn upstream_links_reads_symlinks_and_skips_their_non_utf8_paths() {
+        let state = std::env::temp_dir().join(format!("git-acl-links-{}", std::process::id()));
+        let work = Work::new(&state, None).await.unwrap();
+        let id = |b: Vec<u8>| String::from_utf8(b).unwrap().trim().to_string();
+        let mut blobs = Vec::new();
+        for text in ["version: 2\nsymlinks: intra-facet\n", "a.md"] {
+            blobs.push(id(work
+                .run_bytes(&["hash-object", "-w", "--stdin"], text.as_bytes())
+                .await
+                .unwrap()));
+        }
+        let (rules, target) = (&blobs[0], &blobs[1]);
+        let submodule = "1".repeat(40);
+        let mut index = format!(
+            "100644 {rules}\t.permissions\0100644 {target}\tdev/a.md\0\
+             120000 {target}\tdev/link\0160000 {submodule}\tdev/module\0"
+        )
+        .into_bytes();
+        // Decoded lossily, the names of each pair would become the same key.
+        for entry in [
+            format!("120000 {target}"),
+            format!("160000 {submodule}"),
+            format!("100644 {target}"),
+        ] {
+            for name in [b"\xfe", b"\xff"] {
+                index.extend_from_slice(format!("{entry}\tdev/{}-", &entry[..6]).as_bytes());
+                index.extend_from_slice(name);
+                index.push(0);
+            }
+        }
+        work.run_index(&["update-index", "-z", "--add", "--index-info"], &index)
+            .await
+            .unwrap();
+        let tree = id(work
+            .run_index(&["write-tree", "--missing-ok"], b"")
+            .await
+            .unwrap());
+        let listed = work
+            .run_bytes(&["ls-tree", "-r", "-z", &tree], b"")
+            .await
+            .unwrap();
+        assert_eq!(listed.iter().filter(|b| **b == 0).count(), 10);
+
+        let links = work.upstream_links(&tree).await.unwrap();
+        assert_eq!(links.policy, acl::SymlinkPolicy::IntraFacet);
+        assert_eq!(
+            links.nodes.into_iter().collect::<Vec<_>>(),
+            [
+                ("dev/link".to_string(), Node::Link(Some(b"a.md".to_vec()))),
+                ("dev/module".to_string(), Node::Other),
+            ]
+        );
     }
 
     #[tokio::test]
