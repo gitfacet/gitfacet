@@ -1836,3 +1836,87 @@ async fn ci_shallow_fetch_is_pinned_filtered_and_single_use() {
         403
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn facet_tags_endpoint_lists_only_the_callers_tags_and_enforces_hmac() {
+    let fixture = start_fixture(false).await;
+    let seed = fixture._root.path().join("seed");
+    let bare = fixture._root.path().join("upstream.git");
+    let secret = commit_files(&seed, &[("secret/flag.txt", "v2\n")], "secret only");
+    git(&seed, &["tag", "v1", &fixture.head]);
+    git(&seed, &["tag", "secret-release", &secret]);
+    git(
+        &seed,
+        &[
+            "-c",
+            "user.name=Release Bot",
+            "-c",
+            "user.email=bot@example.test",
+            "tag",
+            "-a",
+            "-m",
+            "Notes",
+            "v1-notes",
+            &fixture.head,
+        ],
+    );
+    git(
+        &seed,
+        &["push", "-q", "--tags", bare.to_str().unwrap(), "HEAD:main"],
+    );
+    let path = "/internal/facet/tags";
+    let request = |person: &str| json!({ "repo_path": "org/repo", "caller": caller(person) });
+
+    let unsigned = reqwest::Client::new()
+        .post(format!("http://{}{path}", fixture.address))
+        .header("content-type", "application/json")
+        .body(request("alice").to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unsigned.status(), StatusCode::UNAUTHORIZED);
+
+    let names = |body: &Value| {
+        body["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tag| tag["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let (_, alice) =
+        post_signed(fixture.address, path, request("alice"), "tags-alice-000001").await;
+    assert_eq!(names(&alice), ["secret-release", "v1", "v1-notes"]);
+    let (status, bob) =
+        post_signed(fixture.address, path, request("bob"), "tags-bob-00000001").await;
+    assert_eq!((status, &bob["status"]), (StatusCode::OK, &json!("ok")));
+    assert_eq!(names(&bob), ["v1", "v1-notes"]);
+    assert!(!bob.to_string().contains(&fixture.head));
+    let (light, notes) = (&bob["tags"][0], &bob["tags"][1]);
+    assert_eq!(light["annotated"], false);
+    assert_eq!(light["oid"], light["target_oid"]);
+    assert_eq!(light["message"], Value::Null);
+    assert_eq!(notes["annotated"], true);
+    assert_eq!(notes["target_oid"], light["oid"]);
+    assert_ne!(notes["oid"], notes["target_oid"]);
+    assert_eq!(notes["message"], "Notes\n");
+    assert!(notes["tagger"]
+        .as_str()
+        .unwrap()
+        .starts_with("Release Bot <bot@example.test> "));
+
+    for (person, expected) in [("eve", "empty"), ("mallory", "unlisted")] {
+        let (status, body) = post_signed(
+            fixture.address,
+            path,
+            request(person),
+            &format!("tags-{person}-00000001"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            json!({"status": expected, "default_branch": "main", "tags": []})
+        );
+    }
+}

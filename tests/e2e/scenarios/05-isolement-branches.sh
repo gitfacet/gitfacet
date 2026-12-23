@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # facet-engine unreachable from host; forged filter rejected; only main is advertised and served.
 . "$(dirname "$0")/../lib/e2e.sh"
-scenario 05 "MUST HOLD" "facet-engine not exposed, forged filter or commit rejected; only main advertised (HEAD -> main), no other branch or tag served"
+scenario 05 "MUST HOLD" "facet-engine not exposed, forged filter or commit rejected; only main advertised (HEAD -> main), no other branch served, no tag on a hidden commit"
 env_ensure
 reset_depot
 code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
@@ -27,7 +27,8 @@ write "$SEED_DIR/dev/draft.md" "visible draft MARQUEUR-DEV-BRANCHE"
 reset_tick 50; det_commit "$SEED_DIR" "draft: salary grid MSG-CACHE-BRANCHE" "Carole Petit" >/dev/null
 up_push "$SEED_DIR" draft refs/heads/draft
 git -C "$SEED_DIR" checkout -q main
-git -C "$SEED_DIR" tag v1 "$C2"; up_push "$SEED_DIR" v1 refs/tags/v1
+# The tag points at a commit that only changes the hidden folder: nobody below may see it (ADR-031).
+git -C "$SEED_DIR" tag v1 "$C4"; up_push "$SEED_DIR" v1 refs/tags/v1
 
 # Advertised refs, including symbolic HEAD, over protocol v2 (default) and v0.
 annonce() { git -c protocol.version="$2" ls-remote --symref "$(gw_url "$1")" | awk '$1 == "ref:" { print $3 "->" $2; next } { print $2 }' | tr '\n' ' ' | sed 's/ $//'; }

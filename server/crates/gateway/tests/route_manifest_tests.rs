@@ -182,6 +182,13 @@ const GATEWAY_ROUTE_MANIFEST: &[RouteSpec] = &[
         acl_gate: "branches",
     },
     RouteSpec {
+        path: "/internal/facet/tags",
+        surface: "internal",
+        auth_gate: "hmac",
+        tenant_gate: "resolve",
+        acl_gate: "tags",
+    },
+    RouteSpec {
         path: "/internal/facet/blob",
         surface: "internal",
         auth_gate: "hmac",
@@ -406,6 +413,7 @@ async fn live_router_enforces_manifest_authentication_and_no_store() {
         "/internal/facet/pulls",
         "/internal/facet/tree",
         "/internal/facet/branches",
+        "/internal/facet/tags",
         "/internal/facet/blob",
         "/internal/facet/blobs",
     ];

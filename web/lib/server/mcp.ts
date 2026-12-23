@@ -4,10 +4,11 @@ import { PullError } from "@/lib/pull-store";
 import type { McpIdentity, McpWorkspace, ToolResult } from "@/lib/mcp";
 import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
 import { authenticateMcpRequest, createServerMcpCaller, type McpTokenBackend } from "@/lib/mcp";
-import { fetchFacetBlob, fetchFacetBranches } from "@/lib/gateway-facet";
+import { fetchFacetBlob, fetchFacetBranches, fetchFacetTags } from "@/lib/gateway-facet";
 import { auth, issuerUrl } from "./auth";
 import { query } from "./db";
 import { readerContextCore, type FacetSource } from "./reader";
+import type { RepoRecord } from "@/lib/store";
 import { store } from "./store";
 import { workspaceMembership } from "./workspace";
 
@@ -39,6 +40,11 @@ export async function authenticateMcp(request: Request, workspaceSlug: string) {
   });
 }
 
+const gatewayPath = (record: RepoRecord, workspace: McpWorkspace) =>
+  record.storageProvider === "managed_github"
+    ? `${workspace.slug}/${record.repoSlug ?? "workspace"}`
+    : `${workspace.slug}/gh/${record.githubRepo}`;
+
 export const callTool = createServerMcpCaller<FacetSource>({
   listWorkspaceRepos: (workspaceId) => store.listWorkspaceRepos(workspaceId),
   loadReaderContext: readerContextCore,
@@ -46,10 +52,10 @@ export const callTool = createServerMcpCaller<FacetSource>({
     const blob = await fetchFacetBlob({ ...source, path, expectedFacetCommit });
     return Buffer.from(blob.content_base64, "base64").toString("utf8");
   },
+  listTags: (record, identity, workspace) =>
+    fetchFacetTags({ repoPath: gatewayPath(record, workspace), caller: { sub: identity.userId, emails: identity.emails, iss: issuerUrl() } }),
   listBranches: async (record, identity, workspace) => {
-    const repoPath = record.storageProvider === "managed_github"
-      ? `${workspace.slug}/${record.repoSlug ?? "workspace"}`
-      : `${workspace.slug}/gh/${record.githubRepo}`;
+    const repoPath = gatewayPath(record, workspace);
     try {
       const response = await fetchFacetBranches({ repoPath, caller: { sub: identity.userId, emails: identity.emails, iss: issuerUrl() } });
       return response.status === "ok" && response.branches.some((item) => item.name === record.defaultBranch)

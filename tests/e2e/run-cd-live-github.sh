@@ -392,11 +392,11 @@ case_l2b() {
   assert_refused "$rc" && assert_github_main "$SEED_SHA"
 }
 
-assert_branch_hint() {
+assert_tag_hint() {
   local rc="$1" label="$2"
   assert_refused "$rc" || return 1
-  if ! grep -Fq 'only a single valid refs/heads/<branch> command is accepted' <<<"$GW_OUT"; then
-    fail "$label missing branch hint: $(tail -n 3 <<<"$GW_OUT" | tr '\n' ' ')"
+  if ! grep -Fq 'this push carries more than the tag itself: run git fetch, then push the tag again' <<<"$GW_OUT"; then
+    fail "$label missing tag hint: $(tail -n 3 <<<"$GW_OUT" | tr '\n' ' ')"
     return 1
   fi
 }
@@ -409,7 +409,7 @@ case_l2c() {
   commit_all "$alice_clone" alice "L2c: non-default branch attempt" || return 1
 
   gw_git alice -C "$alice_clone" push origin HEAD:refs/tags/cd-live-tag || rc=$?
-  assert_branch_hint "$rc" "L2c alice tag refusal" || return 1
+  assert_tag_hint "$rc" "L2c alice tag refusal" || return 1
   if [ -n "$(gh_git ls-remote "$(gh_url)" refs/tags/cd-live-tag | awk '{print $1}')" ]; then
     fail "tag cd-live-tag created on GitHub"
     return 1

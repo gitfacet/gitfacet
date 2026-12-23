@@ -177,7 +177,7 @@ impl Code {
     /// Fixed explanation for the code (empty for `format`, whose explanation depends on the case).
     pub fn explanation(self) -> &'static str {
         match self {
-            Code::Branch => "only a single valid refs/heads/<branch> command is accepted",
+            Code::Branch => "only a single valid refs/heads/<branch> or refs/tags/<tag> command is accepted",
             Code::FastForward => "run gfct sync and push again (shallow clone: git pull --rebase)",
             Code::Merge => "redo your work with git pull --rebase",
             Code::Unauthorized => "write not allowed on this path",

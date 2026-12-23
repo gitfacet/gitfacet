@@ -1277,6 +1277,7 @@ fn upload_advertisement_is_v0_and_lists_only_materialized_tips() {
         "main",
         "multi_ack_detailed side-band-64k filter",
         &[("main", Some("1111111111111111111111111111111111111111"))],
+        &[],
     );
     let packets = pktline::parse(&body).expect("valid advertisement");
     assert!(packets.iter().any(|packet| matches!(packet, Pkt::Flush)));
@@ -2017,11 +2018,33 @@ async fn send_raw_branch(
     new_oid: &str,
     pack: &[u8],
 ) -> (StatusCode, String) {
+    let reference = format!("refs/heads/{branch}");
+    send_raw_ref(
+        gw_addr,
+        user,
+        &reference,
+        shallow_oids,
+        old_oid,
+        new_oid,
+        pack,
+    )
+    .await
+}
+
+async fn send_raw_ref(
+    gw_addr: SocketAddr,
+    user: &str,
+    reference: &str,
+    shallow_oids: &[&str],
+    old_oid: &str,
+    new_oid: &str,
+    pack: &[u8],
+) -> (StatusCode, String) {
     let mut req_body = Vec::new();
     for oid in shallow_oids {
         pktline::push_data(&mut req_body, format!("shallow {oid}\n").as_bytes());
     }
-    let cmd = format!("{old_oid} {new_oid} refs/heads/{branch}\0report-status side-band-64k\n");
+    let cmd = format!("{old_oid} {new_oid} {reference}\0report-status side-band-64k\n");
     pktline::push_data(&mut req_body, cmd.as_bytes());
     pktline::push_flush(&mut req_body);
     req_body.extend_from_slice(pack);
@@ -3125,6 +3148,9 @@ mod replay_check {
     }
 }
 
+#[path = "push_native/tags.rs"]
+mod tags;
+
 mod branch_writes {
     use super::*;
 
@@ -3133,21 +3159,25 @@ mod branch_writes {
     const FF: &str =
         "fast-forward: run gfct sync and push again (shallow clone: git pull --rebase)";
 
-    struct Fixture {
-        root: TempDir,
-        seed: PathBuf,
-        bare: PathBuf,
-        addr: SocketAddr,
-        main: String,
+    pub(super) struct Fixture {
+        pub(super) root: TempDir,
+        pub(super) seed: PathBuf,
+        pub(super) bare: PathBuf,
+        pub(super) addr: SocketAddr,
+        pub(super) main: String,
     }
 
     impl Fixture {
         async fn new(max: usize) -> Self {
+            Self::with(|cfg| cfg.max_branches = max).await
+        }
+
+        pub(super) async fn with(set: impl FnOnce(&mut GatewayConfig)) -> Self {
             let root = TempDir::new("branches");
             let (seed, bare, _, main) = seed_fixture_upstream(root.path());
             let upstream = start_upstream_http(bare.clone()).await;
             let mut cfg = gateway_config(root.path(), &format!("http://{upstream}"));
-            cfg.max_branches = max;
+            set(&mut cfg);
             let (addr, _, _) = start_gateway_with_config(cfg).await;
             Self {
                 root,
@@ -3158,7 +3188,7 @@ mod branch_writes {
             }
         }
 
-        fn clone_as(&self, user: &str) -> PathBuf {
+        pub(super) fn clone_as(&self, user: &str) -> PathBuf {
             let dir = self.root.path().join(user);
             let url = format!("http://{user}:pw@{}/org/repo.git", self.addr);
             git(
@@ -3172,7 +3202,7 @@ mod branch_writes {
             git(&self.bare, &["rev-parse", branch])
         }
 
-        fn publish(&self, branch: &str) {
+        pub(super) fn publish(&self, branch: &str) {
             git(
                 &self.seed,
                 &[
@@ -3194,7 +3224,7 @@ mod branch_writes {
         }
     }
 
-    fn denied(dir: &Path, args: &[&str], expected: &str) -> String {
+    pub(super) fn denied(dir: &Path, args: &[&str], expected: &str) -> String {
         let out = git_cmd(dir, args);
         let text = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -3355,7 +3385,7 @@ mod branch_writes {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn only_one_head_command_and_no_empty_commit_can_reach_upstream() {
+    async fn only_one_branch_or_tag_command_and_no_empty_commit_can_reach_upstream() {
         let f = Fixture::new(10).await;
         git(&f.bare, &["branch", "topic", "main"]);
         let a = f.clone_as("alice");
@@ -3374,10 +3404,13 @@ mod branch_writes {
             ],
         );
         denied(&a, &["push", "origin", "HEAD:topic"], "empty-commit");
-        let hint = "branch: only a single valid refs/heads/<branch> command is accepted";
-        for target in ["refs/notes/a", "refs/tags/a"] {
-            denied(&a, &["push", "origin", &format!("HEAD:{target}")], hint);
-        }
+        let hint = "branch: only a single valid refs/heads/<branch> or refs/tags/<tag> command is accepted";
+        denied(&a, &["push", "origin", "HEAD:refs/notes/a"], hint);
+        denied(
+            &a,
+            &["push", "origin", "HEAD:refs/tags/a", "HEAD:refs/tags/b"],
+            hint,
+        );
         denied(
             &a,
             &["push", "origin", "HEAD:topic", "HEAD:refs/heads/another"],

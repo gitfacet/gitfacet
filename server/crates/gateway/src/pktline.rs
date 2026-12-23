@@ -107,26 +107,44 @@ pub struct Advertisement {
     pub tip: Option<String>,
 }
 
-/// Build a protocol-v0 upload advertisement from caller-visible branch tips. Tags and every other
-/// non-head reference are deliberately omitted.
+/// A caller-visible tag to advertise. `peeled` is the commit of an annotated tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdvertisedTag<'a> {
+    pub name: &'a str,
+    pub oid: &'a str,
+    pub peeled: Option<&'a str>,
+}
+
+/// Build a protocol-v0 upload advertisement from caller-visible branch tips and tags. Every other
+/// reference is deliberately omitted.
 pub fn build_upload_advertisement(
     default_branch: &str,
     caps: &str,
     visible: &[(&str, Option<&str>)],
+    tags: &[AdvertisedTag<'_>],
 ) -> Vec<u8> {
     let filtered_caps = caps
         .split_whitespace()
         .filter(|cap| !cap.starts_with("symref=") && !UNSAFE_CAPS.contains(cap))
         .collect::<Vec<_>>()
         .join(" ");
-    branch_advertisement("git-upload-pack", default_branch, &filtered_caps, visible)
+    ref_advertisement(
+        "git-upload-pack",
+        default_branch,
+        &filtered_caps,
+        visible,
+        tags,
+    )
 }
 
-fn branch_advertisement(
+/// Tags are only advertised after at least one branch: without a visible branch there is no
+/// visible commit for a tag to name.
+fn ref_advertisement(
     service: &str,
     default_branch: &str,
     filtered_caps: &str,
     visible: &[(&str, Option<&str>)],
+    tags: &[AdvertisedTag<'_>],
 ) -> Vec<u8> {
     let refs: Vec<(&str, &str)> = visible
         .iter()
@@ -172,6 +190,19 @@ fn branch_advertisement(
             format!("{ZERO_ID} capabilities^{{}}\0{filtered_caps}\n")
         };
         push_data(&mut out, line.as_bytes());
+    } else {
+        for tag in tags.iter().filter(|tag| {
+            valid_head_name(tag.name) && is_hex40(tag.oid) && tag.peeled.is_none_or(is_hex40)
+        }) {
+            let AdvertisedTag { name, oid, peeled } = tag;
+            push_data(&mut out, format!("{oid} refs/tags/{name}\n").as_bytes());
+            if let Some(peeled) = peeled {
+                push_data(
+                    &mut out,
+                    format!("{peeled} refs/tags/{name}^{{}}\n").as_bytes(),
+                );
+            }
+        }
     }
     push_flush(&mut out);
     out
@@ -367,7 +398,7 @@ pub fn build_receive_advertisement(branch: &str, tip: Option<&str>) -> Vec<u8> {
 
 /// Receive advertisement for a repository whose default branch is main.
 pub fn build_receive_advertisement_for_branches(branches: &[(&str, Option<&str>)]) -> Vec<u8> {
-    build_receive_advertisement_for_branches_with_default("main", branches)
+    build_receive_advertisement_for_branches_with_default("main", branches, &[])
 }
 
 /// Receive advertisement with an explicit default branch. `HEAD` and that branch are emitted
@@ -375,8 +406,15 @@ pub fn build_receive_advertisement_for_branches(branches: &[(&str, Option<&str>)
 pub fn build_receive_advertisement_for_branches_with_default(
     default_branch: &str,
     branches: &[(&str, Option<&str>)],
+    tags: &[AdvertisedTag<'_>],
 ) -> Vec<u8> {
-    branch_advertisement("git-receive-pack", default_branch, RECEIVE_CAPS, branches)
+    ref_advertisement(
+        "git-receive-pack",
+        default_branch,
+        RECEIVE_CAPS,
+        branches,
+        tags,
+    )
 }
 
 /// A reference update command: `<old> <new> <ref>`.
@@ -696,6 +734,7 @@ mod tests {
             "main",
             "caps",
             &[("zeta", Some(b)), ("main", Some(a)), ("alpha", Some(b))],
+            &[],
         );
         let refs = refs_of(&upload);
         assert!(refs[1].starts_with(&format!("{a} HEAD\0symref=HEAD:refs/heads/main caps")));
@@ -709,7 +748,7 @@ mod tests {
         assert!(refs
             .iter()
             .any(|line| line == &format!("{b} refs/heads/zeta\n")));
-        let hidden = build_upload_advertisement("main", "caps", &[("alpha", Some(a))]);
+        let hidden = build_upload_advertisement("main", "caps", &[("alpha", Some(a))], &[]);
         let hidden_refs = refs_of(&hidden);
         assert!(hidden_refs
             .iter()
@@ -725,6 +764,7 @@ mod tests {
         let hidden_default = build_receive_advertisement_for_branches_with_default(
             "main",
             &[("alpha", Some(a)), ("zeta", Some(b))],
+            &[],
         );
         let hidden_default_refs = refs_of(&hidden_default);
         assert_eq!(hidden_default_refs.len(), 3);
@@ -734,8 +774,37 @@ mod tests {
     }
 
     #[test]
+    fn advertisement_lists_tags_after_branches_and_peels_annotated_ones() {
+        let a = "0123456789012345678901234567890123456789";
+        let b = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+        let tag = |name, oid, peeled| AdvertisedTag { name, oid, peeled };
+        let tags = [
+            tag("light", a, None),
+            tag("signed", b, Some(a)),
+            tag("bad\nname", a, None),
+            tag("bad-oid", "HEAD", None),
+        ];
+        let upload = build_upload_advertisement("main", "caps", &[("main", Some(a))], &tags);
+        assert_eq!(
+            refs_of(&upload)[2..],
+            [
+                format!("{a} refs/heads/main\n"),
+                format!("{a} refs/tags/light\n"),
+                format!("{b} refs/tags/signed\n"),
+                format!("{a} refs/tags/signed^{{}}\n"),
+            ]
+        );
+        // Without a visible branch there is no visible commit, so no tag either.
+        let none = build_upload_advertisement("main", "caps", &[("main", None)], &tags);
+        assert_eq!(
+            refs_of(&none)[1..],
+            [format!("{ZERO_ID} capabilities^{{}}\0caps\n")]
+        );
+    }
+
+    #[test]
     fn multi_branch_empty_upload_keeps_service_flush() {
-        let body = build_upload_advertisement("main", "caps", &[("hidden", None)]);
+        let body = build_upload_advertisement("main", "caps", &[("hidden", None)], &[]);
         let packets = parse(&body).unwrap();
         assert_eq!(packets[0], Pkt::Data(b"# service=git-upload-pack\n"));
         assert_eq!(packets[1], Pkt::Flush);

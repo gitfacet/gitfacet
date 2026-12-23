@@ -104,6 +104,7 @@ write. Repository tools (pull request tools: `docs/pull-requests.md`):
 |---|---|
 | `list_repositories` | the repositories the person can read, with their name and groups in each |
 | `list_branches` | the branches of a repository the person can see |
+| `list_tags` | the tags of a repository the person can see |
 | `list_skills` | the `SKILL.md` files the person can read on the default branch (at most 200), each with its front matter `name` and `description`, and its `id`; every readable repository unless `repo` is given |
 | `search` | up to 10 ranked documents, each with `id`, `title`, `url` (reader page and section anchor), `section` and an excerpt; every readable repository unless `repo` is given |
 | `fetch` | one document by `id` (`owner/name:path`): `title`, `text` (pages of 2,000 lines), `url`, and its repository, commit and the person's role |

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
-import { fetchFacetBlob, fetchFacetBlobs, fetchFacetBranches, fetchFacetTree } from "./gateway-facet.ts";
+import { fetchFacetBlob, fetchFacetBlobs, fetchFacetBranches, fetchFacetTags, fetchFacetTree } from "./gateway-facet.ts";
 
 process.env.GITACL_GATEWAY_INTERNAL_URL = "https://gateway.example";
 process.env.INTERNAL_API_SECRET = "a".repeat(32);
@@ -94,6 +94,22 @@ test("branch facet requests use the same HMAC protocol and parse visible branche
   assert.deepEqual(await fetchFacetBranches({ repoPath: "ws/gh/acme/repo", caller: { sub: "user_1", emails: [] } }, async () => new Response(JSON.stringify({ status: "empty", default_branch: "main", branches: [] }))), {
     status: "empty", default_branch: "main", branches: [],
   });
+});
+
+test("tag facet requests name the caller and return the gateway's answer unchanged", async () => {
+  let captured: { url: string; init: RequestInit } | undefined;
+  const answer = {
+    status: "ok", default_branch: "main", messages_truncated: false,
+    tags: [{ name: "v1", oid: "a".repeat(40), target_oid: "b".repeat(40), annotated: true, tagger: "T <t@example.com> 1 +0000", message: "One\n" }],
+  };
+  const caller = { sub: "user_1", emails: ["a@example.com"] };
+  assert.deepEqual(await fetchFacetTags({ repoPath: "ws/gh/acme/repo", caller }, async (url, init) => {
+    captured = { url: String(url), init: init! };
+    return new Response(JSON.stringify(answer));
+  }), answer);
+  assert.equal(captured?.url, "https://gateway.example/internal/facet/tags");
+  assert.deepEqual(JSON.parse(String(captured?.init.body)), { repo_path: "ws/gh/acme/repo", caller });
+  await assert.rejects(() => fetchFacetTags({ repoPath: "ws/gh/acme/repo", caller }, async () => new Response("error", { status: 503 })));
 });
 
 test("facet gateway failures fail closed", async () => {

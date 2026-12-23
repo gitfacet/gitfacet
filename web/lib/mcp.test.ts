@@ -28,6 +28,7 @@ import { pullCommands } from "./pulls.ts";
 import { memoryStore } from "./testing/memory-store.ts";
 import { MCP_INSTRUCTIONS, MCP_TOOL_TEXT } from "./mcp-text.ts";
 import type { RepoRecord } from "./store.ts";
+import type { FacetTagsResponse } from "./gateway-facet.ts";
 
 const fixture = path.join(import.meta.dirname, "../../server/crates/acl/tests/fixtures/acl-parity");
 function walk(dir: string, rel = ""): { path: string; type: "file" | "dir"; size?: number; sha?: string }[] {
@@ -46,8 +47,9 @@ async function modelFor(user: string | null = "alice") {
   return { model, me: user, sha: "a".repeat(40) };
 }
 
-function harness(opts: { repos?: RepoRecord[]; user?: string | null; extra?: (model: RepoModel) => void; contents?: Record<string, string>; branches?: { name: string; facet_commit: string }[] } = {}) {
+function harness(opts: { repos?: RepoRecord[]; user?: string | null; extra?: (model: RepoModel) => void; contents?: Record<string, string>; branches?: { name: string; facet_commit: string }[]; tags?: FacetTagsResponse } = {}) {
   const fetched: string[] = [];
+  const tagCallers: McpIdentity[] = [];
   const cache = new BlobCache(2);
   const loaded = new Map<string, LoadedRepo>();
   const load = async (r: RepoRecord, _id: McpIdentity, _workspace?: unknown, branch?: string) => {
@@ -66,6 +68,11 @@ function harness(opts: { repos?: RepoRecord[]; user?: string | null; extra?: (mo
     listRepos: async () => opts.repos ?? [record],
     loadRepo: load,
     listBranches: async (r) => opts.branches ?? [{ name: r.defaultBranch, facet_commit: "" }],
+    listTags: async (_r, id) => {
+      tagCallers.push(id);
+      if (!opts.tags) throw new Error("gateway down");
+      return opts.tags;
+    },
     readFile: async (ctx, entry) => cache.get(entry.sha ?? entry.path, async () => {
       fetched.push(entry.path);
       return opts.contents?.[entry.path] ?? fs.readFileSync(path.join(fixture, entry.path), "utf8");
@@ -73,7 +80,7 @@ function harness(opts: { repos?: RepoRecord[]; user?: string | null; extra?: (mo
     now: () => "2026-01-01T00:00:00.000Z",
     log: (line) => logs.push(line),
   });
-  return { caller, fetched };
+  return { caller, fetched, tagCallers };
 }
 
 const logs: unknown[] = [];
@@ -174,7 +181,7 @@ const withDocs = (names: string[], contents: Record<string, string> = docs) => (
 const ORIGIN = { origin: "https://app.gitfacet.test" };
 
 test("connector text: instructions and a description for every tool and parameter", () => {
-  assert.deepEqual(MCP_TOOL_NAMES, ["list_repositories", "list_branches", "list_skills", "search", "fetch", "list_files"]);
+  assert.deepEqual(MCP_TOOL_NAMES, ["list_repositories", "list_branches", "list_tags", "list_skills", "search", "fetch", "list_files"]);
   assert.deepEqual(Object.keys(MCP_TOOL_TEXT), [...MCP_TOOL_NAMES]);
   assert.ok(MCP_INSTRUCTIONS.length < 1500, `instructions are ${MCP_INSTRUCTIONS.length} characters`);
   assert.match(MCP_INSTRUCTIONS, /search/);
@@ -437,6 +444,29 @@ test("list_branches is caller-scoped and read tools accept visible branches", as
   assert.equal(absent.content[0].text, "not found");
   const missing = await hidden.caller("list_files", { branch: "does-not-exist" }, workspace, identity, ORIGIN);
   assert.equal(missing.content[0].text, "not found");
+});
+
+test("list_tags is caller-scoped and never reports a failure as an empty list", async () => {
+  const tags = [{ name: "v1", oid: "c".repeat(40), target_oid: "d".repeat(40), annotated: true, tagger: "T <t@example.com> 1 +0000", message: "One\n" }];
+  const found = harness({ tags: { status: "ok", default_branch: "main", tags, messages_truncated: false } });
+  assert.deepEqual(json(await found.caller("list_tags", { repo: "Acme/Brain" }, workspace, identity, ORIGIN)), { repo: "Acme/Brain", tags });
+  assert.deepEqual(found.tagCallers, [identity]);
+
+  const cut = harness({ tags: { status: "ok", default_branch: "main", tags, messages_truncated: true } });
+  assert.equal(json(await cut.caller("list_tags", {}, workspace, identity, ORIGIN)).messages_truncated, true);
+
+  // Someone who cannot read the repository gets the answer for a missing one, without a gateway call.
+  const outsider = harness({ user: null, tags: { status: "ok", default_branch: "main", tags } });
+  const refused = await outsider.caller("list_tags", { repo: "Acme/Brain" }, workspace, identity, ORIGIN);
+  const missing = await outsider.caller("list_tags", { repo: "Acme/Nothing" }, workspace, identity, ORIGIN);
+  assert.equal(refused.isError, true);
+  assert.deepEqual(refused, missing);
+  assert.deepEqual(outsider.tagCallers, []);
+
+  const crowded = await harness({ tags: { status: "too_many_tags", default_branch: "main", tags: [] } }).caller("list_tags", {}, workspace, identity, ORIGIN);
+  assert.equal(crowded.isError, true);
+  assert.match(crowded.content[0].text, /too many tags/);
+  assert.equal((await harness().caller("list_tags", {}, workspace, identity, ORIGIN)).isError, true);
 });
 
 test("section and blob caches, source failures, and the call log", async () => {

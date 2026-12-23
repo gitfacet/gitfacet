@@ -28,12 +28,14 @@ use gitacl_core::{
     RepoPath, RepoSession, RequestTarget, RulesError, TenantError, TenantResolver, Verdict,
     ViewError, MAX_REPLAY_CHECK_BODY,
 };
+use gitfacet_engine::tags::ProjectedTag;
 use ring::{digest, hmac};
 use serde::Deserialize;
 
 use crate::limits::Limits;
 use crate::pktline::{self, UploadRequest};
 use crate::readiness::{self, Probe, Readiness, Tip};
+use crate::tags::{stage_tags, AdvertisedTags, TagsError};
 use crate::telemetry::{self, Phase, PhaseOutcome, RepoIds};
 use crate::Gateway;
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
@@ -365,6 +367,8 @@ pub struct App<T, I, P, F> {
     pub limits: Limits,
     /// Concurrent multi-want upload staging repositories.
     upload_stages: Arc<Semaphore>,
+    /// Concurrent staging repositories for uploads that include a tag.
+    tag_stages: Arc<Semaphore>,
     /// Last tip successfully read, per repository, and when: identity names (`person`) and
     /// `/ready`.
     pub(crate) last_head: Mutex<Bounded<RepoKey, (String, Instant)>>,
@@ -776,6 +780,7 @@ where
             pushes: Mutex::new(Bounded::new(1024)),
             branch_creations: Mutex::new(Bounded::new(4096)),
             upload_stages: Arc::new(Semaphore::new(MAX_CONCURRENT_STAGED_UPLOADS)),
+            tag_stages: Arc::new(Semaphore::new(crate::tags::MAX_CONCURRENT_TAG_UPLOADS)),
             last_head: Mutex::new(Bounded::new(HEADS_KEPT)),
             last_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
             visible_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
@@ -2219,7 +2224,22 @@ where
                 (CiFetch::Advertised(views[0].tip.clone()), Instant::now()),
             );
         }
-        let body = pktline::build_upload_advertisement(s.tenant.default_branch(), &caps, &refs);
+        // Branches stay available when tags are not: the failure is logged as an alert. A CI
+        // token only ever sees its pinned commit.
+        let tags = if identity.ci_scope.is_some() {
+            Vec::new()
+        } else {
+            self.caller_tags(s, &policy, &views)
+                .await
+                .unwrap_or_default()
+        };
+        let tags = AdvertisedTags::new(&tags, true);
+        let body = pktline::build_upload_advertisement(
+            s.tenant.default_branch(),
+            &caps,
+            &refs,
+            &tags.lines(),
+        );
         no_store(
             Response::builder()
                 .status(StatusCode::OK)
@@ -3011,6 +3031,20 @@ where
                 Err(response) => return response,
             }
         };
+        // Tags are listed only when a wanted object is not a branch tip.
+        let caller_tags = if wants
+            .iter()
+            .all(|want| branch_views.iter().any(|view| view.tip == *want))
+        {
+            Vec::new()
+        } else {
+            match self.caller_tags(&s, &policy, &branch_views).await {
+                Ok(tags) => tags,
+                Err(TagsError::TooMany) => Vec::new(),
+                Err(TagsError::Unavailable) => return bad_gateway(),
+            }
+        };
+        let mut wanted_tags = Vec::new();
         let mut pairs = Vec::<(String, String, String, String, bool)>::new();
         for want in &wants {
             if let Some(view) = branch_views.iter().find(|view| view.tip == *want) {
@@ -3021,6 +3055,10 @@ where
                     view.branch.clone(),
                     true,
                 ));
+                continue;
+            }
+            if let Some(tag) = caller_tags.iter().find(|tag| tag.oid.to_hex() == *want) {
+                wanted_tags.push(tag.clone());
                 continue;
             }
             let announced = self.announced_branches(
@@ -3113,14 +3151,15 @@ where
         });
         let same_namespace = pairs.iter().all(|pair| pair.1 == pairs[0].1);
         let all_current = pairs.iter().all(|pair| pair.4);
-        if same_namespace && all_current {
+        if wanted_tags.is_empty() && same_namespace && all_current {
             self.upload_native(s, &plain, &pairs[0].1).await
         } else {
             let staged = pairs
                 .into_iter()
                 .map(|(h, f, w, b, _)| (h, f, w, b))
                 .collect::<Vec<_>>();
-            self.upload_multi_want(s, &plain, &staged).await
+            self.upload_multi_want(s, &plain, &staged, &wanted_tags)
+                .await
         }
     }
 
@@ -3222,8 +3261,14 @@ where
         s: RepoSession,
         plain: &[u8],
         pairs: &[(String, String, String, String)],
+        tags: &[ProjectedTag],
     ) -> Response<Body> {
-        let _stage_permit = match Arc::clone(&self.upload_stages).try_acquire_owned() {
+        let stages = if tags.is_empty() {
+            &self.upload_stages
+        } else {
+            &self.tag_stages
+        };
+        let _stage_permit = match Arc::clone(stages).try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => return staged_capacity(),
         };
@@ -3261,7 +3306,8 @@ where
         };
         let result: Result<(Child, ChildStdout, JoinHandle<()>), StageError> = async {
             let mut init = gitcmd::git_command(&dir, None);
-            init.args(["init", "--bare", "--quiet"]);
+            init.args(["init", "--bare", "--quiet"])
+                .env("GIT_DEFAULT_REF_FORMAT", "files");
             if !gitcmd::output(&mut init, gitcmd::Input::None)
                 .await
                 .map_err(|_| StageError::Failed)?
@@ -3280,6 +3326,9 @@ where
                 ),
             )
             .map_err(|_| StageError::Failed)?;
+            stage_tags(&dir, tags)
+                .await
+                .map_err(|_| StageError::Failed)?;
             for (index, (_head, _hash, want, _branch)) in pairs.iter().enumerate() {
                 let refname = format!("refs/namespaces/staged/refs/heads/want-{index}");
                 let mut update = gitcmd::git_command(&dir, None);
@@ -3311,6 +3360,8 @@ where
                     "uploadpack.hideRefs=^refs/",
                     "-c",
                     "uploadpack.hideRefs=!^refs/namespaces/staged/refs/heads/",
+                    "-c",
+                    "uploadpack.hideRefs=!^refs/namespaces/staged/refs/tags/",
                     "upload-pack",
                     "--stateless-rpc",
                 ])

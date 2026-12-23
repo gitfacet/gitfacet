@@ -9,7 +9,8 @@ NOT_ALLOWED="unauthorized: write not allowed on this path"
 NO_ADMIN="the root .permissions must grant admin to at least one person (the repository admins)"
 NO_INHERIT="inherit is required: write inherit: true or inherit: false"
 NO_LOCAL_ADMIN="inherit: false needs at least one admin in this file: repository admins don't see inside"
-BRANCH_HINT="only a single valid refs/heads/<branch> command is accepted"
+BRANCH_HINT="only a single valid refs/heads/<branch> or refs/tags/<tag> command is accepted"
+TAG_EXTRA_HINT="this push carries more than the tag itself: run git fetch, then push the tag again"
 DEFAULT_HINT="the default branch only accepts fast-forward updates"
 CREATE_HINT="cannot create branch from the supplied source"
 POLICY_HINT="policy files can only be changed on the default branch"
@@ -116,8 +117,7 @@ sc_L12() {
   for u in antoine bob; do
     g "$u" ls-remote "$URL"; expect_rc0 "ls-remote $u"
     lines="$(printf '%s\n' "$OUT" | awk '{print $2}' | sort | tr '\n' ' ')"
-    if [ "$lines" = "HEAD refs/heads/draft refs/heads/main " ]; then ok; else ko "$u: advertised refs" "$OUT"; fi
-    expect_no_out "$u advertisement" refs/tags/v1
+    if [ "$lines" = "HEAD refs/heads/draft refs/heads/main refs/tags/v1 " ]; then ok; else ko "$u: advertised refs" "$OUT"; fi
   done
   clone bob b
   gi bob b fetch origin draft; expect_rc0 "fetch draft branch"
@@ -420,25 +420,27 @@ seed_hidden_branch() {
 sc_M15() {
   up_git branch alpha main; up_git branch zeta main; up_git branch secret main
   seed_hidden_branch feat/hidden
-  up_git tag v1 main
+  up_git tag v1 main; up_git tag v1-hidden feat/hidden
   local lines alpha_oid secret_oid
   alpha_oid="$(up_git rev-parse refs/heads/alpha | tr -d '\r')"
   secret_oid="$(up_git rev-parse refs/heads/secret | tr -d '\r')"
   g bob ls-remote "$URL"; expect_rc0 "M15 bob advertisement"
   lines="$(printf '%s\n' "$OUT" | awk '{print $2}' | sort | tr '\n' ' ')"
-  if [ "$lines" = "HEAD refs/heads/alpha refs/heads/main refs/heads/secret refs/heads/zeta " ]; then ok; else ko "M15 visible branch advertisement" "$OUT"; fi
+  if [ "$lines" = "HEAD refs/heads/alpha refs/heads/main refs/heads/secret refs/heads/zeta refs/tags/v1 " ]; then ok; else ko "M15 visible branch and tag advertisement" "$OUT"; fi
   expect_no_out "M15 no hidden-only branch" refs/heads/feat/hidden
-  expect_no_out "M15 no tag" refs/tags/v1
+  expect_no_out "M15 no tag on a hidden commit" refs/tags/v1-hidden
   clone bob b
   gi bob b fetch origin alpha; expect_rc0 "M15 fetch alpha"
   gi bob b fetch origin zeta; expect_rc0 "M15 fetch zeta"
   gi bob b fetch origin secret; expect_rc0 "M15 fetch secret"
   gi bob b fetch origin feat/hidden; expect_rcfail "M15 fetch hidden-only branch refused"
+  gi bob b fetch origin tag v1; expect_rc0 "M15 fetch visible tag"
+  gi bob b fetch origin tag v1-hidden; expect_rcfail "M15 fetch hidden tag refused"
   gi bob b fetch origin "$alpha_oid"; expect_rcfail "M15 fetch alpha commit refused"
   gi bob b fetch origin "$secret_oid"; expect_rcfail "M15 fetch secret commit refused"
   up_git update-ref -d refs/heads/alpha; up_git update-ref -d refs/heads/zeta
   up_git update-ref -d refs/heads/secret; up_git update-ref -d refs/heads/feat/hidden
-  up_git tag -d v1 >/dev/null
+  up_git tag -d v1 v1-hidden >/dev/null
   only_main
 }
 
@@ -469,7 +471,7 @@ sc_M17() {
   expect_rc0 "M17 explicit non-default refs"
   expect_out "M17 alpha visible" refs/heads/alpha
   expect_out "M17 zeta visible" refs/heads/zeta
-  expect_no_out "M17 tag absent" refs/tags/v1
+  expect_out "M17 tag visible" refs/tags/v1
   refs="$(up_refs)"
   check "M17 upstream refs unchanged" test "$refs" = "$before"
   up_git update-ref -d refs/heads/alpha; up_git update-ref -d refs/heads/zeta; up_git tag -d v1 >/dev/null
@@ -596,7 +598,7 @@ sc_M28() {
   clone bob b; put b dev/m3-tag.md "tag"; commit b "M28 tag"
   git -C "$(D b)" tag v-m3
   push bob b origin refs/tags/v-m3
-  refused "M28 tag push" "refs/tags/v-m3: branch: $BRANCH_HINT" dev/m3-tag.md
+  refused "M28 tag push" "refs/tags/v-m3: format: $TAG_EXTRA_HINT" dev/m3-tag.md
   if up_git show refs/tags/v-m3 >/dev/null 2>&1; then ko "M28 tag was created"; else ok; fi
 }
 
@@ -757,7 +759,7 @@ sc_X07() {
   clone alice a; put a dev/test.md "test"; commit a X07
   git -C "$(D a)" tag v1
   push alice a origin v1
-  expect_rcfail "X07 (a)"; expect_out "X07 (a)" "denied: refs/tags/v1: branch: $BRANCH_HINT"
+  expect_rcfail "X07 (a)"; expect_out "X07 (a)" "denied: refs/tags/v1: format: $TAG_EXTRA_HINT"
   clone bob b; push bob b origin :refs/heads/main
   expect_rcfail "X07 (b)"; expect_out "X07 (b)" "denied: refs/heads/main: branch: $DEFAULT_HINT"
   check "HEAD unchanged" test "$(up_head)" = "$BASE"

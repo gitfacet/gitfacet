@@ -7,6 +7,7 @@ pub mod pktline;
 pub mod proxy;
 pub mod push;
 pub mod readiness;
+mod tags;
 pub mod telemetry;
 
 use std::future::IntoFuture;
@@ -100,6 +101,14 @@ where
             axum::routing::post(
                 |State(app): State<Arc<App<T, I, P, F>>>, req: Request<Body>| async move {
                     app.internal_facet_branches(req).await
+                },
+            ),
+        )
+        .route(
+            "/internal/facet/tags",
+            axum::routing::post(
+                |State(app): State<Arc<App<T, I, P, F>>>, req: Request<Body>| async move {
+                    app.internal_facet_tags(req).await
                 },
             ),
         )
