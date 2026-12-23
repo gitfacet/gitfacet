@@ -201,6 +201,17 @@ impl Drop for Stop {
     }
 }
 
+/// Whether the latest `command` in the log of [`Fixture::program`] is still running.
+fn running(log: &Path, command: &str) -> bool {
+    let log = fs::read_to_string(log).unwrap_or_default();
+    let start = format!("start {command} ");
+    let Some((_, after)) = log.rsplit_once(&start) else {
+        return false;
+    };
+    let pid = after.lines().next().unwrap_or_default();
+    !after.lines().any(|line| line == format!("end {pid}"))
+}
+
 async fn wait_for<F: Fn() -> bool>(f: F) {
     tokio::time::timeout(Duration::from_secs(15), async {
         while !f() {
@@ -550,6 +561,7 @@ async fn race_readers(duration: Duration) {
     };
 
     let f = Fixture::new().await;
+    f.program();
     let work = f.work();
     let first = f.push_pack(&work, 0);
     let latest = Arc::new(Mutex::new((first, 0)));
@@ -561,6 +573,7 @@ async fn race_readers(duration: Duration) {
         .zip(&overlaps)
     {
         let facets = f.facets.clone();
+        let log = f.dir.path().join("log");
         let overlapping = overlapping.clone();
         let latest = latest.clone();
         let stop = stop.clone();
@@ -570,7 +583,7 @@ async fn race_readers(duration: Duration) {
             while !stop.load(Ordering::Acquire) {
                 let (oid, n) = *latest.lock().unwrap();
                 let expected = format!("contents {n}\n");
-                let during = facets.writer_lock.try_read().is_err();
+                let during = running(&log, "expire");
                 match kind {
                     "retained" => {
                         let commit = repo
@@ -882,16 +895,100 @@ async fn timed_out_slice_keeps_the_previous_ones() {
 async fn a_reader_that_arrives_during_a_deletion_stops_it() {
     let mut f = Fixture::new().await;
     slices_of(&mut f, 600);
+    f.engine.config.maintenance_lock_budget = Duration::from_secs(60);
     write_blobs(&f.facets.open().unwrap(), 0..600);
     let loose = || measure_repository(f.facets.path()).loose;
+    let reader = Arc::new(std::sync::Mutex::new(None));
+    let (facets, arrived) = (Arc::downgrade(&f.facets), reader.clone());
+    let deleted = std::sync::atomic::AtomicUsize::new(0);
+    let arrive = move || {
+        if deleted.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 100 {
+            *arrived.lock().unwrap() = Some(facets.upgrade().unwrap().reader_guard());
+        }
+    };
+    assert!(f.facets.before_delete.set(Box::new(arrive)).is_ok());
     f.schedule();
-    wait_for(|| loose() < 600).await;
-    let reader = f.facets.reader_guard();
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    let left = loose();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(loose(), left);
-    drop(reader);
+    wait_for(|| f.engine.maintenance_stats().deferred_readers_total == 1).await;
+    assert_eq!(loose(), 500);
+    reader.lock().unwrap().take();
     f.idle().await;
     assert_eq!(loose(), 0);
+    assert_eq!(f.engine.maintenance_stats().runs_total, 1);
+}
+
+#[tokio::test]
+async fn merged_packs_are_deleted_while_reads_and_projections_go_on() {
+    let f = Fixture::new().await;
+    f.hold("expire").await;
+    let projection = f.facets.writer_lock.try_read();
+    assert!(projection.is_ok(), "the deletion keeps projections out");
+    let _reader = f.facets.reader_guard();
+    f.release();
+    wait_for(|| measure_repository(f.facets.path()).packs == 1).await;
+    f.idle().await;
+    assert_eq!(
+        f.engine.maintenance_stats(),
+        Stats {
+            runs_total: 1,
+            ..Stats::default()
+        }
+    );
+    fsck(f.facets.path());
+}
+
+/// Git deletes the merged packs first and rewrites the index that names them afterwards.
+#[tokio::test]
+async fn reads_and_maintenance_survive_an_interrupted_pack_deletion() {
+    let f = Fixture::new().await;
+    let path = f.facets.path();
+    let pack_dir = path.join("objects/pack");
+    let blobs = ["first", "second"].map(|text| {
+        let kind = gix::object::Kind::Blob;
+        let id = gix::objs::compute_hash(gix::hash::Kind::Sha1, kind, text.as_bytes());
+        (id.unwrap(), text)
+    });
+    let old: Vec<_> = fs::read_dir(&pack_dir)
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .collect();
+    for file in &old {
+        // Git prefers the newest copy of an object, and compares seconds.
+        let minute_ago = std::time::SystemTime::now() - Duration::from_secs(60);
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+        let file = fs::File::options().write(true).open(file).unwrap();
+        file.set_modified(minute_ago).unwrap();
+    }
+    let commands = crate::maintenance::Commands {
+        program: Path::new("git"),
+        timeout: Duration::from_secs(10),
+        cancel: None,
+    };
+    assert!(commands.merge(path).await.unwrap());
+    for file in &old {
+        fs::remove_file(file).unwrap();
+    }
+    let index = gix::odb::pack::multi_index::File::at(pack_dir.join("multi-pack-index"), None);
+    assert_eq!(index.unwrap().num_indices(), 3);
+    assert_eq!(measure_repository(path).packs, 1);
+    let read = || {
+        let repo = f.facets.open().unwrap();
+        for (id, text) in &blobs {
+            assert_eq!(repo.find_blob(*id).unwrap().data, text.as_bytes());
+            assert_eq!(git(path, &["cat-file", "blob", &id.to_string()]), *text);
+        }
+    };
+    read();
+    f.push_pack(&f.work(), 0);
+    f.schedule();
+    f.idle().await;
+    assert_eq!(
+        f.engine.maintenance_stats(),
+        Stats {
+            runs_total: 1,
+            ..Stats::default()
+        }
+    );
+    assert_eq!(measure_repository(path).packs, 1);
+    read();
+    fsck(path);
 }

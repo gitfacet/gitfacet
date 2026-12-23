@@ -335,12 +335,17 @@ over all of them would take tens of minutes, so no step grows with the store:
    loses its own slice only, and the next pass skips what the earlier slices packed.
 2. **Merge, without a lock.** From 50 packs on, Git copies about 256 MiB of small packs into one new
    pack. Larger packs stay as they are.
-3. **Delete, under the Writer lock.** Once no reader is active, the engine deletes the merged packs,
-   then the loose copies of packed objects. It lets projections through every second, and it stops as
-   soon as a reader arrives.
+3. **Delete the merged packs, without a lock.** The engine first waits for an instant without readers or
+   projections, so that nobody still uses the index from before the merge. The current index points at
+   the new pack only, so whoever arrives later never needs the old ones, even while it still names them.
+4. **Delete the loose copies of packed objects, under the Writer lock.** This starts once no reader is
+   active. It lets projections through every second, and it stops as soon as a reader arrives.
 
-The lock is needed for loose files too. `gix` looks a loose file up twice, and reports a missing object
-when the file disappears in between, even though a pack holds the object.
+Loose files need the lock because `gix` looks them up twice, and reports a missing object when the file
+disappears in between, even though a pack holds the object.
+
+A Git process killed during step 3 can leave an index that names deleted packs. Reads still work, but Git
+refuses to update such an index, so the next pass removes it before it writes a new one.
 
 While readers stay active, for example during a rebuild, steps 1 and 2 continue and the store holds each
 packed object twice. Never delete an object reachable from any main branch, facet branch, metadata ref,

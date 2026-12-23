@@ -298,17 +298,29 @@ pub(crate) fn delete_loose(
     Ok(())
 }
 
-/// A killed Git process leaves its unfinished pack and its lock behind, and the lock would block
-/// every later pass. Only maintenance writes packs here, one pass at a time.
+/// A killed Git process leaves its unfinished pack and its lock behind, or an index that names
+/// packs it has just deleted. The lock and such an index would block every later pass. Only
+/// maintenance writes packs here, one pass at a time.
 pub(crate) fn remove_leftovers(path: &Path) {
     let packs = path.join("objects/pack");
-    for file in std::fs::read_dir(packs).into_iter().flatten().flatten() {
+    for file in std::fs::read_dir(&packs).into_iter().flatten().flatten() {
         let name = file.file_name();
         let name = name.to_string_lossy();
         if name.starts_with("tmp_") || name.starts_with(".tmp-") || name == "multi-pack-index.lock"
         {
             let _ = std::fs::remove_file(file.path());
         }
+    }
+    let index = packs.join("multi-pack-index");
+    let broken = gix::odb::pack::multi_index::File::at(&index, None).is_ok_and(|index| {
+        index
+            .index_names()
+            .iter()
+            .any(|name| !packs.join(name).exists())
+    });
+    if broken {
+        // Each pack still has its own index, and the next step writes a common one.
+        let _ = std::fs::remove_file(index);
     }
 }
 
@@ -320,7 +332,7 @@ pub(crate) async fn blocking<T: Send + 'static>(
         .map_err(|_| EngineError::Internal)
 }
 
-/// Git commands of a pass. Only [`Commands::expire`] needs readers and projections kept out.
+/// Git commands of a pass. They run while readers and projections go on.
 pub(crate) struct Commands<'a> {
     pub program: &'a Path,
     pub timeout: Duration,
@@ -458,7 +470,9 @@ impl Commands<'_> {
         Ok(room)
     }
 
-    /// Delete the packs whose objects all live in a newer pack.
+    /// Delete the packs that the index on disk no longer points at. Readers and projections that
+    /// opened the store before the merge must have ended. Later ones never need these packs, even
+    /// while the index still names them.
     pub async fn expire(&self, path: &Path) -> Result<(), CommandError> {
         self.write_packs(path, &["multi-pack-index", "expire", "--no-progress"], None)
             .await

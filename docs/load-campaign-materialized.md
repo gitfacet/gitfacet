@@ -23,8 +23,8 @@ uploads `tests/e2e/.work/endurance/**` together with the GitHub suite logs on ev
 The native maintenance implementation is in `server/crates/facet-engine/src/maintenance.rs`.
 The engine now schedules bounded native maintenance after object-writing projections and
 `publish_push_and_fanout`. It coalesces requests per repository, packs loose objects in slices and
-merges packs in batches while reads and projections go on, and takes the facet writer lock only to
-delete what the new packs replace, after readers drain. It exports cumulative scheduler counters. The
+merges packs in batches while reads and projections go on, and holds the facet writer lock only to
+delete packed loose objects, after readers drain. It exports cumulative scheduler counters. The
 campaign must never compensate by running `git repack` from a shell. The benchmark `sync` command
 remains the explicit maintenance path used for engine CLI verification. Routine maintenance does not
 reclaim unreachable objects from revoked facets, which remains a separate purge policy concern.

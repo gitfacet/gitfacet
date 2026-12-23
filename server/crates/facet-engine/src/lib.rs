@@ -428,30 +428,35 @@ impl FacetEngine {
                 if !self.is_registered(key, facets) {
                     return Ok(());
                 }
-                let started = std::time::Instant::now();
-                let mut result = Ok(());
                 if merged {
-                    result = commands.expire(&path).await;
+                    // At this instant nobody reads or projects, so nobody still uses the index
+                    // from before the merge. The current one no longer points at the old packs.
+                    // They can go without the lock, however long that takes.
+                    drop(writer);
                     merged = false;
+                    commands.expire(&path).await?;
+                    continue;
                 }
-                if result.is_ok() {
-                    let (path, facets) = (path.clone(), facets.clone());
-                    let budget = self.config.maintenance_lock_budget;
-                    packed = blocking(move || {
-                        let _writer = writer;
-                        // A reader can arrive at any time: stop before it opens the store.
-                        maintenance::delete_loose(&path, &mut packed, || {
-                            facets.active_readers() == 0 && started.elapsed() < budget
-                        })
-                        .map(|()| packed)
+                let started = std::time::Instant::now();
+                let (path, facets) = (path.clone(), facets.clone());
+                let budget = self.config.maintenance_lock_budget;
+                packed = blocking(move || {
+                    let _writer = writer;
+                    // A reader can arrive at any time: stop before it opens the store.
+                    maintenance::delete_loose(&path, &mut packed, || {
+                        #[cfg(test)]
+                        if let Some(before_delete) = facets.before_delete.get() {
+                            before_delete();
+                        }
+                        facets.active_readers() == 0 && started.elapsed() < budget
                     })
-                    .await??;
-                }
+                    .map(|()| packed)
+                })
+                .await??;
                 run.exclusive_ms = run.exclusive_ms.max(started.elapsed().as_millis() as u64);
                 self.maintenance_stats
                     .max_exclusive_ms
                     .fetch_max(run.exclusive_ms, Ordering::Relaxed);
-                result?;
             }
         }
     }

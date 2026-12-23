@@ -112,9 +112,9 @@ changed-path Bloom filters, MIDX, repack and grace-period prune. Readers MAY con
 files while a private replacement pack set is prepared. Pruning MUST retain objects reachable from
 main branches, facet branches, metadata refs and active staging repositories.
 
-Packing and merging SHALL run in bounded steps while readers and projections continue. Only the
-deletion of objects that a new pack also holds MUST exclude readers and projections, in bounded
-intervals.
+Packing and merging SHALL run in bounded steps while readers and projections continue. Merged packs
+MUST stay until every reader and projection that started before the merge has ended. Only the deletion
+of loose objects that a pack also holds MUST exclude readers and projections, in bounded intervals.
 
 There MUST be no Josh 32-pack ceiling. `MAX_HISTORY_COMMITS`, `MAX_RULE_BYTES`, `MAX_PERIODS`,
 `MAX_REBUILD_WALL_TIME`, ancestry and memory limits MUST be explicit configuration. Exceeding a
