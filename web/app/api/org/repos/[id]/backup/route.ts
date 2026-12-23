@@ -1,5 +1,5 @@
 // /api/org/repos/[id]/backup, admin only: PUT chooses the GitHub repository that receives a copy
-// of main, POST asks for another check, DELETE stops the backup.
+// of main, POST asks for another copy, DELETE stops the backup.
 import { backupSettings } from "@/lib/backup-settings";
 import { backupSettingsDeps } from "@/lib/server/backup-settings";
 import { jsonNoStore } from "@/lib/server/http";

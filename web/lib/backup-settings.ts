@@ -30,7 +30,7 @@ export type BackupSettingsDeps = {
   installation(workspaceId: string, installationId: number): Promise<{ accountId: number } | null>;
   inspect(installationId: number, accountId: number, targetId: number): Promise<Destination>;
   configure(input: OwnBackupInput): Promise<OwnBackupResult>;
-  /** Starts copying main without waiting for it. */
+  /** Starts the copy that is due, without waiting for it. */
   start(repoId: string): void;
   remove(workspaceId: string, repoId: string): Promise<boolean>;
   retry(workspaceId: string, repoId: string): Promise<void>;
@@ -54,7 +54,7 @@ async function guard(req: Request, repoId: string, deps: BackupSettingsDeps): Pr
   return repo ? { userId: deps.session.userId, repo } : fail(404, "not_found");
 }
 
-/** PUT chooses the destination, POST asks for another check, DELETE stops the backup. */
+/** PUT chooses the destination, POST asks for another copy, DELETE stops the backup. */
 export async function backupSettings(req: Request, repoId: string, deps: BackupSettingsDeps): Promise<ApiResult> {
   const admin = await guard(req, repoId, deps);
   if ("status" in admin) return admin;
@@ -68,6 +68,7 @@ export async function backupSettings(req: Request, repoId: string, deps: BackupS
   }
   if (req.method === "POST") {
     await deps.retry(repo.workspaceId, repo.id);
+    deps.start(repo.id);
     return { status: 200, body: { ok: true } };
   }
   if (req.method !== "PUT") return fail(405, "method_not_allowed");
@@ -86,4 +87,18 @@ export async function backupSettings(req: Request, repoId: string, deps: BackupS
   await deps.audit("backup.configured", repo.id, { target: target.name });
   deps.start(repo.id);
   return { status: 201, body: { target: target.name } };
+}
+
+const mainChangeSchema = z.object({
+  workspace: z.uuid(),
+  repo: z.string().min(1),
+  iss: z.string(),
+  request: z.object({ trigger_event: z.literal("push:main"), head_sha: z.string().regex(/^[0-9a-f]{40}$/) }),
+});
+
+/** The change of main the gateway reports to the CI dispatch route. Lenient on the rest: a push CI refuses for its size is still backed up. */
+export function mainChange(body: unknown, issuer: string): { workspaceId: string; repo: string; head: string } | null {
+  const parsed = mainChangeSchema.safeParse(body);
+  if (!parsed.success || parsed.data.iss !== issuer) return null;
+  return { workspaceId: parsed.data.workspace, repo: parsed.data.repo, head: parsed.data.request.head_sha };
 }

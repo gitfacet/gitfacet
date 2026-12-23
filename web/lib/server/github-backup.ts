@@ -1,5 +1,5 @@
 import "server-only";
-import { claimBackup, finishBackup, stillAuthorized } from "@/lib/backup-store";
+import { claimBackup, finishBackup, recheckBackup, stillAuthorized } from "@/lib/backup-store";
 import { mayExport } from "@/lib/backup-settings";
 import { backUpMain } from "@/lib/github-backup";
 import { pgPool } from "./db";
@@ -8,7 +8,7 @@ import { storageConfig, storageTokens } from "./github-storage";
 import { githubClient, tokens } from "./github-token";
 import { webhookAccess } from "./webhook-events";
 
-async function runOne(repoId?: string) {
+async function runOne(repoId?: string, head?: string) {
   const job = await claimBackup(pgPool, repoId);
   if (!job) return false;
   const { source, target } = job;
@@ -41,20 +41,24 @@ async function runOne(repoId?: string) {
     },
   });
   await finishBackup(pgPool, job, result);
+  if (head && "sha" in result && result.sha !== head) await recheckBackup(pgPool, job.id);
   if ("error" in result) console.warn(JSON.stringify({ event: "github_backup.failed", reason: result.error }));
   return true;
 }
 
-/** Copies main now instead of at the worker's next turn. The lease keeps the two apart; if this one fails, the worker retries. */
-export async function backUpNow(repoId: string): Promise<void> {
+/**
+ * Copies main if it is due, and again if it changed meanwhile. Run it in `after`: it can take minutes. `head` is the
+ * commit main just got. A copy already running elsewhere holds the lease; the worker picks up what is left.
+ */
+export async function backUpNow(repoId: string, head?: string): Promise<void> {
   try {
-    await runOne(repoId);
+    while (await runOne(repoId, head)) head = undefined;
   } catch {
-    console.warn('{"event":"github_backup.first_copy_unavailable"}');
+    console.warn('{"event":"github_backup.copy_unavailable"}');
   }
 }
 
-/** One job at a time per replica. A crashed worker's lease expires in Postgres. */
+/** Retries, and copies a restart interrupted. One job at a time per replica. A crashed worker's lease expires in Postgres. */
 export function startBackups() {
   async function tick() {
     let delay = 30_000;

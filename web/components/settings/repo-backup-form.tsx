@@ -6,7 +6,7 @@ import { useRouter } from "next/navigation";
 import { useAction } from "@/components/dashboard/actions";
 import { Button, buttonVariants } from "@/components/ui/button";
 import type { DestinationChoice } from "@/lib/backup-settings";
-import { backupStatusText } from "@/lib/backup-status";
+import { backupStatusText, lastBackupText } from "@/lib/backup-status";
 import type { BackupStatus } from "@/lib/backup-store";
 import { cn } from "@/lib/utils";
 
@@ -62,7 +62,7 @@ export function BackupPanel({ backup, url }: { backup: BackupStatus; url: string
           {pending && <Loader2 className="size-3.5 animate-spin" />}
           {backupStatusText(backup)}
         </p>
-        <p className="text-muted-foreground">Last successful check: {backup.lastSuccessAt ? new Date(backup.lastSuccessAt).toUTCString() : "None yet"}</p>
+        <p className="text-muted-foreground">{lastBackupText(backup)}</p>
       </div>
       {confirming ? (
         <div className="space-y-3 rounded-lg border p-3">
@@ -77,7 +77,7 @@ export function BackupPanel({ backup, url }: { backup: BackupStatus; url: string
           <Button variant="outline" size="sm" disabled={retry.busy || !backup.active || backup.running || backup.queued}
             onClick={() => retry.run(() => send(backup.repoId, "POST"))}>
             <RefreshCw />
-            Check again
+            Back up now
           </Button>
           <Button variant="ghost" size="sm" onClick={() => setConfirming(true)}>Stop backup</Button>
         </div>

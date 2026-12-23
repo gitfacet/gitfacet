@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { backupSettings, mayExport, type BackupSettingsDeps } from "./backup-settings.ts";
+import { backupSettings, mainChange, mayExport, type BackupSettingsDeps } from "./backup-settings.ts";
 import { backupStatusText } from "./backup-status.ts";
 import type { BackupStatus } from "./backup-store.ts";
 import { buildModel } from "./model.ts";
@@ -60,7 +60,7 @@ test("an admin who can read everything binds the name GitHub reports, and it is 
   ]);
   assert.equal((await s.send("POST")).status, 200);
   assert.equal((await s.send("DELETE")).status, 200);
-  assert.deepEqual(s.calls.slice(5), ["retry", "remove", "backup.removed"]);
+  assert.deepEqual(s.calls.slice(5), ["retry", `start ${repoId}`, "remove", "backup.removed"]);
 });
 
 test("nobody else can read, choose, retry or stop a backup", async () => {
@@ -100,8 +100,17 @@ test("consent, the installation and the destination are all required", async () 
 test("status text covers a lost right and a paused backup", () => {
   assert.match(backupStatusText({ ...status, lastError: "access" }), /can no longer read every file/);
   assert.match(backupStatusText({ ...status, active: false, lastError: "diverged" }), /^Paused/);
-  assert.match(backupStatusText({ ...status, running: true }), /first time/);
-  assert.equal(backupStatusText({ ...status, running: true, lastSuccessAt: "2026-12-23T00:00:00.000Z" }), "Checking backup…");
-  assert.equal(backupStatusText(status), "Waiting for the first check");
-  assert.equal(backupStatusText({ ...status, lastSuccessAt: "2026-12-23T00:00:00.000Z" }), "Backup verified");
+  assert.equal(backupStatusText({ ...status, running: true }), "Copying main to GitHub…");
+  assert.equal(backupStatusText({ ...status, queued: true, lastError: "unavailable" }), "Copying main to GitHub…");
+  assert.equal(backupStatusText(status), "Not copied yet");
+  assert.equal(backupStatusText({ ...status, lastSuccessAt: "2026-12-23T00:00:00.000Z" }), "Backed up");
+});
+
+test("a push to main is recognized whatever its size, and nothing else is", () => {
+  const report = (request: object, over: object = {}) => ({ workspace: repoId, repo: "gitfacet-repos/r-1", iss: "https://web.test", sub: "s", request: { trigger_event: "push:main", head_sha: "a".repeat(40), ...request }, ...over });
+  const expected = { workspaceId: repoId, repo: "gitfacet-repos/r-1", head: "a".repeat(40) };
+  assert.deepEqual(mainChange(report({}), "https://web.test"), expected);
+  assert.deepEqual(mainChange(report({ changed_paths: Array.from({ length: 10_000 }, (_, i) => `f${i}`) }), "https://web.test"), expected);
+  for (const other of [report({ trigger_event: "push:branch" }), report({ trigger_event: "pull_request" }), report({ head_sha: "x" }), report({}, { workspace: "nope" }), report({}, { iss: "https://evil.test" }), null, {}])
+    assert.equal(mainChange(other, "https://web.test"), null);
 });
