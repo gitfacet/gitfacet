@@ -5,6 +5,52 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 
+fn oid(id: gix::ObjectId) -> Result<Oid, EngineError> {
+    if id.kind() != gix::hash::Kind::Sha1 {
+        return Err(EngineError::CorruptMetadata);
+    }
+    let mut bytes = [0; 20];
+    bytes.copy_from_slice(id.as_bytes());
+    Ok(Oid(bytes))
+}
+
+/// Whether the operating system refused a read, as opposed to malformed content. Logs the cause:
+/// the kind and the raw code are fixed vocabularies, so no path or reference name can leak.
+fn is_io_failure(error: &gix::Error, step: &'static str) -> bool {
+    let Some(io) = error.downcast_any_ref::<std::io::Error>() else {
+        return false;
+    };
+    tracing::warn!(
+        error_kind = "facet_ref_io_failure",
+        step,
+        io_kind = ?io.kind(),
+        os_error = io.raw_os_error(),
+        "facet reference read failed"
+    );
+    true
+}
+
+/// Read a reference without spawning Git. A missing reference is a normal result, while any
+/// failure to inspect the repository or decode the reference is surfaced to fail closed. A read
+/// refused by the operating system is `Unavailable`; only malformed content is `CorruptMetadata`.
+pub(crate) fn read_ref(repo: &gix::Repository, name: &str) -> Result<Option<Oid>, EngineError> {
+    repo.try_find_reference(name)
+        .map_err(|error| {
+            if is_io_failure(&error, "ref_read") {
+                EngineError::Unavailable
+            } else {
+                EngineError::CorruptMetadata
+            }
+        })?
+        .map(|reference| {
+            oid(reference
+                .try_id()
+                .ok_or(EngineError::CorruptMetadata)?
+                .detach())
+        })
+        .transpose()
+}
+
 fn hardened_git(repo: &Path) -> Command {
     let mut command = crate::git_command();
     command
@@ -157,19 +203,11 @@ pub fn ref_oid(repo: &Path, name: &str) -> Result<Option<Oid>, EngineError> {
     if !name.starts_with("refs/") || !valid_head_name(name) {
         return Err(EngineError::InvalidRules);
     }
-    let out = crate::git_command()
-        .arg("--git-dir")
-        .arg(repo)
-        .args(["rev-parse", "--verify", name])
-        .output()
-        .map_err(|_| EngineError::Internal)?;
-    if !out.status.success() {
-        return Ok(None);
-    };
-    Ok(Some(
-        Oid::from_hex(String::from_utf8_lossy(&out.stdout).trim())
-            .map_err(|_| EngineError::CorruptMetadata)?,
-    ))
+    let repository = gix::open(repo).map_err(|error| {
+        is_io_failure(&error, "repository_open");
+        EngineError::Internal
+    })?;
+    read_ref(&repository, name)
 }
 #[allow(clippy::too_many_arguments)]
 pub fn commit_facet_transaction(

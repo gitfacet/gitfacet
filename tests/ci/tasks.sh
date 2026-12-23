@@ -301,6 +301,9 @@ task_e2e-multitenant() {
 task_dist-checks() {
   sh -n dist/entrypoint.sh dist/assemble.sh
   shellcheck -s sh dist/entrypoint.sh dist/assemble.sh
+  bash -n tests/e2e/run-endurance.sh tests/e2e/test-run-endurance.sh
+  shellcheck -s bash tests/e2e/run-endurance.sh tests/e2e/test-run-endurance.sh
+  bash tests/e2e/test-run-endurance.sh
   rm -rf "$OUT/dist-standalone"
   ./dist/assemble.sh "$OUT/dist-standalone"
   docker compose -f dist/docker-compose.yml config -q

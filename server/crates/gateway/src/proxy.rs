@@ -16,14 +16,15 @@ use std::{
     process::Stdio,
 };
 
+use acl::PeriodError;
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Method, Request, Response, StatusCode};
 use base64::Engine;
 use gitacl_core::BranchSnapshot;
 use gitacl_core::{
-    gitcmd, log_id, parse_git_path, private_dir, AuthenticatedIdentity, Bounded, FacetKey,
-    FacetStore, FreshnessDecision, FreshnessRequest, IdentityProvider, NeverServeReason, Oid,
-    PolicyStore, ProjectRequest, ProjectionMode, ReplayCheckError, ReplayCheckInput, RepoKey,
+    gitcmd, log_id, parse_git_path, private_dir, AuthenticatedIdentity, Bounded, EngineError,
+    FacetKey, FacetStore, FreshnessDecision, FreshnessRequest, IdentityProvider, NeverServeReason,
+    Oid, PolicyStore, ProjectRequest, ProjectionMode, ReplayCheckError, ReplayCheckInput, RepoKey,
     RepoPath, RepoSession, RequestTarget, RulesError, TenantError, TenantResolver, Verdict,
     ViewError, MAX_REPLAY_CHECK_BODY,
 };
@@ -218,6 +219,78 @@ pub(crate) enum BranchState {
     Hidden,
     Empty,
     Visible(BranchView),
+}
+
+pub(crate) fn log_engine_failure(
+    identity: Option<&AuthenticatedIdentity>,
+    step: &'static str,
+    error: &EngineError,
+) {
+    if let Some(identity) = identity {
+        tracing::error!(
+            user_id = %log_id(&identity.person),
+            error_kind = "facet_engine_failure",
+            step,
+            engine_error = %error,
+            "facet engine advertise step failed"
+        );
+    } else {
+        tracing::error!(
+            error_kind = "facet_engine_failure",
+            step,
+            engine_error = %error,
+            "facet engine advertise step failed"
+        );
+    }
+}
+
+pub(crate) fn log_view_denial(
+    identity: &AuthenticatedIdentity,
+    error_kind: &'static str,
+    step: &'static str,
+    message: &'static str,
+) {
+    log_view_denial_scoped(identity, error_kind, step, message, true);
+}
+
+fn log_view_denial_scoped(
+    identity: &AuthenticatedIdentity,
+    error_kind: &'static str,
+    step: &'static str,
+    message: &'static str,
+    default_branch: bool,
+) {
+    if !default_branch {
+        tracing::debug!(
+            user_id = %log_id(&identity.person),
+            error_kind,
+            step,
+            "{message}"
+        );
+        return;
+    }
+    tracing::info!(
+        user_id = %log_id(&identity.person),
+        error_kind,
+        step,
+        "{message}"
+    );
+}
+
+fn rules_error_kind(error: &RulesError) -> &'static str {
+    match error {
+        RulesError::Unavailable(_) => "unavailable",
+        RulesError::Invalid { .. } => "invalid",
+        RulesError::UpstreamDenied(_) => "upstream_denied",
+    }
+}
+
+fn period_error_kind(error: &PeriodError) -> &'static str {
+    match error {
+        PeriodError::InvalidHead => "invalid_head",
+        PeriodError::Compile(_) => "compile",
+        PeriodError::TooLong { .. } => "too_long",
+    }
 }
 
 fn checked_periods_for_branch(
@@ -1904,15 +1977,28 @@ where
                 bad_gateway()
             }
             RulesError::Unavailable(reason) if reason.contains("upstream unavailable") => {
+                tracing::warn!(
+                    user_id = %log_id(user),
+                    error_kind = "rules_upstream_unavailable",
+                    rules_error = "unavailable",
+                    "rules upstream unavailable"
+                );
                 upstream_unavailable()
             }
             _ => {
                 let _ = e;
                 if default_branch {
-                    tracing::error!(error_kind = "rules_unavailable", "ALERT rules unavailable");
+                    tracing::error!(
+                        user_id = %log_id(user),
+                        error_kind = "rules_unavailable",
+                        rules_error = rules_error_kind(e),
+                        "ALERT rules unavailable"
+                    );
                 } else {
                     tracing::error!(
+                        user_id = %log_id(user),
                         error_kind = "rules_unavailable",
+                        rules_error = rules_error_kind(e),
                         "ALERT branch rules unavailable"
                     );
                 }
@@ -2047,7 +2133,15 @@ where
         };
         let policy = match self.resolve_main_policy(s, identity, &snapshot).await {
             Ok(Some(policy)) => policy,
-            Ok(None) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
+            Ok(None) => {
+                tracing::info!(
+                    user_id = %log_id(&identity.person),
+                    error_kind = "access_denied",
+                    step = "access_denied",
+                    "clone advertisement access denied"
+                );
+                return text(StatusCode::FORBIDDEN, ACCESS_DENIED);
+            }
             Err(response) => return response,
         };
         let views = if let Some(scope) = &identity.ci_scope {
@@ -2062,8 +2156,24 @@ where
                 .await
             {
                 Ok(BranchState::Visible(view)) => vec![view],
-                Ok(BranchState::Empty) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
-                Ok(BranchState::Hidden) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
+                Ok(BranchState::Empty) => {
+                    tracing::info!(
+                        user_id = %log_id(&identity.person),
+                        error_kind = "empty_view",
+                        step = "empty_view",
+                        "clone advertisement view is empty"
+                    );
+                    return text(StatusCode::FORBIDDEN, ACCESS_DENIED);
+                }
+                Ok(BranchState::Hidden) => {
+                    tracing::info!(
+                        user_id = %log_id(&identity.person),
+                        error_kind = "access_denied",
+                        step = "access_denied",
+                        "clone advertisement branch is hidden"
+                    );
+                    return text(StatusCode::FORBIDDEN, ACCESS_DENIED);
+                }
                 Err(response) => return response,
             }
         } else {
@@ -2174,10 +2284,6 @@ where
                 Err(response) if branch == default_branch => return Err(response),
                 Err(_) => {
                     branch_failure = true;
-                    tracing::error!(
-                        error_kind = "branch_projection_failed",
-                        "ALERT branch projection unavailable"
-                    );
                 }
             }
         }
@@ -2191,34 +2297,80 @@ where
                 .facets
                 .facets_repo_path(&s.cache_key())
                 .await
-                .map_err(|_| unavailable())?;
-            let (anchored, failed) = tokio::task::spawn_blocking(move || {
-                let mut failed = false;
-                views.retain(|view| {
-                    let Some(main) = main_tip else { return false };
-                    let Ok(tip) = Oid::from_hex(&view.tip) else {
-                        return false;
-                    };
-                    if main == tip {
-                        return true;
-                    }
-                    gitfacet_engine::read::share_visible_ancestor(&facets, main, tip)
-                        .unwrap_or_else(|_| {
-                            failed = true;
-                            false
-                        })
-                });
-                (views, failed)
-            })
-            .await
-            .map_err(|_| unavailable())?;
+                .map_err(|error| {
+                    log_engine_failure(Some(identity), "facets_path", &error);
+                    unavailable()
+                })?;
+            let (anchored, failed, common_ancestor_failures, common_ancestor_error) =
+                tokio::task::spawn_blocking(move || {
+                    let mut failed = false;
+                    let mut failures = 0usize;
+                    let mut first_error = None;
+                    views.retain(|view| {
+                        let Some(main) = main_tip else { return false };
+                        let Ok(tip) = Oid::from_hex(&view.tip) else {
+                            return false;
+                        };
+                        if main == tip {
+                            return true;
+                        }
+                        gitfacet_engine::read::share_visible_ancestor(&facets, main, tip)
+                            .unwrap_or_else(|error| {
+                                failed = true;
+                                failures += 1;
+                                first_error.get_or_insert(error);
+                                false
+                            })
+                    });
+                    (views, failed, failures, first_error)
+                })
+                .await
+                .map_err(|_| {
+                    tracing::error!(
+                        user_id = %log_id(&identity.person),
+                        error_kind = "facet_engine_failure",
+                        step = "common_ancestor",
+                        engine_error = "facet ancestry task failed",
+                        "facet ancestry task failed"
+                    );
+                    unavailable()
+                })?;
             views = anchored;
+            if let Some(error) = common_ancestor_error {
+                tracing::error!(
+                    user_id = %log_id(&identity.person),
+                    error_kind = "facet_engine_failure",
+                    step = "common_ancestor",
+                    failures = common_ancestor_failures,
+                    engine_error = %error,
+                    "facet common ancestor check failed"
+                );
+            }
             branch_failure |= failed;
+        }
+        if branch_failure {
+            tracing::error!(
+                user_id = %log_id(&identity.person),
+                error_kind = "branch_projection_failed",
+                "ALERT branch projection unavailable"
+            );
         }
         if reject_empty && views.is_empty() {
             return Err(if listed == 0 {
+                tracing::info!(
+                    user_id = %log_id(&identity.person),
+                    error_kind = "access_denied",
+                    step = "access_denied",
+                    "no visible branch access"
+                );
                 text(StatusCode::FORBIDDEN, ACCESS_DENIED)
             } else {
+                tracing::info!(
+                    user_id = %log_id(&identity.person),
+                    error_kind = "empty_view",
+                    step = "empty_view",
+                    "visible branch view is empty"
+                );
                 text(
                     StatusCode::FORBIDDEN,
                     "git-acl: no access to this repository",
@@ -2271,13 +2423,29 @@ where
             Err(ViewError::Rules(error)) => {
                 return Err(self.rules_failure_scoped(s, &person, &error, true).await)
             }
-            Err(_) => return Err(unavailable()),
+            Err(ViewError::Period(error)) => {
+                tracing::error!(
+                    user_id = %log_id(&identity.person),
+                    error_kind = "native_view_unavailable",
+                    step = "native_view",
+                    period_error = period_error_kind(&error),
+                    "native view unavailable"
+                );
+                return Err(unavailable());
+            }
         };
         let periods = match native {
             Some(view) => match checked_periods_for_branch(&view, true) {
                 Ok(periods) => periods,
                 Err(()) => {
                     self.readiness.fail("rules unavailable");
+                    tracing::error!(
+                        user_id = %log_id(&identity.person),
+                        error_kind = "native_view_unavailable",
+                        step = "native_view",
+                        engine_error = "native view periods unavailable",
+                        "native view periods unavailable"
+                    );
                     return Err(unavailable());
                 }
             },
@@ -2340,7 +2508,7 @@ where
     pub(crate) async fn ensure_facet_view_with_policy(
         &self,
         s: &RepoSession,
-        _identity: &AuthenticatedIdentity,
+        identity: &AuthenticatedIdentity,
         branch: &str,
         head: &str,
         policy: &MainPolicySnapshot,
@@ -2351,14 +2519,44 @@ where
                 .policy
                 .has_common_ancestor(s, head, &policy.main_head)
                 .await
-                .map_err(|_| unavailable())?
+                .map_err(|error| {
+                    tracing::error!(
+                        user_id = %log_id(&identity.person),
+                        error_kind = "source_check_failed",
+                        step = "common_ancestor",
+                        rules_error = rules_error_kind(&error),
+                        "common ancestor check failed"
+                    );
+                    unavailable()
+                })?
         {
+            log_view_denial_scoped(
+                identity,
+                "access_denied",
+                "common_ancestor",
+                "branch has no common ancestor",
+                branch == s.tenant.default_branch(),
+            );
             return Ok(BranchState::Hidden);
         }
         let Some(periods) = policy.periods.clone() else {
+            log_view_denial_scoped(
+                identity,
+                "empty_view",
+                "native_view",
+                "policy has no periods",
+                branch == s.tenant.default_branch(),
+            );
             return Ok(BranchState::Empty);
         };
         if periods.rules.is_empty() {
+            log_view_denial_scoped(
+                identity,
+                "empty_view",
+                "native_view",
+                "policy periods are empty",
+                branch == s.tenant.default_branch(),
+            );
             return Ok(BranchState::Empty);
         }
         if branch != s.tenant.default_branch()
@@ -2367,8 +2565,24 @@ where
                 .policy
                 .has_visible_source_path(s, head, &periods)
                 .await
-                .map_err(|_| unavailable())?
+                .map_err(|error| {
+                    tracing::error!(
+                        user_id = %log_id(&identity.person),
+                        error_kind = "source_check_failed",
+                        step = "visible_source_path",
+                        rules_error = rules_error_kind(&error),
+                        "visible source path check failed"
+                    );
+                    unavailable()
+                })?
         {
+            log_view_denial_scoped(
+                identity,
+                "access_denied",
+                "visible_source_path",
+                "branch has no visible source path",
+                branch == s.tenant.default_branch(),
+            );
             return Ok(BranchState::Hidden);
         }
         let key = FacetKey {
@@ -2392,7 +2606,10 @@ where
                 allow_content_lag: false,
             })
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|error| {
+                log_engine_failure(Some(identity), "freshness", &error);
+                unavailable()
+            })?;
         let tip = match decision {
             FreshnessDecision::ServeNow { facet_tip, .. } => facet_tip,
             FreshnessDecision::UpdateFirst { checkpoint, .. } => {
@@ -2407,13 +2624,25 @@ where
                         mode: ProjectionMode::Incremental,
                     })
                     .await
-                    .map_err(|_| unavailable())?
+                    .map_err(|error| {
+                        log_engine_failure(Some(identity), "projection", &error);
+                        unavailable()
+                    })?
                     .facet_tip
             }
             FreshnessDecision::NeverServe {
                 reason: NeverServeReason::FenceArmed,
                 ..
-            } => return Err(unavailable()),
+            } => {
+                tracing::warn!(
+                    user_id = %log_id(&identity.person),
+                    error_kind = "never_serve",
+                    step = "fence",
+                    reason = "fence_armed",
+                    "facet view is fenced"
+                );
+                return Err(unavailable());
+            }
             FreshnessDecision::NeverServe {
                 requires_rebuild: true,
                 ..
@@ -2429,22 +2658,60 @@ where
                         mode: ProjectionMode::Rebuild,
                     })
                     .await
-                    .map_err(|_| unavailable())?
+                    .map_err(|error| {
+                        log_engine_failure(Some(identity), "projection", &error);
+                        unavailable()
+                    })?
                     .facet_tip
             }
-            FreshnessDecision::NeverServe { .. } => return Err(unavailable()),
+            FreshnessDecision::NeverServe { reason, .. } => {
+                tracing::warn!(
+                    user_id = %log_id(&identity.person),
+                    error_kind = "never_serve",
+                    step = "never_serve",
+                    reason = ?reason,
+                    "facet view cannot be served"
+                );
+                return Err(unavailable());
+            }
         };
         let Some(tip) = tip.map(|tip| tip.to_string()) else {
+            log_view_denial_scoped(
+                identity,
+                "empty_view",
+                "empty_view",
+                "facet freshness returned an empty view",
+                branch == s.tenant.default_branch(),
+            );
             return Ok(BranchState::Empty);
         };
-        let facet_oid = Oid::from_hex(&tip).map_err(|_| unavailable())?;
+        let facet_oid = Oid::from_hex(&tip).map_err(|_| {
+            tracing::error!(
+                user_id = %log_id(&identity.person),
+                error_kind = "facet_engine_failure",
+                step = "projection",
+                engine_error = "facet metadata is corrupt",
+                "facet tip could not be decoded"
+            );
+            unavailable()
+        })?;
         let has_entries = self
             .gw
             .facets
             .has_root_entries(&s.cache_key(), facet_oid)
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|error| {
+                log_engine_failure(Some(identity), "root_entries", &error);
+                unavailable()
+            })?;
         if !has_entries {
+            log_view_denial_scoped(
+                identity,
+                "empty_view",
+                "root_entries",
+                "facet root has no visible entries",
+                branch == s.tenant.default_branch(),
+            );
             return Ok(BranchState::Empty);
         }
         Ok(BranchState::Visible(BranchView {
@@ -2466,7 +2733,10 @@ where
             .facets
             .facets_repo_path(&s.cache_key())
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|error| {
+                log_engine_failure(None, "facets_path", &error);
+                unavailable()
+            })?;
         let hide_allow = format!(
             "uploadpack.hideRefs=!^refs/namespaces/facets/refs/namespaces/{filter_hash}/refs/heads/"
         );
@@ -2692,7 +2962,15 @@ where
         };
         let policy = match self.resolve_main_policy(&s, identity, &snapshot).await {
             Ok(Some(policy)) => policy,
-            Ok(None) => return text(StatusCode::FORBIDDEN, ACCESS_DENIED),
+            Ok(None) => {
+                tracing::info!(
+                    user_id = %log_id(&identity.person),
+                    error_kind = "access_denied",
+                    step = "access_denied",
+                    "upload access denied"
+                );
+                return text(StatusCode::FORBIDDEN, ACCESS_DENIED);
+            }
             Err(response) => return response,
         };
         let branch_views = if let Some(scope) = &identity.ci_scope {
@@ -3365,6 +3643,34 @@ mod tests {
                 "sensitive marker {marker:?} leaked: {output}"
             );
         }
+    }
+
+    #[test]
+    fn advertise_failures_and_empty_views_have_structured_logs() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let capture = StdoutLogCapture::default();
+        let identity = AuthenticatedIdentity {
+            person: "alice".into(),
+            external_subject: "subject".into(),
+            issuer: None,
+            email: None,
+            machine: false,
+            secret_id: None,
+            ci_scope: None,
+        };
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            log_engine_failure(None, "freshness", &EngineError::Internal);
+            log_view_denial(&identity, "empty_view", "empty_view", "view is empty");
+        });
+        let output = capture.0.lock().unwrap().clone();
+        assert!(output.contains("error_kind=\"facet_engine_failure\""));
+        assert!(output.contains("step=\"freshness\""));
+        assert!(output.contains("engine_error=internal facet engine error"));
+        assert!(output.contains("error_kind=\"empty_view\""));
+        assert!(output.contains("step=\"empty_view\""));
+        assert!(output.contains("user_id="));
     }
 
     #[cfg(unix)]

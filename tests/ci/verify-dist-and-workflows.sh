@@ -37,7 +37,10 @@ echo "=== 1. Shell syntax and shellcheck ==="
 sh -n dist/entrypoint.sh dist/assemble.sh
 if command -v shellcheck >/dev/null 2>&1; then
   shellcheck -s sh dist/entrypoint.sh dist/assemble.sh
+  shellcheck -s bash tests/e2e/run-endurance.sh tests/e2e/test-run-endurance.sh
 fi
+bash -n tests/e2e/run-endurance.sh tests/e2e/test-run-endurance.sh
+bash tests/e2e/test-run-endurance.sh
 
 echo "=== 1b. Pinned versions: dist/versions.env = default ARGs of both Dockerfiles ==="
 python3 - <<'PY'
@@ -346,6 +349,9 @@ all_tasks = subprocess.check_output(["bash", "tests/ci/tasks.sh", "list"], text=
 turbo_tasks = json.loads(pathlib.Path("turbo.json").read_text(encoding="utf-8"))["tasks"]
 scripts = json.loads(pathlib.Path("package.json").read_text(encoding="utf-8"))["scripts"]
 assert set(turbo_tasks) == set(all_tasks), "turbo.json task graph mismatch"
+assert "tests/e2e/**" in turbo_tasks["dist-checks"]["inputs"], (
+    "turbo.json:dist-checks must invalidate when the endurance harness changes"
+)
 for t in all_tasks:
     assert scripts.get(t) == f"bash tests/ci/tasks.sh run {t}", f"package.json script {t}"
     assert re.search(rf"^task_{re.escape(t)}\(\)", tasks_text, re.M), f"task_{t} missing"
