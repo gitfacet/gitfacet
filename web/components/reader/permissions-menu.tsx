@@ -1,7 +1,6 @@
 "use client";
 
 import { useState } from "react";
-import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Bot, ChevronDown, GitCommitHorizontal, KeyRound, Plus, Unlink } from "lucide-react";
 import { ReviewCommit, type Commit } from "@/components/commit-dialog";
@@ -20,7 +19,7 @@ const sameRules = (a: Draft, b: Draft) =>
   a.inherit === b.inherit && a.grants.length === b.grants.length && a.grants.every((g) => b.grants.some((h) => h.principal === g.principal && h.role === g.role));
 
 /** The reader's Permissions button: a menu to change who has access to the page's folder, then the commit pop-up. */
-export function PermissionsMenu({ access, repoName, url, explorerHref }: { access: FolderAccess; repoName: string; url: string; explorerHref: string }) {
+export function PermissionsMenu({ access, repoName, url }: { access: FolderAccess; repoName: string; url: string }) {
   const router = useRouter();
   const [open, setOpen] = useState(false);
   const [reviewing, setReviewing] = useState(false);
@@ -95,10 +94,7 @@ export function PermissionsMenu({ access, repoName, url, explorerHref }: { acces
               . Clones pick up the new access on their next fetch.
             </p>
           )}
-          <div className="mt-1 flex items-center gap-2 border-t px-2 pt-2 pb-1">
-            <Link href={explorerHref} className="mr-auto text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">
-              Permissions explorer
-            </Link>
+          {editable && <div className="mt-1 flex items-center justify-end gap-2 border-t px-2 pt-2 pb-1">
             {dirty && (
               <Button
                 variant="ghost"
@@ -111,21 +107,19 @@ export function PermissionsMenu({ access, repoName, url, explorerHref }: { acces
                 Discard
               </Button>
             )}
-            {editable && (
-              <Button
-                size="sm"
-                disabled={!dirty}
-                onClick={() => {
-                  setError(null);
-                  setOpen(false);
-                  setReviewing(true);
-                }}
-              >
-                <GitCommitHorizontal />
-                Commit
-              </Button>
-            )}
-          </div>
+            <Button
+              size="sm"
+              disabled={!dirty}
+              onClick={() => {
+                setError(null);
+                setOpen(false);
+                setReviewing(true);
+              }}
+            >
+              <GitCommitHorizontal />
+              Commit
+            </Button>
+          </div>}
         </PopoverContent>
       </Popover>
       {reviewing && editable && draft && (

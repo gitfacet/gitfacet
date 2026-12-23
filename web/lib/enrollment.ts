@@ -2,7 +2,7 @@
 // GitFacet admin. Pure functions: lib/server/enrollment.ts feeds them from Postgres.
 //
 // GitFacet admins are the owners and admins of one workspace, GitFacet's own, pinned by its
-// organization id (GITFACET_ADMIN_ORG_ID). They are managed from that workspace's team settings.
+// organization id (GITFACET_ADMIN_ORG_ID). They are managed from that workspace's Members page.
 
 import { isValidEmail } from "./request-access.ts";
 

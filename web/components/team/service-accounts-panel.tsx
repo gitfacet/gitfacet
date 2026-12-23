@@ -32,7 +32,7 @@ export function ServiceAccountsPanel({ repoId, repoName, accounts, me, superAdmi
       <ul className="space-y-6">
         {accounts.length === 0 && <li className="text-sm text-muted-foreground">No service accounts yet.</li>}
         {accounts.map((a) => {
-          const canManage = a.registered && (superAdmin || a.owner === me);
+          const canManage = a.registered && (superAdmin || (!!me && a.owner === me));
           return (
             <li key={a.name} className="flex flex-wrap items-center gap-3">
               <span className="flex size-8 items-center justify-center rounded-full bg-muted text-muted-foreground">
@@ -67,7 +67,7 @@ export function ServiceAccountsPanel({ repoId, repoName, accounts, me, superAdmi
   );
 }
 
-export type AddServiceRepo = {
+type AddServiceRepo = {
   id: string;
   name: string;
   /** Names of the people in the directory, who can own a service account. */
@@ -75,15 +75,13 @@ export type AddServiceRepo = {
   me: string | null;
 };
 
-/** Creates a service account in one of `repos`, those the reader is a repository admin of. */
-export function AddServiceAccount({ repos }: { repos: AddServiceRepo[] }) {
+/** Creates a service account in `repo`, for a repository admin. */
+export function AddServiceAccount({ repo }: { repo: AddServiceRepo }) {
   const { landed, status } = useLanded();
   const [reviewing, setReviewing] = useState(false);
   const [suffix, setSuffix] = useState("");
-  const [repoId, setRepoId] = useState(repos[0].id);
-  /** `null` until chosen: the reader, by their name in the selected repository. */
+  /** `null` until chosen: the reader, by their name in the repository. */
   const [picked, setPicked] = useState<string | null>(null);
-  const repo = repos.find((r) => r.id === repoId) ?? repos[0];
   const owner = picked ?? (repo.me && repo.people.includes(repo.me) ? repo.me : "");
   return (
     <form
@@ -100,27 +98,6 @@ export function AddServiceAccount({ repos }: { repos: AddServiceRepo[] }) {
             <span className="pl-2.5 text-muted-foreground">agent-</span>
             <input required value={suffix} onChange={(e) => setSuffix(e.target.value.toLowerCase())} placeholder="ci" className="w-28 bg-transparent pr-2.5 outline-none" />
           </span>
-        </label>
-        <label className="space-y-1 text-sm">
-          <span className="block font-medium">Repository</span>
-          {repos.length > 1 ? (
-            <select
-              value={repo.id}
-              onChange={(e) => {
-                setRepoId(e.target.value);
-                setPicked(null); // owners are people of the selected repository
-              }}
-              className={`${inputClass} max-w-full font-mono`}
-            >
-              {repos.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.name}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <span className="flex h-8 items-center font-mono">{repo.name}</span>
-          )}
         </label>
         <label className="space-y-1 text-sm">
           <span className="block font-medium">Owner</span>

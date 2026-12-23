@@ -4,9 +4,8 @@ import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { Loader2, Plus, Send, UserPlus, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { AddToRepos, describePicks, RepoPicker, type Invitee, type RepoPick } from "./add-to-repos";
+import { AddToRepos, describePicks, RepoPicker, type Invitee, type PanelRepo, type RepoPick } from "./add-to-repos";
 import { inputClass } from "./identity-changes";
-import type { PanelRepo } from "./identities-panel";
 
 type Result = { sent: string[]; skipped: { email: string; reason: "member" | "pending" | "duplicate" }[] };
 type Role = "org:member" | "org:admin";
@@ -170,7 +169,7 @@ export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {
         </ul>
         {repos.length === 0 && (
           <p className="text-xs text-muted-foreground">
-            You aren&apos;t an admin of the repository here, so you can&apos;t add them to it. A repository admin can, in the Identities tab. Without access to the repository they can sign in, but see
+            You aren&apos;t an admin of the repository here, so you can&apos;t add them to it. A repository admin can, on its People &amp; service accounts page. Without access to the repository they can sign in, but see
             nothing.
           </p>
         )}

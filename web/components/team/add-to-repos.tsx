@@ -8,7 +8,15 @@ import { Button } from "@/components/ui/button";
 import { suggestName } from "@/lib/people";
 import type { RootAccess } from "@/lib/identities";
 import { identitiesUrl, inputClass } from "./identity-changes";
-import type { PanelRepo } from "./identities-panel";
+
+/** A repository someone can be added to. */
+export type PanelRepo = {
+  id: string;
+  name: string;
+  takenNames: string[];
+  /** Repository admins only: whether someone newly listed, without rules of their own, sees anything (through `@all`). */
+  newcomerSees?: boolean;
+};
 
 /** A repository to add people to, and what they get on its root folder. */
 export type RepoPick = { id: string; access: RootAccess };

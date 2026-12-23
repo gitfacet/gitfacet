@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseIdentities } from "./identities.ts";
-import { bindAccounts, identityOf, memberChange, mergePeople, suggestName } from "./people.ts";
+import { bindAccounts, directoryPeople, identityOf, memberChange, mergePeople, suggestName } from "./people.ts";
 import type { Invitation, Member } from "./team.ts";
 
 const ISS = "https://app.test/api/auth";
@@ -121,4 +121,15 @@ test("an invited person's entry, written with their account id, shows as waiting
   // Once they accept, the same account is a member: the entry is linked.
   const joined = mergePeople({ members: [member("user_da", "dana@acme.io")], invitations: [] }, [{ id: "r1", identities: dir } as never], ISS);
   assert.deepEqual(shape(joined), [["user_da", { r1: "dana/linked" }]]);
+});
+
+test("a repository's people show their account, and who else can be added", () => {
+  const id = (name: string, over: object) => ({ name, type: "user" as const, admin: false, ...over });
+  const { people, candidates } = directoryPeople(
+    { members: [member("user_a", "alice@acme.test"), member("user_b", "bob@acme.test"), member("user_c", "carol@acme.test")], invitations: [] },
+    [id("alice", { sub: "user_a" }), id("bob", { email: "bob@acme.test" }), id("old", { email: "old@acme.test" }), id("other", { sub: "user_z" }), { ...id("agent-ci", { sub: "mch_ci" }), type: "service" as const }],
+    ISS,
+  );
+  assert.deepEqual(people.map((p) => [p.name, p.state]), [["alice", "linked"], ["bob", "email"], ["old", "unlinked"], ["other", "outside"]]);
+  assert.deepEqual(candidates.map((c) => c.userId), ["user_c"]);
 });

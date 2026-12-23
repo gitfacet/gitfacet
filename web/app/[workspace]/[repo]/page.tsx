@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ArrowLeft, GitBranch, Lock } from "lucide-react";
-import Explorer from "@/app/explorer";
+import { BrowseRepo } from "@/components/workspace/browse-repo";
 import { ConnectRepo } from "@/components/onboarding/connect-repo";
 import { ProvisionWorkspace } from "@/components/onboarding/provision-workspace";
 import { ActivateWorkspace } from "@/components/workspace/activate-workspace";
@@ -31,12 +31,10 @@ function WorkspaceLink({ slug, name }: { slug: string; name: string }) {
 
 export default async function ManagedRepoPage({
   params,
-  searchParams,
 }: {
   params: Promise<Params>;
-  searchParams: Promise<{ path?: string; as?: string; view?: string; branch?: string }>;
 }) {
-  const [{ workspace: slug, repo: repoSlug }, sp] = await Promise.all([params, searchParams]);
+  const { workspace: slug, repo: repoSlug } = await params;
   if (RESERVED_WORKSPACE_SECTIONS.has(repoSlug.toLowerCase())) notFound();
 
   const access = await workspaceAccess(slug);
@@ -84,41 +82,19 @@ export default async function ManagedRepoPage({
     );
   }
 
-  let explorer: React.ReactNode = <p className="text-sm text-muted-foreground">Repository contents are temporarily unavailable.</p>;
+  let browse: React.ReactNode = <p className="text-sm text-muted-foreground">Repository contents are temporarily unavailable.</p>;
   try {
     const identity = await currentIdentity();
-    const ctx = identity ? await readerContextCore(identity, workspace.slug, repoPublicId(workspace.slug, record), { workspace, record }, sp.branch, { includeBranches: true }) : { kind: "none" as const };
-    if (sp.branch && sp.branch !== record.defaultBranch && ctx.kind === "none") throw new Error("invalid branch");
+    const ctx = identity ? await readerContextCore(identity, workspace.slug, repoPublicId(workspace.slug, record), { workspace, record }, undefined, { includeBranches: true }) : { kind: "none" as const };
     if (ctx.kind === "empty") {
-      explorer = <p className="text-sm text-muted-foreground">This repository is empty.</p>;
+      browse = <p className="text-sm text-muted-foreground">This repository is empty.</p>;
     } else if (ctx.kind !== "ok") {
       throw new Error("facet unavailable");
-    } else explorer = (
-      <Explorer
-        model={ctx.model}
-        sha={ctx.sha}
-        repo={{
-          owner: workspace.slug,
-          name: record.repoSlug,
-          url: null,
-          readerBase: managedReaderPath(workspace.slug, record.repoSlug),
-          permissionsUrl: `/api/org/repos/${record.id}/permissions`,
-            branch: ctx.branch,
-            defaultBranch: record.defaultBranch,
-            branches: ctx.branches ?? [{ name: record.defaultBranch, facet_commit: "" }],
-        }}
-        initialPath={sp.path ?? ""}
-        initialAs={sp.as ?? ""}
-        initialView={sp.view ?? ""}
-        branch={ctx.branch}
-        defaultBranch={record.defaultBranch}
-        branches={ctx.branches ?? [{ name: record.defaultBranch, facet_commit: "" }]}
-        currentUser={ctx.me ?? ""}
-      />
-    );
-  } catch (err) {
-    if ((err as Error).message === "invalid branch") notFound();
-    console.error("managed explorer: unavailable");
+    } else {
+      browse = <BrowseRepo href={managedReaderPath(workspace.slug, record.repoSlug)} defaultBranch={record.defaultBranch} branches={ctx.branches ?? []} />;
+    }
+  } catch {
+    console.error("repository page: unavailable");
   }
 
   return (
@@ -132,6 +108,7 @@ export default async function ManagedRepoPage({
           <GitBranch className="size-3.5" />
           {record.defaultBranch}
         </p>
+        {browse}
         {record.enabled && <Link className="inline-flex items-center gap-1.5 text-sm font-medium hover:underline" href={`/${workspace.slug}/${record.repoSlug}/pulls`}>Pull requests</Link>}
         {record.enabled && <Link className="ml-4 inline-flex items-center gap-1.5 text-sm font-medium hover:underline" href={`/${workspace.slug}/${record.repoSlug}/secrets`}>Secrets</Link>}
         <Card id="connect">
@@ -147,7 +124,6 @@ export default async function ManagedRepoPage({
           </CardContent>
         </Card>
       </div>
-      <div className="mt-6">{explorer}</div>
     </div>
   );
 }

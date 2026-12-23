@@ -1,9 +1,11 @@
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
+import { directoryFile } from "@/lib/reader";
 import { ReaderSidebar } from "@/components/reader/reader-sidebar";
+import { ViewAsBar } from "@/components/reader/view-as";
 import { ActivateWorkspace } from "@/components/workspace/activate-workspace";
-import { myReadableRepos, readerContext } from "@/lib/server/reader";
+import { myReadableRepos, readerContext, readerView } from "@/lib/server/reader";
 import { currentSession } from "@/lib/server/session";
 import { store } from "@/lib/server/store";
 import { readerPath, replicaPath, repoPublicId, repoReaderPath, workspaceIntegrationsPath, workspacePath } from "@/lib/workspace-paths";
@@ -45,26 +47,34 @@ export default async function ReaderLayout({
   const [row, session] = await Promise.all([store.getWorkspaceBySlug(ctx.workspace.slug), currentSession()]);
   const readable = row ? await myReadableRepos(row) : [];
   const repos = readable.map((r) => ({ name: repoPublicId(ctx.workspace.slug, r), href: repoReaderPath(ctx.workspace.slug, r) }));
+  const { ctx: shown, viewAs } = await readerView(ctx, async () => ctx);
   const admin = session?.orgRole === "org:admin";
+
+  const directory = directoryFile(shown.tree);
 
   return (
     // App shell under the 49px app header, pinned to the bottom of the window (not a 100dvh
     // calculation, which can stop short of it): the sidebar and the page scroll on their own.
-    <div className="fixed inset-x-0 top-[49px] bottom-0 flex overflow-hidden">
-      <ReaderSidebar
-        tree={ctx.tree}
-        base={readerPath(ctx.workspace.slug, ctx.record.githubRepo)}
-        title={ctx.record.githubRepo.split("/")[1]}
-        workspace={ctx.workspace.name}
-        workspaceHref={admin ? workspacePath(ctx.workspace.slug) : null}
-        repos={repos.length > 1 ? repos : []}
-        current={repoPublicId(ctx.workspace.slug, ctx.record)}
-        connectHref={`${replicaPath(ctx.workspace.slug, ctx.record.githubRepo)}#connect`}
-        integrationsHref={workspaceIntegrationsPath(ctx.workspace.slug)}
-        me={ctx.me}
-        defaultBranch={ctx.record.defaultBranch}
-      />
-      <div className="h-full min-w-0 flex-1">{children}</div>
+    <div className="fixed inset-x-0 top-[75px] bottom-0 sm:top-[49px] flex flex-col overflow-hidden">
+      {viewAs?.current && <ViewAsBar repoId={viewAs.repoId} name={viewAs.current} />}
+      <div className="flex min-h-0 flex-1">
+        <ReaderSidebar
+          tree={shown.tree}
+          base={readerPath(ctx.workspace.slug, ctx.record.githubRepo)}
+          title={ctx.record.githubRepo.split("/")[1]}
+          workspace={ctx.workspace.name}
+          workspaceHref={admin ? workspacePath(ctx.workspace.slug) : null}
+          repos={repos.length > 1 ? repos : []}
+          current={repoPublicId(ctx.workspace.slug, ctx.record)}
+          peopleHref={directory && repoReaderPath(ctx.workspace.slug, ctx.record, directory)}
+          connectHref={`${workspaceIntegrationsPath(ctx.workspace.slug, "git")}?repo=${encodeURIComponent(ctx.record.id)}`}
+          integrationsHref={workspaceIntegrationsPath(ctx.workspace.slug)}
+          me={ctx.me}
+          viewAs={viewAs}
+          defaultBranch={ctx.record.defaultBranch}
+        />
+        <div className="h-full min-w-0 flex-1">{children}</div>
+      </div>
     </div>
   );
 }

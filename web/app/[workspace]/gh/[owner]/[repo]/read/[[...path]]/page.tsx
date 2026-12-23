@@ -1,11 +1,13 @@
 import Link from "next/link";
-import { notFound } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 import { BookOpen, ChevronRight, ExternalLink, Lock } from "lucide-react";
 import { Markdown } from "@/components/reader/markdown";
 import { PermissionsMenu } from "@/components/reader/permissions-menu";
+import { ViewAsRole } from "@/components/reader/view-as";
 import { NodeIcon } from "@/components/reader/reader-sidebar";
 import {
   canReadFile,
+  directoryFile,
   findNode,
   isMarkdown,
   isSafePath,
@@ -19,14 +21,16 @@ import {
   type ReaderNode,
 } from "@/lib/reader";
 import { folderAccess } from "@/lib/folder-access";
+import { IdentitiesSection } from "@/components/reader/identities-section";
+import { DIRECTORY_ALIAS, isDirectoryPath } from "@/lib/identities";
 import { GroupsSection } from "@/components/reader/groups-section";
 import { GROUP_RE, GROUPS_DIR } from "@/lib/groups";
 import { AddYourself } from "@/components/onboarding/add-yourself";
 import { flashFrom } from "@/components/dashboard/dashboard-view";
 import { githubWebUrl } from "@/lib/server/env";
-import { readerContext, readFile } from "@/lib/server/reader";
+import { readerContext, readerView, readFile } from "@/lib/server/reader";
 import { currentSession } from "@/lib/server/session";
-import { readerPath, replicaPath } from "@/lib/workspace-paths";
+import { readerPath } from "@/lib/workspace-paths";
 
 export const dynamic = "force-dynamic";
 
@@ -59,8 +63,11 @@ type Doc =
 export default async function ReaderPage({ params, searchParams }: { params: Promise<Params>; searchParams: Promise<{ setup?: string; github_error?: string; group?: string; branch?: string }> }) {
   const sp = await searchParams;
   const { workspace: slug, owner, repo, path: segments = [] } = await params;
-  const ctx = await readerContext(slug, owner, repo, sp.branch);
-  if (ctx.kind !== "ok") notFound(); // the layout already rendered the reason
+  const caller = await readerContext(slug, owner, repo, sp.branch);
+  if (caller.kind !== "ok") notFound(); // the layout already rendered the reason
+  // Everything below uses `ctx`: when an admin views as someone else, it only holds what both can read.
+  const { ctx, viewAs } = await readerView(caller, () => readerContext(slug, owner, repo));
+  const viewing = viewAs?.current ?? null;
 
   // Params may arrive encoded or not depending on the router: take the reading that names a visible path.
   const rawPath = segments.join("/");
@@ -73,6 +80,9 @@ export default async function ReaderPage({ params, searchParams }: { params: Pro
   const repoName = ctx.record.githubRepo.split("/")[1];
   const branchQuery = ctx.branch !== ctx.record.defaultBranch ? `?branch=${encodeURIComponent(ctx.branch)}` : "";
   const link = (p: string, hash = "") => readerPath(ctx.workspace.slug, ctx.record.githubRepo, p) + branchQuery + hash;
+  // Only a file the reader sees is named here: anyone else gets the usual "No page here".
+  const directory = directoryFile(ctx.tree);
+  if (path === DIRECTORY_ALIAS && directory) redirect(link(directory));
 
   // Unknown, or hidden by the reader's rights: same answer, so the page reveals nothing.
   if (!node) {
@@ -82,7 +92,9 @@ export default async function ReaderPage({ params, searchParams }: { params: Pro
           <Lock className="size-10 text-muted-foreground" />
           <h1 className="text-3xl font-bold tracking-tight">No page here</h1>
           <p className="text-muted-foreground">
-            This page doesn&apos;t exist, or your rights in this repository don&apos;t let you read it.
+            {viewing
+              ? `This page doesn't exist, or ${viewing} can't read it.`
+              : "This page doesn't exist, or your rights in this repository don't let you read it."}
           </p>
           <Link href={link("")} className="text-sm underline underline-offset-4">
             Back to {repoName}
@@ -136,17 +148,27 @@ export default async function ReaderPage({ params, searchParams }: { params: Pro
     );
   }
 
+  // The directory of identities on the served branch gets its own page; other branches show the file.
+  if (node.type === "file" && isDirectoryPath(path) && doc?.kind === "text" && ctx.branch === ctx.record.defaultBranch) {
+    return (
+      <Page crumbs={crumbs(path, repoName, link)} wide readOnly={!groupAdmin}>
+        <IdentitiesSection caller={caller} viewing={viewing}>
+          <CodeView text={doc.text} />
+        </IdentitiesSection>
+      </Page>
+    );
+  }
+
   return (
     <Page
       crumbs={crumbs(path, repoName, link)}
       actions={
         <>
-          {ctx.branch === ctx.record.defaultBranch && <PermissionsMenu
+          {viewing ? <ViewAsRole name={viewing} role={access.role} /> : ctx.branch === ctx.record.defaultBranch && <PermissionsMenu
             key={access.dir}
             access={access}
             repoName={repoName}
             url={`/api/org/repos/${ctx.record.id}/permissions`}
-            explorerHref={`${replicaPath(ctx.workspace.slug, ctx.record.githubRepo)}?${new URLSearchParams({ ...(path ? { path } : {}), ...(branchQuery ? { branch: ctx.branch } : {}) }).toString()}`}
           />}
           <a href={githubHref} target="_blank" rel="noreferrer noopener" className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 hover:bg-muted hover:text-foreground">
             <ExternalLink className="size-3.5" />
@@ -211,7 +233,7 @@ export default async function ReaderPage({ params, searchParams }: { params: Pro
       {doc && "truncated" in doc && doc.truncated && <Notice>This file is long: only its first 512 KiB are shown.</Notice>}
       {node.type === "dir" && docNode && node.children!.length > 0 && <hr className="my-8" />}
 
-      {node.type === "dir" && <SubPages node={node} skip={docNode?.path} link={link} />}
+      {node.type === "dir" && <SubPages node={node} skip={docNode?.path} link={link} reader={viewing ?? "you"} />}
     </Page>
   );
 }
@@ -291,9 +313,9 @@ function CodeView({ text }: { text: string }) {
   );
 }
 
-function SubPages({ node, skip, link }: { node: ReaderNode; skip?: string; link: (p: string) => string }) {
+function SubPages({ node, skip, link, reader }: { node: ReaderNode; skip?: string; link: (p: string) => string; reader: string }) {
   const pages = node.children!.filter((c) => c.path !== skip);
-  if (pages.length === 0) return node.children!.length === 0 ? <Notice>Nothing you can read in this folder.</Notice> : null;
+  if (pages.length === 0) return node.children!.length === 0 ? <Notice>Nothing {reader} can read in this folder.</Notice> : null;
   return (
     <section>
       <p className="mb-1 text-sm font-medium text-muted-foreground">Pages</p>

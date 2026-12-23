@@ -1,7 +1,7 @@
 // POST /api/org/repos/[id]/identities — changes the repository's directory of identities
 // (.org/identities.yaml) as one commit on the served branch, then moves the branch with a
 // compare-and-swap. Body: { action: "add_user", name, email, admin } | { action: "add_member", name,
-// userId, admin } | { action: "add_service", name, owner? } | { action: "add_users", people:
+// userId, admin } | { action: "link_member", name, userId } | { action: "add_service", name, owner? } | { action: "add_users", people:
 // [{ name, email }] } | { action: "remove", name }, with `preview: true` to get the diff without writing
 // anything, or the `digest` of that preview to commit it. Only a repository admin of the head
 // (admin on the root .permissions) may do it, whatever their workspace role: the server resolves it
@@ -58,7 +58,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     const { repo, deps } = target;
     try {
       const change =
-        request.action === "add_member"
+        request.action === "add_member" || request.action === "link_member"
           ? memberChange(request, await teamClient().listMembers(session.orgId), issuer())
           : request.action === "add_service"
             ? serviceChange({ ...request, issuer: issuer() || undefined }, "") // the machine id is made on commit
@@ -79,7 +79,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   const publicRepo = repoPublicId(workspace?.slug ?? "workspace", repo);
 
   try {
-    const member = request.action === "add_member" ? memberChange(request, await teamClient().listMembers(session.orgId), issuer()) : undefined;
+    const member = request.action === "add_member" || request.action === "link_member" ? memberChange(request, await teamClient().listMembers(session.orgId), issuer()) : undefined;
     if (member === null) return fail(404, "not_found", "This person isn't a member of the workspace.");
     const outcome =
       request.action === "add_service"
@@ -93,7 +93,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
           })
         : request.action === "remove"
           ? await removeIdentity(deps, machineClient(), serviceAccountOwnership(repo), { name: request.name, digest: request.digest, caller })
-          : await saveIdentityChange(deps, { change: request.action === "add_member" ? member! : await withAccounts(request, session.orgId), caller, digest: digest! });
+          : await saveIdentityChange(deps, { change: request.action === "add_member" || request.action === "link_member" ? member! : await withAccounts(request, session.orgId), caller, digest: digest! });
     if (!outcome.ok) {
       if (outcome.status >= 409 && outcome.error !== "exists" && outcome.error !== "changed" && outcome.error !== "last_admin")
         console.error(`identities: save refused (${outcome.error}) on ${publicRepo}`);

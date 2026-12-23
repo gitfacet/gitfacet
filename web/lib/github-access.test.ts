@@ -146,20 +146,20 @@ test("connecting GitHub covers the repositories of that installation only, for t
 });
 
 test("the check comes back to the page it started from, on success and on refusal", async () => {
-  const from = "/acme/settings/team?tab=identities";
+  const from = "/acme/settings/team";
   for (const [access, tail] of [[WRITER, ""], [null, "&github_error=no_write_access"]] as const) {
     const { d } = deps(access);
     const out = await startAccessCheck(session, "repo_1", from, d);
     const state = new URL(out!.redirect).searchParams.get("state");
     const end = await handleAccessCallback({ code: "code", state }, { userId: "user_a" }, out!.cookies[0].value, d);
-    assert.equal(end.redirect, `${from}&setup=repo_1${tail}`);
+    assert.equal(end.redirect, `${from}?setup=repo_1${tail}`);
   }
   assert.equal(setupPath("repo_1", "/acme/gh/acme/brain"), "/acme/gh/acme/brain?setup=repo_1");
 });
 
 test("only GitFacet's own pages are accepted as a return address", () => {
-  for (const ok of ["/acme/settings/team?tab=services", "/acme/gh/o/r.x", "/acme/gh/o/r/read"]) assert.equal(returnPath(ok), ok);
-  for (const bad of [null, "", "//evil.example/gh/o/r", "https://evil.example/gh/o/r", "/\\evil.example/gh/o/r", "/acme/gh/o/r\n", "/acme/gh/o/r?x=1", "/acme/gh/o/r#x", "/api/github/install", "/acme/settings/team?tab=identities&x=1"])
+  for (const ok of ["/acme/settings/team", "/acme/gh/o/r.x", "/acme/gh/o/r/read"]) assert.equal(returnPath(ok), ok);
+  for (const bad of [null, "", "//evil.example/gh/o/r", "https://evil.example/gh/o/r", "/\\evil.example/gh/o/r", "/acme/gh/o/r\n", "/acme/gh/o/r?x=1", "/acme/gh/o/r#x", "/api/github/install", "/acme/settings/team?tab=identities"])
     assert.equal(returnPath(bad), null, String(bad));
   assert.equal(setupPath("repo_1", "//evil.example"), "/onboarding?step=repos&setup=repo_1");
 });

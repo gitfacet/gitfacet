@@ -140,6 +140,15 @@ function editFor(dir: DirectoryFile | null, change: DirectoryChange, root: strin
   return grants.length ? { ...edit, files: [...edit.files, { path: ROOT_PERMISSIONS, text: grantRoot(root, grants) }] } : edit;
 }
 
+/**
+ * Linking the admin's own entry to someone else's account would hand over their rights and lock them
+ * out: refused, whoever the account belongs to.
+ */
+function checkOwnEntry(change: DirectoryChange, me: string, caller: Caller) {
+  if (change.action === "link_member" && change.name === me && change.sub !== caller.sub)
+    throw new IdentityError("invalid", "This is your own entry: it can only be linked to your account.");
+}
+
 /** What a person reviews for a change to the directory (and the root rules, for an admin). */
 function planChange(dir: DirectoryFile | null, change: DirectoryChange, root: string | null): { changes: FileChange[]; message: string } {
   const edit = editFor(dir, change.action === "add_service" ? { ...change, sub: UNASSIGNED } : change, root);
@@ -160,6 +169,7 @@ export async function previewIdentityChange(deps: IdentityReadDeps, req: { chang
     const head = await deps.loadHead();
     const who = mayEditDirectory(head.model, req.caller);
     if (!who.ok) return who;
+    checkOwnEntry(req.change, who.me, req.caller);
     const [dir, root] = await Promise.all([directoryAt(deps, head.sha, head.model), newGrants(req.change).length ? rootAt(deps, head.sha, head.model) : null]);
     const { changes, message } = planChange(dir, req.change, root);
     return { ok: true, preview: commitPreview(changes, message) };
@@ -197,6 +207,7 @@ export async function saveIdentityChange(
         if (plan.digest !== req.change.digest) throw new IdentityError("changed", CHANGED_MESSAGE);
         edit = plan.edit;
       } else {
+        checkOwnEntry(req.change, who.me, req.caller);
         const root = newGrants(req.change).length ? await rootAt(deps, head.sha, head.model) : null;
         if (req.digest !== undefined) {
           const { changes, message } = planChange(dir, req.change, root);

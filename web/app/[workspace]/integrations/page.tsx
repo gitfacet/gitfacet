@@ -1,10 +1,9 @@
 import { headers } from "next/headers";
 import { notFound } from "next/navigation";
-import { BookOpen, Eye, Lock, PlugZap, Unplug } from "lucide-react";
+import { BookOpen, Eye, Lock, Unplug } from "lucide-react";
 import { AssistantTabs } from "@/components/integrations/assistant-tabs";
 import { CopyCommand } from "@/components/dashboard/copy-command";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { ActivateWorkspace } from "@/components/workspace/activate-workspace";
 import { mcpResource, protectedResourceUrl } from "@/lib/mcp";
 import { workspaceAccess } from "@/lib/server/workspace";
 
@@ -18,27 +17,19 @@ async function requestLike(): Promise<Request> {
   return new Request(`${proto}://${host}/`);
 }
 
-/** /<workspace>/integrations: how any member connects their own AI assistant to the workspace. */
+/** /<workspace>/integrations (AI assistant): how any member connects their own AI assistant to the workspace. */
 export default async function IntegrationsPage({ params }: { params: Promise<{ workspace: string }> }) {
   const { workspace: slug } = await params;
   const access = await workspaceAccess(slug);
-  if (access.kind === "none") notFound();
-  if (access.kind === "switch") return <ActivateWorkspace orgId={access.workspace.orgId} name={access.workspace.name} />;
+  if (access.kind !== "active") notFound(); // the layout switches workspace when needed
   const { workspace } = access;
   const request = await requestLike();
 
   return (
-    <main className="mx-auto w-full max-w-3xl space-y-6 px-4 py-8 sm:px-6">
-      <div className="space-y-1">
-        <p className="text-sm text-muted-foreground">{workspace.name}</p>
-        <h1 className="flex items-center gap-2 text-2xl font-semibold tracking-tight">
-          <PlugZap className="size-6" />
-          Use GitFacet with your AI assistant
-        </h1>
-        <p className="text-muted-foreground">
-          Connect Claude, ChatGPT or another assistant to {workspace.name}&apos;s documents, then ask questions in your own words.
-        </p>
-      </div>
+    <>
+      <p className="text-sm text-muted-foreground">
+        Connect Claude, ChatGPT or another assistant to {workspace.name}&apos;s documents, then ask questions in your own words. You sign in as yourself.
+      </p>
 
       <Card>
         <CardHeader>
@@ -75,7 +66,7 @@ export default async function IntegrationsPage({ params }: { params: Promise<{ w
             </li>
             <li className="flex gap-3">
               <Lock className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-              <span>Read only: your assistant can&apos;t change, add or delete anything.</span>
+              <span>It can&apos;t change your documents. It can only open, comment on, review, close or merge pull requests if you allow that when you connect it.</span>
             </li>
             <li className="flex gap-3">
               <Unplug className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
@@ -86,6 +77,6 @@ export default async function IntegrationsPage({ params }: { params: Promise<{ w
           </ul>
         </CardContent>
       </Card>
-    </main>
+    </>
   );
 }

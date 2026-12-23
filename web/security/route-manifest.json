@@ -270,7 +270,37 @@
     "contentExposure": "filtered-facet-only"
   },
   {
+    "file": "app/[workspace]/integrations/git/page.tsx",
+    "kind": "page",
+    "surface": "workspace-member",
+    "auth": "requireSession",
+    "tenantGuard": "workspaceAccess",
+    "aclGuard": "myReadableRepos",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "metadata-only"
+  },
+  {
     "file": "app/[workspace]/integrations/page.tsx",
+    "kind": "page",
+    "surface": "workspace-member",
+    "auth": "requireSession",
+    "tenantGuard": "workspaceAccess",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/[workspace]/integrations/service-accounts/page.tsx",
+    "kind": "page",
+    "surface": "workspace-member",
+    "auth": "requireSession",
+    "tenantGuard": "workspaceAccess",
+    "aclGuard": "myReadableRepos",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/[workspace]/integrations/tokens/page.tsx",
     "kind": "page",
     "surface": "workspace-member",
     "auth": "requireSession",

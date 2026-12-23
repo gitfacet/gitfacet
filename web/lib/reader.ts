@@ -1,6 +1,7 @@
 // Read-only view of a repository, filtered by the signed-in person's rights (zero dependencies,
 // importable on server and client). The tree only holds what `visibilityMap` lets them see: files
 // they can read, and the folders leading to them.
+import { IDENTITIES_PATH, USERS_PATH } from "./identities.ts";
 import { baseName, directoryName, parentDir, resolve, visibilityMap, type RepoModel } from "./acl.ts";
 import { isValidRepo } from "./repo-token.ts";
 import type { RepoRecord } from "./store.ts";
@@ -60,6 +61,11 @@ export function findNode(root: ReaderNode, path: string): ReaderNode | null {
     cur = cur.children?.find((c) => c.path === p);
   }
   return cur ?? null;
+}
+
+/** The repository's directory of identities, if the reader sees it: an unseen one isn't named. */
+export function directoryFile(tree: ReaderNode): string | undefined {
+  return [IDENTITIES_PATH, USERS_PATH].find((p) => findNode(tree, p));
 }
 
 /** Whether `user` may read the contents of file `path` (at least `read`). */

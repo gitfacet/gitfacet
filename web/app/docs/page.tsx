@@ -486,8 +486,8 @@ grants:
             to protect one file, move it into its own subfolder.
           </p>
           <Note>
-            The repository page in GitFacet has a <strong>View as</strong> selector that shows, for any person, the role on each folder and
-            the exact rules that produced it.
+            Workspace admins who also administer the repository have a <strong>View as</strong> selector in the web reader, under{" "}
+            <strong>Repository settings</strong>. It shows the repository as another person sees it, limited to what the admin can open too.
           </Note>
         </section>
 
@@ -529,7 +529,7 @@ identities:
     sub: mch_3def             # its machine id`}</Pre>
           <p>
             A service account&apos;s name starts with <Code>agent-</Code>. It signs in with short-lived machine tokens created from
-            the team settings, is never a repository admin, gets at most <Code>write</Code> (even through <Code>@all</Code> or a group),
+            the repository&apos;s People &amp; service accounts page, is never a repository admin, gets at most <Code>write</Code> (even through <Code>@all</Code> or a group),
             and can join groups and inherit <Code>@all</Code> grants just like a person. Repositories created before this format may still have{" "}
             <Code>.org/users.yaml</Code> (<Code>version: 2</Code>, <Code>users:</Code>); it keeps working, and the first change from the
             app renames it.
@@ -606,7 +606,7 @@ grants:
           <p>
             CI jobs and agents clone and push as a <strong>service account</strong> (<Code>agent-…</Code> in{" "}
             <Code>.org/identities.yaml</Code>), with only the folders you grant it by name. In{" "}
-            <strong>Settings → Team → Identities</strong>, open <strong>Client secrets</strong> on the service account: it shows the
+            the repository&apos;s <strong>People &amp; service accounts</strong> page (<Code>.org/identities</Code>), find <strong>Client secrets</strong> on the service account: it shows the
             account&apos;s client ID and creates secrets, each shown once. Store the secret in your CI&apos;s secret store as{" "}
             <Code>GITFACET_CLIENT_SECRET</Code>.
           </p>
@@ -756,7 +756,7 @@ grants:
           <H2 id="connect-claude">Connect your AI assistant</H2>
           <p>
             Claude, ChatGPT and other AI assistants can read the same filtered view as a GitFacet clone through the MCP connector.
-            Open <Link href="/integrations" className="underline underline-offset-4">Integrations</Link> in your workspace menu: it shows your
+            Open <Link href="/integrations" className="underline underline-offset-4">Integrations</Link> in the top bar, then AI assistant: it shows your
             workspace&apos;s connector address and the steps for each assistant. Access is checked again on every call, so removing a person
             from the workspace takes effect immediately.
           </p>

@@ -24,7 +24,7 @@ export function ConnectRepo({
 }) {
   return (
     <Tabs defaultValue={defaultTab}>
-      <TabsList aria-label="Setup method">
+      <TabsList aria-label="Setup method" className="max-w-full justify-start overflow-x-auto">
         <TabsTrigger value="manual">
           <Terminal />
           Set up manually

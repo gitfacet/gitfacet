@@ -22,7 +22,7 @@ import {
   workspacePath,
 } from "@/lib/workspace-paths";
 import { ActivateWorkspace } from "@/components/workspace/activate-workspace";
-import Explorer from "@/app/explorer";
+import { BrowseRepo } from "@/components/workspace/browse-repo";
 import { currentIdentity, currentSession } from "@/lib/server/session";
 import { readerContextCore } from "@/lib/server/reader";
 import { AddYourself } from "@/components/onboarding/add-yourself";
@@ -37,12 +37,8 @@ export default async function ReplicaPage({
 }: {
   params: Promise<{ workspace: string; owner: string; repo: string }>;
   searchParams: Promise<{
-    path?: string;
-    as?: string;
-    view?: string;
     setup?: string;
     github_error?: string;
-    branch?: string;
   }>;
 }) {
   const [{ workspace: slug, owner, repo }, sp] = await Promise.all([
@@ -71,10 +67,10 @@ export default async function ReplicaPage({
     repo: record,
     appOrigin: appUrl(),
   });
-  let explorer: React.ReactNode;
+  let browse: React.ReactNode;
   let offerSetup = false;
   if (!record.enabled) {
-    explorer = (
+    browse = (
       <p className="text-sm text-muted-foreground">
         This repository isn&apos;t served by GitFacet. An admin can enable it
         from the dashboard.
@@ -84,43 +80,19 @@ export default async function ReplicaPage({
     const admin = (await currentSession())?.orgRole === "org:admin";
     try {
       const identity = await currentIdentity();
-      const ctx = identity ? await readerContextCore(identity, workspace.slug, fullName, { workspace, record }, sp.branch, { includeBranches: true }) : { kind: "none" as const };
-      if (sp.branch && sp.branch !== record.defaultBranch && ctx.kind === "none") throw new Error("invalid branch");
+      const ctx = identity ? await readerContextCore(identity, workspace.slug, fullName, { workspace, record }, undefined, { includeBranches: true }) : { kind: "none" as const };
       if (ctx.kind === "empty") {
         offerSetup = admin;
-        explorer = <p className="text-sm text-muted-foreground">This repository is empty.</p>;
+        browse = <p className="text-sm text-muted-foreground">This repository is empty.</p>;
       } else if (ctx.kind !== "ok") {
         throw new Error("facet unavailable");
       } else {
         offerSetup = !ctx.me && admin;
-        explorer = (
-        <Explorer
-          model={ctx.model}
-          sha={ctx.sha}
-          repo={{
-            owner,
-            name: repo,
-            url: `${githubWebUrl()}/${record.githubRepo}`,
-            readerBase: readerPath(workspace.slug, record.githubRepo),
-            permissionsUrl: `/api/org/repos/${record.id}/permissions`,
-            branch: ctx.branch,
-            defaultBranch: record.defaultBranch,
-            branches: ctx.branches ?? [{ name: record.defaultBranch, facet_commit: "" }],
-          }}
-          initialPath={sp.path ?? ""}
-          initialAs={sp.as ?? ""}
-          initialView={sp.view ?? ""}
-          branch={ctx.branch}
-          defaultBranch={record.defaultBranch}
-          branches={ctx.branches ?? [{ name: record.defaultBranch, facet_commit: "" }]}
-          currentUser={ctx.me ?? ""}
-        />
-        );
+        browse = <BrowseRepo href={readerPath(workspace.slug, record.githubRepo)} defaultBranch={record.defaultBranch} branches={ctx.branches ?? []} />;
       }
     } catch (err) {
-      if ((err as Error).message === "invalid branch") notFound();
-      console.error("explorer:", (err as Error).message);
-      explorer = <p className="text-sm text-muted-foreground">This repository&apos;s contents are temporarily unavailable. Try again in a moment.</p>;
+      console.error("repository page:", (err as Error).message);
+      browse = <p className="text-sm text-muted-foreground">This repository&apos;s contents are temporarily unavailable. Try again in a moment.</p>;
     }
   }
 
@@ -160,6 +132,7 @@ export default async function ReplicaPage({
             </a>
           </p>
         </div>
+        {browse}
         {record.enabled && <Link className="inline-flex items-center gap-1.5 text-sm font-medium hover:underline" href={`${replicaPath(workspace.slug, record.githubRepo)}/pulls`}>Pull requests</Link>}
         {offerSetup && (
           <div className="rounded-lg border bg-muted/30 px-4 py-3 text-sm">
@@ -196,7 +169,6 @@ export default async function ReplicaPage({
           </Card>
         )}
       </div>
-      <div className="mt-6">{explorer}</div>
     </div>
   );
 }

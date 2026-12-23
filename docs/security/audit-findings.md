@@ -128,7 +128,7 @@ To be preserved; the security tests must prove it and prevent any regression.
 ### SEC-29 — Web: any workspace member could read every file of a private repository (rights checked in the browser only)
 
 - **Severity:** CRITICAL. **Confidence:** confirmed by reading. Found on December 11, 2026, after this audit: the route was added in `da45ce0` (December 9, 2026), after the audited commit `e22268e`.
-- **Where:** `web/app/api/org/repos/[id]/raw/route.ts` (removed); its only caller was the `FilePreview` card of [explorer.tsx](../../web/app/explorer.tsx).
+- **Where:** `web/app/api/org/repos/[id]/raw/route.ts` (removed); its only caller was the `FilePreview` card of `web/app/explorer.tsx` (since removed).
 - **Defect.** `GET /api/org/repos/<id>/raw?sha=<commit>&path=<file>` read any file with the installation token and returned its text. The server only checked that the caller belonged to the workspace that owns the repository, and that the repository was enabled. It never resolved the caller's rights in `.permissions`. The only rights check (`canRead`) ran in the explorer, in the browser, and only decided whether to *show* the preview card.
 - **Scenario.**
   1. A workspace member with no rights on `hr/` opens the repository page. The explorer receives the full tree, so the path `hr/salary-grid.md` is known (names are shown by design).
@@ -138,6 +138,7 @@ To be preserved; the security tests must prove it and prevent any regression.
 - **Fix (done).** The route and the `FilePreview` card are removed. File contents are now only served by the read-only reader (`/<workspace>/gh/<owner>/<repo>/read/...`), which renders on the server and calls `canReadFile` (the same `resolve` as the gateway) for the signed-in person before fetching any file from GitHub. A file that is hidden and a file that does not exist get the same answer. The explorer links to the reader instead of previewing.
 - **Rule, so it does not happen again.** A permission check in the browser is display only. Every server route or server component that returns repository content (file text, a tree, a diff, a search result) resolves the **caller's own** rights on the server, for the exact path, before reading the content from GitHub. "View as" or admin views never widen what the server returns. A new route of this kind needs a test showing that a member without rights gets nothing.
 - **Still open (not content, lower severity).** The explorer sends every member the full tree and the text of all `.permissions` files, so the names of hidden files and the rules are visible to everyone in the workspace. This is the current design ("names stay visible"); whether it should be filtered like the gateway does (SEC-25 covers hidden folder names in logs) is to be decided.
+- **Update, December 23, 2026.** The explorer is removed, so this no longer applies. Its "View as" moved to the reader ([view-as.ts](../../web/lib/view-as.ts)), for workspace admins who also administer the repository. It is resolved on the server and shows only paths that both the admin and the chosen person can read.
 
 ---
 

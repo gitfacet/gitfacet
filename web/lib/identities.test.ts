@@ -570,3 +570,45 @@ test("view or edit access on the root is one grant each, and makes no repository
     assert.match(written.length ? seen.preview.message : "", new RegExp(`with ${access === "read" ? "view" : "edit"} access to the root folder`));
   }
 });
+
+test("linking binds an entry without an account, and never moves one to another account", async () => {
+  const iss = "https://app.test/api/auth";
+  const files = { ".org/identities.yaml": IDS, ".permissions": ROOT };
+  const link = (change: Partial<Extract<IdentityChange, { action: "link_member" }>>) => apply(files, { action: "link_member", name: "alice", sub: "user_a", iss, email: "alice@acme.test", ...change });
+  const edit = await link({});
+  assert.deepEqual(parseIdentities(edit.files[0].text!).find((i) => i.name === "alice"), { name: "alice", type: "user", admin: false, iss, sub: "user_a", email: undefined, owner: undefined });
+  assert.equal(edit.files.length, 1); // no access changes
+  await assert.rejects(link({ name: "bob" }), err("exists")); // already linked
+  await assert.rejects(link({ sub: "user_b" }), err("exists")); // that account is bob
+  await assert.rejects(link({ name: "nobody" }), err("not_found"));
+  assert.throws(() => parseRequest({ action: "link_member", name: "alice", userId: "mch_ci" }), err("invalid"));
+});
+
+test("only repository admins link accounts, and not their own entry to someone else", async () => {
+  const files = { ".org/identities.yaml": "version: 3\nidentities:\n  etienne:\n    email: etienne@acme.test\n  alice:\n    email: alice@acme.test\n  bob:\n    sub: user_b\n", ".permissions": ROOT };
+  let wrote = 0;
+  const deps = {
+    loadHead: async () => ({ sha: "a".repeat(40), model: await model(files) }),
+    readText: async (_: string, p: string) => (files as Record<string, string>)[p],
+    headSha: async () => "a".repeat(40),
+    createCommit: async () => (wrote++, { sha: "b".repeat(40) }),
+    compareAndSwap: async () => {},
+    statusOf: () => null,
+  } as IdentityDeps;
+  const change = { action: "link_member" as const, name: "alice", sub: "user_a" };
+  const bob = { sub: "user_b", emails: [] };
+  const stranger = { sub: "user_x", emails: [] };
+  for (const caller of [bob, stranger]) {
+    const preview = await previewIdentityChange(deps, { change, caller });
+    assert.equal(!preview.ok && preview.status, 403);
+    assert.ok(!("preview" in preview)); // the diff is repository content
+    const saved = await saveIdentityChange(deps, { change, caller });
+    assert.equal(!saved.ok && saved.status, 403);
+  }
+  const etienne = { sub: "user_e", emails: ["etienne@acme.test"] };
+  const own = await saveIdentityChange(deps, { change: { ...change, name: "etienne" }, caller: etienne });
+  assert.equal(!own.ok && own.status, 422);
+  assert.equal(wrote, 0);
+  assert.equal((await saveIdentityChange(deps, { change, caller: etienne })).ok, true);
+  assert.equal(wrote, 1);
+});

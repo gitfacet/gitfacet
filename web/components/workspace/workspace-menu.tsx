@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { authClient } from "@/lib/auth-client";
-import { Check, ChevronsUpDown, Loader2, LogOut, PlugZap, Plus, Settings, Users } from "lucide-react";
+import { Check, ChevronsUpDown, Loader2, LogOut, Plus, Settings, ShieldCheck, Users } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { clearAccessMemory } from "@/lib/access-memory";
 
@@ -39,7 +39,8 @@ function OrgAvatar({ name, imageUrl, className }: { name: string; imageUrl?: str
 const panel = "absolute z-50 mt-1 w-64 overflow-hidden rounded-lg border bg-popover p-1 text-popover-foreground shadow-md";
 const item = "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm outline-none hover:bg-muted focus-visible:bg-muted disabled:opacity-50";
 
-export function WorkspaceSwitcher() {
+/** The workspace: its settings and members, and the others to switch to. Only shows what the person can use. */
+export function WorkspaceSwitcher({ admin, canCreate }: { admin: boolean; canCreate: boolean }) {
   const router = useRouter();
   const { data: organization, isPending: orgPending } = authClient.useActiveOrganization();
   const { data: organizations, isPending } = authClient.useListOrganizations();
@@ -81,14 +82,13 @@ export function WorkspaceSwitcher() {
         <div role="menu" className={cn(panel, "right-0")}>
           {organization && (
             <>
-              <button role="menuitem" type="button" className={item} onClick={() => go("/settings")}>
-                <Settings className="size-4" /> Workspace settings
-              </button>
+              {admin && (
+                <button role="menuitem" type="button" className={item} onClick={() => go("/settings")}>
+                  <Settings className="size-4" /> Settings
+                </button>
+              )}
               <button role="menuitem" type="button" className={item} onClick={() => go("/team")}>
-                <Users className="size-4" /> Team
-              </button>
-              <button role="menuitem" type="button" className={item} onClick={() => go("/integrations")}>
-                <PlugZap className="size-4" /> Integrations
+                <Users className="size-4" /> Members
               </button>
               <div className="my-1 h-px bg-border" />
             </>
@@ -107,22 +107,23 @@ export function WorkspaceSwitcher() {
               </button>
             ))
           )}
-          <div className="my-1 h-px bg-border" />
-          <button
-            role="menuitem"
-            type="button"
-            className={item}
-            onClick={() => go("/onboarding?step=workspace&new=1")}
-          >
-            <Plus className="size-4" /> New workspace
-          </button>
+          {canCreate && (
+            <>
+              <div className="my-1 h-px bg-border" />
+              <button role="menuitem" type="button" className={item} onClick={() => go("/onboarding?step=workspace&new=1")}>
+                <Plus className="size-4" /> New workspace
+              </button>
+            </>
+          )}
         </div>
       )}
     </div>
   );
 }
 
-export function UserMenu() {
+/** The signed-in person. GitFacet staff also get the platform console here, apart from workspace admin. */
+export function UserMenu({ platformAdmin }: { platformAdmin: boolean }) {
+  const router = useRouter();
   const { data } = authClient.useSession();
   const { open, setOpen, ref } = usePopover();
   const [busy, setBusy] = useState(false);
@@ -153,6 +154,19 @@ export function UserMenu() {
             {user.name && <p className="truncate text-xs text-muted-foreground">{user.email}</p>}
           </div>
           <div className="my-1 h-px bg-border" />
+          {platformAdmin && (
+            <button
+              role="menuitem"
+              type="button"
+              className={item}
+              onClick={() => {
+                setOpen(false);
+                router.push("/admin");
+              }}
+            >
+              <ShieldCheck className="size-4" /> GitFacet admin
+            </button>
+          )}
           <button
             role="menuitem"
             type="button"

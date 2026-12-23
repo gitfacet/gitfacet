@@ -1,4 +1,4 @@
-// POST /api/org/repos/[id]/permissions — saves a folder's access from the explorer as one commit on the
+// POST /api/org/repos/[id]/permissions — saves a folder's access from the reader's Permissions menu as one commit on the
 // served branch. Body: { dir, baseText, inherit, grants: [{ principal, role }] }, with `preview: true`
 // to get the diff without writing anything, or the `digest` of that preview to commit it.
 // The commit is built on the exact head whose rights were checked and the branch is moved with a

@@ -1,5 +1,5 @@
 // Directory of identities (`.org/identities.yaml`): the people and service accounts a repository
-// knows, edited from the team settings. Pure: reading, validating and rewriting the YAML, with the
+// knows, edited from its own page in the reader. Pure: reading, validating and rewriting the YAML, with the
 // same rules as the gateway (server/crates/acl/src/parse.rs), so an edit the gateway would refuse
 // is refused here first. Comments and order in the file are kept.
 import { isMap, isScalar, parseDocument, type Document, type YAMLMap } from "yaml";
@@ -59,6 +59,8 @@ function issuersMayOverlap(a: string | undefined, b: string | undefined): boolea
   return !na || !nb || na === nb;
 }
 
+/** Short address of the directory's page in the reader, whichever file the repository uses. */
+export const DIRECTORY_ALIAS = ".org/identities";
 export const isDirectoryPath = (p: string) => p === IDENTITIES_PATH || p === USERS_PATH;
 
 /** Entries of the directory, current (`identities:`) or legacy (`users:`) format. */
@@ -95,6 +97,8 @@ export class IdentityError extends Error {
 export type IdentityRequest =
   | { action: "add_user"; name: string; email: string; access: RootAccess; account?: Account }
   | { action: "add_member"; name: string; userId: string; access: RootAccess }
+  /** Binds an entry already there, not linked to any account yet, to a member's account. */
+  | { action: "link_member"; name: string; userId: string }
   | { action: "add_service"; name: string; owner?: string }
   /** Several invited people in one commit, all with the same `access`. */
   | { action: "add_users"; people: { name: string; email: string; account?: Account }[]; access: RootAccess }
@@ -135,6 +139,7 @@ export type IdentityChange =
   | { action: "remove"; name: string }
   /** `email` is only compared with the entries already there, never written. */
   | { action: "add_member"; name: string; access: RootAccess; sub: string; iss?: string; email?: string }
+  | { action: "link_member"; name: string; sub: string; iss?: string; email?: string }
   | { action: "add_service"; name: string; owner?: string; sub: string; iss?: string };
 
 /** Changes that only touch the directory; a removal also clears rules (lib/identity-removal.ts). */
@@ -167,6 +172,11 @@ export function parseRequest(body: unknown, preview = false): IdentityRequest {
       const userId = typeof b.userId === "string" ? b.userId : "";
       if (!USER_ID_RE.test(userId)) throw new IdentityError("invalid", "Unknown member.");
       return { action: "add_member", name, userId, access: accessOf(b) };
+    }
+    case "link_member": {
+      const userId = typeof b.userId === "string" ? b.userId : "";
+      if (!USER_ID_RE.test(userId)) throw new IdentityError("invalid", "Unknown member.");
+      return { action: "link_member", name, userId };
     }
     case "add_service": {
       const owner = typeof b.owner === "string" ? b.owner.trim() : "";
@@ -241,6 +251,29 @@ export function applyChange(dir: DirectoryFile | null, change: IdentityChange): 
       if (taken) throw new IdentityError("exists", `This person is already in the directory as ${taken.name}.`);
       entries.set(change.name, doc.createNode({ ...(change.iss ? { iss: change.iss } : {}), sub: change.sub }));
       message = `chore(org): add ${change.name} to ${IDENTITIES_PATH}${accessNote(change.access)}`;
+      break;
+    }
+    case "link_member": {
+      const target = byName.get(change.name);
+      if (!target || target.type !== "user") throw new IdentityError("not_found", `${change.name} isn't a person of the directory.`);
+      // Never moves a name, and the rights that come with it, from one account to another.
+      if (target.sub) throw new IdentityError("exists", `${change.name} is already linked to an account.`);
+      const taken = current.find(
+        (i) =>
+          i.name !== change.name &&
+          i.type === "user" &&
+          issuersMayOverlap(i.iss, change.iss) &&
+          (i.sub ? i.sub === change.sub : !!change.email && i.email === change.email),
+      );
+      if (taken) throw new IdentityError("exists", `This person is already in the directory as ${taken.name}.`);
+      const entry = entries.get(change.name, true);
+      if (isMap(entry)) {
+        entry.delete("email");
+        if (change.iss) entry.set("iss", change.iss);
+        else entry.delete("iss");
+        entry.set("sub", change.sub);
+      } else entries.set(change.name, doc.createNode({ ...(change.iss ? { iss: change.iss } : {}), sub: change.sub }));
+      message = `chore(org): link ${change.name} to their GitFacet account`;
       break;
     }
     case "add_service": {

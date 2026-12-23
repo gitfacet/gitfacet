@@ -128,12 +128,3 @@ export async function changeMemberRole(ctx: TeamCtx, userId: string, body: unkno
   if (target.role !== role) await client.setRole(orgId!, userId, role as Role);
   return { status: 200, body: { ok: true, role } };
 }
-
-/** Sections of the team settings page, in order. The first one opens by default. */
-export const TEAM_TABS = [
-  { id: "people", label: "People" },
-  { id: "services", label: "Service accounts" },
-  { id: "identities", label: "Identities" },
-] as const;
-export type TeamTab = (typeof TEAM_TABS)[number]["id"];
-export const teamTab = (v: unknown): TeamTab => TEAM_TABS.find((t) => t.id === v)?.id ?? "people";

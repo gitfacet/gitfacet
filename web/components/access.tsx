@@ -5,7 +5,7 @@ import type { Role } from "@/lib/acl";
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
 
-// Building blocks of the sharing panel, shared by the repository explorer and the public home page.
+// Building blocks of the sharing panel, shared by the reader's Permissions menu and the public home page.
 
 export function Avatar({ name, className }: { name: string; className?: string }) {
   const hue = [...name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7);
