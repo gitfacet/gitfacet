@@ -60,7 +60,8 @@ A link to a folder is refused: what is behind it would change with each file add
 - A commit that breaks a link the pusher can see (hop moved, deleted or narrowed) is refused until
   the link is updated or removed. If the pusher cannot see that link, the push goes through
   without mentioning it and the link leaves every facet.
-- Writing over a link masked for the pusher is refused as `unauthorized`, like any hidden path.
+- Changing, replacing or deleting a link masked for the pusher is refused as `unauthorized`, like any
+  hidden path. A pusher whose facet shows the link can change it, even if other readers cannot see it.
 - Merging a filtered pull request applies the same checks to the target branch.
 
 ### Projection, replay and reads

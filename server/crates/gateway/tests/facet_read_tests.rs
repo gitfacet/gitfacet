@@ -1993,3 +1993,82 @@ async fn facet_reads_follow_a_symlink_only_inside_the_callers_facet() {
     }
     assert!(refusals.windows(2).all(|pair| pair[0] == pair[1]));
 }
+
+/// A pull request built upstream may carry changes to a link its merger is not shown. Merging it
+/// must leave that link as it is, whatever the strategy, while visible links stay editable.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_merge_never_touches_a_masked_symlink() {
+    let f = start_fixture(false).await;
+    let seed = f._root.path().join("seed");
+    let bare = f._root.path().join("upstream.git");
+    let push = |refspec: &str| git(&seed, &["push", "-q", bare.to_str().unwrap(), refspec]);
+    for (link, target) in [
+        ("eng/link.md", "doc.md"),
+        ("eng/leak", "../secret/flag.txt"),
+    ] {
+        std::os::unix::fs::symlink(target, seed.join(link)).unwrap();
+        git(&seed, &["add", "--", link]);
+    }
+    let base = commit_files(
+        &seed,
+        &[(
+            ".permissions",
+            "version: 2\nsymlinks: intra-facet\ngrants:\n  alice: admin\n  carol: read\n",
+        )],
+        "links",
+    );
+    push("HEAD:main");
+
+    // The link each branch removes, and the file it adds.
+    let branches = [
+        ("overwrite", "eng/leak", Some("eng/leak")),
+        ("delete", "eng/leak", None),
+        ("folder", "eng/leak", Some("eng/leak/file.md")),
+        ("visible", "eng/link.md", Some("eng/link.md")),
+    ];
+    for (branch, link, file) in branches {
+        git(&seed, &["reset", "-q", "--hard", &base]);
+        git(&seed, &["rm", "-q", "--", link]);
+        // A second file, so that the change is never only about the link.
+        let mut files = vec![("eng/doc.md", "edited")];
+        files.extend(file.map(|path| (path, "replaced")));
+        commit_files(&seed, &files, branch);
+        push(&format!("HEAD:{branch}"));
+    }
+    let prepare = |who: &'static str, branch: &'static str, strategy: &'static str| {
+        let f = &f;
+        async move {
+            let mut item = json!({"source":branch,"target":"main"});
+            item["expected"] = pr(f, who, item.clone()).await["evidence"].clone();
+            assert!(item["expected"].is_object(), "{who} {branch}");
+            item["strategy"] = json!(strategy);
+            (pr(f, who, item.clone()).await, item)
+        }
+    };
+    for strategy in ["rebase", "squash", "merge"] {
+        for branch in ["overwrite", "delete", "folder"] {
+            let (refused, _) = prepare("dave", branch, strategy).await;
+            assert_eq!(
+                refused,
+                json!({"outcome":"refused"}),
+                "dave {branch} {strategy}"
+            );
+            // Alice reads the target too: that facet shows the link, so Alice may repair it.
+            let (prepared, _) = prepare("alice", branch, strategy).await;
+            assert!(
+                prepared["intended"].is_string(),
+                "alice {branch} {strategy}: {prepared}"
+            );
+        }
+    }
+    assert_eq!(git(&bare, &["rev-parse", "main"]), base);
+
+    let (prepared, mut item) = prepare("dave", "visible", "merge").await;
+    item["publish"] = prepared["intended"].clone();
+    assert_eq!(pr(&f, "dave", item).await["outcome"], "merged");
+    let entry = |path: &str| git(&bare, &["ls-tree", "main", "--", path]);
+    assert!(entry("eng/link.md").starts_with("100644 "));
+    assert!(entry("eng/leak").starts_with("120000 "));
+    assert_eq!(git(&bare, &["show", "main:eng/leak"]), "../secret/flag.txt");
+}

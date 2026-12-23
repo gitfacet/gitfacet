@@ -847,17 +847,44 @@ struct LinkState {
     nodes: BTreeMap<String, Node>,
     /// Links that respect the contract, with their chain.
     usable: BTreeMap<String, Vec<String>>,
+    /// Links absent from the pusher's facet at H, fixed for the push. Not the complement of
+    /// `usable`: a facet shows a link when that very reader, not every one, can read its chain.
+    masked: BTreeSet<String>,
 }
 
 impl LinkState {
-    fn new(links: &UpstreamLinks, main: bool, files: &BTreeSet<&str>, acl: &Acl) -> Self {
+    /// `hidden` holds, on a side branch, every path missing from the pusher's view of it.
+    fn new(
+        links: &UpstreamLinks,
+        main: bool,
+        files: &BTreeSet<&str>,
+        acl: &Acl,
+        user: &str,
+        hidden: &BTreeSet<&str>,
+    ) -> Self {
+        let is_file = |p: &str| files.contains(p);
+        let shown = |link: &str| {
+            if !main {
+                return !hidden.contains(link);
+            }
+            acl.symlink_policy() == SymlinkPolicy::IntraFacet
+                && chain_of(&links.nodes, is_file, link)
+                    .is_some_and(|chain| chain.iter().all(|p| acl.file_role(user, p).is_some()))
+        };
+        let masked = links
+            .nodes
+            .iter()
+            .filter(|(p, node)| matches!(node, Node::Link(_)) && !shown(p))
+            .map(|(p, _)| p.clone())
+            .collect();
         let mut state = Self {
             branch_policy: (!main).then_some(links.policy),
             nodes: links.nodes.clone(),
             usable: BTreeMap::new(),
+            masked,
         };
         if state.allowed(acl) {
-            state.usable = usable_links(&state.nodes, |p| files.contains(p), acl);
+            state.usable = usable_links(&state.nodes, is_file, acl);
         }
         state
     }
@@ -869,19 +896,39 @@ impl LinkState {
                 .is_none_or(|p| p == SymlinkPolicy::IntraFacet)
     }
 
-    /// `path` would overwrite, replace or go through a link the pusher was not shown: a visible
-    /// link is deleted or modified by the commit itself.
+    /// The change would alter, replace or go through a link the pusher was not shown, or put a
+    /// file where a visible link stays. The diff is no proof that the pusher saw a link: merging
+    /// a pull request compares full upstream trees.
     fn covers_masked(&self, change: &Change, deleted: &BTreeSet<&str>) -> bool {
+        let path = change.path.as_str();
+        if self.masked.contains(path) {
+            return true;
+        }
         if change.new.is_none() || self.nodes.is_empty() {
             return false;
         }
-        let path = change.path.as_str();
-        let stays =
-            |p: &str| matches!(self.nodes.get(p), Some(Node::Link(_))) && !deleted.contains(p);
+        let stays = |p: &str| {
+            matches!(self.nodes.get(p), Some(Node::Link(_)))
+                && (self.masked.contains(p) || !deleted.contains(p))
+        };
         let (lower, upper) = descendant_bounds(path);
         prefixes(path).any(|p| (p != path || change.old.is_none()) && stays(p))
             || self.nodes.range(lower..upper).any(|(p, _)| stays(p))
     }
+}
+
+/// Every path from `link` to the file it reaches in the tree of `nodes` and regular files.
+fn chain_of(
+    nodes: &BTreeMap<String, Node>,
+    is_file: impl Fn(&str) -> bool,
+    link: &str,
+) -> Option<Vec<String>> {
+    let chain = resolve_chain(link, |p| {
+        let node = nodes.get(p).cloned();
+        Ok::<_, std::convert::Infallible>(node.or_else(|| is_file(p).then_some(Node::File)))
+    });
+    let Ok(chain) = chain;
+    chain.ok()
 }
 
 /// Links of `nodes` whose whole chain is usable under `acl`.
@@ -895,12 +942,7 @@ fn usable_links(
         .iter()
         .filter(|(_, node)| matches!(node, Node::Link(_)))
         .filter_map(|(link, _)| {
-            let chain = resolve_chain(link, |p| {
-                let node = nodes.get(p).cloned();
-                Ok::<_, std::convert::Infallible>(node.or_else(|| is_file(p).then_some(Node::File)))
-            });
-            let Ok(chain) = chain;
-            let chain = chain.ok()?;
+            let chain = chain_of(nodes, &is_file, link)?;
             audience.covers(&chain).then(|| (link.clone(), chain))
         })
         .collect()
@@ -989,8 +1031,16 @@ fn check_push_mode(
     let mut hidden_current: Option<BTreeSet<&str>> = None;
     let mut rights_acl_valid = true;
     let mut commit_states: Vec<(bool, Option<Acl>)> = Vec::with_capacity(commits.len());
-    let mut link_state =
-        links.map(|links| LinkState::new(links, workflow_authority, &base_files, base_acl));
+    let mut link_state = links.map(|links| {
+        LinkState::new(
+            links,
+            workflow_authority,
+            &base_files,
+            base_acl,
+            user,
+            hidden_links,
+        )
+    });
 
     for commit in commits {
         let atomic_admin = is_atomic_repository_admin_commit(&current_acl, user, commit);
@@ -3668,6 +3718,105 @@ mod tests {
             );
         }
         assert_eq!(l.why("bob", vec![add("dev/x/other", "n")]), vec![]);
+    }
+
+    /// Every way to alter the link at `path` when the diff base holds it, as in a pull request.
+    fn alterations(path: &str) -> Vec<Vec<Change>> {
+        let child = format!("{path}/f");
+        let mut file = relink(path, "x");
+        file.new = add(path, "n").new;
+        vec![
+            vec![file],
+            vec![relink(path, "./notes.md")],
+            vec![del(path, "l")],
+            vec![del(path, "l"), add(&child, "n")],
+        ]
+    }
+
+    #[test]
+    fn symlink_masked_from_the_pusher_is_never_altered_even_when_the_diff_shows_it() {
+        // The target is hidden from bob, then the link is broken for everyone.
+        let shared = Links::new(&[
+            ("dev/hidden", "../rh/direction/grille-salaires.md"),
+            ("dev/broken", "nope"),
+        ]);
+        // Without the opt-in, even a well-formed link is masked, for an administrator too.
+        let mut forbid = Links::new(&[("dev/lien", "notes.md")]);
+        let f = fx();
+        (forbid.f.rights, forbid.f.acl) = (f.rights, f.acl);
+        forbid.upstream.policy = SymlinkPolicy::Forbid;
+        for (l, user, path) in [
+            (&shared, "bob", "dev/hidden"),
+            (&shared, "bob", "dev/broken"),
+            (&forbid, "bob", "dev/lien"),
+            (&forbid, "antoine", "dev/lien"),
+        ] {
+            for changes in alterations(path) {
+                let expected: Vec<_> = changes
+                    .iter()
+                    .map(|c| (c.path.clone(), Unauthorized))
+                    .collect();
+                let refused: Vec<_> = l
+                    .why(user, changes.clone())
+                    .into_iter()
+                    .map(|r| (r.0, r.1))
+                    .collect();
+                assert_eq!(refused, expected, "{user} {changes:?}");
+            }
+            // A folder of the link cannot become a file either.
+            let r = l.why(user, vec![del(path, "l"), add("dev", "n")]);
+            assert_eq!(r.len(), 2, "{user} {path}: {r:?}");
+        }
+        // Turning links off does not hide, within the push, those the pusher already had.
+        let l = Links::new(&[("dev/lien", "notes.md")]);
+        let off = commit(vec![modify_text(
+            ".permissions",
+            &fx().rights[".permissions"],
+        )]);
+        let clean = commit(vec![del("dev/lien", "l")]);
+        assert_eq!(l.push("antoine", vec![off, clean]), vec![]);
+    }
+
+    #[test]
+    fn symlink_shown_to_the_pusher_can_be_altered() {
+        let l = Links::new(&[
+            ("dev/lien", "notes.md"),
+            ("rh/lien", "direction/grille-salaires.md"),
+        ]);
+        for changes in alterations("dev/lien") {
+            assert_eq!(l.why("bob", changes.clone()), vec![], "{changes:?}");
+        }
+        // Not every reader of rh/lien reads its target, so most facets mask it. The facet of
+        // carole shows it, so carole can repair or remove it.
+        assert_eq!(l.why("carole", vec![del("rh/lien", "l")]), vec![]);
+        assert_eq!(
+            l.why("carole", vec![relink("rh/lien", "politique-rh.md")]),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn symlink_on_a_side_branch_is_masked_when_the_pusher_does_not_see_it() {
+        let l = Links::new(&[("dev/lien", "notes.md")]);
+        for seen in [true, false] {
+            let visible: BTreeSet<&str> =
+                l.f.paths
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|p| l.f.acl.file_role("bob", p).is_some() && (seen || *p != "dev/lien"))
+                    .collect();
+            for changes in alterations("dev/lien") {
+                let refused = check_branch_push_with_links(
+                    &l.ctx("bob"),
+                    &[commit(changes.clone())],
+                    "refs/heads/topic",
+                    &l.f.paths,
+                    &visible,
+                    Some(&l.upstream),
+                );
+                assert_eq!(refused.is_empty(), seen, "{changes:?}: {refused:?}");
+            }
+        }
     }
 
     #[test]
