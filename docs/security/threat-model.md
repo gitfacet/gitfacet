@@ -161,7 +161,7 @@ Each property is testable; the right-hand column refers to the planned test in `
 | F1 | Stolen then replayed token | One-hour window, token not bound to the gateway: SEC-08. |
 | F1 | Memory exhaustion, slow connections, burst of pushes | **Not upheld**: SEC-04, 05, 15. |
 | F2 | Direct access to josh | Depends on the network: SEC-16. |
-| F4 | Symbolic link, submodule, `.gitmodules` in a push | **Upheld.** Links are refused by default; with `symlinks: intra-facet` in the root `.permissions`, only links whose every hop is readable by all readers of the link ([ADR-029](../adr/ADR-029-intra-facet-symlinks.md)). |
+| F4 | Symbolic link, submodule, `.gitmodules` in a push | **Upheld.** Links are refused by default; with `symlinks: intra-facet` in the root `.permissions`, only links whose every hop is readable by all readers of the link, and links straight to a folder of regular files that has exactly the same readers at any depth ([ADR-029](../adr/ADR-029-intra-facet-symlinks.md)). |
 | F4 | Object referenced but absent from the pack | **Not upheld**: SEC-03. |
 | F4 | Path name the filter cannot write | Lasting outage: SEC-14. |
 | F5 | Huge or slow JWKS response, burst of unknown `kid` | 30 s delay and 5 s timeout in place; size not bounded: SEC-22. |

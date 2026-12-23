@@ -10,7 +10,7 @@ use crate::push_policy::{
     validate_permissions, NO_ADMIN, NO_LOCAL_ADMIN, NO_SPECIAL_FILES, UNUSABLE_TARGET,
 };
 use crate::resolve::{base_name, parent_dir};
-use crate::symlink::{is_policy_path, resolve_chain, resolve_read_target, Audience, Node};
+use crate::symlink::{is_policy_path, resolve_read_target, Audience, LinkTree, Node};
 use crate::workflow::{is_workflow_variant, parse_workflow, workflow_dir_or_root};
 use crate::{parse_permissions, Acl, SymlinkPolicy};
 
@@ -89,19 +89,19 @@ fn symlink_policy(files: &[TreeFile]) -> SymlinkPolicy {
 /// Checks every symbolic link of a repository that allows them. Without valid rules (`acl`
 /// absent), readers cannot be compared: only the targets are.
 fn check_links(files: &[TreeFile], acl: Option<&Acl>, issues: &mut Vec<ValidationIssue>) {
-    let nodes: BTreeMap<&str, Node> = files
+    let special = files
         .iter()
+        .filter(|f| f.is_symlink || f.is_submodule)
         .map(|f| {
             let node = if f.is_submodule {
                 Node::Other
-            } else if f.is_symlink {
-                Node::Link(f.text.as_ref().map(|t| t.as_bytes().to_vec()))
             } else {
-                Node::File
+                Node::Link(f.text.as_ref().map(|t| t.as_bytes().to_vec()))
             };
-            (f.path.as_str(), node)
+            (f.path.clone(), node)
         })
         .collect();
+    let mut tree = LinkTree::new(files.iter().map(|f| f.path.as_str()).collect(), special);
     let mut audience = acl.map(Audience::new);
     for f in files
         .iter()
@@ -112,11 +112,9 @@ fn check_links(files: &[TreeFile], acl: Option<&Acl>, issues: &mut Vec<Validatio
             issue(issues, safe_path(&f.path), why.explanation());
             continue;
         }
-        let chain = resolve_chain(&f.path, |p| {
-            Ok::<_, std::convert::Infallible>(nodes.get(p).cloned())
-        });
-        let Ok(chain) = chain;
-        let usable = chain.is_ok_and(|chain| audience.as_mut().is_none_or(|a| a.covers(&chain)));
+        let usable = tree
+            .chain(&f.path)
+            .is_ok_and(|chain| audience.as_mut().is_none_or(|a| a.covers(&chain)));
         if !usable {
             issue(issues, safe_path(&f.path), UNUSABLE_TARGET);
         }
@@ -668,6 +666,9 @@ mod tests {
             (link("docs/x", "nope"), "readable by everyone"),
             (link("docs/x", "../.permissions"), "permissions"),
             (link("docs/.permissions", "f"), "not allowed"),
+            (link("docs/x", "../secret"), "readable by everyone"),
+            (link("docs/x", "../docs"), "readable by everyone"),
+            (link("docs/x", "sub/"), "trailing"),
         ] {
             let report = tree("symlinks: intra-facet\n", vec![bad]);
             assert!(
@@ -675,6 +676,51 @@ mod tests {
                 "{why}: {report:?}"
             );
         }
+    }
+
+    #[test]
+    fn symlink_validation_accepts_a_folder_with_the_readers_of_its_link() {
+        let inside = |path: &str| format!(".agents/skills/openspec{path}");
+        let validate = |target: &str, extra: Vec<TreeFile>| {
+            let mut files = vec![
+                file(
+                    ".org/users.yaml",
+                    "version: 2\nusers:\n  alice:\n    sub: alice\n",
+                ),
+                file(
+                    ".permissions",
+                    "version: 2\nsymlinks: intra-facet\ngrants:\n  alice: admin\n  '@all': read\n",
+                ),
+                file(&inside("/SKILL.md"), ""),
+                file(&inside("/references/a.md"), ""),
+                link(".claude/skills/openspec", target),
+            ];
+            files.extend(extra);
+            validate_tree(&files, &ValidateOptions::default())
+        };
+        let target = "../../.agents/skills/openspec";
+        let report = validate(target, vec![]);
+        assert!(report.valid, "{report:?}");
+        let closed = "version: 2\ninherit: false\ngrants:\n  alice: admin\n";
+        for extra in [
+            file(&inside("/references/.permissions"), closed),
+            file(&inside("/.permissions"), "version: 2\ninherit: true\n"),
+            link(&inside("/link"), "SKILL.md"),
+        ] {
+            let path = extra.path.clone();
+            let report = validate(target, vec![extra]);
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|i| i.path == ".claude/skills/openspec" && i.message == UNUSABLE_TARGET),
+                "{path}: {report:?}"
+            );
+        }
+        // Through a second link, and to the folder of the directory.
+        let hop = vec![link("hop", ".agents/skills/openspec")];
+        assert_eq!(validate("../../hop", hop).issues.len(), 1);
+        assert_eq!(validate("../../.org", vec![]).issues.len(), 1);
     }
 
     #[test]

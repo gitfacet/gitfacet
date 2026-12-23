@@ -4,16 +4,21 @@
 //! APIs. A link is usable only when:
 //! - its target is a relative, normalized path that stays in the repository and never names a
 //!   policy file ([`resolve_target`]);
-//! - following it reaches a regular file through at most [`MAX_DEPTH`] links, without a cycle
-//!   ([`resolve_chain`]);
-//! - every reader of a link can read what it points to, hop by hop ([`Audience::covers`]).
+//! - following it reaches a regular file through at most [`MAX_DEPTH`] links, without a cycle, or
+//!   leads straight to a folder that holds nothing but plain files ([`resolve_chain`],
+//!   [`is_plain`]);
+//! - every reader of a link can read what it points to, hop by hop; a link to a folder and
+//!   everything below that folder have exactly the same readers ([`Audience::covers`]).
 //!
-//! Links are never followed through a folder: each hop names a file of the tree itself, so a
-//! linked folder is simply not a file.
+//! Links are never followed through a folder: each hop names an entry of the tree itself, so a
+//! path below a linked folder is simply missing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
-use crate::push_policy::{fold, is_github_workflow_path, readers, universe, Readers};
+use crate::push_policy::{
+    descendant_bounds, fold, is_github_workflow_path, prefixes, readers, universe, Readers,
+};
 use crate::resolve::{base_name, parent_dir};
 use crate::Acl;
 
@@ -47,7 +52,9 @@ impl TargetError {
             TargetError::Control => "symbolic link target contains a control character",
             TargetError::Absolute => "symbolic link target must be relative, not absolute",
             TargetError::Escape => "symbolic link target leaves the repository",
-            TargetError::NotAFile => "symbolic link target must name a file",
+            TargetError::NotAFile => {
+                "symbolic link target must end with the name of a file or folder, without a trailing or double slash"
+            }
             TargetError::GitDir => "symbolic link target cannot go through .git",
             TargetError::Policy => {
                 "symbolic link target cannot be a permissions, .org, CI or GitHub workflow file"
@@ -61,13 +68,41 @@ impl TargetError {
 pub enum Node {
     /// Regular file (`100644` or `100755`).
     File,
+    /// Folder a link may lead to: not empty, and everything below it [`is_plain`].
+    Folder,
     /// Symbolic link and its target; `None` when the target was not read (too long).
     Link(Option<Vec<u8>>),
     /// Anything else: submodule.
     Other,
 }
 
-/// Why a chain is refused. `NotAFile` covers a missing path, a folder and a submodule alike.
+/// Whether a linked folder may hold the entry at `path`, at any depth: a regular file that is no
+/// policy file. Without a `.permissions`, the whole folder has the same readers; without a link,
+/// walking it can neither loop nor leave it.
+pub fn is_plain(path: &str, regular_file: bool) -> bool {
+    regular_file && !is_policy_path(path)
+}
+
+/// What a link goes through, itself included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Chain {
+    /// From the link to the regular file it reaches.
+    File(Vec<String>),
+    /// A link and the folder it names: a folder is never reached through a second link.
+    Folder([String; 2]),
+}
+
+impl Chain {
+    pub fn hops(&self) -> &[String] {
+        match self {
+            Chain::File(hops) => hops,
+            Chain::Folder(hops) => hops,
+        }
+    }
+}
+
+/// Why a chain is refused. `NotAFile` covers alike a missing path, a submodule, a folder no link
+/// may lead to and a folder reached through a second link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Broken {
     Target(TargetError),
@@ -78,7 +113,8 @@ pub enum Broken {
 
 /// One step of [`follow`].
 enum Step<K> {
-    File,
+    /// A file or a folder: nothing to follow.
+    End,
     Link(K),
 }
 
@@ -191,10 +227,10 @@ pub fn is_policy_path(path: &str) -> bool {
         || is_github_workflow_path(path)
 }
 
-/// Nodes of the longest chain: [`MAX_DEPTH`] links and their file.
+/// Nodes of the longest chain: [`MAX_DEPTH`] links and what they lead to.
 const MAX_NODES: usize = MAX_DEPTH + 1;
 
-/// Nodes from `start` to the regular file it leads to, both included, followed by `None`.
+/// Nodes from `start` to the end it leads to, both included, followed by `None`.
 /// `NODES` bounds the chain; it is a parameter so that Kani can explore a smaller one.
 fn follow<K: PartialEq, E, const NODES: usize>(
     start: K,
@@ -206,7 +242,7 @@ fn follow<K: PartialEq, E, const NODES: usize>(
         let step = next(&node)?;
         chain[at] = Some(node);
         node = match step {
-            Ok(Step::File) => return Ok(Ok(chain)),
+            Ok(Step::End) => return Ok(Ok(chain)),
             Ok(Step::Link(to)) => to,
             Err(broken) => return Ok(Err(broken)),
         };
@@ -217,20 +253,26 @@ fn follow<K: PartialEq, E, const NODES: usize>(
     Ok(Err(Broken::TooDeep))
 }
 
-/// Every path from `link` to the regular file it reaches, both included. `lookup` reads the entry
-/// at a path of one single tree; it returns `None` for a missing path or a folder.
+/// Every path from `link` to the file or folder it reaches, both included. `lookup` reads the
+/// entry at a path of one single tree; it returns `None` for a missing path and for a folder no
+/// link may lead to.
 ///
 /// The outer error is a failed lookup, the inner one an unusable link.
 pub fn resolve_chain<E>(
     link: &str,
     mut lookup: impl FnMut(&str) -> Result<Option<Node>, E>,
-) -> Result<Result<Vec<String>, Broken>, E> {
+) -> Result<Result<Chain, Broken>, E> {
     if is_policy_path(link) {
         return Ok(Err(Broken::Target(TargetError::Policy)));
     }
-    let chain = follow::<_, E, MAX_NODES>(link.to_string(), |path| {
+    let mut folder = false;
+    let nodes = follow::<_, E, MAX_NODES>(link.to_string(), |path| {
         Ok(match lookup(path)? {
-            Some(Node::File) => Ok(Step::File),
+            Some(Node::File) => Ok(Step::End),
+            Some(Node::Folder) => {
+                folder = true;
+                Ok(Step::End)
+            }
             Some(Node::Link(Some(target))) => resolve_target(path, &target)
                 .map(Step::Link)
                 .map_err(Broken::Target),
@@ -238,13 +280,130 @@ pub fn resolve_chain<E>(
             Some(Node::Other) | None => Err(Broken::NotAFile),
         })
     })?;
-    Ok(chain.map(|nodes| nodes.into_iter().flatten().collect()))
+    Ok(nodes.and_then(|nodes| {
+        let hops: Vec<String> = nodes.into_iter().flatten().collect();
+        if folder {
+            // Exactly the link and its folder.
+            let hops = hops.try_into().map_err(|_| Broken::NotAFile)?;
+            return Ok(Chain::Folder(hops));
+        }
+        Ok(Chain::File(hops))
+    }))
+}
+
+/// One tree known by the list of its paths, for the push check and `gfct validate`.
+pub(crate) struct LinkTree<'a> {
+    /// Every path of the tree, links and submodules included.
+    paths: BTreeSet<&'a str>,
+    /// Links and submodules.
+    special: BTreeMap<String, Node>,
+    /// Folders looked up so far, and whether a link may lead there.
+    folders: BTreeMap<String, bool>,
+}
+
+impl<'a> LinkTree<'a> {
+    pub(crate) fn new(paths: BTreeSet<&'a str>, special: BTreeMap<String, Node>) -> Self {
+        Self {
+            paths,
+            special,
+            folders: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn special(&self) -> &BTreeMap<String, Node> {
+        &self.special
+    }
+
+    /// Adds, replaces or (`None`) removes the entry at `path`.
+    pub(crate) fn set(&mut self, path: &'a str, node: Option<Node>) {
+        for folder in prefixes(path) {
+            self.folders.remove(folder);
+        }
+        if node.is_some() {
+            self.paths.insert(path);
+        } else {
+            self.paths.remove(path);
+        }
+        match node {
+            None | Some(Node::File) => self.special.remove(path),
+            Some(node) => self.special.insert(path.to_string(), node),
+        };
+    }
+
+    fn node(&mut self, path: &str) -> Option<Node> {
+        if let Some(node) = self.special.get(path) {
+            return Some(node.clone());
+        }
+        if self.paths.contains(path) {
+            return Some(Node::File);
+        }
+        let linkable = match self.folders.get(path) {
+            Some(known) => *known,
+            None => {
+                let linkable = self.is_linkable_folder(path);
+                self.folders.insert(path.to_string(), linkable);
+                linkable
+            }
+        };
+        linkable.then_some(Node::Folder)
+    }
+
+    fn is_linkable_folder(&self, path: &str) -> bool {
+        let (lower, upper) = descendant_bounds(path);
+        let below = (
+            Bound::Included(lower.as_str()),
+            Bound::Excluded(upper.as_str()),
+        );
+        let mut files = self.paths.range::<str, _>(below).peekable();
+        files.peek().is_some()
+            && files.all(|file| is_plain(file, true))
+            && self.special.range::<str, _>(below).next().is_none()
+    }
+
+    pub(crate) fn chain(&mut self, link: &str) -> Result<Chain, Broken> {
+        let chain = resolve_chain(link, |p| Ok::<_, std::convert::Infallible>(self.node(p)));
+        let Ok(chain) = chain;
+        chain
+    }
+
+    /// Links of the tree whose whole chain is usable under `acl`.
+    pub(crate) fn usable(&mut self, acl: &Acl) -> BTreeMap<String, Chain> {
+        let mut audience = Audience::new(acl);
+        let links: Vec<String> = self
+            .special
+            .iter()
+            .filter(|(_, node)| matches!(node, Node::Link(_)))
+            .map(|(link, _)| link.clone())
+            .collect();
+        links
+            .into_iter()
+            .filter_map(|link| {
+                let chain = self.chain(&link).ok()?;
+                audience.covers(&chain).then_some((link, chain))
+            })
+            .collect()
+    }
+}
+
+/// Whether `acl` holds rules for `folder` itself or anything below it. Without any, every path of
+/// the folder has the same readers, now and for the files to come.
+fn has_own_rules(acl: &Acl, folder: &str) -> bool {
+    let (lower, upper) = descendant_bounds(folder);
+    acl.perms.contains_key(folder)
+        || acl
+            .perms
+            .range::<str, _>((
+                Bound::Included(lower.as_str()),
+                Bound::Excluded(upper.as_str()),
+            ))
+            .next()
+            .is_some()
 }
 
 /// Readers of the paths of one state of the rules.
 pub struct Audience<'a> {
     acl: &'a Acl,
-    universe: std::collections::BTreeSet<String>,
+    universe: BTreeSet<String>,
     /// Folder, and file name when a `files:` rule names it: the files of a folder share readers.
     memo: BTreeMap<(String, Option<String>), Readers>,
 }
@@ -273,10 +432,20 @@ impl<'a> Audience<'a> {
 
     /// `readers(hop) ⊆ readers(next hop)` all along the chain: whoever sees a link sees what it
     /// points to, so a link never tells anyone about a file they cannot read.
-    pub fn covers(&mut self, chain: &[String]) -> bool {
-        chain
-            .windows(2)
-            .all(|hop| self.readers(&hop[0]).subset_of(&self.readers(&hop[1])))
+    ///
+    /// A folder is held to more, since its content changes without the link: no rule of its own,
+    /// at any depth, and exactly the readers of the link.
+    pub fn covers(&mut self, chain: &Chain) -> bool {
+        match chain {
+            Chain::File(hops) => hops
+                .windows(2)
+                .all(|hop| self.readers(&hop[0]).subset_of(&self.readers(&hop[1]))),
+            Chain::Folder([link, folder]) => {
+                // With a trailing slash, the readers of what the folder holds.
+                !has_own_rules(self.acl, folder)
+                    && self.readers(link) == self.readers(&format!("{folder}/"))
+            }
+        }
     }
 }
 
@@ -360,7 +529,7 @@ mod kani_proofs {
         kani::assume(start < 5);
         let result = follow::<u8, std::convert::Infallible, { LINKS + 1 }>(start, |node| {
             Ok(match graph[*node as usize] {
-                FILE => Ok(Step::File),
+                FILE => Ok(Step::End),
                 6 => Err(Broken::NotAFile),
                 to => Ok(Step::Link(to)),
             })
@@ -406,8 +575,12 @@ mod tests {
             .collect()
     }
 
-    fn chain(tree: &Tree, link: &str) -> Result<Vec<String>, Broken> {
+    fn resolve(tree: &Tree, link: &str) -> Result<Chain, Broken> {
         resolve_chain(link, |p| Ok::<_, Infallible>(tree.get(p).cloned())).unwrap()
+    }
+
+    fn chain(tree: &Tree, link: &str) -> Result<Vec<String>, Broken> {
+        resolve(tree, link).map(|chain| chain.hops().to_vec())
     }
 
     #[test]
@@ -510,6 +683,113 @@ mod tests {
         }
     }
 
+    fn folder(link: &str, folder: &str) -> Result<Chain, Broken> {
+        Ok(Chain::Folder([link.into(), folder.into()]))
+    }
+
+    #[test]
+    fn symlink_leads_to_a_folder_only_directly() {
+        let mut t = tree(&[
+            ("direct", Some("dir")),
+            ("second", Some("direct")),
+            ("third", Some("second")),
+            ("through", Some("direct/f")),
+            ("dir/f", None),
+        ]);
+        t.insert("dir".into(), Node::Folder);
+        assert_eq!(resolve(&t, "direct"), folder("direct", "dir"));
+        for link in ["second", "third", "through"] {
+            assert_eq!(resolve(&t, link), Err(Broken::NotAFile), "{link}");
+        }
+        // A folder is not a link itself.
+        assert_eq!(resolve(&t, "dir"), Err(Broken::NotAFile));
+    }
+
+    #[test]
+    fn symlink_reaches_a_folder_of_plain_files_only() {
+        let paths = [
+            "plain/a/b/f",
+            "plain/f",
+            "plain.d/.permissions",
+            "plain-/link",
+            "rules/a/.permissions",
+            "rules/f",
+            "variant/a/.Permissions",
+            "linked/a/link",
+            "linked/f",
+            "nested/a/module",
+            "nested/f",
+            ".gitfacet/ci.yaml",
+            ".gitfacet/f",
+            ".org/users.yaml",
+            "links/up",
+        ];
+        let targets = [
+            ("plain", true),
+            ("plain/a", true),
+            // The files next to it do not count: these names sort before `plain/`.
+            ("plain.d", false),
+            ("plain-", false),
+            ("rules", false),
+            ("rules/a", false),
+            ("variant", false),
+            ("linked", false),
+            ("linked/a", false),
+            ("nested", false),
+            (".gitfacet", false),
+            (".org", false),
+            ("links", false),
+            ("missing", false),
+            ("plai", false),
+        ];
+        let mut special = tree(&[
+            ("plain-/link", Some("../plain/f")),
+            ("linked/a/link", Some("../f")),
+            ("links/up", Some("../links")),
+        ]);
+        special.insert("nested/a/module".into(), Node::Other);
+        let names: Vec<String> = (0..targets.len()).map(|i| format!("to/{i}")).collect();
+        for (name, (target, _)) in names.iter().zip(targets) {
+            let to = format!("../{target}").into_bytes();
+            special.insert(name.clone(), Node::Link(Some(to)));
+        }
+        let all = paths.into_iter().chain(names.iter().map(String::as_str));
+        let mut tree = LinkTree::new(all.collect(), special);
+        for (name, (target, usable)) in names.iter().zip(targets) {
+            let chain = tree.chain(name);
+            if usable {
+                assert_eq!(chain, folder(name, target));
+            } else {
+                assert!(chain.is_err(), "{target}: {chain:?}");
+            }
+        }
+        // A link to the folder that holds it would make that folder endless.
+        assert!(tree.chain("links/up").is_err());
+    }
+
+    #[test]
+    fn symlink_to_a_folder_follows_every_change_below_it() {
+        let to = |target: &str| Some(Node::Link(Some(target.as_bytes().to_vec())));
+        let mut tree = LinkTree::new(BTreeSet::from(["a/b/f", "link"]), BTreeMap::new());
+        tree.set("link", to("a"));
+        let usable = |tree: &mut LinkTree| tree.chain("link").is_ok();
+        assert!(usable(&mut tree));
+        for (path, node) in [
+            ("a/b/c/link", to("../f")),
+            ("a/b/c/module", Some(Node::Other)),
+            ("a/b/c/.permissions", Some(Node::File)),
+        ] {
+            tree.set(path, node);
+            assert!(!usable(&mut tree), "{path}");
+            tree.set(path, None);
+            assert!(usable(&mut tree), "{path}");
+        }
+        tree.set("a/b/f", None);
+        assert!(!usable(&mut tree), "empty");
+        tree.set("a/g", Some(Node::File));
+        assert!(usable(&mut tree));
+    }
+
     #[test]
     fn symlink_audience_is_checked_at_every_hop() {
         let acl = Acl::from_files([
@@ -537,8 +817,7 @@ mod tests {
         .unwrap();
         let mut audience = Audience::new(&acl);
         let mut covers = |paths: &[&str]| {
-            let chain: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
-            audience.covers(&chain)
+            audience.covers(&Chain::File(paths.iter().map(|p| p.to_string()).collect()))
         };
         assert!(covers(&["public", "other"]));
         assert!(covers(&["team/link", "public"]));
@@ -549,5 +828,51 @@ mod tests {
         assert!(covers(&["mixed/a", "mixed/b"]));
         assert!(!covers(&["mixed/a", "mixed/hidden.md"]));
         assert!(covers(&["mixed/hidden.md", "mixed/a"]));
+
+        // A folder has exactly the readers of its link, and no rule at any depth.
+        let mut covers = |link: &str, target: &str| audience.covers(&folder(link, target).unwrap());
+        assert!(covers("public", "docs"));
+        assert!(covers("docs/link", "other/deep"));
+        assert!(covers("team/link", "team/docs"));
+        // Every reader of the link reads the folder, but not the other way round.
+        assert!(!covers("team/link", "docs"));
+        assert!(!covers("mixed/hidden.md", "docs"));
+        assert!(!covers("public", "team/docs"));
+        // The folder's own rules, even from inside it.
+        assert!(!covers("team/link", "team"));
+        assert!(!covers("public", "mixed"));
+    }
+
+    #[test]
+    fn symlink_to_a_folder_is_refused_for_any_rule_below_it() {
+        let users = "version: 2\nusers:\n  root: {email: r@e.c}\n  bob: {email: b@e.c}\n";
+        let root = "version: 2\ngrants:\n  root: admin\n  '@all': read\n";
+        for rule in [
+            "version: 2\ninherit: false\ngrants:\n  root: admin\n",
+            // Same readers today: still a boundary of its own.
+            "version: 2\ninherit: true\ngrants:\n  bob: write\n",
+            "version: 2\ninherit: true\n",
+        ] {
+            for (path, usable) in [
+                ("a/.permissions", false),
+                ("a/b/c/.permissions", false),
+                ("a-b/.permissions", true),
+                ("a.b/c/.permissions", true),
+                ("ab/.permissions", true),
+            ] {
+                let acl = Acl::from_files([
+                    (".org/users.yaml", users),
+                    (".permissions", root),
+                    (path, rule),
+                ])
+                .unwrap();
+                let chain = folder("link", "a").unwrap();
+                assert_eq!(
+                    Audience::new(&acl).covers(&chain),
+                    usable,
+                    "{path} {rule:?}"
+                );
+            }
+        }
     }
 }

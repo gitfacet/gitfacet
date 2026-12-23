@@ -295,6 +295,7 @@ pub fn replay_into_staging_with_alternates(
         .last()
         .ok_or(EngineError::InvalidRules)?;
     let mut links = LinkMask::default();
+    let compiled = tree::CompiledRule::new(projection_rule);
     let visible =
         |repo: &gix::Repository, tree| tree::filter_tree(repo, repo, projection_rule, tree, "");
     for input in &request.commits {
@@ -302,14 +303,17 @@ pub fn replay_into_staging_with_alternates(
             .map_err(|_| EngineError::CorruptMetadata)?;
         // Links the client was not shown are hidden content of the target head, like any other.
         let mut writable = active.clone();
-        writable
-            .exclude_paths
-            .extend(links.masked(&repo, base, &visible(&repo, base)?)?);
+        writable.exclude_paths.extend(links.masked(
+            &repo,
+            &compiled,
+            base,
+            &visible(&repo, base)?,
+        )?);
         let next_tree = splice(&repo, base, input.tree, &writable, "")?;
         let rewritten =
             commit::rewrite_commit(&repo, &repo, input.upstream_commit, next_tree, &[parent])?;
         let filtered_tree = match visible(&repo, next_tree)? {
-            Some(tree) => links.mask(&repo, next_tree, tree)?,
+            Some(tree) => links.mask(&repo, &compiled, next_tree, tree)?,
             None => None,
         };
         if let Some(filtered_tree) = filtered_tree {

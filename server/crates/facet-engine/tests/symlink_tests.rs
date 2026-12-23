@@ -150,6 +150,12 @@ fn rule(dirs: &[&str], exclude: &[&str]) -> PeriodRule {
     }
 }
 
+/// Rules of several readers in one projection, each with its own identifier as in production.
+fn numbered(id: u8, mut rule: PeriodRule) -> PeriodRule {
+    rule.rule_id = Sha256([id; 32]);
+    rule
+}
+
 fn periods(rules: Vec<PeriodRule>) -> FacetPeriods {
     let (canonical_blob, filter_hash) = periods_codec::encode(&rules);
     FacetPeriods {
@@ -226,10 +232,17 @@ fn symlink_outside_the_contract_is_masked() {
         ("bad/ci", "../.gitfacet/ci.yaml"),
         ("bad/workflow", "../.github/workflows/ci.yml"),
         ("bad/missing", "nope"),
-        ("bad/folder", "../a"),
+        ("bad/slash", "../a/"),
+        ("bad/self", "../bad"),
+        ("bad/root", ".."),
+        ("bad/orgfolder", "../.org"),
+        ("bad/cifolder", "../.gitfacet"),
         ("bad/cycle1", "cycle2"),
         ("bad/cycle2", "cycle1"),
-        ("bad/through", "folder/f"),
+        ("bad/through", "../folder/f"),
+        ("bad/twice", "../folder"),
+        // The only usable one: straight to a folder of plain files.
+        ("folder", "a"),
     ] {
         f.link(path, target);
     }
@@ -253,7 +266,8 @@ fn symlink_outside_the_contract_is_masked() {
     f.link("bad/module", "../module");
     let head = f.commit();
     let facet = f.facet(head, &everything());
-    let expected: Vec<String> = (1..=8).map(|i| format!("chain/{i}")).collect();
+    let mut expected: Vec<String> = (1..=8).map(|i| format!("chain/{i}")).collect();
+    expected.push("folder".into());
     assert_eq!(links(&facet), expected);
     assert!(facet.contains_key("a/f"));
 }
@@ -289,6 +303,139 @@ fn symlink_needs_every_hop_in_the_facet() {
         let leak = git(&f.work, &["rev-parse", "HEAD:docs/leak"]);
         assert!(!objects.contains(leak.trim()));
     }
+}
+
+#[test]
+fn symlink_to_a_folder_is_served_only_with_the_whole_folder() {
+    let f = Fixture::new(ON);
+    let skill = ".agents/skills/openspec";
+    f.file(&format!("{skill}/SKILL.md"), "text");
+    f.file(&format!("{skill}/references/deep/a.md"), "text");
+    f.file(".claude/settings.json", "{}");
+    f.link(".claude/skills/openspec", "../../.agents/skills/openspec");
+    let head = f.commit();
+    let upstream = listing(f.main.path(), &head.to_hex());
+    assert_eq!(f.facet(head, &everything()), upstream);
+    let with = |dirs: &[&str], files: &[&str], exclude: &[&str]| {
+        let mut rule = rule(dirs, exclude);
+        rule.include_files = files.iter().map(|s| s.to_string()).collect();
+        periods(vec![rule])
+    };
+    for whole in [
+        with(&[".agents/", ".claude/"], &[], &[]),
+        with(&[".claude/", &format!("{skill}/")], &[], &[]),
+        with(&[""], &[], &["other", ".agents/skills/openspec-x"]),
+        // An inclusion inside a closed parent.
+        with(&["", &format!("{skill}/")], &[], &[".agents"]),
+    ] {
+        let facet = f.facet(head, &whole);
+        assert_eq!(links(&facet), [".claude/skills/openspec"], "{whole:?}");
+    }
+    let readme = format!("{skill}/SKILL.md");
+    let deep = format!("{skill}/references/deep");
+    let absent = format!("{skill}/nothing/here");
+    for partial in [
+        with(&[".claude/"], &[], &[]),
+        with(&[".claude/"], &[&readme], &[]),
+        with(&[".claude/", &format!("{deep}/")], &[], &[]),
+        with(&[""], &[], &[&deep]),
+        with(&[""], &[], &[&format!("{deep}/")]),
+        with(&[""], &[], &[&readme]),
+        // Closed, though the commit holds nothing there: the reader learns nothing either way.
+        with(&[""], &[], &[&absent]),
+        // Closed, then reopened deeper.
+        with(
+            &["", &format!("{deep}/")],
+            &[],
+            &[&format!("{skill}/references")],
+        ),
+    ] {
+        let facet = f.facet(head, &partial);
+        assert!(links(&facet).is_empty(), "{partial:?}");
+    }
+}
+
+#[test]
+fn symlink_to_a_folder_leaves_with_the_commit_that_restricts_it() {
+    let f = Fixture::new(ON);
+    f.file("docs/f", "text");
+    f.file("shared/a/f", "text");
+    f.link("docs/link", "../shared");
+    let open = f.commit();
+    let closing = "version: 2\ninherit: false\ngrants:\n  root: admin\n";
+    f.file("shared/secret/.permissions", closing);
+    f.file("shared/secret/f", "hidden");
+    let closed = f.commit();
+    let before = numbered(1, rule(&["docs/", "shared/"], &[]));
+    let mut after = numbered(2, rule(&["docs/", "shared/"], &["shared/secret"]));
+    after.start_main = Some(closed);
+    let narrowed = periods(vec![before, after]);
+    let tip = f
+        .project(closed, &narrowed, ProjectionMode::Rebuild)
+        .facet_tip
+        .unwrap()
+        .to_hex();
+    // What the reader sees of the folder is the same in both commits: only the rule tells.
+    let now = listing(f.facets.path(), &tip);
+    assert_eq!(now.keys().collect::<Vec<_>>(), ["docs/f", "shared/a/f"]);
+    let previous = listing(f.facets.path(), &format!("{tip}^"));
+    assert_eq!(links(&previous), ["docs/link"]);
+    assert_ne!(open, closed);
+    // The administrator sees everything, and a folder with rules of its own.
+    assert!(links(&f.facet(closed, &everything())).is_empty());
+}
+
+#[test]
+fn symlink_to_a_folder_follows_its_content() {
+    let f = Fixture::new(ON);
+    f.file("docs/f", "text");
+    f.file("shared/a/f", "text");
+    f.link("docs/link", "../shared");
+    let whole = periods(vec![rule(&["docs/", "shared/"], &[])]);
+    // Never shown the link, whatever the folder holds: `shared/closed` is hidden from them.
+    let partial = periods(vec![rule(&["docs/", "shared/"], &["shared/closed"])]);
+    let step = |served: bool| {
+        let head = f.commit();
+        git(
+            f.main.path(),
+            &["commit-graph", "write", "--reachable", "--changed-paths"],
+        );
+        for (reader, expected) in [(&whole, served), (&partial, false)] {
+            let resumed = f.project(head, reader, ProjectionMode::Incremental);
+            let tip = resumed.facet_tip.unwrap().to_hex();
+            let facet = listing(f.facets.path(), &tip);
+            assert_eq!(facet.contains_key("docs/link"), expected);
+            let full = f.project(head, reader, ProjectionMode::Rebuild);
+            assert_eq!(full.facet_tip, resumed.facet_tip);
+        }
+    };
+    step(true);
+    f.file("shared/b/g", "more");
+    step(true);
+    // Each of these ends the link, and its removal brings it back.
+    f.file("shared/a/.permissions", "version: 2\ninherit: true\n");
+    step(false);
+    f.remove("shared/a/.permissions");
+    step(true);
+    f.link("shared/a/inner", "f");
+    step(false);
+    f.remove("shared/a/inner");
+    step(true);
+    f.file("shared/a/.gitfacet/ci.yaml", "ci");
+    step(false);
+    f.remove("shared/a/.gitfacet/ci.yaml");
+    step(true);
+    // Hidden content comes and goes without a trace for the reader of the other files.
+    f.file("shared/closed/f", "hidden");
+    step(true);
+    f.remove("shared/closed/f");
+    step(true);
+    // Emptied, then a file in its place.
+    std::fs::remove_dir_all(f.work.join("shared")).unwrap();
+    step(false);
+    f.file("shared", "a file now");
+    let head = f.commit();
+    assert_eq!(links(&f.facet(head, &everything())), ["docs/link"]);
 }
 
 #[test]
@@ -463,6 +610,79 @@ fn symlink_mode_and_masked_links_survive_replay() {
         std::fs::write(client.join("docs/masked/f"), "mine").unwrap();
     });
     assert_eq!(upstream["docs/masked"], before["docs/masked"]);
+}
+
+#[test]
+fn symlink_to_a_folder_survives_replay_shown_or_masked() {
+    let f = Fixture::new(ON);
+    f.file("docs/f", "text");
+    f.file("whole/a/f", "text");
+    f.file("partial/f", "text");
+    f.file("partial/closed/f", "hidden");
+    f.link("docs/whole", "../whole");
+    f.link("docs/partial", "../partial");
+    let head = f.commit();
+    let before = listing(f.main.path(), &head.to_hex());
+    let reader = periods(vec![rule(
+        &["docs/", "whole/", "partial/"],
+        &["partial/closed"],
+    )]);
+    let (upstream, facet) = replayed(&f, head, &reader, |client| {
+        // Shown as a real link to the folder, and only when all of it is there.
+        let shown = std::fs::read_link(client.join("docs/whole")).unwrap();
+        assert_eq!(shown, Path::new("../whole"));
+        assert!(!client.join("docs/partial").is_symlink());
+        std::fs::write(client.join("docs/whole/a/f"), "edited").unwrap();
+        std::os::unix::fs::symlink("../whole/a", client.join("docs/new")).unwrap();
+        // The replay does not judge a push, and still never shows a partial folder.
+        std::os::unix::fs::symlink("../partial", client.join("docs/again")).unwrap();
+    });
+    for path in ["docs/whole", "docs/partial", "partial/closed/f"] {
+        assert_eq!(upstream[path], before[path], "{path}");
+    }
+    // Written through the link, the file changed under its own name.
+    assert_ne!(upstream["whole/a/f"], before["whole/a/f"]);
+    assert!(upstream.keys().all(|p| !p.starts_with("docs/whole/")));
+    assert!(upstream["docs/again"].starts_with("120000 "));
+    assert_eq!(links(&facet), ["docs/new", "docs/whole"]);
+
+    let (upstream, _) = replayed(&f, head, &reader, |client| {
+        std::fs::create_dir(client.join("docs/partial")).unwrap();
+        std::fs::write(client.join("docs/partial/f"), "mine").unwrap();
+    });
+    assert_eq!(upstream["docs/partial"], before["docs/partial"]);
+}
+
+#[test]
+fn symlink_to_a_folder_is_neither_listed_nor_followed_by_reads() {
+    let f = Fixture::new(ON);
+    f.file("docs/f", "text");
+    f.file("skills/a/f", "text");
+    f.link("docs/skills", "../skills");
+    let head = f.commit();
+    let tip = f
+        .project(head, &everything(), ProjectionMode::Rebuild)
+        .facet_tip
+        .unwrap();
+    let served = listing(f.facets.path(), &tip.to_hex());
+    assert_eq!(links(&served), ["docs/skills"]);
+    for path in ["docs/skills", "docs/skills/a", "docs/skills/a/f"] {
+        let blob = read::blob(f.facets.path(), tip, path).unwrap();
+        assert_eq!(blob, None, "{path}");
+    }
+    let tree = read::tree(f.facets.path(), tip).unwrap();
+    let paths: Vec<_> = tree.entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            ".permissions",
+            "docs",
+            "docs/f",
+            "skills",
+            "skills/a",
+            "skills/a/f"
+        ]
+    );
 }
 
 #[test]

@@ -20,8 +20,8 @@ fn oid(id: gix::ObjectId) -> Result<Oid, EngineError> {
 }
 
 pub(crate) struct CompiledRule {
-    native: acl::NativePeriodRule,
-    rule_id: Sha256,
+    pub(crate) native: acl::NativePeriodRule,
+    pub(crate) rule_id: Sha256,
     full_passthrough: bool,
     top_level_allowed: Option<HashSet<Vec<u8>>>,
     hidden_root_dirs: HashSet<Vec<u8>>,

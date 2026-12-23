@@ -141,6 +141,18 @@ impl NativePeriodRule {
         })
     }
 
+    /// Returns whether every possible path below folder `dir` (not the root) is visible: the
+    /// folder is included and nothing at or below it is excluded. An exclusion counts even when
+    /// a deeper inclusion lifts part of it, or when nothing exists there yet.
+    pub fn covers_dir(&self, dir: &str) -> bool {
+        self.dir_allows_fresh_child(dir)
+            && !self.exclude_paths.iter().any(|excluded| {
+                excluded
+                    .strip_prefix(dir)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+    }
+
     /// Returns whether a directory prefix (e.g. `"rh"` or `""` for root) can contain any
     /// visible descendant file or directory.
     pub fn may_have_visible_descendants(&self, dir_prefix: &str) -> bool {
@@ -1094,6 +1106,30 @@ mod tests {
                     }
                     witness_visible
                 };
+                if !prefix.is_empty() {
+                    // Every path below is visible, but for exclusions that change nothing.
+                    let slash = format!("{prefix}/");
+                    let probes = ["fresh", "fresh/x", "_", "_/x", "exact", "f/x", "b", "b/x"];
+                    let below = excludes.iter().chain(&files).chain(&dirs);
+                    let all_visible = probes
+                        .into_iter()
+                        .map(|probe| format!("{slash}{probe}"))
+                        .chain(below.filter(|p| p.starts_with(&slash)).flat_map(|p| {
+                            let p = p.trim_end_matches('/');
+                            [p.to_owned(), format!("{p}/fresh")]
+                        }))
+                        .filter(|probe| *probe != slash.trim_end_matches('/'))
+                        .all(|probe| rule.matches_path(&probe));
+                    let excluded_below = rule
+                        .exclude_paths
+                        .iter()
+                        .any(|excluded| excluded.starts_with(&slash));
+                    assert_eq!(
+                        rule.covers_dir(prefix),
+                        all_visible && !excluded_below,
+                        "{prefix:?} {rule:?}"
+                    );
+                }
                 for input in [
                     prefix.to_owned(),
                     format!("{prefix}/"),
