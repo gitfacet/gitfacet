@@ -93,10 +93,10 @@ test(
       assert.deepEqual(rows, [{ last_number: 1 }]);
       assert.equal((await capped.candidates()).length, 1);
     });
-    await t.test("the repository cap counts active pulls and releases closed or merged history", async () => {
+    await t.test("the repository cap counts active pulls and keeps closed or merged history", async () => {
       const repo = crypto.randomUUID();
       await local.query("INSERT INTO workspace_repos VALUES ($1,$2)", [repo, workspace]);
-      const capped = pullStore(db, workspace, repo, { maxPulls: 2, maxClosedPulls: 2 });
+      const capped = pullStore(db, workspace, repo, { maxPulls: 2 });
       const limit = { status: 409, message: "limit_exceeded" };
       const create = (source: string) => capped.create(actor, { ...data, source }, snap);
 
@@ -133,7 +133,7 @@ test(
         "SELECT count(*)::int AS n, count(*) FILTER (WHERE state IN ('open','pending'))::int AS active, array_agg(number ORDER BY number) AS numbers FROM pull_requests WHERE workspace_id=$1 AND repo_id=$2",
         [workspace, repo],
       );
-      assert.deepEqual(rows, [{ n: 4, active: 2, numbers: [2, 3, 4, 5] }]);
+      assert.deepEqual(rows, [{ n: 5, active: 2, numbers: [1, 2, 3, 4, 5] }]);
       const { rows: counterRows } = await local.query("SELECT last_number FROM pull_counters WHERE repo_id=$1", [repo]);
       assert.deepEqual(counterRows, [{ last_number: 5 }]);
     });
@@ -232,7 +232,7 @@ test(
   },
 );
 
-test("pullStore enforces active-only cap and prunes closed history FIFO", async () => {
+test("pullStore enforces an active-only cap and never deletes closed history", async () => {
   const rows: { number: number; state: "open" | "pending" | "closed" | "merged"; revision: string }[] = [];
   let lastNumber = 0;
   const query = async (sql: string, params: unknown[] = []) => {
@@ -267,22 +267,10 @@ test("pullStore enforces active-only cap and prunes closed history FIFO", async 
       if (row) row.state = params[3] as "merged" | "open";
       return { rows: [], rowCount: row ? 1 : 0 };
     }
-    if (normalized.startsWith("DELETE FROM pull_requests") && normalized.includes("OFFSET $3 LIMIT $5")) {
-      const offset = Number(params[2]);
-      const keep = params[3] as number | null;
-      const limit = Number(params[4]);
-      assert.ok(limit > 0 && limit <= 64);
-      const closed = rows
-        .filter((r) => (r.state === "closed" || r.state === "merged") && (keep === null || r.number !== keep))
-        .sort((a, b) => b.number - a.number);
-      const doomed = new Set(closed.slice(offset, offset + limit).map((r) => r.number));
-      for (let i = rows.length - 1; i >= 0; i--) if (doomed.has(rows[i].number)) rows.splice(i, 1);
-      return { rows: [], rowCount: doomed.size };
-    }
     throw new Error(`unexpected SQL: ${normalized}`);
   };
   const db = { query: query as never, withTransaction: async <T>(fn: (tx: never) => Promise<T>) => fn({ query } as never) };
-  const store = pullStore(db, "ws", "repo", { maxPulls: 2, maxClosedPulls: 2 });
+  const store = pullStore(db, "ws", "repo", { maxPulls: 2 });
   const actor = { sub: "alice", iss: "iss" };
   const data = { source: "feat", target: "main", title: "PR", description: "" };
   const snap = { evidence: { base: "a", head: "b", target: "c", images: { a: ["f"] } }, patch: [], writable: true };
@@ -302,19 +290,18 @@ test("pullStore enforces active-only cap and prunes closed history FIFO", async 
   const p4 = await store.create(actor, data, snap);
   assert.equal(p4.number, 4);
 
-  // Merging long-lived PR #1 must keep PR #1 visible instead of pruning it immediately.
+  // Any DELETE would fail as unexpected SQL.
   rows.find((r) => r.number === p1.number)!.state = "pending";
   await store.finish({ number: p1.number, revision: p1.revision } as never, "tip", "merged");
   assert.deepEqual(
     rows.map((r) => `${r.number}:${r.state}`),
-    ["1:merged", "3:merged", "4:open"],
+    ["1:merged", "2:closed", "3:merged", "4:open"],
   );
 
-  // Closing PR #4 keeps PR #4 intact and retains at most 2 closed/merged rows.
   await store.close({ number: p4.number, revision: p4.revision } as never);
   assert.deepEqual(
     rows.map((r) => `${r.number}:${r.state}`),
-    ["3:merged", "4:closed"],
+    ["1:merged", "2:closed", "3:merged", "4:closed"],
   );
 
   const p5 = await store.create(actor, data, snap);
@@ -322,6 +309,6 @@ test("pullStore enforces active-only cap and prunes closed history FIFO", async 
   assert.equal(lastNumber, 5);
   assert.deepEqual(
     rows.map((r) => `${r.number}:${r.state}`),
-    ["3:merged", "4:closed", "5:open"],
+    ["1:merged", "2:closed", "3:merged", "4:closed", "5:open"],
   );
 });

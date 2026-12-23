@@ -195,7 +195,7 @@ test("incomplete stored evidence hides only the affected pull request or check r
   assert.equal(listed.total, 2);
   assert.deepEqual(
     listed.items.map((item) => item.number),
-    [1, 5],
+    [5, 1],
   );
   assert.equal(compared[0].length, 2);
   assert.deepEqual(

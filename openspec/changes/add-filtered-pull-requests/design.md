@@ -198,6 +198,10 @@ or executable workflow is introduced here.
   allocation or use it for pagination.
 - Full history checks can be expensive. Batch graph work and enforce existing
   gateway limits. Never treat a partial walk as proof.
+- Closed and merged requests are never pruned. A direct read examines one
+  request. A list walks the history from the newest request and stops at 100
+  visible matches. A search or filter with fewer matches still walks it all:
+  narrowing it by unseen metadata first would expose hidden requests by timing.
 - Stored discussion may quote unrelated content manually. Show the audience
   before posting and avoid automatic inclusion of protected context.
 - A stale or missing source can make an open PR unavailable. Prefer withholding

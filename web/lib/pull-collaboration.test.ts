@@ -3,8 +3,8 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test, { after } from "node:test";
 import { PGlite } from "@electric-sql/pglite";
-import { MAX_PULL_REVIEWERS, pullStore, type Evidence, type PullDb } from "./pull-store.ts";
-import { pullService, type MergeProtectionInput, type PullCollaboration } from "./pulls.ts";
+import { MAX_PULL_REVIEWERS, MAX_REPO_PULLS, pullStore, type Evidence, type PullDb } from "./pull-store.ts";
+import { MAX_LIST_TOTAL, pullService, type MergeProtectionInput, type PullCollaboration } from "./pulls.ts";
 
 const workspaceId = "00000000-0000-4000-8000-000000000001";
 const issuer = "https://issuer.test";
@@ -102,7 +102,7 @@ async function world() {
     return as(sub, policy, branches)(number, { action: "merge", revision, strategy: "squash", operation: randomUUID(), ...fields });
   };
   const push = (head: number) => void (git.evidence = evidence(head));
-  return { store, git, as, open, view, merge, push, readers };
+  return { store, repoId, git, as, open, view, merge, push, readers };
 }
 
 test("migration 0019 keeps existing pull requests, feedback and merge protections unchanged", async () => {
@@ -452,4 +452,123 @@ test("repository rules cover every pull request, whatever paths it changes", asy
       await assert.rejects(w.merge({ policy: rules(fields) }), { status: 500, message: "merge_protection_invalid" });
     assert.equal(w.git.publications, 0);
   });
+});
+
+type Page = { items: { number: number; state: string }[]; total: number; before: number | null };
+/** Fills a repository with `count` closed or merged requests. Those `hidden` accepts touch a secret path. */
+async function history(count: number, hidden: (n: number) => boolean = () => false) {
+  const w = await world();
+  const pg = await shared();
+  const secret = Array.from({ length: count }, (_, i) => i + 1).filter(hidden);
+  await pg.query(
+    `WITH n AS (SELECT n, gen_random_uuid() AS revision FROM generate_series(1,$3::int) n),
+     p AS (INSERT INTO pull_requests(workspace_id,repo_id,number,opener,issuer,source,target,title,description,state,revision)
+       SELECT $1,$2,n,'alice',$4,'topic','main','Old '||n,'',CASE WHEN n%10=0 THEN 'closed' ELSE 'merged' END,revision FROM n),
+     r AS (INSERT INTO pull_revisions(workspace_id,repo_id,number,revision,evidence,patch)
+       SELECT $1,$2,n,revision,CASE WHEN n=ANY($5::int[]) THEN $6::jsonb ELSE $7::jsonb END,'[{"path":"docs/guide.md","diff":"+old"}]' FROM n)
+     INSERT INTO pull_counters VALUES ($1,$2,$3::int)`,
+    [
+      workspaceId,
+      w.repoId,
+      count,
+      issuer,
+      secret,
+      JSON.stringify({ ...w.git.evidence, images: { [oid(1)]: ["secret/plan.md"] } }),
+      JSON.stringify(w.git.evidence),
+    ],
+  );
+  const compared: number[] = [];
+  // Reads docs only, and opens nothing.
+  const run = pullService(w.store, { iss: issuer, sub: "bob", emails: [] }, "main", async (items) => {
+    compared.push(items.length);
+    return (items as { history: Evidence[]; frozen: boolean }[]).map((item) =>
+      item.history.some((e) => Object.values(e.images).flat().some((path) => path !== "docs/guide.md"))
+        ? null
+        : item.frozen
+          ? { merged: false }
+          : { evidence: w.git.evidence, patch: [], writable: false },
+    );
+  });
+  const list = async (fields: Record<string, unknown> = {}) => (await run(undefined, { action: "list", ...fields })) as Page;
+  const walk = async (fields: Record<string, unknown> = {}) => {
+    const numbers: number[] = [];
+    for (let before: number | null | undefined; before !== null; ) {
+      const page: Page = await list({ ...fields, ...(before ? { before } : {}) });
+      numbers.push(...page.items.map((item) => item.number));
+      before = page.before;
+    }
+    return numbers;
+  };
+  const cost = async (action: () => Promise<unknown>) => {
+    compared.length = 0;
+    await action();
+    return [...compared];
+  };
+  return { ...w, run, list, walk, cost };
+}
+const down = (from: number, keep: (n: number) => boolean = () => true) =>
+  Array.from({ length: from }, (_, i) => from - i).filter(keep);
+
+test("creating, closing and merging past 500 closed requests deletes nothing", async () => {
+  const count = MAX_REPO_PULLS + 50;
+  const w = await history(count);
+  assert.equal((await w.open()).number, count + 1);
+  await w.as("alice")(count + 1, { action: "close", revision: (await w.view(count + 1)).revision });
+  assert.equal((await w.open()).number, count + 2);
+  assert.deepEqual(await w.merge({ number: count + 2 }), { state: "merged" });
+
+  assert.equal((await w.store.candidates()).length, count + 2);
+  assert.deepEqual(await w.walk(), down(count + 2));
+  const oldest = (await w.run(1, { action: "view" })) as { title: string; state: string };
+  assert.deepEqual([oldest.title, oldest.state], ["Old 1", "merged"]);
+  assert.deepEqual(((await w.run(1, { action: "diff" })) as { files: unknown }).files, [{ path: "docs/guide.md", diff: "+old" }]);
+  assert.deepEqual((await w.list({ q: "Old 7" })).items.at(-1)?.number, 7);
+});
+
+test("the cost of a read does not grow with the history", async () => {
+  const w = await history(600);
+  assert.deepEqual(await w.cost(() => w.run(1, { action: "view" })), [1]);
+  assert.deepEqual(await w.cost(() => w.list({ state: "open" })), []);
+  const examined = (await w.cost(() => w.list())).reduce((sum, n) => sum + n, 0);
+  assert.ok(examined >= MAX_LIST_TOTAL && examined < 2 * MAX_LIST_TOTAL, String(examined));
+});
+
+test("list pages stay exact when active and closed requests interleave", async () => {
+  const w = await history(200);
+  const pg = await shared();
+  // Long-lived requests: some near the top, others far below the first pages.
+  const active = [3, 90, 150, 199];
+  await pg.query("UPDATE pull_requests SET state='open' WHERE repo_id=$1 AND number=ANY($2)", [w.repoId, active]);
+  assert.deepEqual(await w.walk(), down(200));
+  assert.deepEqual(await w.walk({ state: "open" }), [199, 150, 90, 3]);
+  assert.deepEqual(await w.walk({ state: "closed" }), down(200, (n) => n % 10 === 0 && !active.includes(n)));
+  assert.deepEqual((({ total, before }) => ({ total, before }))(await w.list()), { total: MAX_LIST_TOTAL, before: 171 });
+  assert.deepEqual((({ total, before }) => ({ total, before }))(await w.list({ before: 41 })), { total: 40, before: 11 });
+  assert.deepEqual((({ total, before }) => ({ total, before }))(await w.list({ before: 31 })), { total: 30, before: null });
+});
+
+test("a merge confirmed while listing is counted once", async () => {
+  const w = await history(5);
+  const { number, revision } = await w.open();
+  const pull = (await w.store.candidates({ number }))[0];
+  await w.store.claim(pull, "wendy", randomUUID(), "squash", oid(9));
+  w.git.merged = true;
+  const page = (await w.as("alice")(undefined, { action: "list" })) as Page;
+  assert.deepEqual([page.total, page.items[0].number, page.items[0].state], [6, number, "merged"]);
+  assert.equal((await w.store.candidates({ number }))[0].revision, revision);
+});
+
+test("a long hidden history leaves no trace in lists or direct reads", async () => {
+  const hidden = (n: number) => n > 40;
+  const w = await history(300, hidden);
+  const alone = await history(40);
+  const shape = ({ items, total, before }: Page) => ({ numbers: items.map((item) => item.number), total, before });
+  for (const fields of [{}, { before: 25 }, { state: "closed" }, { q: "Old 299" }])
+    assert.deepEqual(shape(await w.list(fields)), shape(await alone.list(fields)));
+  assert.deepEqual(await w.walk(), down(40));
+
+  // A hidden number and an unknown one, even beyond the integer range, do the same work.
+  for (const number of [300, 301, 9_999_999_999]) {
+    assert.deepEqual(await w.cost(() => assert.rejects(w.run(number, { action: "view" }), notFound)), [1]);
+  }
 });

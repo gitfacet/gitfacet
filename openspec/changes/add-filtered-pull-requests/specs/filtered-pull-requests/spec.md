@@ -55,6 +55,11 @@ All interfaces MUST treat inaccessible PRs and nested resources like missing one
 - **THEN** unfiltered results contain 1 and 3 with a visible total of two and the search returns zero
 - **AND** cursors, counts, excerpts and response metadata contain no information about request 2
 
+#### Scenario: Capped count
+- **WHEN** more than 100 visible requests match a list
+- **THEN** the total is 100, the page is complete and the cursor leads to every older visible match
+- **AND** only visible matches decide when the server stops examining older requests
+
 ### Requirement: Revision-bound collaboration
 Full readers SHALL be able to view the diff, comment generally or on a valid diff line, and submit an approval, comment or request for changes. Bind feedback to the exact reviewed revision and inline feedback to path, side and line. The opener or a person with write authority over all changes SHALL be able to close an open PR. Closed and merged requests SHALL retain authorized read access without accepting further mutations.
 
@@ -66,6 +71,15 @@ Full readers SHALL be able to view the diff, comment generally or on a valid dif
 #### Scenario: Close and retain
 - **WHEN** the opener closes the PR and later deletes the source branch
 - **THEN** authorized readers can still consult the frozen discussion and diff subject to current policy and history
+
+### Requirement: Unlimited history
+The number of closed and merged requests SHALL NOT be limited, and they SHALL NOT count toward the limit on open and pending requests. Only deleting the repository SHALL remove them.
+
+#### Scenario: Long history
+- **GIVEN** a repository with more than 500 closed or merged requests
+- **WHEN** members open, close and merge further requests
+- **THEN** every operation succeeds and the oldest request keeps its discussion, diff, attempts and checks
+- **AND** reading one request examines that request alone, whatever the length of the history
 
 ### Requirement: Consistent Web API and connector
 Web, API and MCP SHALL support creation, list and search, detail, diff, comments, reviews, checks, close and merge through the same authorization rules. Existing MCP grants MUST remain read-only. Mutating tools MUST require explicit write consent for the workspace resource, advertise their effects and execute only with the caller's rights.
