@@ -29,6 +29,9 @@ function split(text: string): string[] {
   return lines;
 }
 
+const MAX_CELLS = 4_000_000;
+const same = (lines: string[]) => lines.map((text): DiffLine => ({ kind: "same", text }));
+
 export function lineDiff(before: string, after: string, context = 3): DiffLine[] {
   const a = split(before);
   const b = split(after);
@@ -39,10 +42,13 @@ export function lineDiff(before: string, after: string, context = 3): DiffLine[]
   const x = a.slice(start, a.length - end);
   const y = b.slice(start, b.length - end);
 
+  // The table below grows with the product: past this size, show the block as replaced.
+  if (x.length * y.length > MAX_CELLS) return hunks([...same(a.slice(0, start)), ...x.map((text): DiffLine => ({ kind: "del", text })), ...y.map((text): DiffLine => ({ kind: "add", text })), ...same(a.slice(a.length - end))], context);
+
   const lcs = Array.from({ length: x.length + 1 }, () => new Uint32Array(y.length + 1));
   for (let i = x.length - 1; i >= 0; i--) for (let j = y.length - 1; j >= 0; j--) lcs[i][j] = x[i] === y[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
 
-  const all: DiffLine[] = a.slice(0, start).map((text) => ({ kind: "same", text }));
+  const all: DiffLine[] = same(a.slice(0, start));
   let i = 0;
   let j = 0;
   while (i < x.length || j < y.length) {
@@ -52,8 +58,11 @@ export function lineDiff(before: string, after: string, context = 3): DiffLine[]
     } else if (j >= y.length || (i < x.length && lcs[i + 1][j] >= lcs[i][j + 1])) all.push({ kind: "del", text: x[i++] });
     else all.push({ kind: "add", text: y[j++] });
   }
-  all.push(...a.slice(a.length - end).map((text): DiffLine => ({ kind: "same", text })));
+  return hunks([...all, ...same(a.slice(a.length - end))], context);
+}
 
+/** Keeps the changed lines and `context` lines around them. */
+function hunks(all: DiffLine[], context: number): DiffLine[] {
   const near = all.map((_, n) => all.slice(Math.max(0, n - context), n + context + 1).some((l) => l.kind !== "same"));
   const out: DiffLine[] = [];
   all.forEach((l, n) => {

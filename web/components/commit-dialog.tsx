@@ -90,14 +90,14 @@ export function CommitDialog({ title, branch, preview, summary, stale = false, e
   );
 }
 
-type Failed = { ok: false; error: string; message: string };
+type Failed = { ok: false; error: string; message: string; data?: unknown };
 
 async function send<T>(url: string, body: unknown): Promise<{ ok: true; data: T } | Failed> {
   try {
     const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     const data = (await res.json().catch(() => null)) as (T & { error?: string; message?: string }) | null;
     if (res.ok && data) return { ok: true, data };
-    return { ok: false, error: data?.error ?? "unavailable", message: data?.message ?? "That didn't work. Please try again." };
+    return { ok: false, error: data?.error ?? "unavailable", message: data?.message ?? "That didn't work. Please try again.", data };
   } catch {
     return { ok: false, error: "unavailable", message: "Couldn't reach the server. Check your connection." };
   }
@@ -115,8 +115,8 @@ type ReviewProps<P, C> = {
   explain?: (preview: P) => React.ReactNode;
   onClose: () => void;
   onCommitted: (commit: C) => void;
-  /** Takes over a refusal; the pop-up shows it otherwise. */
-  onRefused?: (error: string, message: string) => void;
+  /** Takes over a refusal, unless it returns `false`; the pop-up shows it otherwise. `data` is the whole answer. */
+  onRefused?: (error: string, message: string, data?: unknown) => boolean | void;
 };
 
 /** Reviews then commits one change. The diff follows `body`; if the repository moved meanwhile, the new diff is shown and nothing is written. */
@@ -141,8 +141,7 @@ export function ReviewCommit<P extends CommitPreview = CommitPreview, C extends 
           setShown({ key, preview: r.data });
           if (!keepError.current) setError(null);
           keepError.current = false;
-        } else if (onRefused) onRefused(r.error, r.message);
-        else setError(r.message);
+        } else if (!onRefused || onRefused(r.error, r.message, r.data) === false) setError(r.message);
       },
       first.current ? 0 : 350,
     );
@@ -161,7 +160,7 @@ export function ReviewCommit<P extends CommitPreview = CommitPreview, C extends 
     const r = await send<C>(url, { ...body, digest: shown.preview.digest });
     if (r.ok) return onCommitted(r.data);
     setBusy(false);
-    if (r.error !== "changed" && onRefused) return onRefused(r.error, r.message);
+    if (r.error !== "changed" && onRefused && onRefused(r.error, r.message, r.data) !== false) return;
     setError(r.message);
     if (r.error === "changed") {
       keepError.current = true;

@@ -716,6 +716,16 @@
     "originGuardSymbol": "handleBootstrapPost"
   },
   {
+    "file": "app/api/org/repos/[id]/file/route.ts",
+    "kind": "api-route",
+    "surface": "repo-acl",
+    "auth": "currentSession + currentIdentity",
+    "tenantGuard": "findOrgRepoById via session.orgId and writableRepo for commits",
+    "aclGuard": "caller facet via loadOwnFile, then canEditFile, for preview and commit",
+    "originGuard": "checkOrigin",
+    "contentExposure": "filtered-facet-only"
+  },
+  {
     "file": "app/api/org/repos/[id]/groups/route.ts",
     "kind": "api-route",
     "surface": "repo-acl",

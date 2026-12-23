@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
-import { BookOpen, ChevronRight, ExternalLink, Lock } from "lucide-react";
+import { BookOpen, ChevronRight, ExternalLink, Lock, Pencil } from "lucide-react";
+import { FileEditor } from "@/components/reader/file-editor";
 import { Markdown } from "@/components/reader/markdown";
 import { PermissionsMenu } from "@/components/reader/permissions-menu";
 import { ViewAsRole } from "@/components/reader/view-as";
@@ -20,6 +21,7 @@ import {
   type Block,
   type ReaderNode,
 } from "@/lib/reader";
+import { canEditFile, editableText } from "@/lib/file-edit";
 import { folderAccess } from "@/lib/folder-access";
 import { IdentitiesSection } from "@/components/reader/identities-section";
 import { DIRECTORY_ALIAS, isDirectoryPath } from "@/lib/identities";
@@ -28,7 +30,7 @@ import { GROUP_RE, GROUPS_DIR } from "@/lib/groups";
 import { AddYourself } from "@/components/onboarding/add-yourself";
 import { flashFrom } from "@/components/dashboard/dashboard-view";
 import { githubWebUrl } from "@/lib/server/env";
-import { readerContext, readerView, readFile } from "@/lib/server/reader";
+import { readerContext, readerView, readFile, readOwnFile } from "@/lib/server/reader";
 import { currentSession } from "@/lib/server/session";
 import { readerPath } from "@/lib/workspace-paths";
 
@@ -60,7 +62,7 @@ type Doc =
   | { kind: "binary" }
   | { kind: "error"; message?: string };
 
-export default async function ReaderPage({ params, searchParams }: { params: Promise<Params>; searchParams: Promise<{ setup?: string; github_error?: string; group?: string; branch?: string }> }) {
+export default async function ReaderPage({ params, searchParams }: { params: Promise<Params>; searchParams: Promise<{ setup?: string; github_error?: string; group?: string; branch?: string; edit?: string }> }) {
   const sp = await searchParams;
   const { workspace: slug, owner, repo, path: segments = [] } = await params;
   const caller = await readerContext(slug, owner, repo, sp.branch);
@@ -112,6 +114,26 @@ export default async function ReaderPage({ params, searchParams }: { params: Pro
 
   // A folder shows its README (when readable) and its sub-pages; a file shows its contents.
   const docNode: ReaderNode | null = node.type === "file" ? node : readmeOf(node);
+  // Only to offer the editor: the server and the gateway check the caller's rights again on save.
+  const mayEdit = !!docNode && !viewing && !!ctx.me && ctx.branch === ctx.record.defaultBranch && canEditFile(ctx.facetRoles?.[docNode.path], docNode.path);
+  if (sp.edit !== undefined && mayEdit && node.type === "file") {
+    const file = await readOwnFile(ctx, path).catch(() => null);
+    const editable = file && editableText(file.bytes);
+    return (
+      <Page crumbs={crumbs(path, repoName, link)} wide readOnly={false}>
+        {editable?.ok ? (
+          <FileEditor key={path} url={`/api/org/repos/${ctx.record.id}/file`} path={path} text={editable.text} branch={ctx.branch} doneHref={link(path)} />
+        ) : (
+          <Notice>
+            {editable ? editable.reason : "This file couldn't be opened right now. Reload to try again."}{" "}
+            <Link href={link(path)} className="underline underline-offset-4">
+              Back to the file
+            </Link>
+          </Notice>
+        )}
+      </Page>
+    );
+  }
   let doc: Doc | null = null;
   if (docNode && canReadFile(ctx.model, me, docNode.path, ctx.facetRoles)) {
     try {
@@ -159,11 +181,21 @@ export default async function ReaderPage({ params, searchParams }: { params: Pro
     );
   }
 
+  const editLink =
+    mayEdit && docNode && doc && "truncated" in doc && !doc.truncated ? (
+      <Link href={`${link(docNode.path)}?edit=1`} prefetch={false} className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 hover:bg-muted hover:text-foreground">
+        <Pencil className="size-3.5" />
+        {node.type === "dir" ? `Edit ${docNode.name}` : "Edit"}
+      </Link>
+    ) : null;
+
   return (
     <Page
+      readOnly={!editLink}
       crumbs={crumbs(path, repoName, link)}
       actions={
         <>
+          {editLink}
           {viewing ? <ViewAsRole name={viewing} role={access.role} /> : ctx.branch === ctx.record.defaultBranch && <PermissionsMenu
             key={access.dir}
             access={access}

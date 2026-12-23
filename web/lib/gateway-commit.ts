@@ -23,7 +23,24 @@ type RunGit = (
   cwd?: string,
   auth?: string,
 ) => Promise<{ stdout: string; stderr: string }>;
-type GatewayChange = { path: string; text: string | null };
+/** With `blob`, the change only applies to that exact version of an existing regular file. */
+type GatewayChange = { path: string; text: string | null; blob?: string };
+
+/**
+ * Stages new contents for a file that must still be `blob` in the clone. It goes straight to the index:
+ * a symbolic link is never followed, and `.gitattributes` can't change the bytes that were reviewed.
+ */
+async function stageExact(run: RunGit, dir: string, change: { path: string; text: string; blob: string }): Promise<void> {
+  const { stdout } = await run(["ls-tree", "-z", "HEAD", "--", change.path], dir);
+  const [mode, , sha] = stdout.split("\t")[0].split(" ");
+  if (sha !== change.blob) throw new GatewayWriteError(409, "The file changed while this write was being prepared.");
+  if (mode !== "100644" && mode !== "100755") throw new GatewayWriteError(403, "Only a regular file can be written.");
+  const tmp = join(dir, ".git", "gitfacet-web-content");
+  await writeFile(tmp, change.text, "utf8");
+  const blob = (await run(["hash-object", "-w", "--no-filters", tmp], dir)).stdout.trim();
+  await run(["update-index", "--cacheinfo", `${mode},${blob},${change.path}`], dir);
+}
+
 
 async function runGit(
   args: string[],
@@ -71,6 +88,7 @@ export async function gatewayCommit(
       auth,
     );
     for (const change of input.changes) {
+      if (change.blob !== undefined) continue;
       const path = join(dir, ...change.path.split("/"));
       if (change.text === null) {
         await rm(path, { force: true });
@@ -84,7 +102,8 @@ export async function gatewayCommit(
       ["config", "user.email", input.author?.email || "gitfacet-web@localhost"],
       dir,
     );
-    await run(["add", "-A", "--", "."], dir);
+    if (input.changes.some((c) => c.blob === undefined)) await run(["add", "-A", "--", "."], dir);
+    for (const { path, text, blob } of input.changes) if (blob !== undefined && text !== null) await stageExact(run, dir, { path, text, blob });
     await run(["commit", "--no-verify", "-m", input.message], dir);
     ensureGatewayParent(input.parent, await input.upstreamHead());
     await run(["push", "origin", `HEAD:refs/heads/${input.branch}`], dir, auth);
