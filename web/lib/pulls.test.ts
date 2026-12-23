@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import test from "node:test";
 import { checkRequestSignature, claimInternalNonce, resetInternalWarning } from "./internal-api.ts";
-import { type Pull, type pullStore } from "./pull-store.ts";
-import { DEFAULT_PROTECTED_PATH_PATTERNS, matchesProtectedPath, pullService, recordCheck } from "./pulls.ts";
+import { type Pull, type PullScope, type pullStore } from "./pull-store.ts";
+import { DEFAULT_PROTECTED_PATH_PATTERNS, MAX_LIST_TOTAL, matchesProtectedPath, pullService, recordCheck } from "./pulls.ts";
 import { createRateLimiter } from "./rate-limit.ts";
 
 const oid = (index: number) => index.toString(16).padStart(40, "0");
@@ -246,6 +246,44 @@ test("incomplete stored evidence hides only the affected pull request or check r
       { status: 409, message: "revision_conflict" },
     );
   }
+});
+
+test("a list of active requests has an exact total, and only history is counted up to the cap", async () => {
+  const actor = { iss: "issuer", sub: "alice", emails: [] };
+  const evidence = { base: oid(0), head: oid(1), target: oid(2), images: { [oid(0)]: ["docs/a"] } };
+  const rows = (["open", "pending", "merged"] as const).flatMap((state, group) =>
+    Array.from({ length: 150 }, (_, i): Pull => ({
+      number: group * 150 + i + 1,
+      source: "topic",
+      target: "main",
+      opener: "alice",
+      issuer: "issuer",
+      state,
+      revision: randomUUID(),
+      evidence,
+      history: [evidence],
+    })),
+  );
+  const descending = (a: { number: number }, b: { number: number }) => b.number - a.number;
+  const store = {
+    async candidates({ states, before = Infinity, limit }: PullScope) {
+      return rows.filter((p) => states!.includes(p.state) && p.number < before).sort(descending).slice(0, limit);
+    },
+    async list(allowed: Pull[], { state }: { state?: string }) {
+      const matches = allowed.filter((p) => !state || p.state === state).sort(descending);
+      return { items: matches.slice(0, 30), total: matches.length, before: null };
+    },
+  } as unknown as ReturnType<typeof pullStore>;
+  const service = pullService(store, actor, "main", async (items) =>
+    items.map((item) => ((item as { frozen: boolean }).frozen ? { merged: false } : { evidence, patch: [], writable: true })),
+  );
+  const total = async (state?: string) =>
+    ((await service(undefined, { action: "list", ...(state ? { state } : {}) })) as { total: number }).total;
+  // The workspace page shows this number as the count of open pull requests.
+  assert.equal(await total("open"), 150);
+  assert.equal(await total("pending"), 150);
+  assert.equal(await total("merged"), MAX_LIST_TOTAL);
+  assert.equal(await total(), MAX_LIST_TOTAL);
 });
 
 test("the default protected path preset normalizes case and Unicode safely", () => {

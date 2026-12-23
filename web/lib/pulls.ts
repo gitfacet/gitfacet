@@ -174,7 +174,7 @@ async function batch(compare: Compare, items: unknown[]) {
   return results;
 }
 
-/** Lists count visible matches up to here, so that a page never needs the whole history. */
+/** Lists that include history count visible matches up to here, so that a page never needs all of it. */
 export const MAX_LIST_TOTAL = 100;
 const HISTORY_BATCH = 64;
 const zero = "0".repeat(40);
@@ -411,7 +411,8 @@ export function pullService(store: Store, actor: Actor, defaultBranch: string, c
   }
   async function find(number: number) {
     const rows = await store.candidates({ number });
-    // An unknown number does the same work as a hidden one: a comparison that no one can pass.
+    // An unknown number goes through the gateway too, which denies it like a hidden one. The gateway
+    // stops at the first missing proof, so a hidden request can still run a few more ancestry checks.
     if (!rows.length)
       await batch(compare, [{ source: defaultBranch, target: defaultBranch, history: [nowhere], expected: nowhere, frozen: true }]);
     return (await authorized(rows)).get(number);
@@ -423,7 +424,8 @@ export function pullService(store: Store, actor: Actor, defaultBranch: string, c
     const active = await authorized(await store.candidates({ states: ACTIVE_STATES }));
     const page = async (allowed: typeof active) => store.list(Array.from(allowed.values(), (v) => v.p), filter);
     let { items, total } = await page(active);
-    let more = filter.state !== "open" && filter.state !== "pending";
+    const walks = filter.state !== "open" && filter.state !== "pending";
+    let more = walks;
     let before = filter.before;
     while (more && (total < MAX_LIST_TOTAL || items[PULL_PAGE - 1].number < (before ?? Infinity))) {
       const rows = await store.candidates({ states: HISTORY_STATES, before, limit: HISTORY_BATCH });
@@ -436,7 +438,7 @@ export function pullService(store: Store, actor: Actor, defaultBranch: string, c
     }
     return {
       items,
-      total: Math.min(total, MAX_LIST_TOTAL),
+      total: walks ? Math.min(total, MAX_LIST_TOTAL) : total,
       before: total > items.length ? (items[items.length - 1].number as number) : null,
     };
   }

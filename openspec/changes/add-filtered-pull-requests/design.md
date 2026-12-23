@@ -199,9 +199,17 @@ or executable workflow is introduced here.
 - Full history checks can be expensive. Batch graph work and enforce existing
   gateway limits. Never treat a partial walk as proof.
 - Closed and merged requests are never pruned. A direct read examines one
-  request. A list walks the history from the newest request and stops at 100
+  request. A list of open or pending requests skips the history and counts
+  exactly. Any other list walks it from the newest request and stops at 100
   visible matches. A search or filter with fewer matches still walks it all:
   narrowing it by unseen metadata first would expose hidden requests by timing.
+- A direct read of an unknown number sends the gateway a comparison that always
+  fails, so it takes the same path as a hidden one. The gateway checks ancestry
+  before paths and stops at the first missing proof, so a hidden request can run
+  a few more ancestry checks. This can hint that a number is in use, which
+  opening a request already reveals, and how much history that request covers.
+  Checking every path before any ancestry in the gateway would close the gap,
+  except for requests hidden only by their history.
 - Stored discussion may quote unrelated content manually. Show the audience
   before posting and avoid automatic inclusion of protected context.
 - A stale or missing source can make an open PR unavailable. Prefer withholding

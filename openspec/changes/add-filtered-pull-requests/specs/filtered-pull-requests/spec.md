@@ -56,9 +56,13 @@ All interfaces MUST treat inaccessible PRs and nested resources like missing one
 - **AND** cursors, counts, excerpts and response metadata contain no information about request 2
 
 #### Scenario: Capped count
-- **WHEN** more than 100 visible requests match a list
+- **WHEN** more than 100 visible requests match a list that includes closed or merged requests
 - **THEN** the total is 100, the page is complete and the cursor leads to every older visible match
 - **AND** only visible matches decide when the server stops examining older requests
+
+#### Scenario: Exact count of active requests
+- **WHEN** more than 100 visible open requests match a list limited to the open state
+- **THEN** the total is their exact number, and the same holds for the pending state
 
 ### Requirement: Revision-bound collaboration
 Full readers SHALL be able to view the diff, comment generally or on a valid diff line, and submit an approval, comment or request for changes. Bind feedback to the exact reviewed revision and inline feedback to path, side and line. The opener or a person with write authority over all changes SHALL be able to close an open PR. Closed and merged requests SHALL retain authorized read access without accepting further mutations.

@@ -545,6 +545,10 @@ test("list pages stay exact when active and closed requests interleave", async (
   assert.deepEqual((({ total, before }) => ({ total, before }))(await w.list()), { total: MAX_LIST_TOTAL, before: 171 });
   assert.deepEqual((({ total, before }) => ({ total, before }))(await w.list({ before: 41 })), { total: 40, before: 11 });
   assert.deepEqual((({ total, before }) => ({ total, before }))(await w.list({ before: 31 })), { total: 30, before: null });
+
+  await pg.query("UPDATE pull_requests SET state='open' WHERE repo_id=$1 AND number>40", [w.repoId]);
+  assert.equal((await w.list({ state: "open" })).total, 161);
+  assert.deepEqual(await w.walk({ state: "open" }), down(200, (n) => n > 40 || n === 3));
 });
 
 test("a merge confirmed while listing is counted once", async () => {
@@ -567,7 +571,7 @@ test("a long hidden history leaves no trace in lists or direct reads", async () 
     assert.deepEqual(shape(await w.list(fields)), shape(await alone.list(fields)));
   assert.deepEqual(await w.walk(), down(40));
 
-  // A hidden number and an unknown one, even beyond the integer range, do the same work.
+  // A hidden number and an unknown one, even beyond the integer range, both take one gateway comparison.
   for (const number of [300, 301, 9_999_999_999]) {
     assert.deepEqual(await w.cost(() => assert.rejects(w.run(number, { action: "view" }), notFound)), [1]);
   }
