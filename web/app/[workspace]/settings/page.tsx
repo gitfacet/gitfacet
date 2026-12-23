@@ -1,8 +1,9 @@
 import { managedFlyAvailable } from "@/lib/fly-ci-config";
 import { revalidatePath } from "next/cache";
-import { backupStatusText } from "@/lib/backup-status";
+import { backupStatusText, lastBackupText } from "@/lib/backup-status";
 import { listBackups, retryBackup as queueRetry } from "@/lib/backup-store";
 import { headers } from "next/headers";
+import { after } from "next/server";
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -15,6 +16,7 @@ import { ciRunnerConfig, readCiInstallation } from "@/lib/server/ci-runners";
 import { listMergeProtections } from "@/lib/server/pull-protection-settings";
 import { pgPool } from "@/lib/server/db";
 import { gatewayUrl, githubWebUrl } from "@/lib/server/env";
+import { backUpNow } from "@/lib/server/github-backup";
 import { store } from "@/lib/server/store";
 import { workspaceAccess } from "@/lib/server/workspace";
 import { managedRepoSettingsPath, workspaceSettingsPath } from "@/lib/workspace-paths";
@@ -50,7 +52,10 @@ export default async function GeneralSettingsPage({ params, searchParams }: {
     "use server";
     const caller = await workspaceAccess(slug);
     if (caller.kind !== "active" || caller.orgRole !== "org:admin" || caller.workspace.id !== workspace.id) return;
-    await queueRetry(pgPool, caller.workspace.id, String(form.get("repo") ?? ""));
+    const repoId = String(form.get("repo") ?? "");
+    if (!(await listBackups(pgPool, caller.workspace.id)).some((b) => b.repoId === repoId)) return;
+    await queueRetry(pgPool, caller.workspace.id, repoId);
+    after(() => backUpNow(repoId));
     revalidatePath(`/${slug}/settings`);
   }
   const githubConfigured = [
@@ -122,10 +127,10 @@ export default async function GeneralSettingsPage({ params, searchParams }: {
                   <Link href={managedRepoSettingsPath(slug, backup.repoSlug)} className="hover:underline">{backup.repoSlug}</Link> → {backup.target}
                 </p>
                 <p role="status">{backupStatusText(backup)}</p>
-                <p className="text-muted-foreground">Last successful check: {backup.lastSuccessAt ? new Date(backup.lastSuccessAt).toUTCString() : "None yet"}</p>
+                <p className="text-muted-foreground">{lastBackupText(backup)}</p>
                 <form action={retryBackup}>
                   <Button type="submit" name="repo" value={backup.repoId} size="sm" variant="outline"
-                    disabled={!backup.active || backup.running || backup.queued}>Check again</Button>
+                    disabled={!backup.active || backup.running || backup.queued}>Back up now</Button>
                 </form>
               </div>
             ))}

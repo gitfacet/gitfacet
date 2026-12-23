@@ -4,7 +4,7 @@ import { RequestCookies } from "next/dist/server/web/spec-extension/cookies.js";
 import { buildModel } from "./model.ts";
 import { resolve } from "./acl.ts";
 import { canReadFile, findNode, pageNode, visibleTree } from "./reader.ts";
-import { contextAs, viewAsChoice, viewAsCookie, viewAsState, VIEW_AS_COOKIE, type OkContext } from "./view-as.ts";
+import { contextAs, folderRoles, viewAsChoice, viewAsCookie, viewAsState, VIEW_AS_COOKIE, type OkContext } from "./view-as.ts";
 
 const FILES: Record<string, string> = {
   ".org/identities.yaml":
@@ -129,4 +129,14 @@ test("the cookie round-trips and clears", () => {
   assert.equal(viewAsChoice(read, "repo-1"), "alice");
   assert.equal(viewAsChoice(undefined, "repo-1"), null);
   assert.match(viewAsCookie("repo-1", null), new RegExp(`^${VIEW_AS_COOKIE}=;.*Max-Age=0$`));
+});
+
+test("each folder shows the rights of the person whose view it is", async () => {
+  const root = await facet("root");
+  assert.deepEqual(folderRoles(root), { ".org": "admin", ".org/groups": "admin", dev: "admin", "hr/jobs": "read", "hr/open": "read" });
+  // hr itself is only passed through; alice's rights in hr/open can't be known by root.
+  assert.deepEqual(folderRoles(contextAs(root, root, "alice")), { ".org": "read", ".org/groups": "read", dev: "write", "hr/jobs": "read" });
+  assert.deepEqual(folderRoles(contextAs(root, root, "nora")), {});
+  // Never guessed from the rules alone: alice can't read the one that closes hr.
+  assert.deepEqual(folderRoles({ ...(await facet("alice")), facetRoles: undefined }), {});
 });

@@ -1,7 +1,7 @@
 // Runs in the disposable database created by test-migrations.sh.
 import assert from "node:assert/strict";
 import pg from "pg";
-import { lockServingInstallation, configureBackup, configureOwnBackup, claimBackup, finishBackup, isBackupTarget, listBackups, removeBackup, stillAuthorized } from "../lib/backup-store.ts";
+import { lockServingInstallation, configureBackup, configureOwnBackup, claimBackup, finishBackup, isBackupTarget, listBackups, recheckBackup, removeBackup, requestBackup, stillAuthorized } from "../lib/backup-store.ts";
 
 const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 if (new URL(process.env.DATABASE_URL).hostname !== "127.0.0.1") throw new Error("Local test database required");
@@ -60,7 +60,7 @@ try {
   await db.query("UPDATE github_backups SET lease_until = now() + interval '60 seconds'");
   assert.equal(await stillAuthorized(db, job), false);
   assert.equal(await claimBackup(db), null);
-  await db.query("UPDATE github_backups SET lease_until = now() - interval '1 minute'");
+  await db.query("UPDATE github_backups SET lease_until = now() - interval '1 minute', next_run_at = now() - interval '1 minute'");
   const retry = await claimBackup(db);
   assert.notEqual(job.lease, retry.lease);
   assert.equal(await stillAuthorized(db, job), false);
@@ -118,15 +118,40 @@ try {
   assert.equal((await db.query("SELECT backup_only FROM github_installations WHERE installation_id = 124")).rows[0].backup_only, false);
   const [listed] = await listBackups(db, workspaceId);
   assert.deepEqual([listed.repoId, listed.target, listed.active, listed.queued], [managed, "acme/new-backup", true, true]);
-  const firstCopy = await claimBackup(db);
+  // Setup copies this repository right away, never another one, and not twice at once.
+  assert.equal(await claimBackup(db, "00000000-0000-4000-8000-000000000009"), null);
+  const firstCopy = await claimBackup(db, managed);
+  assert.equal(await claimBackup(db), null);
   assert.equal(firstCopy.first, true);
   assert.deepEqual(firstCopy.admin, { userId: "user_a", orgId: "org_ok", workspaceId });
   assert.equal(await stillAuthorized(db, firstCopy), true);
   await finishBackup(db, firstCopy, { sha: "d".repeat(40) });
-  await db.query("UPDATE github_backups SET next_run_at = now()");
-  const secondCopy = await claimBackup(db);
+  // Up to date: nothing to do until main changes.
+  const due = async () => (await db.query("SELECT next_run_at::text AS at FROM github_backups")).rows[0].at;
+  assert.equal(await due(), "infinity");
+  assert.equal((await listBackups(db, workspaceId))[0].queued, false);
+  const storage = firstCopy.source.fullName;
+  assert.equal(await requestBackup(db, other, storage), null);
+  assert.equal(await requestBackup(db, workspaceId, "gitfacet-repos/unknown"), null);
+  assert.equal(await requestBackup(db, workspaceId, storage.toUpperCase()), managed);
+  const secondCopy = await claimBackup(db, managed);
   assert.equal(secondCopy.first, false);
-  await finishBackup(db, secondCopy, { error: "access" });
+  // Main changes during the copy: another one is due as soon as it ends.
+  assert.equal(await requestBackup(db, workspaceId, storage), managed);
+  assert.equal(await claimBackup(db, managed), null);
+  await finishBackup(db, secondCopy, { sha: "e".repeat(40) });
+  const thirdCopy = await claimBackup(db, managed);
+  assert.ok(thirdCopy);
+  await finishBackup(db, thirdCopy, { sha: "f".repeat(40) });
+  assert.equal(await due(), "infinity");
+  // A stale answer from GitHub, then a failure: both come back on their own.
+  await recheckBackup(db, managed);
+  assert.notEqual(await due(), "infinity");
+  assert.equal(await claimBackup(db), null);
+  await db.query("UPDATE github_backups SET next_run_at = now()");
+  const lastCopy = await claimBackup(db);
+  await finishBackup(db, lastCopy, { error: "access" });
+  assert.notEqual(await due(), "infinity");
   assert.equal((await listBackups(db, workspaceId))[0].lastError, "access");
   assert.deepEqual(await listBackups(db, other), []);
   assert.equal(await removeBackup(db, other, managed), false);

@@ -116,10 +116,11 @@ GitFacet enforces a one-workspace-per-GitHub-installation binding (otherwise red
 
 ### 2.3 Web Reader, Members & Integrations Verification
 - [ ] Open `/<workspace>/gh/<owner>/qa-link-existing` and browse files via `/read/...`.
-- [ ] As a workspace admin, pick someone in **View as**, above the file tree: a bar names them, and the tree and pages only show what they can open. **Back to my view** restores yours. A plain member has no **View as**.
+- [ ] As a workspace admin, pick someone in **View as**, above the file tree: a bar names them, and the tree and pages only show what they can open. Each folder has an icon for that person's rights: full access, edit or view. **Back to my view** restores yours. A plain member has no **View as**.
 - [ ] Open `/<workspace>/settings/team` (**Members**): workspace members, invitations, and the repositories each person is in.
 - [ ] In the repository sidebar, open **People & service accounts** (`/read/.org/identities`) and verify:
-  - **People**: each name with its GitFacet account; add someone from the workspace, and **Link account** on an entry that only has an email.
+  - **People**: each name with its GitFacet account; **Add person** asks for an email, then offers to add their workspace account, or to add them and invite them to GitFacet; **Link account** on an entry that only has an email.
+  - **Invite to GitFacet** on an entry without an account asks to confirm, then shows it as invited. Only a workspace admin sees it. **Members** opens the workspace's accounts.
   - **Service accounts**: `agent-*` creation and per-job secret minting/revocation.
   - Someone without Full access on the root sees the page without any of these actions, and someone who can't read the root gets "No page here".
   - **View as** also lists the repository's service accounts.

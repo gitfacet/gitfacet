@@ -13,6 +13,9 @@ import { runnerTarget, runnerErrorResponse, declaredSecrets } from "@/lib/server
 import { expireTimedOutCiRuns } from "@/lib/server/ci-db";
 import { reconcileRepositoryCiSecrets } from "@/lib/server/ci-reconcile";
 import { after } from "next/server";
+import { mainChange } from "@/lib/backup-settings";
+import { requestBackup } from "@/lib/backup-store";
+import { backUpNow } from "@/lib/server/github-backup";
 import { announceDispatch } from "@/lib/server/webhook-events";
 
 const requestSchema = z.strictObject({
@@ -20,15 +23,30 @@ const requestSchema = z.strictObject({
 });
 const envelopeSchema = z.strictObject({ workspace: z.string().uuid(), repo: z.string().min(1), sub: z.string(), iss: z.string(), request: requestSchema });
 
+/** Large enough for the paths of a whole import: the backup of main needs the report even when CI refuses it. */
+const MAX_BODY = 8 * 1024 * 1024;
+
+/** Notes that main must be copied to its GitHub backup, then copies it once the gateway has its answer. */
+async function backUpMainChange(body: unknown) {
+  const change = mainChange(body, issuerUrl());
+  if (!change) return;
+  try {
+    const repoId = await requestBackup(getPool(), change.workspaceId, change.repo);
+    if (repoId) after(() => backUpNow(repoId, change.head));
+  } catch {
+    console.warn('{"event":"github_backup.request_unavailable"}');
+  }
+}
+
 export async function POST(req: Request) {
   const env = { current: process.env.INTERNAL_API_SECRET, previous: process.env.INTERNAL_API_SECRET_PREVIOUS, signingRequired: parseSigningRequired(process.env.INTERNAL_API_SIGNING_REQUIRED) };
   if (!checkInternalSecret(req.headers.get("authorization"), env)) return Response.json({ error: "unauthorized" }, { status: 401 });
   if ((req.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase() !== "application/json") return Response.json({ error: "invalid_request" }, { status: 400 });
-  const raw = await readLimited(req, 512 * 1024); const signed = ["x-gitfacet-timestamp", "x-gitfacet-nonce", "x-gitfacet-signature"].some((name) => req.headers.has(name));
+  const raw = await readLimited(req, MAX_BODY); const signed = ["x-gitfacet-timestamp", "x-gitfacet-nonce", "x-gitfacet-signature"].some((name) => req.headers.has(name));
   if (!raw || (env.signingRequired || signed) && !checkRequestSignature(req, raw, env)) return Response.json({ error: "unauthorized" }, { status: 401 });
   if ((env.signingRequired || signed) && !(await claimInternalNonce(getPool(), requireEnv("BETTER_AUTH_SECRET"), req))) return Response.json({ error: "unauthorized" }, { status: 401 });
   let envelope: z.infer<typeof envelopeSchema>;
-  try { const parsed = envelopeSchema.safeParse(JSON.parse(new TextDecoder().decode(raw))); if (!parsed.success || parsed.data.iss !== issuerUrl()) return Response.json({ error: "not_found" }, { status: 404 }); envelope = parsed.data; } catch { return Response.json({ error: "invalid_request" }, { status: 400 }); }
+  try { const body: unknown = JSON.parse(new TextDecoder().decode(raw)); await backUpMainChange(body); const parsed = envelopeSchema.safeParse(body); if (!parsed.success || parsed.data.iss !== issuerUrl()) return Response.json({ error: "not_found" }, { status: 404 }); envelope = parsed.data; } catch { return Response.json({ error: "invalid_request" }, { status: 400 }); }
   after(() => announceDispatch(envelope));
   const { rows: [row] } = await query<any>(`SELECT w.id AS workspace_id,w.org_id,w.slug,w.ci_monthly_minutes_limit,r.* FROM workspace_repos r JOIN workspaces w ON w.id=r.workspace_id WHERE w.id=$1 AND (lower(r.github_repo)=lower($2) OR lower(coalesce(r.storage_org,'') || '/' || coalesce(r.storage_repo_name,''))=lower($2))`, [envelope.workspace, envelope.repo]);
   if (!row) return Response.json({ error: "not_found" }, { status: 404 });

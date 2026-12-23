@@ -72,7 +72,7 @@ export default async function RepoSettingsPage({ params }: { params: Promise<{ w
         <CardHeader>
           <CardTitle>GitHub backup</CardTitle>
           <CardDescription>
-            GitFacet copies every commit on main to a private GitHub repository you own, a few minutes after each change. The copy is one-way: changes
+            GitFacet copies every commit on main to a private GitHub repository you own, right after each change. The copy is one-way: changes
             made on GitHub are never imported, so keep other people from writing to it.
           </CardDescription>
         </CardHeader>

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseIdentities } from "./identities.ts";
-import { bindAccounts, directoryPeople, identityOf, memberChange, mergePeople, suggestName } from "./people.ts";
+import { bindAccounts, directoryPeople, identityOf, matchEmail, memberChange, mergePeople, suggestName } from "./people.ts";
 import type { Invitation, Member } from "./team.ts";
 
 const ISS = "https://app.test/api/auth";
@@ -132,4 +132,32 @@ test("a repository's people show their account, and who else can be added", () =
   );
   assert.deepEqual(people.map((p) => [p.name, p.state]), [["alice", "linked"], ["bob", "email"], ["old", "unlinked"], ["other", "outside"]]);
   assert.deepEqual(candidates.map((c) => c.userId), ["user_c"]);
+});
+
+test("an email typed to add someone finds their entry, their workspace account, or nobody", () => {
+  const id = (name: string, over: object) => ({ name, type: "user" as const, admin: false, ...over });
+  const invitation: Invitation = { id: "inv1", email: "dana@acme.test", role: "org:member", createdAt: 1, userId: "user_d" };
+  const { people, candidates } = directoryPeople(
+    { members: [member("user_a", "alice@acme.test"), member("user_c", "Carol@acme.test"), member("user_u", "uma@acme.test", false)], invitations: [invitation] },
+    [id("alice", { sub: "user_a" }), id("flora", { email: "flora@acme.test" })],
+    ISS,
+  );
+  const find = (email: string) => matchEmail(email, people, candidates);
+  const listed = (email: string) => {
+    const m = find(email);
+    return m.kind === "listed" ? [m.person.name, m.person.state] : m.kind;
+  };
+  // Linked by account: the entry holds no email, the member does.
+  assert.deepEqual(listed(" ALICE@acme.test "), ["alice", "linked"]);
+  assert.deepEqual(listed("flora@acme.test"), ["flora", "unlinked"]);
+  const candidate = (email: string) => {
+    const m = find(email);
+    return m.kind === "candidate" ? m.candidate : m.kind;
+  };
+  assert.deepEqual(candidate("carol@acme.test"), { key: "user_c", name: "user_c", email: "Carol@acme.test", invited: false, userId: "user_c" });
+  assert.deepEqual(candidate("dana@acme.test"), { key: "inv1", name: "dana@acme.test", email: "dana@acme.test", invited: true });
+  // An unconfirmed address is flagged, so nobody is added on the strength of it unknowingly.
+  assert.equal((candidate("uma@acme.test") as { unverified?: boolean }).unverified, true);
+  assert.equal(find("new@acme.test").kind, "unknown");
+  assert.equal(find("").kind, "unknown");
 });

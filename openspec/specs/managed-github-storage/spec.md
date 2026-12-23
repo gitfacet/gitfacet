@@ -248,16 +248,29 @@ private repository. Migration or linking an installation alone MUST NOT enable e
 
 - **GIVEN** a ready managed repository and an approved private destination on the same workspace's backup-only installation
 - **WHEN** a write to managed `main` changes a restricted file or an access policy
-- **THEN** the next reconciliation pushes the full commit and its ancestors without applying facet filters
+- **THEN** a copy starts right after the write, without delaying it, and pushes the full commit and its ancestors without applying facet filters
 - **AND** the destination has the same commit ID, including `.org/` and `.permissions`
 - **AND** the managed write succeeds independently of backup availability
+
+#### Scenario: a copy fails or main changes during one
+
+- **WHEN** a copy fails, or a restart interrupts it
+- **THEN** it is tried again until it succeeds
+- **AND** a change of `main` during a copy starts another one after it
+- **AND** nothing runs once the copy is up to date, until `main` changes again
+
+#### Scenario: an admin sets up a backup
+
+- **WHEN** a workspace admin binds a managed repository to a new, empty private repository
+- **THEN** the first copy of `main` starts right away, without waiting for a commit
+- **AND** Settings follows it until it succeeds or fails
 
 #### Scenario: a backup changes independently
 
 - **WHEN** the external repository receives a push or its installation gains access to more repositories
 - **THEN** GitFacet MUST NOT fetch any external commits or create serving repositories from that installation
 - **AND** a divergent destination or a ref changed during transfer MUST NOT be overwritten
-- **AND** admins can see the last successful check, inspect failures and request another check in Settings
+- **AND** admins can see the last successful copy, inspect failures and request another copy in Settings
 
 #### Scenario: an external connection becomes unsafe or is removed
 

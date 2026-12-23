@@ -1,15 +1,12 @@
 "use client";
 
 import { useState, useTransition } from "react";
-import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Loader2, Plus, Send, UserPlus, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { AddToRepos, defaultAccess, describePicks, RepoPicker, type Invitee, type PanelRepo, type RepoPick } from "./add-to-repos";
+import { AddToRepos, describePicks, RepoPicker, type Invitee, type PanelRepo, type RepoPick } from "./add-to-repos";
 import { inputClass } from "./identity-changes";
-
-type Result = { sent: string[]; skipped: { email: string; reason: "member" | "pending" | "duplicate" }[] };
-type Role = "org:member" | "org:admin";
+import { postInvitations, type InviteOutcome as Result, type InviteRole as Role } from "./invitations";
 
 /** One person to invite. From the second row on, `same` takes the access of the row above. */
 type Row = { key: number; email: string; same: boolean; role: Role; picks: RepoPick[] };
@@ -20,21 +17,13 @@ const REASONS: Record<string, string> = {
   duplicate: "already invited",
 };
 
-const ERRORS: Record<string, string> = {
-  not_admin: "Only admins can add members.",
-  bad_origin: "Request refused (unexpected origin).",
-  no_email: "Enter at least one email address.",
-  invalid_role: "Unknown role.",
-  unavailable: "The invitation service isn't responding. Try again in a moment.",
-};
-
 const ROLES: Record<Role, string> = { "org:member": "Workspace member", "org:admin": "Workspace admin" };
 
 const selectClass =
   "block h-8 rounded-lg border border-input bg-transparent px-2 text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30";
 
 let nextKey = 1;
-const newRow = (same: boolean, picks: RepoPick[] = []): Row => ({ key: nextKey++, email: "", same, role: "org:member", picks });
+const newRow = (same: boolean): Row => ({ key: nextKey++, email: "", same, role: "org:member", picks: [] });
 
 /** The access a row ends up with: its own, or the one of the row above when `same`. */
 function accessOf(rows: Row[], i: number): { role: Role; picks: RepoPick[] } {
@@ -45,19 +34,12 @@ function accessOf(rows: Row[], i: number): { role: Role; picks: RepoPick[] } {
 /**
  * Adds people to the workspace, with or without an invitation email, one row each: their workspace role, and the repositories to add
  * them to (those the reader is an admin of), with what they get on each root folder. A row can take the access of the row
- * above. Each repository then takes one reviewed commit. `preselect` starts with every repository picked, on a repository's
- * own page.
+ * above. Each repository then takes one reviewed commit.
  */
-export function InviteForm({ repos = [], preselect = false, linksHref }: {
-  repos?: PanelRepo[];
-  preselect?: boolean;
-  /** The page listing invitation links, when it isn't this one. */
-  linksHref?: string;
-}) {
-  const firstRow = () => newRow(false, preselect ? repos.map((r) => ({ id: r.id, access: defaultAccess(r) })) : []);
+export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {
   const router = useRouter();
   const [, startTransition] = useTransition();
-  const [rows, setRows] = useState<Row[]>(() => [firstRow()]);
+  const [rows, setRows] = useState<Row[]>(() => [newRow(false)]);
   /** What is being sent: invitations with their email, or without. */
   const [busy, setBusy] = useState<null | "email" | "silent">(null);
   const [error, setError] = useState<string | null>(null);
@@ -86,28 +68,17 @@ export function InviteForm({ repos = [], preselect = false, linksHref }: {
     setInvited([]);
     const people = rows.map((r, i) => ({ email: r.email.trim(), ...accessOf(rows, i) })).filter((p) => p.email);
     const merged: Result = { sent: [], skipped: [] };
-    try {
-      // One request per workspace role.
-      for (const role of Object.keys(ROLES) as Role[]) {
-        const emails = people.filter((p) => p.role === role).map((p) => p.email);
-        if (!emails.length) continue;
-        const res = await fetch("/api/org/invitations", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ emails, role, notify }),
-        });
-        const data = (await res.json().catch(() => ({}))) as Result & { error?: string; invalid?: string[]; max?: number };
-        if (!res.ok) {
-          if (data.error === "invalid_email") setError(`Invalid address${data.invalid!.length > 1 ? "es" : ""}: ${data.invalid!.join(", ")}`);
-          else if (data.error === "too_many") setError(`You can add at most ${data.max} people at once.`);
-          else setError(ERRORS[data.error ?? ""] ?? (notify ? "Sending failed. Please try again." : "Adding failed. Please try again."));
-          break;
-        }
-        merged.sent.push(...data.sent);
-        merged.skipped.push(...data.skipped);
+    // One request per workspace role.
+    for (const role of Object.keys(ROLES) as Role[]) {
+      const emails = people.filter((p) => p.role === role).map((p) => p.email);
+      if (!emails.length) continue;
+      const r = await postInvitations({ emails, role, notify });
+      if (!r.ok) {
+        setError(r.message);
+        break;
       }
-    } catch {
-      setError("Couldn't reach the server. Check your connection.");
+      merged.sent.push(...r.sent);
+      merged.skipped.push(...r.skipped);
     }
     if (merged.sent.length || merged.skipped.length) {
       setResult({ ...merged, notified: notify });
@@ -115,7 +86,7 @@ export function InviteForm({ repos = [], preselect = false, linksHref }: {
       setInvited(people.filter((p) => sent.has(p.email.toLowerCase()) && p.picks.length > 0).map((p) => ({ email: p.email.toLowerCase(), picks: p.picks })));
       // Keep only the rows that weren't sent, to fix and send again.
       const left = rows.filter((r) => r.email.trim() && !sent.has(r.email.trim().toLowerCase()));
-      setRows(left.length ? left.map((r, i) => (i === 0 ? { ...r, ...accessOf(rows, rows.indexOf(r)), same: false } : r)) : [firstRow()]);
+      setRows(left.length ? left.map((r, i) => (i === 0 ? { ...r, ...accessOf(rows, rows.indexOf(r)), same: false } : r)) : [newRow(false)]);
       startTransition(() => router.refresh());
     }
     setBusy(null);
@@ -208,19 +179,7 @@ export function InviteForm({ repos = [], preselect = false, linksHref }: {
                   ? "Added without an email: "
                   : `${result.sent.length} people added without an email: `}
               {result.sent.join(", ")}
-              {!result.notified && (
-                <>
-                  . To let them in, copy their invitation link from{" "}
-                  {linksHref ? (
-                    <Link href={linksHref} className="underline underline-offset-4">
-                      Members
-                    </Link>
-                  ) : (
-                    "the list below"
-                  )}
-                  . It works for 7 days.
-                </>
-              )}
+              {!result.notified && ". To let them in, copy their invitation link from the list below. It works for 7 days."}
             </p>
           )}
           {result && result.skipped.length > 0 && (

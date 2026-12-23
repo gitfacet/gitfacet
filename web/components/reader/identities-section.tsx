@@ -1,6 +1,6 @@
+import Link from "next/link";
 import { IdCard } from "lucide-react";
 import { PeopleEditor } from "@/components/reader/people-editor";
-import { InviteForm } from "@/components/team/invite-form";
 import { AddServiceAccount, ServiceAccountsPanel } from "@/components/team/service-accounts-panel";
 import { repoCloneUrl } from "@/lib/commands";
 import { IDENTITIES_PATH, USERS_PATH } from "@/lib/identities";
@@ -61,24 +61,24 @@ export async function IdentitiesSection({ caller, viewing, children }: {
         </p>
       )}
       <section id="people" className="mb-12 space-y-4">
-        <div>
+        <PeopleEditor
+          repo={repo}
+          people={people}
+          candidates={editable ? candidates : []}
+          me={session.userId}
+          myName={dir.me}
+          editable={editable}
+          inviter={inviter}
+        >
           <h2 className="text-xl font-semibold">People</h2>
-          {editable && !inviter && (
-            <p className="mt-1 text-sm text-muted-foreground">
-              Someone needs a place in the workspace before you can add them here. A workspace admin can invite them.
-            </p>
-          )}
-        </div>
-        {inviter && (
-          <details className="rounded-lg border">
-            <summary className="cursor-pointer px-3 py-2.5 text-sm font-medium">Invite new members</summary>
-            <div className="space-y-3 border-t p-3">
-              <p className="text-sm text-muted-foreground">They join the workspace, then you review the commit that adds them to this repository.</p>
-              <InviteForm repos={[repo]} preselect linksHref={workspaceSettingsPath(workspace.slug, "team")} />
-            </div>
-          </details>
-        )}
-        <PeopleEditor repo={repo} people={people} candidates={editable ? candidates : []} me={session.userId} myName={dir.me} editable={editable} />
+          <p className="mt-1 text-sm text-muted-foreground">
+            GitFacet accounts, invitations and workspace roles are managed in{" "}
+            <Link href={workspaceSettingsPath(workspace.slug, "team")} className="underline underline-offset-4 hover:text-foreground">
+              Members
+            </Link>
+            .
+          </p>
+        </PeopleEditor>
       </section>
       <section id="service-accounts" className="mb-12 space-y-4">
         <div>

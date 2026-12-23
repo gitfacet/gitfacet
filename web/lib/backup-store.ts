@@ -1,4 +1,5 @@
-// Outbound copies of a managed repository's main. Two ways to bind a destination:
+// Outbound copies of a managed repository's main, one after each change (`next_run_at`: when the
+// next one is due, `infinity` when the copy is up to date). Two ways to bind a destination:
 // an operator binds a migrated repository to its own private original (configureBackup), and a
 // workspace admin binds any managed repository to a new, empty one (configureOwnBackup).
 import type { Queryable } from "./server/db.ts";
@@ -115,7 +116,26 @@ export async function removeBackup(db: Queryable, workspaceId: string, repoId: s
   return rows.length > 0;
 }
 
-/** Queues another check, at most once per 30 seconds. */
+/**
+ * Main changed: its copy is due now. Written before the push is answered, so a restart can't lose it.
+ * `repo` is the storage name the gateway knows. Returns the repository to copy, if it has a backup.
+ */
+export async function requestBackup(db: Queryable, workspaceId: string, repo: string): Promise<string | null> {
+  const { rows } = await db.query(
+    `UPDATE github_backups b SET next_run_at = now() FROM workspace_repos r
+      WHERE r.id = b.repo_id AND b.workspace_id = $1 AND r.storage_provider = 'managed_github' AND lower(r.github_repo) = lower($2)
+      RETURNING b.repo_id`,
+    [workspaceId, repo],
+  );
+  return rows.length ? String(rows[0].repo_id) : null;
+}
+
+/** GitHub may still have answered with the commit before the change: look once more shortly. */
+export async function recheckBackup(db: Queryable, repoId: string): Promise<void> {
+  await db.query("UPDATE github_backups SET next_run_at = LEAST(next_run_at, now() + interval '30 seconds') WHERE repo_id = $1", [repoId]);
+}
+
+/** Asks for another copy, at most once per 30 seconds. */
 export async function retryBackup(db: Queryable, workspaceId: string, repoId: string): Promise<void> {
   await db.query(
     `UPDATE github_backups
@@ -175,17 +195,19 @@ export async function listBackups(db: Queryable, workspaceId: string): Promise<B
   }));
 }
 
-/** One short statement, no connection or transaction held across GitHub calls. */
-export async function claimBackup(db: Queryable) {
+/** The next due copy, or `repoId`'s if it is due. One short statement, no connection or transaction held across GitHub calls. */
+export async function claimBackup(db: Queryable, repoId: string | null = null) {
   const { rows } = await db.query(
     `WITH job AS (
        SELECT b.repo_id, r.github_repo, r.storage_installation_id, r.storage_repo_id, i.account_id, i.org_id
-       ${eligible} AND b.next_run_at <= now() AND (b.lease_until IS NULL OR b.lease_until <= now())
+       ${eligible} AND b.next_run_at <= now() AND ($1::uuid IS NULL OR b.repo_id = $1) AND (b.lease_until IS NULL OR b.lease_until <= now())
        ORDER BY b.next_run_at LIMIT 1 FOR UPDATE OF b SKIP LOCKED
      )
-     UPDATE github_backups b SET lease_id = gen_random_uuid(), lease_until = now() + interval '5 minutes'
+     UPDATE github_backups b SET lease_id = gen_random_uuid(), lease_until = now() + interval '5 minutes',
+       next_run_at = now() + interval '5 minutes' -- if this worker dies; earlier once main changes meanwhile
      FROM job WHERE job.repo_id = b.repo_id
      RETURNING b.*, job.github_repo, job.storage_installation_id, job.storage_repo_id, job.account_id, job.org_id`,
+    [repoId],
   );
   const row = rows[0];
   if (!row) return null;
@@ -214,10 +236,12 @@ export async function stillAuthorized(db: Queryable, job: BackupJob) {
   return rows.length === 1;
 }
 
+/** Up to date until the next change, unless one came during the copy. A failed copy is tried again. */
 export async function finishBackup(db: Queryable, job: BackupJob, result: { sha: string } | { error: BackupFailure }) {
   await db.query(
     `UPDATE github_backups SET lease_id = NULL, lease_until = NULL, last_checked_at = now(),
-       next_run_at = now() + CASE WHEN $3::text IS NULL THEN interval '2 minutes' ELSE interval '10 minutes' END,
+       next_run_at = CASE WHEN next_run_at < lease_until THEN next_run_at
+         WHEN $3::text IS NULL THEN 'infinity' ELSE now() + interval '10 minutes' END,
        last_error = $3, last_sha = coalesce($4, last_sha),
        last_success_at = CASE WHEN $3 IS NULL THEN now() ELSE last_success_at END
      WHERE repo_id = $1 AND lease_id = $2 AND lease_until > now()`,

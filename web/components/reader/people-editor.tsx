@@ -1,10 +1,13 @@
 "use client";
 
 import { useState } from "react";
-import { Link2, Plus, Trash2 } from "lucide-react";
-import { ReviewCommit } from "@/components/commit-dialog";
+import { useRouter } from "next/navigation";
+import { Link2, Plus, Send, Trash2 } from "lucide-react";
+import { ReviewCommit, type Commit } from "@/components/commit-dialog";
 import { AccessSelect, defaultAccess, outlook, type PanelRepo } from "@/components/team/add-to-repos";
 import { identitiesUrl, inputClass, useLanded } from "@/components/team/identity-changes";
+import { AddPersonDialog, InviteDialog, type Addition } from "@/components/reader/add-person-dialog";
+import { inviteOne } from "@/components/team/invitations";
 import { Person } from "@/components/team/person";
 import { RemovalDialog } from "@/components/team/removal-dialog";
 import { Badge } from "@/components/ui/badge";
@@ -23,6 +26,10 @@ type Props = {
   myName: string | null;
   /** The reader is a repository admin of this head: the server checks it again on every change. */
   editable: boolean;
+  /** The reader is also a workspace admin, who can invite people: /api/org/invitations checks it again. */
+  inviter: boolean;
+  /** Title and introduction, next to the button that adds someone. */
+  children: React.ReactNode;
 };
 
 const STATE: Record<DirectoryPerson["state"], string> = {
@@ -34,16 +41,43 @@ const STATE: Record<DirectoryPerson["state"], string> = {
 };
 
 /** The people of a repository's `.org/identities.yaml`, each next to the GitFacet account it stands for. */
-export function PeopleEditor({ repo, people, candidates, me, myName, editable }: Props) {
+export function PeopleEditor({ repo, people, candidates, me, myName, editable, inviter, children }: Props) {
+  const router = useRouter();
   const { landed, status } = useLanded();
   const [removing, setRemoving] = useState<string | null>(null);
   const [linking, setLinking] = useState<DirectoryPerson | null>(null);
-  const [adding, setAdding] = useState<Candidate | null>(null);
+  const [picking, setPicking] = useState(false);
+  const [adding, setAdding] = useState<Addition | null>(null);
+  const [inviting, setInviting] = useState<{ name: string; email: string } | null>(null);
+  const [invited, setInvited] = useState<{ ok: boolean; text: string } | null>(null);
   const members = candidates.filter((c) => c.userId);
+
+  /** The commit is in; the invitation goes out only now, so a cancelled review emails nobody. */
+  async function added(who: Addition, commit: Commit) {
+    setAdding(null);
+    setInvited(null);
+    landed(commit);
+    if (!who.invite || !who.email) return;
+    const error = await inviteOne(who.email);
+    setInvited(
+      error
+        ? { ok: false, text: `Added to the repository, but not invited: ${error} You can invite them from the table.` }
+        : { ok: true, text: `Invitation sent to ${who.email}.` },
+    );
+    router.refresh();
+  }
 
   return (
     <div className="space-y-4">
-      {editable && <AddPerson candidates={candidates} onPick={setAdding} />}
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">{children}</div>
+        {editable && (
+          <Button size="sm" onClick={() => setPicking(true)}>
+            <Plus />
+            Add person
+          </Button>
+        )}
+      </div>
       <div className="overflow-x-auto rounded-lg border">
         <table className="w-full text-left text-sm">
           <thead>
@@ -83,6 +117,12 @@ export function PeopleEditor({ repo, people, candidates, me, myName, editable }:
                   </td>
                   {editable && (
                     <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                      {inviter && p.state === "unlinked" && p.email && (
+                        <Button variant="outline" size="sm" className="mr-2" aria-label={`Invite ${p.name} to GitFacet`} onClick={() => setInviting({ name: p.name, email: p.email! })}>
+                          <Send />
+                          Invite to GitFacet
+                        </Button>
+                      )}
                       {linkable && (
                         <Button variant="outline" size="sm" aria-label={`Link ${p.name} to an account`} onClick={() => setLinking(p)}>
                           <Link2 />
@@ -103,16 +143,44 @@ export function PeopleEditor({ repo, people, candidates, me, myName, editable }:
         </table>
       </div>
       {status}
+      <div aria-live="polite" className="text-sm empty:hidden">
+        {invited && <p className={invited.ok ? "text-emerald-700 dark:text-emerald-400" : "text-destructive"}>{invited.text}</p>}
+      </div>
+      {picking && (
+        <AddPersonDialog
+          people={people}
+          candidates={candidates}
+          inviter={inviter}
+          onClose={() => setPicking(false)}
+          onInvite={(entry) => {
+            setPicking(false);
+            setInviting(entry);
+          }}
+          onPick={(who) => {
+            setPicking(false);
+            setAdding(who);
+          }}
+        />
+      )}
+      {inviting && (
+        <InviteDialog
+          key={inviting.name}
+          {...inviting}
+          onClose={() => setInviting(null)}
+          onInvited={() => {
+            setInvited({ ok: true, text: `Invitation sent to ${inviting.email}.` });
+            setInviting(null);
+            router.refresh();
+          }}
+        />
+      )}
       {adding && (
         <AddDialog
           key={adding.key}
           who={adding}
           repo={repo}
           onClose={() => setAdding(null)}
-          onCommitted={(commit) => {
-            setAdding(null);
-            landed(commit);
-          }}
+          onCommitted={(commit) => void added(adding, commit)}
         />
       )}
       {linking && (
@@ -135,42 +203,9 @@ export function PeopleEditor({ repo, people, candidates, me, myName, editable }:
 
 const label = (c: Candidate) => `${c.name}${c.email && c.email !== c.name ? ` (${c.email})` : ""}${c.invited ? ", invited" : ""}`;
 
-function AddPerson({ candidates, onPick }: { candidates: Candidate[]; onPick: (who: Candidate) => void }) {
-  const [key, setKey] = useState("");
-  const who = candidates.find((c) => c.key === key);
-  if (candidates.length === 0) return <p className="text-sm text-muted-foreground">Everyone in the workspace is already in this repository.</p>;
-  return (
-    <form
-      className="flex flex-wrap items-end gap-3"
-      onSubmit={(e) => {
-        e.preventDefault();
-        if (who) onPick(who);
-      }}
-    >
-      <label className="min-w-0 space-y-1 text-sm">
-        <span className="block font-medium">Add someone from the workspace</span>
-        <select required value={who ? key : ""} onChange={(e) => setKey(e.target.value)} className={`${inputClass} w-80 max-w-full`}>
-          <option value="" disabled>
-            Choose a person
-          </option>
-          {candidates.map((c) => (
-            <option key={c.key} value={c.key}>
-              {label(c)}
-            </option>
-          ))}
-        </select>
-      </label>
-      <Button type="submit" disabled={!who}>
-        <Plus />
-        Add
-      </Button>
-    </form>
-  );
-}
-
 type Dialog = Pick<React.ComponentProps<typeof ReviewCommit>, "onClose" | "onCommitted">;
 
-function AddDialog({ who, repo, ...dialog }: { who: Candidate; repo: PanelRepo } & Dialog) {
+function AddDialog({ who, repo, ...dialog }: { who: Addition; repo: PanelRepo } & Dialog) {
   const [name, setName] = useState(() => suggestName(who, repo.takenNames));
   const [access, setAccess] = useState<RootAccess>(() => defaultAccess(repo));
   return (
@@ -182,6 +217,7 @@ function AddDialog({ who, repo, ...dialog }: { who: Candidate; repo: PanelRepo }
       }
       url={identitiesUrl(repo.id)}
       body={{ ...(who.userId ? { action: "add_member", userId: who.userId } : { action: "add_user", email: who.email }), name, access }}
+      note={who.invite ? `Then emails an invitation to ${who.email}` : undefined}
       {...dialog}
     >
       <label className="block space-y-1">
