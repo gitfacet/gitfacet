@@ -1,18 +1,21 @@
 import "server-only";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { z } from "zod";
-import { comparePulls } from "@/lib/gateway-facet";
+import { comparePulls, fetchFacetBranches } from "@/lib/gateway-facet";
 import { PullError, pullStore } from "@/lib/pull-store";
-import { pullService, recordCheck } from "@/lib/pulls";
+import { isPullWrite, pullService, recordCheck, type PullCollaboration } from "@/lib/pulls";
+import { pullRoute } from "@/lib/pull-routes";
+import { deleteBranch } from "@/lib/branch-delete";
+import { repoCloneUrl } from "@/lib/commands";
 import { checkInternalSecret, checkRequestSignature, claimInternalNonce, readLimited } from "@/lib/internal-api";
 import { repoPublicId } from "@/lib/workspace-paths";
 import { issuerUrl, appUrl } from "./auth";
 import { pgPool, query } from "./db";
-import { requireEnv } from "./env";
+import { gatewayUrl, requireEnv } from "./env";
 import { rateLimits } from "./rate-limit";
 import { store } from "./store";
 import { workspaceMembership } from "./workspace";
-import { currentIdentity } from "./session";
+import { currentIdentity, mintIdentityToken } from "./session";
 import { checkOrigin } from "@/lib/org";
 import { directoryName } from "@/lib/acl";
 import { readableRepo } from "./repo-write";
@@ -73,6 +76,36 @@ export async function pullsFor(slug: string, repoKey: string, sub: string, byNam
     const signature = `sha256=${createHmac("sha256", secret).update(canonical).digest("hex")}`;
     await fetch(url, { method: "POST", headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json", "X-GitFacet-Timestamp": timestamp, "X-GitFacet-Nonce": nonce, "X-GitFacet-Signature": signature }, body }).catch(() => undefined);
   };
+  const collaboration: PullCollaboration = {
+    // Members only: resolveActor checks the live membership and the verified email.
+    async reviewer(identity) {
+      const { rows } = await query<{ id: string }>(
+        `SELECT id FROM "user" WHERE "emailVerified" AND (id=$1 OR lower(email)=lower($1)) ORDER BY (id=$1) DESC LIMIT 1`,
+        [identity],
+      );
+      if (!rows.length) return null;
+      try {
+        const { actor: person } = await resolveActor(slug, rows[0].id);
+        return { sub: person.sub, compare: (items) => comparePulls(path, person, items) };
+      } catch (error) {
+        if (error instanceof PullError) return null;
+        throw error;
+      }
+    },
+    branches: {
+      async tip(branch) {
+        const visible = await fetchFacetBranches({ repoPath: path, caller: actor });
+        return visible.branches.find((b) => b.name === branch)?.facet_commit ?? null;
+      },
+      remove: async (branch, tip) =>
+        deleteBranch({
+          cloneUrl: repoCloneUrl(gatewayUrl(), workspace.slug, repo),
+          token: await mintIdentityToken(actor),
+          branch,
+          tip,
+        }),
+    },
+  };
   const run = pullService(
     pullStore(pgPool, workspace.id, repo.id),
     actor,
@@ -80,10 +113,11 @@ export async function pullsFor(slug: string, repoKey: string, sub: string, byNam
     (items) => comparePulls(path, actor, items),
     dispatchCi,
     async () => loadMergeProtection(pgPool, workspace.id, repo.id),
+    collaboration,
   );
   return async (number: number | undefined, command: unknown) => {
     const action = command && typeof command === "object" && "action" in command && command.action;
-    const isWrite = typeof action === "string" && ["create", "comment", "review", "close", "merge"].includes(action);
+    const isWrite = isPullWrite(action);
     const key = isWrite ? `${workspace.id}:${repo.id}:${actor.sub}` : `${workspace.id}:${actor.sub}`;
     const decision = await rateLimits().take(isWrite ? "pulls.write" : "pulls.read", key);
     if (!decision.allowed) throw new PullError(429, "slow_down", decision.retryAfter);
@@ -108,33 +142,21 @@ async function readJson(req: Request, internal?: { current?: string; previous?: 
   }
 }
 
-const methods: Record<string, string> = {
-  "": "create",
-  comments: "comment",
-  reviews: "review",
-  close: "close",
-  merge: "merge",
-};
 export async function pullHttp(req: Request, slug: string, repoId: string, parts: string[] = []) {
   const identity = await currentIdentity();
   if (!identity) throw new PullError(401, "unauthorized");
-  const write = req.method === "POST";
-  if (write) {
+  const route = pullRoute(req.method, parts);
+  if (req.method !== "GET") {
     if (!checkOrigin(req.headers.get("origin"), appUrl())) throw new PullError(403, "forbidden");
-    if (req.headers.get("content-type")?.split(";")[0] !== "application/json") throw new PullError(403, "forbidden");
+    if (route.body && req.headers.get("content-type")?.split(";")[0] !== "application/json") throw new PullError(403, "forbidden");
   }
-  const number = parts.length ? Number(parts[0]) : undefined;
-  const child = parts[1] ?? "";
-  if (parts.length > 2 || (parts.length && !/^[1-9]\d{0,9}$/.test(parts[0]))) throw new PullError();
-  const action = write ? methods[child] : child || (number ? "view" : "list");
-  if (
-    typeof action !== "string" ||
-    (write ? number && !child : !["view", "list", "diff", "comments", "reviews", "checks"].includes(action))
-  )
-    throw new PullError();
-  const input = write ? await readJson(req) : Object.fromEntries(new URL(req.url).searchParams);
-  if (!input || typeof input !== "object" || "action" in input) throw new PullError(400, "invalid_request");
-  return (await pullsFor(slug, repoId, identity.sub))(number, { ...input, action });
+  const search = Object.fromEntries(new URL(req.url).searchParams);
+  const input = route.body ? await readJson(req) : search;
+  if (!input || typeof input !== "object" || Array.isArray(input) || "action" in input)
+    throw new PullError(400, "invalid_request");
+  // The path names its target once. A body or query repeating it is ambiguous.
+  if (Object.keys(route.fields).some((key) => key in input)) throw new PullError(400, "invalid_request");
+  return (await pullsFor(slug, repoId, identity.sub))(route.number, { ...input, ...route.fields, action: route.action });
 }
 
 export async function forwardedPull(req: Request) {

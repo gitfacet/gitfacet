@@ -32,7 +32,7 @@ test("stored GitFacet CI checks follow the matching PR revision and require all 
   const pg = new PGlite();
   t.after(() => pg.close());
   await pg.exec("CREATE TABLE workspace_repos (id uuid, workspace_id uuid, PRIMARY KEY(id,workspace_id))");
-  await pg.exec(readFileSync(new URL("../db/migrations/0011_pull_requests.sql", import.meta.url), "utf8"));
+  for (const migration of ["0011_pull_requests", "0016_pull_merge_protections", "0019_pr_parity_and_rulesets"]) await pg.exec(readFileSync(new URL("../db/migrations/" + migration + ".sql", import.meta.url), "utf8"));
   await pg.query("INSERT INTO workspace_repos VALUES ($1,$2)", [run.repo_id, run.workspace_id]);
   const db = {
     async query(sql: string, values: unknown[] = []) {

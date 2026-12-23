@@ -104,9 +104,9 @@ export default async function GeneralSettingsPage({ params, searchParams }: {
       {admin && (
         <Card>
           <CardHeader>
-            <CardTitle>Protected-path merges</CardTitle>
+            <CardTitle>Merge rules</CardTitle>
             <CardDescription>
-              Opt in per repository to require a third-party approval and attested green CI before merging changes to policy paths.
+              Opt in per repository to require approvals, resolved discussions and green checks before merging pull requests, with stricter rules for policy paths.
             </CardDescription>
           </CardHeader>
           <CardContent>

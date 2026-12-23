@@ -11,6 +11,10 @@ const policy: MergeProtectionPolicy = {
   protectedPaths: [".github/**"],
   requireThirdPartyApproval: true,
   requireGreenCi: true,
+  requiredApprovals: 2,
+  requireResolvedThreads: true,
+  requiredChecks: ["build"],
+  requirePullRequestOnDefaultBranch: false,
 };
 
 function fixture(role = "org:admin", origin: string | null = appUrl) {
@@ -56,10 +60,55 @@ test("pull protection settings are admin-only and fail closed on Origin and repo
   assert.equal(f.removed, true);
 });
 
+test("a client that predates the repository rules keeps them when it saves", async () => {
+  const older = { repoId, enabled: true, protectedPaths: ["docs/**"], requireThirdPartyApproval: false, requireGreenCi: true };
+  const { repoId: _, ...paths } = older;
+  const first = fixture();
+  assert.deepEqual(await pullProtectionSettings(first.request("PUT", older), first.deps), {
+    status: 200,
+    body: { policy: { ...paths, requiredApprovals: 0, requireResolvedThreads: false, requiredChecks: [], requirePullRequestOnDefaultBranch: false } },
+  });
+  const f = fixture();
+  await pullProtectionSettings(f.request("PUT", { repoId, ...policy }), f.deps);
+  await pullProtectionSettings(f.request("PUT", older), f.deps);
+  assert.deepEqual(f.saved, { ...policy, ...paths });
+  await pullProtectionSettings(f.request("PUT", { ...older, requiredApprovals: 0 }), f.deps);
+  assert.deepEqual(f.saved, { ...policy, ...paths, requiredApprovals: 0 });
+});
+
+test("pull protection settings bound the repository rules, which can replace protected paths", async () => {
+  const f = fixture();
+  const none = { requiredApprovals: 0, requireResolvedThreads: false, requiredChecks: [], requirePullRequestOnDefaultBranch: false };
+  const save = async (fields: Record<string, unknown>) =>
+    (await pullProtectionSettings(f.request("PUT", { repoId, ...policy, protectedPaths: [], ...none, ...fields }), f.deps)).status;
+  for (const fields of [
+    {},
+    { requiredApprovals: 6 },
+    { requiredApprovals: -1 },
+    { requiredApprovals: 1.5 },
+    { requiredApprovals: null },
+    { requireResolvedThreads: "true" },
+    { requiredChecks: [""] },
+    { requiredChecks: ["has space"] },
+    { requiredChecks: ["x".repeat(65)] },
+    { requiredChecks: ["build", "build"] },
+    { requiredChecks: Array.from({ length: 21 }, (_, i) => `check-${i}`) },
+  ])
+    assert.equal(await save(fields), 400, JSON.stringify(fields));
+  assert.equal(f.saved, null);
+  for (const fields of [
+    { requiredApprovals: 5 },
+    { requireResolvedThreads: true },
+    { requiredChecks: ["ci/Build:web_1.2-x"] },
+    { requirePullRequestOnDefaultBranch: true },
+  ])
+    assert.equal(await save(fields), 200, JSON.stringify(fields));
+});
+
 test("pull protection settings validate bounded path patterns and JSON content type", async () => {
   const f = fixture();
   for (const body of [
-    { repoId, ...policy, protectedPaths: [] },
+    { repoId, ...policy, protectedPaths: [], requiredApprovals: 0, requireResolvedThreads: false, requiredChecks: [] },
     { repoId, ...policy, protectedPaths: ["x".repeat(MAX_PROTECTED_PATH_PATTERN_LENGTH + 1)] },
     { repoId, ...policy, protectedPaths: ["bad\0path"] },
     { repoId, ...policy, protectedPaths: Array.from({ length: MAX_PROTECTED_PATH_PATTERNS + 1 }, () => "x") },

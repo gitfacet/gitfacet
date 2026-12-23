@@ -6,16 +6,26 @@ import { PGlite } from "@electric-sql/pglite";
 import { DEFAULT_PROTECTED_PATH_PATTERNS, pullService } from "../pulls.ts";
 import { pullStore, type Evidence, type PullDb } from "../pull-store.ts";
 import { syncCiCheckRun } from "./ci-check-runs.ts";
-import { deleteMergeProtection, loadMergeProtection, saveMergeProtection } from "./pull-protection-settings.ts";
+import { deleteMergeProtection, listMergeProtections, loadMergeProtection, saveMergeProtection } from "./pull-protection-settings.ts";
 
 const workspaceId = "00000000-0000-4000-8000-000000000001";
 const repoId = "00000000-0000-4000-8000-000000000002";
+const noRepositoryRules = {
+  requiredApprovals: 0,
+  requireResolvedThreads: false,
+  requiredChecks: [] as string[],
+  requirePullRequestOnDefaultBranch: false,
+};
+async function migrate(pg: PGlite) {
+  await pg.exec("CREATE TABLE workspace_repos (id uuid, workspace_id uuid, PRIMARY KEY(id,workspace_id))");
+  for (const name of ["0011_pull_requests", "0016_pull_merge_protections", "0019_pr_parity_and_rulesets"])
+    await pg.exec(readFileSync(new URL(`../../db/migrations/${name}.sql`, import.meta.url), "utf8"));
+}
 
 test("pull protection rows persist, default to absent, and fail closed when malformed", async (t) => {
   const pg = new PGlite();
   t.after(() => pg.close());
-  await pg.exec("CREATE TABLE workspace_repos (id uuid, workspace_id uuid, PRIMARY KEY(id,workspace_id))");
-  await pg.exec(readFileSync(new URL("../../db/migrations/0016_pull_merge_protections.sql", import.meta.url), "utf8"));
+  await migrate(pg);
   await pg.query("INSERT INTO workspace_repos VALUES ($1,$2)", [repoId, workspaceId]);
   const seenWrites: unknown[][] = [];
   const db = {
@@ -33,7 +43,21 @@ test("pull protection rows persist, default to absent, and fail closed when malf
   await saveMergeProtection(db, workspaceId, repoId, policy, "user-1");
   assert.equal(typeof seenWrites[0]?.[3], "string");
   assert.deepEqual(JSON.parse(seenWrites[0][3] as string), policy.protectedPaths);
-  assert.deepEqual(await loadMergeProtection(db, workspaceId, repoId), policy);
+  assert.deepEqual(await loadMergeProtection(db, workspaceId, repoId), { ...policy, ...noRepositoryRules });
+  const ruleset = {
+    ...policy,
+    protectedPaths: [],
+    requiredApprovals: 2,
+    requireResolvedThreads: true,
+    requiredChecks: ["build", "lint/web"],
+    requirePullRequestOnDefaultBranch: true,
+  };
+  await saveMergeProtection(db, workspaceId, repoId, ruleset, "user-1");
+  assert.deepEqual(await loadMergeProtection(db, workspaceId, repoId), ruleset);
+  assert.deepEqual(await listMergeProtections(db, workspaceId), [{ repoId, policy: ruleset }]);
+  await pg.query("UPDATE pull_merge_protections SET required_checks='[\"bad name\"]'::jsonb");
+  await assert.rejects(loadMergeProtection(db, workspaceId, repoId), { status: 500, message: "merge_protection_invalid" });
+  await saveMergeProtection(db, workspaceId, repoId, policy, "user-1");
   await pg.query("UPDATE pull_merge_protections SET protected_paths='[\"\"]'::jsonb WHERE workspace_id=$1 AND repo_id=$2", [workspaceId, repoId]);
   await assert.rejects(loadMergeProtection(db, workspaceId, repoId), { status: 500, message: "merge_protection_invalid" });
   await pg.query("UPDATE pull_merge_protections SET protected_paths='[]'::jsonb, enabled=true WHERE workspace_id=$1 AND repo_id=$2", [workspaceId, repoId]);
@@ -45,9 +69,7 @@ test("pull protection rows persist, default to absent, and fail closed when malf
 test("saved protection blocks an unapproved or untested merge and accepts compatible attested CI", async (t) => {
   const pg = new PGlite();
   t.after(() => pg.close());
-  await pg.exec("CREATE TABLE workspace_repos (id uuid, workspace_id uuid, PRIMARY KEY(id,workspace_id))");
-  await pg.exec(readFileSync(new URL("../../db/migrations/0011_pull_requests.sql", import.meta.url), "utf8"));
-  await pg.exec(readFileSync(new URL("../../db/migrations/0016_pull_merge_protections.sql", import.meta.url), "utf8"));
+  await migrate(pg);
   await pg.query("INSERT INTO workspace_repos VALUES ($1,$2)", [repoId, workspaceId]);
   const db = {
     async query(sql: string, values: unknown[] = []) {

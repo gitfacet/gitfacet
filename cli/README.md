@@ -69,6 +69,12 @@ gfct pr comment 1 --revision "$REV" --body "Looks good"
 gfct pr comment 1 --revision "$REV" --body "Clarify this" --path guide.md --side new --line 8
 gfct pr review 1 --revision "$REV" --opinion approve
 gfct pr merge 1 --revision "$REV" --strategy rebase
+# Drafts, reviewers and edits
+gfct pr create --source docs --title "Update handbook" --draft
+gfct pr ready 1            # add --undo to convert back to a draft
+gfct pr edit 1 --title "Update the handbook" --description "Adds onboarding"
+gfct pr reviewer add 1 bob@example.com   # rm withdraws the request
+gfct pr merge 1 --revision "$REV" --strategy squash --delete-branch
 # To close a different request without merging it
 gfct pr close 2 --revision "$OTHER_REV"
 ```
