@@ -193,9 +193,8 @@ function DoneStep({
           {plan ? (
             <>
               Repository <span className="font-mono text-foreground">{plan.repoName}</span> is ready
-              {invited > 0 && ` (${invited} invitation${invited === 1 ? "" : "s"} pending)`}. Install the{" "}
-              <code className="font-mono">gfct</code> CLI and sign in so standard Git commands work — manually in your terminal, or by
-              giving the setup prompt to your AI coding agent.
+              {invited > 0 && ` (${invited} invitation${invited === 1 ? "" : "s"} pending)`}. Give the setup prompt to your
+              coding agent, or install the <code className="font-mono">gfct</code> CLI yourself, so standard Git commands work.
             </>
           ) : (
             <>

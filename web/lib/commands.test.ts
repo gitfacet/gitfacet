@@ -73,13 +73,14 @@ test("repoConnectPlan builds install, login, clone, skill commands, and non-inte
 
   assert.ok(managedPlan.agentPrompt.includes(CLI_BREW_INSTALL));
   assert.ok(managedPlan.agentPrompt.includes("https://staging.gitfacet.com/install.sh | sh"));
-  assert.ok(managedPlan.agentPrompt.includes("npx skills add https://staging.gitfacet.com"));
-  assert.ok(managedPlan.agentPrompt.includes("https://staging.gitfacet.com/skill.md"));
+  // Chat apps are told to hand over to a coding agent before any command.
+  const stop = managedPlan.agentPrompt.indexOf("If you are a chat app (Claude, ChatGPT or similar)");
+  assert.ok(stop > 0 && stop < managedPlan.agentPrompt.indexOf("gfct"));
+  assert.doesNotMatch(managedPlan.agentPrompt, /skill/i);
   assert.ok(managedPlan.agentPrompt.includes("gfct auth whoami --url https://git.gitfacet.com"));
   assert.ok(managedPlan.agentPrompt.includes("gfct auth login --url https://git.gitfacet.com/acme/workspace.git --yes"));
-  assert.ok(managedPlan.agentPrompt.includes("gfct auth login --url https://git.gitfacet.com/acme/workspace.git --device --no-browser --yes"));
+  assert.ok(managedPlan.agentPrompt.includes("--device --no-browser"));
   assert.ok(managedPlan.agentPrompt.includes("git clone https://git.gitfacet.com/acme/workspace.git"));
-  assert.ok(managedPlan.agentPrompt.includes("https://staging.gitfacet.com/llms.txt"));
   assert.equal(managedPlan.agentPrompt.includes("r-secret-internal-name"), false);
   assert.equal(JSON.stringify(managedPlan).includes("r-secret-internal-name"), false);
 
@@ -94,6 +95,4 @@ test("repoConnectPlan builds install, login, clone, skill commands, and non-inte
   assert.equal(byoPlan.skillUrl, "https://gitfacet.com/skill.md");
   assert.equal(byoPlan.skillCommand, "npx skills add https://gitfacet.com");
   assert.ok(byoPlan.agentPrompt.includes("https://gitfacet.com/install.sh | sh"));
-  assert.ok(byoPlan.agentPrompt.includes("https://gitfacet.com/skill.md"));
-  assert.ok(byoPlan.agentPrompt.includes("https://gitfacet.com/llms.txt"));
 });

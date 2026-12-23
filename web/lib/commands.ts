@@ -63,7 +63,7 @@ export type RepoConnectPlan = {
   agentPrompt: string;
 };
 
-/** Full CLI install, OIDC sign-in, clone commands, Agent Skill commands, and AI agent onboarding prompt for a repository. */
+/** Full CLI install, OIDC sign-in, clone commands, Agent Skill commands, and coding agent setup prompt for a repository. */
 export function repoConnectPlan({
   gateway,
   workspaceSlug,
@@ -90,26 +90,14 @@ export function repoConnectPlan({
   const cloneCommand = `git clone ${cloneUrl}`;
 
   const agentPrompt = [
-    `Connect my machine to the GitFacet repository ${repoName} and make standard git commands work:`,
+    `Connect this machine to my GitFacet repository ${repoName}.`,
     ``,
-    `1. Install the GitFacet CLI (gfct) if it is not already installed:`,
-    `   - Check \`command -v gfct\` (or \`$HOME/.local/bin/gfct\`).`,
-    `   - If missing and \`brew\` is available, run: \`${installBrew}\``,
-    `   - Otherwise, install via: \`${installScript}\` and add \`$HOME/.local/bin\` to \`PATH\`.`,
-    `   - Verify with \`gfct --version\`.`,
+    `If you are a chat app (Claude, ChatGPT or similar) rather than a coding agent (Claude Code, Codex, Cursor or similar), stop here, even if you can run code. Tell me to paste this prompt into a coding agent instead: a chat app can't run commands on my computer.`,
     ``,
-    `2. Sign in to the GitFacet gateway (${gatewayOrigin}):`,
-    `   - Check \`gfct auth whoami --url ${gatewayOrigin}\`.`,
-    `   - If not signed in (or token is expired without refresh), run: \`${loginCommand} --yes\``,
-    `   - If a local browser callback cannot complete (for example in a remote session or container), run: \`${loginCommand} --device --no-browser --yes\`, print the verification URL and one-time code for me to approve, and wait for sign-in to complete.`,
-    ``,
-    `3. Clone and verify Git access:`,
-    `   - Run \`${cloneCommand}\` (or \`git pull\` if the repository is already cloned here).`,
-    `   - Inside the cloned folder, run \`git status\` and \`git ls-remote origin HEAD\` to confirm Git works without password prompts.`,
-    ``,
-    `4. Inspect the repository:`,
-    `   - List the visible folders and summarize what is in the repository (including \`.permissions\` and \`.org/identities.yaml\` if present).`,
-    `   - For durable GitFacet rules and CLI guidance, install the GitFacet skill (\`${skillCommand}\`) or read ${skillUrl} (and ${normalizedApp}/llms.txt) before creating or editing any \`.permissions\` or \`.org/\` files.`,
+    `1. If \`gfct\` is missing, install it with \`${installBrew}\`. Without Homebrew, use \`${installScript}\` and add \`$HOME/.local/bin\` to \`PATH\`.`,
+    `2. Run \`gfct auth whoami --url ${gatewayOrigin}\`. If I'm not signed in, run \`${loginCommand} --yes\`. If no browser can open here, add \`--device --no-browser\`, show me the link and code, and wait for me to approve.`,
+    `3. Run \`${cloneCommand}\`, or \`git pull\` if it is already cloned. In the clone, check that \`git ls-remote origin HEAD\` works without a password.`,
+    `4. Tell me which folders I can see.`,
   ].join("\n");
 
   return {
