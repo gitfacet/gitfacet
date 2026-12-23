@@ -151,17 +151,27 @@ the source tree OID SHALL be reused.
 
 A projected tree SHALL hold a symbolic link only when the root `.permissions` of the same main
 commit says `symlinks: intra-facet` and the link's whole chain resolves inside that projected tree
-under the bounds of ADR-029. Any other link MUST be omitted, without a trace of its target. Kept
-links SHALL preserve mode `120000` and their blob OID. The policy is part of the projection input:
-a commit that changes it, moves or deletes a hop, or narrows a hop's readers MUST be projected even
-when no selected path changed. Replay SHALL keep masked links in main. Read APIs MUST follow a link
-only inside the facet and answer for an unresolvable link as for a missing path.
+under the bounds of ADR-029. A link to a folder SHALL be held only when, in addition, the period
+rule selects every possible path of that folder, whether it exists or not, and the folder holds only
+regular files, none of them a policy file. Any other link MUST be omitted, without a trace of its
+target. Kept links SHALL preserve mode `120000` and their blob OID. The policy is part of the
+projection input: a commit that changes it, moves or deletes a hop, or narrows a hop's readers MUST
+be projected even when no selected path changed. Replay SHALL keep masked links in main. Read APIs MUST follow a link
+only inside the facet and answer for an unresolvable link as for a missing path. They MUST NOT list a
+link to a folder, nor follow it: the folder is listed under its own path.
 
 #### Scenario: target narrowed
 
 - **GIVEN** a facet holds `dev/link`, which points to `docs/a.md`
 - **WHEN** a main commit removes the facet's readers from `docs/`
 - **THEN** the facet commit for that change holds neither `docs/a.md` nor `dev/link`
+
+#### Scenario: linked folder partly hidden
+
+- **GIVEN** a facet holds `dev/link`, which points to the folder `docs/`
+- **WHEN** a main commit adds `docs/private/`, which the facet's readers cannot read
+- **THEN** the facet commit for that change keeps the other files of `docs/`, no longer holds
+  `dev/link`, and says nothing of `docs/private/`
 
 ### Requirement: Deterministic commit rewriting
 

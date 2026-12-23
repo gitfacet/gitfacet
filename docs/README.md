@@ -62,6 +62,6 @@ Everything in [`docs/archive/`](archive/README.md) is historical (kept verbatim 
 |---|---|
 | Git LFS | Its endpoints answer 404; a committed pointer is an ordinary file |
 | Submodules | A push that adds one is refused |
-| Symbolic links to a folder or outside the repository | Refused. Links to files are refused too, unless the root `.permissions` says `symlinks: intra-facet` ([ADR-029](adr/ADR-029-intra-facet-symlinks.md)) |
+| Symbolic links | Refused, unless the root `.permissions` says `symlinks: intra-facet`. Then only relative links inside the repository, to a file every reader of the link can read or to a folder with exactly the same readers ([ADR-029](adr/ADR-029-intra-facet-symlinks.md)) |
 | `secrets.local` (secrets readable on a workstation) | Reserved name, refused |
 | Service accounts on MCP | They use Git and `gfct` |

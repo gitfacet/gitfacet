@@ -290,7 +290,7 @@ git config rebase.autoStash true`}</Pre>
                     <td className="px-3 py-2">
                       Invalid <Code>.permissions</Code> / <Code>.org/*.yaml</Code>, reserved/ambiguous filename, disallowed file in{" "}
                       <Code>.org/</Code>, submodule, or symlink. Relative symlinks are accepted once the root{" "}
-                      <Code>.permissions</Code> says <Code>symlinks: intra-facet</Code>, when everyone who reads the link can read its target.
+                      <Code>.permissions</Code> says <Code>symlinks: intra-facet</Code>, when everyone who reads the link can read its target. A linked folder needs exactly the same readers as the link.
                     </td>
                     <td className="px-3 py-2">Fix the reported file, rewrite the offending local commit, and push again.</td>
                   </tr>
