@@ -42,7 +42,7 @@ Anyone who administers a machine of the pool can read the code and secrets of it
 
 **Secrets.** Deposit them as usual, after a job on `main` reads the folder. They are encrypted on
 your computer for the pool's key, and GitFacet cannot open them. The first runner that is not limited
-to one job gives the pool its key. A runner with another key is marked **no secrets** and only
+to one job gives the pool its key. Until then, jobs with `secrets_from` are skipped. A runner with another key is marked **no secrets** and only
 receives jobs without `secrets_from`. **Use for secrets** switches the pool to that runner's key and
 deletes the stored secrets: deposit them again. Jobs on different runners need separate secrets folders.
 

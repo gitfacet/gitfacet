@@ -269,6 +269,24 @@ test("the labels a runner reports narrow its jobs and never widen them", async (
   assert.equal(await consume(full.active, lease), false);
 });
 
+test("a job with secrets is skipped while its pool has no key, and queued once it has one", async () => {
+  const { workspace, pool, runner, dispatch } = await database();
+  const ws = await workspace();
+  const { id } = await pool(ws);
+  const outcome = async (fields = {}) => {
+    const { status, reason, runner_pool_id } = await dispatch(ws, job(fields));
+    return [status, reason, runner_pool_id];
+  };
+  const skipped = ["skipped", "ci_runner_not_configured", null];
+  assert.deepEqual(await outcome({ secrets_from: "prod" }), skipped);
+  assert.deepEqual(await outcome(), ["queued", null, id]);
+  // A newer pool that has a key does not take over: secrets are deposited on the oldest match.
+  await pool(ws, "keyed", ["gpu"], boxKey());
+  assert.deepEqual(await outcome({ secrets_from: "prod" }), skipped);
+  await runner(ws, id, { key: boxKey() });
+  assert.deepEqual(await outcome({ secrets_from: "prod" }), ["queued", null, id]);
+});
+
 test("image jobs need Docker and secret jobs need the pool's own key", async () => {
   const { db, workspace, pool, runner, dispatch } = await database();
   const ws = await workspace();

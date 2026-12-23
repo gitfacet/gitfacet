@@ -23,6 +23,10 @@
     {
       "fields": "secrets_from: app/prod, runs_on: linux, env: {ZED: '1', A_B: \"h\u00e9llo\\nworld\", A1: ''}",
       "digest": "8bd787160c5d0883819371a50ce8e283dc77ee9391f95a102d88608d1c41d3f7"
+    },
+    {
+      "fields": "secrets_from: app/prod, env: {DEPLOY_TOKEN: x}",
+      "digest": "e83ebe3889bae0ee63edd9c174185ce1a63c89d17518c8ba629e5c56ad1c3e47"
     }
   ],
   "rejected": [

@@ -25,7 +25,7 @@ TypeScript SHALL accept the same files and compute the same digests.
 #### Scenario: a name used by both env and a secret
 
 - **WHEN** `env` contains a name declared in the secrets folder of the job
-- **THEN** the run is skipped with `env_shadows_secret`, or refused if the secret was declared after dispatch
+- **THEN** the push is accepted, and the run is skipped with `env_shadows_secret`, or refused if the secret was declared after dispatch
 
 ### Requirement: Labels select the runner
 
@@ -130,6 +130,11 @@ out or is refused at claim.
 GitFacet SHALL store the secrets of a pool only as sealed boxes for the pool's public key. It MUST
 offer jobs with secrets only to runners that hold this key, and MUST deliver only names declared on
 `main`.
+
+#### Scenario: a pool without a key
+
+- **WHEN** a job with `secrets_from` is dispatched to a pool that has no encryption key yet
+- **THEN** the run is skipped with `ci_runner_not_configured`
 
 #### Scenario: a runner with another key
 

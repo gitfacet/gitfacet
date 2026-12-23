@@ -29,8 +29,9 @@ field uses `gitfacet.workflow.v2`: for each field, its name, its number of value
 preceded by its byte length. Lengths make the encoding unambiguous. The Rust and TypeScript
 implementations share one vector file, `server/crates/acl/testdata/workflow-v2.json`.
 
-A name present in both `env` and the secrets of `secrets_from` is refused at dispatch and again at
-claim, because the secret may have been declared in between.
+A name present in both `env` and the secrets of `secrets_from` is not a syntax error: both parsers
+accept the file, so declaring a secret never blocks later pushes. The job is skipped at dispatch, and
+refused at claim if the secret was declared in between.
 
 ### 2. A job's labels choose its runner
 
@@ -40,6 +41,8 @@ claim, because the secret may have been declared in between.
 - Labels are compared again at lease and at claim. A job waiting for a label that an admin removed is
   withheld until the label returns or the job expires. A runner that reports labels only receives
   jobs that ask for nothing else; one that reports none takes every job of its pool.
+- A job with `secrets_from` also needs the selected pool to have an encryption key. Without one it is
+  skipped at once, because no runner could open its secrets.
 - When nothing fits, including `managed:*` with no managed runner configured, the run is recorded as `skipped` with a reason visible to its readers:
   `ci_runner_not_configured`, `image_requires_pool` or `env_shadows_secret`. Other jobs still start.
 

@@ -213,7 +213,10 @@ export async function jobRunner(db: Queryable, workspaceId: string, job: CiJob, 
     return job.image ? { runner, refusal: "image_requires_pool" } : { runner, ...shadow };
   }
   const pool = (await listPools(db, workspaceId)).find((candidate) => matchesLabels(jobRunsOn(job), candidate.labels));
-  return pool ? { runner: poolTarget(pool.id), ...shadow } : unavailable;
+  if (!pool) return unavailable;
+  if (shadow.refusal) return { runner: poolTarget(pool.id), ...shadow };
+  // No runner can open secrets without the pool's key, and none could be deposited (secretTarget).
+  return job.secrets_from && !pool.encryption_key_id ? unavailable : { runner: poolTarget(pool.id) };
 }
 
 /**

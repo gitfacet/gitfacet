@@ -315,15 +315,9 @@ pub fn parse_workflow(
                 )))
             }
         };
+        // A name also declared in `secrets_from` is not an error here: secrets are declared without
+        // touching the workflow. The control plane skips or refuses such a run.
         let env = parse_env(get("env"), id)?;
-        if let (Some(env), Some(folder)) = (&env, &secrets_from) {
-            let declared = &acl.perms[folder].folder.secrets_ci;
-            if let Some(name) = declared.iter().find(|name| env.contains_key(*name)) {
-                return Err(WorkflowError(format!(
-                    "job \"{id}\": env \"{name}\" is also a secret of secrets_from"
-                )));
-            }
-        }
         out.insert(
             id.to_string(),
             JobSpec {
@@ -895,13 +889,11 @@ mod tests {
     }
 
     #[test]
-    fn workflow_v2_env_cannot_shadow_a_declared_secret_and_has_limits() {
+    fn workflow_v2_env_has_limits() {
         let parse = |fields: String| {
             let text = format!("version: 1\njobs:\n  deploy: {{on: push:main, as: agent-deploy, run: [./deploy.sh], {fields}}}\n");
             parse_workflow("app/.gitfacet/ci.yaml", &text, "app", &acl())
         };
-        assert!(parse("secrets_from: app/prod, env: {DEPLOY_TOKEN: x}".into()).is_err());
-        assert!(parse("secrets_from: app/prod, env: {DEPLOY_ENV: x}".into()).is_ok());
         let entries = |n: usize| {
             let list: Vec<String> = (0..n).map(|i| format!("V{i}: x")).collect();
             format!("env: {{{}}}", list.join(", "))
