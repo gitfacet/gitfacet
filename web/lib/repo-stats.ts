@@ -11,8 +11,6 @@ export type RepoStats = {
 };
 
 export type RepoStatsDeps = {
-  /** Whether the repository has any open pull request, whoever may read it. Never shown. */
-  hasOpenPulls(): Promise<boolean>;
   /** How many open pull requests the caller can read. */
   countReadablePulls(): Promise<number>;
   /** The repository's directory, read with the caller's rights. */
@@ -22,22 +20,20 @@ export type RepoStatsDeps = {
 
 /** A number that can't be loaded is left out: it must not break the list of repositories. */
 export async function repoStats(deps: RepoStatsDeps): Promise<RepoStats> {
-  const [openPulls, people] = await Promise.all([
-    // Checking rights costs a comparison per request in the gateway: skipped when there is none.
-    (async () => ((await deps.hasOpenPulls()) ? deps.countReadablePulls() : 0))().catch((error: Error) => {
-      deps.onError?.("pulls", error);
-      return 0;
-    }),
-    deps.directory().then(
-      (dir) =>
-        dir.kind === "ok"
-          ? { count: dir.identities.filter((i) => i.type !== "service").length, path: dir.legacy ? USERS_PATH : IDENTITIES_PATH }
-          : null,
-      (error: Error) => {
-        deps.onError?.("people", error);
-        return null;
-      },
-    ),
-  ]);
+  const dir = await deps.directory().catch((error: Error) => {
+    deps.onError?.("people", error);
+    return null;
+  });
+  const people =
+    dir?.kind === "ok"
+      ? { count: dir.identities.filter((i) => i.type !== "service").length, path: dir.legacy ? USERS_PATH : IDENTITIES_PATH }
+      : null;
+  // Someone who isn't in the repository can read no pull request: don't even ask. Whether to ask
+  // depends only on the caller, never on what exists: the response time would give that away.
+  if (dir?.kind === "unlisted") return { openPulls: 0, people };
+  const openPulls = await deps.countReadablePulls().catch((error: Error) => {
+    deps.onError?.("pulls", error);
+    return 0;
+  });
   return { openPulls, people };
 }

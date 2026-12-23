@@ -14,7 +14,6 @@ const directory = (legacy = false) =>
   }) as unknown as TeamDirectory;
 
 const deps = (over: Partial<RepoStatsDeps> = {}): RepoStatsDeps => ({
-  hasOpenPulls: async () => true,
   countReadablePulls: async () => 3,
   directory: async () => directory(),
   ...over,
@@ -24,18 +23,23 @@ test("counts readable open pull requests and people, without service accounts", 
   assert.deepEqual(await repoStats(deps()), { openPulls: 3, people: { count: 2, path: ".org/identities.yaml" } });
 });
 
-test("a caller without rights learns nothing, not even that pull requests exist", async () => {
-  for (const kind of ["hidden", "unlisted", "error"] as const) {
-    const denied = await repoStats(deps({ countReadablePulls: async () => 0, directory: async () => ({ kind }) }));
-    const absent = await repoStats(deps({ hasOpenPulls: async () => false, directory: async () => ({ kind }) }));
-    assert.deepEqual(denied, { openPulls: 0, people: null });
-    assert.deepEqual(denied, absent);
+test("someone who isn't in the repository gets nothing, and pull requests aren't looked up", async () => {
+  const stats = await repoStats(deps({ directory: async () => ({ kind: "unlisted" }), countReadablePulls: () => assert.fail("asked") }));
+  assert.deepEqual(stats, { openPulls: 0, people: null });
+});
+
+test("a caller who can't read the directory only gets the pull requests they can read", async () => {
+  for (const kind of ["hidden", "error"] as const) {
+    const stats = await repoStats(deps({ directory: async () => ({ kind }), countReadablePulls: async () => 1 }));
+    assert.deepEqual(stats, { openPulls: 1, people: null });
   }
 });
 
-test("the gateway isn't asked about pull requests when none is open", async () => {
-  const stats = await repoStats(deps({ hasOpenPulls: async () => false, countReadablePulls: () => assert.fail("asked") }));
+test("pull requests are looked up even when none is readable, so the cost says nothing about hidden ones", async () => {
+  let asked = 0;
+  const stats = await repoStats(deps({ countReadablePulls: async () => (asked++, 0) }));
   assert.equal(stats.openPulls, 0);
+  assert.equal(asked, 1);
 });
 
 test("a failure leaves its number out and keeps the other", async () => {

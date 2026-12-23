@@ -19,8 +19,10 @@ test("none or several lead to the workspace", () => {
   assert.deepEqual(repositoryLink("acme", [managed(), github("acme/docs")], true), list);
 });
 
-test("the link never names a repository to a member, who may not have rights in it", () => {
-  assert.deepEqual(repositoryLink("acme", [github("acme/secret-project")], false), { label: "Repository", href: "/" });
+test("a member's link is the same whatever the workspace serves", () => {
+  for (const repos of [[], [github("acme/secret-project")], [managed(), github("acme/docs")], [managed("provisioning")]]) {
+    assert.deepEqual(repositoryLink("acme", repos, false), { label: "Repository", href: "/" });
+  }
 });
 
 test("a repository still being set up opens the workspace page, which shows the progress", () => {

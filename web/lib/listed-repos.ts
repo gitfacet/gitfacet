@@ -10,11 +10,12 @@ export const listedRepos = (repos: readonly RepoRecord[]) => repos.filter((r) =>
 
 /**
  * The first link of the top navigation: the repository itself when the workspace has only one.
- * A member always goes through `/`, which opens a repository they can read, so the link never
- * names one they can't.
+ * A member always gets the same link, to `/`, which opens a repository they can read: neither its
+ * name nor its label says anything about repositories they can't.
  */
 export function repositoryLink(workspaceSlug: string, repos: readonly RepoRecord[], admin: boolean): { label: string; href: string } {
+  if (!admin) return { label: "Repository", href: "/" };
   const listed = listedRepos(repos);
   if (listed.length !== 1) return { label: "Repositories", href: "/" };
-  return { label: "Repository", href: admin && !settingUp(listed[0]) ? repoReaderPath(workspaceSlug, listed[0]) : "/" };
+  return { label: "Repository", href: !settingUp(listed[0]) ? repoReaderPath(workspaceSlug, listed[0]) : "/" };
 }
