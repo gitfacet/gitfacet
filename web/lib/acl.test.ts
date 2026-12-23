@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { directoryName, resolve, visibilityMap, knownUsers } from "./acl.ts";
 import { buildModel } from "./model.ts";
+import { parityEntries, readParityFile } from "./testing/acl-parity-fixture.ts";
 
 const ROOT = process.env.DEMO_REPO ?? "";
 const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { skip: ROOT ? false : "DEMO_REPO not set" }, fn);
@@ -118,9 +119,7 @@ nodeTest("directoryName fails closed without an issuer for bound entries and kee
 });
 
 nodeTest("ACL parity fixture: built-in @all and absent users", async () => {
-  const fixture = path.join(import.meta.dirname, "../../server/crates/acl/tests/fixtures/acl-parity");
-  const entries = walk(fixture);
-  const model = await buildModel(entries, async (p) => fs.readFileSync(path.join(fixture, p), "utf8"));
+  const model = await buildModel(parityEntries(), async (p) => readParityFile(p));
   assert.equal(resolve(model, "alice", "visible/readme.md", "file").role, "write");
   assert.equal(resolve(model, "alice", "visible/secret.md", "file").role, "admin");
   assert.equal(resolve(model, "bob", "visible/readme.md", "file").role, "none");

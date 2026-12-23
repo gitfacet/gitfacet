@@ -16,6 +16,13 @@ fn walk(dir: &Path, rel: &str, out: &mut BTreeMap<String, String>) {
         if name == ".git" {
             continue;
         }
+        // Stored under another name so that GitFacet never enforces it on this repository.
+        assert_ne!(name, ".permissions", "store it as .permissions.fixture");
+        let name = if name == ".permissions.fixture" {
+            ".permissions".to_string()
+        } else {
+            name
+        };
         let p = if rel.is_empty() {
             name.clone()
         } else {
