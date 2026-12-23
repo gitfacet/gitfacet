@@ -486,8 +486,8 @@ grants:
             to protect one file, move it into its own subfolder.
           </p>
           <Note>
-            Workspace admins who also administer the repository have a <strong>View as</strong> selector in the web reader, under{" "}
-            <strong>Repository settings</strong>. It shows the repository as another person sees it, limited to what the admin can open too.
+            Workspace admins who also administer the repository have a <strong>View as</strong> selector in the web reader, above
+            the file tree. It shows the repository as another person sees it, limited to what the admin can open too.
           </Note>
         </section>
 

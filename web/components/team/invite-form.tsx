@@ -1,10 +1,11 @@
 "use client";
 
 import { useState, useTransition } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Loader2, Plus, Send, UserPlus, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { AddToRepos, describePicks, RepoPicker, type Invitee, type PanelRepo, type RepoPick } from "./add-to-repos";
+import { AddToRepos, defaultAccess, describePicks, RepoPicker, type Invitee, type PanelRepo, type RepoPick } from "./add-to-repos";
 import { inputClass } from "./identity-changes";
 
 type Result = { sent: string[]; skipped: { email: string; reason: "member" | "pending" | "duplicate" }[] };
@@ -33,7 +34,7 @@ const selectClass =
   "block h-8 rounded-lg border border-input bg-transparent px-2 text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30";
 
 let nextKey = 1;
-const newRow = (same: boolean): Row => ({ key: nextKey++, email: "", same, role: "org:member", picks: [] });
+const newRow = (same: boolean, picks: RepoPick[] = []): Row => ({ key: nextKey++, email: "", same, role: "org:member", picks });
 
 /** The access a row ends up with: its own, or the one of the row above when `same`. */
 function accessOf(rows: Row[], i: number): { role: Role; picks: RepoPick[] } {
@@ -44,12 +45,19 @@ function accessOf(rows: Row[], i: number): { role: Role; picks: RepoPick[] } {
 /**
  * Adds people to the workspace, with or without an invitation email, one row each: their workspace role, and the repositories to add
  * them to (those the reader is an admin of), with what they get on each root folder. A row can take the access of the row
- * above. Each repository then takes one reviewed commit.
+ * above. Each repository then takes one reviewed commit. `preselect` starts with every repository picked, on a repository's
+ * own page.
  */
-export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {
+export function InviteForm({ repos = [], preselect = false, linksHref }: {
+  repos?: PanelRepo[];
+  preselect?: boolean;
+  /** The page listing invitation links, when it isn't this one. */
+  linksHref?: string;
+}) {
+  const firstRow = () => newRow(false, preselect ? repos.map((r) => ({ id: r.id, access: defaultAccess(r) })) : []);
   const router = useRouter();
   const [, startTransition] = useTransition();
-  const [rows, setRows] = useState<Row[]>(() => [newRow(false)]);
+  const [rows, setRows] = useState<Row[]>(() => [firstRow()]);
   /** What is being sent: invitations with their email, or without. */
   const [busy, setBusy] = useState<null | "email" | "silent">(null);
   const [error, setError] = useState<string | null>(null);
@@ -107,7 +115,7 @@ export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {
       setInvited(people.filter((p) => sent.has(p.email.toLowerCase()) && p.picks.length > 0).map((p) => ({ email: p.email.toLowerCase(), picks: p.picks })));
       // Keep only the rows that weren't sent, to fix and send again.
       const left = rows.filter((r) => r.email.trim() && !sent.has(r.email.trim().toLowerCase()));
-      setRows(left.length ? left.map((r, i) => (i === 0 ? { ...r, ...accessOf(rows, rows.indexOf(r)), same: false } : r)) : [newRow(false)]);
+      setRows(left.length ? left.map((r, i) => (i === 0 ? { ...r, ...accessOf(rows, rows.indexOf(r)), same: false } : r)) : [firstRow()]);
       startTransition(() => router.refresh());
     }
     setBusy(null);
@@ -200,7 +208,19 @@ export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {
                   ? "Added without an email: "
                   : `${result.sent.length} people added without an email: `}
               {result.sent.join(", ")}
-              {!result.notified && ". To let them in, copy their invitation link from the list below. It works for 7 days."}
+              {!result.notified && (
+                <>
+                  . To let them in, copy their invitation link from{" "}
+                  {linksHref ? (
+                    <Link href={linksHref} className="underline underline-offset-4">
+                      Members
+                    </Link>
+                  ) : (
+                    "the list below"
+                  )}
+                  . It works for 7 days.
+                </>
+              )}
             </p>
           )}
           {result && result.skipped.length > 0 && (

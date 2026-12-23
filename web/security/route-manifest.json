@@ -190,7 +190,17 @@
     "contentExposure": "none"
   },
   {
-    "file": "app/[workspace]/[repo]/page.tsx",
+    "file": "app/[workspace]/[repo]/(repository)/assistant/page.tsx",
+    "kind": "page",
+    "surface": "repo-acl",
+    "auth": "requireSession + currentIdentity",
+    "tenantGuard": "workspaceAccess + findOrgManagedRepo",
+    "aclGuard": "managedReaderContext for the layout's caller facet tree; the page shows no repository content",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "filtered-facet-only"
+  },
+  {
+    "file": "app/[workspace]/[repo]/(repository)/page.tsx",
     "kind": "page",
     "surface": "repo-acl",
     "auth": "requireSession + currentIdentity",
@@ -200,7 +210,7 @@
     "contentExposure": "filtered-facet-only"
   },
   {
-    "file": "app/[workspace]/[repo]/pulls/[[...parts]]/page.tsx",
+    "file": "app/[workspace]/[repo]/(repository)/pulls/[[...parts]]/page.tsx",
     "kind": "page",
     "surface": "repo-acl",
     "auth": "currentIdentity",
@@ -210,7 +220,7 @@
     "contentExposure": "filtered-facet-only"
   },
   {
-    "file": "app/[workspace]/[repo]/read/[[...path]]/page.tsx",
+    "file": "app/[workspace]/[repo]/(repository)/read/[[...path]]/page.tsx",
     "kind": "page",
     "surface": "repo-acl",
     "auth": "requireSession + currentIdentity",
@@ -220,7 +230,7 @@
     "contentExposure": "filtered-facet-only"
   },
   {
-    "file": "app/[workspace]/[repo]/secrets/page.tsx",
+    "file": "app/[workspace]/[repo]/(repository)/secrets/page.tsx",
     "kind": "page",
     "surface": "repo-acl",
     "auth": "workspaceAccess",
@@ -240,7 +250,17 @@
     "contentExposure": "none"
   },
   {
-    "file": "app/[workspace]/gh/[owner]/[repo]/page.tsx",
+    "file": "app/[workspace]/gh/[owner]/[repo]/(repository)/assistant/page.tsx",
+    "kind": "page",
+    "surface": "repo-acl",
+    "auth": "requireSession + currentIdentity",
+    "tenantGuard": "workspaceAccess + findOrgRepo",
+    "aclGuard": "readerContext for the layout's caller facet tree; the page shows no repository content",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "filtered-facet-only"
+  },
+  {
+    "file": "app/[workspace]/gh/[owner]/[repo]/(repository)/page.tsx",
     "kind": "page",
     "surface": "repo-acl",
     "auth": "requireSession + currentIdentity",
@@ -250,7 +270,7 @@
     "contentExposure": "filtered-facet-only"
   },
   {
-    "file": "app/[workspace]/gh/[owner]/[repo]/pulls/[[...parts]]/page.tsx",
+    "file": "app/[workspace]/gh/[owner]/[repo]/(repository)/pulls/[[...parts]]/page.tsx",
     "kind": "page",
     "surface": "repo-acl",
     "auth": "currentIdentity",
@@ -260,7 +280,7 @@
     "contentExposure": "filtered-facet-only"
   },
   {
-    "file": "app/[workspace]/gh/[owner]/[repo]/read/[[...path]]/page.tsx",
+    "file": "app/[workspace]/gh/[owner]/[repo]/(repository)/read/[[...path]]/page.tsx",
     "kind": "page",
     "surface": "repo-acl",
     "auth": "requireSession + currentIdentity",
@@ -1089,7 +1109,7 @@
     "contentExposure": "none"
   },
   {
-    "file": "app/[workspace]/[repo]/settings/page.tsx",
+    "file": "app/[workspace]/[repo]/(repository)/settings/page.tsx",
     "kind": "page",
     "surface": "workspace-admin",
     "auth": "requireSession via workspaceAccess",

@@ -116,7 +116,7 @@ GitFacet enforces a one-workspace-per-GitHub-installation binding (otherwise red
 
 ### 2.3 Web Reader, Members & Integrations Verification
 - [ ] Open `/<workspace>/gh/<owner>/qa-link-existing` and browse files via `/read/...`.
-- [ ] As a workspace admin, under **Repository settings** pick someone in **View as**: a bar names them, and the tree and pages only show what they can open. **Back to my view** restores yours. A plain member has no **View as**.
+- [ ] As a workspace admin, pick someone in **View as**, above the file tree: a bar names them, and the tree and pages only show what they can open. **Back to my view** restores yours. A plain member has no **View as**.
 - [ ] Open `/<workspace>/settings/team` (**Members**): workspace members, invitations, and the repositories each person is in.
 - [ ] In the repository sidebar, open **People & service accounts** (`/read/.org/identities`) and verify:
   - **People**: each name with its GitFacet account; add someone from the workspace, and **Link account** on an entry that only has an email.

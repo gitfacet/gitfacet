@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
-import { BookOpen, Check, ChevronRight, ChevronsUpDown, Eye, FileCode, FileText, Folder, IdCard, Lock, PlugZap, Terminal } from "lucide-react";
+import { BookOpen, Check, ChevronRight, ChevronsUpDown, DatabaseBackup, Eye, FileCode, FileText, Folder, GitPullRequest, IdCard, KeyRound, PlugZap, Terminal, type LucideIcon } from "lucide-react";
 import { ViewAsSelect } from "@/components/reader/view-as";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
@@ -141,8 +141,9 @@ function RepoSwitcher({ workspace, workspaceHref, repos, current }: {
 const SETTINGS_CLOSED = "gitfacet:reader-settings-closed";
 const settingsRow = "flex items-center gap-2 rounded-md px-2 py-1.5 text-xs text-muted-foreground";
 
-/** How to use the repository and whose rights it shows, above the tree. Folded or not is remembered on this device. */
-function RepositorySettings({ peopleHref, connectHref, integrationsHref, me, viewAs }: { peopleHref?: string; connectHref?: string; integrationsHref: string; me: string | null; viewAs: ViewAs | null }) {
+/** How to set up and use the repository, above the tree. Folded or not is remembered on this device. */
+function RepositorySettings({ links }: { links: { href: string; label: string; icon: LucideIcon }[] }) {
+  const pathname = usePathname();
   const [open, setOpen] = useState(true);
   useEffect(() => {
     try {
@@ -167,47 +168,23 @@ function RepositorySettings({ peopleHref, connectHref, integrationsHref, me, vie
         Repository settings
       </CollapsibleTrigger>
       <CollapsibleContent className="pt-1">
-        {peopleHref && (
-          <Link href={peopleHref} className={cn(settingsRow, "hover:bg-foreground/[0.055] hover:text-foreground")}>
-            <IdCard className="size-3.5 shrink-0" />
-            People &amp; service accounts
+        {links.map(({ href, label, icon: Icon }) => (
+          <Link
+            key={href}
+            href={href}
+            aria-current={pathname === href ? "page" : undefined}
+            className={cn(settingsRow, "hover:bg-foreground/[0.055] hover:text-foreground", pathname === href && "bg-foreground/[0.07] font-medium text-foreground")}
+          >
+            <Icon className="size-3.5 shrink-0" />
+            {label}
           </Link>
-        )}
-        {connectHref && (
-          <Link href={connectHref} className={cn(settingsRow, "hover:bg-foreground/[0.055] hover:text-foreground")}>
-            <Terminal className="size-3.5 shrink-0" />
-            Connect with Git
-          </Link>
-        )}
-        <Link href={integrationsHref} className={cn(settingsRow, "hover:bg-foreground/[0.055] hover:text-foreground")}>
-          <PlugZap className="size-3.5 shrink-0" />
-          Connect your AI assistant
-        </Link>
-        {viewAs && (
-          <div className={cn(settingsRow, "py-1")}>
-            <Eye className="size-3.5 shrink-0" />
-            <span className="shrink-0">View as</span>
-            <ViewAsSelect viewAs={viewAs} />
-          </div>
-        )}
-        <div className={settingsRow}>
-          <Lock className="size-3.5 shrink-0" />
-          <span className="truncate">
-            {viewAs?.current ? (
-              <>Read-only · rights of <span className="font-medium text-foreground/80">{viewAs.current}</span></>
-            ) : me ? (
-              <>Read-only · your rights as <span className="font-medium text-foreground/80">{me}</span></>
-            ) : (
-              "Read-only"
-            )}
-          </span>
-        </div>
+        ))}
       </CollapsibleContent>
     </Collapsible>
   );
 }
 
-export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, peopleHref, connectHref, integrationsHref, repos, current: currentRepo, me, viewAs, branch, defaultBranch }: {
+export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, peopleHref, secretsHref, backupHref, pullsHref, connectHref, assistantHref, repos, current: currentRepo, viewAs, branch, defaultBranch }: {
   tree: ReaderNode;
   base: string;
   title: string;
@@ -219,11 +196,16 @@ export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, peo
   current: string;
   /** The page of `.org/identities.yaml`, when the reader sees that file. */
   peopleHref?: string;
-  /** The Git integration page, on this repository. */
-  connectHref?: string;
-  /** The workspace's integrations page, to use these pages from an AI assistant. */
-  integrationsHref: string;
-  me: string | null;
+  /** The repository's CI secrets page; only managed repositories have one. */
+  secretsHref?: string;
+  /** The GitHub backup of a managed repository, for workspace admins. */
+  backupHref?: string;
+  /** The repository's pull requests. */
+  pullsHref: string;
+  /** The repository's own page: how to clone it, and its branches. */
+  connectHref: string;
+  /** How to use these pages from an AI assistant. */
+  assistantHref: string;
   /** Whose rights the tree shows, for workspace admins; `null` when they can't change it. */
   viewAs: ViewAs | null;
   branch?: string;
@@ -231,6 +213,8 @@ export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, peo
 }) {
   const pathname = usePathname();
   const searchParams = useSearchParams();
+  const reading = pathname === base || pathname.startsWith(`${base}/`);
+  const onPulls = pathname === pullsHref || pathname.startsWith(`${pullsHref}/`);
   const current = currentPath(pathname, base);
   const activeBranch = branch || searchParams.get("branch") || defaultBranch;
   const query = activeBranch && defaultBranch && activeBranch !== defaultBranch ? `?branch=${encodeURIComponent(activeBranch)}` : "";
@@ -253,9 +237,30 @@ export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, peo
       return next;
     });
 
+  const settings = [
+    ...(peopleHref ? [{ href: peopleHref, label: "People & service accounts", icon: IdCard }] : []),
+    ...(secretsHref ? [{ href: secretsHref, label: "Secrets", icon: KeyRound }] : []),
+    ...(backupHref ? [{ href: backupHref, label: "GitHub backup", icon: DatabaseBackup }] : []),
+    { href: connectHref, label: "Connect with Git", icon: Terminal },
+    { href: assistantHref, label: "Connect your AI assistant", icon: PlugZap },
+  ];
+
   return (
     <aside className="hidden h-full w-64 shrink-0 flex-col border-r bg-muted/40 md:flex">
-      <RepositorySettings peopleHref={peopleHref} connectHref={connectHref} integrationsHref={integrationsHref} me={me} viewAs={viewAs} />
+      <RepositorySettings links={settings} />
+      <div className="shrink-0 border-b px-2 py-2">
+        <Link href={pullsHref} aria-current={onPulls ? "page" : undefined} className={cn("flex items-center gap-2 rounded-md px-2 py-1.5 text-sm font-medium text-foreground/80 hover:bg-foreground/[0.055] hover:text-foreground", onPulls && "bg-foreground/[0.07] text-foreground")}>
+          <GitPullRequest className="size-4 shrink-0 text-muted-foreground" />
+          Pull requests
+        </Link>
+      </div>
+      {viewAs && (
+        <div className="flex shrink-0 items-center gap-2 px-4 pt-3 text-xs text-muted-foreground">
+          <Eye className="size-3.5 shrink-0" />
+          <span className="shrink-0">View as</span>
+          <ViewAsSelect viewAs={viewAs} />
+        </div>
+      )}
       <div className="px-3 pt-3 pb-2">
         {repos.length > 1 ? (
           <RepoSwitcher workspace={workspace} workspaceHref={workspaceHref} repos={repos} current={currentRepo} />
@@ -270,7 +275,7 @@ export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, peo
           href={`${base}${query}`}
           className={cn(
             "mt-1 flex items-center gap-2 rounded-md px-2 py-1.5 text-sm font-semibold hover:bg-foreground/[0.055]",
-            current === "" && "bg-foreground/[0.07]",
+            reading && current === "" && "bg-foreground/[0.07]",
           )}
         >
           <BookOpen className="size-4 shrink-0" />

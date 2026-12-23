@@ -1,6 +1,6 @@
-import Link from "next/link";
 import { IdCard } from "lucide-react";
 import { PeopleEditor } from "@/components/reader/people-editor";
+import { InviteForm } from "@/components/team/invite-form";
 import { AddServiceAccount, ServiceAccountsPanel } from "@/components/team/service-accounts-panel";
 import { repoCloneUrl } from "@/lib/commands";
 import { IDENTITIES_PATH, USERS_PATH } from "@/lib/identities";
@@ -47,7 +47,8 @@ export async function IdentitiesSection({ caller, viewing, children }: {
     takenNames: dir.identities.map((i) => i.name),
     ...(dir.newcomerSees !== undefined ? { newcomerSees: dir.newcomerSees } : {}),
   };
-  const membersPage = workspaceSettingsPath(workspace.slug, "team");
+  // Joining the workspace is a workspace admin's call; /api/org/invitations checks it again.
+  const inviter = editable && session.orgRole === "org:admin";
 
   return (
     <>
@@ -62,19 +63,21 @@ export async function IdentitiesSection({ caller, viewing, children }: {
       <section id="people" className="mb-12 space-y-4">
         <div>
           <h2 className="text-xl font-semibold">People</h2>
-          {editable && (
+          {editable && !inviter && (
             <p className="mt-1 text-sm text-muted-foreground">
-              Someone needs a place in the workspace before you can add them here.{" "}
-              {session.orgRole === "org:admin" ? (
-                <Link href={membersPage} className="underline underline-offset-4">
-                  Invite them in Members
-                </Link>
-              ) : (
-                "A workspace admin can invite them."
-              )}
+              Someone needs a place in the workspace before you can add them here. A workspace admin can invite them.
             </p>
           )}
         </div>
+        {inviter && (
+          <details className="rounded-lg border">
+            <summary className="cursor-pointer px-3 py-2.5 text-sm font-medium">Invite new members</summary>
+            <div className="space-y-3 border-t p-3">
+              <p className="text-sm text-muted-foreground">They join the workspace, then you review the commit that adds them to this repository.</p>
+              <InviteForm repos={[repo]} preselect linksHref={workspaceSettingsPath(workspace.slug, "team")} />
+            </div>
+          </details>
+        )}
         <PeopleEditor repo={repo} people={people} candidates={editable ? candidates : []} me={session.userId} myName={dir.me} editable={editable} />
       </section>
       <section id="service-accounts" className="mb-12 space-y-4">
