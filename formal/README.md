@@ -59,8 +59,8 @@ A successful combined run without Kani provides no Kani result.
 The frozen inventory in `verify-kani.sh` holds 19 harnesses: 12 in `acl`, 2 in `gitacl-core` and 5
 in `gitfacet-engine`. Two of them cover the CI workflow code (`workflow_kani.rs`):
 
-- `kani_workflow_short_path_accepts_only_the_root`: among all ASCII paths of up to 17 bytes, only
-  `.gitfacet/ci.yaml` is a workflow, and its folder is the root;
+- `kani_workflow_short_path_accepts_only_the_root`: among all ASCII paths of 17 bytes, the
+  length of `.gitfacet/ci.yaml`, only that path is a workflow, and its folder is the root;
 - `kani_log_view_fails_closed_without_rights`: with an empty policy and an empty recorded scope,
   neither a known nor an unknown caller can read a run.
 
