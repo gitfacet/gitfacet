@@ -61,6 +61,12 @@ jobs:
             exit 1
           fi
 
+      # Kani, its Rust toolchains and its build directory share the disk with every other CI job.
+      - name: Require free disk space
+        env:
+          MIN_FREE_GIB: "8"
+        run: bash tests/facet-engine/require-free-disk.sh "$MIN_FREE_GIB"
+
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -111,8 +117,9 @@ jobs:
           if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
             # Two proofs need close to 6 GB each on a machine shared with the timing-sensitive `ci`
             # job: run one Kani job at a time, once the machine is quiet.
-            # The runners share /ci-cache, but its root can be read-only for them: take the first
-            # writable directory. The paths are fixed, so that every runner picks the same one.
+            # All runners of this machine mount the same /ci-cache with the same permissions, so the
+            # first writable directory among these fixed paths is the same one for each of them. The
+            # root of the mount can be read-only.
             lock_dir=
             for dir in /ci-cache /ci-cache/cargo /ci-cache/turbo; do
               if [ -d "$dir" ] && [ -w "$dir" ]; then
@@ -126,7 +133,11 @@ jobs:
             fi
             echo "waiting for the lock $lock_dir/formal-kani.lock"
             exec 9>"$lock_dir/formal-kani.lock"
-            flock 9
+            # The proofs never start without the lock.
+            if ! flock -w "${KANI_LOCK_TIMEOUT_SECONDS:-3000}" 9; then
+              echo "::error title=formal-kani::no lock on $lock_dir/formal-kani.lock after ${SECONDS}s: another Kani job still holds it, run this job again later"
+              exit 1
+            fi
             # verify-kani.sh measures the peak memory of every proof with GNU time. The lock also keeps
             # two Kani jobs from running apt at the same time.
             if [ ! -x /usr/bin/time ]; then

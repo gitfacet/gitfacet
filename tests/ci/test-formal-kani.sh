@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Tests for the formal-kani job, without Kani:
-#   1. the lock is shared by the runners of one machine, even when the root of /ci-cache is read-only;
+#   1. the lock is shared by the runners of one machine, even when the root of /ci-cache is read-only,
+#      and a runner that does not get it in time fails without running Kani;
 #   2. wait-for-quiet-machine.sh compares the load with the number of CPUs;
-#   3. verify-kani.sh never runs a slow proof next to another one, nor more jobs than CPUs.
+#   3. verify-kani.sh never runs a slow proof next to another one, nor more jobs than CPUs;
+#   4. verify-kani.sh reports a proof that runs out of time and still runs the others.
 # Usage: tests/ci/test-formal-kani.sh <script of the "Verify bounded Rust harnesses" step>
 #        (verify-dist-and-workflows.sh extracts it from formal-kani.yml)
 set -euo pipefail
@@ -41,12 +43,16 @@ until [ -e "$RELEASE" ]; do sleep 0.05; done
 echo "end $RUNNER" >>"$EVENTS"
 STUB
 
-# runner <name> <cargo home>: the step on one runner. /ci-cache is shared, /tmp is not.
+# runner <name> <cargo home> [VAR=value...]: the step on one runner, stopped after $step_limit seconds
+# (status 124). /ci-cache is shared, /tmp is not.
 runner() {
-  mkdir -p "$work/tmp-$1"
-  sed -e "s#/tmp#$work/tmp-$1#g" -e "s#/ci-cache#$cache#g" "$step" >"$work/step-$1.sh"
-  (cd "$work/repo" && env PATH="$work/bin:$PATH" RUNNER="$1" EVENTS="$work/events" RELEASE="$work/release" \
-    RUNNER_ENVIRONMENT=self-hosted KANI_HOME="$work/kani" CARGO_HOME="$2" bash "$work/step-$1.sh") >"$work/$1.log" 2>&1
+  local name=$1 cargo_home=$2
+  shift 2
+  mkdir -p "$work/tmp-$name"
+  sed -e "s#/tmp#$work/tmp-$name#g" -e "s#/ci-cache#$cache#g" "$step" >"$work/step-$name.sh"
+  (cd "$work/repo" && env PATH="$work/bin:$PATH" RUNNER="$name" EVENTS="$work/events" RELEASE="$work/release" \
+    RUNNER_ENVIRONMENT=self-hosted KANI_HOME="$work/kani" CARGO_HOME="$cargo_home" "$@" \
+    timeout "${step_limit:-60}" bash "$work/step-$name.sh") >"$work/$name.log" 2>&1
 }
 # new_cache <name> <mode of the root> <mode of cargo> <mode of turbo>
 new_cache() {
@@ -99,6 +105,20 @@ if ! [[ "$limit" =~ ^[0-9]+$ ]] || ((limit < 2900 || limit > 3000)); then
   fail "the time spent on the lock must count in the 50 minutes: $limit"
 fi
 
+# Another job keeps the lock: the step fails at the limit, before apt, the quiet wait and the proofs.
+new_cache held 755 755 755
+touch "$work/release"
+exec 8>"$cache/formal-kani.lock"
+flock 8
+rc=0
+step_limit=15 runner late "$cache/cargo" KANI_LOCK_TIMEOUT_SECONDS=1 || rc=$?
+exec 8>&-
+[ "$rc" != 124 ] || fail "lock held by another job: the step was still waiting after 15 seconds"
+[ "$rc" = 1 ] || { cat "$work/late.log" >&2; fail "lock held by another job: exit status $rc instead of 1"; }
+grep -q '^::error title=formal-kani::.*formal-kani.lock' "$work/late.log" || { cat "$work/late.log" >&2; fail "lock held by another job: no error message"; }
+if grep -q 'quiet limit' "$work/late.log" || [ -e "$work/events" ]; then fail "lock held by another job: the step went on without the lock"; fi
+echo "ok  lock held by another job: the step fails at the limit without running Kani"
+
 # The cases below are independent: they run at the same time.
 pids=()
 wait_cases() {
@@ -149,6 +169,7 @@ while (($#)); do
   shift
 done
 echo "start $harness $jobs ${CARGO_BUILD_JOBS:-unset}" >>"$EVENTS"
+if [ "$harness" = "${STUCK:-}" ]; then sleep 60; fi
 sleep 0.1
 echo "end $harness $jobs ${CARGO_BUILD_JOBS:-unset}" >>"$EVENTS"
 covers=$(sed -n '/^declare -A COVERS/,/^)/p' "$VERIFY_KANI" | sed -n "s/.*\[$harness\]=//p")
@@ -209,3 +230,21 @@ schedule 8 8 8 & pids+=("$!")
 schedule 2 3 2 & pids+=("$!") # three lanes, one job each
 schedule 8 3 5 KANI_LIGHT_JOBS=1 KANI_HEAVY_JOBS=5 & pids+=("$!")
 wait_cases
+
+echo "--- proof time limit"
+stuck=kani_bloom_position_in_bounds # a slow proof: the other slow proofs run after it
+out=$(env PATH="$work/bin:$PATH" FAKE_CPUS=8 EVENTS="$work/stuck-events" CARGO_TARGET_DIR="$work/stuck" STUCK="$stuck" \
+  KANI_TIMEOUT_SECONDS=2 CARGO_BIN="$work/bin/cargo" TIME_BIN="$work/bin/time" \
+  VERIFY_KANI="$ROOT/formal/scripts/verify-kani.sh" bash "$ROOT/formal/scripts/verify-kani.sh" 2>&1) && fail "a proof over the limit must fail the job"
+table=$(sed -n '/^Kani harness results/,$p' <<<"$out")
+[ "$(sed -n $'s/\t.*\ttimeout$//p' <<<"$table")" = "$stuck" ] || { echo "$out" >&2; fail "$stuck is not the only timeout in the table"; }
+[ "$(grep -c $'\tok$' <<<"$table")" = 21 ] || { echo "$out" >&2; fail "the other 21 proofs did not all run"; }
+echo "ok  a proof over the limit is reported as a timeout, the other 21 still run"
+
+# timeout-minutes: 90 must hold 2 minutes of setup, the 50 minutes of the lock and the quiet machine,
+# the 389 seconds that the proofs take (run 51586100581), and four proofs that reach their limit.
+limit=$(sed -nE 's/.*KANI_TIMEOUT_SECONDS:-([0-9]+)\}.*/\1/p' "$ROOT/formal/scripts/verify-kani.sh")
+[[ "$limit" =~ ^[0-9]+$ ]] || fail "no default for KANI_TIMEOUT_SECONDS: '$limit'"
+total=$((120 + 3000 + 389 + 4 * limit))
+((total <= 90 * 60)) || fail "four proofs stopped after $limit s need $total s, more than the 90 minutes of the job"
+echo "ok  four proofs stopped after $limit s fit in the 90 minutes of the job ($total s)"

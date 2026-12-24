@@ -77,13 +77,18 @@ of the Kani 0.68.0 bundle for x86-64 or ARM64 on installation and restores the m
 on cache hits. Only pushes to `main` can save the verifier cache.
 
 On ARM64, Kani needs glibc 2.39 or later (Ubuntu 24.04). Two proofs peak close to 6 GB of memory.
-On a self-hosted runner the job therefore takes a machine-wide lock in the first writable directory
-among `/ci-cache`, `/ci-cache/cargo` and `/ci-cache/turbo`. If none is writable, it warns and uses
-`/tmp`, which only covers runners that share `/tmp`. The job then waits for a quiet machine
+The job first checks that 8 GiB of disk are free, like the `load` jobs.
+On a self-hosted runner it then takes a machine-wide lock in the first writable directory among the
+fixed paths `/ci-cache`, `/ci-cache/cargo` and `/ci-cache/turbo`. All runners of one host must mount
+`/ci-cache` with the same permissions, so that they pick the same directory. If none is writable, the
+job warns and uses `/tmp`, which only covers runners that share `/tmp`. If the lock is still held
+after 50 minutes, the job fails without running Kani. Otherwise it waits for a quiet machine
 ([`wait-for-quiet-machine.sh`](../formal/scripts/wait-for-quiet-machine.sh)):
 three samples in a row with a load below the number of CPUs (at least 4, or `QUIET_MAX_LOAD`) and
-6 GB of free memory. The lock and this wait share 50 minutes, after which the proofs start anyway.
-Each proof is limited to 8 GB and 10 minutes (`KANI_TIMEOUT_SECONDS`). Slow proofs run alone; the
+6 GB of free memory. The lock and this wait share the same 50 minutes; once the job holds the lock,
+the proofs start at the end of that time even on a busy machine.
+Each proof is limited to 8 GB and 7 minutes (`KANI_TIMEOUT_SECONDS`), so that four proofs can time out
+and still be reported before the 90-minute limit of the job. Slow proofs run alone; the
 others share the CPUs (`KANI_LIGHT_JOBS`, `KANI_HEAVY_JOBS`). Kani, its Rust toolchains and its build
 directory stay in the job's own workspace, which it empties at the end.
 [`test-formal-kani.sh`](../tests/ci/test-formal-kani.sh) checks these rules without Kani.

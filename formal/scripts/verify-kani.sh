@@ -99,7 +99,9 @@ run_one() {
   mkdir -p "$harness_target"
   echo "BEGIN $harness"
   set +e
-  runner=(timeout --signal=TERM --kill-after=20s "${KANI_TIMEOUT_SECONDS:-600}s")
+  # 4.5 times the slowest proof in CI (93 s, run 51586100581). test-formal-kani.sh checks that four
+  # proofs can reach this limit without exhausting the 90 minutes of the job.
+  runner=(timeout --signal=TERM --kill-after=20s "${KANI_TIMEOUT_SECONDS:-420}s")
   if command -v prlimit >/dev/null 2>&1; then
     runner=(prlimit "--as=$((KANI_MEMORY_LIMIT_KB * 1024))" -- "${runner[@]}")
   fi
