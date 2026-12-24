@@ -1,4 +1,5 @@
-//! Git identity written on the commits and annotated tags a push or a merge adds upstream (Q-67).
+//! Git identity written on the commits and annotated tags a push, a merge or a signed web write adds
+//! upstream (Q-67).
 //!
 //! The `author` and `committer` of a pushed commit, and the `tagger` of a pushed tag, are declared
 //! by the client. GitFacet replaces them with the identity it authenticated, so that the upstream

@@ -13,9 +13,10 @@ use acl::push_policy::Code;
 use gitacl_core::{AuthenticatedIdentity, TenantContext};
 
 pub(crate) struct Write<'a> {
-    /// `push` for a branch, `tag_push` for a tag, `merge` for a pull request.
+    /// `push` for a branch, `tag_push` for a tag, `merge` for a pull request, `commit` and
+    /// `onboarding` for the signed writes of the web app (`internal_repo.rs`).
     pub(crate) operation: &'static str,
-    /// `accepted`, `refused` or `unknown` for a push; `merged`, `refused` or `pending` for a merge.
+    /// `merged`, `refused` or `pending` for a merge; `accepted`, `refused` or `unknown` otherwise.
     pub(crate) result: &'static str,
     pub(crate) tenant: &'a TenantContext,
     pub(crate) identity: &'a AuthenticatedIdentity,

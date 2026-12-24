@@ -10,9 +10,9 @@ path or query string, credential, e-mail address or user name.
 Standard output logging is separate from telemetry and is sanitized. Sensitive identity values in
 stdout use a per-process keyed HMAC `user_id`; filters, unknown repository paths, raw commit/tree
 SHAs and upstream error excerpts are omitted. One line is a deliberate exception: the
-[audit event](#audit-event) names the person behind each push and pull request merge. OpenTelemetry
-export remains the separate mechanism for metrics and traces, with downstream alerting built from
-those signals.
+[audit event](#audit-event) names the person behind each push, pull request merge and web commit.
+OpenTelemetry export remains the separate mechanism for metrics and traces, with downstream alerting
+built from those signals.
 
 ## Build boundary
 
@@ -351,15 +351,16 @@ the tracing target `gitfacet::audit` and the fixed message `repository write`. T
 what the commits cannot show: refused pushes, branch deletions, every tag creation, move and deletion,
 and who fast-forwarded a branch to commits that were already upstream. It is separate from the workspace audit log
 ([ADR-032](adr/ADR-032-scoped-webhooks-and-audit-log.md)), which lists actions taken in the web app.
-The pseudonyms of the other lines cannot be resolved after a restart, which is why this event names the
+Commits made from the web app and onboarding commits, which the gateway writes itself, follow the same
+two rules. The pseudonyms of the other lines cannot be resolved after a restart, which is why this event names the
 person.
 
 | Field | Content |
 |---|---|
-| `operation` | `push` for a branch, `tag_push` for a tag, `merge` for a pull request merge |
-| `result` | `accepted`, `refused` or `unknown` for a branch or tag push; `merged`, `refused` or `pending` for a merge |
-| `person` | the person's name in the repository directory (`.org/`), absent when the directory does not know them |
-| `subject` | the stable subject given by the identity provider. Some OIDC issuers put an e-mail address there; Clerk and Google do not |
+| `operation` | `push` for a branch, `tag_push` for a tag, `merge` for a pull request merge, `commit` for a commit made from the web app, `onboarding` for the commit that creates the directory or adds the caller to it |
+| `result` | `merged`, `refused` or `pending` for a merge; `accepted`, `refused` or `unknown` for the other operations |
+| `person` | the person's name in the repository directory (`.org/`), absent when the directory does not know them, or when a web write is refused before the directory is read. For an accepted `onboarding`, the name that commit adds |
+| `subject` | the stable subject given by the identity provider. Some OIDC issuers put an e-mail address there; Clerk and Google do not. Empty when a fixed-repository deployment creates its empty directory, which no signed-in person requests |
 | `tenant`, `repo` | the tenant id, and the upstream repository as `owner/name` |
 | `default_branch` | whether the target is the default branch; absent for a tag, and when the push is refused before its target is read |
 | `head_before`, `head_after` | upstream commits, when known (all zeros when a branch or tag is created or deleted). For an annotated tag, the id of the upstream tag object. `head_after` is present only for a confirmed write |

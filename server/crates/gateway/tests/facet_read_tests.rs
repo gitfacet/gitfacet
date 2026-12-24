@@ -1,7 +1,7 @@
-//! End-to-end HTTP integration tests for the internal facet read API.
-//!
-//! Spins up a real in-process axum gateway, `FacetEngine`, and bare Git Smart HTTP upstream
-//! so every status, isolation invariant, and metadata contract is verified over real HTTP.
+// End-to-end HTTP integration tests for the internal facet read API.
+//
+// Spins up a real in-process axum gateway, `FacetEngine`, and bare Git Smart HTTP upstream
+// so every status, isolation invariant, and metadata contract is verified over real HTTP.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -59,8 +59,8 @@ impl Drop for TempDir {
     }
 }
 
-#[derive(Clone, Copy)]
-struct SingleTenant;
+#[derive(Clone, Default)]
+struct SingleTenant(Arc<std::sync::Mutex<Vec<Value>>>);
 
 impl TenantResolver for SingleTenant {
     fn name(&self) -> &'static str {
@@ -85,6 +85,19 @@ impl TenantResolver for SingleTenant {
         })
     }
 
+    async fn notify_ci_push(
+        &self,
+        _: &TenantContext,
+        _: &AuthenticatedIdentity,
+        body: &[u8],
+    ) -> Result<(), TenantError> {
+        self.0
+            .lock()
+            .unwrap()
+            .push(serde_json::from_slice(body).unwrap());
+        Ok(())
+    }
+
     async fn upstream_denied(&self, _tenant: &TenantContext) {}
 
     async fn probe(&self) -> Result<Option<Resolution>, TenantError> {
@@ -93,11 +106,15 @@ impl TenantResolver for SingleTenant {
 }
 
 #[derive(Clone, Copy)]
-struct TestIdentity;
+struct TestIdentity(bool);
 
 impl IdentityProvider for TestIdentity {
     fn name(&self) -> &'static str {
-        "facet-read-tests"
+        if self.0 {
+            "oidc"
+        } else {
+            "facet-read-tests"
+        }
     }
 
     async fn identify(&self, person: &str, secret: &str) -> Verdict {
@@ -194,6 +211,9 @@ fn commit_files(dir: &Path, files: &[(&str, &str)], message: &str) -> String {
 
 async fn start_upstream_http(bare_repo: PathBuf) -> SocketAddr {
     async fn info_refs(State(repo): State<PathBuf>, req: Request<Body>) -> Response<Body> {
+        if repo.join("deny").exists() {
+            return Response::builder().status(403).body(Body::empty()).unwrap();
+        }
         let service = req
             .uri()
             .query()
@@ -295,8 +315,8 @@ async fn start_upstream_http(bare_repo: PathBuf) -> SocketAddr {
     addr
 }
 
-struct Fixture {
-    address: SocketAddr,
+pub struct Fixture {
+    pub address: SocketAddr,
     app: Arc<
         App<
             SingleTenant,
@@ -306,11 +326,15 @@ struct Fixture {
         >,
     >,
     facets: FacetEngine,
-    head: String,
+    pub head: String,
     _root: TempDir,
 }
 
-async fn start_fixture(empty: bool) -> Fixture {
+pub async fn start_fixture(empty: bool) -> Fixture {
+    fixture_with_provider(empty, false).await
+}
+
+pub async fn fixture_with_provider(empty: bool, oidc: bool) -> Fixture {
     let root = TempDir::new(if empty { "empty" } else { "full" });
     let bare = root.path().join("upstream.git");
     let head = if empty {
@@ -331,7 +355,7 @@ async fn start_fixture(empty: bool) -> Fixture {
             &[
                 (
                     ".org/identities.yaml",
-                    "version: 3\nidentities:\n  alice:\n    type: user\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    sub: user_bob\n    email: bob@example.test\n  carol:\n    type: user\n    sub: user_carol\n    email: carol@example.test\n  dave:\n    type: user\n    sub: user_dave\n    email: dave@example.test\n  eve:\n    type: user\n    sub: user_eve\n    email: eve@example.test\n",
+                    "version: 3\nidentities:\n  alice:\n    type: user\n    sub: user_alice\n    email: alice@example.test\n  bob:\n    type: user\n    sub: user_bob\n    email: bob@example.test\n  carol:\n    type: user\n    sub: user_carol\n    email: carol@example.test\n  dave:\n    type: user\n    sub: user_dave\n    email: dave@example.test\n  eve:\n    type: user\n    sub: user_eve\n    email: eve@example.test\n  agent-build:\n    type: service\n    sub: mch_build\n",
                 ),
                 (
                     ".org/groups/eng.yaml",
@@ -398,8 +422,8 @@ async fn start_fixture(empty: bool) -> Fixture {
     let policy = AclStore::with_source(policy_store);
     let app = Arc::new(App::new(Gateway {
         cfg: cfg.clone(),
-        tenants: SingleTenant,
-        identity: TestIdentity,
+        tenants: SingleTenant::default(),
+        identity: TestIdentity(oidc),
         policy,
         facets: facets.clone(),
         http: http_client(&cfg).unwrap(),
@@ -445,7 +469,7 @@ fn now_secs() -> i64 {
         .as_secs() as i64
 }
 
-async fn post_signed(
+pub async fn post_signed(
     address: SocketAddr,
     path: &str,
     payload: Value,
@@ -470,7 +494,7 @@ async fn post_signed(
     (status, value)
 }
 
-fn caller(name: &str) -> Value {
+pub fn caller(name: &str) -> Value {
     json!({ "sub": format!("user_{name}"), "emails": [format!("{name}@example.test")] })
 }
 
@@ -1229,8 +1253,8 @@ async fn non_default_branch_reads_enforce_main_policy_and_missing_hidden_equival
     let policy = AclStore::with_source(policy_store);
     let app = Arc::new(App::new(Gateway {
         cfg: cfg.clone(),
-        tenants: SingleTenant,
-        identity: TestIdentity,
+        tenants: SingleTenant::default(),
+        identity: TestIdentity(false),
         policy,
         facets: facets.clone(),
         http: http_client(&cfg).unwrap(),

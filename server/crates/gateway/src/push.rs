@@ -80,7 +80,7 @@ fn failed_step(e: &anyhow::Error) -> &'static str {
 
 /// Declared length of Git's pre-flight request (body `0000`).
 const PREFLIGHT_LEN: u64 = 4;
-const ZERO_ID: &str = "0000000000000000000000000000000000000000";
+pub(crate) const ZERO_ID: &str = "0000000000000000000000000000000000000000";
 /// Slack for ref commands beyond the maximum packfile size.
 const COMMANDS_SLACK: usize = 1 << 20;
 /// `ng` reason displayed by git (`! [remote rejected] main -> main (…)`).
@@ -114,6 +114,20 @@ const REFUSAL_READ_GAP: Duration = Duration::from_secs(1);
 /// Commits at most between H and a newer upstream tip to relate it to the written commit (#83);
 /// beyond it, the outcome is unknown.
 const ANCESTRY_MAX_COMMITS: usize = 100;
+/// Both Smart HTTP and signed web commits report the actual published diff.
+pub(crate) fn ci_push_notification(
+    s: &RepoSession,
+    identity: &AuthenticatedIdentity,
+    target_branch: &str,
+    tip: &str,
+    changed_paths: Vec<String>,
+    unmerged_commits: Vec<String>,
+    unmerged_commits_truncated: bool,
+) -> Vec<u8> {
+    let is_main = target_branch == s.tenant.default_branch();
+    serde_json::to_vec(&json!({"trigger_event": if is_main { "push:main" } else { "push:branch" }, "repo_id": s.tenant.repo, "ref": target_branch, "head_sha": tip, "trigger_identity": identity.person, "changed_paths": changed_paths, "unmerged_commits": unmerged_commits, "unmerged_commits_truncated": unmerged_commits_truncated, "permissions_changed": is_main && changed_paths.iter().any(|path| path == ".permissions" || path.ends_with("/.permissions"))})).unwrap_or_default()
+}
+
 /// Bytes at most written by the ancestry fetch (#83): file size limit set on the git process
 /// and its children (`RLIMIT_FSIZE`), objects kept in a single pack (`fetch.unpackLimit=1`),
 /// so the limit bounds the whole download. Beyond it, git is stopped and the outcome is unknown.
@@ -145,7 +159,7 @@ where
         }
     }
 
-    async fn release_write_guard_and_notify_ci(
+    pub(crate) async fn release_write_guard_and_notify_ci(
         &self,
         write_guard: tokio::sync::OwnedMutexGuard<()>,
         tenant: &TenantContext,
@@ -279,6 +293,16 @@ where
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok());
         let preflight = post && declared == Some(PREFLIGHT_LEN);
+        self.admit_push_capacity(tenant, identity, post && !preflight)
+    }
+
+    /// Signed writes and receive-pack share the same subject quota and repo pool.
+    pub(crate) fn admit_push_capacity(
+        &self,
+        tenant: &TenantContext,
+        identity: &AuthenticatedIdentity,
+        writing: bool,
+    ) -> Result<Option<(PushPermit, String)>, Response<Body>> {
         let key = format!(
             "{}\u{0}{}\u{0}{}",
             tenant.id,
@@ -294,7 +318,7 @@ where
                 wait.as_secs().max(1),
             ));
         }
-        if !post || preflight {
+        if !writing {
             return Ok(None);
         }
         let permit = self
@@ -1410,7 +1434,15 @@ where
                     .iter()
                     .flat_map(|c| c.changes.iter().map(|change| change.path.clone()))
                     .collect();
-                let notify = serde_json::to_vec(&json!({"trigger_event": if is_main { "push:main" } else { "push:branch" }, "repo_id": s.tenant.repo, "ref": target_branch, "head_sha": tip, "trigger_identity": identity.person, "changed_paths": changed_paths, "unmerged_commits": unmerged_commits, "unmerged_commits_truncated": unmerged_commits_truncated, "permissions_changed": is_main && changed_paths.iter().any(|path| path == ".permissions" || path.ends_with("/.permissions"))})).unwrap_or_default();
+                let notify = ci_push_notification(
+                    s,
+                    identity,
+                    target_branch,
+                    &tip,
+                    changed_paths,
+                    unmerged_commits,
+                    unmerged_commits_truncated,
+                );
                 let refreshed = match app.gw.policy.branches_locked(s).await {
                     Ok(snapshot) => {
                         app.remember_branches(s, snapshot.clone());
@@ -1867,7 +1899,7 @@ async fn relate_read_back_tip_mode<P: PolicyStore + 'static>(
 }
 
 /// Session upstream access as a secret value (never passed in git CLI arguments).
-fn upstream_secret(s: &RepoSession) -> Option<Secret> {
+pub(crate) fn upstream_secret(s: &RepoSession) -> Option<Secret> {
     s.upstream.authorization.clone().map(Secret::new)
 }
 
@@ -2321,10 +2353,10 @@ const NO_WRITE_BODY_CAP: u64 = 4 << 20;
 /// of which object is missing, without any object ID.
 const BAD_PACK: &str = "incomplete pack or invalid Git object";
 const TOO_MANY: &str = "too many pushes, retry in one minute";
-const TOO_MANY_QUEUED: &str = "git-acl: too many pushes queued: retry in 30 s";
+pub(crate) const TOO_MANY_QUEUED: &str = "git-acl: too many pushes queued: retry in 30 s";
 
 /// Refusal to retry later: `status` with `Retry-After: <secs>`.
-fn retry_later(status: StatusCode, msg: &str, secs: u64) -> Response<Body> {
+pub(crate) fn retry_later(status: StatusCode, msg: &str, secs: u64) -> Response<Body> {
     let mut r = text(status, msg);
     r.headers_mut().insert(header::RETRY_AFTER, secs.into());
     r
@@ -2691,7 +2723,7 @@ impl WriteCall {
 
 /// A direct upstream push has no upstream sideband. Accept only Git's porcelain status for the
 /// requested branch, never free-form stderr, as proof of an explicit upstream refusal.
-fn direct_refusal(stdout: &str, branch: &str) -> Option<String> {
+pub(crate) fn direct_refusal(stdout: &str, branch: &str) -> Option<String> {
     porcelain_refusal(stdout, &[&format!("refs/heads/{branch}"), branch])
 }
 
@@ -2777,7 +2809,7 @@ fn lease_refusal(stdout: &str, branch: &str) -> bool {
     })
 }
 
-fn force_with_lease(branch: &str, head: &str) -> String {
+pub(crate) fn force_with_lease(branch: &str, head: &str) -> String {
     format!("--force-with-lease=refs/heads/{branch}:{head}")
 }
 
@@ -3039,7 +3071,7 @@ pub(crate) fn git_url(url: &str) -> String {
 static WORK_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Temporary bare repository for a push, removed on drop.
-struct Work {
+pub(crate) struct Work {
     dir: PathBuf,
     upstream_auth: Option<Secret>,
     reader_guard: Option<Arc<dyn Send + Sync>>,
@@ -3052,7 +3084,7 @@ impl Drop for Work {
 }
 
 impl Work {
-    async fn new(state_dir: &Path, upstream_auth: Option<Secret>) -> Result<Self> {
+    pub(crate) async fn new(state_dir: &Path, upstream_auth: Option<Secret>) -> Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
         let root = state_dir.join("pushes");
         private_dir(&root)?;
@@ -3089,9 +3121,33 @@ impl Work {
         gitcmd::git_command(&self.dir, self.upstream_auth.as_ref())
     }
 
-    async fn run(&self, args: &[&str]) -> Result<String> {
+    pub(crate) async fn run(&self, args: &[&str]) -> Result<String> {
         let out = gitcmd::run(self.git().args(args), Input::None).await?;
         String::from_utf8(out).context("non-UTF-8 git output")
+    }
+
+    /// Commits `tree` with the identity of `person` as author and committer
+    /// ([`author::canonical_identity`]), dated now, and returns the commit id. Written as an
+    /// object: `git commit-tree` strips some characters from names.
+    pub(crate) async fn commit_as(
+        &self,
+        tree: &str,
+        parent: Option<&str>,
+        message: &str,
+        person: &str,
+        email: Option<&str>,
+    ) -> Result<String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        let who = format!("{} {now} +0000", author::canonical_identity(person, email));
+        let parent = parent.map_or(String::new(), |id| format!("parent {id}\n"));
+        let end = if message.ends_with('\n') { "" } else { "\n" };
+        let object =
+            format!("tree {tree}\n{parent}author {who}\ncommitter {who}\n\n{message}{end}");
+        let args = ["hash-object", "-t", "commit", "-w", "--stdin"];
+        let id = self.run_bytes(&args, object.as_bytes()).await?;
+        Ok(String::from_utf8(id)?.trim().to_owned())
     }
 
     async fn output(&self, args: &[&str]) -> Result<std::process::Output> {
@@ -3105,7 +3161,7 @@ impl Work {
     }
 
     /// Like [`Self::run`], returning exit status and full stderr.
-    async fn output_with_auth(
+    pub(crate) async fn output_with_auth(
         &self,
         args: &[&str],
         auth: Option<Secret>,
@@ -3154,7 +3210,7 @@ impl Work {
         Ok(())
     }
 
-    async fn run_bytes(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+    pub(crate) async fn run_bytes(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
         gitcmd::run(self.git().args(args), Input::Bytes(input)).await
     }
 
@@ -3195,7 +3251,7 @@ impl Work {
     }
 
     /// `git` using the temporary replay index.
-    async fn run_index(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+    pub(crate) async fn run_index(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
         let mut cmd = self.git();
         cmd.env("GIT_INDEX_FILE", self.dir.join("index-replay"))
             .args(args);
@@ -3536,7 +3592,7 @@ impl Work {
     }
 
     /// Changes in `commit` relative to `parent` (or the empty tree).
-    async fn changes(&self, parent: Option<&str>, commit: &str) -> Result<Vec<Change>> {
+    pub(crate) async fn changes(&self, parent: Option<&str>, commit: &str) -> Result<Vec<Change>> {
         let mut args = vec![
             "diff-tree",
             "-r",
@@ -3620,7 +3676,7 @@ impl Work {
 
     /// Symbolic links (with their target) and submodules of the full tree of `commit`, and the
     /// symbolic link policy of its own root `.permissions`.
-    async fn upstream_links(&self, commit: &str) -> Result<UpstreamLinks> {
+    pub(crate) async fn upstream_links(&self, commit: &str) -> Result<UpstreamLinks> {
         let listing = self
             .run_bytes(&["ls-tree", "-r", "-z", commit], b"")
             .await?;

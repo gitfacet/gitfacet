@@ -139,6 +139,16 @@ pub fn is_policy_file(path: &str) -> bool {
     permissions_dir(path).is_some() || is_directory_path(path) || group_name(path).is_some()
 }
 
+/// Onboarding adds a bound user without any legacy admin flag, even a false
+/// one. The parsed ACL intentionally treats an absent flag as false.
+pub fn onboarding_entry_without_admin(directory: &str, name: &str) -> bool {
+    from_str_strict::<Value>(directory).is_ok_and(|value| {
+        value["identities"][name]
+            .as_mapping()
+            .is_some_and(|entry| !entry.contains_key("admin"))
+    })
+}
+
 /// Legacy `.org/users.yaml` (version 2): people only.
 fn parse_users(text: &str, errors: &mut Vec<String>) -> Option<BTreeMap<String, UserEntry>> {
     let raw = match from_str_strict::<RawUsers>(text) {

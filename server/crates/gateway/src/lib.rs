@@ -3,6 +3,7 @@
 mod audit;
 pub mod config;
 pub mod facet_read;
+mod internal_repo;
 pub mod limits;
 pub mod pktline;
 pub mod proxy;
@@ -126,6 +127,38 @@ where
             axum::routing::post(
                 |State(app): State<Arc<App<T, I, P, F>>>, req: Request<Body>| async move {
                     app.internal_facet_blobs(req).await
+                },
+            ),
+        )
+        .route(
+            "/internal/facet/policy",
+            axum::routing::post(
+                |State(app): State<Arc<App<T, I, P, F>>>, req: Request<Body>| async move {
+                    app.internal_facet_policy(req).await
+                },
+            ),
+        )
+        .route(
+            "/internal/facet/service-account",
+            axum::routing::post(
+                |State(app): State<Arc<App<T, I, P, F>>>, req: Request<Body>| async move {
+                    app.internal_facet_service_account(req).await
+                },
+            ),
+        )
+        .route(
+            "/internal/repo/commit",
+            axum::routing::post(
+                |State(app): State<Arc<App<T, I, P, F>>>, req: Request<Body>| async move {
+                    app.internal_repo(req, false).await
+                },
+            ),
+        )
+        .route(
+            "/internal/repo/bootstrap",
+            axum::routing::post(
+                |State(app): State<Arc<App<T, I, P, F>>>, req: Request<Body>| async move {
+                    app.internal_repo(req, true).await
                 },
             ),
         )
