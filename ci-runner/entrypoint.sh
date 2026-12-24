@@ -137,20 +137,19 @@ while True:
         emit(buf)
         buf = b""
         continue
+    # A match in the last keep bytes may be the prefix of a longer secret that the next block completes.
+    # Only before them does the longest-first pattern see every secret whole.
+    safe = len(buf) - keep
     pos = 0
     for match in pattern.finditer(buf):
+        if match.start() >= safe:
+            break
         emit(buf[pos:match.start()])
         emit(b"[REDACTED]")
         pos = match.end()
-    tail = buf[pos:]
-    if keep and len(tail) > keep:
-        emit(tail[:-keep])
-        buf = tail[-keep:]
-    elif not keep:
-        emit(tail)
-        buf = b""
-    else:
-        buf = tail
+    if pos < safe:
+        emit(buf[pos:safe])
+    buf = buf[max(pos, safe):]
 
 if buf and len(out) < limit:
     emit(pattern.sub(b"[REDACTED]", buf) if pattern is not None else buf)

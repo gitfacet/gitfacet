@@ -196,6 +196,12 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
   const pem = generateKeyPairSync("ec", { namedCurve: "secp384r1" }).privateKey
     .export({ format: "pem", type: "pkcs8" })
     .toString();
+  // The first line is a prefix of the second one, and each line is masked on its own.
+  const overlapping = "postgres\npostgres://app:password@db.internal:5432/app";
+  const [short, long] = overlapping.split("\n");
+  // Bytes of the long secret before the end of a 64 KiB block. From short.length to long.length - 1,
+  // the block ends with the whole short secret and only a part of the long one.
+  const straddling = [long.length, long.length - 1, 20, short.length + 1, short.length, short.length - 1, 1, 0];
   const vault = new Map([["ORPHAN", "unrelated"]]);
   const images: string[] = [];
   let execution: Promise<{ code: number | null; stderr: string }>;
@@ -243,9 +249,17 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
       res.end(JSON.stringify({ id: machine }));
     }
   });
-  for (const [version, name] of [["v1", "fail"], ["v2", "deploy"], ["v3", "linger"]]) {
+  for (const [version, name] of [["v1", "fail"], ["v2", "deploy"], ["v3", "linger"], ["v4", "overlap"]]) {
     const failing = name === "fail";
-    const commands = name === "linger" ? [
+    const secret = failing ? pem : name === "overlap" ? overlapping : null;
+    const commands = name === "overlap" ? `python3 -c '
+import os, sys
+short, long = os.environ["SSH_KEY"].splitlines()
+out = ""
+for block, before in enumerate(${JSON.stringify(straddling)}, 1):
+    out = out.ljust(block * 65536 - before, ".") + long + "|"
+sys.stdout.write(out + short)
+'` : name === "linger" ? [
       // Both keep the job's output open. The second one runs as root, out of reach of the runner's signals.
       `sh -c 'echo BACKGROUND; exec sleep ${lingering[0]}' &`,
       ...(runnerImage ? [`sudo -n sleep ${lingering[1]} &`] : []),
@@ -297,7 +311,7 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
     await db.withTransaction(tx => insertCiRun(tx, run));
     await check("queued");
     await client.ensureApp(runner.repoName, runner.org);
-    if (failing) await client.setSecret(app, "SSH_KEY", pem);
+    if (secret) await client.setSecret(app, "SSH_KEY", secret);
     const { machineId } = await client.launchMachine(app, {
       jobId: run.job_id, ciUrl, audience, allowlist: model.perms.prod.folder.secrets_ci!, noSecret: false, image: cfg.image,
     });
@@ -320,6 +334,7 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
       assert.equal(logs, "BACKGROUND\nLAST\n");
       assert.deepEqual(lingering.filter(alive), []);
     }
+    if (name === "overlap") assert.equal(logs.replace(/\.+/g, "."), ".[REDACTED]|".repeat(straddling.length) + "[REDACTED]");
     if (name === "deploy") {
       const secretLines = pem.trim().split("\n");
       for (const line of [...secretLines, token, basic, idToken]) assert.ok(!logs.includes(line));
@@ -334,5 +349,5 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
     assert.equal((await pg.query("SELECT 1 FROM ci_run_logs")).rows.length, 0);
   }
   assert.ok(packs >= 2);
-  assert.deepEqual(images, ["v1", "v2", "v3"].map(version => "ghcr.io/gitfacet/ci-runner:" + version));
+  assert.deepEqual(images, ["v1", "v2", "v3", "v4"].map(version => "ghcr.io/gitfacet/ci-runner:" + version));
 });

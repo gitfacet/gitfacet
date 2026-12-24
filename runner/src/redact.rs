@@ -153,6 +153,22 @@ mod tests {
     }
 
     #[test]
+    fn masks_a_secret_whose_prefix_is_a_secret_across_a_read_boundary() {
+        let (short, long) = ("postgres", "postgres://app:password@db.internal:5432/app");
+        for before in 65_536 - long.len()..=65_536 {
+            let mut input = vec![b'.'; before];
+            input.extend_from_slice(format!("{long}|{short}").as_bytes());
+            let chunks: Vec<&[u8]> = input.chunks(65_536).collect();
+            let out = redact(&[short, long], &chunks, LOG_LIMIT);
+            assert_eq!(
+                out.trim_start_matches('.'),
+                "[REDACTED]|[REDACTED]",
+                "with {before} bytes before"
+            );
+        }
+    }
+
+    #[test]
     fn secret_straddling_the_output_limit_never_leaks() {
         let secret = "0123456789SECRET";
         for before in LOG_LIMIT - secret.len() - 1..=LOG_LIMIT + 1 {
