@@ -92,7 +92,8 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
   // Durations no other process has, to find these two in the machine's process list. They outlast the
   // time limit of a runner process, so a runner that waits for them fails.
   const lingering = [1, 2].map(n => `10${n}.${randomInt(1e8, 1e9)}`);
-  const alive = (duration: string) => execFileSync("ps", ["-axo", "args"], { encoding: "utf8" }).split("\n").includes("sleep " + duration);
+  // Looks for the duration alone: an emulated process shows as `/usr/bin/qemu-x86_64 /usr/bin/sleep 101.5`.
+  const alive = (duration: string) => execFileSync("ps", ["-axww", "-o", "args"], { encoding: "utf8" }).includes(duration);
   const jobEnv = { GREETING: "it's $HOME\n\ttwo lines\n", EMPTY: "" };
   const basic = Buffer.from("gfct:" + token).toString("base64");
   let packs = 0;
@@ -261,11 +262,13 @@ for block, before in enumerate(${JSON.stringify(straddling)}, 1):
 sys.stdout.write(out + short)
 '` : name === "linger" ? [
       // Both keep the job's output open. The second one runs as root, out of reach of the runner's signals.
-      `sh -c 'echo BACKGROUND; exec sleep ${lingering[0]}' &`,
-      ...(runnerImage ? [`sudo -n sleep ${lingering[1]} &`] : []),
+      // Each one reports through its own pipe that it runs.
+      "mkfifo user root",
+      `sh -c 'echo BACKGROUND; echo >user; exec sleep ${lingering[0]}' &`,
+      "read -r <user",
+      ...(runnerImage ? [`sudo -n sh -c 'echo >root; exec sleep ${lingering[1]}' &`, "read -r <root"] : []),
       // Like `tee`, still has output to write when the shell exits.
       "exec > >(sleep 0.5; cat)",
-      `until ps -axo args | grep -qx 'sleep ${lingering[0]}'; do sleep 0.1; done`,
       "echo LAST",
     ].join("\n") : failing ? '[[ $PATH == "$(printenv HOME)/.local/bin:"* ]]\n[[ ! -v GITFACET_ID_TOKEN ]] && echo NO_IDENTITY\nfalse\necho DEPLOY' : [
       '[[ ! -v ORPHAN && ! -v GITFACET_JOB_ID && ! -v CALLBACK_TOKEN && ! -v GITFACET_TOKEN ]]',
@@ -318,8 +321,7 @@ sys.stdout.write(out + short)
     await bindFlyMachine(db, run, machineId);
     const { code, stderr } = await execution!;
     if (failures.length) throw failures[0];
-    assert.equal(stderr, "");
-    assert.equal(code, failing ? 1 : 0);
+    assert.deepEqual({ name, code, stderr }, { name, code: failing ? 1 : 0, stderr: "" });
     await check("completed", failing ? "failure" : "success");
     let reads = 0;
     const deps = { loadMain: async () => model, list: async () => [], get: (id: string) => load("job_id", id),
