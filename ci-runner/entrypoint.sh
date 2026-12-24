@@ -1,6 +1,10 @@
 #!/bin/bash -p
 set -euo pipefail
 umask 077
+# The runtime may start this script without them, and the job's tools need both.
+export PATH="${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+if [[ -z "${HOME:-}" ]]; then HOME=$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6) || HOME=; fi
+export HOME="${HOME:-/home/runner}"
 ci_url=${GITFACET_CI_URL%/}
 http=(curl -q -fsS --max-time 30 -H 'Content-Type: application/json' --data-binary @-)
 
@@ -55,7 +59,8 @@ while IFS= read -r name; do
   masks+=("${!name-}")
 done < <(jq -r '.allowlist_json[]' <<<"$claim")
 # Applied to the job's shell only, never to this script. GITFACET_ID_TOKEN comes last and wins.
-# Tools that a job installs for its user come first on its PATH. This script keeps its own PATH.
+# Tools that a job installs without sudo go to ~/.local/bin, first on its PATH and absent from this
+# script's: they cannot replace the commands that mask and report below.
 job_env=("PATH=$HOME/.local/bin:$PATH")
 while read -r name value; do
   [[ $name =~ ^[A-Z][A-Z0-9_]{0,63}$ && $name != GITFACET_* && ! ${allowed[$name]+yes} ]] || exit 1

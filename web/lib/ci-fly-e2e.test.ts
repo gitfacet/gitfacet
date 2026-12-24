@@ -216,7 +216,9 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
       images.push(image);
       machine = randomUUID();
       const injected = Object.fromEntries(processes[0].secrets.map(({ env_var, name }) => [env_var, vault.get(name)]));
-      const childEnv = { ...env, ...injected, FLY_API_SOCKET: socket, PATH: process.env.PATH, HOME: root };
+      // The first job starts without HOME, which a container runtime may not set.
+      const noHome = images.length === 1;
+      const childEnv = { ...env, ...injected, FLY_API_SOCKET: socket, PATH: process.env.PATH, ...(noHome ? {} : { HOME: root }) };
       assert.ok(!("ORPHAN" in childEnv));
       // The image is linux/amd64: leave it time to run emulated on an arm64 machine.
       const options = { cwd: mkdtempSync(join(root, "job-")), timeout: runnerImage ? 80000 : 20000 };
@@ -225,7 +227,8 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
       const child = runnerImage ? spawn("docker", [
         "run", "--rm", "--network=host",
         "--mount", "type=bind,src=" + socket + ",dst=/.fly/api",
-        ...Object.keys({ ...env, ...injected }).flatMap(key => ["-e", key]), runnerImage,
+        ...Object.keys({ ...env, ...injected }).flatMap(key => ["-e", key]),
+        ...(noHome ? ["--entrypoint", "env", runnerImage, "-u", "HOME", "/bin/bash", "-p", "/usr/local/bin/gitfacet-run"] : [runnerImage]),
       ], { ...options, env: { ...process.env, ...env, ...injected } }) : spawn("bash", [script], { ...options, env: childEnv });
       let stderr = "";
       child.stderr.on("data", data => { stderr += data; });
@@ -236,7 +239,7 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
   for (const version of ["v1", "v2"]) {
     const failing = version === "v1";
     const name = failing ? "fail" : "deploy";
-    const commands = failing ? "[[ ! -v GITFACET_ID_TOKEN ]] && echo NO_IDENTITY\nfalse\necho DEPLOY" : [
+    const commands = failing ? '[[ $PATH == "$(printenv HOME)/.local/bin:"* ]]\n[[ ! -v GITFACET_ID_TOKEN ]] && echo NO_IDENTITY\nfalse\necho DEPLOY' : [
       '[[ ! -v ORPHAN && ! -v GITFACET_JOB_ID && ! -v CALLBACK_TOKEN && ! -v GITFACET_TOKEN ]]',
       '! (exec 3<&3) 2>/dev/null',
       '[[ $(cat source.txt) == pinned && $(git rev-parse HEAD) == ' + head + ' ]]',
@@ -247,7 +250,10 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
       // The toolchain that the published image promises to every job.
       ...(runnerImage ? [
         '[[ $(id -u):$(id -g) == 10001:10001 ]]', "sudo -n true", '[[ $(sudo -n id -u) == 0 ]]',
-        '[[ $(node -v) =~ ^v24\\. ]]', "npm -v >/dev/null", '[[ -w $(npm root -g) ]]',
+        '[[ $(node -v) =~ ^v24\\. ]]', "npm -v >/dev/null",
+        // npm installs into ~/.local. No directory on the entrypoint's own PATH is writable.
+        '[[ $(npm root -g) == "$HOME/.local/lib/node_modules" && -w $(npm root -g) && -w $HOME/.local/bin ]]',
+        'for dir in /usr/local/bin /usr/local/lib/node_modules $(tr : " " <<<"${PATH#*:}"); do [[ ! -w $dir ]]; done',
         "python3 --version >/dev/null", "pip3 install --no-index pip >/dev/null",
         "git --version >/dev/null",
       ] : []),
