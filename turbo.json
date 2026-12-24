@@ -784,6 +784,7 @@
     "web": {
       "inputs": [
         "web/**",
+        "ci-runner/**",
         "formal/vectors/**",
         "server/crates/core/src/person_id_vectors.json",
         "server/crates/gateway/src/config.rs",

@@ -27,6 +27,9 @@ import { bindFlyMachine, completeCiRun, consumeCiRun, insertCiRun, purgeCiLogs, 
 
 const script = fileURLToPath(new URL("../../ci-runner/entrypoint.sh", import.meta.url));
 const runnerImage = process.env.GITFACET_TEST_RUNNER_IMAGE;
+// Named explicitly, or `docker run` warns on stderr when it differs from the machine's platform.
+const imagePlatform = runnerImage && execFileSync("docker",
+  ["image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", runnerImage], { encoding: "utf8" }).trim();
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 
 async function read(req: IncomingMessage) {
@@ -36,8 +39,8 @@ async function read(req: IncomingMessage) {
 }
 
 // Only a guard against a hang: starting PGlite takes most of the run and can exceed a minute on a
-// busy runner. Each runner process keeps its own shorter limit below.
-test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and filtered PR checks", { timeout: 180000 }, async t => {
+// busy runner. Each of the two runner processes keeps its own shorter limit below, which must expire first.
+test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and filtered PR checks", { timeout: runnerImage ? 300000 : 180000 }, async t => {
   const root = mkdtempSync(join(tmpdir(), "gfct-"));
   t.after(() => rmSync(root, { force: true, recursive: true }));
   const failures: unknown[] = [];
@@ -225,7 +228,7 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
       // The optional Linux container pass uses the built image's actual non-root entrypoint.
       if (runnerImage) chmodSync(socket, 0o666); // Mounted alone from a private 0700 directory.
       const child = runnerImage ? spawn("docker", [
-        "run", "--rm", "--network=host",
+        "run", "--rm", "--network=host", "--platform", imagePlatform!,
         "--mount", "type=bind,src=" + socket + ",dst=/.fly/api",
         ...Object.keys({ ...env, ...injected }).flatMap(key => ["-e", key]),
         ...(noHome ? ["--entrypoint", "env", runnerImage, "-u", "HOME", "/bin/bash", "-p", "/usr/local/bin/gitfacet-run"] : [runnerImage]),

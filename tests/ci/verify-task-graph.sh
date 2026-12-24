@@ -145,6 +145,10 @@ check "dist/Dockerfile" dist/Dockerfile "dist-checks e2e-security-1 e2e-security
 check "SaaS image" dist/Dockerfile.saas "e2e-multitenant dist-checks workflow-lint" "web idp"
 check "load suite" tests/e2e/load/cases.sh "$LOAD_TASKS server-rust workflow-lint" "web idp e2e-phase0 image-scan"
 check "web" web/package.json "formal web sbom" "$RUST_TASKS runner-rust e2e-phase0 idp workflow-lint"
+# The web tests run the managed runner's entrypoint (web/lib/ci-fly-e2e.test.ts).
+for f in ci-runner/entrypoint.sh ci-runner/Dockerfile; do
+  check "$f" "$f" "web" "$RUST_TASKS runner-rust e2e-phase0 idp workflow-lint"
+done
 # Name rule shared by the gateway and the web app (issue #187): the web tests read these vectors.
 check "shared person-id vectors" server/crates/core/src/person_id_vectors.json "formal server-rust web" "idp e2e-phase0 workflow-lint"
 # Gateway default file/push size limits are checked against the public docs and agent skill.

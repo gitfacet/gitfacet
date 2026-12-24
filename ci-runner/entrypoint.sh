@@ -60,7 +60,8 @@ while IFS= read -r name; do
 done < <(jq -r '.allowlist_json[]' <<<"$claim")
 # Applied to the job's shell only, never to this script. GITFACET_ID_TOKEN comes last and wins.
 # Tools that a job installs without sudo go to ~/.local/bin, first on its PATH and absent from this
-# script's: they cannot replace the commands that mask and report below.
+# script's, so that they do not shadow by accident the commands that mask and report below. This is not
+# isolation: a job can replace those commands with sudo. The single-use microVM is the boundary (ADR-026).
 job_env=("PATH=$HOME/.local/bin:$PATH")
 while read -r name value; do
   [[ $name =~ ^[A-Z][A-Z0-9_]{0,63}$ && $name != GITFACET_* && ! ${allowed[$name]+yes} ]] || exit 1
