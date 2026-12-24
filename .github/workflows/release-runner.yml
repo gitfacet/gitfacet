@@ -1,0 +1,487 @@
+# Build release archives and container images of the self-hosted CI runner (`gfct-runner`) and
+# publish them: archives to the public repository `gitfacet/homebrew-tap` (release `runner-vX.Y.Z`),
+# images to `ghcr.io/gitfacet/gfct-runner`.
+#
+# Security model (same as release-cli.yml):
+# - `version`, `build`, `image` and `package` are read-only (persist-credentials: false) and hold no
+#   write token. They hand over files with their SHA256 digest as a job output.
+# - `publish` and `publish-image` check out nothing and run no repository script. They verify the
+#   digest, then publish. `publish` runs in the protected `cli-release` environment, which holds
+#   `HOMEBREW_TAP_TOKEN`; `publish-image` runs only after it and can only write packages.
+# - A published version is never replaced: `publish` fails if the release already exists.
+name: release-runner
+
+on:
+  push:
+    tags:
+      - "runner-v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version (X.Y.Z); leave empty to read runner/Cargo.toml"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-runner
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.99.0"
+  # Same public repository as the CLI: this one is private, its releases cannot be downloaded.
+  TAP_REPO: gitfacet/homebrew-tap
+  IMAGE: ghcr.io/gitfacet/gfct-runner
+
+jobs:
+  version:
+    name: resolve version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Require a commit of main
+        run: |
+          set -euo pipefail
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "::error::$GITHUB_SHA is not on main: only reviewed commits are released" >&2
+            exit 1
+          fi
+
+      - name: Validate release version against runner/Cargo.toml
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >>"$GITHUB_OUTPUT"
+          import os
+          import re
+          import sys
+          import tomllib
+
+          with open("runner/Cargo.toml", "rb") as f:
+              cargo_version = tomllib.load(f)["package"]["version"]
+
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", cargo_version):
+              sys.exit(f"runner/Cargo.toml version must be X.Y.Z, got {cargo_version!r}")
+
+          event_name = os.environ["EVENT_NAME"]
+          git_ref = os.environ["GIT_REF"]
+          input_version = os.environ.get("INPUT_VERSION", "").strip()
+
+          if event_name == "push":
+              expected_ref = f"refs/tags/runner-v{cargo_version}"
+              if git_ref != expected_ref:
+                  sys.exit(f"tag ref {git_ref!r} does not match runner/Cargo.toml ({expected_ref!r})")
+          elif event_name == "workflow_dispatch":
+              if git_ref != "refs/heads/main":
+                  sys.exit(f"workflow_dispatch must run on refs/heads/main, got {git_ref!r}")
+              if input_version and input_version != cargo_version:
+                  sys.exit(f"input version {input_version!r} does not match runner/Cargo.toml ({cargo_version!r})")
+          else:
+              sys.exit(f"unsupported trigger event: {event_name!r}")
+
+          print(f"version={cargo_version}")
+          print(f"tag=runner-v{cargo_version}")
+          PY
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: [version]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            native: "true"
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            native: "true"
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            native: "false"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        if: matrix.target != 'aarch64-unknown-linux-musl'
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux musl toolchain
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Build gfct-runner release binary
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.version.outputs.version }}
+          NATIVE: ${{ matrix.native }}
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          set -euo pipefail
+          bin_dir="$RUNNER_TEMP/bin"
+          rm -rf "$bin_dir"
+          mkdir -p "$bin_dir"
+          bin="$bin_dir/gfct-runner"
+
+          if [ "$TARGET" = "aarch64-unknown-linux-musl" ]; then
+            rust_tag=$(awk -F= '$1=="RUST_TAG"{print $2}' dist/versions.env)
+            rust_digest=$(awk -F= '$1=="RUST_DIGEST"{print $2}' dist/versions.env)
+            test -n "$rust_tag" && test -n "$rust_digest"
+            docker run --rm -i \
+              -v "$PWD/runner:/src/runner:ro" \
+              -v "$bin_dir:/out" \
+              -e "OUT_UID=$(id -u)" \
+              -e "OUT_GID=$(id -g)" \
+              "rust:${rust_tag}@${rust_digest}" \
+              sh -eu <<'CONTAINER'
+          apk add --no-cache zig >/dev/null
+          rustup target add aarch64-unknown-linux-musl
+          printf '%s\n' \
+            '#!/bin/sh' \
+            'n=$#' \
+            'while [ "$n" -gt 0 ]; do' \
+            '  arg=$1' \
+            '  shift' \
+            '  n=$((n - 1))' \
+            '  case "$arg" in' \
+            '    --target=*) ;;' \
+            '    *) set -- "$@" "$arg" ;;' \
+            '  esac' \
+            'done' \
+            'exec zig cc -target aarch64-linux-musl "$@"' \
+            >/usr/local/bin/cross-cc
+          printf '#!/bin/sh\nexec zig ar "$@"\n' >/usr/local/bin/cross-ar
+          chmod +x /usr/local/bin/cross-cc /usr/local/bin/cross-ar
+          export CARGO_TARGET_DIR=/tmp/target
+          export CC_aarch64_unknown_linux_musl=/usr/local/bin/cross-cc
+          export AR_aarch64_unknown_linux_musl=/usr/local/bin/cross-ar
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C linker-flavor=ld.lld -C target-feature=+crt-static"
+          export ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache
+          cargo build --manifest-path /src/runner/Cargo.toml --release --locked --target aarch64-unknown-linux-musl
+          install -m 0755 /tmp/target/aarch64-unknown-linux-musl/release/gfct-runner /out/gfct-runner
+          chown "$OUT_UID:$OUT_GID" /out/gfct-runner
+          CONTAINER
+          else
+            if [ "$TARGET" = "x86_64-unknown-linux-musl" ]; then
+              export CC_x86_64_unknown_linux_musl=musl-gcc
+            fi
+            cargo build --manifest-path runner/Cargo.toml --release --locked --target "$TARGET"
+            cp "runner/target/${TARGET}/release/gfct-runner" "$bin"
+            chmod 755 "$bin"
+          fi
+
+          test -x "$bin"
+          case "$TARGET" in
+            *-linux-musl)
+              # readelf must work here: a missing tool must not pass for a static binary.
+              machine=$(readelf -h "$bin" | awk -F: '/Machine:/{print $2}')
+              case "$TARGET:$machine" in
+                x86_64-*:*X86-64* | aarch64-*:*AArch64*) ;;
+                *) echo "::error::wrong architecture for $TARGET: $machine" >&2; exit 1 ;;
+              esac
+              if readelf -d "$bin" | grep "(NEEDED)" >/dev/null || readelf -l "$bin" | grep "INTERP" >/dev/null; then
+                echo "::error::expected static musl binary for $TARGET, found dynamic linkage:" >&2
+                readelf -l "$bin" >&2
+                exit 1
+              fi
+              ;;
+          esac
+          if [ "$NATIVE" = "true" ]; then
+            out=$("$bin" --version)
+            printf '%s\n' "$out"
+            if [ "$out" != "gfct-runner $VERSION" ]; then
+              echo "::error::unexpected --version output: $out (expected gfct-runner $VERSION)" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Package archive and checksum
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/stage"
+          out="$RUNNER_TEMP/out"
+          rm -rf "$stage" "$out"
+          mkdir -p "$stage" "$out"
+
+          cp "$RUNNER_TEMP/bin/gfct-runner" "$stage/gfct-runner"
+          chmod 755 "$stage/gfct-runner"
+          cp deploy/runner/gfct-runner.service "$stage/gfct-runner.service"
+          cp dist/public-repo/LICENSE "$stage/LICENSE"
+
+          archive="gfct-runner-v${VERSION}-${TARGET}.tar.gz"
+          tar -C "$stage" -czf "$out/$archive" gfct-runner gfct-runner.service LICENSE
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd "$out" && sha256sum "$archive" >"${archive}.sha256")
+          else
+            digest=$(shasum -a 256 "$out/$archive" | awk '{print $1}')
+            printf '%s  %s\n' "$digest" "$archive" >"$out/${archive}.sha256"
+          fi
+
+      - name: Upload target artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runner-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/out/*.tar.gz
+            ${{ runner.temp }}/out/*.tar.gz.sha256
+          retention-days: 7
+          if-no-files-found: error
+
+  image:
+    name: build container images (linux/amd64)
+    needs: [version]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      images_sha256: ${{ steps.save.outputs.images_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and check both targets
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          for target in shell docker; do
+            ref="gfct-runner-release:$target"
+            docker build --platform linux/amd64 --pull \
+              --file deploy/runner/Dockerfile --target "$target" --tag "$ref" \
+              --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+              --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+              --label "org.opencontainers.image.version=${VERSION}" \
+              --label "org.opencontainers.image.licenses=MIT" \
+              runner
+            out=$(docker run --rm --network none "$ref" --version)
+            if [ "$out" != "gfct-runner $VERSION" ]; then
+              echo "::error::$target: unexpected --version output: $out (expected gfct-runner $VERSION)" >&2
+              exit 1
+            fi
+            config=$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Config.User}}' "$ref")
+            if [ "$config" != "linux/amd64 10001:10001" ]; then
+              echo "::error::$target: unexpected platform or user: $config" >&2
+              exit 1
+            fi
+          done
+
+      - name: Save images
+        id: save
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/runner-images.tar.gz"
+          docker save gfct-runner-release:shell gfct-runner-release:docker | gzip >"$archive"
+          images_sha256=$(sha256sum "$archive" | awk '{print $1}')
+          echo "images_sha256=$images_sha256" >>"$GITHUB_OUTPUT"
+
+      - name: Upload images
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-images
+          path: ${{ runner.temp }}/runner-images.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+
+  package:
+    name: verify checksums and bundle
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      bundle_sha256: ${{ steps.pack.outputs.bundle_sha256 }}
+    steps:
+      - name: Download target artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: runner-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/artifacts
+
+      - name: Verify archives and write SHA256SUMS
+        id: pack
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          artifacts="$RUNNER_TEMP/artifacts"
+          stage="$RUNNER_TEMP/release-stage"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+
+          cd "$artifacts"
+          for target in aarch64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            archive="gfct-runner-v${VERSION}-${target}.tar.gz"
+            sha256sum --strict --quiet -c "${archive}.sha256"
+            cp "$archive" "$stage/"
+          done
+          cd "$stage"
+          LC_ALL=C sha256sum gfct-runner-v"${VERSION}"-*.tar.gz >SHA256SUMS
+          cat SHA256SUMS
+
+          bundle="$RUNNER_TEMP/runner-release-bundle.tar"
+          tar -C "$stage" -cf "$bundle" .
+          bundle_sha256=$(sha256sum "$bundle" | awk '{print $1}')
+          echo "bundle_sha256=$bundle_sha256" >>"$GITHUB_OUTPUT"
+
+      - name: Upload release bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-bundle
+          path: ${{ runner.temp }}/runner-release-bundle.tar
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: publish release archives
+    # The images must build too: a version is released whole or not at all.
+    needs: [version, package, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: cli-release
+    permissions: {}
+    steps:
+      - name: Check tap publishing token
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::HOMEBREW_TAP_TOKEN secret is not set in the cli-release environment (create a fine-grained PAT scoped to $TAP_REPO with Contents: Read and write)." >&2
+            exit 1
+          fi
+
+      - name: Download release bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-bundle
+          path: ${{ runner.temp }}/bundle
+
+      - name: Verify bundle and publish the release
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          BUNDLE_SHA256: ${{ needs.package.outputs.bundle_sha256 }}
+          VERSION: ${{ needs.version.outputs.version }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/bundle/runner-release-bundle.tar"
+          printf '%s  %s\n' "$BUNDLE_SHA256" "$bundle" | sha256sum --strict --quiet -c -
+
+          if tar -tvf "$bundle" | grep -Ev '^[-d]' >/dev/null; then
+            echo "::error::release bundle contains non-regular files or non-directories" >&2
+            exit 1
+          fi
+          if tar -tf "$bundle" | grep -E '(^|/)\.\.(/|$)|^/' >/dev/null; then
+            echo "::error::release bundle contains unsafe archive paths" >&2
+            exit 1
+          fi
+
+          release_dir="$RUNNER_TEMP/release"
+          rm -rf "$release_dir"
+          mkdir -p "$release_dir"
+          tar -xf "$bundle" -C "$release_dir" --no-same-owner
+
+          (cd "$release_dir" && sha256sum --strict --quiet -c SHA256SUMS)
+
+          assets=(
+            "$release_dir/gfct-runner-v${VERSION}-aarch64-apple-darwin.tar.gz"
+            "$release_dir/gfct-runner-v${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            "$release_dir/gfct-runner-v${VERSION}-aarch64-unknown-linux-musl.tar.gz"
+            "$release_dir/SHA256SUMS"
+          )
+
+          # gh uploads to a draft, then publishes it: a draft is what an interrupted run leaves.
+          draft=$(gh release view "$TAG" --repo "$TAP_REPO" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+          case "$draft" in
+            none) ;;
+            true) gh release delete "$TAG" --repo "$TAP_REPO" --yes ;;
+            *)
+              echo "::error::$TAG is already published in $TAP_REPO: raise the version in runner/Cargo.toml" >&2
+              exit 1
+              ;;
+          esac
+
+          notes=$(printf '%s\n\n%s\n\n%s\n' \
+            "Prebuilt binaries for the GitFacet self-hosted CI runner (\`gfct-runner\`) ${VERSION}." \
+            "Check the archive against \`SHA256SUMS\` before installing it." \
+            "Container images (linux/amd64): \`${IMAGE}:${VERSION}\` and \`${IMAGE}:${VERSION}-docker\`.")
+          # --latest=false: the CLI installer (install.sh) follows this repository's latest release.
+          gh release create "$TAG" --repo "$TAP_REPO" --latest=false \
+            --title "gfct-runner v${VERSION}" --notes "$notes" "${assets[@]}"
+          echo "Published gfct-runner ${VERSION} to ${TAP_REPO}" >>"$GITHUB_STEP_SUMMARY"
+
+  # `publish` refuses a version that exists, so a re-run of this job alone pushes the same images.
+  publish-image:
+    name: publish container images
+    needs: [version, image, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    steps:
+      - name: Download images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-images
+          path: ${{ runner.temp }}/images
+
+      - name: Verify and push images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGES_SHA256: ${{ needs.image.outputs.images_sha256 }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/images/runner-images.tar.gz"
+          printf '%s  %s\n' "$IMAGES_SHA256" "$archive" | sha256sum --strict --quiet -c -
+          docker load --input "$archive"
+
+          # Registry credentials stay in a directory removed at the end of the step.
+          DOCKER_CONFIG=$(mktemp -d)
+          export DOCKER_CONFIG
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+          docker tag gfct-runner-release:shell "${IMAGE}:${VERSION}"
+          docker tag gfct-runner-release:docker "${IMAGE}:${VERSION}-docker"
+          for ref in "${IMAGE}:${VERSION}" "${IMAGE}:${VERSION}-docker"; do
+            docker push "$ref"
+            echo "Pushed \`$ref\`" >>"$GITHUB_STEP_SUMMARY"
+          done

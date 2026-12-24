@@ -62,15 +62,47 @@ Create a registration token for your runner pool in GitFacet. Pass it through th
 `GFCT_RUNNER_TOKEN` environment variable rather than `--token`: other users of a machine can read
 command lines.
 
-There is no published binary or image yet. Build from this repository:
+The machine needs `git`, and Docker or Podman for the container executors.
+
+### From a release
+
+The [`release-runner` workflow](../.github/workflows/release-runner.yml) publishes each version as a
+`runner-vX.Y.Z` release on
+[gitfacet/homebrew-tap](https://github.com/gitfacet/homebrew-tap/releases), the public repository
+that also holds the CLI. If the version you want is not listed there,
+[build it from source](#from-source).
+
+Archives exist for `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` (both static) and
+`aarch64-apple-darwin`. Each one contains the binary, the
+[systemd unit](../deploy/runner/gfct-runner.service) and the license:
+
+```bash
+version=0.1.0
+archive="gfct-runner-v$version-x86_64-unknown-linux-musl.tar.gz"
+curl -fsSL --remote-name-all \
+  "https://github.com/gitfacet/homebrew-tap/releases/download/runner-v$version/{$archive,SHA256SUMS}"
+sha256sum --ignore-missing -c SHA256SUMS   # macOS: shasum -a 256 --ignore-missing -c SHA256SUMS
+tar -xzf "$archive"
+sudo install -m 0755 gfct-runner /usr/local/bin/gfct-runner
+```
+
+The same workflow publishes the container images, for `linux/amd64` only. On an ARM machine, build
+them from source.
+
+| Image | Use it for |
+|---|---|
+| `ghcr.io/gitfacet/gfct-runner:X.Y.Z` | Single-use pods (`sandbox-shell`) |
+| `ghcr.io/gitfacet/gfct-runner:X.Y.Z-docker` | Docker executor |
+
+A published version is never replaced, and there is no `latest` tag.
+
+### From source
 
 ```bash
 cargo install --locked --path runner                                                   # binary
 docker build -f deploy/runner/Dockerfile -t gfct-runner runner                         # single-use pods
 docker build -f deploy/runner/Dockerfile --target docker -t gfct-runner:docker runner  # Docker executor
 ```
-
-The machine needs `git`, and Docker or Podman for the container executors.
 
 ### Try it on your machine
 
