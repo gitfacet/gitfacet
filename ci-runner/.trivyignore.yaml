@@ -1,0 +1,32 @@
+# Trivy exceptions for the managed runner image (.github/workflows/publish-ci-runner.yml).
+# Once they expire, the image can no longer be published until someone reviews them.
+vulnerabilities:
+  - &npm-tar
+    id: CVE-2026-140118
+    paths: [usr/local/lib/node_modules/npm/node_modules/tar/package.json]
+    expired_at: 2027-03-01
+    statement: >-
+      node-tar 7 bundled inside npm. Every npm release up to 12.2.3 ships it, and npm cannot install
+      or pack anything with node-tar 8, which has the fixes. npm only unpacks packages here, and a job
+      already has root in its own single-use microVM. Remove once npm bundles node-tar 8.
+  - { <<: *npm-tar, id: CVE-2026-140119 }
+  - { <<: *npm-tar, id: CVE-2026-140229 }
+  - { <<: *npm-tar, id: CVE-2026-140230 }
+  - { <<: *npm-tar, id: CVE-2026-140231 }
+  - { <<: *npm-tar, id: CVE-2026-140234 }
+  - { <<: *npm-tar, id: CVE-2026-140235 }
+  - { <<: *npm-tar, id: CVE-2026-140236 }
+  - { <<: *npm-tar, id: CVE-2026-140238 }
+  - { <<: *npm-tar, id: CVE-2026-140239 }
+  - { <<: *npm-tar, id: CVE-2026-140240 }
+  - { <<: *npm-tar, id: CVE-2026-140241 }
+  - { <<: *npm-tar, id: CVE-2026-140242 }
+  - { <<: *npm-tar, id: CVE-2026-140244 }
+  - { <<: *npm-tar, id: CVE-2026-140245 }
+  - { <<: *npm-tar, id: CVE-2026-140246 }
+  - { <<: *npm-tar, id: CVE-2026-140247 }
+  - { <<: *npm-tar, id: CVE-2026-140248 }
+  - { <<: *npm-tar, id: CVE-2026-140249 }
+  - { <<: *npm-tar, id: CVE-2026-140250 }
+  - { <<: *npm-tar, id: CVE-2026-140251 }
+  - { <<: *npm-tar, id: CVE-2026-140252 }

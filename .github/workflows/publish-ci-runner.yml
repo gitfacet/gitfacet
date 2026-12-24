@@ -1,0 +1,130 @@
+# Builds the image of GitFacet's managed runners (ci-runner/), tests it, then publishes it to
+# ghcr.io/gitfacet/ci-runner. Nothing is deployed: an operator copies the digest from the run summary
+# into FLY_CI_RUNNER_IMAGE (docs/ci-byo-runners.md).
+#
+# Run it by hand on main to pick up Ubuntu security updates: the build never uses a cache.
+name: publish-ci-runner
+
+on:
+  push:
+    branches: [main]
+    paths: ["ci-runner/**", ".github/workflows/publish-ci-runner.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-ci-runner
+  cancel-in-progress: false
+
+env:
+  IMAGE_REPO: gitfacet/ci-runner
+  # Same pins as ci.yml, checked by tests/ci/verify-dist-and-workflows.sh.
+  TRIVY_VERSION: 0.76.2
+  TRIVY_SHA256: bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
+  TRIVY_SHA256_ARM64: ab9d51f86e6a5fb936f605faff6b593ac51bc378fff4d3e8b9d58358b9c367c3
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    env:
+      # One tag per run, so a rebuild of the same commit never moves the tag of a deployed image.
+      IMAGE: ghcr.io/gitfacet/ci-runner:${{ github.sha }}-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Use remote BuildKit
+        id: remote_buildkit
+        run: |
+          set -euo pipefail
+          [ -n "${GITFACET_BUILDKIT_ADDR:-}" ] || exit 0
+          builder="gitfacet-ci-runner-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker buildx create --name "$builder" --driver remote --use "$GITFACET_BUILDKIT_ADDR"
+          echo "builder=$builder" >>"$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.remote_buildkit.outputs.builder == ''
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ci-runner
+          push: false
+          load: true
+          no-cache: true
+          platforms: linux/amd64
+          tags: ${{ env.IMAGE }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+      - name: Verify linux/amd64 image before push
+        run: test "$(docker image inspect --format '{{.Architecture}}' "$IMAGE")" = amd64
+
+      - name: Run a CI job inside the image
+        working-directory: web
+        env:
+          # The test mounts a socket from its temporary directory into the container.
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          npm ci --prefer-offline --ignore-scripts --no-fund --no-audit
+          GITFACET_TEST_RUNNER_IMAGE="$IMAGE" node --test lib/ci-fly-e2e.test.ts
+      - name: Scan image
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64) archive="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" sha="$TRIVY_SHA256" ;;
+            aarch64|arm64) archive="trivy_${TRIVY_VERSION}_Linux-ARM64.tar.gz" sha="$TRIVY_SHA256_ARM64" ;;
+            *) echo "::error::unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+          esac
+          curl -fsSL -o "$RUNNER_TEMP/trivy.tgz" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$archive"
+          printf '%s  %s\n' "$sha" "$RUNNER_TEMP/trivy.tgz" | sha256sum --strict -c -
+          tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$RUNNER_TEMP" trivy
+          "$RUNNER_TEMP/trivy" image --exit-code 1 --scanners vuln,secret --severity HIGH,CRITICAL \
+            --ignore-unfixed --ignorefile ci-runner/.trivyignore.yaml "$IMAGE"
+
+      - name: Push to ghcr.io and report the digest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Registry credentials stay in a private directory removed at the end of the step. The empty
+          # configuration has no Docker context, so name the daemon that the previous steps used.
+          DOCKER_HOST=$(docker context inspect --format '{{.Endpoints.docker.Host}}')
+          export DOCKER_HOST
+          DOCKER_CONFIG=$(mktemp -d "${RUNNER_TEMP:-/tmp}/docker-config.XXXXXX")
+          chmod 700 "$DOCKER_CONFIG"
+          export DOCKER_CONFIG
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          ref=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE" | grep -E "^ghcr\.io/$IMAGE_REPO@sha256:[0-9a-f]{64}$" | head -n 1 || true)
+          if [[ -z "$ref" ]]; then
+            echo "::error::missing GHCR digest for $IMAGE"
+            exit 1
+          fi
+          {
+            echo "## Managed runner image"
+            echo
+            echo "Set this value to deploy it:"
+            echo
+            echo '```'
+            echo "FLY_CI_RUNNER_IMAGE=$ref"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+          echo "$ref"
+      - name: Clean up
+        if: always()
+        env:
+          BUILDER: ${{ steps.remote_buildkit.outputs.builder }}
+        run: |
+          docker image rm "$IMAGE" || true
+          if [ -n "$BUILDER" ]; then docker buildx rm "$BUILDER" || true; fi

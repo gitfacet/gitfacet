@@ -18,6 +18,7 @@
 #    - endurance suite in cd-e2e-live on the release image, before the live suite (gates deploys)
 #    - live and SaaS delivery scope decisions fail closed on missing markers or uncertain comparisons
 #    - cd-public-pr and cd-public-verify are manual workflow_dispatch only (publication suspended)
+#    - publish-ci-runner publishes from main only, after its container test and scan
 #    - the live scope is extracted from cd-e2e-live and exercised with a stubbed gh API
 #    - AI reviewer unit tests (scripts/ai-review/tests, standard library only)
 #    - load campaign parsers, statistics and shell helpers (tests/facet-engine, tests/e2e/load; no container)
@@ -249,6 +250,23 @@ public_cache_from = str((public_build.get("with") or {}).get("cache-from") or ""
 assert "type=gha,scope=gitfacet-server-public${{ runner.arch == 'ARM64' && '-arm64' || '' }}" in public_cache_from, "cd-public-pr:prepare arch-scoped public cache"
 assert "type=gha,scope=git-acl-dist${{ runner.arch == 'ARM64' && '-arm64' || '' }}" in public_cache_from, "cd-public-pr:prepare arch-scoped dist cache"
 
+# publish-ci-runner.yml: only main publishes the managed runner image, and only once the job run
+# inside that image and the scan have passed.
+runner_wf = workflows["publish-ci-runner.yml"]
+assert set(runner_wf["on"]) == {"push", "workflow_dispatch"} and runner_wf["on"]["push"]["branches"] == ["main"]
+assert set(runner_wf["jobs"]) == {"publish"} and runner_wf["permissions"] == {"contents": "read"}
+runner_job = runner_wf["jobs"]["publish"]
+assert runner_job["if"] == "github.ref == 'refs/heads/main'" and runner_job["runs-on"] == heavy_runner
+assert runner_job["permissions"] == {"contents": "read", "packages": "write"}
+runner_steps = [str(s.get("run") or "") for s in runner_job["steps"]]
+def runner_step(needle):
+    found = [i for i, run in enumerate(runner_steps) if needle in run]
+    assert len(found) == 1 and "if" not in runner_job["steps"][found[0]], f"publish-ci-runner.yml: one unconditional step with {needle!r}"
+    return found[0]
+assert max(runner_step("lib/ci-fly-e2e.test.ts"), runner_step("--exit-code 1")) < runner_step("docker push"), "publish-ci-runner.yml: test and scan before the push"
+assert not any(s.get("continue-on-error") for s in runner_job["steps"]), "publish-ci-runner.yml: continue-on-error"
+for k in ("TRIVY_VERSION", "TRIVY_SHA256", "TRIVY_SHA256_ARM64"):
+    assert runner_wf["env"][k] == ci_env[k], f"publish-ci-runner.yml: {k} differs from ci.yml"
 
 # ci.yml: one blocking Turborepo job and an isolated reviewer.
 ci_wf = workflows["ci.yml"]

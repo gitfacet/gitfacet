@@ -26,6 +26,10 @@ import { CiRunNotFound, getCiRunLogs } from "./ci-runs-service.ts";
 import { bindFlyMachine, completeCiRun, consumeCiRun, insertCiRun, purgeCiLogs, readCiLogs } from "./server/ci-lifecycle.ts";
 
 const script = fileURLToPath(new URL("../../ci-runner/entrypoint.sh", import.meta.url));
+const runnerImage = process.env.GITFACET_TEST_RUNNER_IMAGE;
+// Named explicitly, or `docker run` warns on stderr when it differs from the machine's platform.
+const imagePlatform = runnerImage && execFileSync("docker",
+  ["image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", runnerImage], { encoding: "utf8" }).trim();
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 
 async function read(req: IncomingMessage) {
@@ -35,8 +39,8 @@ async function read(req: IncomingMessage) {
 }
 
 // Only a guard against a hang: starting PGlite takes most of the run and can exceed a minute on a
-// busy runner. Each runner process keeps its own 20 s limit below.
-test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and filtered PR checks", { timeout: 180000 }, async t => {
+// busy runner. Each of the two runner processes keeps its own shorter limit below, which must expire first.
+test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and filtered PR checks", { timeout: runnerImage ? 300000 : 180000 }, async t => {
   const root = mkdtempSync(join(tmpdir(), "gfct-"));
   t.after(() => rmSync(root, { force: true, recursive: true }));
   const failures: unknown[] = [];
@@ -215,16 +219,19 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
       images.push(image);
       machine = randomUUID();
       const injected = Object.fromEntries(processes[0].secrets.map(({ env_var, name }) => [env_var, vault.get(name)]));
-      const childEnv = { ...env, ...injected, FLY_API_SOCKET: socket, PATH: process.env.PATH, HOME: root };
+      // The first job starts without HOME, which a container runtime may not set.
+      const noHome = images.length === 1;
+      const childEnv = { ...env, ...injected, FLY_API_SOCKET: socket, PATH: process.env.PATH, ...(noHome ? {} : { HOME: root }) };
       assert.ok(!("ORPHAN" in childEnv));
-      const imageId = process.env.GITFACET_TEST_RUNNER_IMAGE;
-      const options = { cwd: mkdtempSync(join(root, "job-")), timeout: 20000 };
+      // The image is linux/amd64: leave it time to run emulated on an arm64 machine.
+      const options = { cwd: mkdtempSync(join(root, "job-")), timeout: runnerImage ? 80000 : 20000 };
       // The optional Linux container pass uses the built image's actual non-root entrypoint.
-      if (imageId) chmodSync(socket, 0o666); // Mounted alone from a private 0700 directory.
-      const child = imageId ? spawn("docker", [
-        "run", "--rm", "--network=host",
+      if (runnerImage) chmodSync(socket, 0o666); // Mounted alone from a private 0700 directory.
+      const child = runnerImage ? spawn("docker", [
+        "run", "--rm", "--network=host", "--platform", imagePlatform!,
         "--mount", "type=bind,src=" + socket + ",dst=/.fly/api",
-        ...Object.keys({ ...env, ...injected }).flatMap(key => ["-e", key]), imageId,
+        ...Object.keys({ ...env, ...injected }).flatMap(key => ["-e", key]),
+        ...(noHome ? ["--entrypoint", "env", runnerImage, "-u", "HOME", "/bin/bash", "-p", "/usr/local/bin/gitfacet-run"] : [runnerImage]),
       ], { ...options, env: { ...process.env, ...env, ...injected } }) : spawn("bash", [script], { ...options, env: childEnv });
       let stderr = "";
       child.stderr.on("data", data => { stderr += data; });
@@ -235,13 +242,25 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
   for (const version of ["v1", "v2"]) {
     const failing = version === "v1";
     const name = failing ? "fail" : "deploy";
-    const commands = failing ? "[[ ! -v GITFACET_ID_TOKEN ]] && echo NO_IDENTITY\nfalse\necho DEPLOY" : [
+    const commands = failing ? '[[ $PATH == "$(printenv HOME)/.local/bin:"* ]]\n[[ ! -v GITFACET_ID_TOKEN ]] && echo NO_IDENTITY\nfalse\necho DEPLOY' : [
       '[[ ! -v ORPHAN && ! -v GITFACET_JOB_ID && ! -v CALLBACK_TOKEN && ! -v GITFACET_TOKEN ]]',
       '! (exec 3<&3) 2>/dev/null',
       '[[ $(cat source.txt) == pinned && $(git rev-parse HEAD) == ' + head + ' ]]',
       '[[ $(printf %s "$SSH_KEY" | sha256sum | cut -d" " -f1) == ' + sha(pem) + ' ]]',
       '[[ $(printf %s "$GREETING" | sha256sum | cut -d" " -f1) == ' + sha(jobEnv.GREETING) + ' && -v EMPTY && -z $EMPTY ]]',
       '[[ $(printf %s "$GITFACET_ID_TOKEN" | sha256sum | cut -d" " -f1) == ' + sha(idToken) + ' ]]',
+      '[[ $PATH == "$HOME/.local/bin:"* ]]',
+      // The toolchain that the published image promises to every job.
+      ...(runnerImage ? [
+        '[[ $(id -u):$(id -g) == 10001:10001 ]]', "sudo -n true", '[[ $(sudo -n id -u) == 0 ]]',
+        '[[ $(node -v) =~ ^v24\\. ]]', "npm -v >/dev/null",
+        // npm installs into ~/.local, or system-wide with sudo. No directory on the entrypoint's own PATH is writable.
+        '[[ $(npm root -g) == "$HOME/.local/lib/node_modules" && -w $(npm root -g) && -w $HOME/.local/bin ]]',
+        '[[ $(sudo -n npm root -g) == /usr/local/lib/node_modules ]]',
+        'for dir in /usr/local/bin /usr/local/lib/node_modules $(tr : " " <<<"${PATH#*:}"); do [[ ! -w $dir ]]; done',
+        "python3 --version >/dev/null", "pip3 install --no-index pip >/dev/null",
+        "git --version >/dev/null",
+      ] : []),
       'echo "$GITFACET_ID_TOKEN"',
       'printf %s "$SSH_KEY" >&2', 'echo ' + token, 'echo ' + basic, "echo OK",
       'python3 -c \'import os,sys; sys.stdout.write("A"*1048540 + os.environ["SSH_KEY"].splitlines()[1] + "B"*2000000)\'',

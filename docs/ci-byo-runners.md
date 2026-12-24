@@ -216,7 +216,7 @@ A signed `POST /api/internal/ci/reconcile` still sweeps one repository on demand
 ## Optional Fly Machines backend
 
 Managed Fly Machines stays off without `FLY_*` settings. To enable it on a separate deployment,
-run `docker build ci-runner` for Linux, publish the image to a registry accessible by Fly and set `FLY_CI_RUNNER_IMAGE` to its digest
+publish the [runner image](#runner-image) to a registry accessible by Fly and set `FLY_CI_RUNNER_IMAGE` to its digest
 (`ghcr.io/gitfacet/ci-runner@sha256:…`) or a registry-enforced immutable version tag. Set
 `FLY_API_TOKEN` and `FLY_CI_ORG` for a dedicated Fly organization. Keep the CI network isolated
 from production services. These three settings enable `FLY_CI_MODE=fly` automatically.
@@ -237,6 +237,28 @@ seven days. Expired logs are unreadable even between sweeps.
 For both providers, `gfct secret set --value-stdin` removes one final LF or CRLF and preserves
 interior line breaks. To retain a final newline in a key file, append one extra newline when
 piping it into the CLI.
+
+### Runner image
+
+[`ci-runner/`](../ci-runner/Dockerfile) is Ubuntu 24.04 LTS (`linux/amd64`) with Node.js 24 and npm,
+Python 3 with pip and venv, GCC, Make, Git, OpenSSH, curl, jq and the usual archive tools. Jobs run as
+`runner` (UID 10001) and can install more: `pip install` and `npm install -g` work directly, and
+`sudo` needs no password. Run `sudo apt-get update` before `sudo apt-get install`, because the image
+ships no package lists. To use pnpm or Yarn, run `sudo corepack enable`. The prefix that lets
+`npm install -g` work without `sudo` is set in `~/.npmrc`: append to that file instead of replacing it.
+Nothing installed by a job reaches the next one.
+
+The security boundary is the same as for GitHub's `ubuntu-latest`: the single-use Firecracker microVM,
+and one Fly App per secrets folder. User `runner` inside the machine is not a boundary, so a job can
+become root there and read everything the machine holds, including its declared secrets.
+
+`image:` and Docker builds are not available on managed runners. Use an
+[external runner pool](#external-runner-pools) for a custom image.
+
+The [`publish-ci-runner`](../.github/workflows/publish-ci-runner.yml) workflow builds the image, runs
+a job inside it, scans it, then pushes it to `ghcr.io/gitfacet/ci-runner`. It starts when `ci-runner/`
+changes on `main`. Start it by hand to pick up Ubuntu security updates. It deploys nothing: copy
+`FLY_CI_RUNNER_IMAGE` from the run summary. A new GHCR package is private, so check that Fly can pull it.
 
 ### Local verification
 

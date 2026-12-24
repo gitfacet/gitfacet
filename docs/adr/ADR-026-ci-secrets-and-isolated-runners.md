@@ -56,6 +56,12 @@ provide the policy, write boundary and GitHub API integration on which a narrowe
    cannot retract bytes already injected into a running machine. The Fly workflow digest binds the
    sorted declarations too, so any change before claim refuses execution on that machine.
 
+   The image is Ubuntu 24.04 with Node.js 24, Python 3, a C toolchain and passwordless `sudo` for the
+   non-root job user. As with GitHub's `ubuntu-latest`, isolation comes from the ephemeral Firecracker
+   microVM and the per-folder Fly App, never from the user inside it. Root in the machine gives a job
+   nothing beyond that machine: its own secrets, claim and callback token. Custom `image:` and
+   Docker-in-Docker belong to external `gfct-runner` pools (ADR-030).
+
    An active workspace binding (`ci_runner_org` and `ci_runner_installation_id`) takes precedence.
    A customer can connect a dedicated GitHub organization via OAuth at `/api/github/ci/install`.
    Manual binding requires prior verified ownership in that workspace. Both paths verify the
