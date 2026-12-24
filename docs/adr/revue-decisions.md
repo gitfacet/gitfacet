@@ -37,7 +37,7 @@ Status as of **December 16, 2026**. This is the coherence audit for issue #48. I
 | Issue | Status at the audit date | Confirmed or completed | Still requires a human |
 |---|---|---|---|
 | #25 | **Closed** | Cloudflare DNS and the current web edge solve the apex and `www.gitfacet.com` routing. The former GoDaddy CNAME limitation no longer blocks production. | None for the decision itself. Verify the live certificate and redirect after any production cutover. |
-| #26 | **Open, non-blocking** | SEC-02 is closed by ADR-013. O2 is implemented as Clerk `org:admin` only. O1 is represented by the directory's stable (`iss`, `sub`) binding and the current email-local-part default. | Choose the long-term proof for `/api/internal/repo-token` (SEC-07), retain or replace the Josh base image (SEC-18), and decide whether to bind commit author/committer to the authenticated identity or a `Pushed-By` trailer (SEC-26). |
+| #26 | **Open, non-blocking** | SEC-02 is closed by ADR-013. O2 is implemented as Clerk `org:admin` only. O1 is represented by the directory's stable (`iss`, `sub`) binding and the current email-local-part default. Commit author binding (SEC-26) is settled by Q-67. | Choose the long-term proof for `/api/internal/repo-token` (SEC-07), and retain or replace the Josh base image (SEC-18). |
 | #27 | **Open, production activation** | The isolated Railway workspace, `gitfacet-oss-demo`, demo domain, staging plans and `ci → cd-dist → cd-e2e-live → cd-demo` chain have been exercised. | Create and verify production Clerk, create the production GitHub App, provide `GHCR_PULL_TOKEN`, enable the production switch and reviewer gate, then retire the legacy `gitfacet-demo` resources. |
 | #14 | **Open, design delivered here** | This document defines the Google Workspace deployment and E2E runbook. | Antoine must select the target, confirm the image and sizing, and approve the service-account implementation gate before any `infra/**` or workflow code is written. |
 | #68 | **Open** | `JoshPool` and `JOSH_POOL_MAX_WORKERS` exist and are used by SaaS. | Wire the OSS single-tenant binary to the pool with max workers 1 and run the core, security, endurance and live E2E suites. |
@@ -89,6 +89,7 @@ The following decisions are the canonical V1 scope. They supersede exploratory w
 | Q-62 | Losing access revokes file history across Git-tracked renames and moves. The physical limit is a disjoint delete followed by a later recreate, which Git cannot prove is the same file. |
 | Q-63 | Neutral commit messages may remain visible when the commit also changes a visible path. V1 makes no promise that a hidden folder name can never occur in a historical message. |
 | Q-64 | Closing an `@all` folder rewrites the history for every affected reader. Clients must re-fetch or re-clone, and local cleanup remains the client's responsibility. |
+| Q-67 | The gateway rewrites the Git `author` and `committer` of every pushed commit with the authenticated identity (directory name and verified email), keeping the dates, the message and the encoding. Commits that are already upstream keep their author. The same rule applies to the `tagger` of a pushed annotated tag ([ADR-031](ADR-031-filtered-git-tags.md)). The gateway log also records the authenticated person of each branch push, tag push and merge (`gitfacet::audit`), as defence in depth; retention and immutability come from the operator's log sink. |
 
 ### Operational roadmap and staging gates
 
@@ -106,7 +107,7 @@ SaaS-first delivery keeps the multi-tenant gateway, the pre-production GitHub Ap
 
 **Still requires a human decision or live proof**
 
-- #26 must settle SEC-07, SEC-18 and SEC-26.
+- #26 must settle SEC-07 and SEC-18.
 - #27 must complete production Clerk and GitHub App setup, GHCR pull credentials, reviewer protection, the production enablement switch and legacy-resource cleanup.
 - #68 must wire `JoshPool(max_workers=1)` into the OSS single-tenant image.
 - O4 and O5 remain accepted operational risks. V1, V2 and V5 need staging evidence.

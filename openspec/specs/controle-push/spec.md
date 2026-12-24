@@ -24,7 +24,7 @@ The gateway SHALL receive a push in a temporary repository created for that push
 - **GIVEN** bob has cloned and modifies `dev/choix-tech.md` then `dev/notes.md` in two commits
 - **WHEN** he runs `git push origin main`
 - **THEN** `git push` succeeds, the upstream repository advances by two commits on the base commit, only these two files change
-- **AND** the message, author and date of each commit are kept
+- **AND** the message and dates of each commit are kept, with bob as author and committer
 
 #### Scenario: no divergence after an accepted push (04, 07)
 - **GIVEN** bob's push has just been accepted
@@ -581,12 +581,31 @@ Git LFS (an extension that stores big files outside the repository) is not suppo
 - **WHEN** bob pushes `dev/maquette.psd` as an LFS pointer (small text file), with LFS enabled on his workstation
 - **THEN** the pointer is checked and written as an ordinary file, and the upload of the content to `/company-brain.git/info/lfs/…` receives HTTP 404
 
-### Requirement: Authors not checked
-The gateway SHALL forward the author and the committer of each commit as they are, without comparing them to the authenticated identity; the reliable record of who pushed is its log (`image-deployable` capability). A commit written outside the gateway, possible if the served upstream GitHub repository lacks or lifts the operator-configured branch ruleset covering `refs/heads/*` (`image-deployable` capability), escapes all the checks of this capability.
+### Requirement: Author and committer set by the gateway
+The gateway SHALL write the authenticated identity as `author` and `committer` of every commit a push adds upstream, on the default branch, on another branch and on a new branch. That identity is `Name <email>`: the name is the person's name in the directory (`.org/`), the email is the verified email of the identity. Without a verified email (machine token, `dev` provider), or when the email contains a character that a commit header does not allow, the email is `<name>@users.noreply.gitfacet.com`. The same person therefore always gets the same text, and no value can add a line to the commit header.
+
+The timestamp and timezone of the author and of the committer, the message and the encoding MUST be unchanged; signatures are dropped, since they no longer match. A commit that already declares this identity MUST keep its content, and hence its id in the person's view. A pushed commit that another branch visible to the person already contains MUST keep its author: moving a branch forward to a colleague's commits does not make them the pusher's.
+
+When at least one author or committer was replaced, the push SHALL succeed with a warning that gives the recorded identity and asks for `gfct sync` before the next push, because the commit ids changed. This expected change MUST NOT be logged as an alert.
+
+A pull request merged with `rebase` keeps the authors recorded when its commits were pushed. The commit created by `merge` or `squash` carries the identity of the person who merged, dated from the source commit.
+
+Who pushed is also recorded in the audit event of the log (`image-deployable` capability, "Minimal log"). A commit written outside the gateway, possible if the served upstream GitHub repository lacks or lifts the operator-configured branch ruleset covering `refs/heads/*` (`image-deployable` capability), escapes all the checks of this capability.
 
 #### Scenario: declared author different
 - **WHEN** bob pushes a commit whose declared author is "Carole Petit"
-- **THEN** the push is processed according to bob's rights, the author "Carole Petit" is kept, and the log records `bob` as the author of the push
+- **THEN** the push is processed according to bob's rights, the upstream commit and every view of it name bob as author and committer with the dates and message of the pushed commit, and the audit event names `bob` with the upstream heads before and after
+- **AND** `git push` displays the warning with bob's recorded identity, and the gateway logs no alert
+
+#### Scenario: declared author already right
+- **GIVEN** bob's Git configuration carries the recorded name and email
+- **WHEN** he pushes two commits
+- **THEN** `git push` displays no warning, and `git fetch` gives the exact ids he pushed
+
+#### Scenario: branch moved to a colleague's commits
+- **GIVEN** the branch `topic` contains a commit recorded under Carole's identity, which bob can read
+- **WHEN** bob adds one commit on top of it and pushes the result to `main`
+- **THEN** Carole's commit keeps its author and its id, and only the added commit names bob
 
 
 ### Requirement: Format and priority of refusals
@@ -642,10 +661,10 @@ Per repository, at most `GITACL_MAX_CONCURRENT_PUSHES` pushes (default 8, queued
 - **THEN** it gets HTTP 503 with `Retry-After: 1`, while a pre-flight request from the same identity is answered HTTP 200
 
 ### Requirement: View of the written commit does not decide the push
-Once the head of `main` contains the commit written by the gateway, the push SHALL succeed even if the person's view of that written commit is not the pushed commit; the gateway SHALL then log an alert and send a fixed warning line. No line sent for the push outcome MUST contain text received from FacetEngine or the upstream repository.
+Once the head of `main` contains the commit written by the gateway, the push SHALL succeed even if the person's view of that written commit is not the pushed commit, or its copy with the author and committer set by the gateway; the gateway SHALL then log an alert and send a fixed warning line. No line sent for the push outcome MUST contain text received from FacetEngine or the upstream repository.
 
 #### Scenario: view of the written commit differs from the pushed commit
-- **GIVEN** the head of `main` contains bob's written commit, but bob's view of that commit is not the commit he pushed
+- **GIVEN** the head of `main` contains bob's written commit, but bob's view of that commit is neither the commit he pushed nor its copy with the author and committer set by the gateway
 - **WHEN** the gateway checks the view
 - **THEN** bob's `git push` succeeds with `remote: git-acl: warning: push accepted, but your view of the written commit differs from the commit you pushed (for example after a permissions change): run git pull --rebase before your next push`, and the gateway logs an alert
 

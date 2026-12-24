@@ -258,7 +258,10 @@ case_push_allowed() {
   local direct=$work/direct-$t
   rm -rf "$direct"
   gh_git clone -q "$(gh_url "$t")" "$direct"
-  [[ -f $direct/tenant/push-ok.md ]] && [[ -n $sha ]]
+  [[ -f $direct/tenant/push-ok.md ]] && [[ -n $sha ]] || return 1
+  # The gateway records its own identity as author: realign before the next case commits on top.
+  gw_git "$(jwt "$t")" -C "$dir" fetch -q origin
+  git -C "$dir" reset -q --hard origin/main
 }
 
 case_push_refused() {

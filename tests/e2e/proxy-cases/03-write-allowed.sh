@@ -14,7 +14,7 @@ check assert_client_ok
 alice_tree=$(upstream_tree_hash users/alice)
 rh_tree=$(upstream_tree_hash rh/confidentiel)
 direction_tree=$(upstream_tree_hash direction)
-git -C "$directory" config user.email bob@example.test
+git -C "$directory" config user.email bob@users.noreply.gitfacet.com
 git -C "$directory" config user.name bob
 printf 'bob write\n' >>"$directory/users/bob/notes.md"
 git -C "$directory" add users/bob/notes.md

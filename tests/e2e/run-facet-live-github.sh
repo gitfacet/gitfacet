@@ -266,7 +266,7 @@ facet_git() {
     GIT_CONFIG_VALUE_0="Authorization: Basic ${basic_b64}" \
     GIT_CONFIG_KEY_1=credential.helper \
     GIT_CONFIG_VALUE_1='' \
-    git -c "user.name=$id CD" -c "user.email=$id@externe.example" "$@"
+    git -c "user.name=$id" -c "user.email=$id@users.noreply.gitfacet.com" "$@"
 }
 
 FACET_OUT=""
@@ -300,7 +300,7 @@ fresh_clone() {
 commit_all() {
   local d="$1" id="$2" message="$3"
   git -C "$d" add -A &&
-    git -C "$d" -c user.name="$id CD" -c user.email="$id@externe.example" commit -q -m "$message"
+    git -C "$d" -c user.name="$id" -c user.email="$id@users.noreply.gitfacet.com" commit -q -m "$message"
 }
 
 assert_main() { assert_github_main "$1"; }
@@ -395,7 +395,7 @@ case_g2e() {
   assert_refused "$rc" || return 1
   assert_main "$SEED_SHA" || return 1
   rc=0
-  git -C "$CLONE" -c user.name='alice CD' -c user.email=alice@externe.example commit --allow-empty -q --amend -m 'G2e: force update' || return 1
+  git -C "$CLONE" -c user.name=alice -c user.email=alice@users.noreply.gitfacet.com commit --allow-empty -q --amend -m 'G2e: force update' || return 1
   facet_run alice -C "$CLONE" push --force origin HEAD:main || rc=$?
   assert_refused "$rc" && assert_main "$SEED_SHA"
 }
@@ -407,7 +407,7 @@ case_g2f() {
   printf 'merge side\n' >>"$CLONE/dev/notes.md"
   commit_all "$CLONE" alice "G2f: side commit" || return 1
   git -C "$CLONE" checkout -q main
-  git -C "$CLONE" -c user.name='alice CD' -c user.email=alice@externe.example \
+  git -C "$CLONE" -c user.name=alice -c user.email=alice@users.noreply.gitfacet.com \
     merge --no-ff -q -m 'G2f: merge commit' g2-side || return 1
   facet_run alice -C "$CLONE" push origin HEAD:main || rc=$?
   assert_refused "$rc" && assert_main "$SEED_SHA"
@@ -430,7 +430,7 @@ case_g3() {
   admin_clone g3 || return 1
   got="$(git -C "$ADMIN" rev-list --count "$SEED_SHA..HEAD")"
   [ "$got" = 3 ] || { fail "G3 has $got commits above seed"; return 1; }
-  want="$(printf 'alice CD|alice@externe.example|%s\n' "${G3_MSGS[@]}")"
+  want="$(printf 'alice|alice@users.noreply.gitfacet.com|%s\n' "${G3_MSGS[@]}")"
   [ "$(git -C "$ADMIN" log --reverse --format='%an|%ae|%s' "$SEED_SHA..HEAD")" = "$want" ] || { fail "G3 authors or messages differ"; return 1; }
   [ ! -e "$ADMIN/dev/a-supprimer.md" ] || { fail "G3 deleted file remains"; return 1; }
   for p in direction rh .org .permissions; do

@@ -82,7 +82,7 @@ client_commit_file() {
   mkdir -p "$(dirname "$directory/$relative_path")"
   printf '%s' "$content" >"$directory/$relative_path"
   git -C "$directory" add -- "$relative_path"
-  git -C "$directory" -c user.name="$user" -c user.email="$user@example.test" commit -m "$message"
+  git -C "$directory" -c user.name="$user" -c user.email="$user@users.noreply.gitfacet.com" commit -m "$message"
 }
 
 assert_client_ok() {

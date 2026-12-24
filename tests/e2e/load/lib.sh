@@ -234,12 +234,13 @@ timed() {
 }
 res_rc() { awk '{print $1}' "$1"; }
 res_secs() { awk '{print $2}' "$1"; }
-# work_clone <identity> <dir> [url]: clone with user identity configured.
+# work_clone <identity> <dir> [url]: clone configured with the identity the gateway records, so that
+# commit ids survive the push.
 work_clone() {
   local dir; dir="$(D "$2")"; rm -rf "$dir"; mkdir -p "$(dirname "$dir")"
   gx "$1" clone -q "${3:-$URL}" "$dir" >"$dir.clone.log" 2>&1 || { cat "$dir.clone.log" >&2; return 1; }
   git -C "$dir" config user.name "$1"
-  git -C "$dir" config user.email "$1@example.test"
+  git -C "$dir" config user.email "$1@users.noreply.gitfacet.com"
 }
 # small_commit <dir> <folder> <token> [bytes]: one new file of ~bytes in folder, message token.
 small_commit() {

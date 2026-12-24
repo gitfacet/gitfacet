@@ -16,7 +16,7 @@ attempt() {
   rm -rf "$directory"
   client_clone bob "$directory"
   check assert_client_ok
-  git -C "$directory" config user.email bob@example.test
+  git -C "$directory" config user.email bob@users.noreply.gitfacet.com
   git -C "$directory" config user.name bob
   mkdir -p "$(dirname "$directory/$path")"
   printf '%s\n' "$content" >"$directory/$path"

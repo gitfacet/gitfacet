@@ -1,4 +1,6 @@
 import { sha256 } from "@noble/hashes/sha2.js";
+import type { RepoModel } from "./acl.ts";
+import { parsePermissions } from "./parse.ts";
 
 export type OrphanRow = { runnerRepo: string; nameDigest: string; firstOrphanedAt: number };
 export type RunnerTarget = { org: string; installationId: number; repoName: string };
@@ -33,6 +35,14 @@ export function clampReconcileWork(value: number | undefined): number {
 export function clampReconcileDeletes(value: number | undefined, maxWork: number): number {
   const raw = typeof value === "number" && Number.isFinite(value) ? Math.trunc(value) : maxWork;
   return Math.min(maxWork, Math.max(0, raw));
+}
+
+/**
+ * False when a `.permissions` file is malformed. Such a file is read as if it declared nothing, so
+ * a sweep would count its secrets as orphans and delete them after the grace period.
+ */
+export function declarationsReadable(model: Pick<RepoModel, "perms">): boolean {
+  return Object.values(model.perms).every((file) => !parsePermissions(file.dir, file.path, file.text ?? "").errors.length);
 }
 
 /** Deletes only long-lived undeclared secrets, with a bounded amount of work per sweep. */

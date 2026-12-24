@@ -454,7 +454,13 @@ test("only ciphertext for the current key is stored and delivered", async () => 
   assert.deepEqual(await pools.sealedPoolSecrets(db, at, ["DEPLOY_KEY"]), { DEPLOY_KEY: { key_id: encryptionKeyId(key), ciphertext_b64: sealed } });
   assert.deepEqual(await pools.sealedPoolSecrets(db, { ...at, workspaceId: other.id }, ["DEPLOY_KEY"]), {});
   assert.deepEqual(await pools.sealedPoolSecrets(db, { ...at, folder: "" }, ["DEPLOY_KEY"]), {});
-  await pools.purgeUndeclaredPoolSecrets(db, ws.id, ws.repo, model);
+  // A deposit whose declaration is not on main yet is left alone.
+  assert.equal(await pools.purgeUndeclaredPoolSecrets(db, ws.id, ws.repo, model), 0);
+  await pg.query("UPDATE ci_pool_secrets SET updated_at = now() - interval '61 minutes'");
+  // A malformed file reads as if it declared nothing.
+  const broken = await buildModel([{ path: "prod/.permissions", type: "file" }], async () => files["prod/.permissions"] + "grants: [\n");
+  assert.equal(await pools.purgeUndeclaredPoolSecrets(db, ws.id, ws.repo, broken), 0);
+  assert.equal(await pools.purgeUndeclaredPoolSecrets(db, ws.id, ws.repo, model), 1);
   assert.deepEqual(await pools.listPoolSecrets(db, at), ["DEPLOY_KEY"]);
   assert.equal(await pools.updatePool(db, other.id, id, { labels: ["stolen"] }), null);
   await pools.updatePool(db, ws.id, id, { encryption_public_key_b64: next });

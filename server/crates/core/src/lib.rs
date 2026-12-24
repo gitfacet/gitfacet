@@ -40,5 +40,5 @@ pub use types::{
     is_external_subject, is_person_id, parse_git_path, person_id_from_email_local, valid_tenant_id,
     AuthenticatedIdentity, BranchSnapshot, CiTokenScope, InvalidPolicyFile,
     ProtectedResourceMetadata, RepoKey, RepoPath, RepoSession, RequestTarget, Resolution,
-    TenantContext, TenantError, UpstreamAccess, UpstreamDenied, Verdict,
+    TenantContext, TenantError, UpstreamAccess, UpstreamDenied, Verdict, FALLBACK_PERSON_ID,
 };

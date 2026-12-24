@@ -561,7 +561,8 @@ period active at C. The facet commit rules are:
 
 The pusher invariant follows from this rule. If the gateway replays a pushed commit with the same
 metadata and its visible tree is unchanged by the ACL state at H, the facet tip is exactly the
-client's `cmd.new`. If rights self-modify the pusher's view, the upstream write remains accepted but
+client's `cmd.new`, or its copy with the author and committer replaced by the pusher's recorded
+identity (Q-67). If rights self-modify the pusher's view, the upstream write remains accepted but
 `new_facet_tip != cmd.new` is reported as `VIEW_DIFFERS` and the pusher is required to fetch a new
 history.
 
@@ -909,13 +910,13 @@ and `main.git` objects. It must not expose unfiltered H to the caller staging re
 two-repository guard is explicit at `server/crates/gateway/src/push.rs:1080-1104`.
 
 For each pushed commit, create a main commit whose first parent is H for the first commit and the
-previous replayed commit thereafter. Copy the exact author, committer, timestamps, message and
-encoding. Preserve all hidden subtrees from H and overlay only validated changed paths from the
+previous replayed commit thereafter. Copy the exact timestamps, message and encoding, and write the
+authenticated identity as author and committer (Q-67). Preserve all hidden subtrees from H and overlay only validated changed paths from the
 client. Remove `gpgsig` if present. Verify every overlay blob/tree/gitlink exists in the private push
 object store or `main.git` alternates before writing.
 
 The replay result is `C`. The pusher facet is projected from H through C. V1 requires
-`facet_tip == cmd.new` for an accepted ordinary push. If permissions changed in the pushed commit and
+`facet_tip == cmd.new` for an accepted ordinary push that already declares the recorded identity. If permissions changed in the pushed commit and
 therefore the pusher's projection cannot have the same tip, accept the upstream write, publish the
 new facet under its new filter hash, and return the fixed `VIEW_DIFFERS` warning. The warning is the
 native replacement for `view_check`, which currently only logs/memoizes a mismatch
@@ -1115,8 +1116,8 @@ Compare author/committer identities, timestamps, messages, parent order, omissio
 period boundary masks, and visible blob IDs. Assert that no hidden main object is reachable from the
 facet namespace with `git rev-list --objects --all` under `GIT_NAMESPACE`.
 
-For every accepted push, assert `pusher_facet_tip == cmd.new`, unless the test intentionally changes
-the pusher's own rights and expects the fixed `VIEW_DIFFERS` warning. Assert the old hidden main
+For every accepted push, assert `pusher_facet_tip == cmd.new`, unless the test pushes another declared
+author (then compare with the rewritten copy) or intentionally changes the pusher's own rights and expects the fixed `VIEW_DIFFERS` warning. Assert the old hidden main
 commit remains in `main.git` and is retained in the replayed full tree.
 
 ### 8.2 Deterministic 500-facet synthetic repository

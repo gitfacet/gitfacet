@@ -443,6 +443,7 @@ impl Work {
         base: &str,
         head: &str,
         strategy: &str,
+        merger: &str,
     ) -> Result<String> {
         let tree = self
             .run(&[
@@ -458,17 +459,17 @@ impl Work {
         let tree = tree.trim();
         ensure!(is_commit_id(tree), "merge conflict");
         let object = if strategy == "rebase" {
+            // These commits are already upstream: they keep the author recorded when they were
+            // pushed, not the person who merges.
             let raw = self.run_bytes(&["cat-file", "commit", head], b"").await?;
-            rewrite_commit(&raw, tree, parent)?
+            rewrite_commit(&raw, tree, parent, None)?.0
         } else {
             ensure!(matches!(strategy, "merge" | "squash"), "invalid strategy");
             // Deterministic reconstruction lets the coordinator durably record
-            // the candidate before a second, fully revalidated publication call.
+            // the candidate before a second, fully revalidated publication call. The same
+            // person makes both calls, and the date comes from the source commit.
             let date = self.run(&["show", "-s", "--format=%ct", head]).await?;
-            let author = format!(
-                "GitFacet <gitfacet@localhost> {} +0000",
-                date.trim().parse::<u64>()?
-            );
+            let author = format!("{merger} {} +0000", date.trim().parse::<u64>()?);
             let second = if strategy == "merge" {
                 format!("parent {head}\n")
             } else {
@@ -584,8 +585,9 @@ impl<
         } else {
             vec![(&e.base, &e.head)]
         };
+        let merger = author::canonical_identity(&policy.person, r.actor.email.as_deref());
         for (base, head) in steps {
-            let id = work.combine(&parent, base, head, strategy).await?;
+            let id = work.combine(&parent, base, head, strategy, &merger).await?;
             let changes = work.changes(Some(&parent), &id).await?;
             ensure!(!changes.is_empty(), "empty result");
             ensure!(
@@ -766,6 +768,22 @@ impl<
                 "refused"
             }
         };
+        audit::Write {
+            operation: "merge",
+            result: outcome,
+            tenant: &s.tenant,
+            identity: r.actor,
+            person: Some(&r.policy.person),
+            default_branch: Some(item.target == s.tenant.default_branch()),
+            head_before: Some(head),
+            head_after: (outcome == "merged").then_some(tip),
+            refusals: match (outcome, result.failure) {
+                ("refused", UpstreamFailure::Conflict) => vec![Code::FastForward],
+                ("refused", _) => vec![Code::Upstream],
+                _ => vec![],
+            },
+        }
+        .record();
         Ok((json!([{"outcome":outcome}]), pending_ci))
     }
 }

@@ -341,7 +341,7 @@ footer{font-size:14px;color:var(--mute)}
 <h3>Invariants and order</h3>
 <ul>
 <li><strong>Concrete base.</strong> The client's old value must equal the tip of their facet. Native metadata maps that facet tip to its upstream commit.</li>
-<li><strong>Pusher invariant.</strong> After the write, the pusher's facet tip equals the exact commit ID the client pushed. The client knows that ID before the upstream replay, so the replay preserves author, committer, dates and message and uses deterministic filtering.</li>
+<li><strong>Pusher invariant.</strong> After the write, the pusher's facet tip equals the exact commit ID the client pushed, when its commits already name the pusher. The replay preserves dates and message, writes the authenticated identity as author and committer, and uses deterministic filtering. A commit that named somebody else therefore gets a new ID, and the client is told to sync.</li>
 <li><strong>Strict order.</strong> Write upstream → read back → update the pusher's facet → respond to the client → let other facets catch up.</li>
 <li><strong>Self-inflicted changes.</strong> A push that narrows the pusher's own rights can make the next fetch non-fast-forward. A push that removes access ends in a 403. The upstream write still succeeds.</li>
 </ul>

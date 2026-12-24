@@ -60,18 +60,27 @@ export async function revokeEphemeralRunners(tx: Queryable, runnerIds: (string |
   if (ids.length) await tx.query("UPDATE ci_runners SET status='revoked', revoked_at=now() WHERE id=ANY($1::uuid[]) AND ephemeral AND revoked_at IS NULL", [ids]);
 }
 
+const UNCLAIMED = "status='queued' AND claim_deadline < now()";
+const UNREPORTED = "status='running' AND started_at + ((timeout_minutes + 5) * interval '1 minute') < now()";
+
+/** Repositories that hold runs for `expireCiRuns` to close. */
+export async function overdueCiRepos(db: Queryable): Promise<string[]> {
+  const { rows } = await db.query<{ repo_id: string }>(`SELECT DISTINCT repo_id FROM ci_runs WHERE (${UNCLAIMED}) OR (${UNREPORTED})`);
+  return rows.map((row) => row.repo_id);
+}
+
 /** Closes the runs of a repository that nobody claimed, or whose runner never reported. */
 export async function expireCiRuns(tx: Queryable, repoId: string): Promise<number> {
   await purgeCiLogs(tx);
   const expiredQueued = await tx.query<CiRun>(
     `UPDATE ci_runs SET status='cancelled', conclusion='cancelled', reason='claim_expired', ci_minutes_used=0, ci_minutes_reserved=0, finished_at=now()
-     WHERE repo_id=$1 AND status='queued' AND claim_deadline < now()
+     WHERE repo_id=$1 AND ${UNCLAIMED}
      RETURNING job_id,workspace_id,repo_id,pr_number,job_name,head_sha,workflow_dir,secrets_from,log_scope_folders,status,conclusion`,
     [repoId],
   );
   const expiredRunning = await tx.query<CiRun>(
     `UPDATE ci_runs SET status='completed', conclusion='timed_out', reason='timeout', ci_minutes_used=timeout_minutes, ci_minutes_reserved=0, callback_token_hash=NULL, finished_at=now()
-     WHERE repo_id=$1 AND status='running' AND started_at + ((timeout_minutes + 5) * interval '1 minute') < now()
+     WHERE repo_id=$1 AND ${UNREPORTED}
      RETURNING job_id,workspace_id,repo_id,pr_number,job_name,head_sha,workflow_dir,secrets_from,log_scope_folders,status,conclusion,runner_id`,
     [repoId],
   );
@@ -81,9 +90,13 @@ export async function expireCiRuns(tx: Queryable, repoId: string): Promise<numbe
   return (expiredQueued.rowCount ?? 0) + (expiredRunning.rowCount ?? 0);
 }
 
+export const CI_LOG_PURGE_BATCH = 500;
+
+/** Deletes one batch of expired logs and returns how many rows it removed. */
 export async function purgeCiLogs(tx: Queryable) {
-  await tx.query(`DELETE FROM ci_run_logs WHERE job_id IN
-    (SELECT job_id FROM ci_run_logs WHERE expires_at <= now() ORDER BY expires_at LIMIT 500)`);
+  const { rowCount } = await tx.query(`DELETE FROM ci_run_logs WHERE job_id IN
+    (SELECT job_id FROM ci_run_logs WHERE expires_at <= now() ORDER BY expires_at LIMIT ${CI_LOG_PURGE_BATCH})`);
+  return rowCount ?? 0;
 }
 
 export async function readCiLogs(tx: Queryable, jobId: string) {

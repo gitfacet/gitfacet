@@ -329,7 +329,7 @@ fresh_clone() {
 
 commit_all() { # <dir> <identity> <message>
   git -C "$1" add -A &&
-    git -C "$1" -c user.name="$2 CD" -c user.email="$2@externe.example" commit -q -m "$3"
+    git -C "$1" -c user.name="$2" -c user.email="$2@externe.example" commit -q -m "$3"
 }
 
 # Direct admin clone from GitHub (token).
@@ -449,7 +449,7 @@ case_l2e() {
   assert_refused "$rc" || return 1
   assert_github_main "$SEED_SHA" || return 1
   rc=0
-  git -C "$CLONE" -c user.name="alice CD" -c user.email=alice@externe.example \
+  git -C "$CLONE" -c user.name=alice -c user.email=alice@externe.example \
     commit -q --amend -m "L2e: history rewrite" || return 1
   gw_git alice -C "$CLONE" push --force origin HEAD:main || rc=$?
   assert_refused "$rc" && assert_github_main "$SEED_SHA"
@@ -477,7 +477,7 @@ case_l3() {
   fi
   got="$(git -C "$ADMIN" rev-list --count "$SEED_SHA..HEAD")"
   [ "$got" = 3 ] || { fail "$got commits above SEED_SHA instead of 3"; return 1; }
-  want="$(printf 'alice CD|alice@externe.example|%s\n' "${L3_MSGS[@]}")"
+  want="$(printf 'alice|alice@externe.example|%s\n' "${L3_MSGS[@]}")"
   got="$(git -C "$ADMIN" log --reverse --format='%an|%ae|%s' "$SEED_SHA..HEAD")"
   [ "$got" = "$want" ] || { fail "authors or messages: $got"; return 1; }
   if ! diff -q "$CLONE/dev/cd-live.md" "$ADMIN/dev/cd-live.md" >/dev/null ||

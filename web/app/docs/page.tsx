@@ -147,7 +147,8 @@ git config rebase.autoStash true`}</Pre>
               Prefer shallow clones (<Code>git clone --depth=1</Code>) by default for faster fetches and minimal local storage, especially
               on large repositories. The default branch (<Code>main</Code>) is the policy authority. Create non-default branches from
               visible tips, update them with fast-forward pushes, use a constrained <Code>--force-with-lease</Code> only for safe rewrites,
-              and delete them with a fresh lease. Tags and multi-ref pushes are refused. Changes to <Code>.permissions</Code> and
+              and delete them with a fresh lease. Push one ref at a time. A tag is accepted on a commit you can see and whose changed files
+              you can all write; only a repository administrator moves or deletes a tag. Changes to <Code>.permissions</Code> and
               <Code>.org/**</Code> are allowed on <Code>main</Code> only.
             </p>
           </div>

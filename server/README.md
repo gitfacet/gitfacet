@@ -76,7 +76,9 @@ replaying visible changes, enforces write policy and size limits, and performs o
 `--force-with-lease` write. It reads the resulting upstream tip back within bounded ancestry and
 publishes the updated facet while the repository push lock is still held. Permission changes arm a
 revocation fence before the lock is released. A view that differs from the pushed commit is accepted
-with the fixed `VIEW_DIFFERS` warning.
+with the fixed `VIEW_DIFFERS` warning. The author and committer of pushed commits are replaced by the
+authenticated identity, and so is the tagger of a pushed annotated tag; when that changes a commit or a
+tag, the client gets a warning with the recorded name and email.
 
 ## Tests
 
