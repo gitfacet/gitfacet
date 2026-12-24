@@ -389,7 +389,11 @@ signature   n8OHXWibeLXN8mJ7WPIBwGURHOo+RGH6nNDZ+FWaw7YI1cs9U1eM952bncqi9uW19v12
 ### 4. Claim
 
 `POST /api/v1/runner/claim`, signed, with the body `{ "job_id": "<ulid>", "lease_id": "<uuid>" }`.
-On a `4xx`, forget the job and go back to polling.
+
+- `4xx`: the claim is refused. Forget the job and go back to polling.
+- `503`: GitFacet could not check the claim, for example during a short database or network outage
+  (`ci_claim_unavailable`). The job is still waiting and the runner keeps its registration, even a
+  single-use one. Retry with the same `lease_id` until `claim_deadline`, then go back to polling.
 
 | Response field | Type | |
 |---|---|---|

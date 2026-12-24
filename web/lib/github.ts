@@ -4,7 +4,7 @@
 // The model is cached in memory per (repo, commit): a commit is immutable.
 import type { Entry, RepoModel } from "./acl.ts";
 import { isDirectoryPath } from "./identities.ts";
-import { buildModel } from "./model.ts";
+import { buildModel, UnreadableModelError } from "./model.ts";
 
 export type RepoSource = { apiUrl: string; owner: string; name: string; branch: string; token: string };
 
@@ -21,12 +21,22 @@ const headers = (token: string, accept = "application/vnd.github+json"): Headers
 const base = (s: RepoSource) =>
   `${s.apiUrl.replace(/\/+$/, "")}/repos/${encodeURIComponent(s.owner)}/${encodeURIComponent(s.name)}`;
 
+/** GitHub answered a read with an error. `status` is its HTTP status: 404 is a missing repository, branch or file. */
+export class GitHubReadError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "GitHubReadError";
+    this.status = status;
+  }
+}
+
 export async function headSha(s: RepoSource): Promise<string> {
   const res = await fetch(`${base(s)}/commits/${encodeURIComponent(s.branch)}`, {
     headers: headers(s.token, "application/vnd.github.sha"),
     cache: "no-store",
   });
-  if (!res.ok) throw new Error(`Unable to read branch ${s.branch} (${res.status})`);
+  if (!res.ok) throw new GitHubReadError(res.status, `Unable to read branch ${s.branch} (${res.status})`);
   const sha = (await res.text()).trim();
   if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error("Unexpected response from GitHub");
   return sha;
@@ -62,9 +72,9 @@ export const isEmptyRepo = (s: RepoSource): Promise<boolean> => tryHeadSha(s).th
 
 async function tree(s: RepoSource, sha: string): Promise<Entry[]> {
   const res = await fetch(`${base(s)}/git/trees/${sha}?recursive=1`, { headers: headers(s.token), cache: "no-store" });
-  if (!res.ok) throw new Error(`GitHub API error: ${res.status}`);
+  if (!res.ok) throw new GitHubReadError(res.status, `GitHub API error: ${res.status}`);
   const body = (await res.json()) as { truncated: boolean; tree: { path: string; type: string; size?: number; sha?: string }[] };
-  if (body.truncated) throw new Error("Tree truncated by GitHub (> 100,000 entries): subtree traversal not implemented");
+  if (body.truncated) throw new UnreadableModelError("Tree truncated by GitHub (> 100,000 entries): subtree traversal not implemented");
   return body.tree
     .filter((t) => t.type === "blob" || t.type === "tree")
     .map((t) => ({ path: t.path, type: t.type === "tree" ? "dir" : "file", ...(t.size === undefined ? {} : { size: t.size }), ...(t.sha ? { sha: t.sha } : {}) }));
@@ -77,7 +87,7 @@ export async function rawText(s: RepoSource, sha: string, path: string): Promise
     headers: headers(s.token, "application/vnd.github.raw+json"),
     cache: "no-store",
   });
-  if (!res.ok) throw new Error(`Unable to read ${path} (${res.status})`);
+  if (!res.ok) throw new GitHubReadError(res.status, `Unable to read ${path} (${res.status})`);
   return res.text();
 }
 
@@ -89,7 +99,7 @@ export async function tryRawText(s: RepoSource, sha: string, path: string): Prom
     cache: "no-store",
   });
   if (res.status === 404) return null;
-  if (!res.ok) throw new Error(`Unable to read ${path} (${res.status})`);
+  if (!res.ok) throw new GitHubReadError(res.status, `Unable to read ${path} (${res.status})`);
   return res.text();
 }
 

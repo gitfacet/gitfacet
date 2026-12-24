@@ -7,6 +7,7 @@ import { dispatchDigest, type CiRun } from "./ci-dispatch.ts";
 export class CiClaimRefused extends Error { constructor() { super("claim_refused"); this.name = "CiClaimRefused"; } }
 export type CiClaimDeps = {
   loadRun(jobId: string): Promise<CiRun | null>;
+  /** Throws CiClaimRefused when main no longer allows the job. Any other error keeps the run queued. */
   loadMain(run: CiRun): Promise<{ model: RepoModel; workflowText: string; workflowPath: string; cloneUrl: string; upstreamRepo: string; machineId: string }>;
   closeRefused(run: CiRun): Promise<void>;
   /** Reads what the job needs once every guard has passed. An error stops the claim and keeps the run queued. */
@@ -50,7 +51,11 @@ const exportLines = (job: CiJob) => Object.entries(job.env ?? {}).map(([name, va
 /** The guards every provider shares, once the runner has proved its identity. */
 export async function claimVerifiedRun(deps: Omit<CiClaimDeps, "loadRun">, run: CiRun, githubRunId: number | null, now: Date) {
   let main: Awaited<ReturnType<CiClaimDeps["loadMain"]>>;
-  try { main = await deps.loadMain(run); } catch { await deps.closeRefused(run); throw new CiClaimRefused(); }
+  try { main = await deps.loadMain(run); } catch (error) {
+    // Only a refusal is final. After an outage of the database or of GitHub, the run stays queued.
+    if (error instanceof CiClaimRefused) await deps.closeRefused(run);
+    throw error;
+  }
   let job;
   try { job = parseCiWorkflow(main.workflowPath, main.workflowText, run.workflow_dir).jobs[run.job_name]; } catch { job = undefined; }
   if (job && envShadowsSecret(job, main.model)) job = undefined;
