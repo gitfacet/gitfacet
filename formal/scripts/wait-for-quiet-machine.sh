@@ -4,12 +4,15 @@
 # proofs start anyway: verify-kani.sh still reports a memory or time overrun as a failure.
 set -euo pipefail
 
-max_load=${QUIET_MAX_LOAD:-4}
+cpus=${QUIET_CPU_COUNT:-$(nproc)}
+# A load below the number of CPUs leaves no task waiting for a CPU.
+max_load=${QUIET_MAX_LOAD:-$((cpus > 4 ? cpus : 4))}
 min_free_mb=${QUIET_MIN_FREE_MB:-6144}
 interval=${QUIET_INTERVAL_SECONDS:-30}
 limit=${QUIET_LIMIT_SECONDS:-3000}
 proc=${QUIET_PROC_DIR:-/proc}
 
+echo "quiet machine: load below $max_load on $cpus CPUs, at least $min_free_mb MB free"
 quiet=0
 while true; do
   read -r load _ <"$proc/loadavg"

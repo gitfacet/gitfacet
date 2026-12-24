@@ -21,6 +21,7 @@
 #    - cd-public-pr and cd-public-verify are manual workflow_dispatch only (publication suspended)
 #    - publish-ci-runner publishes from main only, after its container test and scan
 #    - the live scope is extracted from cd-e2e-live and exercised with a stubbed gh API
+#    - the formal-kani lock, quiet-machine wait and proof schedule are exercised without Kani
 #    - AI reviewer unit tests (scripts/ai-review/tests, standard library only)
 #    - load campaign parsers, statistics and shell helpers (tests/facet-engine, tests/e2e/load; no container)
 # 3. If VERIFY_DOCKER_IMAGE is set: container smoke tests (without GITACL_REPO, GITHUB_REPO URL
@@ -40,6 +41,7 @@ sh -n dist/entrypoint.sh dist/assemble.sh
 if command -v shellcheck >/dev/null 2>&1; then
   shellcheck -s sh dist/entrypoint.sh dist/assemble.sh
   shellcheck -s bash tests/e2e/run-endurance.sh tests/e2e/test-run-endurance.sh
+  shellcheck -s bash formal/scripts/verify-kani.sh formal/scripts/wait-for-quiet-machine.sh tests/ci/test-formal-kani.sh
 fi
 bash -n tests/e2e/run-endurance.sh tests/e2e/test-run-endurance.sh
 bash tests/e2e/test-run-endurance.sh
@@ -321,6 +323,8 @@ assert kani_wf["permissions"] == kani_job["permissions"] == {"contents": "read"}
 verify_steps = [s for s in kani_job["steps"] if "formal/scripts/verify-kani.sh" in str(s.get("run"))]
 assert len(verify_steps) == 1 and not verify_steps[0].get("if"), "formal-kani.yml: the proofs always run"
 assert verify_steps[0]["run"].splitlines()[-1] == "bash formal/scripts/verify-kani.sh"
+# Behaviour checked by test-formal-kani.sh.
+(pathlib.Path(os.environ["WF_SCRIPTS"]) / "formal-kani-verify.sh").write_text(verify_steps[0]["run"], encoding="utf-8")
 kani_text = json.dumps(kani_job)
 for needle in ("KANI_SHA256_ARM64", "sha256sum --strict", "flock 9", "wait-for-quiet-machine.sh", "kani-v2-"):
     assert needle in kani_text, f"formal-kani.yml missing {needle}"
@@ -988,6 +992,9 @@ expect_promote_fail("wrong hash in meta.json", lambda s: write_entry(s, h_web, [
 expect_promote_fail("stray filename", lambda s: (write_entry(s, h_web, [(".turbo/turbo-web.log", b"ok", tarfile.REGTYPE)]), (s / "evil.sh").write_text("rm -rf /")))
 expect_promote_fail("injected sbom entry", lambda s: write_entry(s, h_sbom, [(".turbo/turbo-sbom.log", b"sbom", tarfile.REGTYPE)]))
 PY
+
+echo "=== 2b4. Kani lock, quiet machine and proof schedule (extracted script, stubbed cargo) ==="
+bash tests/ci/test-formal-kani.sh "$WF_SCRIPTS/formal-kani-verify.sh"
 
 rm -rf "$WF_SCRIPTS"
 trap - EXIT

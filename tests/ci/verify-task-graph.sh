@@ -116,6 +116,7 @@ RUST_TASKS="server-rust cli-rust rust-deps e2e-core e2e-oidc e2e-multitenant dis
 check "tests/phase0/versions.env" tests/phase0/versions.env "e2e-phase0 $RUST_TASKS" "formal web idp public-export"
 check "tests/phase0/upstream/" tests/phase0/upstream/Dockerfile "e2e-phase0 e2e-core e2e-oidc e2e-multitenant" "web idp"
 check "Lean model" formal/lean/GitFacet/Model.lean "formal" "$RUST_TASKS web idp e2e-phase0"
+check "Kani scripts (their shell tests)" formal/scripts/verify-kani.sh "formal workflow-lint" "$RUST_TASKS web idp e2e-phase0"
 check "ACL conformance vectors" formal/vectors/acl_conformance.json "formal web" "$RUST_TASKS idp e2e-phase0"
 check "ACL resolver" server/crates/acl/src/resolve.rs "formal $RUST_TASKS" "web idp e2e-phase0"
 check "server source" server/crates/gateway/src/lib.rs "formal $RUST_TASKS image-scan sbom public-export public-sync" \

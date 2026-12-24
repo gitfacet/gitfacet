@@ -111,11 +111,21 @@ jobs:
           if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
             # Two proofs need close to 6 GB each on a machine shared with the timing-sensitive `ci`
             # job: run one Kani job at a time, once the machine is quiet.
-            lock_dir=/ci-cache
-            if [ ! -w "$lock_dir" ]; then
-              echo "::warning title=formal-kani::/ci-cache is not writable: the lock in /tmp only covers runners that share /tmp"
+            # The runners share /ci-cache, but its root can be read-only for them: take the first
+            # writable directory. A CARGO_HOME outside /ci-cache is private to one runner.
+            lock_dir=
+            for dir in /ci-cache "${CARGO_HOME:-/ci-cache/cargo}" /ci-cache/turbo; do
+              case "$dir" in /ci-cache | /ci-cache/*) ;; *) continue ;; esac
+              if [ -d "$dir" ] && [ -w "$dir" ]; then
+                lock_dir=$dir
+                break
+              fi
+            done
+            if [ -z "$lock_dir" ]; then
+              echo "::warning title=formal-kani::nothing in /ci-cache is writable: the lock in /tmp only covers runners that share /tmp"
               lock_dir=/tmp
             fi
+            echo "waiting for the lock $lock_dir/formal-kani.lock"
             exec 9>"$lock_dir/formal-kani.lock"
             flock 9
             # verify-kani.sh measures the peak memory of every proof with GNU time. The lock also keeps
@@ -128,6 +138,9 @@ jobs:
               sudo -n apt-get -o DPkg::Lock::Timeout=60 update -qq
               sudo -n apt-get -o DPkg::Lock::Timeout=60 install -y -qq --no-install-recommends time
             fi
+            # The lock and the quiet machine share one 50-minute budget: the proofs need the rest of
+            # timeout-minutes.
+            export QUIET_LIMIT_SECONDS=$((SECONDS < 3000 ? 3000 - SECONDS : 0))
             bash formal/scripts/wait-for-quiet-machine.sh
             export KANI_MEMORY_LIMIT_KB=8388608
           fi

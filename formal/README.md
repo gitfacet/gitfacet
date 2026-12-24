@@ -64,7 +64,7 @@ in `gitfacet-engine`. Two of them cover the CI workflow code (`workflow_kani.rs`
 - `kani_log_view_fails_closed_without_rights`: with an empty policy and an empty recorded scope,
   neither a known nor an unknown caller can read a run.
 
-Splitting a symbolic path, Unicode folding and YAML parsing exceed the 300-second limit of a
+Splitting a symbolic path, Unicode folding and YAML parsing did not finish within 300 seconds per
 harness. Folder confinement, the `.org` exclusion, case variants, job ID bounds and the symmetry of
 changed secret folders are therefore **not** proven by Kani. `ci_conformance.rs` checks them by
 enumerating finite sets of inputs on the production functions.
