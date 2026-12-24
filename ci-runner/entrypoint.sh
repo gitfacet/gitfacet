@@ -87,11 +87,12 @@ done < <(compgen -e)
 # Stream-redact raw output before any byte limit, keeping a sliding raw tail
 # overlap so no secret straddling a chunk or 1 MiB boundary can leak, and
 # draining excess output so a verbose job never fails with SIGPIPE.
+# The job ends with its shell, not with the last process that holds its output: `npm start &` would
+# otherwise keep it running forever. Python sets LC_CTYPE in the C locale, hence `env -u`.
 set +e
 tmp_out=$(mktemp)
-timeout --kill-after=5s "${timeout_minutes}m" env "${job_env[@]}" bash -euo pipefail -c "$commands" 2>&1 |
-  python3 -I -c '
-import base64, os, re, sys
+python3 -I -c '
+import base64, os, re, select, signal, subprocess, sys, time
 with os.fdopen(3, "rb") as mf:
     values = mf.read().split(b"\0")
 lines = {line for value in values for line in value.splitlines() if line}
@@ -101,14 +102,32 @@ limit = 1048576
 out = bytearray()
 buf = b""
 keep = max(0, max_len - 1)
-stdin = sys.stdin.buffer
+# The timeout command makes itself the leader of a process group, which holds the whole job.
+job = subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+pipe = job.stdout.fileno()
+deadline = None
+
+def read_block() -> bytes:
+    # A full block, or less at the end of the output. Once the shell has exited, what still holds the
+    # output has 2 s to finish: long enough for a filter such as exec > >(tee log) to flush.
+    global deadline
+    block = b""
+    while len(block) < 65536 and (deadline is None or time.monotonic() < deadline):
+        if select.select([pipe], [], [], 0.1)[0]:
+            data = os.read(pipe, 65536 - len(block))
+            if not data:
+                break
+            block += data
+        if deadline is None and job.poll() is not None:
+            deadline = time.monotonic() + 2
+    return block
 
 def emit(data: bytes) -> None:
     if len(out) < limit and data:
         out.extend(data[: limit - len(out)])
 
 while True:
-    chunk = stdin.read(65536)
+    chunk = read_block()
     if not chunk:
         break
     if len(out) >= limit:
@@ -136,8 +155,17 @@ while True:
 if buf and len(out) < limit:
     emit(pattern.sub(b"[REDACTED]", buf) if pattern is not None else buf)
 sys.stdout.buffer.write(base64.b64encode(bytes(out)))
-' 3< <(printf '%s\0' "${masks[@]}") >"$tmp_out"
-status=${PIPESTATUS[0]}
+status = job.wait()
+# Kill what the job left in its group. A process that left the group, or that runs as root through
+# sudo, goes away with the machine.
+try:
+    os.killpg(job.pid, signal.SIGKILL)
+except (ProcessLookupError, PermissionError):
+    pass
+sys.exit(status if status >= 0 else 128 - status)
+' timeout --kill-after=5s "${timeout_minutes}m" env -u LC_CTYPE "${job_env[@]}" bash -euo pipefail -c "$commands" \
+  3< <(printf '%s\0' "${masks[@]}") >"$tmp_out"
+status=$?
 output=$(cat "$tmp_out")
 rm -f -- "$tmp_out"
 tmp_out=

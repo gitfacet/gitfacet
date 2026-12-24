@@ -124,6 +124,10 @@ naming a separate machine in `GITFACET_CD_RUNNER` moves deployments and backups 
 pull-request code without a workflow change. Do that before giving write access to anyone who must
 not reach production data.
 
+Because jobs share that machine, a step that runs `docker login` first points `DOCKER_CONFIG` at a
+private temporary directory and removes it on exit, so no registry token reaches
+`~/.docker/config.json`. `verify-dist-and-workflows.sh` rejects any other login.
+
 All third-party actions are pinned to full commit SHAs. Scanner archives select the checksum for
 `x86_64` or `aarch64|arm64`, download into `$RUNNER_TEMP`, and reject unsupported architectures.
 When `GITFACET_BUILDKIT_ADDR` is set, CI creates an ephemeral remote BuildKit builder and removes it
