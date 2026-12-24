@@ -9,6 +9,7 @@
 #    - workflow_run workflows are read-only, jobs are fully guarded, and cache chains stay read-only
 #    - cd-e2e-live builds one tagged linux/amd64 image, runs endurance before live E2E, and records a marker
 #    - no Docker build pushes to a public registry (push: true forbidden)
+#    - `docker login` only writes to a private DOCKER_CONFIG removed at the end of the step
 #    - ci.yml: plan, conditional shards, isolated ai-review, and final `ci` job on runners from the GITFACET_CI_RUNNER variable with
 #      rust-toolchain, running every task of tests/ci/tasks.sh through Turborepo; the tasks hold the
 #      security gates (cargo audit/deny, npm audit, trivy, actionlint, zizmor), test suites on the
@@ -139,6 +140,11 @@ for name, wf in workflows.items():
                 )
             if uses.startswith("docker/build-push-action"):
                 assert w.get("push") is False, f"{name}:{job_id}: Docker push must remain false"
+            # Self-hosted runners share ~/.docker/config.json between jobs, pull-request code included.
+            assert not uses.startswith("docker/login-action"), f"{name}:{job_id}: docker/login-action writes to the shared Docker configuration"
+            before_login, login, _ = str(step.get("run") or "").partition("docker login")
+            for needle in ("DOCKER_CONFIG=$(mktemp -d", "export DOCKER_CONFIG\n", "trap 'rm -rf \"$DOCKER_CONFIG\"' EXIT\n"):
+                assert not login or needle in before_login, f"{name}:{job_id}: docker login without a private DOCKER_CONFIG: missing {needle.strip()!r}"
 
 GUARDS = (
     "github.event.workflow_run.event == 'push'",

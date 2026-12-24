@@ -100,7 +100,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          # Registry credentials stay in a private directory removed at the end of the step. The empty
+          # configuration has no Docker context, so name the daemon that the previous steps used.
+          DOCKER_HOST=$(docker context inspect --format '{{.Endpoints.docker.Host}}')
+          export DOCKER_HOST
+          DOCKER_CONFIG=$(mktemp -d "${RUNNER_TEMP:-/tmp}/docker-config.XXXXXX")
+          chmod 700 "$DOCKER_CONFIG"
+          export DOCKER_CONFIG
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           gw="ghcr.io/$GATEWAY_REPO:stress-$GITHUB_SHA"
           docker push "$gw"
           gw_ref=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$gw" | grep -F "ghcr.io/$GATEWAY_REPO@sha256:" | head -n 1 || true)
@@ -114,9 +122,6 @@ jobs:
         env:
           GW_REF: ${{ steps.push.outputs.gateway_image }}
         run: bash infra/scripts/ghcr-assert-private.sh "$GATEWAY_REPO" "${GW_REF#*@}"
-      - name: Log out of registry
-        if: always()
-        run: docker logout ghcr.io || true
 
       - name: Remove remote BuildKit builder
         if: always() && steps.remote_buildkit.outputs.builder != ''
