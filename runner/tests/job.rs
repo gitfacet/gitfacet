@@ -15,6 +15,7 @@ fn run(mock: &Mock, claim: serde_json::Value, minute: Duration) -> (Conclusion, 
     let claim: Claim = serde_json::from_value(claim).unwrap();
     let options = JobOptions {
         executor: Executor::SandboxShell,
+        rootless_docker: false,
         default_image: "unused".into(),
         work_dir: mock.jobs_dir(),
         allow_insecure_http: false,

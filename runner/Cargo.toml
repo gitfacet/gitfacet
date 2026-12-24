@@ -1,6 +1,6 @@
 [package]
 name = "gfct-runner"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "gfct-runner: pull-only, ephemeral self-hosted CI runner for GitFacet."

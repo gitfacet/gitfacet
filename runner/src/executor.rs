@@ -58,6 +58,8 @@ pub struct ContainerSpec<'a> {
     pub uid: u32,
     pub gid: u32,
     pub podman: bool,
+    /// See [`Executor::rootless_docker`].
+    pub rootless_docker: bool,
 }
 
 /// Arguments of `docker create`. Takes no secret, so none can end up here.
@@ -83,7 +85,14 @@ pub fn create_args(spec: &ContainerSpec) -> Vec<OsString> {
     args.push(format!("--name={}", spec.name).into());
     args.push(format!("--label=com.gitfacet.runner.job={}", spec.job_id).into());
     // Same owner inside and outside: the job can write without capabilities, the runner can clean up.
-    args.push(format!("--user={}:{}", spec.uid, spec.gid).into());
+    if spec.rootless_docker {
+        // Rootless Docker maps container 0:0 to the runner's own unprivileged user, which owns the
+        // 0700 job directory, and every other id to a subordinate one that cannot open it. This is
+        // not root on the host, and the flags above still leave the job without any capability.
+        args.push("--user=0:0".into());
+    } else {
+        args.push(format!("--user={}:{}", spec.uid, spec.gid).into());
+    }
     if spec.podman && spec.uid != 0 {
         args.push("--userns=keep-id".into());
     }
@@ -168,6 +177,33 @@ impl Executor {
             None => check("bash", &["--version"]),
         }
     }
+
+    /// Whether jobs go to a rootless Docker daemon, which changes the meaning of container user ids.
+    /// Anything but a clear yes counts as no. Podman has `--userns=keep-id` instead.
+    pub fn rootless_docker(self) -> bool {
+        self == Self::Docker
+            && Command::new("docker")
+                .args([
+                    "info",
+                    "--format",
+                    "{{range .SecurityOptions}}{{println .}}{{end}}",
+                ])
+                .stdin(Stdio::null())
+                .output()
+                .is_ok_and(|output| {
+                    output.status.success()
+                        && has_rootless_option(&String::from_utf8_lossy(&output.stdout))
+                })
+    }
+}
+
+/// Finds `name=rootless` in Docker's security options: one per line, each a comma-separated list
+/// such as `name=seccomp,profile=builtin`.
+fn has_rootless_option(security_options: &str) -> bool {
+    security_options
+        .lines()
+        .flat_map(|line| line.split(','))
+        .any(|entry| entry.trim() == "name=rootless")
 }
 
 /// Makes the image available locally, separately from the job so that its time is not charged.
@@ -306,6 +342,10 @@ mod tests {
     use super::*;
 
     fn spec(podman: bool, uid: u32) -> Vec<String> {
+        args(podman, false, uid)
+    }
+
+    fn args(podman: bool, rootless_docker: bool, uid: u32) -> Vec<String> {
         create_args(&ContainerSpec {
             name: "gfct-job",
             job_id: "01JOB",
@@ -314,6 +354,7 @@ mod tests {
             uid,
             gid: 1000,
             podman,
+            rootless_docker,
         })
         .into_iter()
         .map(|a| a.into_string().unwrap())
@@ -354,6 +395,43 @@ mod tests {
         assert!(spec(true, 1000).contains(&"--userns=keep-id".to_owned()));
         assert!(!spec(true, 0).contains(&"--userns=keep-id".to_owned()));
         assert!(!spec(false, 1000).contains(&"--userns=keep-id".to_owned()));
+    }
+
+    #[test]
+    fn rootless_docker_only_changes_the_container_user() {
+        let rootful = args(false, false, 1000);
+        let rootless = args(false, true, 1000);
+        assert!(rootful.contains(&"--user=1000:1000".to_owned()));
+        assert!(!rootless.iter().any(|a| a.starts_with("--userns")));
+        // Every other argument, hardening flags included, is the same and in the same place.
+        let expected: Vec<String> = rootful
+            .into_iter()
+            .map(|a| a.replace("--user=1000:1000", "--user=0:0"))
+            .collect();
+        assert_eq!(rootless, expected);
+    }
+
+    #[test]
+    fn rootless_option_is_matched_exactly() {
+        for options in [
+            "name=rootless",
+            "name=seccomp,profile=builtin\nname=rootless\nname=cgroupns\n\n",
+            "name=seccomp,name=rootless,profile=builtin\n",
+            "name=apparmor\r\nname=rootless\r\n",
+        ] {
+            assert!(has_rootless_option(options), "{options:?}");
+        }
+        for options in [
+            "",
+            "\n",
+            "name=apparmor\nname=seccomp,profile=builtin\nname=cgroupns\n",
+            "name=rootless-other",
+            "foo=name=rootless",
+            "name=seccomp,profile=rootless",
+            "rootless",
+        ] {
+            assert!(!has_rootless_option(options), "{options:?}");
+        }
     }
 
     #[test]

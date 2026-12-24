@@ -102,6 +102,7 @@ pub fn run(path: &Path, options: RunOptions, cancel: &AtomicBool) -> Result<()> 
     };
     let job_options = JobOptions {
         executor: options.executor,
+        rootless_docker: options.executor.rootless_docker(),
         default_image: options.default_image,
         work_dir,
         allow_insecure_http: config.allow_insecure_http,

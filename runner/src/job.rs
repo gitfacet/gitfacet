@@ -19,6 +19,8 @@ const PREPARATION: Duration = Duration::from_secs(4 * 60);
 
 pub struct JobOptions {
     pub executor: Executor,
+    /// Result of [`Executor::rootless_docker`], looked up once for all jobs.
+    pub rootless_docker: bool,
     pub default_image: String,
     pub work_dir: PathBuf,
     pub allow_insecure_http: bool,
@@ -124,6 +126,7 @@ fn execute(
         uid,
         gid,
         podman: options.executor == Executor::Podman,
+        rootless_docker: options.rootless_docker,
     };
     executor::run_container(engine, &container, &spec.env, timeout, log, cancel)
 }
