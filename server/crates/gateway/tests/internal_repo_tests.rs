@@ -6,6 +6,7 @@
 
 mod shared {
     include!("facet_read_tests.rs");
+    use gitacl_core::RepoSession;
 
     impl Fixture {
         pub fn push_files(&self, files: &[(&str, &str)]) -> String {
@@ -32,6 +33,43 @@ mod shared {
             for _ in 0..self.app.limits.cfg.pushes_per_minute {
                 self.app.limits.allow_push("default\0\0user_alice").unwrap();
             }
+        }
+        /// Commits `path` as a symbolic link to `target` and pushes it upstream.
+        pub fn push_link(&self, path: &str, target: &str) -> String {
+            let seed = self._root.path().join("seed");
+            std::os::unix::fs::symlink(target, seed.join(path)).unwrap();
+            git(&seed, &["add", "--", path]);
+            self.push_files(&[("unrelated.txt", "text")])
+        }
+        /// Makes the upstream answer every write with an explicit refusal.
+        pub fn protect_upstream(&self) {
+            use std::os::unix::fs::PermissionsExt;
+            let hook = self._root.path().join("upstream.git/hooks/pre-receive");
+            std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+            std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        /// Raw object of the commit `main` points to, without its tree and parent lines.
+        pub fn upstream_commit(&self) -> String {
+            let raw = git(
+                &self._root.path().join("upstream.git"),
+                &["cat-file", "commit", "main"],
+            );
+            raw[raw.find("author ").unwrap()..].to_owned()
+        }
+        pub fn free_write_permits(&self) -> usize {
+            self.app.limits.available_pushes()
+        }
+        /// The lock every write to the repository takes.
+        pub fn write_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+            let tenant = TenantContext {
+                id: "default".into(),
+                repo: "org/repo".into(),
+                branch: "main".into(),
+            };
+            let base = self.app.gw.cfg.upstream_url.clone();
+            let session = RepoSession::native(tenant, UpstreamAccess::default(), base);
+            self.app.gw.policy.push_lock(&session)
         }
         pub fn deny_upstream(&self) {
             std::fs::write(self._root.path().join("upstream.git/deny"), "").unwrap();
@@ -71,6 +109,9 @@ mod shared {
         }
     }
 }
+
+#[path = "support/log_capture.rs"]
+mod log_capture;
 
 use axum::http::StatusCode;
 use serde_json::{json, Value};
@@ -871,5 +912,338 @@ async fn partial_runner_queries_hide_unrelated_and_missing_folders_identically()
             reply,
             json!({"upstream_head":head,"declarations":{known.as_str():visible,hidden.as_str():"skip",missing.as_str():"skip"}})
         );
+    }
+}
+
+/// The author and committer of signed writes, and their audit event (Q-67, Q-68). Single-threaded
+/// runtimes, so that the capture sees every task.
+mod recorded_identity {
+    use super::*;
+    use log_capture::CaptureGuard;
+
+    const COMMIT: &str = "/internal/repo/commit";
+    const BOOTSTRAP: &str = "/internal/repo/bootstrap";
+    const ZEROS: &str = "0000000000000000000000000000000000000000";
+
+    fn write(head: &str, who: &str, files: Value) -> Value {
+        json!({
+            "repo_path":"org/repo", "branch":"main", "expected_upstream_head":head,
+            "caller":{"iss":"https://id.test", "sub":format!("user_{who}"), "emails":[format!("{who}@example.test")]},
+            "message":"canary-message", "files":files
+        })
+    }
+
+    fn file(path: &str, text: &str) -> Value {
+        json!([{"path":path, "text":text}])
+    }
+
+    /// Sends the request; returns the answer and the fields of its audit event, if any.
+    async fn audited(
+        f: &Fixture,
+        path: &str,
+        request: Value,
+        nonce: &str,
+    ) -> (StatusCode, Value, Option<String>) {
+        let logs = CaptureGuard::start();
+        let (status, reply) = post_signed(f.address, path, request, nonce).await;
+        let logs = logs.take();
+        let events: Vec<_> = logs
+            .lines()
+            .filter_map(|line| line.split_once("gitfacet::audit: repository write "))
+            .map(|(_, fields)| fields.to_owned())
+            .collect();
+        assert!(events.len() <= 1, "{logs}");
+        for absent in ["canary", "example.test", "README", "main"] {
+            assert!(events.iter().all(|event| !event.contains(absent)), "{logs}");
+        }
+        (status, reply, events.into_iter().next())
+    }
+
+    /// Checks the author and committer of the upstream commit, dated within the last minute.
+    fn assert_recorded_as(f: &Fixture, who: &str, message: &str) {
+        let commit = f.upstream_commit();
+        let date = commit
+            .strip_prefix(&format!("author {who} "))
+            .and_then(|rest| rest.split_once(" +0000\n"))
+            .unwrap_or_else(|| panic!("{who} expected in {commit}"))
+            .0;
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        assert!(now - date.parse::<u64>().unwrap() < 60, "{commit}");
+        assert_eq!(
+            commit,
+            format!("author {who} {date} +0000\ncommitter {who} {date} +0000\n\n{message}")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_cannot_name_the_author() {
+        let f = start_fixture(false).await;
+        let carole = json!({"name":"Carole Petit", "email":"carole@example.test"});
+        let commit = write(&f.head, "alice", file("README.md", "edit"));
+        let mut bootstrap = commit.clone();
+        bootstrap["operation"] = json!("commit");
+        let mut join = commit.clone();
+        join["operation"] = json!("join");
+        for (i, (path, request)) in [(COMMIT, commit), (BOOTSTRAP, bootstrap), (BOOTSTRAP, join)]
+            .into_iter()
+            .enumerate()
+        {
+            for field in ["author", "committer"] {
+                for value in [&carole, &Value::Null] {
+                    let mut request = request.clone();
+                    request[field] = value.clone();
+                    let nonce = format!("spoof-{i}-{field}-{}", value.is_null());
+                    let (status, reply, event) = audited(&f, path, request, &nonce).await;
+                    assert_eq!(status, StatusCode::BAD_REQUEST);
+                    assert_eq!(reply["raw"], "author_not_allowed\n");
+                    assert_eq!(event, None);
+                }
+            }
+        }
+        assert_eq!(f.upstream_head(), f.head);
+    }
+
+    #[tokio::test]
+    async fn a_web_commit_names_the_directory_entry_and_verified_email() {
+        let f = start_fixture(false).await;
+        let mut request = write(&f.head, "alice", file("README.md", "canary"));
+        request["message"] = json!("canary-message\n\nauthor Carole <c@x> 1 +0000");
+        // The name of the directory entry bound to the subject, not the one the email suggests.
+        request["caller"]["emails"] = json!(["Carole.Petit@example.test"]);
+        let (status, reply, event) = audited(&f, COMMIT, request, "recorded-commit-01").await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let first = f.upstream_head();
+        assert_eq!(reply["sha"], first);
+        assert_recorded_as(
+            &f,
+            "alice <carole.petit@example.test>",
+            "canary-message\n\nauthor Carole <c@x> 1 +0000",
+        );
+        assert_eq!(
+            event.unwrap(),
+            format!(
+                r#"operation="commit" result="accepted" person="alice" subject="user_alice" tenant="default" repo="org/repo" default_branch=true head_before="{}" head_after="{first}""#,
+                f.head
+            )
+        );
+
+        let mut request = write(&first, "alice", file("README.md", "again"));
+        request["caller"]["emails"] = json!([]);
+        let (status, reply, _) = audited(&f, COMMIT, request, "recorded-commit-02").await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let fallback = "alice <alice@users.noreply.gitfacet.com>";
+        assert_recorded_as(&f, fallback, "canary-message");
+    }
+
+    #[tokio::test]
+    async fn refused_web_commits_are_recorded_without_their_path() {
+        let f = start_fixture(false).await;
+        let edit = || file("README.md", "canary");
+        let old = f.head.clone();
+        let head = f.push_files(&[("README.md", "newer")]);
+        for (i, (base, who, files, status, person, code)) in [
+            (&head, "bob", edit(), 403, Some("bob"), "unauthorized"),
+            (&head, "mallory", edit(), 403, None, "unauthorized"),
+            (&old, "mallory", edit(), 403, None, "unauthorized"),
+            (&old, "alice", edit(), 409, Some("alice"), "fast-forward"),
+            (
+                &head,
+                "alice",
+                file("README.md/x", "canary"),
+                422,
+                Some("alice"),
+                "format",
+            ),
+            (
+                &head,
+                "alice",
+                file("README.md", "newer"),
+                422,
+                Some("alice"),
+                "empty-commit",
+            ),
+            (
+                &head,
+                "alice",
+                file(".permissions", "canary"),
+                422,
+                Some("alice"),
+                "format",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let nonce = format!("refused-commit-{i}");
+            let (got, reply, event) = audited(&f, COMMIT, write(base, who, files), &nonce).await;
+            assert_eq!(got.as_u16(), status, "{i}: {reply}");
+            let person = person.map_or(String::new(), |p| format!(r#"person="{p}" "#));
+            assert_eq!(
+                event.unwrap(),
+                format!(
+                    r#"operation="commit" result="refused" {person}subject="user_{who}" tenant="default" repo="org/repo" default_branch=true head_before="{head}" refusal_codes="{code}""#
+                ),
+                "{i}"
+            );
+            assert_eq!(f.upstream_head(), head);
+        }
+
+        f.protect_upstream();
+        let request = write(&head, "alice", edit());
+        let (status, _, event) = audited(&f, COMMIT, request, "refused-upstream-1").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let event = event.unwrap();
+        assert!(
+            event.contains(r#"result="refused" person="alice""#),
+            "{event}"
+        );
+        assert!(event.ends_with(r#"refusal_codes="upstream""#), "{event}");
+        assert_eq!(f.upstream_head(), head);
+    }
+
+    #[tokio::test]
+    async fn a_web_commit_cannot_probe_hidden_files() {
+        let f = start_fixture(false).await;
+        f.push_files(&[(
+            ".permissions",
+            "version: 2\ngrants:\n  alice: admin\n  bob: write\n  carol: read\n",
+        )]);
+        let head = f.push_link("link", "secret/flag.txt");
+        // The same answer for a hidden file, a missing one, a guessed content and a hidden link.
+        let mut nonce = 0;
+        let mut answer = async |path: &str, text: Value, visible: bool| {
+            let mut files = json!([{"path":path, "text":text}]);
+            if visible {
+                let edit = json!({"path":"README.md", "text":"canary"});
+                files.as_array_mut().unwrap().push(edit);
+            }
+            nonce += 1;
+            let request = write(&head, "bob", files);
+            let (status, reply, event) =
+                audited(&f, COMMIT, request, &format!("probe-hidden-{nonce:04}")).await;
+            let reply = reply.to_string();
+            assert!(reply.contains(path), "{path}: {reply} {event:?}");
+            (status, reply.replace(path, "PATH"), event)
+        };
+        let expected = answer("secret/missing.txt", json!("text"), false).await;
+        assert_eq!(expected.0, StatusCode::FORBIDDEN);
+        for visible in [false, true] {
+            for (path, text) in [
+                ("secret/missing.txt", Value::Null),
+                ("secret/flag.txt", Value::Null),
+                ("secret/flag.txt", json!("another text")),
+                ("secret/flag.txt", json!("top secret payload\n")),
+                ("secret/flag.txt/below", json!("text")),
+                ("link", json!("text")),
+                ("link", Value::Null),
+            ] {
+                let got = answer(path, text.clone(), visible).await;
+                assert_eq!(got, expected, "{path} {text} {visible}");
+            }
+        }
+        assert_eq!(f.upstream_head(), head);
+    }
+
+    #[tokio::test]
+    async fn an_onboarding_commit_names_the_entry_it_proves() {
+        let f = start_fixture(true).await;
+        let head = f.push_files(&[(".org/identities.yaml", PEOPLE), (".permissions", ROOT)]);
+        let forged = NEW.replace("user_jane", "user_eve");
+        let request = onboarding("join", &head, &format!("{PEOPLE}{forged}"), JOINED);
+        let (status, _, event) = audited(&f, BOOTSTRAP, request, "onboard-forged-1").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let place = r#"subject="user_jane" tenant="default" repo="org/repo" default_branch=true"#;
+        assert_eq!(
+            event.unwrap(),
+            format!(
+                r#"operation="onboarding" result="refused" {place} head_before="{head}" refusal_codes="unauthorized""#
+            )
+        );
+        assert_eq!(f.upstream_head(), head);
+
+        let request = onboarding("join", &head, &format!("{PEOPLE}{NEW}"), JOINED);
+        let (status, reply, event) = audited(&f, BOOTSTRAP, request, "onboard-proved-1").await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_recorded_as(&f, "jane <jane@example.test>", "onboard");
+        assert_eq!(
+            event.unwrap(),
+            format!(
+                r#"operation="onboarding" result="accepted" person="jane" {place} head_before="{head}" head_after="{}""#,
+                f.upstream_head()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn only_an_empty_directory_is_initialized_without_a_person() {
+        let f = start_fixture(true).await;
+        let people = "version: 3\nidentities: {}\n";
+        let mut request = onboarding("commit", "", people, "version: 2\ngrants: {}\n");
+        request["expected_upstream_head"] = Value::Null;
+        request.as_object_mut().unwrap().remove("caller");
+        let mut claimed = request.clone();
+        claimed["files"][0]["text"] = json!(format!("version: 3\nidentities:\n{NEW}"));
+        let (status, _, _) = audited(&f, BOOTSTRAP, claimed, "unowned-claimed-1").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, reply, event) =
+            audited(&f, BOOTSTRAP, request.clone(), "unowned-first-01").await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let gateway = "gitfacet[bot] <gitfacet[bot]@users.noreply.gitfacet.com>";
+        assert_recorded_as(&f, gateway, "onboard");
+        let head = f.upstream_head();
+        assert_eq!(
+            event.unwrap(),
+            format!(
+                r#"operation="onboarding" result="accepted" subject="" tenant="default" repo="org/repo" default_branch=true head_before="{ZEROS}" head_after="{head}""#
+            )
+        );
+
+        // Neither a second initialization nor a normal write can use that identity.
+        request["expected_upstream_head"] = json!(head);
+        let (status, _, _) = audited(&f, BOOTSTRAP, request.clone(), "unowned-again-01").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        request.as_object_mut().unwrap().remove("operation");
+        let (status, reply, event) = audited(&f, COMMIT, request, "unowned-commit-1").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(reply["raw"], "invalid_caller\n");
+        assert_eq!(event, None);
+        assert_eq!(f.upstream_head(), head);
+    }
+
+    #[tokio::test]
+    async fn a_write_ends_and_is_recorded_when_the_client_is_gone() {
+        let f = start_fixture(false).await;
+        let tick = std::time::Duration::from_millis(100);
+        let logs = CaptureGuard::start();
+        let lock = f.write_lock().lock_owned().await;
+        let request = write(&f.head, "alice", file("README.md", "edit"));
+        let idle = f.free_write_permits();
+        let admitted = async {
+            while f.free_write_permits() == idle {
+                tokio::time::sleep(tick).await;
+            }
+        };
+        tokio::select! {
+            _ = post_signed(f.address, COMMIT, request, "client-gone-0001") => panic!("answered"),
+            _ = admitted => {}
+        }
+        // The connection is closed: leave the gateway the time to notice.
+        tokio::time::sleep(5 * tick).await;
+        assert!(f.free_write_permits() < idle);
+        drop(lock);
+        let mut seen = String::new();
+        for _ in 0..100 {
+            tokio::time::sleep(tick).await;
+            seen.push_str(&logs.take());
+            if seen.contains("gitfacet::audit") {
+                break;
+            }
+        }
+        assert!(
+            seen.contains(r#"operation="commit" result="accepted""#),
+            "{seen}"
+        );
+        assert_ne!(f.upstream_head(), f.head);
     }
 }

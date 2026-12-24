@@ -150,7 +150,7 @@ where
             "/internal/repo/commit",
             axum::routing::post(
                 |State(app): State<Arc<App<T, I, P, F>>>, req: Request<Body>| async move {
-                    app.internal_repo_commit(req).await
+                    app.internal_repo(req, false).await
                 },
             ),
         )
@@ -158,7 +158,7 @@ where
             "/internal/repo/bootstrap",
             axum::routing::post(
                 |State(app): State<Arc<App<T, I, P, F>>>, req: Request<Body>| async move {
-                    app.internal_repo_bootstrap(req).await
+                    app.internal_repo(req, true).await
                 },
             ),
         )

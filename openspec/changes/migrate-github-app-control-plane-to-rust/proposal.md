@@ -9,6 +9,8 @@ the repository-data trust boundary and leaves SEC-07 §3 unresolved.
 
 ## What changes
 
+- Set the author and committer of the commits that web requests from the authenticated caller, and
+  record each of these writes in the gateway's audit event.
 - Make the formally verified Rust `server/` binary the sole holder of GitHub App keys and the
   sole caller of `api.github.com` for repository data.
 - Add RS256 App JWT and single-repository installation-token minting to

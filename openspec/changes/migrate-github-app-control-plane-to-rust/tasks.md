@@ -1,5 +1,13 @@
 # Implementation tasks
 
+## 0. Signed repository writes
+
+- [x] 0.1 Set the author and committer of signed commits and onboarding commits from the
+  authenticated caller, and refuse a request that names them (Q-67, Q-68).
+- [x] 0.2 Record each signed write in the `gitfacet::audit` event, also when the client disconnects.
+- [x] 0.3 Check the requested paths before reading the upstream tree, symbolic links included, so
+  that a refusal does not reveal a hidden file.
+
 ## 1. Rust GitHub App minter
 
 - [ ] 1.1 Add RS256 App JWT creation to `server/modules/upstream-github` using only the Rust

@@ -23,6 +23,77 @@ cutover.
 - **THEN** web contains neither private-key variable, cannot reach `api.github.com`, and only the
   Rust gateway contains the GitHub App credentials
 
+### Requirement: Signed repository writes name the authenticated caller
+
+`POST /internal/repo/commit` and `POST /internal/repo/bootstrap` SHALL write the author and committer
+of their commit from the authenticated caller, by the rule that applies to a push (`controle-push`
+capability, "Author and committer set by the gateway"). A request that contains an `author` or
+`committer` field MUST be refused before any read or write of the repository.
+
+#### Scenario: a request names another author
+
+- **GIVEN** a correctly signed commit request from alice
+- **WHEN** it contains an `author` or `committer` field, whatever its value
+- **THEN** the gateway answers 400 and the repository is unchanged
+
+#### Scenario: a web commit names its author
+
+- **WHEN** alice saves a file she can write
+- **THEN** the upstream commit has alice's directory name and verified email as author and committer
+
+### Requirement: An onboarding commit names only the entry it proves
+
+An onboarding commit is written before the directory lists its author. It SHALL carry the name of the
+only directory entry it adds, and MUST be refused unless that entry is bound to the authenticated
+issuer and subject.
+
+#### Scenario: a member joins
+
+- **GIVEN** a directory that does not list jane
+- **WHEN** her signed onboarding commit adds an entry bound to another subject
+- **THEN** it is refused with the code `unauthorized`
+- **WHEN** it adds only the entry `jane`, bound to her own issuer and subject
+- **THEN** the commit is recorded under `jane` with her verified email
+
+#### Scenario: a fixed-repository deployment starts without a person
+
+- **GIVEN** a fixed-repository deployment, and a repository without any policy file
+- **WHEN** a signed request without an authenticated subject creates a directory
+- **THEN** it is accepted only if that directory is empty, and the commit is recorded under
+  `gitfacet[bot]`, a name that no directory entry can hold
+
+### Requirement: Signed repository writes are audited
+
+Each signed write that reaches a verdict SHALL be recorded in one `gitfacet::audit` event, with the
+operation `commit` or `onboarding`. A client that disconnects MUST NOT interrupt the write nor remove
+its event.
+
+#### Scenario: a web commit is recorded
+
+- **WHEN** alice saves a file she can write
+- **THEN** one audit event names alice, with the upstream heads before and after, and no path, message
+  or e-mail field
+
+#### Scenario: the client leaves
+
+- **GIVEN** a signed commit that is being written
+- **WHEN** the client closes the connection
+- **THEN** the commit reaches the upstream branch and its audit event is emitted
+
+### Requirement: Signed repository writes do not reveal hidden files
+
+A signed commit SHALL be checked on the paths it requests, before any comparison with the upstream
+tree. A path the caller cannot write MUST get the refusal of a push (`unauthorized`), identical
+whether the file is missing, hidden, a symbolic link that is not shown to the caller, or already
+holds the requested text.
+
+#### Scenario: a hidden file is probed
+
+- **GIVEN** `secret/flag.txt` exists and bob cannot read `secret/`
+- **WHEN** bob requests its deletion, or a write with its exact content, alone or with a change he may
+  make
+- **THEN** he gets the refusal of a missing path in `secret/`, and nothing is written
+
 ### Requirement: Rust mints scoped and fresh installation tokens
 
 `server/modules/upstream-github` SHALL create RS256 App JWTs and request installation tokens

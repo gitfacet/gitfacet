@@ -1,27 +1,82 @@
 //! Signed repository operations. Only bootstrap can run before a directory exists.
 //! The web application verifies organization administration and repository write proof
 //! before invoking bootstrap. The tenant resolver still checks the session subject.
+//!
+//! As for a push, the gateway decides who the author and committer are (Q-67): a request never
+//! names them. Each write that gets a verdict is recorded in the audit event (`audit.rs`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::process::Output;
+use std::sync::Arc;
 
 use acl::push_policy::{
-    check_push, render_refusals, Code, PushCommit, PushContext, MAX_RIGHTS_FILE_BYTES,
+    check_push_with_links, classify_upstream_failure, needs_text, render_refusals, Change, Code,
+    Entry, PushCommit, PushContext, Refusal, UpstreamFailure, MAX_RIGHTS_FILE_BYTES,
 };
 use axum::body::Body;
 use axum::http::{Request, Response, StatusCode};
 use gitacl_core::{AuthenticatedIdentity, FanoutRequest, FanoutTarget, Oid, RepoSession};
 use serde_json::{json, Value};
 
+use crate::audit;
 use crate::facet_read::{caller, json_response};
 use crate::proxy::{bad_gateway, text, App};
 use crate::push::{
-    ci_push_notification, force_with_lease, git_url, retry_later, upstream_secret, Work,
-    TOO_MANY_QUEUED,
+    ci_push_notification, direct_refusal, force_with_lease, git_url, retry_later, upstream_secret,
+    Work, TOO_MANY_QUEUED, ZERO_ID,
 };
 use crate::INTERNAL_FACET_BLOBS_MAX;
 
+/// Author of the first commit of a fixed-repository deployment, which no signed-in person
+/// requests (Q-68). A directory name cannot hold brackets, so it is never a person's.
+const GATEWAY_AUTHOR: &str = "gitfacet[bot]";
+
 type Reply = Response<Body>;
 type Files<'a> = BTreeMap<&'a str, Option<&'a str>>;
+
+/// A write that published nothing, or may not have.
+enum Failure {
+    /// The request ended before a verdict: no audit event.
+    Aborted(Box<Reply>),
+    Refused(Vec<Code>, Box<Reply>),
+    /// The upstream did not confirm the write: it may have landed.
+    Unknown(Box<Reply>),
+}
+
+impl From<Reply> for Failure {
+    fn from(reply: Reply) -> Self {
+        Self::Aborted(Box::new(reply))
+    }
+}
+
+impl Failure {
+    fn refused(code: Code, reply: Reply) -> Self {
+        Self::Refused(vec![code], Box::new(reply))
+    }
+
+    fn reply(self) -> Reply {
+        let (Self::Aborted(reply) | Self::Refused(_, reply) | Self::Unknown(reply)) = self;
+        *reply
+    }
+}
+
+/// A checked request to write one commit on the default branch.
+struct RepoWrite<'a> {
+    session: &'a RepoSession,
+    identity: &'a AuthenticatedIdentity,
+    expected: Option<&'a str>,
+    files: Files<'a>,
+    message: &'a str,
+    /// `Some(join)` for an onboarding commit, which the caller's own directory entry authorizes.
+    onboarding: Option<bool>,
+}
+
+/// What a write learned about its target, for the audit event.
+#[derive(Default)]
+struct Seen {
+    person: Option<String>,
+    head: Option<String>,
+}
 
 fn bad(message: &str) -> Reply {
     text(StatusCode::BAD_REQUEST, message)
@@ -35,8 +90,25 @@ fn unavailable() -> Reply {
         "git-acl: access rules unavailable",
     )
 }
-fn invalid() -> Reply {
-    text(StatusCode::UNPROCESSABLE_ENTITY, "git-acl: invalid commit")
+fn invalid() -> Failure {
+    let reply = text(StatusCode::UNPROCESSABLE_ENTITY, "git-acl: invalid commit");
+    Failure::refused(Code::Format, reply)
+}
+fn moved() -> Failure {
+    Failure::refused(Code::FastForward, conflict())
+}
+fn denied() -> Reply {
+    text(StatusCode::FORBIDDEN, "git-acl: unauthorized onboarding")
+}
+fn push_refused(refusals: &[Refusal]) -> Failure {
+    let mut reply =
+        json_response(json!({"error":"push_refused","refusals":render_refusals(refusals)}));
+    *reply.status_mut() = if refusals.iter().any(|r| r.code == Code::Unauthorized) {
+        StatusCode::FORBIDDEN
+    } else {
+        StatusCode::UNPROCESSABLE_ENTITY
+    };
+    Failure::Refused(refusals.iter().map(|r| r.code).collect(), Box::new(reply))
 }
 
 fn files_for(value: &Value, limit: u64) -> Result<Files<'_>, &'static str> {
@@ -75,33 +147,23 @@ fn files_for(value: &Value, limit: u64) -> Result<Files<'_>, &'static str> {
     Ok(result)
 }
 
-fn author_for<'a>(
-    value: &'a Value,
-    identity: &'a AuthenticatedIdentity,
-) -> Result<(&'a str, &'a str), &'static str> {
-    let (name, email) = match value.get("author") {
-        Some(a) => (
-            a["name"].as_str().ok_or("invalid_author")?,
-            a["email"].as_str().ok_or("invalid_author")?,
-        ),
-        None => (
-            identity.person.as_str(),
-            identity
-                .email
-                .as_deref()
-                .unwrap_or("gitfacet@gitfacet.invalid"),
-        ),
-    };
-    if name.len() > 256
-        || email.len() > 320
-        || !email.contains('@')
-        || [name, email].iter().any(|s| {
-            s.trim().is_empty() || s.contains(['<', '>']) || s.chars().any(char::is_control)
-        })
-    {
-        return Err("invalid_author");
+/// The write as requested, before any comparison with the upstream tree. A file the caller cannot
+/// write must be refused alike whether it is missing, hidden, or already holds the sent text.
+fn requested(files: &Files<'_>) -> PushCommit {
+    let changes = files.iter().map(|(&path, contents)| Change {
+        path: path.to_owned(),
+        old: None,
+        new: contents.map(|text| Entry {
+            mode: 0o100644,
+            oid: String::new(),
+            size: text.len() as u64,
+            text: needs_text(path).then(|| text.to_owned()),
+        }),
+    });
+    PushCommit {
+        id: "pending".into(),
+        changes: changes.collect(),
     }
-    Ok((name, email))
 }
 
 impl<T, I, P, F> App<T, I, P, F>
@@ -111,16 +173,18 @@ where
     P: gitacl_core::PolicyStore + 'static,
     F: gitacl_core::FacetStore + 'static,
 {
-    pub(crate) async fn internal_repo_commit(&self, request: Request<Body>) -> Reply {
-        self.repo_request(request, false)
-            .await
-            .unwrap_or_else(|response| response)
-    }
-
-    pub(crate) async fn internal_repo_bootstrap(&self, request: Request<Body>) -> Reply {
-        self.repo_request(request, true)
-            .await
-            .unwrap_or_else(|response| response)
+    /// `/internal/repo/commit`, or `/internal/repo/bootstrap`. Runs in its own task: a client that
+    /// gives up must not stop a write halfway, nor leave it without its audit event.
+    pub(crate) async fn internal_repo(
+        self: Arc<Self>,
+        req: Request<Body>,
+        bootstrap: bool,
+    ) -> Reply {
+        let task = tokio::spawn(async move { self.repo_request(req, bootstrap).await });
+        match task.await {
+            Ok(reply) => reply.unwrap_or_else(|failure| failure),
+            Err(_) => bad_gateway(),
+        }
     }
 
     async fn repo_request(&self, request: Request<Body>, bootstrap: bool) -> Result<Reply, Reply> {
@@ -133,8 +197,10 @@ where
             .verify_internal_request(request, path, INTERNAL_FACET_BLOBS_MAX)
             .await?;
         let value: Value = serde_json::from_slice(&body).map_err(|_| bad("invalid_json"))?;
+        if value.get("author").is_some() || value.get("committer").is_some() {
+            return Err(bad("author_not_allowed"));
+        }
         let join = bootstrap && value["operation"] == "join";
-        let denied = || text(StatusCode::FORBIDDEN, "git-acl: unauthorized onboarding");
         let inspect = match (bootstrap, value.get("operation").and_then(Value::as_str)) {
             (true, Some("inspect")) => true,
             (true, Some("commit" | "join")) | (false, None) => false,
@@ -181,9 +247,13 @@ where
             .map_err(|_| unavailable())?;
         let url = git_url(&session.repo_url());
         if inspect {
-            let head = remote_head(&work, &url, branch).await?;
+            let head = remote_head(&work, &url, branch)
+                .await
+                .map_err(Failure::reply)?;
             if let Some(h) = head.as_deref() {
-                fetch_base(&work, &url, branch, h).await?;
+                fetch_base(&work, &url, branch, h)
+                    .await
+                    .map_err(Failure::reply)?;
             }
             return inspect_tree(&work, head.as_deref())
                 .await
@@ -196,75 +266,135 @@ where
             _ => return Err(bad("invalid_expected_upstream_head")),
         };
         let files = files_for(&value, self.gw.cfg.max_file_bytes).map_err(bad)?;
-        let (name, email) = author_for(&value, &identity).map_err(bad)?;
         let message = value["message"]
             .as_str()
             .filter(|s| !s.trim().is_empty() && s.len() <= 65536 && !s.contains('\0'))
             .ok_or_else(|| bad("invalid_message"))?;
         let (_permit, rate_key) = admission.ok_or_else(unavailable)?;
-        self.limits.allow_push(&rate_key).map_err(|wait| {
-            retry_later(
+        let write = RepoWrite {
+            session: &session,
+            identity: &identity,
+            expected,
+            files,
+            message,
+            onboarding: bootstrap.then_some(join),
+        };
+        let mut seen = Seen::default();
+        let written = self
+            .write_commit(&write, &work, &url, &rate_key, &mut seen)
+            .await;
+        let (result, head_after, refusals, reply) = match written {
+            Ok(sha) => {
+                let reply = json_response(json!({"sha":sha}));
+                ("accepted", Some(sha), vec![], Ok(reply))
+            }
+            Err(Failure::Refused(codes, reply)) => ("refused", None, codes, Err(*reply)),
+            Err(Failure::Unknown(reply)) => ("unknown", None, vec![], Err(*reply)),
+            Err(Failure::Aborted(reply)) => return Err(*reply),
+        };
+        audit::Write {
+            operation: if bootstrap { "onboarding" } else { "commit" },
+            result,
+            tenant: &session.tenant,
+            identity: &identity,
+            person: seen.person.as_deref(),
+            default_branch: Some(true),
+            head_before: seen.head.as_deref(),
+            head_after: head_after.as_deref(),
+            refusals,
+        }
+        .record();
+        reply
+    }
+
+    /// Checks the write under the repository's write lock, publishes its commit and returns the
+    /// commit id, once read back from the upstream.
+    async fn write_commit(
+        &self,
+        write: &RepoWrite<'_>,
+        work: &Work,
+        url: &str,
+        rate_key: &str,
+        seen: &mut Seen,
+    ) -> Result<String, Failure> {
+        let &RepoWrite {
+            session,
+            identity,
+            expected,
+            ref files,
+            message,
+            onboarding,
+        } = write;
+        let branch = session.tenant.default_branch();
+        self.limits.allow_push(rate_key).map_err(|wait| {
+            let reply = retry_later(
                 StatusCode::TOO_MANY_REQUESTS,
                 "git-acl: too many pushes",
                 wait.as_secs().max(1),
-            )
+            );
+            Failure::refused(Code::RateLimit, reply)
         })?;
-        let lock = self.gw.policy.push_lock(&session);
+        let lock = self.gw.policy.push_lock(session);
         let guard = tokio::time::timeout(
             std::time::Duration::from_secs(self.gw.cfg.limits.push_queue_secs),
             lock.lock_owned(),
         )
         .await
         .map_err(|_| retry_later(StatusCode::SERVICE_UNAVAILABLE, TOO_MANY_QUEUED, 30))?;
-        if remote_head(&work, &url, branch).await?.as_deref() != expected {
-            return Err(conflict());
-        }
-        if let Some(h) = expected {
-            fetch_base(&work, &url, branch, h).await?;
-        }
-        if bootstrap {
-            let before = policy_files(&work, expected).await.map_err(|_| denied())?;
-            if !valid_onboarding(&before, &files, &identity, join, expected.is_none()) {
-                return Err(denied());
-            }
-        }
-        let tree = stage(&work, expected, &files)
-            .await
-            .map_err(|_| invalid())?;
         let mut changed_paths = Vec::new();
-        if !bootstrap {
-            let h = expected.ok_or_else(invalid)?;
-            let snapshot = self
-                .gw
-                .policy
-                .branches_locked(&session)
-                .await
-                .map_err(|_| unavailable())?;
-            if snapshot.default_head(branch) != Some(h) {
-                return Err(conflict());
+        let (tree, author) = if let Some(join) = onboarding {
+            let head = remote_head(work, url, branch).await?;
+            seen.head = Some(head.clone().unwrap_or_else(|| ZERO_ID.to_owned()));
+            if head.as_deref() != expected {
+                return Err(moved());
             }
-            let acl = self
-                .gw
-                .policy
-                .rules_at(&session, h)
+            if let Some(h) = expected {
+                fetch_base(work, url, branch, h).await?;
+            }
+            let unauthorized = || Failure::refused(Code::Unauthorized, denied());
+            let before = policy_files(work, expected)
+                .await
+                .map_err(|_| unauthorized())?;
+            let author = onboarded(&before, files, identity, join, expected.is_none())
+                .ok_or_else(unauthorized)?;
+            if author != GATEWAY_AUTHOR {
+                seen.person = Some(author.clone());
+            }
+            let tree = stage(work, expected, files).await.map_err(|_| invalid())?;
+            (tree, author)
+        } else {
+            let policy = &self.gw.policy;
+            let snapshot = policy
+                .branches_locked(session)
                 .await
                 .map_err(|_| unavailable())?;
-            let person = Self::resolve_name(&acl, &identity)
+            let h = snapshot.default_head(branch).ok_or_else(moved)?;
+            seen.head = Some(h.to_owned());
+            let acl = policy
+                .rules_at(session, h)
+                .await
+                .map_err(|_| unavailable())?;
+            let person = Self::resolve_name(&acl, identity)
                 .ok()
                 .filter(|p| acl.users.contains_key(p))
-                .ok_or_else(|| text(StatusCode::FORBIDDEN, "git-acl: unauthorized"))?;
-            let rights = self
-                .gw
-                .policy
-                .rights_files_at(&session, h)
+                .ok_or_else(|| {
+                    let reply = text(StatusCode::FORBIDDEN, "git-acl: unauthorized");
+                    Failure::refused(Code::Unauthorized, reply)
+                })?;
+            seen.person = Some(person.clone());
+            if expected != Some(h) {
+                return Err(moved());
+            }
+            fetch_base(work, url, branch, h).await?;
+            let rights = policy
+                .rights_files_at(session, h)
                 .await
                 .map_err(|_| unavailable())?;
-            let paths = self
-                .gw
-                .policy
-                .all_paths_at(&session, h)
+            let paths = policy
+                .all_paths_at(session, h)
                 .await
                 .map_err(|_| unavailable())?;
+            let links = work.upstream_links(h).await.map_err(|_| unavailable())?;
             let context = PushContext {
                 user: &person,
                 base: &acl,
@@ -272,88 +402,67 @@ where
                 upstream_paths: &paths,
                 max_file_bytes: self.gw.cfg.max_file_bytes,
             };
+            let mut refusals = check_push_with_links(&context, &[requested(files)], Some(&links));
+            refusals.retain(|r| r.code == Code::Unauthorized);
+            if !refusals.is_empty() {
+                return Err(push_refused(&refusals));
+            }
+            let tree = stage(work, expected, files).await.map_err(|_| invalid())?;
             // Diff the exact candidate tree against H. No commit exists until it passes.
             let changes = work.changes(Some(h), &tree).await.map_err(|_| invalid())?;
             changed_paths = changes.iter().map(|change| change.path.clone()).collect();
-            let refusals = check_push(
-                &context,
-                &[PushCommit {
-                    id: "pending".into(),
-                    changes,
-                }],
-            );
+            let candidate = PushCommit {
+                id: "pending".into(),
+                changes,
+            };
+            let refusals = check_push_with_links(&context, &[candidate], Some(&links));
             if !refusals.is_empty() {
-                let mut response = json_response(
-                    json!({"error":"push_refused","refusals":render_refusals(&refusals)}),
-                );
-                *response.status_mut() = if refusals.iter().any(|r| r.code == Code::Unauthorized) {
-                    StatusCode::FORBIDDEN
-                } else {
-                    StatusCode::UNPROCESSABLE_ENTITY
-                };
-                return Err(response);
+                return Err(push_refused(&refusals));
             }
-        }
-        let mut args = vec!["commit-tree", &tree, "-m", message];
-        if let Some(h) = expected {
-            args.extend(["-p", h]);
-        }
+            (tree, person)
+        };
         let sha = work
-            .commit_as(&args, name, email)
+            .commit_as(&tree, expected, message, &author, identity.email.as_deref())
             .await
             .map_err(|_| invalid())?;
-        let sha = sha.trim();
         let lease = force_with_lease(branch, expected.unwrap_or(""));
         let target = format!("{sha}:refs/heads/{branch}");
         self.record_push(&session.cache_key());
         let push = work
             .output_with_auth(
-                &["push", "--porcelain", &lease, &url, &target],
-                upstream_secret(&session),
+                &["push", "--porcelain", &lease, url, &target],
+                upstream_secret(session),
             )
             .await;
         // A lost push response is ambiguous. Only an uncached read-back proves publication.
-        let observed = remote_head(&work, &url, branch).await?;
-        if observed.as_deref() != Some(sha) {
-            if observed.as_deref() != expected {
-                return Err(conflict());
-            }
-            let out = push.map_err(|_| bad_gateway())?;
-            let cause = acl::push_policy::classify_upstream_failure(
-                &String::from_utf8_lossy(&out.stderr),
-                false,
-            );
-            use acl::push_policy::UpstreamFailure;
-            let status = match cause {
-                UpstreamFailure::Conflict => StatusCode::CONFLICT,
-                UpstreamFailure::Denied => StatusCode::FORBIDDEN,
-                UpstreamFailure::Rejected => StatusCode::UNPROCESSABLE_ENTITY,
-                UpstreamFailure::Unknown => StatusCode::BAD_GATEWAY,
-            };
-            return Err(text(status, cause.explanation()));
+        let observed = remote_head(work, url, branch)
+            .await
+            .map_err(|failure| Failure::Unknown(Box::new(failure.reply())))?;
+        if observed.as_deref() != Some(&sha) {
+            return Err(unpublished(push, observed.as_deref() == expected, branch));
         }
         // Read-back has proved publication. A failed projection leaves its fence in
         // place, but must never trigger a retry of an already published commit.
-        if self.refresh_publication(&session, sha).await.is_err() {
+        if self.refresh_publication(session, &sha).await.is_err() {
             tracing::warn!(
                 error_kind = "sync_unavailable",
                 "post-write synchronization unavailable"
             );
         }
-        if !bootstrap {
+        if onboarding.is_none() {
             let body = ci_push_notification(
-                &session,
-                &identity,
+                session,
+                identity,
                 branch,
-                sha,
+                &sha,
                 changed_paths,
                 vec![],
                 false,
             );
-            self.release_write_guard_and_notify_ci(guard, &session.tenant, &identity, body)
+            self.release_write_guard_and_notify_ci(guard, &session.tenant, identity, body)
                 .await;
         }
-        Ok(json_response(json!({"sha":sha})))
+        Ok(sha)
     }
 
     async fn refresh_publication(&self, session: &RepoSession, sha: &str) -> Result<(), Reply> {
@@ -451,7 +560,37 @@ where
     }
 }
 
-async fn remote_head(work: &Work, url: &str, branch: &str) -> Result<Option<String>, Reply> {
+/// The branch does not hold the pushed commit. As for a push, only the upstream's own answer on
+/// the branch proves a refusal: without one, the commit may have landed, or may still land.
+fn unpublished(push: anyhow::Result<Output>, unmoved: bool, branch: &str) -> Failure {
+    let (answer, stderr) = match push {
+        Ok(out) if !out.status.success() => (
+            direct_refusal(&String::from_utf8_lossy(&out.stdout), branch),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ),
+        _ => (None, String::new()),
+    };
+    let told = format!("{}\n{stderr}", answer.as_deref().unwrap_or_default());
+    let cause = classify_upstream_failure(&told, false);
+    let status = match cause {
+        UpstreamFailure::Conflict => StatusCode::CONFLICT,
+        UpstreamFailure::Denied => StatusCode::FORBIDDEN,
+        UpstreamFailure::Rejected => StatusCode::UNPROCESSABLE_ENTITY,
+        UpstreamFailure::Unknown => StatusCode::BAD_GATEWAY,
+    };
+    let reply = if unmoved {
+        text(status, cause.explanation())
+    } else {
+        conflict()
+    };
+    match (answer, cause) {
+        (Some(_), UpstreamFailure::Conflict) => Failure::refused(Code::FastForward, reply),
+        (Some(_), _) => Failure::refused(Code::Upstream, reply),
+        (None, _) => Failure::Unknown(Box::new(reply)),
+    }
+}
+
+async fn remote_head(work: &Work, url: &str, branch: &str) -> Result<Option<String>, Failure> {
     let refs = work
         .run(&["ls-remote", "--heads", url])
         .await
@@ -467,10 +606,10 @@ async fn remote_head(work: &Work, url: &str, branch: &str) -> Result<Option<Stri
         }
     }
     // A missing default branch in a populated repository is not an empty repository.
-    Err(conflict())
+    Err(moved())
 }
 
-async fn fetch_base(work: &Work, url: &str, branch: &str, head: &str) -> Result<(), Reply> {
+async fn fetch_base(work: &Work, url: &str, branch: &str, head: &str) -> Result<(), Failure> {
     let refspec = format!("+refs/heads/{branch}:refs/gitfacet/base");
     work.run(&["fetch", "--quiet", "--no-tags", "--depth=1", url, &refspec])
         .await
@@ -480,7 +619,7 @@ async fn fetch_base(work: &Work, url: &str, branch: &str, head: &str) -> Result<
         .await
         .map_err(|_| bad_gateway())?;
     if fetched.trim() != head {
-        return Err(conflict());
+        return Err(moved());
     }
     Ok(())
 }
@@ -571,17 +710,22 @@ async fn policy_files(work: &Work, head: Option<&str>) -> anyhow::Result<BTreeMa
 // Called under the push lock against the fetched lease. Stage accepts regular
 // files only, preserves modes, and rejects path collisions. Apply exactly the
 // same replacements to the policy map before checking the semantic delta.
-fn valid_onboarding(
+//
+// Returns the name the commit is recorded under, or `None` to refuse. No directory lists the
+// caller yet (Q-68), so the name comes from the only entry this very commit adds, once proved
+// bound to the authenticated issuer and subject. Without a subject it is `GATEWAY_AUTHOR`, for an
+// empty directory only.
+fn onboarded(
     before: &BTreeMap<String, String>,
     files: &Files<'_>,
     identity: &AuthenticatedIdentity,
     join: bool,
     empty: bool,
-) -> bool {
+) -> Option<String> {
     use acl::{Acl, Role, IDENTITIES_PATH, USERS_PATH};
     let has_directory = before.contains_key(IDENTITIES_PATH) || before.contains_key(USERS_PATH);
     if join != has_directory || identity.machine {
-        return false;
+        return None;
     }
     let mut proposed = before.clone();
     for (&path, contents) in files {
@@ -593,17 +737,15 @@ fn valid_onboarding(
                 proposed.remove(path);
             }
             ("README.md", Some(_)) if empty => {}
-            _ => return false,
+            _ => return None,
         }
     }
     let parse = |files: &BTreeMap<String, String>| {
         Acl::from_files(files.iter().map(|(p, t)| (p.as_str(), t.as_str())))
     };
-    let Ok(after) = parse(&proposed) else {
-        return false;
-    };
+    let after = parse(&proposed).ok()?;
     if after.directory_path != IDENTITIES_PATH {
-        return false;
+        return None;
     }
     let mut original = before.clone();
     if !join {
@@ -613,27 +755,21 @@ fn valid_onboarding(
             "version: 3\nidentities: {}\n".into(),
         );
     }
-    let Ok(old) = parse(&original) else {
-        return false;
-    };
-    let Some(root) = after.perms.get("") else {
-        return false;
-    };
+    let old = parse(&original).ok()?;
+    let root = after.perms.get("")?;
     let mut expected = old.perms.get("").cloned().unwrap_or_else(|| {
         acl::parse_permissions(".permissions", "version: 2\ngrants: {}\n").expect("empty root")
     });
     // A fixed-repository deployment can initialize an empty, unowned directory.
     if identity.external_subject.is_empty() {
-        return !join && before.is_empty() && after.users.is_empty() && root == &expected;
+        let unowned = !join && before.is_empty() && after.users.is_empty() && root == &expected;
+        return unowned.then(|| GATEWAY_AUTHOR.to_owned());
     }
-    let Some(issuer) = identity
+    let issuer = identity
         .issuer
         .as_deref()
         .map(|s| s.trim_end_matches('/'))
-        .filter(|s| !s.is_empty())
-    else {
-        return false;
-    };
+        .filter(|s| !s.is_empty())?;
     if old
         .resolve_person(acl::Claimed {
             issuer: Some(issuer),
@@ -649,15 +785,12 @@ fn valid_onboarding(
             .iter()
             .any(|(name, user)| after.users.get(name) != Some(user))
     {
-        return false;
+        return None;
     }
-    let Some((name, user)) = after
+    let (name, user) = after
         .users
         .iter()
-        .find(|(name, _)| !old.users.contains_key(*name))
-    else {
-        return false;
-    };
+        .find(|(name, _)| !old.users.contains_key(*name))?;
     if user.kind != acl::IdentityKind::User
         || !acl::onboarding_entry_without_admin(&proposed[IDENTITIES_PATH], name)
         || user.admin
@@ -673,10 +806,57 @@ fn valid_onboarding(
             .insert(name.clone(), Role::Admin)
             .is_some()
     {
-        return false;
+        return None;
     }
     if !join && !old.perms.contains_key("") && root.folder.grants.get("@all") == Some(&Role::Read) {
         expected.folder.grants.insert("@all".into(), Role::Read);
     }
-    root == &expected
+    (root == &expected).then(|| name.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_directory_can_list_the_gateway_as_a_person() {
+        assert!(!acl::is_valid_name(GATEWAY_AUTHOR));
+    }
+
+    #[test]
+    fn only_an_answer_of_the_upstream_proves_a_refusal() {
+        use std::os::unix::process::ExitStatusExt;
+        let push = |code: i32, stdout: &str, stderr: &str| {
+            Ok(Output {
+                status: std::process::ExitStatus::from_raw(code << 8),
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+            })
+        };
+        let rejected = |why: &str| format!("To x\n!\tabc:refs/heads/main\t[{why})\nDone\n");
+        let stale = rejected("rejected] (stale info");
+        let hook = rejected("remote rejected] (pre-receive hook declined");
+        let odd = rejected("remote rejected] (failed");
+        let lost = || Err(anyhow::anyhow!("timeout"));
+        let landed = "To x\n \tabc:refs/heads/main\ta..b\nDone\n";
+        for (push, unmoved, status, refusal) in [
+            (push(1, &stale, ""), true, 409, Some(Code::FastForward)),
+            (push(1, &stale, ""), false, 409, Some(Code::FastForward)),
+            (push(1, &hook, ""), true, 422, Some(Code::Upstream)),
+            (push(1, &odd, ""), true, 502, Some(Code::Upstream)),
+            (push(128, "", "returned error: 403"), true, 403, None),
+            (push(1, "", "the remote end hung up"), false, 409, None),
+            (push(0, landed, ""), false, 409, None),
+            (push(0, landed, ""), true, 502, None),
+            (lost(), true, 502, None),
+        ] {
+            let failure = unpublished(push, unmoved, "main");
+            match (&failure, refusal) {
+                (Failure::Refused(codes, _), Some(code)) => assert_eq!(codes, &[code]),
+                (Failure::Unknown(_), None) => {}
+                _ => panic!("wrong verdict, {refusal:?} expected"),
+            }
+            assert_eq!(failure.reply().status().as_u16(), status);
+        }
+    }
 }

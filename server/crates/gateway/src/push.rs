@@ -80,7 +80,7 @@ fn failed_step(e: &anyhow::Error) -> &'static str {
 
 /// Declared length of Git's pre-flight request (body `0000`).
 const PREFLIGHT_LEN: u64 = 4;
-const ZERO_ID: &str = "0000000000000000000000000000000000000000";
+pub(crate) const ZERO_ID: &str = "0000000000000000000000000000000000000000";
 /// Slack for ref commands beyond the maximum packfile size.
 const COMMANDS_SLACK: usize = 1 << 20;
 /// `ng` reason displayed by git (`! [remote rejected] main -> main (…)`).
@@ -2723,7 +2723,7 @@ impl WriteCall {
 
 /// A direct upstream push has no upstream sideband. Accept only Git's porcelain status for the
 /// requested branch, never free-form stderr, as proof of an explicit upstream refusal.
-fn direct_refusal(stdout: &str, branch: &str) -> Option<String> {
+pub(crate) fn direct_refusal(stdout: &str, branch: &str) -> Option<String> {
     porcelain_refusal(stdout, &[&format!("refs/heads/{branch}"), branch])
 }
 
@@ -3126,16 +3126,28 @@ impl Work {
         String::from_utf8(out).context("non-UTF-8 git output")
     }
 
-    pub(crate) async fn commit_as(&self, args: &[&str], name: &str, email: &str) -> Result<String> {
-        let mut command = self.git();
-        command
-            .env("GIT_AUTHOR_NAME", name)
-            .env("GIT_AUTHOR_EMAIL", email)
-            .env("GIT_COMMITTER_NAME", name)
-            .env("GIT_COMMITTER_EMAIL", email)
-            .args(args);
-        let out = gitcmd::run(&mut command, Input::None).await?;
-        String::from_utf8(out).context("non-UTF-8 git output")
+    /// Commits `tree` with the identity of `person` as author and committer
+    /// ([`author::canonical_identity`]), dated now, and returns the commit id. Written as an
+    /// object: `git commit-tree` strips some characters from names.
+    pub(crate) async fn commit_as(
+        &self,
+        tree: &str,
+        parent: Option<&str>,
+        message: &str,
+        person: &str,
+        email: Option<&str>,
+    ) -> Result<String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        let who = format!("{} {now} +0000", author::canonical_identity(person, email));
+        let parent = parent.map_or(String::new(), |id| format!("parent {id}\n"));
+        let end = if message.ends_with('\n') { "" } else { "\n" };
+        let object =
+            format!("tree {tree}\n{parent}author {who}\ncommitter {who}\n\n{message}{end}");
+        let args = ["hash-object", "-t", "commit", "-w", "--stdin"];
+        let id = self.run_bytes(&args, object.as_bytes()).await?;
+        Ok(String::from_utf8(id)?.trim().to_owned())
     }
 
     async fn output(&self, args: &[&str]) -> Result<std::process::Output> {
@@ -3664,7 +3676,7 @@ impl Work {
 
     /// Symbolic links (with their target) and submodules of the full tree of `commit`, and the
     /// symbolic link policy of its own root `.permissions`.
-    async fn upstream_links(&self, commit: &str) -> Result<UpstreamLinks> {
+    pub(crate) async fn upstream_links(&self, commit: &str) -> Result<UpstreamLinks> {
         let listing = self
             .run_bytes(&["ls-tree", "-r", "-z", commit], b"")
             .await?;

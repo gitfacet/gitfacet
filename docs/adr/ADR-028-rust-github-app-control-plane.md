@@ -50,6 +50,16 @@ verify webhook HMACs and forward control-plane events. Such forwarding carries m
 event envelope only. No GitHub token may appear in a web request, response, log, cache, database
 row or serialized job payload.
 
+### Signed repository writes
+
+From Phase 1 on, `web/` asks the gateway to write a commit through the HMAC-signed
+`/internal/repo/commit` and `/internal/repo/bootstrap` routes. The signature authenticates the web
+service. It does not let that service choose who wrote: the gateway sets the author and committer from
+the authenticated caller, by the same rule as for a push (Q-67, Q-68 in the
+[decision review](revue-decisions.md)), refuses a request that names them, checks the caller's own
+permissions on each requested path, and records the write in the
+[audit event](../observability.md#audit-event).
+
 ### Zero-downtime Railway cutover
 
 The same ordered sequence is applied to staging and then production. Each step is backwards
