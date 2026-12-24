@@ -52,7 +52,7 @@ fails=0
 probes=$(cd "$scratch" && python3 - <<'PY'
 import pathlib, subprocess
 files = subprocess.check_output(["git", "ls-files", "*.gitignore", ".gitignore"], text=True).split()
-roots = ["formal", "server", "cli", "web", "dist", "infra", "tests/e2e", "tests/phase0", "tests/idp", "scripts"]
+roots = ["formal", "server", "cli", "runner", "deploy/runner", "web", "dist", "infra", "tests/e2e", "tests/phase0", "tests/idp", "scripts"]
 out = set()
 for f in files:
     base = str(pathlib.Path(f).parent)
@@ -119,9 +119,9 @@ check "Lean model" formal/lean/GitFacet/Model.lean "formal" "$RUST_TASKS web idp
 check "ACL conformance vectors" formal/vectors/acl_conformance.json "formal web" "$RUST_TASKS idp e2e-phase0"
 check "ACL resolver" server/crates/acl/src/resolve.rs "formal $RUST_TASKS" "web idp e2e-phase0"
 check "server source" server/crates/gateway/src/lib.rs "formal $RUST_TASKS image-scan sbom public-export public-sync" \
-  "web idp e2e-phase0 workflow-lint"
+  "web idp e2e-phase0 workflow-lint runner-rust"
 check "server crate outside the export" server/Cargo.lock "$RUST_TASKS image-scan sbom public-export" "web idp"
-check "cli source" cli/src/main.rs "server-rust cli-rust e2e-core e2e-oidc e2e-security-1 e2e-security-2 $LOAD_TASKS public-export" "web idp"
+check "cli source" cli/src/main.rs "server-rust cli-rust e2e-core e2e-oidc e2e-security-1 e2e-security-2 $LOAD_TASKS public-export" "web idp runner-rust"
 # Only the two top-level Rust READMEs are omitted. Packaging still ships the server README.
 check "server README" server/README.md "dist-checks public-export public-sync" "server-rust cli-rust"
 check "CLI README" cli/README.md "" "server-rust cli-rust"
@@ -129,11 +129,22 @@ check "CLI README" cli/README.md "" "server-rust cli-rust"
 for f in cli/Cargo.lock tests/e2e/oidc/mock-idp.py tests/e2e/live/fake-browser.sh; do
   check "$f" "$f" "server-rust cli-rust"
 done
+# The runner is a standalone crate: its own task and the dependency audit, nothing else.
+not_runner() {
+  local t
+  for t in $ALL; do case " $1 " in *" $t "*) ;; *) printf '%s ' "$t" ;; esac; done
+}
+for f in runner/src/main.rs runner/tests/job.rs runner/Cargo.toml runner/Cargo.lock; do
+  check "$f" "$f" "runner-rust rust-deps" "$(not_runner "runner-rust rust-deps")"
+done
+check "runner image" deploy/runner/Dockerfile "runner-rust workflow-lint" "$(not_runner "runner-rust workflow-lint")"
+# runner/tests/job.rs reads the signature example of the protocol page.
+check "runner protocol page" docs/self-hosted-runners.md "runner-rust" "$(not_runner runner-rust)"
 check "dist/Dockerfile" dist/Dockerfile "dist-checks e2e-security-1 e2e-security-2 $LOAD_TASKS image-scan sbom public-export workflow-lint" \
   "web idp e2e-phase0"
 check "SaaS image" dist/Dockerfile.saas "e2e-multitenant dist-checks workflow-lint" "web idp"
 check "load suite" tests/e2e/load/cases.sh "$LOAD_TASKS server-rust workflow-lint" "web idp e2e-phase0 image-scan"
-check "web" web/package.json "formal web sbom" "$RUST_TASKS e2e-phase0 idp workflow-lint"
+check "web" web/package.json "formal web sbom" "$RUST_TASKS runner-rust e2e-phase0 idp workflow-lint"
 # Name rule shared by the gateway and the web app (issue #187): the web tests read these vectors.
 check "shared person-id vectors" server/crates/core/src/person_id_vectors.json "formal server-rust web" "idp e2e-phase0 workflow-lint"
 # Gateway default file/push size limits are checked against the public docs and agent skill.
@@ -146,6 +157,7 @@ check "AI reviewer (its unit tests)" scripts/ai-review/review.py "workflow-lint"
 check "load campaign tooling (its unit tests)" tests/facet-engine/bench.py "workflow-lint" "$RUST_TASKS web idp"
 check "engine maintenance thresholds read by the load tooling" server/crates/facet-engine/src/lib.rs \
   "formal $RUST_TASKS workflow-lint" "web idp e2e-phase0"
+check "runner release workflow" .github/workflows/release-runner.yml "workflow-lint" "$RUST_TASKS runner-rust web idp"
 check "docs only" docs/README.md "" "$ALL"
 for f in .github/workflows/ci.yml turbo.json package.json package-lock.json tests/ci/tasks.sh deny.toml .trivyignore; do
   check "$f" "$f" all
