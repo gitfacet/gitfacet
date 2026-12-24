@@ -76,7 +76,7 @@ else
   [ -e "$cache/cargo/formal-kani.lock" ] || { cat "$work/one.log" >&2; fail "read-only /ci-cache: the lock is not in /ci-cache/cargo"; }
   if grep -q '::warning' "$work/one.log"; then fail "read-only /ci-cache: unexpected warning"; fi
   if flock -n "$cache/cargo/formal-kani.lock" true; then fail "read-only /ci-cache: the lock is free during the proofs"; fi
-  runner two "$cache/cargo" &
+  runner two "$work/home/.cargo" & # another CARGO_HOME, same lock
   two=$!
   wait_for "waiting for the lock" "$work/two.log"
   sleep 0.5
@@ -88,9 +88,6 @@ else
 
   new_cache readonly-cargo 555 555 755
   expect_lock "read-only /ci-cache/cargo: /ci-cache/turbo" "$cache/turbo/formal-kani.lock" "$cache/cargo"
-  new_cache private-cargo 555 755 755
-  mkdir -p "$work/home/.cargo"
-  expect_lock "CARGO_HOME of one runner is not used: /ci-cache/turbo" "$cache/turbo/formal-kani.lock" "$work/home/.cargo"
   new_cache readonly 555 555 555
   expect_lock "nothing writable: /tmp" "$work/tmp-solo/formal-kani.lock" "$cache/cargo"
   grep -q '::warning title=formal-kani::' "$work/solo.log" || fail "nothing writable: no warning"

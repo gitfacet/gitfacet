@@ -78,9 +78,9 @@ on cache hits. Only pushes to `main` can save the verifier cache.
 
 On ARM64, Kani needs glibc 2.39 or later (Ubuntu 24.04). Two proofs peak close to 6 GB of memory.
 On a self-hosted runner the job therefore takes a machine-wide lock in the first writable directory
-among `/ci-cache`, `$CARGO_HOME` (when it is below `/ci-cache`) and `/ci-cache/turbo`. If none is
-writable, it warns and uses `/tmp`, which only covers runners that share `/tmp`. The job then waits
-for a quiet machine ([`wait-for-quiet-machine.sh`](../formal/scripts/wait-for-quiet-machine.sh)):
+among `/ci-cache`, `/ci-cache/cargo` and `/ci-cache/turbo`. If none is writable, it warns and uses
+`/tmp`, which only covers runners that share `/tmp`. The job then waits for a quiet machine
+([`wait-for-quiet-machine.sh`](../formal/scripts/wait-for-quiet-machine.sh)):
 three samples in a row with a load below the number of CPUs (at least 4, or `QUIET_MAX_LOAD`) and
 6 GB of free memory. The lock and this wait share 50 minutes, after which the proofs start anyway.
 Each proof is limited to 8 GB and 10 minutes (`KANI_TIMEOUT_SECONDS`). Slow proofs run alone; the

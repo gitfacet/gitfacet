@@ -112,10 +112,9 @@ jobs:
             # Two proofs need close to 6 GB each on a machine shared with the timing-sensitive `ci`
             # job: run one Kani job at a time, once the machine is quiet.
             # The runners share /ci-cache, but its root can be read-only for them: take the first
-            # writable directory. A CARGO_HOME outside /ci-cache is private to one runner.
+            # writable directory. The paths are fixed, so that every runner picks the same one.
             lock_dir=
-            for dir in /ci-cache "${CARGO_HOME:-/ci-cache/cargo}" /ci-cache/turbo; do
-              case "$dir" in /ci-cache | /ci-cache/*) ;; *) continue ;; esac
+            for dir in /ci-cache /ci-cache/cargo /ci-cache/turbo; do
               if [ -d "$dir" ] && [ -w "$dir" ]; then
                 lock_dir=$dir
                 break
