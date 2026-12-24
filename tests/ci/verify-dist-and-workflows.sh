@@ -21,6 +21,7 @@
 #    - cd-public-pr and cd-public-verify are manual workflow_dispatch only (publication suspended)
 #    - publish-ci-runner publishes from main only, after its container test and scan
 #    - the live scope is extracted from cd-e2e-live and exercised with a stubbed gh API
+#    - the formal-kani lock, quiet-machine wait and proof schedule are exercised without Kani
 #    - AI reviewer unit tests (scripts/ai-review/tests, standard library only)
 #    - load campaign parsers, statistics and shell helpers (tests/facet-engine, tests/e2e/load; no container)
 # 3. If VERIFY_DOCKER_IMAGE is set: container smoke tests (without GITACL_REPO, GITHUB_REPO URL
@@ -40,6 +41,7 @@ sh -n dist/entrypoint.sh dist/assemble.sh
 if command -v shellcheck >/dev/null 2>&1; then
   shellcheck -s sh dist/entrypoint.sh dist/assemble.sh
   shellcheck -s bash tests/e2e/run-endurance.sh tests/e2e/test-run-endurance.sh
+  shellcheck -s bash formal/scripts/verify-kani.sh formal/scripts/wait-for-quiet-machine.sh tests/ci/test-formal-kani.sh
 fi
 bash -n tests/e2e/run-endurance.sh tests/e2e/test-run-endurance.sh
 bash tests/e2e/test-run-endurance.sh
@@ -321,10 +323,23 @@ assert kani_wf["permissions"] == kani_job["permissions"] == {"contents": "read"}
 verify_steps = [s for s in kani_job["steps"] if "formal/scripts/verify-kani.sh" in str(s.get("run"))]
 assert len(verify_steps) == 1 and not verify_steps[0].get("if"), "formal-kani.yml: the proofs always run"
 assert verify_steps[0]["run"].splitlines()[-1] == "bash formal/scripts/verify-kani.sh"
+# Behaviour checked by test-formal-kani.sh.
+(pathlib.Path(os.environ["WF_SCRIPTS"]) / "formal-kani-verify.sh").write_text(verify_steps[0]["run"], encoding="utf-8")
 kani_text = json.dumps(kani_job)
-for needle in ("KANI_SHA256_ARM64", "sha256sum --strict", "flock 9", "wait-for-quiet-machine.sh", "kani-v2-"):
+for needle in ("KANI_SHA256_ARM64", "sha256sum --strict", "wait-for-quiet-machine.sh", "kani-v2-"):
     assert needle in kani_text, f"formal-kani.yml missing {needle}"
-assert kani_text.index("flock 9") < kani_text.index("apt-get"), "formal-kani.yml: apt must run under the lock"
+# One lock, on descriptor 9, that waits 50 minutes at most. Only test-formal-kani.sh shortens the wait.
+kani_run = verify_steps[0]["run"]
+kani_lock = re.search(r'^ *if ! flock (?:-w|--timeout) "\$\{KANI_LOCK_TIMEOUT_SECONDS:-3000\}" 9; then$', kani_run, re.M)
+assert kani_lock and len(re.findall(r"\bflock\b", kani_run)) == 1, "formal-kani.yml: one lock on descriptor 9, bounded to 3000 seconds"
+assert json.dumps(kani_wf).count("KANI_LOCK_TIMEOUT_SECONDS") == 1, "formal-kani.yml: the lock timeout must keep its default"
+for needle in ("apt-get", "wait-for-quiet-machine.sh", "verify-kani.sh"):
+    assert kani_lock.end() < kani_run.index(needle), f"formal-kani.yml: {needle} must run under the lock"
+kani_runs = [str(s.get("run") or "") for s in kani_job["steps"]]
+disk_checks = [i for i, run in enumerate(kani_runs) if "require-free-disk.sh" in run]
+assert len(disk_checks) == 1 and "if" not in kani_job["steps"][disk_checks[0]], "formal-kani.yml: one unconditional free disk check"
+assert disk_checks[0] < min(i for i, s in enumerate(kani_job["steps"]) if "rust-toolchain@" in s.get("uses", "") or "KANI_HOME" in kani_runs[i]), (
+    "formal-kani.yml: check the free disk space before installing Rust and Kani")
 # Another runner of the same machine may be using the shared Rust toolchains.
 for name in ("KANI_HOME", "RUSTUP_HOME", "CARGO_TARGET_DIR"):
     assert kani_job["env"][name].startswith("${{ github.workspace }}/"), f"formal-kani.yml: {name} must stay in the workspace"
@@ -988,6 +1003,9 @@ expect_promote_fail("wrong hash in meta.json", lambda s: write_entry(s, h_web, [
 expect_promote_fail("stray filename", lambda s: (write_entry(s, h_web, [(".turbo/turbo-web.log", b"ok", tarfile.REGTYPE)]), (s / "evil.sh").write_text("rm -rf /")))
 expect_promote_fail("injected sbom entry", lambda s: write_entry(s, h_sbom, [(".turbo/turbo-sbom.log", b"sbom", tarfile.REGTYPE)]))
 PY
+
+echo "=== 2b4. Kani lock, quiet machine and proof schedule (extracted script, stubbed cargo) ==="
+bash tests/ci/test-formal-kani.sh "$WF_SCRIPTS/formal-kani-verify.sh"
 
 rm -rf "$WF_SCRIPTS"
 trap - EXIT

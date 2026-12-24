@@ -17,6 +17,7 @@ rm -rf "$RESULTS"
 mkdir -p "$RESULTS"
 KANI_MEMORY_LIMIT_KB="${KANI_MEMORY_LIMIT_KB:-12582912}"
 CARGO_BIN="${CARGO_BIN:-cargo}"
+TIME_BIN="${TIME_BIN:-/usr/bin/time}"
 
 # Frozen proof inventory. Any source proof added or removed must update this table deliberately.
 declare -A PACKAGE=(
@@ -69,9 +70,11 @@ declare -A COVERS=(
   [kani_fanout_split_preserves_every_digit]=2
 )
 
-# Measured heavy proofs are run one at a time. Remaining proofs are grouped by package and
-# launched concurrently, which avoids duplicate package metadata writes while using all four CPUs.
+# Measured slow or memory-hungry proofs are run one at a time. Remaining proofs are grouped by package
+# and launched concurrently, which avoids duplicate package metadata writes while sharing the CPUs.
 declare -A HEAVY=(
+  [kani_cache_key_injective_across_tenants_and_repos]=1
+  [kani_bloom_position_in_bounds]=1
   [kani_apply_inherit_false_severs_previous_role]=1
   [kani_service_never_admin_in_scope_or_path]=1
   [kani_descendant_bounds_match_slash_prefix]=1
@@ -90,20 +93,22 @@ if [[ "${#discovered[@]}" -ne "${#expected[@]}" || "$proof_count" -ne "${#expect
 fi
 
 run_one() {
-  local harness=$1 package=${PACKAGE[$1]} log="$RESULTS/$1.log" time_file="$RESULTS/$1.time" start end rc=0 raw_rc=0
+  local harness=$1 jobs=$2 package=${PACKAGE[$1]} log="$RESULTS/$1.log" time_file="$RESULTS/$1.time" start end rc=0 raw_rc=0
   start=$(date +%s%N)
   local harness_target="$TARGET/$package"
   mkdir -p "$harness_target"
   echo "BEGIN $harness"
   set +e
-  runner=(timeout --signal=TERM --kill-after=20s "${KANI_TIMEOUT_SECONDS:-300}s")
+  # 4.5 times the slowest proof in CI (93 s, run 51586100581). test-formal-kani.sh checks that four
+  # proofs can reach this limit without exhausting the 90 minutes of the job.
+  runner=(timeout --signal=TERM --kill-after=20s "${KANI_TIMEOUT_SECONDS:-420}s")
   if command -v prlimit >/dev/null 2>&1; then
     runner=(prlimit "--as=$((KANI_MEMORY_LIMIT_KB * 1024))" -- "${runner[@]}")
   fi
   "${runner[@]}" \
-    /usr/bin/time -v -o "$time_file" \
-    env CARGO_TARGET_DIR="$harness_target" "$CARGO_BIN" --locked kani --manifest-path "$SERVER/Cargo.toml" -p "$package" \
-      --harness "$harness" --jobs 4 --output-format terse 2>&1 | tee "$log"
+    "$TIME_BIN" -v -o "$time_file" \
+    env CARGO_TARGET_DIR="$harness_target" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$jobs}" "$CARGO_BIN" --locked kani --manifest-path "$SERVER/Cargo.toml" -p "$package" \
+      --harness "$harness" --jobs "$jobs" --output-format terse 2>&1 | tee "$log"
   raw_rc=${PIPESTATUS[0]}
   rc=$raw_rc
   set -e
@@ -149,8 +154,9 @@ done
 # Kani mutates package-local build metadata, so proofs sharing a package are serialized.
 # Different packages still run in parallel. Heavy proofs never overlap each other.
 run_serial() {
-  local rc=0 h
-  for h in "$@"; do run_one "$h" || rc=1; done
+  local jobs=$1 rc=0 h
+  shift
+  for h in "$@"; do run_one "$h" "$jobs" || rc=1; done
   return "$rc"
 }
 light_acl=() light_core=() light_engine=()
@@ -161,13 +167,21 @@ for h in "${light[@]}"; do
     gitfacet-engine) light_engine+=("$h") ;;
   esac
 done
+# The lanes that run together share the CPUs. CBMC solves one harness on one thread, so the limit
+# mostly bounds the rustc processes of the compilation (CARGO_BUILD_JOBS, unless already set).
+cpus=$(nproc)
+lanes=$(( (${#light_acl[@]} > 0) + (${#light_core[@]} > 0) + (${#light_engine[@]} > 0) ))
+light_jobs=$(( lanes > 0 && cpus > lanes ? cpus / lanes : 1 ))
+light_jobs=${KANI_LIGHT_JOBS:-$light_jobs}
+heavy_jobs=${KANI_HEAVY_JOBS:-$cpus}
+echo "$cpus CPUs: $lanes light lanes with $light_jobs jobs each, then heavy proofs one at a time with $heavy_jobs jobs"
 pids=()
-if ((${#light_acl[@]})); then run_serial "${light_acl[@]}" & pids+=("$!"); fi
-if ((${#light_core[@]})); then run_serial "${light_core[@]}" & pids+=("$!"); fi
-if ((${#light_engine[@]})); then run_serial "${light_engine[@]}" & pids+=("$!"); fi
+if ((${#light_acl[@]})); then run_serial "$light_jobs" "${light_acl[@]}" & pids+=("$!"); fi
+if ((${#light_core[@]})); then run_serial "$light_jobs" "${light_core[@]}" & pids+=("$!"); fi
+if ((${#light_engine[@]})); then run_serial "$light_jobs" "${light_engine[@]}" & pids+=("$!"); fi
 failed=0
 for p in "${pids[@]}"; do wait "$p" || failed=1; done
-for h in "${heavy[@]}"; do run_one "$h" || failed=1; done
+for h in "${heavy[@]}"; do run_one "$h" "$heavy_jobs" || failed=1; done
 
 printf '\nKani harness results\n'
 printf 'harness\tresult\ttime_ms\tpeak_rss_kb\tcovers\n'

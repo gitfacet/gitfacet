@@ -741,6 +741,7 @@
         "tests/ci/**",
         "dist/**",
         "deploy/runner/Dockerfile",
+        "formal/scripts/**",
         "infra/**",
         ".trivyignore.yaml",
         "scripts/ai-review/**",
