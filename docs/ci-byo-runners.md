@@ -244,7 +244,9 @@ piping it into the CLI.
 Python 3 with pip and venv, GCC, Make, Git, OpenSSH, curl, jq and the usual archive tools. Jobs run as
 `runner` (UID 10001) and can install more: `pip install` and `npm install -g` work directly, and
 `sudo` needs no password. Run `sudo apt-get update` before `sudo apt-get install`, because the image
-ships no package lists. Nothing installed by a job reaches the next one.
+ships no package lists. To use pnpm or Yarn, run `sudo corepack enable`. The prefix that lets
+`npm install -g` work without `sudo` is set in `~/.npmrc`: append to that file instead of replacing it.
+Nothing installed by a job reaches the next one.
 
 The security boundary is the same as for GitHub's `ubuntu-latest`: the single-use Firecracker microVM,
 and one Fly App per secrets folder. User `runner` inside the machine is not a boundary, so a job can

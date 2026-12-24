@@ -26,7 +26,6 @@ RUN groupadd --gid 10001 runner \
  && chmod 0440 /etc/sudoers.d/runner \
  && visudo -cf /etc/sudoers.d/runner \
  && printf '[global]\nbreak-system-packages = true\n' >/etc/pip.conf \
- && echo 'prefix=/home/runner/.local' >/usr/local/etc/npmrc \
  && ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
  && ln -s ../lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack
@@ -36,11 +35,8 @@ COPY --chmod=0555 entrypoint.sh /usr/local/bin/gitfacet-run
 ENV HOME=/home/runner PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 USER 10001:10001
 WORKDIR /home/runner
-# npm and corepack are also global packages of the job, so that it can upgrade them and run
-# `corepack enable` without sudo. The copies in /usr/local stay as they are.
+# In the user's npm configuration, so that `sudo npm install -g` still installs into /usr/local.
+# `corepack enable` writes to /usr/local/bin: it needs sudo, or `--install-directory ~/.local/bin`.
 RUN mkdir -p .local/bin .local/lib/node_modules \
- && ln -s /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack .local/lib/node_modules/ \
- && ln -s ../lib/node_modules/npm/bin/npm-cli.js .local/bin/npm \
- && ln -s ../lib/node_modules/npm/bin/npx-cli.js .local/bin/npx \
- && ln -s ../lib/node_modules/corepack/dist/corepack.js .local/bin/corepack
+ && echo 'prefix=/home/runner/.local' >.npmrc
 ENTRYPOINT ["/bin/bash", "-p", "/usr/local/bin/gitfacet-run"]

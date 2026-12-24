@@ -251,8 +251,9 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
       ...(runnerImage ? [
         '[[ $(id -u):$(id -g) == 10001:10001 ]]', "sudo -n true", '[[ $(sudo -n id -u) == 0 ]]',
         '[[ $(node -v) =~ ^v24\\. ]]', "npm -v >/dev/null",
-        // npm installs into ~/.local. No directory on the entrypoint's own PATH is writable.
+        // npm installs into ~/.local, or system-wide with sudo. No directory on the entrypoint's own PATH is writable.
         '[[ $(npm root -g) == "$HOME/.local/lib/node_modules" && -w $(npm root -g) && -w $HOME/.local/bin ]]',
+        '[[ $(sudo -n npm root -g) == /usr/local/lib/node_modules ]]',
         'for dir in /usr/local/bin /usr/local/lib/node_modules $(tr : " " <<<"${PATH#*:}"); do [[ ! -w $dir ]]; done',
         "python3 --version >/dev/null", "pip3 install --no-index pip >/dev/null",
         "git --version >/dev/null",
