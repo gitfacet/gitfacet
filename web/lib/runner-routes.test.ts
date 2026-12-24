@@ -91,7 +91,7 @@ before(async () => {
   }
   globalThis.fetch = async (input) => {
     const url = String(input);
-    if (url === "https://oidc.fly.io/mock-ci/.well-known/jwks.json") return Response.json({ keys: [{ ...fly.publicKey.export({ format: "jwk" }), kid: "fly", alg: "RS256" }] });
+    if (url === "https://oidc.fly.io/mock-ci/.well-known/jwks") return Response.json({ keys: [{ ...fly.publicKey.export({ format: "jwk" }), kid: "fly", alg: "RS256" }] });
     if (world.github && url.includes(world.github.on)) return world.github.answer();
     if (url.endsWith("/commits/main")) return new Response(world.sha);
     if (url.includes("/git/trees/")) return Response.json({ truncated: false, tree: Object.keys(world.files).map((path) => ({ path, type: "blob" })) });

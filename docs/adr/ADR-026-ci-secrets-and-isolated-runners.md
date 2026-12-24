@@ -117,7 +117,7 @@ provide the policy, write boundary and GitHub API integration on which a narrowe
    Dispatch inputs contain only an opaque `job_id`.
 
    The Fly runner obtains a native token through `/.fly/api/v1/tokens/oidc`. Verify RS256 or
-   ES256 against `https://oidc.fly.io/{org}/.well-known/jwks.json` with exact issuer
+   ES256 against `https://oidc.fly.io/{org}/.well-known/jwks` with exact issuer
    `https://oidc.fly.io/{org}`, audience, validity interval, `app_name` and `machine_id`.
    Persist the machine ID returned synchronously by Fly before accepting the claim. The claim
    atomically consumes the queued run after fresh authorization and workflow digest checks.

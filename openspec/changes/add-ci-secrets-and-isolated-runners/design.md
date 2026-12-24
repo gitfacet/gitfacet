@@ -306,7 +306,7 @@ bootstrapper's GitHub token has only `id-token: write`.
 Fly returns a machine ID synchronously. Store it on the queued run before accepting the claim.
 The runner posts `{aud}` to `http://localhost/v1/tokens/oidc` on `/.fly/api` and sends the JWT
 and opaque job ID to `/api/internal/ci/claim`. Validate the org slug before fetching
-`https://oidc.fly.io/{org}/.well-known/jwks.json` with a five-second timeout, five-minute
+`https://oidc.fly.io/{org}/.well-known/jwks` with a five-second timeout, five-minute
 issuer-specific cache and refresh on unknown key ID. Require RS256 or ES256, issuer
 `https://oidc.fly.io/{org}`, exact audience, valid time window and exact `app_name` and
 `machine_id`. Reject unbound runs. Both providers recheck the active target, workflow digest,
