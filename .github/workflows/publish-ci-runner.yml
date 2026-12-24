@@ -96,7 +96,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          # Registry credentials stay in a private directory removed at the end of the step. The empty
+          # configuration has no Docker context, so name the daemon that the previous steps used.
+          DOCKER_HOST=$(docker context inspect --format '{{.Endpoints.docker.Host}}')
+          export DOCKER_HOST
+          DOCKER_CONFIG=$(mktemp -d "${RUNNER_TEMP:-/tmp}/docker-config.XXXXXX")
+          chmod 700 "$DOCKER_CONFIG"
+          export DOCKER_CONFIG
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           docker push "$IMAGE"
           ref=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE" | grep -E "^ghcr\.io/$IMAGE_REPO@sha256:[0-9a-f]{64}$" | head -n 1 || true)
           if [[ -z "$ref" ]]; then
@@ -118,6 +126,5 @@ jobs:
         env:
           BUILDER: ${{ steps.remote_buildkit.outputs.builder }}
         run: |
-          docker logout ghcr.io || true
           docker image rm "$IMAGE" || true
           if [ -n "$BUILDER" ]; then docker buildx rm "$BUILDER" || true; fi
