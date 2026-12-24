@@ -8,9 +8,14 @@ export HOME="${HOME:-/home/runner}"
 ci_url=${GITFACET_CI_URL%/}
 http=(curl -q -fsS --max-time 30 -H 'Content-Type: application/json' --data-binary @-)
 
+# On a Fly Machine the socket is root:root 0755, and connecting to it takes write access.
+# Only this request runs as root. sudo resets the environment, so it gets none of the job's secrets.
+fly_socket=${FLY_API_SOCKET:-/.fly/api}
+fly_http=("${http[@]}")
+if [[ -S $fly_socket && ! -w $fly_socket ]]; then fly_http=(sudo -n "${http[@]}"); fi
 # The Fly socket returns a JWT. Also accept the JSON token envelope.
 raw=$(jq -nc --arg aud "${GITFACET_OIDC_AUDIENCE:-gitfacet-ci}" '{aud:$aud}' |
-  "${http[@]}" --unix-socket "${FLY_API_SOCKET:-/.fly/api}" http://localhost/v1/tokens/oidc)
+  "${fly_http[@]}" --unix-socket "$fly_socket" http://localhost/v1/tokens/oidc)
 oidc=$(jq -Rer '. as $raw | try (fromjson | if type == "string" then . else .token // .value end) catch $raw' <<<"$raw")
 # A fast boot can precede the commit of the machine id returned by Fly.
 for attempt in 1 2 3 4 5; do

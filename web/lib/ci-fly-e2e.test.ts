@@ -151,11 +151,18 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
     const signed = parts.map(p => Buffer.from(JSON.stringify(p)).toString("base64url")).join(".");
     res.end(signed + "." + sign("sha256", Buffer.from(signed), key.privateKey).toString("base64url"));
   }, join(root, "fly.sock"));
+  // As on a real Fly Machine, the socket is root:root 0755 in the container: the runner user cannot
+  // connect to it. A container changes the owner, because this process may not run as root.
+  if (runnerImage) {
+    chmodSync(socket, 0o755);
+    execFileSync("docker", ["run", "--rm", "--network=none", "--platform", imagePlatform!, "--user=0",
+      "--mount", "type=bind,src=" + socket + ",dst=/.fly/api", "--entrypoint=chown", runnerImage, "0:0", "/.fly/api"]);
+  }
   const load = async (field: string, id: string) => (await pg.query<CiRun>("SELECT * FROM ci_runs WHERE " + field + "=$1", [id])).rows[0] ?? null;
   let received = "";
   const ciUrl = await listen(async (req, res) => {
     res.setHeader("Content-Type", "application/json");
-    if (req.url === "/.well-known/jwks.json") {
+    if (req.url === "/.well-known/jwks") {
       res.end(JSON.stringify({ keys: [{ ...key.publicKey.export({ format: "jwk" }), kid: "runner", alg: "RS256" }] }));
       return;
     }
@@ -176,8 +183,8 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
         mintIdToken: (current, now) => current.job_name === "fail" ? claimIdToken(current, { issuer: "https://app.example.test", now }, { NODE_ENV: "production" }) : idToken,
         flyAudience: audience,
         oidc: { fetch: async (url, init) => {
-          assert.equal(url, issuer + "/.well-known/jwks.json");
-          return fetch(ciUrl + "/.well-known/jwks.json", init);
+          assert.equal(url, issuer + "/.well-known/jwks");
+          return fetch(ciUrl + "/.well-known/jwks", init);
         } },
       }, input);
       await check("running");
@@ -237,7 +244,6 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
       // The image is linux/amd64: leave it time to run emulated on an arm64 machine.
       const options = { cwd: mkdtempSync(join(root, "job-")), timeout: runnerImage ? 80000 : 20000 };
       // The optional Linux container pass uses the built image's actual non-root entrypoint.
-      if (runnerImage) chmodSync(socket, 0o666); // Mounted alone from a private 0700 directory.
       const child = runnerImage ? spawn("docker", [
         "run", "--rm", "--network=host", "--platform", imagePlatform!,
         "--mount", "type=bind,src=" + socket + ",dst=/.fly/api",
@@ -280,7 +286,8 @@ sys.stdout.write(out + short)
       '[[ $PATH == "$HOME/.local/bin:"* ]]',
       // The toolchain that the published image promises to every job.
       ...(runnerImage ? [
-        '[[ $(id -u):$(id -g) == 10001:10001 ]]', "sudo -n true", '[[ $(sudo -n id -u) == 0 ]]',
+        '[[ $(id -u):$(id -g) == 10001:10001 ]]', "sudo -n true",
+        '[[ $(stat -c %u:%g:%a /.fly/api) == 0:0:755 && ! -w /.fly/api ]]', '[[ $(sudo -n id -u) == 0 ]]',
         '[[ $(node -v) =~ ^v24\\. ]]', "npm -v >/dev/null",
         // npm installs into ~/.local, or system-wide with sudo. No directory on the entrypoint's own PATH is writable.
         '[[ $(npm root -g) == "$HOME/.local/lib/node_modules" && -w $(npm root -g) && -w $HOME/.local/bin ]]',

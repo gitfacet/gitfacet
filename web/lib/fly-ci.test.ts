@@ -139,7 +139,7 @@ test("Fly OIDC scopes keys by org and enforces JWT signature, time, audience, ap
     return raw + "." + sign("sha256", Buffer.from(raw), { key: keys.privateKey, dsaEncoding: "ieee-p1363" }).toString("base64url");
   };
   const opts = { now: () => clock, fetch: async (url: string) => {
-    assert.equal(url, issuer + "/.well-known/jwks.json");
+    assert.equal(url, issuer + "/.well-known/jwks");
     calls++;
     return Response.json({ keys: [{ ...keys.publicKey.export({ format: "jwk" }), alg: "ES256", kid }] });
   } };

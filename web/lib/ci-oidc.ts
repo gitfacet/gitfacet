@@ -55,7 +55,7 @@ type FlyExpected = { org: string; app_name: string; machine_id: string; audience
 export async function verifyFlyCiOidcToken(token: string, expected: FlyExpected, opts: CiOidcOptions = {}) {
   if (!FLY_ORG.test(expected.org) || !expected.app_name || !expected.machine_id?.trim()) throw new Error("Invalid Fly identity");
   const issuer = "https://oidc.fly.io/" + expected.org;
-  const claims = await signedClaims(token, issuer + "/.well-known/jwks.json", opts);
+  const claims = await signedClaims(token, issuer + "/.well-known/jwks", opts);
   const now = expected.now ?? Math.floor((opts.now?.() ?? Date.now()) / 1000);
   if (claims.iss !== issuer || claims.aud !== (expected.audience?.trim() || flyAudience(process.env)) ||
       typeof claims.exp !== "number" || !Number.isFinite(claims.exp) || claims.exp <= now ||
