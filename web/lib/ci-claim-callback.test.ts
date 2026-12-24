@@ -1,13 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { claimFailure, loadClaimMain, type ClaimMainDeps } from "./ci-claim-main.ts";
 import { claimCiJob, claimVerifiedRun, CiClaimRefused, type CiClaimDeps } from "./ci-claim-service.ts";
 import { callbackCiJob, CiCallbackRefused, timedOutCiRun } from "./ci-callback-service.ts";
 import { resetCiOidcCacheForTests } from "./ci-oidc.ts";
 import { deriveSecretRunnerRepo } from "./ci-runners.ts";
+import { CiJobOidcNotConfiguredError } from "./ci-job-oidc.ts";
 import { poolTarget } from "./ci-provider.ts";
 import { parseCiWorkflow, workflowDigest } from "./ci-workflow.ts";
-import { buildModel } from "./model.ts";
+import { ForbiddenError, UnavailableError } from "./errors.ts";
+import { CiRunnerNotConfiguredError } from "./github-ci-config.ts";
+import { GitHubReadError } from "./github.ts";
+import { buildModel, UnreadableModelError } from "./model.ts";
 import { dispatchDigest, type CiRun } from "./ci-dispatch.ts";
 
 function signJwt(privateKey: ReturnType<typeof generateKeyPairSync>["privateKey"], kid: string, claims: Record<string, unknown>): string {
@@ -254,6 +259,15 @@ test("mutual GitHub OIDC claim verifies JWKS + rotation, binds run_id atomically
   await assert.rejects(() => claimCiJob(makeDeps(), { job_id: storedRun.job_id, oidc_token: rotatedJwt }), CiClaimRefused);
   assert.equal(storedRun.status, "refused");
 
+  // A refusal found while reading main closes the run. An outage leaves it queued, for another claim.
+  const reading = (error: Error) => claimCiJob(makeDeps({ loadMain: async () => { throw error; } }), { job_id: storedRun.job_id, oidc_token: rotatedJwt });
+  storedRun = baseRun();
+  closedRefusedCount = 0;
+  await assert.rejects(reading(new Error("connection timeout")), /connection timeout/);
+  assert.deepEqual([closedRefusedCount, storedRun.status], [0, "queued"]);
+  await assert.rejects(reading(new CiClaimRefused()), CiClaimRefused);
+  assert.deepEqual([closedRefusedCount, storedRun.status], [1, "refused"]);
+
   // 7. Failing JWT mint never consumes the queued run
   storedRun = baseRun();
   let consumeCalled = 0;
@@ -321,6 +335,74 @@ test("a pool claim passes the same guards, and keeps the run when no identity ca
     loadMain: async () => ({ model: shadowed, workflowText, workflowPath: "app/.gitfacet/ci.yaml", cloneUrl: "", upstreamRepo: "", machineId: "mch_prod" }),
   }), CiClaimRefused);
   assert.deepEqual([consumed, refused], [1, 5]);
+  // While reading main: only a refusal closes the run.
+  await assert.rejects(claim({}, { ...unreachable, loadMain: async () => { throw new GitHubReadError(502, "GitHub API error: 502"); } }), GitHubReadError);
+  assert.deepEqual([consumed, refused], [1, 5]);
+  await assert.rejects(claim({}, { ...unreachable, loadMain: async () => { throw new CiClaimRefused(); } }), CiClaimRefused);
+  assert.deepEqual([consumed, refused], [1, 6]);
+});
+
+test("reading main refuses what is missing or invalid, and lets outages through", async () => {
+  const model = await makeModel();
+  const run = {
+    workspace_id: "w", repo_id: "r", workflow_dir: "app", agent_identity: "agent-prod", secrets_from: "app/prod",
+    runner_provider: "github_byo", runner_org: "Customer-CI", runner_repo: "ci-1", runner_installation_id: 9,
+  } as CiRun;
+  const row = { org_id: "org_1", slug: "acme", storage_provider: "managed_github", storage_org: "storage", storage_repo_name: "r-1", repo_slug: "app", github_repo: "" };
+  const reader = { loadHead: async () => ({ sha: "head", model }), readText: async (sha: string, path: string) => `${sha}:${path}` };
+  const load = (change: Partial<ClaimMainDeps<string>> = {}) => loadClaimMain({
+    row: async () => row, repo: async (org: string, repo: string) => `${org}/${repo}`, reader: async () => reader,
+    runner: async () => ({ provider: "github_byo" as const, org: "customer-ci", repoName: "ci-1", installationId: 9 }),
+    machine: async (_: CiRun, sub: string) => sub, gatewayUrl: () => "https://git.test", ...change,
+  }, run);
+
+  assert.deepEqual(await load(), {
+    model, workflowText: "head:app/.gitfacet/ci.yaml", workflowPath: "app/.gitfacet/ci.yaml", machineId: "mch_prod",
+    upstreamRepo: "storage/r-1", cloneUrl: "https://git.test/acme/app.git",
+  });
+  const byo = await load({ row: async () => ({ ...row, storage_provider: "byo_github", github_repo: "Acme/Brain" }) });
+  assert.deepEqual([byo.upstreamRepo, byo.cloneUrl], ["Acme/Brain", "https://git.test/acme/gh/Acme/Brain.git"]);
+
+  const invalid = structuredClone(model);
+  invalid.perms["app/prod"].text += "grants: [\n";
+  const target = { provider: "github_byo" as const, org: "customer-ci", repoName: "ci-1", installationId: 9 };
+  const refused: [string, Partial<ClaimMainDeps<string>>][] = [
+    ["no repository row", { row: async () => null }],
+    ["disabled or unknown repository", { repo: async () => null }],
+    ["another provider", { runner: async () => ({ ...target, provider: "fly" }) }],
+    ["another runner repository", { runner: async () => ({ ...target, repoName: "ci-2" }) }],
+    ["another organization", { runner: async () => ({ ...target, org: "evil" }) }],
+    ["another installation", { runner: async () => ({ ...target, installationId: 10 }) }],
+    ["invalid .permissions", { reader: async () => ({ ...reader, loadHead: async () => ({ sha: "head", model: invalid }) }) }],
+    ["no service account", { machine: async () => null }],
+  ];
+  for (const [name, change] of refused) await assert.rejects(load(change), CiClaimRefused, name);
+
+  // The same rule wherever the error comes from.
+  const permanent = [
+    new CiClaimRefused(), new ForbiddenError(), new CiRunnerNotConfiguredError(), new UnreadableModelError("bad YAML"),
+    ...[404, 409, 422].map((status) => new GitHubReadError(status, "missing")),
+  ];
+  const transient = [
+    new Error("timeout exceeded when trying to connect"), new TypeError("fetch failed"), new UnavailableError("github"),
+    ...[401, 403, 408, 429, 500, 502, 503, 504].map((status) => new GitHubReadError(status, "unavailable")),
+  ];
+  const sources = (error: Error): Partial<ClaimMainDeps<string>>[] => {
+    const fail = async () => { throw error; };
+    return [{ row: fail }, { repo: fail }, { runner: fail }, { reader: fail }, { machine: fail },
+      { reader: async () => ({ ...reader, loadHead: fail }) }, { reader: async () => ({ ...reader, readText: fail }) }];
+  };
+  for (const error of permanent) for (const change of sources(error)) await assert.rejects(load(change), CiClaimRefused, error.message);
+  for (const error of transient) for (const change of sources(error)) await assert.rejects(load(change), (thrown) => thrown === error, error.message);
+});
+
+test("a failed claim answers 403 for a refusal, and 503 when the job is still waiting", (t) => {
+  const logged = t.mock.method(console, "error", () => undefined);
+  assert.deepEqual(claimFailure(new CiClaimRefused()), { status: 403, body: { error: "claim_refused" } });
+  assert.equal(logged.mock.callCount(), 0);
+  assert.deepEqual(claimFailure(new CiJobOidcNotConfiguredError()), { status: 503, body: { error: "ci_job_oidc_not_configured" } });
+  assert.deepEqual(claimFailure(new Error("connect postgres://u:p@db")), { status: 503, body: { error: "ci_claim_unavailable" } });
+  assert.equal(logged.mock.callCount(), 2);
 });
 
 test("callback enforces single-use token hash, charges capped minutes, syncs check_runs and detects timeouts", async () => {

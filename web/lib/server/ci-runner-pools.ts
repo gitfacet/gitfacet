@@ -102,8 +102,8 @@ export async function revokeRunner(tx: Queryable, workspaceId: string, poolId: s
   return rows.length === 1;
 }
 
-/** Spends the token and stores the runner in one transaction. Null for any unusable token. */
-export async function registerRunner(tx: Queryable, input: RegisterInput): Promise<{ runner_id: string; pool_id: string; workspace_id: string } | null> {
+/** Spends the token and stores the runner in one transaction. Null for any unusable token. `gave_key`: the pool now encrypts for this runner's key. */
+export async function registerRunner(tx: Queryable, input: RegisterInput): Promise<{ runner_id: string; pool_id: string; workspace_id: string; gave_key: boolean } | null> {
   const { rows: [token] } = await tx.query<{ pool_id: string; workspace_id: string }>(
     `UPDATE ci_runner_registration_tokens t SET used_at=now() FROM ci_runner_pools p
      WHERE t.token_hash=$1 AND t.used_at IS NULL AND t.expires_at > now() AND ($2 OR NOT t.ephemeral_only)
@@ -112,15 +112,14 @@ export async function registerRunner(tx: Queryable, input: RegisterInput): Promi
   if (!token) return null;
   const key = input.encryption_public_key_b64;
   // The first lasting runner gives a pool its key. An ephemeral one would take the key with it.
-  if (key && !input.ephemeral) {
-    await tx.query("UPDATE ci_runner_pools SET encryption_key_id=$2, encryption_public_key_b64=$3 WHERE id=$1 AND encryption_public_key_b64 IS NULL",
-      [token.pool_id, encryptionKeyId(key), key]);
-  }
+  const gaveKey = !!key && !input.ephemeral && (await tx.query(
+    "UPDATE ci_runner_pools SET encryption_key_id=$2, encryption_public_key_b64=$3 WHERE id=$1 AND encryption_public_key_b64 IS NULL RETURNING id",
+    [token.pool_id, encryptionKeyId(key), key])).rows.length === 1;
   const { rows: [runner] } = await tx.query<{ id: string }>(
     `INSERT INTO ci_runners(pool_id,workspace_id,name,ephemeral,labels,signing_public_key_b64,encryption_public_key_b64)
      VALUES($1,$2,$3,$4,$5::jsonb,$6,$7) RETURNING id`,
     [token.pool_id, token.workspace_id, input.name, input.ephemeral, JSON.stringify(input.labels ?? []), input.signing_public_key_b64, key ?? null]);
-  return { runner_id: runner.id, pool_id: token.pool_id, workspace_id: token.workspace_id };
+  return { runner_id: runner.id, pool_id: token.pool_id, workspace_id: token.workspace_id, gave_key: gaveKey };
 }
 
 export async function loadActiveRunner(db: Queryable, runnerId: string): Promise<Runner | null> {

@@ -1,15 +1,18 @@
 import "server-only";
 import type { PoolSettingsDeps } from "../ci-runner-pool-settings";
 import { jobOidcKey } from "../ci-job-oidc";
+import { auditRequest } from "./audit-request";
 import { createPool, disablePool, getPool, listPools, listRunners, mintRegistrationToken, revokeRunner, updatePool } from "./ci-runner-pools";
 import { query, withTransaction } from "./db";
 import { currentSession } from "./session";
 import { store } from "./store";
 
-export async function poolSettingsDeps(): Promise<PoolSettingsDeps> {
+export async function poolSettingsDeps(req: Request): Promise<PoolSettingsDeps> {
   const db = { query };
+  const session = await currentSession();
   return {
-    session: await currentSession(),
+    session,
+    audit: (event) => auditRequest(req, session, event),
     appUrl: process.env.APP_URL,
     requireOidcKey: () => { jobOidcKey(); },
     async store(orgId) {

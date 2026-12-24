@@ -14,7 +14,7 @@ import { PUSH_FAILURE_TEXT, type PushFailure } from "@/lib/permissions-edit";
 import type { RepoRecord } from "@/lib/store";
 import { gatewayUrl, githubApiUrl } from "./env";
 import { readTokenForRepo } from "./github-token";
-import { findOrgRepoById } from "./repo-access";
+import { findReadyRepo } from "./repo-access";
 import { store } from "./store";
 import { mintIdentityToken } from "./session";
 import { gatewayCommit } from "../gateway-commit";
@@ -40,8 +40,8 @@ export async function writableRepo(
   id: string,
   caller: { sub: string; emails: string[] },
 ): Promise<{ repo: RepoRecord; deps: IdentityDeps } | Response> {
-  const repo = await findOrgRepoById(orgId, id).catch(() => null);
-  if (!repo || !repo.enabled || (repo.storageProvider === "managed_github" && repo.provisioningState !== "ready")) return fail(404, "not_found", "Not found");
+  const repo = await findReadyRepo(orgId, id).catch(() => null);
+  if (!repo) return fail(404, "not_found", "Not found");
   const workspace = await store.getWorkspaceByOrg(orgId).catch(() => null);
   if (!workspace) return fail(404, "not_found", "Not found");
   if (caller.emails.length === 0) {
@@ -150,8 +150,8 @@ export async function readableRepo(
   orgId: string,
   id: string,
 ): Promise<{ repo: RepoRecord; deps: IdentityReadDeps } | Response> {
-  const repo = await findOrgRepoById(orgId, id).catch(() => null);
-  if (!repo || !repo.enabled || (repo.storageProvider === "managed_github" && repo.provisioningState !== "ready")) return fail(404, "not_found", "Not found");
+  const repo = await findReadyRepo(orgId, id).catch(() => null);
+  if (!repo) return fail(404, "not_found", "Not found");
   try {
     return { repo, deps: await readDepsFor(repo) };
   } catch (err) {

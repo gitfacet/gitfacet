@@ -562,6 +562,36 @@ assert "needs.gate.outputs.changed == 'true'" in " ".join(str(cd_saas_jobs["depl
 assert "needs.smoke-staging.result == 'success'" in " ".join(str(cd_saas_jobs["deploy-production"].get("if") or "").split())
 (out / "cd-saas-gate.sh").write_text(saas_gate_run, encoding="utf-8")
 
+# Runner release: only the two publishing jobs can write anywhere, and they run no repository code.
+release_runner = workflows["release-runner.yml"]
+rr_jobs = release_runner["jobs"]
+rr_write = {"publish": {}, "publish-image": {"packages": "write"}}
+assert release_runner.get("permissions") == {"contents": "read"}
+assert (release_runner.get("on") or {}).get("push") == {"tags": ["runner-v*"]}
+assert set(release_runner["on"]) == {"push", "workflow_dispatch"}
+assert set(rr_jobs) == {"version", "build", "image", "package"} | set(rr_write)
+for job_id, job in rr_jobs.items():
+    assert job.get("permissions") == rr_write.get(job_id, {"contents": "read"}), f"release-runner:{job_id}: permissions"
+    checkouts = [s for s in job["steps"] if str(s.get("uses") or "").startswith("actions/checkout")]
+    assert not (checkouts and job_id in rr_write), f"release-runner:{job_id}: a publishing job must not check out code"
+    assert all((s.get("with") or {}).get("persist-credentials") is False for s in checkouts), f"release-runner:{job_id}: checkout credentials"
+    assert ("secrets." in json.dumps(job)) == (job_id == "publish"), f"release-runner:{job_id}: secrets"
+assert rr_jobs["publish"].get("environment") == "cli-release"
+assert "image" in rr_jobs["publish"]["needs"] and "publish" in rr_jobs["publish-image"]["needs"]
+rr_publish = "\n".join(str(s.get("run") or "") for s in rr_jobs["publish"]["steps"])
+# install.sh of the CLI follows the latest release of the same repository.
+assert "--latest=false" in rr_publish, "release-runner: a runner release must not become the latest one"
+assert "--clobber" not in rr_publish, "release-runner: a published version is never replaced"
+
+# The runner image builds from the same pinned bases as the distributable image.
+def pins(path, pattern):
+    return dict(re.findall(pattern, pathlib.Path(path).read_text(encoding="utf-8"), re.M))
+versions_env = pins("dist/versions.env", r"^([A-Z_]+)=(\S+)$")
+runner_pins = pins("deploy/runner/Dockerfile", r"^ARG ([A-Z_]+)=(\S+)$")
+assert set(runner_pins) == {"RUST_TAG", "RUST_DIGEST", "ALPINE_TAG", "ALPINE_DIGEST"}, sorted(runner_pins)
+for key, value in runner_pins.items():
+    assert versions_env.get(key) == value, f"deploy/runner/Dockerfile: {key} differs from dist/versions.env"
+
 print("Workflow invariants OK:", sorted(workflows.keys()))
 PY
 

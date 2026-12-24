@@ -11,6 +11,7 @@
     "formal": "bash tests/ci/tasks.sh run formal",
     "server-rust": "bash tests/ci/tasks.sh run server-rust",
     "cli-rust": "bash tests/ci/tasks.sh run cli-rust",
+    "runner-rust": "bash tests/ci/tasks.sh run runner-rust",
     "rust-deps": "bash tests/ci/tasks.sh run rust-deps",
     "e2e-phase0": "bash tests/ci/tasks.sh run e2e-phase0",
     "e2e-core": "bash tests/ci/tasks.sh run e2e-core",

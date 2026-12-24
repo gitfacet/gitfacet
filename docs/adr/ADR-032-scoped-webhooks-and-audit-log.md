@@ -81,7 +81,7 @@ fail until the webhooks are recreated. To change one webhook's secret, delete it
 | Area | Actions |
 |---|---|
 | Team | invitation created or revoked; member joined, role changed, removed or left |
-| CI | runner organization connected or removed |
+| CI | runner organization connected or removed; runner pool created, updated or disabled, its encryption key changed, a registration token issued; runner registered or revoked |
 | Pull requests | merge protections changed or reset |
 | Webhooks | created, updated, deleted, tested, redelivered |
 

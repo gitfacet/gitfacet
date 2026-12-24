@@ -510,8 +510,11 @@ test("only a workspace admin, from the app's origin, manages the pools of their 
   const ws = await workspace(), other = await workspace();
   const foreign = await pool(other), foreignRunner = await runner(other, foreign.id);
   const origin = "https://app.example.test";
+  // The content of each event is tested on the real routes, in runner-routes.test.ts.
+  const audited: string[] = [];
   const deps = (role = "org:admin", change: Partial<PoolSettingsDeps> = {}): PoolSettingsDeps => ({
     session: { userId: "user_alice", orgId: "org_1", orgRole: role }, appUrl: origin, requireOidcKey() {},
+    audit: async (event) => { audited.push(event.action); },
     store: async () => ({
       list: () => pools.listPools(db, ws.id), get: (p) => pools.getPool(db, ws.id, p), runners: (p) => pools.listRunners(db, ws.id, p),
       async create(input, user) {
@@ -549,4 +552,5 @@ test("only a workspace admin, from the app's origin, manages the pools of their 
   ] as const) assert.equal((await call(method, route, body)).status, 404, `${method} ${JSON.stringify(route)}`);
   assert.ok(await foreignRunner.load());
   assert.equal((await call("DELETE", { poolId: made.id })).status, 200);
+  assert.deepEqual(audited, ["runner_pool.created", "runner_pool.registration_token_issued", "runner_pool.registration_token_issued", "runner_pool.disabled"]);
 });

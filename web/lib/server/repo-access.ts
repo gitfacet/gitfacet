@@ -17,6 +17,12 @@ export async function findOrgRepoById(orgId: string, id: string): Promise<RepoRe
   return ws && repo && repo.workspaceId === ws.id ? repo : null;
 }
 
+/** Same, when it is enabled and its storage is ready. A database error propagates: it is not a missing repository. */
+export async function findReadyRepo(orgId: string, id: string): Promise<RepoRecord | null> {
+  const repo = await findOrgRepoById(orgId, id);
+  return repo?.enabled && (repo.storageProvider !== "managed_github" || repo.provisioningState === "ready") ? repo : null;
+}
+
 export async function findOrgManagedRepo(orgId: string, repoSlug: string): Promise<RepoRecord | null> {
   const ws = await store.getWorkspaceByOrg(orgId);
   if (!ws) return null;

@@ -21,7 +21,7 @@ OUT="$REPO_ROOT/.ci-out"
 mkdir -p "$OUT/locks"
 
 # Every task of a full run (pull request); `sbom` is added on pushes to main.
-TASKS="formal server-rust cli-rust rust-deps e2e-phase0 e2e-core e2e-oidc e2e-multitenant dist-checks
+TASKS="formal server-rust cli-rust runner-rust rust-deps e2e-phase0 e2e-core e2e-oidc e2e-multitenant dist-checks
 e2e-security-1 e2e-security-2 e2e-load-1 e2e-load-2 e2e-load-3 image-scan public-export public-sync workflow-lint web idp"
 
 # Commands the tasks expect on the machine (GitHub's ubuntu-latest has them all). The workflow
@@ -238,6 +238,13 @@ task_cli-rust() {
   compute 4 cargo test --locked --no-run
   cargo test --locked
 }
+task_runner-rust() {
+  cd runner
+  cargo fmt --check
+  compute 4 cargo clippy --all-targets --locked -- -D warnings
+  compute 4 cargo test --locked --no-run
+  cargo test --locked
+}
 task_rust-deps() {
   local ignores=() id d audit_log audit_rc try
   while IFS= read -r id; do
@@ -258,10 +265,12 @@ task_rust-deps() {
   rm -f "$audit_log"
   [ "$audit_rc" -eq 0 ] || return "$audit_rc"
   endgroup
-  group "cargo audit cli"
-  (cd cli && cargo audit --no-fetch --deny warnings "${ignores[@]}")
-  endgroup
-  for d in server cli; do
+  for d in cli runner; do
+    group "cargo audit $d"
+    (cd "$d" && cargo audit --no-fetch --deny warnings "${ignores[@]}")
+    endgroup
+  done
+  for d in server cli runner; do
     cargo deny --manifest-path "$d/Cargo.toml" --config deny.toml check advisories bans licenses sources
   done
 }
@@ -528,7 +537,7 @@ task_idp() {
 # --- Tools each task needs (the workflow installs only what the tasks to run need) ---------------
 needs() {
   case "$1" in
-    server-rust | cli-rust | e2e-core | e2e-oidc) echo rust ;;
+    server-rust | cli-rust | runner-rust | e2e-core | e2e-oidc) echo rust ;;
     formal) echo rust node lean ;;
     rust-deps) echo rust cargo-tools ;;
     e2e-phase0 | e2e-multitenant | public-sync) echo docker ;;

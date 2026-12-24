@@ -5,6 +5,23 @@ import { parentDir, rootAdmins } from "./acl.ts";
 import { IDENTITIES_PATH, USERS_PATH } from "./identities.ts";
 import { parseDirectory, parseList, parsePermissions } from "./parse.ts";
 
+/** The files were read, but no model can be built from them. Reading the same commit again gives the same answer. */
+export class UnreadableModelError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "UnreadableModelError";
+  }
+}
+
+/** Most mistakes are reported in the model. Some YAML, such as an undefined alias, makes the parser throw. */
+function parsed<T>(path: string, parse: () => T): T {
+  try {
+    return parse();
+  } catch (cause) {
+    throw new UnreadableModelError(`${path} can't be read: ${(cause as Error).message}`, { cause });
+  }
+}
+
 export async function buildModel(entries: Entry[], read: (path: string) => Promise<string>): Promise<RepoModel> {
   const all: Entry[] = [{ path: "", type: "dir" }, ...entries.filter((e) => e.path !== "")];
   const files = all.filter((e) => e.type === "file").map((e) => e.path);
@@ -23,7 +40,7 @@ export async function buildModel(entries: Entry[], read: (path: string) => Promi
   const perms: Record<string, PermFile> = {};
   permPaths.forEach((p, i) => {
     const dir = parentDir(p);
-    perms[dir] = parsePermissions(dir, p, permTexts[i]);
+    perms[dir] = parsed(p, () => parsePermissions(dir, p, permTexts[i]));
   });
   // Orphan entry check (guardrail #7 in the spec).
   const fileSet = new Set(files);
@@ -36,9 +53,9 @@ export async function buildModel(entries: Entry[], read: (path: string) => Promi
 
   const groups: Record<string, string[]> = {};
   groupPaths.forEach((p, i) => {
-    groups[p.replace(/^\.org\/groups\//, "").replace(/\.ya?ml$/, "")] = parseList(groupTexts[i], "members");
+    groups[p.replace(/^\.org\/groups\//, "").replace(/\.ya?ml$/, "")] = parsed(p, () => parseList(groupTexts[i], "members"));
   });
 
-  const directory = parseDirectory(usersText);
+  const directory = parsed(directoryPath ?? IDENTITIES_PATH, () => parseDirectory(usersText));
   return { entries: all, perms, org: { admins: rootAdmins(perms[""], groups, directory), groups, directory, directoryPath } };
 }
