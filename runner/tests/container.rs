@@ -12,6 +12,8 @@ set -euo pipefail
 printf '%s\n' "$*" | tr '\n' ' ' >>"$FAKE_STATE/argv"; echo >>"$FAKE_STATE/argv"
 case $1 in
   version) exit 0 ;;
+  info)
+    if [[ -e "$FAKE_STATE/security-options" ]]; then cat "$FAKE_STATE/security-options"; else exit 1; fi ;;
   image) exit 1 ;;
   pull) exit 0 ;;
   create)
@@ -90,6 +92,8 @@ fn no_secret_reaches_the_engine_command_line() {
     let argv = fake.read("argv");
     assert!(argv.contains("pull --quiet registry.example/ci:1"));
     assert!(argv.contains("--cap-drop=ALL"));
+    // Only Docker is asked whether it is rootless.
+    assert!(!argv.lines().any(|line| line.starts_with("info ")));
     for hidden in [
         "line-one",
         "line-two",
@@ -121,6 +125,43 @@ fn container_is_removed_when_it_cannot_be_created() {
     assert!(logs.contains("no space left"), "{logs}");
     assert!(fake.read("removed").contains("gfct-"));
     fake.mock.assert_no_job_left_behind();
+}
+
+#[test]
+fn container_user_follows_the_docker_mode() {
+    // SAFETY: these calls have no preconditions and cannot fail.
+    let own = unsafe { format!("--user={}:{}", libc::geteuid(), libc::getegid()) };
+    for (security_options, user) in [
+        (
+            Some("name=seccomp,profile=builtin\nname=rootless\nname=cgroupns\n"),
+            "--user=0:0",
+        ),
+        (Some("name=seccomp,profile=builtin\n"), own.as_str()),
+        // `docker info` fails.
+        (None, own.as_str()),
+    ] {
+        let fake = Fake::new("docker");
+        if let Some(options) = security_options {
+            std::fs::write(fake.state.join("security-options"), options).unwrap();
+        }
+        fake.mock.offer("cat hello.txt", json!({}));
+        fake.run(&[]);
+        assert_eq!(
+            fake.mock.callback(),
+            ("success".to_owned(), "hello from the repo\n".to_owned())
+        );
+        let argv = fake.read("argv");
+        let create = argv.lines().find(|l| l.starts_with("create ")).unwrap();
+        let users: Vec<&str> = create
+            .split(' ')
+            .filter(|a| a.starts_with("--user"))
+            .collect();
+        assert_eq!(users, [user], "{security_options:?}");
+        assert!(create.contains("--cap-drop=ALL"));
+        let infos = argv.lines().filter(|l| l.starts_with("info ")).count();
+        assert_eq!(infos, 1, "{argv}");
+        fake.mock.assert_no_job_left_behind();
+    }
 }
 
 /// `GFCT_TEST_IMAGE=debian:bookworm-slim GFCT_TEST_WORK_DIR=$HOME/tmp cargo test -- --ignored`

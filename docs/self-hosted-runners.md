@@ -54,6 +54,9 @@ job runs with the runner's user id and without Linux capabilities, so `apt-get i
 work: choose an `image` that already contains the tools, plus `bash`. `/tmp` is a 512 MB memory
 filesystem that allows execution, because many build tools run what they write there.
 
+With rootless Docker, the job sees itself as user 0. That is still the runner's own unprivileged user
+on the machine, not root, and the job has no capabilities there either.
+
 The clone and the image pull have 4 minutes together, separate from the job's `timeout_minutes`.
 
 ## Install
@@ -62,7 +65,10 @@ Create a registration token for your runner pool in GitFacet. Pass it through th
 `GFCT_RUNNER_TOKEN` environment variable rather than `--token`: other users of a machine can read
 command lines.
 
-The machine needs `git`, and Docker or Podman for the container executors.
+The machine needs `git`, and Docker or Podman for the container executors. Rootless Docker and
+rootless Podman work without extra options: start the runner directly on the machine, as the user who
+owns the rootless engine. The systemd unit and the Compose file below are written for the system-wide
+Docker daemon.
 
 ### From a release
 
@@ -77,7 +83,7 @@ Archives exist for `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` (bo
 [systemd unit](../deploy/runner/gfct-runner.service) and the license:
 
 ```bash
-version=0.1.0
+version=0.1.1
 archive="gfct-runner-v$version-x86_64-unknown-linux-musl.tar.gz"
 curl -fsSL --remote-name-all \
   "https://github.com/gitfacet/homebrew-tap/releases/download/runner-v$version/{$archive,SHA256SUMS}"
@@ -305,7 +311,7 @@ What the runner does not do for you:
   it with a firewall or a network policy.
 - **Resources.** CPU, memory and disk are not limited per job. Set limits on the machine or the pod.
 - **The Docker socket** gives its holder root on the machine. Dedicate the machine to CI, or use
-  rootless Podman.
+  rootless Docker or rootless Podman.
 - **`SIGKILL` or a power loss** stops the runner before it can clean up. With Docker, look for leftovers
   with `docker ps --filter label=com.gitfacet.runner.job`.
 
