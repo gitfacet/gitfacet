@@ -248,6 +248,9 @@ ships no package lists. To use pnpm or Yarn, run `sudo corepack enable`. The pre
 `npm install -g` work without `sudo` is set in `~/.npmrc`: append to that file instead of replacing it.
 Nothing installed by a job reaches the next one.
 
+A job ends when its shell exits. Background processes that still hold its output, such as `npm start &`,
+then have 2 seconds to finish. What they write later is dropped, and they are killed.
+
 The security boundary is the same as for GitHub's `ubuntu-latest`: the single-use Firecracker microVM,
 and one Fly App per secrets folder. User `runner` inside the machine is not a boundary, so a job can
 become root there and read everything the machine holds, including its declared secrets.

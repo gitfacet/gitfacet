@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { createHash, generateKeyPairSync, randomInt, randomUUID, sign } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -89,6 +89,10 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
   git("-C", "repo", "-c", "user.name=CI", "-c", "user.email=ci@example.test", "commit", "-qm", "source");
   const head = git("-C", "repo", "rev-parse", "HEAD");
   const token = randomUUID(), idToken = randomUUID();
+  // Durations no other process has, to find these two in the machine's process list. They outlast the
+  // time limit of a runner process, so a runner that waits for them fails.
+  const lingering = [1, 2].map(n => `10${n}.${randomInt(1e8, 1e9)}`);
+  const alive = (duration: string) => execFileSync("ps", ["-axo", "args"], { encoding: "utf8" }).split("\n").includes("sleep " + duration);
   const jobEnv = { GREETING: "it's $HOME\n\ttwo lines\n", EMPTY: "" };
   const basic = Buffer.from("gfct:" + token).toString("base64");
   let packs = 0;
@@ -239,10 +243,17 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
       res.end(JSON.stringify({ id: machine }));
     }
   });
-  for (const version of ["v1", "v2"]) {
-    const failing = version === "v1";
-    const name = failing ? "fail" : "deploy";
-    const commands = failing ? '[[ $PATH == "$(printenv HOME)/.local/bin:"* ]]\n[[ ! -v GITFACET_ID_TOKEN ]] && echo NO_IDENTITY\nfalse\necho DEPLOY' : [
+  for (const [version, name] of [["v1", "fail"], ["v2", "deploy"], ["v3", "linger"]]) {
+    const failing = name === "fail";
+    const commands = name === "linger" ? [
+      // Both keep the job's output open. The second one runs as root, out of reach of the runner's signals.
+      `sh -c 'echo BACKGROUND; exec sleep ${lingering[0]}' &`,
+      ...(runnerImage ? [`sudo -n sleep ${lingering[1]} &`] : []),
+      // Like `tee`, still has output to write when the shell exits.
+      "exec > >(sleep 0.5; cat)",
+      `until ps -axo args | grep -qx 'sleep ${lingering[0]}'; do sleep 0.1; done`,
+      "echo LAST",
+    ].join("\n") : failing ? '[[ $PATH == "$(printenv HOME)/.local/bin:"* ]]\n[[ ! -v GITFACET_ID_TOKEN ]] && echo NO_IDENTITY\nfalse\necho DEPLOY' : [
       '[[ ! -v ORPHAN && ! -v GITFACET_JOB_ID && ! -v CALLBACK_TOKEN && ! -v GITFACET_TOKEN ]]',
       '! (exec 3<&3) 2>/dev/null',
       '[[ $(cat source.txt) == pinned && $(git rev-parse HEAD) == ' + head + ' ]]',
@@ -305,7 +316,11 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
     assert.equal(logs, received);
     assert.doesNotMatch(logs, /DEPLOY/);
     if (failing) assert.equal(logs.trim(), "NO_IDENTITY");
-    if (!failing) {
+    if (name === "linger") {
+      assert.equal(logs, "BACKGROUND\nLAST\n");
+      assert.deepEqual(lingering.filter(alive), []);
+    }
+    if (name === "deploy") {
       const secretLines = pem.trim().split("\n");
       for (const line of [...secretLines, token, basic, idToken]) assert.ok(!logs.includes(line));
       assert.ok(!logs.includes(secretLines[1].slice(0, 6)));
@@ -319,5 +334,5 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
     assert.equal((await pg.query("SELECT 1 FROM ci_run_logs")).rows.length, 0);
   }
   assert.ok(packs >= 2);
-  assert.deepEqual(images, ["ghcr.io/gitfacet/ci-runner:v1", "ghcr.io/gitfacet/ci-runner:v2"]);
+  assert.deepEqual(images, ["v1", "v2", "v3"].map(version => "ghcr.io/gitfacet/ci-runner:" + version));
 });
