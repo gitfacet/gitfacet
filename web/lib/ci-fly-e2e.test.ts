@@ -26,6 +26,7 @@ import { CiRunNotFound, getCiRunLogs } from "./ci-runs-service.ts";
 import { bindFlyMachine, completeCiRun, consumeCiRun, insertCiRun, purgeCiLogs, readCiLogs } from "./server/ci-lifecycle.ts";
 
 const script = fileURLToPath(new URL("../../ci-runner/entrypoint.sh", import.meta.url));
+const runnerImage = process.env.GITFACET_TEST_RUNNER_IMAGE;
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 
 async function read(req: IncomingMessage) {
@@ -35,7 +36,7 @@ async function read(req: IncomingMessage) {
 }
 
 // Only a guard against a hang: starting PGlite takes most of the run and can exceed a minute on a
-// busy runner. Each runner process keeps its own 20 s limit below.
+// busy runner. Each runner process keeps its own shorter limit below.
 test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and filtered PR checks", { timeout: 180000 }, async t => {
   const root = mkdtempSync(join(tmpdir(), "gfct-"));
   t.after(() => rmSync(root, { force: true, recursive: true }));
@@ -217,14 +218,14 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
       const injected = Object.fromEntries(processes[0].secrets.map(({ env_var, name }) => [env_var, vault.get(name)]));
       const childEnv = { ...env, ...injected, FLY_API_SOCKET: socket, PATH: process.env.PATH, HOME: root };
       assert.ok(!("ORPHAN" in childEnv));
-      const imageId = process.env.GITFACET_TEST_RUNNER_IMAGE;
-      const options = { cwd: mkdtempSync(join(root, "job-")), timeout: 20000 };
+      // The image is linux/amd64: leave it time to run emulated on an arm64 machine.
+      const options = { cwd: mkdtempSync(join(root, "job-")), timeout: runnerImage ? 80000 : 20000 };
       // The optional Linux container pass uses the built image's actual non-root entrypoint.
-      if (imageId) chmodSync(socket, 0o666); // Mounted alone from a private 0700 directory.
-      const child = imageId ? spawn("docker", [
+      if (runnerImage) chmodSync(socket, 0o666); // Mounted alone from a private 0700 directory.
+      const child = runnerImage ? spawn("docker", [
         "run", "--rm", "--network=host",
         "--mount", "type=bind,src=" + socket + ",dst=/.fly/api",
-        ...Object.keys({ ...env, ...injected }).flatMap(key => ["-e", key]), imageId,
+        ...Object.keys({ ...env, ...injected }).flatMap(key => ["-e", key]), runnerImage,
       ], { ...options, env: { ...process.env, ...env, ...injected } }) : spawn("bash", [script], { ...options, env: childEnv });
       let stderr = "";
       child.stderr.on("data", data => { stderr += data; });
@@ -242,6 +243,14 @@ test("Fly Machines runs the OCI entrypoint against native OIDC, Git HTTP, CI and
       '[[ $(printf %s "$SSH_KEY" | sha256sum | cut -d" " -f1) == ' + sha(pem) + ' ]]',
       '[[ $(printf %s "$GREETING" | sha256sum | cut -d" " -f1) == ' + sha(jobEnv.GREETING) + ' && -v EMPTY && -z $EMPTY ]]',
       '[[ $(printf %s "$GITFACET_ID_TOKEN" | sha256sum | cut -d" " -f1) == ' + sha(idToken) + ' ]]',
+      '[[ $PATH == "$HOME/.local/bin:"* ]]',
+      // The toolchain that the published image promises to every job.
+      ...(runnerImage ? [
+        '[[ $(id -u):$(id -g) == 10001:10001 ]]', "sudo -n true", '[[ $(sudo -n id -u) == 0 ]]',
+        '[[ $(node -v) =~ ^v24\\. ]]', "npm -v >/dev/null", '[[ -w $(npm root -g) ]]',
+        "python3 --version >/dev/null", "pip3 install --no-index pip >/dev/null",
+        "git --version >/dev/null",
+      ] : []),
       'echo "$GITFACET_ID_TOKEN"',
       'printf %s "$SSH_KEY" >&2', 'echo ' + token, 'echo ' + basic, "echo OK",
       'python3 -c \'import os,sys; sys.stdout.write("A"*1048540 + os.environ["SSH_KEY"].splitlines()[1] + "B"*2000000)\'',

@@ -1,15 +1,35 @@
-ARG ALPINE_TAG=3.22
-ARG ALPINE_DIGEST=sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
-FROM alpine:${ALPINE_TAG}@${ALPINE_DIGEST}
-RUN apk add --no-cache \
-    bash=5.2.37-r0 \
-    ca-certificates=20261020-r0 \
-    coreutils=9.7-r1 \
-    curl=8.14.1-r4 \
-    git=2.49.1-r0 \
-    jq=1.8.2-r0 \
-    python3=3.12.16-r0 \
-    && adduser -D -u 10001 runner
+# GitFacet managed runner: the root filesystem of one ephemeral Fly Machine per job.
+# Both base images are multi-arch indexes pinned by digest. Fly runs linux/amd64.
+ARG NODE_TAG=24.24.0-bookworm-slim
+ARG NODE_DIGEST=sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
+ARG UBUNTU_TAG=24.04
+ARG UBUNTU_DIGEST=sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+
+FROM node:${NODE_TAG}@${NODE_DIGEST} AS node
+
+FROM ubuntu:${UBUNTU_TAG}@${UBUNTU_DIGEST}
+# Ubuntu removes superseded package versions from its archive, so exact pins would break the build.
+# The published image digest is what fixes the versions a job gets.
+RUN export DEBIAN_FRONTEND=noninteractive \
+ && apt-get update \
+ && apt-get upgrade -y \
+ && apt-get install -y --no-install-recommends \
+    bash ca-certificates coreutils curl g++ gcc git gzip jq libc6-dev make openssh-client \
+    pkg-config python3 python3-pip python3-venv sudo tar unzip xz-utils zip \
+ && rm -rf /var/lib/apt/lists/*
+# As on GitHub's ubuntu-latest, `pip install` and `npm install -g` also work without sudo.
+RUN groupadd --gid 10001 runner \
+ && useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash runner \
+ && echo 'runner ALL=(ALL) NOPASSWD:ALL' >/etc/sudoers.d/runner \
+ && chmod 0440 /etc/sudoers.d/runner \
+ && visudo -cf /etc/sudoers.d/runner \
+ && printf '[global]\nbreak-system-packages = true\n' >/etc/pip.conf \
+ && ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+ && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+ && ln -s ../lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack \
+ && chown -R runner:runner /usr/local/bin /usr/local/share
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node --chown=10001:10001 /usr/local/lib/node_modules /usr/local/lib/node_modules
 COPY --chmod=0555 entrypoint.sh /usr/local/bin/gitfacet-run
 USER 10001:10001
 WORKDIR /home/runner
