@@ -124,7 +124,7 @@ enum AdminWorkspaceCommand {
     List,
 }
 
-fn call(api: &ApiArgs, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
+pub fn call(api: &ApiArgs, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
     Session::open(api)?.call(method, path, body.as_ref())
 }
 
@@ -137,11 +137,11 @@ fn role(item: &Value) -> String {
 }
 
 /// Day of an ISO date.
-fn day(item: &Value, key: &str) -> String {
+pub fn day(item: &Value, key: &str) -> String {
     text(item, key).chars().take(10).collect()
 }
 
-fn each(value: &Value, key: &str, empty: &str, line: impl Fn(&Value) -> String) {
+pub fn each(value: &Value, key: &str, empty: &str, line: impl Fn(&Value) -> String) {
     let items = value[key].as_array().map(Vec::as_slice).unwrap_or_default();
     if items.is_empty() {
         println!("{empty}");

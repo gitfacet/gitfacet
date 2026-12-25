@@ -294,6 +294,71 @@ Tokens are kept in `hosts.json` (0600), never printed, and only sent to the web
 address they were made for, over HTTPS (plain HTTP on loopback only). Redirects
 are refused. Service accounts cannot use these commands.
 
+## `gfct runner`: self-hosted runner pools
+
+Workspace admins manage [self-hosted runners](../docs/self-hosted-runners.md) from
+a terminal, with the same sign-in and options as the commands above. Name the
+workspace with `--workspace` (`-w`), or once with `GF_WORKSPACE`.
+
+```bash
+export GF_WORKSPACE=acme
+
+gfct runner pool list
+gfct runner pool create --name gpu --label gpu --label linux   # prints a registration token
+gfct runner pool get <pool-id>
+gfct runner pool update <pool-id> --label gpu                  # replaces all the labels
+gfct runner pool delete <pool-id>                              # disables the pool
+
+gfct runner token create <pool-id>                             # a token for one more runner
+gfct runner list <pool-id>
+gfct runner revoke <pool-id> <runner-id>
+```
+
+- Without `--label`, a new pool gets its own name as its label.
+- `pool update --encryption-public-key` deletes the secrets stored for the
+  previous key. Deposit them again.
+- `pool delete` revokes the pool's runners, cancels its waiting jobs and deletes
+  its secrets.
+
+**Registration tokens are shown only once.** Each one registers one runner and
+expires after an hour. `gfct` does not save it. `pool create` and `token create`
+print the token alone on standard output and everything else on standard error,
+so a script can hand it to `gfct-runner` without showing it:
+
+```bash
+# On the machine that will run the jobs
+GFCT_RUNNER_TOKEN="$(gfct runner token create <pool-id>)" \
+  gfct-runner register --url https://gitfacet.com --name "$(hostname)"
+gfct-runner run
+```
+
+`gfct` does not need to be on that machine: create the token elsewhere and pass
+it in `GFCT_RUNNER_TOKEN`. For a machine destroyed after one job, use a token that
+only registers single-use runners:
+
+```bash
+GFCT_RUNNER_TOKEN="$(gfct runner token create <pool-id> --ephemeral-only)" \
+  gfct-runner register --url https://gitfacet.com --name "$(hostname)" --ephemeral
+gfct-runner run --executor sandbox-shell
+```
+
+To create a pool, keep its id and register its first runner in one script, use
+`--json`. The variable then holds the token, so do not print it:
+
+```bash
+# Several runners share this key to read the pool's secrets
+KEY="$(gfct-runner keygen-encryption --out pool.key)"
+CREATED="$(gfct runner pool create --name gpu --encryption-public-key "$KEY" --json)"
+POOL_ID="$(jq -r .pool.id <<<"$CREATED")"
+GFCT_RUNNER_TOKEN="$(jq -r .registration_token <<<"$CREATED")" \
+  gfct-runner register --url https://gitfacet.com --name builder-1 --encryption-key-file pool.key
+unset CREATED
+```
+
+Whoever has `pool.key` can read the pool's secrets. See
+[one encryption key per pool](../docs/self-hosted-runners.md#one-encryption-key-per-pool)
+for where to keep it and when to delete it.
+
 ## Current identity and sign-out
 
 `whoami` reads the local `hosts.json` store without contacting the gateway. It reports the identity, issuer, OAuth client, token status, expiry, relative time, and refresh-token presence for every stored origin. Use `--url` to select one origin and `--json` for automation.
