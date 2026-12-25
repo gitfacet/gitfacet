@@ -61,7 +61,8 @@ The clone and the image pull have 4 minutes together, separate from the job's `t
 
 ## Install
 
-Create a registration token for your runner pool in GitFacet. Pass it through the
+Create a registration token for your runner pool in GitFacet, or with
+[`gfct runner token create`](../cli/README.md#gfct-runner-self-hosted-runner-pools). Pass it through the
 `GFCT_RUNNER_TOKEN` environment variable rather than `--token`: other users of a machine can read
 command lines.
 

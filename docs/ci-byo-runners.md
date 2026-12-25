@@ -34,6 +34,8 @@ The server needs `CI_JOB_OIDC_PRIVATE_KEY` (see [Job identity](#job-identity)).
 3. Use **Add one-job runner** for machines that are discarded after a job. GitFacet revokes such a
    runner when its job completes, times out or is refused.
 
+[`gfct runner`](../cli/README.md#gfct-runner-self-hosted-runner-pools) does the same from a terminal.
+
 Removing a label from a pool also withholds the jobs already waiting for it. A runner registered with
 `--labels` only receives jobs whose labels it has all been given. Without the option, it takes every
 job of its pool.

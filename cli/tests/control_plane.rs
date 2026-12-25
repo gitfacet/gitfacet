@@ -2,50 +2,20 @@
 //! code, `gfct workspace`, `invitation` and `admin`, the token exchange, and the guardrails (https,
 //! no redirect, private store, no token printed or sent to another origin).
 
+#[path = "control/fixture.rs"]
+mod fixture;
+
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
+use fixture::{
+    answer, gfct, gfct_env, hosts, jwt, now, ok, refused, stderr, stdout, temp_dir, token,
+    write_hosts, Answer, Mock, EMAIL,
+};
 use serde_json::{json, Value};
 
-const EMAIL: &str = "ada@acme.test";
 const NEWCOMER: &str = "new@acme.test";
-
-fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-}
-
-fn temp_dir() -> PathBuf {
-    static N: AtomicUsize = AtomicUsize::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "gfct-control-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).unwrap();
-    path
-}
-
-/// A token whose signature part is recognizable in any output.
-fn jwt(aud: &str, exp: i64, tag: &str) -> String {
-    token(
-        json!({ "sub": "user_1", "aud": [aud], "exp": exp, "email": EMAIL }),
-        tag,
-    )
-}
 
 /// The identity token `web` issues for Git.
 fn git_jwt(web: &str, tag: &str) -> String {
@@ -54,153 +24,6 @@ fn git_jwt(web: &str, tag: &str) -> String {
         json!({ "iss": iss, "sub": "user_1", "aud": "gfct", "exp": now() + 3600, "email": EMAIL }),
         tag,
     )
-}
-
-fn token(claims: Value, tag: &str) -> String {
-    format!(
-        "h.{}.{tag}",
-        URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes())
-    )
-}
-
-#[derive(Clone, Debug)]
-struct Request {
-    method: String,
-    path: String,
-    authorization: String,
-    body: String,
-}
-
-impl Request {
-    fn json(&self) -> Value {
-        serde_json::from_str(&self.body).unwrap_or_default()
-    }
-
-    fn form(&self, key: &str) -> Option<String> {
-        url::form_urlencoded::parse(self.body.as_bytes())
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.into_owned())
-    }
-}
-
-struct Answer {
-    status: u16,
-    headers: String,
-    body: Value,
-}
-
-fn answer(status: u16, body: Value) -> Answer {
-    Answer {
-        status,
-        headers: String::new(),
-        body,
-    }
-}
-
-struct Mock {
-    origin: String,
-    requests: Arc<Mutex<Vec<Request>>>,
-    stop: Arc<AtomicBool>,
-    server: Option<thread::JoinHandle<()>>,
-}
-
-impl Drop for Mock {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(server) = self.server.take() {
-            let _ = server.join();
-        }
-    }
-}
-
-impl Mock {
-    fn start(mut reply: impl FnMut(&str, &Request) -> Answer + Send + 'static) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (o, log, st) = (origin.clone(), requests.clone(), stop.clone());
-        let server = thread::spawn(move || {
-            while !st.load(Ordering::Relaxed) {
-                let mut stream = match listener.accept() {
-                    Ok((stream, _)) => stream,
-                    Err(_) => {
-                        thread::sleep(Duration::from_millis(5));
-                        continue;
-                    }
-                };
-                stream.set_nonblocking(false).unwrap();
-                let Some(request) = read_request(&mut stream) else {
-                    continue;
-                };
-                log.lock().unwrap().push(request.clone());
-                let a = reply(&o, &request);
-                let body = a.body.to_string();
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {} X\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    a.status,
-                    a.headers,
-                    body.len()
-                );
-            }
-        });
-        Self {
-            origin,
-            requests,
-            stop,
-            server: Some(server),
-        }
-    }
-
-    /// Requests received since the last call.
-    fn take(&self) -> Vec<Request> {
-        std::mem::take(&mut self.requests.lock().unwrap())
-    }
-
-    /// The only request received since the last call.
-    fn one(&self) -> Request {
-        let mut requests = self.take();
-        assert_eq!(requests.len(), 1, "{requests:?}");
-        requests.remove(0)
-    }
-}
-
-fn read_request(stream: &mut impl Read) -> Option<Request> {
-    let mut bytes = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let head_end = loop {
-        if let Some(i) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-            break i + 4;
-        }
-        match stream.read(&mut chunk).ok()? {
-            0 => return None,
-            n => bytes.extend_from_slice(&chunk[..n]),
-        }
-    };
-    let head = String::from_utf8_lossy(&bytes[..head_end]).into_owned();
-    let header = |name: &str| {
-        head.lines().find_map(|line| {
-            let (key, value) = line.split_once(':')?;
-            key.eq_ignore_ascii_case(name)
-                .then(|| value.trim().to_string())
-        })
-    };
-    let length: usize = header("content-length").map_or(0, |v| v.parse().unwrap());
-    while bytes.len() < head_end + length {
-        match stream.read(&mut chunk).ok()? {
-            0 => return None,
-            n => bytes.extend_from_slice(&chunk[..n]),
-        }
-    }
-    let mut first = head.split_whitespace();
-    Some(Request {
-        method: first.next()?.into(),
-        path: first.next()?.into(),
-        authorization: header("authorization").unwrap_or_default(),
-        body: String::from_utf8_lossy(&bytes[head_end..]).into_owned(),
-    })
 }
 
 /// The web app. Refresh tokens work once (`rt-1`, then `rt-2`...). An API route only answers to a
@@ -380,71 +203,6 @@ fn gateway(web: &Mock) -> Mock {
         ),
         _ => answer(404, json!({})),
     })
-}
-
-fn gfct_env(dir: &Path, args: &[&str], env: &[(&str, &str)], stdin: &str) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_gfct"));
-    cmd.args(args)
-        .env("GF_CONFIG_DIR", dir)
-        .env("GIT_CONFIG_GLOBAL", dir.join("gitconfig"))
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GF_API_URL")
-        .env_remove("GF_PROFILE")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (key, value) in env {
-        cmd.env(key, value);
-    }
-    let mut child = cmd.spawn().unwrap();
-    // A command that fails early closes its input.
-    let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
-    let out = child.wait_with_output().unwrap();
-    // Whatever the command and its outcome. `git-credential` is the one that hands out a token.
-    if !args.contains(&"git-credential") {
-        for text in [stdout(&out), stderr(&out)] {
-            assert!(
-                !text.contains("secret-"),
-                "token printed by {args:?}: {text}"
-            );
-            assert!(!text.contains("rt-"), "token printed by {args:?}: {text}");
-        }
-    }
-    out
-}
-
-fn gfct(dir: &Path, args: &[&str]) -> Output {
-    gfct_env(dir, args, &[], "")
-}
-
-fn stdout(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
-
-fn stderr(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stderr).into_owned()
-}
-
-fn ok(out: Output) -> String {
-    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
-    stdout(&out)
-}
-
-/// Standard error of a command that must fail.
-fn refused(out: Output) -> String {
-    assert!(!out.status.success(), "{}", stdout(&out));
-    assert_eq!(stdout(&out), "");
-    stderr(&out)
-}
-
-fn hosts(dir: &Path) -> Value {
-    serde_json::from_slice(&std::fs::read(dir.join("hosts.json")).unwrap()).unwrap()
-}
-
-fn write_hosts(dir: &Path, hosts: Value) {
-    let path = dir.join("hosts.json");
-    std::fs::write(&path, json!({ "hosts": hosts }).to_string()).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 /// A profile signed in to Git with a browser.

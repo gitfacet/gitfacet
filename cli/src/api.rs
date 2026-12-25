@@ -1,5 +1,5 @@
 //! Client of the web app's control-plane API (`<web origin>/api/v1`), used by `gfct workspace`,
-//! `gfct invitation` and `gfct admin`.
+//! `gfct invitation`, `gfct admin` and `gfct runner`.
 //!
 //! The API takes its own token (`aud` = `<web origin>/api/v1`), never the Git one. A profile signed
 //! in with a browser gets it from its refresh token (RFC 8707 `resource`); one signed in with an
@@ -38,7 +38,7 @@ pub struct ApiArgs {
     pub json: bool,
 }
 
-fn env_value(name: &str) -> Option<String> {
+pub fn env_value(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .map(|v| v.trim().to_string())

@@ -15,6 +15,7 @@ mod gitcmd;
 mod login;
 mod otp;
 mod pr;
+mod runner_cmd;
 mod secret;
 mod store;
 mod sync;
@@ -48,6 +49,8 @@ enum Command {
     Invitation(control::InvitationArgs),
     /// Enroll clients and list workspaces (GitFacet admins only).
     Admin(control::AdminArgs),
+    /// Manage the runner pools of a workspace, their tokens and their runners (workspace admins).
+    Runner(runner_cmd::RunnerArgs),
     /// Validate permission files in a repository tree.
     Validate(validate::ValidateArgs),
     /// Manage write-only CI secrets.
@@ -133,6 +136,7 @@ fn main() -> ExitCode {
         Command::Workspace(args) => control::workspace(args),
         Command::Invitation(args) => control::invitation(args),
         Command::Admin(args) => control::admin(args),
+        Command::Runner(args) => runner_cmd::run(args),
         Command::Auth { command } => match command {
             AuthCommand::Signup(args) => otp::signup(args),
             AuthCommand::Login(args) if args.otp => otp::login(args),
