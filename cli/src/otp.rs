@@ -27,7 +27,7 @@ pub struct SignupArgs {
     /// Gateway or web address (e.g. https://git.acme.test).
     #[arg(long)]
     pub url: String,
-    /// Email address that was invited or enrolled.
+    /// Your email address: the code is sent there.
     #[arg(long)]
     pub email: String,
     /// Your name, as teammates will see it.
@@ -105,7 +105,7 @@ fn run(json: bool, request: Request) -> Result<ExitCode> {
             )
         );
         if done["scope"] == "onboarding" {
-            println!("You are in no workspace yet: see `gfct invitation list`, or `gfct workspace create`.");
+            println!("You are in no workspace yet: see `gfct invitation list`, or run `gfct workspace create` once a GitFacet admin has approved your account.");
         }
         println!(
             "This sign-in lasts an hour. For Git access, run `gfct auth login --url {}`.",

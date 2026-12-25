@@ -79,7 +79,12 @@ pub struct AdminArgs {
 
 #[derive(Subcommand)]
 enum AdminCommand {
-    /// Manage enrollments: each lets one person sign up and create one workspace.
+    /// List the accounts waiting for approval, newest first.
+    ///
+    /// They signed up on their own and cannot create a workspace yet. Approve one with
+    /// `gfct admin enrollment create --email <email>`.
+    Pending,
+    /// Manage enrollments: each lets one person create one workspace.
     Enrollment {
         #[command(subcommand)]
         command: EnrollmentCommand,
@@ -95,7 +100,7 @@ enum AdminCommand {
 enum EnrollmentCommand {
     /// List enrollments, newest first.
     List,
-    /// Enroll someone and email them the link.
+    /// Enroll someone, or approve an account of `gfct admin pending`, and email them the link.
     Create {
         #[arg(long)]
         email: String,
@@ -269,6 +274,21 @@ pub fn admin(args: AdminArgs) -> Result<ExitCode> {
         }
     };
     match args.command {
+        AdminCommand::Pending => finish(
+            api.json,
+            call(api, Method::GET, "/admin/pending-users", None),
+            |value| {
+                each(value, "users", "No account is waiting for approval.", |u| {
+                    let name = Some(text(u, "name")).filter(|n| !n.is_empty());
+                    format!(
+                        "{}  {}  signed up {}",
+                        text(u, "email"),
+                        name.as_deref().unwrap_or("-"),
+                        day(u, "created_at")
+                    )
+                })
+            },
+        ),
         AdminCommand::Workspace {
             command: AdminWorkspaceCommand::List,
         } => finish(

@@ -83,8 +83,8 @@ impl Web {
                         ..answer(429, json!({ "error": "slow_down" }))
                     },
                     _ => answer(
-                        403,
-                        json!({ "error": "invite_only", "message": "GitFacet is invite-only." }),
+                        404,
+                        json!({ "error": "no_account", "message": "There is no account for this email yet. Sign up first." }),
                     ),
                 },
                 ("POST", "/api/v1/auth/otp/verify") => {
@@ -175,6 +175,13 @@ fn control_plane(method: &str, path: &str) -> Answer {
             answer(200, json!({ "workspace": workspace, "joined": true }))
         }
         ("POST", "/invitations/-inv1/reject") => answer(200, json!({ "rejected": true })),
+        ("GET", "/admin/pending-users") => answer(
+            200,
+            json!({ "users": [
+                { "id": "user_2", "email": NEWCOMER, "name": "New\u{1b}[31m Comer", "created_at": "2026-12-25T10:00:00.000Z" },
+                { "id": "user_3", "email": "quiet@acme.test", "name": "", "created_at": "2026-12-24T10:00:00.000Z" },
+            ] }),
+        ),
         ("GET", "/admin/enrollments") => answer(200, json!({ "enrollments": [enrollment] })),
         ("POST", "/admin/enrollments") => answer(
             201,
@@ -392,11 +399,10 @@ fn a_code_that_cannot_be_used_leaves_nothing_behind() {
     assert!(err.contains("--yes"), "{err}");
     assert!(web.take().is_empty());
 
-    let err = refused(run(
-        &["--email", "who@acme.test", "--code-stdin", "--yes"],
-        "",
-    ));
-    assert!(err.contains("invite-only"), "{err}");
+    let login = ["auth", "login", "--otp", "--url", &gw.origin];
+    let who = ["--email", "who@acme.test", "--code-stdin", "--yes"];
+    let err = refused(gfct_env(&dir, &[&login[..], &who].concat(), &[], ""));
+    assert!(err.contains("Sign up first"), "{err}");
     let err = refused(run(
         &["--email", "busy@acme.test", "--code-stdin", "--yes"],
         "",
@@ -692,6 +698,23 @@ fn invitation_commands() {
 fn admin_commands() {
     let web = web();
     let dir = signed_in("http://127.0.0.1:9", &web);
+    let out = ok(gfct(&dir, &["admin", "pending"]));
+    assert!(!out.contains('\u{1b}'), "{out}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    assert!(lines[0].starts_with(&format!("{NEWCOMER}  New")), "{out}");
+    assert!(lines[0].ends_with("  signed up 2026-12-25"), "{out}");
+    assert_eq!(lines[1], "quiet@acme.test  -  signed up 2026-12-24");
+    let out = ok(gfct(&dir, &["admin", "--json", "pending"]));
+    let body: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(body["users"][0]["email"], NEWCOMER);
+    assert_eq!(body["users"][0]["id"], "user_2");
+    let help = ok(gfct(&dir, &["admin", "pending", "--help"]));
+    assert!(
+        help.contains("gfct admin enrollment create --email <email>"),
+        "{help}"
+    );
+    web.take();
     assert_eq!(
         ok(gfct(&dir, &["admin", "enrollment", "list"])),
         format!("-pabc  {NEWCOMER}  pending  expires 2027-01-08  -\n")

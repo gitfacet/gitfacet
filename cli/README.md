@@ -244,7 +244,7 @@ These commands manage a GitFacet web app from a terminal. They work on a server
 without a browser, using a 6-digit code sent by email.
 
 ```bash
-# First time: your email must have been invited or enrolled
+# First time: anyone can create an account
 gfct auth signup --url https://git.gitfacet.com --email ada@acme.test --name "Ada Lovelace"
 # Later
 gfct auth login --otp --url https://git.gitfacet.com --email ada@acme.test
@@ -253,6 +253,10 @@ gfct auth login --otp --url https://git.gitfacet.com --email ada@acme.test
 `--url` takes the gateway or the web address. From a script, pass the code on
 standard input with `--code-stdin`, and `--yes` to accept a gateway you have not
 signed in to before.
+
+**Your first workspace needs an approval.** During the beta, a GitFacet admin
+approves each new account before it can create a workspace, and emails you when
+yours is ready. Joining a team that invited you needs no approval.
 
 **What a code sign-in gives.** One hour of access to the commands below, and no
 Git access. `gfct auth whoami` shows it as `mode: email_code`. For Git, run
@@ -263,7 +267,7 @@ needed.
 ```bash
 gfct workspace list
 gfct workspace check-handle acme
-gfct workspace create --name "Acme" --slug acme      # uses up your enrollment
+gfct workspace create --name "Acme" --slug acme      # once your account is approved
 gfct workspace update acme --name "Acme Inc." --new-slug acme-inc
 
 gfct invitation list                                 # invitations sent to your email
@@ -271,6 +275,8 @@ gfct invitation accept <id>
 gfct invitation reject <id>
 
 # Platform admins only; anyone else gets "not found"
+gfct admin pending                                   # accounts waiting for approval
+gfct admin enrollment create --email ada@acme.test   # approve one: it may create a workspace
 gfct admin enrollment list
 gfct admin enrollment create --email bob@acme.test --note "Pilot"   # --no-email: only print the link
 gfct admin enrollment resend <id>
