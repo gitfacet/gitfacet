@@ -1289,7 +1289,7 @@
     "kind": "api-route",
     "surface": "auth",
     "auth": "none (rate-limited email code)",
-    "tenantGuard": "Invitation, enrollment or verified account required for the email",
+    "tenantGuard": "Open for signup, with per-IP and per-email rate limits; signin requires an existing verified account; creating a workspace still requires an approved enrollment, and joining one an invitation",
     "aclGuard": "n/a",
     "originGuard": "exempt-email-code",
     "contentExposure": "none"
@@ -1299,7 +1299,7 @@
     "kind": "api-route",
     "surface": "auth",
     "auth": "Better Auth email code",
-    "tenantGuard": "Invitation, enrollment or verified account required for the email",
+    "tenantGuard": "Valid 6-digit code required, with per-IP and per-email rate limits; drops the sign-in session and issues an onboarding-scoped token to a user without a workspace; creating a workspace still requires an approved enrollment, and joining one an invitation",
     "aclGuard": "n/a",
     "originGuard": "exempt-email-code",
     "contentExposure": "none"

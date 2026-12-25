@@ -63,6 +63,7 @@ const sendSignInCode = (email: string) => authCall("/email-otp/send-verification
 const signInByCode = (email: string, otp = emails.get(email)) => authCall("/sign-in/email-otp", { email, otp });
 const userOf = async (email: string) => (await rows<{ id: string; emailVerified: boolean }>(`SELECT id, "emailVerified" FROM "user" WHERE email = $1`, [email]))[0];
 const passwordsOf = (userId: string) => count(`"account" WHERE "userId" = $1 AND "providerId" = 'credential'`, [userId]);
+const providersOf = async (userId: string) => (await rows<{ key: string }>(`SELECT "providerId" || ':' || "accountId" AS key FROM "account" WHERE "userId" = $1 ORDER BY 1`, [userId])).map((a) => a.key.replace(`:${userId}`, ""));
 const isPending = async (email: string) => (await listPendingAccounts()).some((a) => a.email === email);
 const cookiesOf = (res: Response) => res.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
 const wrong = (code: string) => (code === "000000" ? "000001" : "000000");
@@ -74,8 +75,14 @@ async function signInWithGithub() {
   return server.auth().handler(new Request(`${ORIGIN}/api/auth/callback/github?code=x&state=${state}`, { headers: { cookie: cookiesOf(start) } }));
 }
 const hasSession = (res: Response) => /session_token=[^;]/.test(cookiesOf(res));
-const linkGithub = (userId: string, githubId: number) =>
-  pg.query(`INSERT INTO "account" (id, "accountId", "providerId", "userId", "createdAt", "updatedAt") VALUES ($1, $2, 'github', $3, now(), now())`, [unique("acc"), String(githubId), userId]);
+const linkProvider = (userId: string, accountId: number, provider = "github") =>
+  pg.query(`INSERT INTO "account" (id, "accountId", "providerId", "userId", "createdAt", "updatedAt") VALUES ($1, $2, $3, $4, now(), now())`, [unique("acc"), String(accountId), provider, userId]);
+const addSession = async (userId: string) => {
+  const token = unique("old-session");
+  await pg.query(`INSERT INTO "session" (id, token, "userId", "expiresAt", "createdAt", "updatedAt") VALUES ($1, $2, $3, now() + interval '1 day', now(), now())`, [unique("ses"), token, userId]);
+  return token;
+};
+const sessionsOf = async (userId: string) => (await rows<{ token: string }>(`SELECT token FROM "session" WHERE "userId" = $1`, [userId])).map((s) => s.token);
 
 test("anyone signs up, waits for approval, then creates a workspace", async () => {
   const email = newEmail();
@@ -185,34 +192,84 @@ test("proving the email with a sign-in code drops the password chosen before", a
   }
 });
 
-test("proving the email through GitHub drops the password and the sessions from before", async () => {
+test("proving the email through GitHub keeps that GitHub account and nothing else from before", async () => {
   const email = newEmail();
   await signUp(email);
   const { id } = await userOf(email);
   githubUser = { id: 1001, email, verified: true };
-  await linkGithub(id, githubUser.id);
-  await pg.query(`INSERT INTO "session" (id, token, "userId", "expiresAt", "createdAt", "updatedAt") VALUES ($1, 'old-session', $2, now() + interval '1 day', now(), now())`, [unique("ses"), id]);
+  await linkProvider(id, githubUser.id);
+  await linkProvider(id, 2001);
+  await linkProvider(id, 1001, "google");
+  const before = await addSession(id);
 
   assert.equal(hasSession(await signInWithGithub()), true);
-  assert.deepEqual([(await userOf(email)).emailVerified, await passwordsOf(id), await signIn(email)], [true, 0, 401]);
-  assert.equal(await count(`"session" WHERE "userId" = $1 AND token = 'old-session'`, [id]), 0);
-  assert.equal(await count(`"session" WHERE "userId" = $1`, [id]), 1, "the new session stays");
+  assert.deepEqual([(await userOf(email)).emailVerified, await providersOf(id), await signIn(email)], [true, ["github:1001"], 401]);
+  const sessions = await sessionsOf(id);
+  assert.equal(sessions.length, 1, "the new session stays");
+  assert.notEqual(sessions[0], before);
   assert.equal(await announced(email), 1);
+  assert.equal(hasSession(await signInWithGithub()), true, "GitHub still signs in");
 });
 
-test("an email verified outside any endpoint drops the password too", async () => {
+test("a GitHub account linked before the email was proved goes when a code proves it", async () => {
+  const proofs: Record<string, (email: string) => Promise<number>> = {
+    "/sign-in/email-otp": async (email) => {
+      await sendSignInCode(email);
+      return (await signInByCode(email)).status;
+    },
+    "/api/v1/auth/otp/verify": async (email) => {
+      await api("POST", "/auth/otp/start", { body: { email, mode: "signup" } });
+      return (await api("POST", "/auth/otp/verify", { body: { email, code: emails.get(email) } })).status;
+    },
+    "/email-otp/verify-email": async (email) => {
+      await authCall("/email-otp/send-verification-otp", { email, type: "email-verification" });
+      return (await verifyEmail(email)).status;
+    },
+  };
+  for (const [index, [path, prove]] of Object.entries(proofs).entries()) {
+    const email = newEmail();
+    githubUser = { id: 1010 + index, email, verified: false };
+    assert.equal(hasSession(await signInWithGithub()), true, path);
+    const { id, emailVerified } = await userOf(email);
+    assert.deepEqual([emailVerified, await providersOf(id)], [false, [`github:${githubUser.id}`]], path);
+    const before = await sessionsOf(id);
+    assert.equal(before.length, 1, path);
+
+    assert.equal(await prove(email), 200, path);
+    assert.deepEqual([(await userOf(email)).emailVerified, await providersOf(id)], [true, []], path);
+    assert.equal((await sessionsOf(id)).includes(before[0]), false, path);
+    assert.equal(hasSession(await signInWithGithub()), false, path);
+    assert.equal(await announced(email), 1, path);
+  }
+});
+
+test("the sign-up code keeps the password and drops a provider linked before it", async () => {
+  const email = newEmail();
+  await signUp(email);
+  const { id } = await userOf(email);
+  await linkProvider(id, 1020);
+  const before = await addSession(id);
+  assert.equal((await verifyEmail(email)).status, 200);
+  assert.deepEqual(await providersOf(id), ["credential"]);
+  assert.equal((await sessionsOf(id)).includes(before), false);
+  assert.equal(await signIn(email), 200);
+});
+
+test("an email verified outside any endpoint drops every earlier way in", async () => {
   const { internalAdapter } = await server.auth().$context;
-  for (const verify of [
+  for (const [index, verify] of [
     async (id: string) => internalAdapter.updateUser(id, { emailVerified: true }),
     async (_id: string, email: string) => internalAdapter.updateUserByEmail(email, { emailVerified: true }),
-  ]) {
+  ].entries()) {
     const email = newEmail();
     await signUp(email);
     const { id } = await userOf(email);
     await internalAdapter.updateUser(id, { name: "Renamed" });
-    assert.equal(await passwordsOf(id), 1, "another change keeps it");
+    await linkProvider(id, 1030 + index);
+    await addSession(id);
+    assert.equal((await providersOf(id)).length, 2, "another change keeps them");
     await verify(id, email);
-    assert.deepEqual([(await userOf(email)).emailVerified, await passwordsOf(id), await signIn(email)], [true, 0, 401]);
+    assert.deepEqual([(await userOf(email)).emailVerified, await providersOf(id), await sessionsOf(id), await signIn(email)], [true, [], [], 401]);
     assert.equal(await announced(email), 1);
   }
 });
@@ -245,11 +302,17 @@ test("a single sign-up confirmed with its code keeps its password", async () => 
   assert.ok(text.includes(`${ORIGIN}/admin`));
 });
 
-test("a verified account keeps its password and is announced once, whatever it signs in with", async () => {
+test("a verified account keeps its sign-in methods and sessions, and is announced once, whatever it signs in with", async () => {
   const email = newEmail();
   await signUp(email);
   await verifyEmail(email);
+  const { id } = await userOf(email);
   assert.equal(await announced(email), 1);
+
+  githubUser = { id: 1002, email, verified: true };
+  assert.equal(hasSession(await signInWithGithub()), true);
+  const before = await sessionsOf(id);
+  assert.equal(before.length, 2);
 
   await sendSignInCode(email);
   assert.equal((await signInByCode(email)).status, 200);
@@ -257,9 +320,11 @@ test("a verified account keeps its password and is announced once, whatever it s
   assert.equal((await verifyEmail(email)).status, 200);
   await api("POST", "/auth/otp/start", { body: { email } });
   assert.equal((await api("POST", "/auth/otp/verify", { body: { email, code: emails.get(email) } })).status, 200);
-  githubUser = { id: 1002, email, verified: true };
   assert.equal(hasSession(await signInWithGithub()), true);
 
+  assert.deepEqual(await providersOf(id), ["credential", "github:1002"]);
+  const now = new Set(await sessionsOf(id));
+  assert.ok(before.every((token) => now.has(token)));
   assert.equal(await signIn(email), 200);
   assert.equal(await announced(email), 1);
 });
