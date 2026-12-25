@@ -89,7 +89,7 @@ impl Setup {
     }
 }
 
-/// The answers of the real routes (`web/lib/api-v1-ops.test.ts` checks those).
+/// The answers of the real routes, which the server route tests check.
 fn web_app(r: &Request) -> Answer {
     let webhook = json!({
         "id": HOOK, "repo_id": null, "url": RECEIVER, "as_identity": "agent-ci",

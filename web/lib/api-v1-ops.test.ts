@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { registerHooks } from "node:module";
 import test, { after, before } from "node:test";
+import { hashAuditIp } from "./audit-log.ts";
 import { hashSecret, MAX_SECRETS } from "./client-credentials.ts";
 import { ORIGIN, addMember, addUser, addWorkspace, api, count, pg, rows, sessionCookie, sign, tokenFor, unique } from "./testing/api-v1.ts";
 
@@ -254,6 +255,31 @@ test("webhooks: test and redelivery go through the address check and appear in t
 
   assert.equal((await api("POST", path, { token, body: { action: "redeliver", id: randomUUID() } })).status, 404);
   for (const body of [{}, { action: "redeliver" }, { action: "resend" }]) assert.equal((await api("POST", path, { token, body })).status, 400);
+});
+
+test("webhooks: every change is logged with the address of the caller", async () => {
+  const ip = "203.0.113.9";
+  process.env.GITFACET_TRUST_RAILWAY_PROXY = "1";
+  try {
+    const call = async (method: string, path: string, body?: unknown) => {
+      const res = await api(method, `${WS}/webhooks${path}`, { token: await as("boss"), body, headers: { "x-real-ip": ip } });
+      assert.ok(res.status < 300, res.text);
+      return res.body;
+    };
+    const { id } = (await call("POST", "", HOOK)).webhook;
+    const { delivery } = await call("POST", `/${id}/deliveries`, { action: "test" });
+    await call("POST", `/${id}/deliveries`, { action: "redeliver", id: delivery.id });
+    await call("PATCH", `/${id}`, { enabled: false });
+    await call("DELETE", `/${id}`);
+    const expected = hashAuditIp(ip, process.env.BETTER_AUTH_SECRET);
+    assert.ok(expected);
+    assert.deepEqual(
+      await rows("SELECT action, ip_hash FROM workspace_audit_events WHERE resource_id = $1 ORDER BY action", [id]),
+      ["created", "deleted", "redelivered", "tested", "updated"].map((done) => ({ action: `webhook.${done}`, ip_hash: expected })),
+    );
+  } finally {
+    delete process.env.GITFACET_TRUST_RAILWAY_PROXY;
+  }
 });
 
 // ---------------------------------------------------------------------------

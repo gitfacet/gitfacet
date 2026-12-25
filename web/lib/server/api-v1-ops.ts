@@ -38,7 +38,9 @@ export function webhookRoute(req: Request, slug: string, handler: (req: Request,
       // An unusable body becomes `null`, which every handler refuses once it has checked the role.
       body: req.method === "POST" || req.method === "PATCH" ? JSON.stringify(await readApiBody(req)) : undefined,
     });
-    const { body, status } = await handler(checked, { ...webhookSettingsDepsFor(req, session), appUrl: origin });
+    // The original request, not `checked`: the audit log reads the caller's address from its headers.
+    const deps = webhookSettingsDepsFor(req, session);
+    const { body, status } = await handler(checked, { ...deps, appUrl: origin });
     return apiJson(body, status);
   });
 }
