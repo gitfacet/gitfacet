@@ -238,6 +238,60 @@ gfct auth login --url https://git.acme.test --device
 
 `gfct` prints a short user code and verification URL, then polls the issuer until the browser sign-in is complete. The optional `verification_uri_complete` is opened when available. `--no-browser` prints the instructions without launching a browser. If an ephemeral loopback callback cannot be bound, `gfct` automatically uses device authorization when the issuer advertises it.
 
+## Without a browser: sign up, workspaces, invitations and enrollments
+
+These commands manage a GitFacet web app from a terminal. They work on a server
+without a browser, using a 6-digit code sent by email.
+
+```bash
+# First time: your email must have been invited or enrolled
+gfct auth signup --url https://git.gitfacet.com --email ada@acme.test --name "Ada Lovelace"
+# Later
+gfct auth login --otp --url https://git.gitfacet.com --email ada@acme.test
+```
+
+`--url` takes the gateway or the web address. From a script, pass the code on
+standard input with `--code-stdin`, and `--yes` to accept a gateway you have not
+signed in to before.
+
+**What a code sign-in gives.** One hour of access to the commands below, and no
+Git access. `gfct auth whoami` shows it as `mode: email_code`. For Git, run
+`gfct auth login`, with `--device` if there is no browser on the machine. After
+that sign-in, the commands below renew their access by themselves, so no code is
+needed.
+
+```bash
+gfct workspace list
+gfct workspace check-handle acme
+gfct workspace create --name "Acme" --slug acme      # uses up your enrollment
+gfct workspace update acme --name "Acme Inc." --new-slug acme-inc
+
+gfct invitation list                                 # invitations sent to your email
+gfct invitation accept <id>
+gfct invitation reject <id>
+
+# Platform admins only; anyone else gets "not found"
+gfct admin enrollment list
+gfct admin enrollment create --email bob@acme.test --note "Pilot"   # --no-email: only print the link
+gfct admin enrollment resend <id>
+gfct admin enrollment revoke <id>
+gfct admin workspace list
+```
+
+Someone who signed up by code and belongs to no workspace yet can only create
+one or answer invitations. After joining, sign in again to manage the workspace.
+
+All of these commands accept:
+
+- `--json`: the API's answer, or an object with `error` and `message` and a nonzero exit status.
+- `--url`: which sign-in to use, when you have several.
+- `--profile` (else `GF_PROFILE`): which profile to act as.
+- `--api-url` (else `GF_API_URL`): the web address, when the gateway does not lead to it.
+
+Tokens are kept in `hosts.json` (0600), never printed, and only sent to the web
+address they were made for, over HTTPS (plain HTTP on loopback only). Redirects
+are refused. Service accounts cannot use these commands.
+
 ## Current identity and sign-out
 
 `whoami` reads the local `hosts.json` store without contacting the gateway. It reports the identity, issuer, OAuth client, token status, expiry, relative time, and refresh-token presence for every stored origin. Use `--url` to select one origin and `--json` for automation.

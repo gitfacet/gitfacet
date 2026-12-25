@@ -20,7 +20,7 @@ use crate::login::{decode_claims, now, refresh};
 use crate::store::Store;
 
 /// Refresh threshold in seconds before token expiry.
-const REFRESH_MARGIN: i64 = 120;
+pub(crate) const REFRESH_MARGIN: i64 = 120;
 
 fn read_request(input: impl BufRead) -> HashMap<String, String> {
     input
@@ -125,7 +125,7 @@ pub(crate) fn fresh_token(st: &mut Store, origin: &str, profile: &str) -> Result
         if host.refresh_token.is_none() {
             bail!("session expired for {origin}");
         }
-        let tokens = refresh(host)?;
+        let tokens = refresh(host, None)?;
         if tokens.refresh_token.is_some() {
             host.refresh_token = tokens.refresh_token;
         }
@@ -197,7 +197,7 @@ mod tests {
             id_token: Some(jwt(now() + 3000)),
             refresh_token: None,
             email: Some("alice@acme.test".into()),
-            client_credentials: false,
+            ..Host::default()
         };
         let mut profiles = std::collections::BTreeMap::new();
         profiles.insert("alice@acme.test".into(), host);

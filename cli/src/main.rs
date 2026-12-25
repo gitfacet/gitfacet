@@ -5,12 +5,15 @@
 //! and configures `gfct` as git's credential helper for that host (similar to `gh auth login`).
 //! `gfct auth git-credential` is invoked by git, not manually.
 
+mod api;
 mod auth_status;
 mod client_credentials;
 mod clone;
+mod control;
 mod credential;
 mod gitcmd;
 mod login;
+mod otp;
 mod pr;
 mod secret;
 mod store;
@@ -39,6 +42,12 @@ enum Command {
         #[command(subcommand)]
         command: AuthCommand,
     },
+    /// List, create and update your workspaces.
+    Workspace(control::WorkspaceArgs),
+    /// List, accept and reject the invitations you received.
+    Invitation(control::InvitationArgs),
+    /// Enroll clients and list workspaces (GitFacet admins only).
+    Admin(control::AdminArgs),
     /// Validate permission files in a repository tree.
     Validate(validate::ValidateArgs),
     /// Manage write-only CI secrets.
@@ -86,6 +95,8 @@ enum InternalCommand {
 enum AuthCommand {
     /// Log in to a gateway via OIDC and configure git for its origin.
     Login(login::LoginArgs),
+    /// Create an account with a code sent by email, without a browser.
+    Signup(otp::SignupArgs),
     /// Show stored identities and token status.
     #[command(visible_alias = "status")]
     Whoami(auth_status::WhoamiArgs),
@@ -103,6 +114,7 @@ enum AuthCommand {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let done = |result: anyhow::Result<()>| result.map(|_| ExitCode::SUCCESS);
     let result = match cli.command {
         Command::Pr(args) => pr::run(args),
         Command::Sync(args) => sync::run(args),
@@ -118,14 +130,18 @@ fn main() -> ExitCode {
         Command::Internal {
             command: InternalCommand::PreRebaseGuard { upstream, branch },
         } => return guard::run(upstream.as_deref(), branch.as_deref()),
+        Command::Workspace(args) => control::workspace(args),
+        Command::Invitation(args) => control::invitation(args),
+        Command::Admin(args) => control::admin(args),
         Command::Auth { command } => match command {
-            AuthCommand::Login(args) => login::run(args),
-            AuthCommand::Whoami(args) => auth_status::whoami(args),
-            AuthCommand::Switch(args) => auth_status::switch(args),
-            AuthCommand::Logout(args) => auth_status::logout(args),
-            AuthCommand::GitCredential { operation } => credential::run(&operation),
-        }
-        .map(|_| ExitCode::SUCCESS),
+            AuthCommand::Signup(args) => otp::signup(args),
+            AuthCommand::Login(args) if args.otp => otp::login(args),
+            AuthCommand::Login(args) => done(login::run(args)),
+            AuthCommand::Whoami(args) => done(auth_status::whoami(args)),
+            AuthCommand::Switch(args) => done(auth_status::switch(args)),
+            AuthCommand::Logout(args) => done(auth_status::logout(args)),
+            AuthCommand::GitCredential { operation } => done(credential::run(&operation)),
+        },
     };
     match result {
         Ok(code) => code,

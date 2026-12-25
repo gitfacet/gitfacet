@@ -72,6 +72,22 @@ pub struct LoginArgs {
     /// Use the RFC 8628 OIDC device authorization flow.
     #[arg(long, conflicts_with = "callback_port")]
     pub device: bool,
+    /// Sign in with a code sent by email, without a browser. Gives access to `gfct workspace`,
+    /// `gfct invitation` and `gfct admin` for an hour, not to Git.
+    #[arg(long, requires = "email", conflicts_with_all = ["device", "issuer", "oidc_client_id", "oidc_client_secret", "client_id", "client_secret"])]
+    pub otp: bool,
+    /// Email address to send the code to (with --otp).
+    #[arg(long, requires = "otp")]
+    pub email: Option<String>,
+    /// Read the emailed code from standard input (with --otp).
+    #[arg(long, requires = "otp")]
+    pub code_stdin: bool,
+    /// Address of the web API, if the gateway does not lead to it (with --otp; else GF_API_URL).
+    #[arg(long, requires = "otp")]
+    pub api_url: Option<String>,
+    /// Print the result as JSON (with --otp).
+    #[arg(long, requires = "otp")]
+    pub json: bool,
     /// Print the login URL without opening the browser.
     #[arg(long)]
     pub no_browser: bool,
@@ -97,9 +113,9 @@ fn profile_name(explicit: Option<&str>, email: Option<&str>) -> Result<String> {
 
 /// RFC 9728 metadata advertised by the gateway.
 #[derive(Deserialize, Default)]
-struct ResourceMetadata {
+pub(crate) struct ResourceMetadata {
     #[serde(default)]
-    authorization_servers: Vec<String>,
+    pub(crate) authorization_servers: Vec<String>,
     gitfacet_cli_client_id: Option<String>,
     gitfacet_cli_client_secret: Option<String>,
     #[serde(default)]
@@ -117,6 +133,8 @@ struct Discovery {
 
 #[derive(Deserialize)]
 pub struct TokenResponse {
+    /// Read only when a `resource` was asked for: a login needs the ID token.
+    pub access_token: Option<String>,
     pub id_token: Option<String>,
     pub refresh_token: Option<String>,
 }
@@ -223,7 +241,7 @@ pub fn decode_claims(jwt: &str) -> Result<IdClaims> {
     serde_json::from_slice(&bytes).context("malformed ID token")
 }
 
-fn aud_contains(aud: &Option<serde_json::Value>, client_id: &str) -> bool {
+pub(crate) fn aud_contains(aud: &Option<serde_json::Value>, client_id: &str) -> bool {
     match aud {
         Some(serde_json::Value::String(s)) => s == client_id,
         Some(serde_json::Value::Array(a)) => a.iter().any(|v| v.as_str() == Some(client_id)),
@@ -621,7 +639,7 @@ fn run_device_flow(
                 id_token: Some(id_token.to_string()),
                 refresh_token: tokens.refresh_token,
                 email: claims.email.clone(),
-                client_credentials: false,
+                ..Host::default()
             },
         );
         entry.active = Some(name.clone());
@@ -640,8 +658,9 @@ fn run_device_flow(
     Ok(())
 }
 
-/// Fresh ID token obtained using the refresh token.
-pub fn refresh(host: &Host) -> Result<TokenResponse> {
+/// Fresh ID token obtained using the refresh token. With `resource` (RFC 8707), the access token of
+/// the response is made for that API. The refresh token may have been replaced: always save it.
+pub fn refresh(host: &Host, resource: Option<&str>) -> Result<TokenResponse> {
     let refresh_token = host
         .refresh_token
         .as_deref()
@@ -668,6 +687,9 @@ pub fn refresh(host: &Host) -> Result<TokenResponse> {
     if let Some(s) = &host.client_secret {
         form.push(("client_secret", s));
     }
+    if let Some(resource) = resource {
+        form.push(("resource", resource));
+    }
     let t = token_request(&client, &host.token_endpoint, &form)?;
     let id = t
         .id_token
@@ -681,7 +703,7 @@ pub fn refresh(host: &Host) -> Result<TokenResponse> {
 /// D11 (SEC-08): first login to an unknown gateway must be confirmed.
 /// `--yes` accepts; an interactive terminal prompts; without a terminal or `--yes`,
 /// immediately fail (never block waiting for input that will never arrive).
-fn confirm_first_login(origin: &str, issuer: &str, yes: bool) -> Result<()> {
+pub(crate) fn confirm_first_login(origin: &str, issuer: &str, yes: bool) -> Result<()> {
     eprintln!("First login to this gateway:");
     eprintln!("  gateway : {}", sanitize(origin));
     eprintln!("  issuer  : {}", sanitize(issuer));
@@ -889,7 +911,7 @@ pub fn run(args: LoginArgs) -> Result<()> {
                 id_token: Some(id_token),
                 refresh_token: tokens.refresh_token,
                 email: claims.email.clone(),
-                client_credentials: false,
+                ..Host::default()
             },
         );
         entry.active = Some(name.clone());
@@ -1273,6 +1295,11 @@ mod tests {
             client_secret: None,
             callback_port: 0,
             device: false,
+            otp: false,
+            email: None,
+            code_stdin: false,
+            api_url: None,
+            json: false,
             no_browser: true,
             skip_git_config: true,
             yes: true,
@@ -1413,6 +1440,11 @@ mod tests {
             client_secret: None,
             callback_port: 0,
             device: true,
+            otp: false,
+            email: None,
+            code_stdin: false,
+            api_url: None,
+            json: false,
             no_browser: true,
             skip_git_config: true,
             yes: true,
