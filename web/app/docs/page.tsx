@@ -764,9 +764,13 @@ grants:
           </p>
           <Note>Repository tools are read-only. You can separately grant <Code>pulls:write</Code> to let an assistant open, comment on, review, close and merge pull requests with your permissions.</Note>
           <p>
-            The connector offers <Code>pr_list</Code>, <Code>pr_view</Code>, <Code>pr_diff</Code> and other review tools alongside <Code>search</Code>, <Code>fetch</Code>, <Code>list_repositories</Code> and <Code>list_files</Code>. Search
+            The connector offers <Code>pr_list</Code>, <Code>pr_view</Code>, <Code>pr_diff</Code> and other review tools alongside <Code>list_skills</Code>, <Code>search</Code>, <Code>fetch</Code>, <Code>list_repositories</Code> and <Code>list_files</Code>. Search
             ranks pages by relevance across every repository you can read. Results come from the latest <Code>main</Code> commit and follow
             the repository&apos;s <Code>.permissions</Code> rules.
+          </p>
+          <p>
+            Assistants may follow a <Code>SKILL.md</Code> file from the default branch when it fits your request, so limit who can write to the
+            folders that hold skills.
           </p>
         </section>
       </article>

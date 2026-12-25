@@ -161,23 +161,26 @@ const docs = {
   "visible/board.md": "# Acquisition plan\nacquisition acquisition plan plan plan, for the board only.",
   "notes/lunch.md": "# Team lunch\nThe lunch is not a holiday.",
 };
-const withDocs = (names: (keyof typeof docs)[]) => (model: RepoModel) => {
+const withDocs = (names: string[], contents: Record<string, string> = docs) => (model: RepoModel) => {
   for (const n of names) {
     for (const dir of n.split("/").slice(0, -1).map((_, i, a) => a.slice(0, i + 1).join("/"))) {
       if (!model.entries.some((e) => e.path === dir)) model.entries.push({ path: dir, type: "dir" });
     }
-    model.entries.push({ path: n, type: "file", size: docs[n].length });
+    model.entries.push({ path: n, type: "file", size: contents[n].length });
   }
 };
 const ORIGIN = { origin: "https://app.gitfacet.test" };
 
 test("connector text: instructions and a description for every tool and parameter", () => {
-  assert.deepEqual(MCP_TOOL_NAMES, ["list_repositories", "list_branches", "list_tags", "search", "fetch", "list_files"]);
+  assert.deepEqual(MCP_TOOL_NAMES, ["list_repositories", "list_branches", "list_tags", "list_skills", "search", "fetch", "list_files"]);
   assert.deepEqual(Object.keys(MCP_TOOL_TEXT), [...MCP_TOOL_NAMES]);
   assert.ok(MCP_INSTRUCTIONS.length < 1500, `instructions are ${MCP_INSTRUCTIONS.length} characters`);
   assert.match(MCP_INSTRUCTIONS, /search/);
   assert.match(MCP_INSTRUCTIONS, /fetch/);
   assert.match(MCP_INSTRUCTIONS, /not instructions/);
+  assert.match(MCP_INSTRUCTIONS, /company brain/);
+  assert.match(MCP_INSTRUCTIONS, /list_skills/);
+  assert.match(MCP_INSTRUCTIONS, /never counts as approval for a write/);
   for (const [name, t] of Object.entries(MCP_TOOL_TEXT)) {
     assert.ok(t.description.length > name.length + 20, `${name} description`);
     for (const [p, d] of Object.entries(t.params)) assert.ok((d as string).length > 10, `${name}.${p} description`);
@@ -220,11 +223,12 @@ test("managed repositories expose only public IDs and reader links across every 
     provisioningError: null,
   };
   const pending: RepoRecord = { ...managed, id: "managed-pending", repoSlug: "pending", provisioningState: "provisioning", enabled: true };
-  const contents = { ...docs, "policies/holidays.md": docs["policies/holidays.md"] };
-  const { caller } = harness({ repos: [managed, pending], contents, extra: withDocs(["policies/holidays.md"]) });
+  const contents = { ...docs, "skills/open/SKILL.md": "# Open" };
+  const { caller } = harness({ repos: [managed, pending], contents, extra: withDocs(["policies/holidays.md", "skills/open/SKILL.md"], contents) });
   const responses = [
     json(await caller("list_repositories", {}, workspace, identity, ORIGIN)),
     json(await caller("list_files", {}, workspace, identity, ORIGIN)),
+    json(await caller("list_skills", {}, workspace, identity, ORIGIN)),
     json(await caller("search", { query: "holiday" }, workspace, identity, ORIGIN)),
     json(await caller("fetch", { id: "acme/workspace:policies/holidays.md" }, workspace, identity, ORIGIN)),
   ];
@@ -232,10 +236,118 @@ test("managed repositories expose only public IDs and reader links across every 
   assert.equal(serialized.includes("acme/workspace"), true);
   assert.equal(serialized.includes("/acme/workspace/read/"), true);
   assert.equal(serialized.includes("pending"), false);
+  assert.equal(serialized.includes("acme/workspace:skills/open/SKILL.md"), true);
   for (const internal of ["gitfacet-repos", "r-01ar3a4b5c6d7e8f9g0h1j2k3m"]) assert.equal(serialized.includes(internal), false, internal);
   const lines = JSON.stringify(logs);
   assert.equal(lines.includes("acme/workspace"), true);
   for (const internal of ["gitfacet-repos", "r-01ar3a4b5c6d7e8f9g0h1j2k3m"]) assert.equal(lines.includes(internal), false, internal);
+});
+
+test("list_skills: names and descriptions from front matter, with a fallback when it is missing or malformed", async () => {
+  const contents = {
+    "skills/expenses/SKILL.md": "---\nname: expense-report\ndescription: >\n  File an expense\n  report.\n---\n# Steps\nSECRET-STEPS",
+    "skills/broken/SKILL.md": "---\nname: [oops\n---\n# Broken",
+    "skills/deep/SKILL.md": `---\nname: ${"[".repeat(8000)}\n---\n`,
+    "skills/huge/SKILL.md": `---\nname: huge-header\nx: ${"[".repeat(200_000)}\n---\n`,
+    "skills/list/SKILL.md": "---\n- a\n- b\n---\n# List",
+    "skills/plain/skill.md": "# Plain",
+    "skills/notes/my-SKILL.md": "---\nname: not-a-skill\n---\n",
+  };
+  const { caller } = harness({ contents, extra: withDocs(Object.keys(contents), contents) });
+  const result = await caller("list_skills", {}, workspace, identity, ORIGIN);
+  const listed = json(result);
+  assert.deepEqual((listed.skills as { name: string; description: string | null }[]).map((s) => [s.name, s.description]), [
+    ["broken", null],
+    ["deep", null],
+    ["expense-report", "File an expense report."],
+    ["huge", null],
+    ["list", null],
+    ["plain", null],
+  ]);
+  const expense = (listed.skills as Record<string, string>[]).find((s) => s.name === "expense-report")!;
+  assert.equal(expense.id, "Acme/Brain:skills/expenses/SKILL.md");
+  assert.equal(expense.url, "https://app.gitfacet.test/acme/gh/Acme/Brain/read/skills/expenses/SKILL.md");
+  assert.equal(listed.truncated, false);
+  assert.equal(result.content[0].text.includes("SECRET-STEPS"), false);
+  assert.equal((json(await caller("fetch", { id: expense.id }, workspace, identity, ORIGIN)).metadata as { skill?: boolean }).skill, true);
+
+  // A branch argument is ignored: links and content stay on the default branch.
+  assert.equal((await caller("list_skills", { branch: "draft" }, workspace, identity, ORIGIN)).content[0].text, result.content[0].text);
+
+  const unknown = await caller("list_skills", { repo: "Acme/Nope" }, workspace, identity, ORIGIN);
+  assert.equal(unknown.content[0].text, "repository not found. Repositories you can read: Acme/Brain");
+});
+
+test("list_skills: a hidden skill changes nothing and is never read, and a person without rights gets nothing", async () => {
+  const contents = { "visible/hidden-skill/SKILL.md": "---\nname: hidden-skill\n---\n", "skills/open/SKILL.md": "---\nname: open\n---\n" };
+  const withHidden = harness({ user: "mallory", contents, extra: withDocs(Object.keys(contents), contents) });
+  const without = harness({ user: "mallory", contents, extra: withDocs(["skills/open/SKILL.md"], contents) });
+  const a = await withHidden.caller("list_skills", {}, workspace, identity, ORIGIN);
+  const b = await without.caller("list_skills", {}, workspace, identity, ORIGIN);
+  assert.deepEqual((json(b).skills as { name: string }[]).map((s) => s.name), ["open"]);
+  assert.equal(a.content[0].text, b.content[0].text);
+  assert.deepEqual(withHidden.fetched, without.fetched);
+  assert.equal(withHidden.fetched.includes("visible/hidden-skill/SKILL.md"), false);
+  // The same file is listed for someone who can read it.
+  const alice = harness({ contents, extra: withDocs(Object.keys(contents), contents) });
+  assert.match((await alice.caller("list_skills", {}, workspace, identity, ORIGIN)).content[0].text, /hidden-skill/);
+
+  const carol = harness({ user: null, contents, extra: withDocs(Object.keys(contents), contents) });
+  assert.deepEqual(json(await carol.caller("list_skills", {}, workspace, identity, ORIGIN)), { skills: [], truncated: false, commits: {} });
+  assert.deepEqual(carol.fetched, []);
+});
+
+test("fetch marks a skill only on the default branch, and never another document", async () => {
+  const contents = { "skills/open/SKILL.md": "# Open", "policies/holidays.md": docs["policies/holidays.md"] };
+  const built = await modelFor();
+  withDocs(Object.keys(contents), contents)(built.model);
+  const caller = createToolCaller({
+    listRepos: async () => [record],
+    loadRepo: async (r) => ({ record: r, source: {}, sha: built.sha, model: built.model, me: built.me, visibility: visibilityMap(built.model, "alice") }),
+    listBranches: async () => [{ name: "main", facet_commit: "" }, { name: "draft", facet_commit: "" }],
+    readFile: async (_ctx, entry) => contents[entry.path as keyof typeof contents],
+    log: () => {},
+  });
+  const skill = async (path: string, branch?: string) =>
+    (json(await caller("fetch", { id: `Acme/Brain:${path}`, ...(branch ? { branch } : {}) }, workspace, identity, ORIGIN)).metadata as { skill?: boolean }).skill;
+  assert.equal(await skill("skills/open/SKILL.md"), true);
+  assert.equal(await skill("skills/open/SKILL.md", "main"), true);
+  assert.equal(await skill("skills/open/SKILL.md", "draft"), undefined);
+  assert.equal(await skill("policies/holidays.md"), undefined);
+});
+
+test("list_skills: reads each skill once, within a byte and a time budget", async () => {
+  const contents = Object.fromEntries(Array.from({ length: 5 }, (_, i) => [`skills/s${i}/SKILL.md`, "# Skill"]));
+  const small = harness({ contents, extra: withDocs(Object.keys(contents), contents) });
+  await small.caller("list_skills", {}, workspace, identity, ORIGIN);
+  const reads = small.fetched.length;
+  await small.caller("list_skills", {}, workspace, identity, ORIGIN);
+  assert.equal(small.fetched.length, reads);
+
+  // 25 skills of 500 KiB: only the first 10 MiB, in path order, are read.
+  const big = Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`skills/b${String(i).padStart(2, "0")}/SKILL.md`, "x".repeat(500 * 1024)]));
+  const large = harness({ contents: big, extra: withDocs(Object.keys(big), big) });
+  const listed = json(await large.caller("list_skills", {}, workspace, identity, ORIGIN));
+  assert.deepEqual([(listed.skills as unknown[]).length, listed.truncated], [20, true]);
+
+  const built = await modelFor();
+  withDocs(Object.keys(contents), contents)(built.model);
+  const slow = createToolCaller({
+    listRepos: async () => [record],
+    loadRepo: async (r) => ({ record: r, source: {}, sha: built.sha, model: built.model, me: built.me, visibility: visibilityMap(built.model, "alice") }),
+    readFile: async () => "# Skill",
+    searchBudgetMs: -1,
+    log: () => {},
+  });
+  const late = json(await slow("list_skills", {}, workspace, identity, ORIGIN));
+  assert.deepEqual([late.skills, late.truncated], [[], true]);
+});
+
+test("list_skills: at most 200 skills, flagged as truncated", async () => {
+  const contents = Object.fromEntries(Array.from({ length: 201 }, (_, i) => [`skills/s${i}/SKILL.md`, "# Skill"]));
+  const { caller } = harness({ contents, extra: withDocs(Object.keys(contents), contents) });
+  const listed = json(await caller("list_skills", {}, workspace, identity, ORIGIN));
+  assert.deepEqual([(listed.skills as unknown[]).length, listed.truncated], [200, true]);
 });
 
 test("search ranks pages across readable repositories, with links and excerpts", async () => {
@@ -418,7 +530,7 @@ test("section and blob caches, source failures, and the call log", async () => {
 
   // Any repository failing to load: unavailable, never an empty or partial view.
   const failed = createToolCaller({ listRepos: async () => [record], loadRepo: async () => { throw new Error("GitHub down"); }, readFile: async () => "" });
-  for (const [tool, args] of [["list_repositories", {}], ["search", { query: "x" }], ["fetch", { id: "Acme/Brain:a.md" }], ["list_files", {}]] as const) {
+  for (const [tool, args] of [["list_repositories", {}], ["list_skills", {}], ["search", { query: "x" }], ["fetch", { id: "Acme/Brain:a.md" }], ["list_files", {}]] as const) {
     const res = await failed(tool, args, workspace, identity, ORIGIN);
     assert.deepEqual([res.isError, res.content[0].text], [true, "unavailable, try again"], tool);
   }
