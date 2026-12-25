@@ -1375,6 +1375,50 @@
     "contentExposure": "metadata-only"
   },
   {
+    "file": "app/api/v1/workspaces/[workspace]/runner-pools/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Live membership of the workspace; runnerPoolSettings checks isAdmin and scopes every statement to that workspace",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-oauth-bearer",
+    "contentExposure": "metadata-only",
+    "notes": "POST returns the first registration token once."
+  },
+  {
+    "file": "app/api/v1/workspaces/[workspace]/runner-pools/[poolId]/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Live membership of the workspace; runnerPoolSettings checks isAdmin and scopes every statement to that workspace",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-oauth-bearer",
+    "contentExposure": "metadata-only",
+    "notes": "DELETE disables the pool. A new encryption key deletes its ciphertexts."
+  },
+  {
+    "file": "app/api/v1/workspaces/[workspace]/runner-pools/[poolId]/tokens/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Live membership of the workspace; runnerPoolSettings checks isAdmin and scopes every statement to that workspace",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-oauth-bearer",
+    "contentExposure": "metadata-only",
+    "notes": "The registration token is returned once and stored hashed."
+  },
+  {
+    "file": "app/api/v1/workspaces/[workspace]/runner-pools/[poolId]/runners/[runnerId]/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Live membership of the workspace; runnerPoolSettings checks isAdmin and scopes every statement to that workspace",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-oauth-bearer",
+    "contentExposure": "metadata-only",
+    "notes": "DELETE revokes a runner."
+  },
+  {
     "file": "app/api/v1/workspaces/handle-available/route.ts",
     "kind": "api-route",
     "surface": "auth",

@@ -36,6 +36,8 @@ export const createPoolSchema = z.strictObject({
   name: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/),
   labels: poolLabels,
   encryption_public_key_b64: key32.optional(),
+  /** Whether the first registration token only registers single-use runners. */
+  ephemeral_only: z.boolean().default(false),
 });
 export const updatePoolSchema = z.strictObject({
   labels: poolLabels.optional(),

@@ -62,6 +62,19 @@ test("only Next.js internals, real public files and self-authenticated routes sk
   for (const p of ["/.well-known/oauth-protected-resource/acme/mcp/other", "/acme/mcp/other", "/Acme/mcp/other", "/acme/mcp-other", "/acme/gh/o/r/read/x", "/acme/mcp/other/x"]) assert.ok(runs(p), p);
 });
 
+test("only the exact runner pool routes of the control-plane API skip it", () => {
+  const pools = "/api/v1/workspaces/acme/runner-pools", id = "0b9f6c1e-3f52-4c55-9d0e-2f7f7b0f3a11";
+  for (const p of [pools, `${pools}/${id}`, `${pools}/${id}/tokens`, `${pools}/${id}/runners/${id}`, "/api/v1/workspaces/handle-available/runner-pools", "/api/v1/workspaces/a_B-1/runner-pools"]) {
+    assert.ok(!runs(p), p);
+  }
+  for (const p of [`${pools}x`, `${pools}.json`, `${pools}/${id}/x`, `${pools}/${id}/tokens/x`, `${pools}/${id}/tokensx`, `${pools}/${id}/runners`, `${pools}/${id}/runners/${id}/x`,
+    `${pools}/${id}/runner/${id}`, `${pools}/a.b`, `${pools}/a%2Fb`, "/api/v1/workspaces/acme/runner-pool", "/api/v1/workspaces/acme/x/runner-pools", "/api/v1/workspaces/acme/repos/id/runner-pools",
+    "/api/v1/workspaces/acme/repos/id/secrets", "/api/v1/workspaces/acme/repos/id/ci/runs", "/api/v1/runner-pools", "/api/org/workspace/runner-pools", `/api/org/workspace/runner-pools/${id}/tokens`,
+    "/x/api/v1/workspaces/acme/runner-pools", "/acme/runner-pools"]) {
+    assert.ok(runs(p), p);
+  }
+});
+
 test("every file under public/ is excluded, and nothing else is", () => {
   const files: string[] = [];
   const walk = (dir: string) => {
@@ -118,6 +131,10 @@ test("every page and route handler under app/ runs through the session check exc
     "app/api/v1/admin/workspaces/route.ts",
     "app/api/v1/workspaces/route.ts",
     "app/api/v1/workspaces/[workspace]/route.ts",
+    "app/api/v1/workspaces/[workspace]/runner-pools/route.ts",
+    "app/api/v1/workspaces/[workspace]/runner-pools/[poolId]/route.ts",
+    "app/api/v1/workspaces/[workspace]/runner-pools/[poolId]/tokens/route.ts",
+    "app/api/v1/workspaces/[workspace]/runner-pools/[poolId]/runners/[runnerId]/route.ts",
     "app/api/v1/workspaces/handle-available/route.ts",
     "app/api/v1/invitations/route.ts",
     "app/api/v1/invitations/[id]/accept/route.ts",
