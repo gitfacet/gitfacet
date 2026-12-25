@@ -2,14 +2,48 @@ import "server-only";
 import { apiError, apiJson, type ApiCaller } from "@/lib/api-v1-auth";
 import { clientIP } from "@/lib/client-ip";
 import { INVITE_ONLY_CODE, INVITE_ONLY_MESSAGE } from "@/lib/enrollment";
+import type { OrgSession } from "@/lib/org";
 import { isUniqueConstraintError } from "@/lib/org-handle";
+import type { Role } from "@/lib/team";
 import { cleanName, NAME_MAX, updateWorkspaceSettings, type OrgNamer } from "@/lib/workspace-settings";
-import { invalidBody, readApiBody, upgradedAuth } from "./api-v1-auth";
+import { invalidBody, readApiBody, upgradedAuth, withApiCaller } from "./api-v1-auth";
 import { auditOrgAction } from "./audit-request";
 import { appUrl, auth, runAuthPostWithEnrollmentRollback } from "./auth";
 import { query } from "./db";
 import { store } from "./store";
-import { userWorkspace } from "./user-workspaces";
+import { userWorkspace, type UserWorkspace } from "./user-workspaces";
+
+/** What the helpers behind the browser routes read a request's rights from. */
+export type WorkspaceContext = { session: OrgSession; origin: string; appUrl: string };
+
+/**
+ * Only for a caller whose bearer token is already checked: the Origin check protects cookie sessions,
+ * a bearer token needs none, so ours is passed.
+ */
+function workspaceContext(caller: ApiCaller, workspace: UserWorkspace): WorkspaceContext {
+  const origin = new URL(appUrl()).origin;
+  return { session: { userId: caller.id, orgId: workspace.id, orgRole: workspace.role }, origin, appUrl: origin };
+}
+
+export type WorkspaceCall = { caller: ApiCaller; ctx: WorkspaceContext };
+
+/**
+ * Runs `handler` for someone with `role` in the workspace of the path. Anyone outside it gets 404,
+ * as for a workspace that does not exist; a plain member gets 403 where an admin is needed.
+ */
+export function withApiWorkspace(
+  req: Request,
+  params: Promise<{ workspace: string }>,
+  role: Role,
+  handler: (call: WorkspaceCall) => Promise<Response>,
+): Promise<Response> {
+  return withApiCaller(req, "api", async (caller) => {
+    const workspace = await userWorkspace(caller.id, { slug: (await params).workspace });
+    if (!workspace) return apiError(404, "not_found");
+    if (role === "org:admin" && workspace.role !== "org:admin") return apiError(403, "not_admin");
+    return handler({ caller, ctx: workspaceContext(caller, workspace) });
+  });
+}
 
 const slugTaken = () => apiError(409, "slug_taken", "That organization handle is already taken.");
 
@@ -55,14 +89,7 @@ export async function updateWorkspace(req: Request, caller: ApiCaller, slug: str
   if (!workspace) return apiError(404, "not_found");
   const body = await readApiBody(req);
   if (!body) return invalidBody();
-  // The Origin check protects cookie sessions. A bearer token needs none, so ours is passed.
-  const origin = new URL(appUrl()).origin;
-  const updated = await updateWorkspaceSettings(
-    { session: { userId: caller.id, orgId: workspace.id, orgRole: workspace.role }, origin, appUrl: origin },
-    body,
-    store,
-    namer,
-  );
+  const updated = await updateWorkspaceSettings(workspaceContext(caller, workspace), body, store, namer);
   if (updated.status !== 200) return apiJson(updated.body, updated.status);
   const after = await userWorkspace(caller.id, { id: workspace.id });
   const changes = {

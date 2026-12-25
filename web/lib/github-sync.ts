@@ -17,7 +17,7 @@ export type SyncDeps = {
 
 export type SyncResult = "synced" | "deleted" | "unknown";
 
-const BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$/;
+export const BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$/;
 
 export async function syncInstallation(installationId: number, deps: SyncDeps): Promise<SyncResult> {
   const log = deps.log ?? ((m: string) => console.error(m));

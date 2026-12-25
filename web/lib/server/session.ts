@@ -142,7 +142,8 @@ export const RESERVED_ACCOUNT = `u."emailVerified" = false
    AND NOT EXISTS (SELECT 1 FROM "member" m WHERE m."userId" = u.id)
    AND NOT EXISTS (SELECT 1 FROM "invitation" i WHERE lower(i.email) = u.email AND i.status = 'pending' AND i."expiresAt" > now())`;
 
-export function teamClient(): TeamClient {
+/** `requestHeaders`: what Better Auth reads the session and the address from, the current request's by default. */
+export function teamClient(requestHeaders: () => Promise<Headers> = async () => authHeaders(await headers())): TeamClient {
   return {
     async listMembers(orgId) {
       const { rows } = await query<{ userId: string; role: string; name: string; email: string; emailVerified: boolean; image: string | null }>(
@@ -183,8 +184,8 @@ export function teamClient(): TeamClient {
     },
     async invite(orgId, _inviterUserId, email, role, notify) {
       try {
-        const requestHeaders = authHeaders(await headers());
-        const create = () => auth().api.createInvitation({ headers: requestHeaders, body: { organizationId: orgId, email, role: authRole(role) } });
+        const from = await requestHeaders();
+        const create = () => auth().api.createInvitation({ headers: from, body: { organizationId: orgId, email, role: authRole(role) } });
         await (notify ? create() : withoutInvitationEmail(create));
         return "ok";
       } catch (err) {
@@ -209,7 +210,7 @@ export function teamClient(): TeamClient {
       // Scoped to the organization: an id from another workspace is treated as missing.
       const { rows } = await query<{ email: string }>(`SELECT email FROM "invitation" WHERE id = $1 AND "organizationId" = $2`, [invitationId, orgId]);
       if (!rows[0]) return;
-      await auth().api.cancelInvitation({ headers: authHeaders(await headers()), body: { invitationId } });
+      await auth().api.cancelInvitation({ headers: await requestHeaders(), body: { invitationId } });
       // The account made for this invitation goes too, if nobody ever used it and no other invitation names it.
       try {
         await query(`DELETE FROM "user" u WHERE u.email = lower($1) AND ${RESERVED_ACCOUNT}`, [rows[0].email]);
@@ -221,7 +222,14 @@ export function teamClient(): TeamClient {
       // Better Auth takes the membership's own id; looked up within the organization only.
       const { rows } = await query<{ id: string }>(`SELECT id FROM "member" WHERE "userId" = $1 AND "organizationId" = $2`, [userId, orgId]);
       if (!rows[0]) throw new Error("member not found");
-      await auth().api.updateMemberRole({ headers: authHeaders(await headers()), body: { organizationId: orgId, memberId: rows[0].id, role: authRole(role) } });
+      await auth().api.updateMemberRole({ headers: await requestHeaders(), body: { organizationId: orgId, memberId: rows[0].id, role: authRole(role) } });
+    },
+    async remove(orgId, userId) {
+      // Every row: nothing in the schema forbids a second one, and it would keep the access.
+      const { rows } = await query<{ id: string }>(`SELECT id FROM "member" WHERE "userId" = $1 AND "organizationId" = $2`, [userId, orgId]);
+      for (const { id } of rows) {
+        await auth().api.removeMember({ headers: await requestHeaders(), body: { organizationId: orgId, memberIdOrEmail: id } });
+      }
     },
   };
 }

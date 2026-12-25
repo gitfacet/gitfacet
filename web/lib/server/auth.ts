@@ -84,6 +84,37 @@ export function withoutInvitationEmail<T>(fn: () => Promise<T>): Promise<T> {
   return invitationEmailOff.run(true, fn);
 }
 
+const actingUser = new AsyncLocalStorage<string>();
+
+/**
+ * Runs `fn` with Better Auth's organization endpoints acting as `userId`, without a browser session.
+ * For callers another check has identified (/api/v1 bearer tokens). Better Auth still reads that
+ * person's role from the database and applies its own permissions, limits, emails and audit hooks.
+ */
+export function actingAs<T>(userId: string, fn: () => Promise<T>): Promise<T> {
+  return actingUser.run(userId, fn);
+}
+
+/** Gives the endpoints called inside `actingAs` their session. No HTTP request can set one. */
+function actingUserSession() {
+  return {
+    id: "acting-user-session",
+    hooks: {
+      before: [
+        {
+          matcher: (context: { path?: string }) => actingUser.getStore() !== undefined && (context.path?.startsWith("/organization/") ?? false),
+          handler: createAuthMiddleware(async (ctx) => {
+            const userId = actingUser.getStore()!;
+            const user = await ctx.context.internalAdapter.findUserById(userId);
+            if (!user) throw APIError.fromStatus("UNAUTHORIZED");
+            return { context: { context: { session: { user, session: { userId, activeOrganizationId: null } } } } };
+          }),
+        },
+      ],
+    },
+  };
+}
+
 /** Better Auth hook guarding the browser consent endpoint, including direct API calls. */
 function workspaceMembershipGuard() {
   return {
@@ -342,6 +373,7 @@ function plugins() {
     }),
     jwt({ jwks: { keyPairConfig: { alg: "RS256", modulusLength: 2048 } } }),
     workspaceMembershipGuard(),
+    actingUserSession(),
     membershipAudit(auditOrgAction),
     oauthResourceRegistrar(),
     oauthProvider({

@@ -83,6 +83,7 @@ fail until the webhooks are recreated. To change one webhook's secret, delete it
 | Team | invitation created or revoked; member joined, role changed, removed or left |
 | CI | runner organization connected or removed; runner pool created, updated or disabled, its encryption key changed, a registration token issued; runner registered or revoked |
 | Pull requests | merge protections changed or reset |
+| Repositories | created, opened or closed with `gfct` |
 | Webhooks | created, updated, deleted, tested, redelivered |
 
 - Team changes are recorded by a Better Auth plugin rather than by the settings routes. Better Auth

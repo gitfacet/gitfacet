@@ -8,7 +8,7 @@ use clap::{Args, Subcommand};
 use reqwest::Method;
 use serde_json::{json, Value};
 
-use crate::api::{finish, text, ApiArgs, Session};
+use crate::api::{finish, text, texts, ApiArgs, Session};
 
 #[derive(Args)]
 pub struct WorkspaceArgs {
@@ -129,7 +129,7 @@ pub fn call(api: &ApiArgs, method: Method, path: &str, body: Option<Value>) -> R
 }
 
 /// `org:admin` -> `admin`; the owner is an admin who cannot be demoted.
-fn role(item: &Value) -> String {
+pub fn role(item: &Value) -> String {
     if item["owner"] == true {
         return "owner".into();
     }
@@ -276,16 +276,12 @@ pub fn admin(args: AdminArgs) -> Result<ExitCode> {
             call(api, Method::GET, "/admin/workspaces", None),
             |value| {
                 each(value, "workspaces", "No workspace yet.", |w| {
-                    let owners = w["owners"].as_array().into_iter().flatten();
                     format!(
                         "{}  {}  members: {}  owners: {}",
                         text(w, "slug"),
                         text(w, "name"),
                         w["members"],
-                        owners
-                            .filter_map(|o| o.as_str().map(crate::login::sanitize))
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                        texts(w, "owners").join(", ")
                     )
                 })
             },

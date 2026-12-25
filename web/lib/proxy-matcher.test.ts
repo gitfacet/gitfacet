@@ -46,13 +46,15 @@ test("guides are public only under their reserved path segment", () => {
 
 test("pages and API routes go through the middleware", () => {
   for (const p of ["/", "/acme", "/acme/settings", "/onboarding", "/api/org/repos", "/api/org/repos/x.json", "/api/org/repos/1/permissions",
-    "/api/github/install", "/api/healthz", "/api/internalx", "/api/oauth", "/api/oauth/tokens", "/api/oauth/authorize", "/api/authx", "/api/v1/runner", "/api/v1/runner/other", "/api/v1/runner/poll/x", "/api/v1/runnerx/poll", "/api/v1", "/api/v1/auth", "/api/v1/auth/me/x", "/api/v1/admin", "/api/v1/admin/enrollments/id/other", "/api/v1/workspacesx", "/api/v1/workspaces/acme/repos", "/api/v1/workspaces/acme/repos/id/pulls", "/api/v1/invitations/id", "/api/oidc/ci", "/api/oidc/ci/.well-known/other", "/.well-known/openid-configuration/api/authx", "/api/github/webhooks", "/logos", "/logos/ditto.svg", "/logos/other.svg", "/logos/ditto.svg/x", "/_next"]) {
+    "/api/github/install", "/api/healthz", "/api/internalx", "/api/oauth", "/api/oauth/tokens", "/api/oauth/authorize", "/api/authx", "/api/v1/runner", "/api/v1/runner/other", "/api/v1/runner/poll/x", "/api/v1/runnerx/poll", "/api/v1", "/api/v1/auth", "/api/v1/auth/me/x", "/api/v1/admin", "/api/v1/admin/enrollments/id/other", "/api/v1/workspacesx", "/api/v1/workspaces/acme/other", "/api/v1/workspaces/acme/membersx", "/api/v1/workspaces/acme/members/id/x", "/api/v1/workspaces/acme/invitations/id/x", "/api/v1/workspaces/acme/reposx",
+    "/api/v1/workspaces/acme/repos/id/ci", "/api/v1/workspaces/acme/repos/id/ci/runs", "/api/v1/workspaces/acme/repos/id/ci/runs/1/logs", "/api/v1/workspaces/acme/repos/id/pulls", "/api/v1/workspaces/acme/repos/id/pulls/1", "/api/v1/workspaces/acme/repos/id/secrets", "/api/v1/workspaces/acme/repos/id/secrets/public-key", "/api/v1/workspaces/acme/repos/id/tags",
+    "/api/v1/workspaces/acme/repos/id/other", "/api/v1/workspaces/acme/repos/id/pull-protectionx", "/api/v1/workspaces/acme/repos/id/pull-protection/x", "/api/v1/workspaces/acme/repos/pull-protection/pulls", "/api/v1/invitations/id", "/api/oidc/ci", "/api/oidc/ci/.well-known/other", "/.well-known/openid-configuration/api/authx", "/api/github/webhooks", "/logos", "/logos/ditto.svg", "/logos/other.svg", "/logos/ditto.svg/x", "/_next"]) {
     assert.ok(runs(p), p);
   }
 });
 
 test("only Next.js internals, real public files and self-authenticated routes skip it", () => {
-  for (const p of ["/_next/static/chunks/chunk.js", "/_next/static/css/app.css", "/_next/image", "/api/internal/repo-token", "/api/github/webhook", "/api/health", "/api/oauth/token", "/api/v1/runner/register", "/api/v1/runner/poll", "/api/v1/runner/claim", "/api/v1/auth/me", "/api/v1/admin/enrollments/a_B-1/resend", "/api/v1/workspaces", "/api/v1/workspaces/acme", "/api/v1/invitations/a1/accept", "/api/oidc/ci/.well-known/openid-configuration", "/api/oidc/ci/.well-known/jwks.json", "/api/auth/sign-in/email", "/api/auth/oauth2/token", "/api/auth/jwks",
+  for (const p of ["/_next/static/chunks/chunk.js", "/_next/static/css/app.css", "/_next/image", "/api/internal/repo-token", "/api/github/webhook", "/api/health", "/api/oauth/token", "/api/v1/runner/register", "/api/v1/runner/poll", "/api/v1/runner/claim", "/api/v1/auth/me", "/api/v1/admin/enrollments/a_B-1/resend", "/api/v1/workspaces", "/api/v1/workspaces/acme", "/api/v1/workspaces/acme/members", "/api/v1/workspaces/acme/members/user_1", "/api/v1/workspaces/acme/invitations", "/api/v1/workspaces/acme/invitations/a1", "/api/v1/workspaces/acme/repos", "/api/v1/workspaces/acme/repos/00000000-0000-4000-8000-000000000001", "/api/v1/workspaces/acme/repos/00000000-0000-4000-8000-000000000001/pull-protection", "/api/v1/invitations/a1/accept", "/api/oidc/ci/.well-known/openid-configuration", "/api/oidc/ci/.well-known/jwks.json", "/api/auth/sign-in/email", "/api/auth/oauth2/token", "/api/auth/jwks",
     "/.well-known/oauth-authorization-server/api/auth", "/.well-known/openid-configuration/api/auth",
     "/.well-known/oauth-protected-resource/acme/mcp", "/.well-known/oauth-protected-resource/a-2/mcp/",
     "/.well-known/oauth-protected-resource/Acme/mcp", "/.well-known/oauth-protected-resource/Acme/mcp/",
@@ -78,7 +80,7 @@ test("only the exact runner pool routes of the control-plane API skip it", () =>
 test("under a workspace, only the bearer-only control-plane paths skip it", () => {
   const ws = "/api/v1/workspaces/acme";
   const repo = `${ws}/repos/0b7c4f0e-1111-4222-8333-444455556666`;
-  for (const p of [`${ws}/webhooks`, `${ws}/webhooks/w-1`, `${ws}/webhooks/w-1/deliveries`, `${ws}/audit-log`, `${repo}/service-accounts/agent-ci.v2_x/secrets`]) {
+  for (const p of [`${ws}/webhooks`, `${ws}/webhooks/w-1`, `${ws}/webhooks/w-1/deliveries`, `${ws}/audit-log`, repo, `${repo}/service-accounts/agent-ci.v2_x/secrets`]) {
     assert.ok(!runs(p), p);
   }
   for (const p of [
@@ -86,7 +88,7 @@ test("under a workspace, only the bearer-only control-plane paths skip it", () =
     `${repo}/ci/runs`, `${repo}/ci/runs/j1`, `${repo}/ci/runs/j1/logs`, `${repo}/pulls`, `${repo}/pulls/1/merge`, `${repo}/secrets`, `${repo}/secrets/public-key`, `${repo}/tags`,
     // Beside, above and below the paths that skip it.
     `${ws}/webhooksx`, `${ws}/webhooks/w-1/x`, `${ws}/webhooks/w-1/deliveriesx`, `${ws}/webhooks/w-1/deliveries/d-1`, `${ws}/audit-logx`, `${ws}/audit-log/x`,
-    repo, `${repo}/webhooks`, `${repo}/audit-log`, `${repo}/service-accounts`, `${repo}/service-accounts/secrets`, `${repo}/service-accounts/agent-ci`, `${repo}/service-accounts/agent-ci/tokens`,
+    `${repo}/webhooks`, `${repo}/audit-log`, `${repo}/service-accounts`, `${repo}/service-accounts/secrets`, `${repo}/service-accounts/agent-ci`, `${repo}/service-accounts/agent-ci/tokens`,
     `${repo}/service-accounts/agent-ci/secretsx`, `${repo}/service-accounts/agent-ci/secrets/x`, `${repo}/service-accounts/a/b/secrets`, `${repo}/service-accounts/a%2Fb/secrets`,
     `${repo}/pulls/service-accounts/agent-ci/secrets`, `${ws}/service-accounts/agent-ci/secrets`, "/api/v1/workspaces/a/b/webhooks", "/api/v1/webhooks", "/api/v1/audit-log",
     "/api/org/workspace/webhooks", "/api/org/workspace/audit-log", "/api/org/repos/1/identities/agent-ci/secrets",
@@ -161,6 +163,13 @@ test("every page and route handler under app/ runs through the session check exc
     "app/api/v1/workspaces/[workspace]/webhooks/[id]/deliveries/route.ts",
     "app/api/v1/workspaces/[workspace]/audit-log/route.ts",
     "app/api/v1/workspaces/[workspace]/repos/[repoId]/service-accounts/[name]/secrets/route.ts",
+    "app/api/v1/workspaces/[workspace]/members/route.ts",
+    "app/api/v1/workspaces/[workspace]/members/[userId]/route.ts",
+    "app/api/v1/workspaces/[workspace]/invitations/route.ts",
+    "app/api/v1/workspaces/[workspace]/invitations/[id]/route.ts",
+    "app/api/v1/workspaces/[workspace]/repos/route.ts",
+    "app/api/v1/workspaces/[workspace]/repos/[repoId]/route.ts",
+    "app/api/v1/workspaces/[workspace]/repos/[repoId]/pull-protection/route.ts",
     "app/api/v1/invitations/route.ts",
     "app/api/v1/invitations/[id]/accept/route.ts",
     "app/api/v1/invitations/[id]/reject/route.ts",

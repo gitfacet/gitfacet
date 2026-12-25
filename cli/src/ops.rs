@@ -14,9 +14,9 @@ use crate::control::{call, day, each};
 const WORKSPACE_VAR: &str = "GF_WORKSPACE";
 
 #[derive(Args)]
-struct Target {
+pub struct Target {
     #[command(flatten)]
-    api: ApiArgs,
+    pub api: ApiArgs,
     /// Handle of the workspace (else GF_WORKSPACE).
     #[arg(long, short = 'w', global = true)]
     workspace: Option<String>,
@@ -35,7 +35,7 @@ impl Target {
         Ok(format!("/workspaces/{}{rest}", urlencoding::encode(&slug)))
     }
 
-    fn call(&self, method: Method, rest: &str, body: Option<Value>) -> Result<Value> {
+    pub fn call(&self, method: Method, rest: &str, body: Option<Value>) -> Result<Value> {
         call(&self.api, method, &self.path(rest)?, body)
     }
 }
