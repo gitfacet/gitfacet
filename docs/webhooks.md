@@ -1,8 +1,9 @@
 # Outbound webhooks
 
 A webhook sends a signed HTTPS request to your server when something changes in a repository.
-Workspace admins manage them in **Settings → Webhooks**. The reasons behind these rules are in
-[ADR-032](adr/ADR-032-scoped-webhooks-and-audit-log.md).
+Workspace admins manage them in **Settings → Webhooks**, or from a terminal with
+[`gfct webhook`](../cli/README.md#webhooks-audit-log-and-service-account-secrets). The reasons behind
+these rules are in [ADR-032](adr/ADR-032-scoped-webhooks-and-audit-log.md).
 
 ## What you receive, and what you do not
 

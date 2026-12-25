@@ -1,5 +1,6 @@
 //! Client of the web app's control-plane API (`<web origin>/api/v1`), used by `gfct workspace`,
-//! `gfct invitation`, `gfct admin` and `gfct runner`.
+//! `gfct invitation`, `gfct admin`, `gfct runner`, `gfct webhook`, `gfct audit-log` and
+//! `gfct service-account`.
 //!
 //! The API takes its own token (`aud` = `<web origin>/api/v1`), never the Git one. A profile signed
 //! in with a browser gets it from its refresh token (RFC 8707 `resource`); one signed in with an
@@ -11,7 +12,7 @@
 use std::process::ExitCode;
 
 use anyhow::{bail, Context, Result};
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, Response};
 use reqwest::Method;
 use serde_json::{json, Value};
 
@@ -224,6 +225,17 @@ impl Session {
         Ok(answer)
     }
 
+    /// Downloads a CSV file: its text, and the cursor of the next page if there is one.
+    pub fn csv(&self, path: &str) -> Result<(String, Option<String>)> {
+        let token = Some(self.token.as_str());
+        let response = request(&self.client, &self.api, Method::GET, path, token, None)?;
+        if header(&response, "content-type").is_none_or(|t| !t.starts_with("text/csv")) {
+            bail!("unreadable answer from {}: expected a CSV file", self.api);
+        }
+        let next = header(&response, "x-gitfacet-next-cursor");
+        Ok((response.text().context("incomplete CSV file")?, next))
+    }
+
     /// Stores the token of an `auth` object in place of the one this session used.
     fn upgrade(&self, auth: &Value) -> Result<()> {
         let token = auth["access_token"]
@@ -268,6 +280,20 @@ impl Refusal {
             "unauthorized" => "the server refused this sign-in; sign in again".into(),
             "not_found" => "not found, or not visible to you".into(),
             "not_admin" => "only an admin of this workspace can do that".into(),
+            "address_blocked" => "webhooks cannot be sent to a private or local address".into(),
+            "invalid_url" => {
+                "the webhook address must be a public https:// URL without credentials".into()
+            }
+            "too_many_webhooks" => {
+                "this workspace has reached its webhook limit; delete one first".into()
+            }
+            "invalid_request" => {
+                "the server refused these values; check the names, ids and dates".into()
+            }
+            // The web app asks for a browser session on any address its API does not have.
+            "unauthenticated" => {
+                "this server does not offer that command, or a name or id is malformed".into()
+            }
             "forbidden" => "you cannot create a workspace: that takes an enrollment".into(),
             "slug_taken" => "that handle is already taken".into(),
             "invalid_slug" => format!(
@@ -284,14 +310,20 @@ impl Refusal {
     }
 }
 
-pub fn send(
+fn header(response: &Response, name: &str) -> Option<String> {
+    let value = response.headers().get(name)?;
+    value.to_str().ok().map(str::to_string)
+}
+
+/// Sends a request and turns an error answer into a `Refusal`.
+fn request(
     client: &Client,
     api: &str,
     method: Method,
     path: &str,
     token: Option<&str>,
     body: Option<&Value>,
-) -> Result<Value> {
+) -> Result<Response> {
     let url = format!("{}{path}", resource(api));
     check_https(&url, "API URL")?;
     let mut request = client.request(method, &url);
@@ -308,17 +340,25 @@ pub fn send(
     if status.is_redirection() {
         bail!("{api} answered with a redirect: refused");
     }
-    let retry_after = response
-        .headers()
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let body = response.json::<Value>();
     if !status.is_success() {
-        let body = body.unwrap_or_default();
+        let retry_after = header(&response, "retry-after");
+        let body = response.json::<Value>().unwrap_or_default();
         return Err(Refusal::new(status, &body, retry_after.as_deref()).into());
     }
-    body.ok()
+    Ok(response)
+}
+
+pub fn send(
+    client: &Client,
+    api: &str,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&Value>,
+) -> Result<Value> {
+    request(client, api, method, path, token, body)?
+        .json::<Value>()
+        .ok()
         .filter(Value::is_object)
         .with_context(|| format!("unreadable answer from {api}: is it a GitFacet web address?"))
 }

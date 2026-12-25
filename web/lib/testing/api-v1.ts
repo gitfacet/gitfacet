@@ -3,7 +3,9 @@
 // are read from the development log. Importing this file sets all of it up for the test file.
 import { readdirSync, readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
-import { after, before, beforeEach } from "node:test";
+import { join } from "node:path";
+import { after, beforeEach } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { PGlite } from "@electric-sql/pglite";
 
 export const ORIGIN = "https://app.example.test";
@@ -52,26 +54,34 @@ const saved = { env: { ...process.env }, info: console.info };
 export const emails = new Map<string, string>();
 export let server: typeof import("../server/auth.ts");
 
-export type Answer = { status: number; headers: Headers; body: Record<string, any> }; // eslint-disable-line @typescript-eslint/no-explicit-any
+export type Answer = { status: number; headers: Headers; text: string; body: Record<string, any> }; // eslint-disable-line @typescript-eslint/no-explicit-any
 type Options = { token?: string; body?: unknown; headers?: Record<string, string> };
 
-export const answer = async (res: Response): Promise<Answer> => ({ status: res.status, headers: res.headers, body: await res.json().catch(() => ({})) });
+export async function answer(res: Response): Promise<Answer> {
+  const text = await res.text();
+  const body = res.headers.get("content-type")?.startsWith("application/json") ? JSON.parse(text) : {};
+  return { status: res.status, headers: res.headers, text, body };
+}
+
+/** The route file and the parameters Next.js would find for `path`: at each step a fixed name wins over `[param]`. */
+function routeOf(path: string): { file: string; params: Record<string, string> } {
+  const params: Record<string, string> = {};
+  let dir = fileURLToPath(new URL("../../app/api/v1", import.meta.url));
+  for (const segment of path.split("?")[0].split("/").filter(Boolean)) {
+    const names = readdirSync(dir);
+    const name = names.includes(segment) ? segment : names.find((n) => /^\[\w+\]$/.test(n));
+    if (!name) throw new Error(`no route for ${path}`);
+    if (name !== segment) params[name.slice(1, -1)] = segment;
+    dir = join(dir, name);
+  }
+  return { file: join(dir, "route.ts"), params };
+}
 
 /** Calls the handler Next.js would route `path` to. */
 export async function api(method: string, path: string, { token, body, headers }: Options = {}): Promise<Answer> {
-  const url = new URL(`/api/v1${path}`, ORIGIN);
-  const params: Record<string, string> = {};
-  const file = path.split("?")[0].replace(/^\/(invitations|admin\/enrollments|workspaces)\/(?!handle-available$)([^/]+)/, (_, base: string, id: string) => {
-    const name = base === "workspaces" ? "workspace" : "id";
-    params[name] = id;
-    return `/${base}/[${name}]`;
-  }).replace(/\/(runner-pools|runners)\/([^/]+)/g, (_, base: string, id: string) => {
-    const name = base === "runners" ? "runnerId" : "poolId";
-    params[name] = id;
-    return `/${base}/[${name}]`;
-  });
-  const route = (await import(new URL(`../../app/api/v1${file}/route.ts`, import.meta.url).href)) as Record<string, (req: Request, ctx: unknown) => Promise<Response>>;
-  const req = new Request(url, {
+  const { file, params } = routeOf(path);
+  const route = (await import(pathToFileURL(file).href)) as Record<string, (req: Request, ctx: unknown) => Promise<Response>>;
+  const req = new Request(new URL(`/api/v1${path}`, ORIGIN), {
     method,
     headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body === undefined ? {} : { "Content-Type": "application/json" }), ...headers },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -123,20 +133,23 @@ export const sign = async (payload: Record<string, unknown>) => {
 };
 export const tokenFor = (userId: string, scope = "api") => sign({ sub: userId, scope });
 
-before(async () => {
-  for (const key of UNSET) delete process.env[key];
-  Object.assign(process.env, env);
-  const migrations = new URL("../../db/migrations/", import.meta.url);
-  for (const name of readdirSync(migrations).filter((f) => f.endsWith(".sql")).sort()) await pg.exec(readFileSync(new URL(name, migrations), "utf8"));
-  console.info = (line: string) => {
-    const [, to, content] = /^\[dev email\] .+ to (\S+): (.+)$/.exec(line) ?? [];
-    if (to) emails.set(to, content);
-  };
-  server = await import("../server/auth.ts");
-  await addUser("admin");
-  await addWorkspace("gitfacet", ADMIN_ORG);
-  await addMember("user_admin", ADMIN_ORG, "owner");
-});
+// Not in a `before` hook: those of the importing file would not wait for it.
+for (const key of UNSET) delete process.env[key];
+Object.assign(process.env, env);
+const migrations = new URL("../../db/migrations/", import.meta.url);
+for (const name of readdirSync(migrations).filter((f) => f.endsWith(".sql")).sort()) await pg.exec(readFileSync(new URL(name, migrations), "utf8"));
+// The clock of PGlite counts whole milliseconds, so two audit events often share one. A tick keeps
+// them in the order they happened.
+await pg.exec(`CREATE SEQUENCE audit_tick;
+  ALTER TABLE workspace_audit_events ALTER COLUMN created_at SET DEFAULT now() + nextval('audit_tick') * interval '1 microsecond'`);
+console.info = (line: string) => {
+  const [, to, content] = /^\[dev email\] .+ to (\S+): (.+)$/.exec(line) ?? [];
+  if (to) emails.set(to, content);
+};
+server = await import("../server/auth.ts");
+await addUser("admin");
+await addWorkspace("gitfacet", ADMIN_ORG);
+await addMember("user_admin", ADMIN_ORG, "owner");
 after(async () => {
   hooks.deregister();
   console.info = saved.info;

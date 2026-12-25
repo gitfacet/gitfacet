@@ -1419,6 +1419,56 @@
     "notes": "DELETE revokes a runner."
   },
   {
+    "file": "app/api/v1/workspaces/[workspace]/webhooks/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Live admin membership of the workspace",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-oauth-bearer",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/v1/workspaces/[workspace]/webhooks/[id]/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Live admin membership of the workspace + webhook lookup in workspace",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-oauth-bearer",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/v1/workspaces/[workspace]/webhooks/[id]/deliveries/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Live admin membership of the workspace + webhook lookup in workspace",
+    "aclGuard": "redeliver checks read access on the current head",
+    "originGuard": "exempt-oauth-bearer",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/v1/workspaces/[workspace]/audit-log/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Live admin membership of the workspace",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/v1/workspaces/[workspace]/repos/[repoId]/service-accounts/[name]/secrets/route.ts",
+    "kind": "api-route",
+    "surface": "repo-acl",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Live membership of the workspace + readableRepo + serviceAccountOwnership",
+    "aclGuard": "mayMintToken: account owner or repository admin of the current head",
+    "originGuard": "exempt-oauth-bearer",
+    "contentExposure": "metadata-only"
+  },
+  {
     "file": "app/api/v1/workspaces/handle-available/route.ts",
     "kind": "api-route",
     "surface": "auth",

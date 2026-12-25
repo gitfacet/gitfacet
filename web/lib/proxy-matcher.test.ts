@@ -75,6 +75,26 @@ test("only the exact runner pool routes of the control-plane API skip it", () =>
   }
 });
 
+test("under a workspace, only the bearer-only control-plane paths skip it", () => {
+  const ws = "/api/v1/workspaces/acme";
+  const repo = `${ws}/repos/0b7c4f0e-1111-4222-8333-444455556666`;
+  for (const p of [`${ws}/webhooks`, `${ws}/webhooks/w-1`, `${ws}/webhooks/w-1/deliveries`, `${ws}/audit-log`, `${repo}/service-accounts/agent-ci.v2_x/secrets`]) {
+    assert.ok(!runs(p), p);
+  }
+  for (const p of [
+    // The browser routes of a repository.
+    `${repo}/ci/runs`, `${repo}/ci/runs/j1`, `${repo}/ci/runs/j1/logs`, `${repo}/pulls`, `${repo}/pulls/1/merge`, `${repo}/secrets`, `${repo}/secrets/public-key`, `${repo}/tags`,
+    // Beside, above and below the paths that skip it.
+    `${ws}/webhooksx`, `${ws}/webhooks/w-1/x`, `${ws}/webhooks/w-1/deliveriesx`, `${ws}/webhooks/w-1/deliveries/d-1`, `${ws}/audit-logx`, `${ws}/audit-log/x`,
+    repo, `${repo}/webhooks`, `${repo}/audit-log`, `${repo}/service-accounts`, `${repo}/service-accounts/secrets`, `${repo}/service-accounts/agent-ci`, `${repo}/service-accounts/agent-ci/tokens`,
+    `${repo}/service-accounts/agent-ci/secretsx`, `${repo}/service-accounts/agent-ci/secrets/x`, `${repo}/service-accounts/a/b/secrets`, `${repo}/service-accounts/a%2Fb/secrets`,
+    `${repo}/pulls/service-accounts/agent-ci/secrets`, `${ws}/service-accounts/agent-ci/secrets`, "/api/v1/workspaces/a/b/webhooks", "/api/v1/webhooks", "/api/v1/audit-log",
+    "/api/org/workspace/webhooks", "/api/org/workspace/audit-log", "/api/org/repos/1/identities/agent-ci/secrets",
+  ]) {
+    assert.ok(runs(p), p);
+  }
+});
+
 test("every file under public/ is excluded, and nothing else is", () => {
   const files: string[] = [];
   const walk = (dir: string) => {
@@ -136,6 +156,11 @@ test("every page and route handler under app/ runs through the session check exc
     "app/api/v1/workspaces/[workspace]/runner-pools/[poolId]/tokens/route.ts",
     "app/api/v1/workspaces/[workspace]/runner-pools/[poolId]/runners/[runnerId]/route.ts",
     "app/api/v1/workspaces/handle-available/route.ts",
+    "app/api/v1/workspaces/[workspace]/webhooks/route.ts",
+    "app/api/v1/workspaces/[workspace]/webhooks/[id]/route.ts",
+    "app/api/v1/workspaces/[workspace]/webhooks/[id]/deliveries/route.ts",
+    "app/api/v1/workspaces/[workspace]/audit-log/route.ts",
+    "app/api/v1/workspaces/[workspace]/repos/[repoId]/service-accounts/[name]/secrets/route.ts",
     "app/api/v1/invitations/route.ts",
     "app/api/v1/invitations/[id]/accept/route.ts",
     "app/api/v1/invitations/[id]/reject/route.ts",

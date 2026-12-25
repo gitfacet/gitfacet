@@ -211,7 +211,7 @@ When a repository is copied from `gitfacet.com`, pass the gateway origin shown b
 
 Autonomous service accounts use Git and `gfct` for clone, fetch and push. The MCP connector does not issue or accept service-account tokens in V1.
 
-When `gfct auth login` finds a service account's client ID and secret, it signs in as that account with no browser: the client ID from `--client-id`, else `GITFACET_CLIENT_ID`; the secret from `--client-secret`, else `GITFACET_CLIENT_SECRET`. With neither, it signs in through the browser; with only one, it fails. Create the client ID and secrets in the web app, under **Settings → Team → Identities → Client secrets**.
+When `gfct auth login` finds a service account's client ID and secret, it signs in as that account with no browser: the client ID from `--client-id`, else `GITFACET_CLIENT_ID`; the secret from `--client-secret`, else `GITFACET_CLIENT_SECRET`. With neither, it signs in through the browser; with only one, it fails. Create the client ID and secrets in the web app, under **Settings → Team → Identities → Client secrets**, or with [`gfct service-account secret create`](#webhooks-audit-log-and-service-account-secrets).
 
 ```bash
 # CI: GITFACET_CLIENT_SECRET comes from the CI's secret store
@@ -283,7 +283,7 @@ one or answer invitations. `gfct workspace create` and `gfct invitation accept`
 then give full access at once, for a new hour, with no new sign-in. Someone who
 joins from the web app instead signs in again.
 
-All of these commands accept:
+These commands, and those of the next two sections, accept:
 
 - `--json`: the API's answer, or an object with `error` and `message` and a nonzero exit status.
 - `--url`: which sign-in to use, when you have several.
@@ -358,6 +358,48 @@ unset CREATED
 Whoever has `pool.key` can read the pool's secrets. See
 [one encryption key per pool](../docs/self-hosted-runners.md#one-encryption-key-per-pool)
 for where to keep it and when to delete it.
+
+## Webhooks, audit log and service-account secrets
+
+These commands work inside one workspace: pass its handle with `--workspace`
+(`-w`), or set `GF_WORKSPACE`. They use the same sign-in and options as the
+commands above.
+
+```bash
+export GF_WORKSPACE=acme
+
+# Webhooks (workspace admins)
+gfct webhook create --target-url https://hooks.acme.test/gitfacet \
+  --as-identity agent-ci --event push --event pull_request   # prints the signing secret, once
+gfct webhook list
+gfct webhook get <webhook-id>
+gfct webhook update <webhook-id> --event push,ci_run --disable
+gfct webhook update <webhook-id> --clear-repo --enable
+gfct webhook test <webhook-id>
+gfct webhook deliveries <webhook-id>
+gfct webhook redeliver <webhook-id> <delivery-id>
+gfct webhook delete <webhook-id>
+
+# Audit log (workspace admins)
+gfct audit-log list --action webhook.created --from 2026-01-01 --to 2026-01-31
+gfct audit-log list --limit 5000 --csv > audit.csv
+
+# Client secrets of a service account (its owner, or an admin of the repository)
+gfct service-account secret create --repo-id <repo-id> agent-ci --name github-actions   # printed once
+gfct service-account secret list --repo-id <repo-id> agent-ci
+gfct service-account secret revoke --repo-id <repo-id> agent-ci <secret-id>
+```
+
+- **`--target-url` is where a webhook delivers.** `--url` always means the GitFacet server.
+- **Events** are `push`, `branch`, `pull_request`, `ci_run` and `permissions`.
+- **`--as-identity`** names the service account whose read access limits what a webhook sends.
+  `--repo-id` limits it to one repository; without it, a webhook covers the whole workspace.
+- **Secrets are shown once**, on creation. With `--json` they are in the `secret` field, so keep
+  that output out of CI logs.
+- **Next page:** pass the printed cursor with `--cursor`. With `--csv` it goes to standard error,
+  so the file holds only the events.
+- **"Not found"** also means that you do not belong to the workspace, or may not manage that
+  service account.
 
 ## Current identity and sign-out
 
