@@ -11,6 +11,7 @@ import { emailOTP, jwt, organization } from "better-auth/plugins";
 import { oauthDeviceAuthorization, oauthProvider } from "@better-auth/oauth-provider";
 import { dash, sendEmail } from "@better-auth/infra";
 import { getPool, query } from "@/lib/server/db";
+import { apiV1ResourceOf } from "@/lib/api-v1-auth";
 import { mcpResourceWorkspace } from "@/lib/mcp";
 import { publicOrigin } from "@/lib/origin";
 import { membershipAudit } from "@/lib/audit-membership";
@@ -51,6 +52,9 @@ export const issuerUrl = () => `${appUrl()}/api/auth`;
 
 /** Public OAuth client id of the gfct CLI, seeded by migration 0005 as a trusted native client. */
 export const GFCT_CLIENT_ID = "gfct";
+
+/** Audience of control-plane tokens (/api/v1, lib/api-v1-auth.ts). */
+export const apiV1Resource = () => apiV1ResourceOf(appUrl());
 
 /** Whether Better Auth still has an active workspace membership for this user. */
 export async function hasActiveWorkspaceMembership(userId: string): Promise<boolean> {
@@ -103,33 +107,49 @@ function workspaceMembershipGuard() {
   };
 }
 
+/** Makes `identifier` a resource the OAuth server issues tokens for; it answers `invalid_target` for any other. */
+async function registerOauthResource(identifier: string, name: string): Promise<void> {
+  await query(
+    `INSERT INTO "oauthResource" ("id", "identifier", "name", "dpopBoundAccessTokensRequired", "disabled", "policyVersion", "createdAt", "updatedAt")
+     VALUES ($1, $2, $3, false, false, 1, now(), now())
+     ON CONFLICT ("identifier") DO NOTHING`,
+    [newId("oauthResource"), identifier, name],
+  );
+}
+
 /**
- * Registers a workspace's MCP resource (`<origin>/<workspace>/mcp`) with the OAuth server the first
- * time a client asks for a token for it. The OAuth provider answers `invalid_target` for any
- * `resource` that has no `oauthResource` row, and workspaces come and go, so rows cannot be seeded
- * once at startup. Only existing workspaces are registered; anything else keeps failing as before.
+ * Registers a resource with the OAuth server the first time a client asks for a token for it:
+ * - a workspace's MCP resource (`<origin>/<workspace>/mcp`). Workspaces come and go, so rows cannot
+ *   be seeded once at startup. Only existing workspaces are registered; anything else keeps failing;
+ * - the control-plane API (`<origin>/api/v1`), for gfct only. Any app may register itself as a
+ *   client, and none of those may get a token that manages workspaces. /api/v1 checks the token's
+ *   client again (lib/api-v1-auth.ts tokenIdentity).
  */
-function mcpResourceRegistrar() {
+function oauthResourceRegistrar() {
   return {
-    id: "mcp-resource-registrar",
+    id: "oauth-resource-registrar",
     hooks: {
       before: [
         {
           matcher: (context: { path?: string }) => context.path?.startsWith("/oauth2/") ?? false,
           handler: createAuthMiddleware(async (ctx) => {
-            const requested = (ctx.query as { resource?: unknown } | undefined)?.resource ?? (ctx.body as { resource?: unknown } | undefined)?.resource;
+            // Query and body are both read, so that neither can hide a resource from the check below.
+            const sources = [ctx.query, ctx.body] as ({ resource?: unknown; client_id?: unknown } | undefined)[];
+            const clients = sources.flatMap((s) => s?.client_id ?? []);
             const origin = publicOrigin(new Request(appUrl()));
-            for (const resource of Array.isArray(requested) ? requested : [requested]) {
+            for (const resource of sources.flatMap((s) => s?.resource ?? [])) {
+              if (resource === apiV1Resource()) {
+                if (!clients.length || clients.some((c) => c !== GFCT_CLIENT_ID)) {
+                  throw new APIError("BAD_REQUEST", { error: "invalid_target", error_description: "This client cannot use this resource" });
+                }
+                await registerOauthResource(resource, "GitFacet API");
+                continue;
+              }
               const slug = mcpResourceWorkspace(resource, origin);
               if (!slug) continue;
               const { rows } = await query(`SELECT 1 FROM workspaces WHERE slug = $1`, [slug.toLowerCase()]);
               if (!rows.length) continue;
-              await query(
-                `INSERT INTO "oauthResource" ("id", "identifier", "name", "dpopBoundAccessTokensRequired", "disabled", "policyVersion", "createdAt", "updatedAt")
-                 VALUES ($1, $2, $3, false, false, 1, now(), now())
-                 ON CONFLICT ("identifier") DO NOTHING`,
-                [newId("oauthResource"), resource as string, `MCP ${slug}`],
-              );
+              await registerOauthResource(resource as string, `MCP ${slug}`);
             }
           }),
         },
@@ -140,7 +160,8 @@ function mcpResourceRegistrar() {
 
 const ID_PREFIX: Record<string, string> = { user: "user_", organization: "org_" };
 
-function newId(model: string): string {
+/** A new row id, in the shape every other Better Auth id has. */
+export function newId(model: string): string {
   return `${ID_PREFIX[model] ?? ""}${randomBytes(18).toString("base64url").replace(/[-_]/g, "").slice(0, 24).padEnd(24, "0")}`;
 }
 
@@ -322,7 +343,7 @@ function plugins() {
     jwt({ jwks: { keyPairConfig: { alg: "RS256", modulusLength: 2048 } } }),
     workspaceMembershipGuard(),
     membershipAudit(auditOrgAction),
-    mcpResourceRegistrar(),
+    oauthResourceRegistrar(),
     oauthProvider({
       scopes: ["openid", "profile", "email", "offline_access", "pulls:write"],
       clientRegistrationDefaultScopes: ["openid", "profile", "email", "offline_access"],
