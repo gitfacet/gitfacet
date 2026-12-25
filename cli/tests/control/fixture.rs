@@ -74,6 +74,7 @@ impl Request {
 pub struct Answer {
     pub status: u16,
     pub headers: String,
+    /// A string is sent as it is, as a CSV file.
     pub body: Value,
 }
 
@@ -124,10 +125,13 @@ impl Mock {
                 };
                 log.lock().unwrap().push(request.clone());
                 let a = reply(&o, &request);
-                let body = a.body.to_string();
+                let (kind, body) = match a.body {
+                    Value::String(csv) => ("text/csv; charset=utf-8", csv),
+                    json => ("application/json", json.to_string()),
+                };
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 {} X\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {} X\r\nContent-Type: {kind}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     a.status,
                     a.headers,
                     body.len()

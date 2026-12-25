@@ -13,6 +13,7 @@ mod control;
 mod credential;
 mod gitcmd;
 mod login;
+mod ops;
 mod otp;
 mod pr;
 mod runner_cmd;
@@ -51,6 +52,12 @@ enum Command {
     Admin(control::AdminArgs),
     /// Manage the runner pools of a workspace, their tokens and their runners (workspace admins).
     Runner(runner_cmd::RunnerArgs),
+    /// Manage a workspace's outbound webhooks (workspace admins).
+    Webhook(ops::WebhookArgs),
+    /// Read a workspace's security events (workspace admins).
+    AuditLog(ops::AuditLogArgs),
+    /// Manage the client secrets of a repository's service accounts.
+    ServiceAccount(ops::ServiceAccountArgs),
     /// Validate permission files in a repository tree.
     Validate(validate::ValidateArgs),
     /// Manage write-only CI secrets.
@@ -137,6 +144,9 @@ fn main() -> ExitCode {
         Command::Invitation(args) => control::invitation(args),
         Command::Admin(args) => control::admin(args),
         Command::Runner(args) => runner_cmd::run(args),
+        Command::Webhook(args) => ops::webhook(args),
+        Command::AuditLog(args) => ops::audit_log(args),
+        Command::ServiceAccount(args) => ops::service_account(args),
         Command::Auth { command } => match command {
             AuthCommand::Signup(args) => otp::signup(args),
             AuthCommand::Login(args) if args.otp => otp::login(args),
