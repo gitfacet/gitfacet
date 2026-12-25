@@ -1283,5 +1283,135 @@
     "aclGuard": "n/a",
     "originGuard": "exempt-read-only",
     "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/v1/auth/otp/start/route.ts",
+    "kind": "api-route",
+    "surface": "auth",
+    "auth": "none (rate-limited email code)",
+    "tenantGuard": "Invitation, enrollment or verified account required for the email",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-email-code",
+    "contentExposure": "none"
+  },
+  {
+    "file": "app/api/v1/auth/otp/verify/route.ts",
+    "kind": "api-route",
+    "surface": "auth",
+    "auth": "Better Auth email code",
+    "tenantGuard": "Invitation, enrollment or verified account required for the email",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-email-code",
+    "contentExposure": "none"
+  },
+  {
+    "file": "app/api/v1/auth/me/route.ts",
+    "kind": "api-route",
+    "surface": "auth",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Caller's own live memberships and invitations",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/v1/admin/enrollments/route.ts",
+    "kind": "api-route",
+    "surface": "platform-admin",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Live isPlatformAdminUser",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-oauth-bearer",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/v1/admin/enrollments/[id]/route.ts",
+    "kind": "api-route",
+    "surface": "platform-admin",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Live isPlatformAdminUser",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-oauth-bearer",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/v1/admin/enrollments/[id]/resend/route.ts",
+    "kind": "api-route",
+    "surface": "platform-admin",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Live isPlatformAdminUser",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-oauth-bearer",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/v1/admin/workspaces/route.ts",
+    "kind": "api-route",
+    "surface": "platform-admin",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Live isPlatformAdminUser",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/v1/workspaces/route.ts",
+    "kind": "api-route",
+    "surface": "auth",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Caller's own live memberships; creation claims an enrollment",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-oauth-bearer",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/v1/workspaces/[workspace]/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Live admin membership of the workspace",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-oauth-bearer",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/v1/workspaces/handle-available/route.ts",
+    "kind": "api-route",
+    "surface": "auth",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "mayCreateWorkspace limits global slug checks; PATCH as workspaces/[workspace]",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-oauth-bearer",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/v1/invitations/route.ts",
+    "kind": "api-route",
+    "surface": "auth",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Invitations to the caller's verified email",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/v1/invitations/[id]/accept/route.ts",
+    "kind": "api-route",
+    "surface": "auth",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Invitation to the caller's verified email",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-oauth-bearer",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/v1/invitations/[id]/reject/route.ts",
+    "kind": "api-route",
+    "surface": "auth",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Invitation to the caller's verified email",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-oauth-bearer",
+    "contentExposure": "none"
   }
 ]

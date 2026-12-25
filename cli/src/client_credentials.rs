@@ -207,6 +207,7 @@ pub fn login(
                 refresh_token: None,
                 email: None,
                 client_credentials: true,
+                ..Host::default()
             },
         );
         entry.active = Some(name.clone());
@@ -318,6 +319,7 @@ mod tests {
             refresh_token: None,
             email: None,
             client_credentials: true,
+            ..Host::default()
         }
     }
 

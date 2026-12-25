@@ -39,7 +39,8 @@ struct HostSummary {
     gateway: String,
     profile: String,
     active: bool,
-    /// `browser` (OIDC sign-in) or `client_credentials` (service account).
+    /// `browser` (OIDC sign-in), `client_credentials` (service account) or `email_code`
+    /// (web API only: the token shown is then the web API's).
     mode: String,
     email: String,
     identity: String,
@@ -87,7 +88,13 @@ fn relative(exp: i64, current: i64) -> String {
     }
 }
 fn summary(gateway: &str, profile: &str, active: bool, host: &Host, current: i64) -> HostSummary {
-    let claims = host.id_token.as_deref().and_then(|t| decode_claims(t).ok());
+    let api_only = host.id_token.is_none() && host.refresh_token.is_none();
+    let token = host
+        .id_token
+        .as_ref()
+        .or(host.api_token.as_ref().filter(|_| api_only));
+    let email_code = api_only && token.is_some();
+    let claims = token.and_then(|t| decode_claims(t).ok());
     let exp = claims.as_ref().and_then(|c| c.exp);
     let email = host
         .email
@@ -95,7 +102,7 @@ fn summary(gateway: &str, profile: &str, active: bool, host: &Host, current: i64
         .or_else(|| claims.as_ref().and_then(|c| c.email.as_deref()))
         .map(sanitize)
         .unwrap_or_else(|| "<unknown>".into());
-    let (status, at, rel) = match (host.id_token.as_ref(), exp) {
+    let (status, at, rel) = match (token, exp) {
         (None, _) => (("missing".into()), None, "unknown".into()),
         (Some(_), Some(e)) if e <= current => {
             (("expired".into()), Some(rfc3339(e)), relative(e, current))
@@ -119,6 +126,8 @@ fn summary(gateway: &str, profile: &str, active: bool, host: &Host, current: i64
         active,
         mode: if host.client_credentials {
             "client_credentials"
+        } else if email_code {
+            "email_code"
         } else {
             "browser"
         }
@@ -506,7 +515,7 @@ mod tests {
             id_token: Some(id.clone()),
             refresh_token: Some("refresh-secret".into()),
             email: None,
-            client_credentials: false,
+            ..Host::default()
         };
         let out = serde_json::to_string(&summary(
             "https://git.example",
@@ -569,7 +578,7 @@ mod tests {
             id_token: None,
             refresh_token: None,
             email: Some(email.into()),
-            client_credentials: false,
+            ..Host::default()
         }
     }
 

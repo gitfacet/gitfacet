@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Host {
     pub issuer: String,
     pub client_id: String,
@@ -34,6 +34,15 @@ pub struct Host {
     /// with `--client-secret` (one from `GITFACET_CLIENT_SECRET` is never stored).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub client_credentials: bool,
+    /// Origin of the web API (`https://app.example`) that `api_token` is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_url: Option<String>,
+    /// Token for the web API (`gfct workspace`, `gfct admin`…): never valid for Git.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_token: Option<String>,
+    /// Expiry of `api_token`, in seconds since the epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_token_exp: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -421,7 +430,7 @@ pub(crate) mod tests {
             id_token: Some("MARKER_ID_TOKEN".into()),
             refresh_token: None,
             email: None,
-            client_credentials: false,
+            ..Host::default()
         };
         let mut profiles = BTreeMap::new();
         profiles.insert("default".into(), host);
