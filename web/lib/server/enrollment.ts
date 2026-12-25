@@ -3,7 +3,8 @@ import { randomBytes } from "node:crypto";
 import { query } from "@/lib/server/db";
 import { ENROLLMENT_DAYS, isPlatformAdmin, type Enrollment } from "@/lib/enrollment";
 
-// Postgres side of the invite-only beta (migration 0006). Used by the Better Auth hooks in
+// Postgres side of the beta's workspace approval (migration 0006): anyone may create an account, an
+// enrollment lets its email create one workspace. Used by the Better Auth hooks in
 // lib/server/auth.ts and by the GitFacet admin console (/admin).
 
 /** Organization id of GitFacet's own workspace: its owners and admins are the GitFacet admins. */
@@ -19,16 +20,31 @@ export async function isPlatformAdminUser(userId: string, emailVerified: boolean
 
 const PENDING = "revoked_at IS NULL AND used_at IS NULL AND organization_id IS NULL AND expires_at > now()";
 
-/** A pending invitation to join an existing workspace. */
-export async function hasPendingOrgInvitation(email: string): Promise<boolean> {
-  const { rows } = await query(`SELECT 1 FROM "invitation" WHERE lower(email) = lower($1) AND status = 'pending' AND "expiresAt" > now() LIMIT 1`, [email]);
-  return rows.length > 0;
-}
-
 /** A pending GitFacet enrollment (lets this email create one workspace). */
 export async function hasPendingEnrollment(email: string): Promise<boolean> {
   const { rows } = await query(`SELECT 1 FROM workspace_enrollments WHERE lower(email) = lower($1) AND ${PENDING} LIMIT 1`, [email]);
   return rows.length > 0;
+}
+
+/** An account that waits for a GitFacet admin: verified, with no workspace and no way to get one yet. */
+export type PendingAccount = { id: string; email: string; name: string; createdAt: Date };
+
+const PENDING_ACCOUNTS = `SELECT u.id, u.email, u.name, u."createdAt" FROM "user" u
+    WHERE u."emailVerified" = true
+      AND NOT EXISTS (SELECT 1 FROM "member" m WHERE m."userId" = u.id)
+      AND NOT EXISTS (SELECT 1 FROM workspace_enrollments e WHERE lower(e.email) = lower(u.email) AND ${PENDING})
+      AND NOT EXISTS (SELECT 1 FROM "invitation" i WHERE lower(i.email) = lower(u.email) AND i.status = 'pending' AND i."expiresAt" > now())`;
+
+/** The accounts waiting for approval, newest first. */
+export async function listPendingAccounts(limit = 200): Promise<PendingAccount[]> {
+  const { rows } = await query<PendingAccount>(`${PENDING_ACCOUNTS} ORDER BY u."createdAt" DESC LIMIT $1`, [limit]);
+  return rows;
+}
+
+/** The account `userId` when it waits for approval, else null. */
+export async function getPendingAccount(userId: string): Promise<PendingAccount | null> {
+  const { rows } = await query<PendingAccount>(`${PENDING_ACCOUNTS} AND u.id = $1`, [userId]);
+  return rows[0] ?? null;
 }
 
 /**

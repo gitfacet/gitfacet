@@ -68,9 +68,8 @@ export function SignUpForm({ providers }: { providers: SocialProviders }) {
 
   if (step === "code") {
     return (
-      // The server never says whether an address may sign up (invite-only beta): an address
-      // without an invitation simply gets no code.
-      <AuthShell title="Verify your email" subtitle={`Enter the code we sent to ${email}. No code? Use the address your invitation was sent to.`}>
+      // The server never says that an address has an account already: that one simply gets no code.
+      <AuthShell title="Verify your email" subtitle={`Enter the code we sent to ${email}. No code? You may already have an account: try signing in.`}>
         <form onSubmit={submitCode} className="space-y-4">
           <Field id="code" label="Verification code" inputMode="numeric" autoComplete="one-time-code" autoFocus required value={code} onChange={(e) => setCode(e.target.value)} />
           <FormError message={error} />

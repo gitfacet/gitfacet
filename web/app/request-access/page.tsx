@@ -6,7 +6,7 @@ export const metadata: Metadata = {
   description: "GitFacet is in beta. Leave your email and we'll reach out as we open new workspaces.",
 };
 
-/** Public: GitFacet is invite-only during the beta, so "Create a workspace" leads here. */
+/** Public: a note to the GitFacet team, with or without an account. Creating one is at /sign-up. */
 export default function RequestAccessPage() {
   return <RequestAccessForm />;
 }

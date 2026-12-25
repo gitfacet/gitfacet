@@ -1345,6 +1345,16 @@
     "contentExposure": "metadata-only"
   },
   {
+    "file": "app/api/v1/admin/pending-users/route.ts",
+    "kind": "api-route",
+    "surface": "platform-admin",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Live isPlatformAdminUser",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "metadata-only"
+  },
+  {
     "file": "app/api/v1/admin/workspaces/route.ts",
     "kind": "api-route",
     "surface": "platform-admin",

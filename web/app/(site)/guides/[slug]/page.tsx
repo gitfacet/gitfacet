@@ -104,7 +104,7 @@ function StarterTrack({ guide }: { guide: Guide }) {
         <div>
           <h3>What you need</h3>
           <p>A paid Claude plan and the <a href="https://claude.com/download" rel="noopener">Claude desktop app</a>, or ChatGPT Plus or Pro and Codex in the <a href="https://chatgpt.com/download" rel="noopener">ChatGPT desktop app</a>.</p>
-          <p>A <Link href="/request-access">GitFacet workspace</Link> you administer. Check your organization’s data policy before giving an agent work documents.</p>
+          <p>A <Link href="/sign-up">GitFacet workspace</Link> you administer (we approve new accounts before their first workspace). Check your organization’s data policy before giving an agent work documents.</p>
         </div>
         <div data-after>
           <h3>One safety rule</h3>
@@ -167,7 +167,7 @@ export default async function TutorialPage(props: Props) {
             <h2>Who this is for</h2>
             <p>Best if you {guide.audience}</p>
             <h3>Prerequisites</h3>
-            <p>{guide.prerequisite} <Link href="/request-access">Create a GitFacet workspace</Link> or use one where you can administer the repository and target folders. Copy its clone URL.</p>
+            <p>{guide.prerequisite} <Link href="/sign-up">Create a GitFacet account</Link> and, once we approve it, a workspace, or use one where you can administer the repository and target folders. Copy its clone URL.</p>
           </div>
           <div>
             <h2>What you’ll have at the end</h2>

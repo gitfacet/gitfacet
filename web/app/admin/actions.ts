@@ -3,7 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { parseEnrollmentInput } from "@/lib/enrollment";
 import { currentPlatformAdmin } from "@/lib/server/admin";
-import { createEnrollment, renewEnrollment, revokeEnrollment } from "@/lib/server/enrollment";
+import { createEnrollment, hasPendingEnrollment, renewEnrollment, revokeEnrollment } from "@/lib/server/enrollment";
 import { emailEnrollment, enrollmentLink } from "@/lib/server/enrollment-email";
 
 // GitFacet admin console actions. Each one checks the caller again: a server action is a public
@@ -28,6 +28,26 @@ export async function enrollClient(_prev: EnrollState, form: FormData): Promise<
 }
 
 export type RowResult = { ok: true; message?: string } | { ok: false; error: string };
+
+/** Approves an account that signed up on its own: it may create one workspace. */
+export async function approvePendingAccount(email: string): Promise<RowResult> {
+  const admin = await currentPlatformAdmin();
+  if (!admin) return { ok: false, error: FORBIDDEN };
+  const input = parseEnrollmentInput({ email });
+  if (!input.ok) return { ok: false, error: input.error };
+  // A second click, or another admin's: one approval gives one workspace.
+  if (await hasPendingEnrollment(input.email)) {
+    revalidatePath("/admin");
+    return { ok: true, message: `${input.email} is already approved.` };
+  }
+  const enrollment = await createEnrollment({ email: input.email, note: "Approved self-signup", invitedBy: admin.email });
+  const emailed = await emailEnrollment(enrollment, admin);
+  console.info(`admin: ${admin.email} approved ${input.email}`);
+  revalidatePath("/admin");
+  return emailed
+    ? { ok: true, message: `${input.email} is approved, and we emailed them.` }
+    : { ok: false, error: `${input.email} is approved, but the email failed: copy their link from Enrollments.` };
+}
 
 /** Sends the email again, with a fresh validity period. */
 export async function resendEnrollment(id: string): Promise<RowResult> {

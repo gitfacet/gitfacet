@@ -168,7 +168,7 @@ export function MobileMenu({
           <Link className="gf-header-button" href="/sign-in">
             Sign in
           </Link>
-          <Link className="gf-header-button gf-header-button-primary" href="/request-access">
+          <Link className="gf-header-button gf-header-button-primary" href="/sign-up">
             Create a workspace
           </Link>
         </div>

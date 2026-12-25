@@ -1,11 +1,11 @@
 import type { Metadata } from "next";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { EnrollForm, EnrollmentActions } from "@/components/admin/enrollments";
+import { EnrollForm, EnrollmentActions, PendingAccounts } from "@/components/admin/enrollments";
 import { enrollmentStatus, type EnrollmentStatus } from "@/lib/enrollment";
 import { appUrl } from "@/lib/server/auth";
 import { requirePlatformAdmin } from "@/lib/server/admin";
-import { listEnrollments, listWorkspaces } from "@/lib/server/enrollment";
+import { listEnrollments, listPendingAccounts, listWorkspaces } from "@/lib/server/enrollment";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "Admin · GitFacet" };
@@ -22,12 +22,12 @@ const date = (d: Date) => d.toLocaleDateString("en-US", { year: "numeric", month
 
 /**
  * GitFacet admin console: owners and admins of GitFacet's own workspace (GITFACET_ADMIN_ORG_ID)
- * only; everyone else gets a 404. During the
- * invite-only beta, an enrollment is what lets a client create their account and workspace.
+ * only; everyone else gets a 404. Anyone may create an account; during the beta, an enrollment is
+ * what lets one create a workspace. Approving an account that signed up on its own makes one.
  */
 export default async function AdminPage() {
   await requirePlatformAdmin();
-  const [enrollments, workspaces] = await Promise.all([listEnrollments(), listWorkspaces()]);
+  const [pending, enrollments, workspaces] = await Promise.all([listPendingAccounts(), listEnrollments(), listWorkspaces()]);
   const now = new Date();
   const orgNames = new Map(workspaces.map((w) => [w.id, w.name]));
 
@@ -37,6 +37,20 @@ export default async function AdminPage() {
         <p className="text-sm text-muted-foreground">GitFacet admin</p>
         <h1 className="text-2xl font-semibold tracking-tight">Clients and workspaces</h1>
       </div>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Waiting for approval</CardTitle>
+          <CardDescription>
+            {pending.length === 0
+              ? "No account is waiting."
+              : "Accounts with a verified email, and no workspace, invitation or enrollment. Approving one emails them a link to create their workspace."}
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <PendingAccounts accounts={pending.map((a) => ({ id: a.id, email: a.email, name: a.name, signedUp: date(a.createdAt) }))} />
+        </CardContent>
+      </Card>
 
       <Card>
         <CardHeader>

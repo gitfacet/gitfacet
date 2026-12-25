@@ -9,7 +9,7 @@ import { requestAccess, type FormState } from "@/lib/public-form-client";
 import { REASON_MAX } from "@/lib/request-access";
 
 const SUBTITLE =
-  "GitFacet is in beta and demand is high. We're enrolling new organizations on a rolling basis, as our capacity allows. Leave your email and we'll reach out.";
+  "GitFacet is in beta: anyone can create an account, and we approve new workspaces as our capacity allows. Tell us about your team and we'll reach out.";
 
 export function RequestAccessForm() {
   const [state, action, pending] = useActionState<FormState, FormData>(requestAccess, { status: "idle" });
@@ -19,7 +19,11 @@ export function RequestAccessForm() {
 
   const footer = (
     <>
-      Already have an account?{" "}
+      No account yet?{" "}
+      <Link href="/sign-up" className="font-medium text-foreground underline-offset-4 hover:underline">
+        Create one
+      </Link>
+      {" · "}Already have one?{" "}
       <Link href="/sign-in" className="font-medium text-foreground underline-offset-4 hover:underline">
         Sign in
       </Link>

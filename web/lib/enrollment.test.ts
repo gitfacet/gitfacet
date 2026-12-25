@@ -1,7 +1,7 @@
-// Invite-only beta: who may create an account or a workspace, and who is a GitFacet admin.
+// Beta rules: who may create a workspace, and who is a GitFacet admin.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { enrollmentStatus, isPlatformAdmin, mayCreateAccount, mayCreateWorkspace, parseEnrollmentInput } from "./enrollment.ts";
+import { enrollmentStatus, INVITE_ONLY_CODE, INVITE_ONLY_MESSAGE, isPlatformAdmin, mayCreateWorkspace, parseEnrollmentInput } from "./enrollment.ts";
 
 test("a GitFacet admin is an owner or admin of the pinned workspace, with a verified email", () => {
   const base = { adminOrgId: "org_gitfacet", emailVerified: true };
@@ -19,10 +19,9 @@ test("a GitFacet admin is an owner or admin of the pinned workspace, with a veri
   assert.equal(isPlatformAdmin({ adminOrgId: undefined, emailVerified: true, roleInAdminOrg: "owner" }), false);
 });
 
-test("an account needs an invitation or an enrollment", () => {
-  assert.equal(mayCreateAccount({ pendingInvitation: false, pendingEnrollment: false }), false);
-  assert.equal(mayCreateAccount({ pendingInvitation: true, pendingEnrollment: false }), true);
-  assert.equal(mayCreateAccount({ pendingInvitation: false, pendingEnrollment: true }), true);
+test("a refused workspace creation keeps its error code and names the admin approval", () => {
+  assert.equal(INVITE_ONLY_CODE, "invite_only");
+  assert.match(INVITE_ONLY_MESSAGE, /workspace requires admin approval/);
 });
 
 test("a workspace needs a verified enrollment or a GitFacet admin", () => {

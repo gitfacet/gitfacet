@@ -20,9 +20,10 @@ import { sendSmtp, smtpEnabled } from "@/lib/server/mailer";
 import { enrollmentEmail, invitationEmail, otpEmail, type EmailMessage } from "@/lib/email";
 import { deliverEmail, emailBackend, emailFailure, type EmailBackend } from "@/lib/email-delivery";
 import { socialProvidersConfig } from "@/lib/social-providers";
-import { ENROLLMENT_DAYS, INVITE_ONLY_CODE, INVITE_ONLY_MESSAGE, mayCreateAccount, mayCreateWorkspace } from "@/lib/enrollment";
-import { claimEnrollment, ENROLLMENT_METADATA_KEY, enrollmentOfWorkspace, hasPendingEnrollment, hasPendingOrgInvitation, isPlatformAdminUser, recordEnrolledWorkspace, releaseEnrollmentIfUncreated } from "@/lib/server/enrollment";
+import { ENROLLMENT_DAYS, INVITE_ONLY_MESSAGE, mayCreateWorkspace } from "@/lib/enrollment";
+import { claimEnrollment, ENROLLMENT_METADATA_KEY, enrollmentOfWorkspace, hasPendingEnrollment, isPlatformAdminUser, recordEnrolledWorkspace, releaseEnrollmentIfUncreated } from "@/lib/server/enrollment";
 import { store } from "@/lib/server/store";
+import { notifyPendingAccount, watchEmailVerification } from "@/lib/server/verified-accounts";
 import { slugify } from "@/lib/github-install";
 import {
   EnrollmentRequiredError,
@@ -259,8 +260,8 @@ function metadataObject(raw: unknown): Record<string, unknown> {
 function plugins() {
   const list = [
     organization({
-      // Invite-only beta: a workspace needs a GitFacet enrollment (or a GitFacet admin). The
-      // enrollment is used up in beforeCreateOrganization, atomically.
+      // Anyone may have an account, but a workspace needs a GitFacet enrollment (or a GitFacet
+      // admin). The enrollment is used up in beforeCreateOrganization, atomically.
       allowUserToCreateOrganization: async (user) =>
         mayCreateWorkspace({ emailVerified: user.emailVerified, platformAdmin: await isPlatformAdminUser(user.id, user.emailVerified), pendingEnrollment: await hasPendingEnrollment(user.email) }),
       organizationHooks: {
@@ -404,6 +405,8 @@ function plugins() {
   return list;
 }
 
+const announceAccount = (userId: string) => notifyPendingAccount(userId, `${appUrl()}/admin`);
+
 function create() {
   return betterAuth({
     appName: APP_NAME,
@@ -416,14 +419,16 @@ function create() {
       enabled: true,
       minPasswordLength: 10,
       requireEmailVerification: true,
-      // Someone invited has an account already (made at invite time, lib/server/session.ts reserveAccount),
-      // so signing up answers like for any existing email and creates nothing. Send them the code the
-      // sign-up form then asks for: entering it proves the email and signs them in. Their password is not
-      // kept: an account must not get a password from someone who hasn't proved the email yet.
+      // An unverified account may come from an invitation (lib/server/session.ts reserveAccount) or
+      // from an earlier sign-up, by anyone. Signing up again answers like for any existing email.
+      // Send the code the sign-up form then asks for, and drop every earlier way in (password, linked
+      // GitHub account, session). The new password is not kept either: nobody has proved the email
+      // yet, so none of these is the owner's for sure.
       async onExistingUserSignUp({ user }) {
         if (user.emailVerified) return;
-        const { rowCount } = await getPool().query(`SELECT 1 FROM "account" WHERE "userId" = $1`, [user.id]);
-        if (rowCount) return;
+        const { internalAdapter } = await auth().$context;
+        await internalAdapter.deleteAccounts(user.id);
+        await internalAdapter.deleteUserSessions(user.id);
         await auth().api.sendVerificationOTP({ body: { email: user.email, type: "email-verification" } });
       },
     },
@@ -445,18 +450,12 @@ function create() {
       cookiePrefix: "gitfacet",
     },
     plugins: plugins(),
-    // Invite-only beta: every way of creating an account (email and password, email code, Google,
-    // GitHub) goes through this hook. Accounts made at invite time (reserveAccount) are created after
-    // their invitation, so they pass. Without an invitation or an enrollment: refused.
+    // Accounts created with a verified email (email code, Google, GitHub). auth() watches the others.
     databaseHooks: {
       user: {
         create: {
-          async before(user) {
-            const email = String(user.email ?? "");
-            const [pendingInvitation, pendingEnrollment] = await Promise.all([hasPendingOrgInvitation(email), hasPendingEnrollment(email)]);
-            if (!mayCreateAccount({ pendingInvitation, pendingEnrollment })) {
-              throw new APIError("FORBIDDEN", { code: INVITE_ONLY_CODE, message: INVITE_ONLY_MESSAGE });
-            }
+          async after(user) {
+            if (user.emailVerified) announceAccount(user.id);
           },
         },
       },
@@ -471,6 +470,11 @@ let instance: Auth | null = null;
 
 /** The Better Auth instance (created on first use, so builds without DATABASE_URL still work). */
 export function auth(): Auth {
-  if (!instance) instance = create();
+  if (!instance) {
+    instance = create();
+    // Every request uses this one adapter, and awaits the same promise, so after this callback. When
+    // it rejects, each request fails with that error: nothing to do here.
+    instance.$context.then(({ internalAdapter }) => watchEmailVerification(internalAdapter, announceAccount), () => {});
+  }
   return instance;
 }

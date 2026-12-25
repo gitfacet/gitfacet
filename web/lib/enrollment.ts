@@ -1,5 +1,5 @@
-// Invite-only beta rules. Who may create an account, who may create a workspace, and who is a
-// GitFacet admin. Pure functions: lib/server/enrollment.ts feeds them from Postgres.
+// Beta rules: anyone may create an account; creating a workspace takes a GitFacet admin's approval
+// (an enrollment). Pure functions: lib/server/enrollment.ts feeds them from Postgres.
 //
 // GitFacet admins are the owners and admins of one workspace, GitFacet's own, pinned by its
 // organization id (GITFACET_ADMIN_ORG_ID). They are managed from that workspace's Members page.
@@ -10,10 +10,10 @@ import { isValidEmail } from "./request-access.ts";
 export const ENROLLMENT_DAYS = 14;
 export const NOTE_MAX = 500;
 
-/** Shown when someone without an invitation tries to create an account or a workspace. */
-export const INVITE_ONLY_MESSAGE = "GitFacet is invite-only during the beta. Request access and we'll reach out.";
+/** Shown when someone without an enrollment tries to create a workspace. */
+export const INVITE_ONLY_MESSAGE = "Creating a workspace requires admin approval during the beta. We'll email you when your account is approved.";
 
-/** Error code put in the sign-in URL when Google sign-in is refused for lack of an invitation. */
+/** Error code of the control-plane API when a workspace creation is refused for lack of approval. */
 export const INVITE_ONLY_CODE = "invite_only";
 
 export type Enrollment = {
@@ -50,14 +50,6 @@ export function isPlatformAdmin(c: { adminOrgId: string | null | undefined; emai
   if (!c.adminOrgId || !c.emailVerified || !c.roleInAdminOrg) return false;
   // Better Auth roles: "owner", "admin", "member", comma-separated when several.
   return c.roleInAdminOrg.split(",").some((r) => ["owner", "admin"].includes(r.trim()));
-}
-
-/**
- * An account may be created for an email with a pending invitation to a workspace or a pending
- * enrollment. Nobody else (invite-only beta).
- */
-export function mayCreateAccount(c: { pendingInvitation: boolean; pendingEnrollment: boolean }): boolean {
-  return c.pendingInvitation || c.pendingEnrollment;
 }
 
 /** A workspace may be created by a GitFacet admin, or by a verified email holding a pending enrollment. */

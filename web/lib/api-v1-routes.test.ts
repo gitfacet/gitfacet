@@ -25,7 +25,7 @@ async function signInByCode(email: string, extra: { mode?: string; name?: string
 
 const EVERY_ROUTE: [method: string, path: string][] = [
   ["GET", "/auth/me"],
-  ["GET", "/admin/enrollments"], ["POST", "/admin/enrollments"], ["DELETE", "/admin/enrollments/x"], ["POST", "/admin/enrollments/x/resend"], ["GET", "/admin/workspaces"],
+  ["GET", "/admin/enrollments"], ["POST", "/admin/enrollments"], ["DELETE", "/admin/enrollments/x"], ["POST", "/admin/enrollments/x/resend"], ["GET", "/admin/workspaces"], ["GET", "/admin/pending-users"],
   ["GET", "/workspaces"], ["POST", "/workspaces"], ["PATCH", "/workspaces/acme"], ["GET", "/workspaces/handle-available?slug=acme"], ["PATCH", "/workspaces/handle-available"],
   ["GET", "/invitations"], ["POST", "/invitations/x/accept"], ["POST", "/invitations/x/reject"],
 ];
@@ -97,25 +97,54 @@ test("an onboarding token reaches the workspace and invitation routes, not works
   }
 });
 
-test("a code is only sent to an account, an invitation or an enrollment", async () => {
-  for (const mode of ["signup", "signin"]) {
-    const res = await api("POST", "/auth/otp/start", { body: { email: "stranger@example.com", mode } });
-    assert.deepEqual([res.status, res.body.error], [403, "invite_only"]);
+test("signing up is open to any email, signing in only to an account", async () => {
+  const stranger = `${unique("stranger")}@example.com`;
+  // An account made for an invitation, whose email was never proved, does not count as one.
+  const { email: reserved } = await addUser(unique("reserved"), false);
+  await addInvitation(reserved, ADMIN_ORG);
+  for (const email of [stranger, reserved]) {
+    const signin = await api("POST", "/auth/otp/start", { body: { email, mode: "signin" } });
+    assert.deepEqual([signin.status, signin.body.error, emails.has(email)], [404, "no_account", false]);
+    assert.equal((await api("POST", "/auth/otp/verify", { body: { email, code: "123456" } })).body.error, "invalid_code");
   }
-  // An account made for an invitation that was then withdrawn proves nothing about the email.
-  const { email } = await addUser(unique("reserved"), false);
-  assert.equal((await api("POST", "/auth/otp/start", { body: { email } })).status, 403);
-  assert.equal((await api("POST", "/auth/otp/verify", { body: { email, code: "123456" } })).status, 403);
-  assert.equal(emails.has("stranger@example.com") || emails.has(email), false);
+  assert.equal(await count(`"user" WHERE email = $1`, [stranger]), 0);
 
-  await addInvitation(email, ADMIN_ORG);
-  const signin = await api("POST", "/auth/otp/start", { body: { email, mode: "signin" } });
-  assert.deepEqual([signin.status, signin.body.error], [404, "no_account"]);
-  assert.equal((await api("POST", "/auth/otp/start", { body: { email, mode: "signup" } })).status, 200);
-
-  for (const body of [{}, { email: "nope" }, { email, mode: "other" }, { email, name: " " }]) {
+  for (const email of [stranger, reserved]) {
+    assert.equal((await api("POST", "/auth/otp/start", { body: { email, mode: "signup" } })).status, 200);
+    assert.ok(emails.get(email));
+  }
+  for (const body of [{}, { email: "nope" }, { email: stranger, mode: "other" }, { email: stranger, name: " " }]) {
     assert.equal((await api("POST", "/auth/otp/start", { body })).status, 400, JSON.stringify(body));
   }
+});
+
+test("someone signs up on their own, waits in pending-users, and creates a workspace once enrolled", async () => {
+  const admin = await tokenFor("user_admin");
+  const email = `${unique("solo")}@example.com`;
+  const pending = async () => (await api("GET", "/admin/pending-users", { token: admin })).body.users as { id: string; email: string; name: string; created_at: string }[];
+  const signedUp = await signInByCode(email, { mode: "signup", name: "Solo Founder" });
+  assert.deepEqual([signedUp.status, signedUp.body.scope], [200, "onboarding"]);
+  const token = signedUp.body.access_token;
+  const create = () => api("POST", "/workspaces", { token, body: { name: "Solo", slug: unique("solo") } });
+
+  const refused = await create();
+  assert.deepEqual([refused.status, refused.body.error], [403, "invite_only"]);
+  assert.match(refused.body.message, /admin approval/);
+  const listed = (await pending()).find((u) => u.email === email)!;
+  assert.deepEqual({ ...listed, created_at: "" }, { id: signedUp.body.user.id, email, name: "Solo Founder", created_at: "" });
+  assert.equal(new Date(listed.created_at).toISOString(), listed.created_at);
+
+  // Neither an email that was never proved nor an invited person waits for an approval.
+  const unverified = await addUser(unique("unproved"), false);
+  const invited = await addUser(unique("guest"));
+  await addInvitation(invited.email, ADMIN_ORG);
+  const emailsPending = (await pending()).map((u) => u.email);
+  assert.deepEqual([unverified.email, invited.email].filter((e) => emailsPending.includes(e)), []);
+
+  assert.equal((await api("POST", "/admin/enrollments", { token: admin, body: { email } })).status, 201);
+  assert.equal((await pending()).some((u) => u.email === email), false);
+  assert.equal((await create()).status, 201);
+  assert.equal((await pending()).some((u) => u.email === email), false);
 });
 
 test("a wrong code is refused, and a code works once", async () => {

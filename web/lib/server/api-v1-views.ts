@@ -1,6 +1,6 @@
 import "server-only";
 import { enrollmentStatus, type Enrollment } from "@/lib/enrollment";
-import type { WorkspaceSummary } from "./enrollment";
+import type { PendingAccount, WorkspaceSummary } from "./enrollment";
 import type { ReceivedInvitation } from "./received-invitations";
 
 // JSON shapes of the control-plane API: snake_case, dates as ISO strings.
@@ -17,6 +17,8 @@ export const enrollmentJson = (e: Enrollment) => ({
   revoked_at: e.revokedAt,
   organization_id: e.organizationId,
 });
+
+export const pendingUserJson = (a: PendingAccount) => ({ id: a.id, email: a.email, name: a.name, created_at: a.createdAt });
 
 export const workspaceSummaryJson = (w: WorkspaceSummary) => ({
   id: w.id,

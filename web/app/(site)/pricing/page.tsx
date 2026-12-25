@@ -182,7 +182,7 @@ export default async function PricingPage() {
 
       <ClosingCta
         title="Start with three people and an agent."
-        text="Request access, create your workspace and write your first .permissions file in minutes."
+        text="Create your account now. Once we approve it, create your workspace and write your first .permissions file in minutes."
       />
     </>
   );

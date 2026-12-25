@@ -190,7 +190,7 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
               is saved.
             </p>
             <div className="gf-actions">
-              <Link className="gf-button gf-button-primary" href="/request-access">
+              <Link className="gf-button gf-button-primary" href="/sign-up">
                 Create your workspace
               </Link>
               <Link className="gf-button" href="/product/permissions">
