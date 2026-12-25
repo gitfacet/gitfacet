@@ -53,7 +53,7 @@ GitFacet enforces a one-workspace-per-GitHub-installation binding (otherwise red
 - [ ] Signed out, open `https://staging.gitfacet.com/sign-up` and create an account with an address that has no invitation or enrollment, then enter the emailed code.
 - [ ] **Expected**: `/onboarding` shows **Your account is waiting for approval** with that address, and no way to create a workspace. When Slack is configured, the form-submissions channel gets one message about the new account.
 - [ ] As a GitFacet admin, open `/admin`.
-- [ ] **Expected**: The account is listed under **Waiting for approval**, and in `gfct admin pending`.
+- [ ] **Expected**: The account is listed under **Waiting for approval**, and in `gfct-admin pending`.
 - [ ] Click **Approve**.
 - [ ] **Expected**: The account leaves the list, a **Pending** enrollment appears, and the email arrives. Back on `/onboarding`, the person can create a workspace.
 - [ ] Signed out, open `/request-access` and submit an email (and optionally a reason).

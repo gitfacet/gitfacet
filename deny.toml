@@ -1,6 +1,6 @@
-# Rust dependency policy (server/, cli/ and runner/), enforced by cargo-deny in CI
+# Rust dependency policy (server/, cli/, admin-cli/ and runner/), enforced by cargo-deny in CI
 # (docs/security/remediation-plan.md § 9):
-#   cargo deny --manifest-path <server|cli|runner>/Cargo.toml --config deny.toml check advisories bans licenses sources
+#   cargo deny --manifest-path <server|cli|admin-cli|runner>/Cargo.toml --config deny.toml check advisories bans licenses sources
 
 [graph]
 all-features = true

@@ -10,8 +10,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use reqwest::Method;
 use serde_json::{json, Map, Value};
 
-use crate::api::{finish, text, texts};
-use crate::control::{each, role};
+use crate::api::{each, finish, role, text, texts};
 use crate::ops::Target;
 
 /// `/members/<id>`, each segment encoded.

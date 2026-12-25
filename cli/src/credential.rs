@@ -105,7 +105,7 @@ fn get(origin: &str, out: &mut impl Write) -> Result<()> {
 
 /// The caller holds the store lock. Sync uses the same expiry margin and
 /// rotating refresh token handling without emitting helper diagnostics.
-pub(crate) fn fresh_token(st: &mut Store, origin: &str, profile: &str) -> Result<String> {
+pub fn fresh_token(st: &mut Store, origin: &str, profile: &str) -> Result<String> {
     let host = st
         .hosts
         .get_mut(origin)
@@ -185,9 +185,9 @@ mod tests {
     }
 
     fn with_store<F: FnOnce()>(f: F) {
-        let _g = crate::store::tests::env_lock();
-        let dir = crate::store::tests::temp_config_dir("cred");
-        let _env = crate::store::tests::set_config_dir(&dir);
+        let _g = crate::test_env::env_lock();
+        let dir = crate::test_env::temp_config_dir("cred");
+        let _env = crate::test_env::set_config_dir(&dir);
         let mut st = Store::default();
         let host = Host {
             issuer: "https://idp.acme.test".into(),

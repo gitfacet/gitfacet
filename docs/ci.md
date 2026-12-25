@@ -21,10 +21,10 @@ operating system and architecture.
 After caches are restored and before tasks start, CI reports disk usage, removes leftovers from
 cancelled runs (including `incremental/` directories and container-owned `tests/e2e/.work` trees),
 disables Cargo incremental artifacts, prunes dangling images, unused anonymous Docker volumes, and
-transient CI images older than 2 hours, and deletes `server/target`, `cli/target` and
-`runner/target` only when free disk remains below 4 GiB. The public export reuses existing debug
-artifacts only when the runner has at least 6 GiB beyond the source size, excludes `incremental/`,
-and removes its run-stamped temporary target and image on every exit path.
+transient CI images older than 2 hours, and deletes `server/target`, `cli/target`,
+`admin-cli/target` and `runner/target` only when free disk remains below 4 GiB. The public export
+reuses existing debug artifacts only when the runner has at least 6 GiB beyond the source size,
+excludes `incremental/`, and removes its run-stamped temporary target and image on every exit path.
 
 - Task commands live in [`tests/ci/tasks.sh`](../tests/ci/tasks.sh).
 - The task graph and strict environment are in [`turbo.json`](../turbo.json).
@@ -38,8 +38,9 @@ and [`tests/ci/verify-task-graph.sh`](../tests/ci/verify-task-graph.sh).
 | `formal` | Lean proofs and exported vectors, Rust model and production tests, web conformance and route guards |
 | `server-rust` | `server/`: fmt, clippy, tests |
 | `cli-rust` | `cli/`: fmt and tests |
+| `admin-cli-rust` | `admin-cli/`: fmt, clippy, tests |
 | `runner-rust` | `runner/`: fmt, clippy, tests |
-| `rust-deps` | cargo-audit and cargo-deny on `server/`, `cli/` and `runner/` |
+| `rust-deps` | cargo-audit and cargo-deny on `server/`, `cli/`, `admin-cli/` and `runner/` |
 | `e2e-phase0` | josh filter feasibility suite |
 | `e2e-core` | gateway end-to-end permissions and data scenarios |
 | `e2e-oidc` | OIDC login suite |

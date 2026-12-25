@@ -291,7 +291,7 @@ fi
 
 echo "=== 2. Nothing private in the export ==="
 for forbidden in \
-  .github .git web infra docs openspec dist \
+  .github .git web infra docs openspec dist admin-cli \
   server/crates/saas server/modules/tenant-saas \
   server/target cli/target
 do
@@ -327,6 +327,7 @@ scan_forbidden() {
 }
 scan_sequence=0
 scan_forbidden "private module or crate" 'tenant[-_]saas|crates/saas|gitfacet[-_]saas'
+scan_forbidden "internal admin CLI" 'admin-cli/|gfct-admin|gitfacet[-_]admin[-_]cli|/admin/(enrollments|workspaces|pending-users)'
 scan_forbidden "private symbol" 'ControlPlaneResolver|ClerkSaasResolver'
 scan_forbidden "private secret name" 'INTERNAL_API_SECRET|RAILWAY_API_TOKEN|GODADDY_API_TOKEN|CLOUDFLARE_API_TOKEN|CLERK_SECRET_KEY'
 scan_forbidden "private infrastructure ID" 'glorious-leech|living-terrapin|0bd3c23c-5f19-401e-9671-801c378e8e30|8ebdb5e2be19808423dc54cfbbab8897|e98a61ae65bacdfce6af85289e7dd661|7db7c9fa-e010-41ec-963d-197660d48757|9009c53b-a6b1-4127-bd7f-24f7bd3f6a22|992cff42-b031-475d-b64e-2f5978b6030b|3aaa4c54-492a-445b-b1ff-e7d0cb9bcda3'

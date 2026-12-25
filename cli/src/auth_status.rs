@@ -584,15 +584,14 @@ mod tests {
 
     #[test]
     fn unset_git_helper_cleans_credential_include_if_and_file_idempotently() {
-        let _lock = crate::store::tests::env_lock();
-        let root = crate::store::tests::temp_config_dir("unset-git");
+        let _lock = crate::test_env::env_lock();
+        let root = crate::test_env::temp_config_dir("unset-git");
         std::fs::create_dir_all(&root).unwrap();
         let dir = root.join("config");
-        let _cfg = crate::store::tests::set_config_dir(&dir);
+        let _cfg = crate::test_env::set_config_dir(&dir);
         let global_gitconfig = root.join("global.gitconfig");
-        let _git_global =
-            crate::store::tests::EnvGuard::set("GIT_CONFIG_GLOBAL", &global_gitconfig);
-        let _git_nosys = crate::store::tests::EnvGuard::set("GIT_CONFIG_NOSYSTEM", "1");
+        let _git_global = crate::test_env::EnvGuard::set("GIT_CONFIG_GLOBAL", &global_gitconfig);
+        let _git_nosys = crate::test_env::EnvGuard::set("GIT_CONFIG_NOSYSTEM", "1");
 
         let origin = "https://git.acme.test";
         let cred_key = format!("credential.{origin}.helper");
@@ -638,15 +637,14 @@ mod tests {
 
     #[test]
     fn logout_respects_sibling_profiles_and_skip_git_config() {
-        let _lock = crate::store::tests::env_lock();
-        let root = crate::store::tests::temp_config_dir("logout-git");
+        let _lock = crate::test_env::env_lock();
+        let root = crate::test_env::temp_config_dir("logout-git");
         std::fs::create_dir_all(&root).unwrap();
         let dir = root.join("config");
-        let _cfg = crate::store::tests::set_config_dir(&dir);
+        let _cfg = crate::test_env::set_config_dir(&dir);
         let global_gitconfig = root.join("global.gitconfig");
-        let _git_global =
-            crate::store::tests::EnvGuard::set("GIT_CONFIG_GLOBAL", &global_gitconfig);
-        let _git_nosys = crate::store::tests::EnvGuard::set("GIT_CONFIG_NOSYSTEM", "1");
+        let _git_global = crate::test_env::EnvGuard::set("GIT_CONFIG_GLOBAL", &global_gitconfig);
+        let _git_nosys = crate::test_env::EnvGuard::set("GIT_CONFIG_NOSYSTEM", "1");
 
         let origin = "https://git.acme.test";
         let cred_key = format!("credential.{origin}.helper");

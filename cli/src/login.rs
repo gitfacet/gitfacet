@@ -72,8 +72,8 @@ pub struct LoginArgs {
     /// Use the RFC 8628 OIDC device authorization flow.
     #[arg(long, conflicts_with = "callback_port")]
     pub device: bool,
-    /// Sign in with a code sent by email, without a browser. Gives access to `gfct workspace`,
-    /// `gfct invitation` and `gfct admin` for an hour, not to Git.
+    /// Sign in with a code sent by email, without a browser. Gives access to `gfct workspace`
+    /// and `gfct invitation` for an hour, not to Git.
     #[arg(long, requires = "email", conflicts_with_all = ["device", "issuer", "oidc_client_id", "oidc_client_secret", "client_id", "client_secret"])]
     pub otp: bool,
     /// Email address to send the code to (with --otp).
@@ -113,9 +113,9 @@ fn profile_name(explicit: Option<&str>, email: Option<&str>) -> Result<String> {
 
 /// RFC 9728 metadata advertised by the gateway.
 #[derive(Deserialize, Default)]
-pub(crate) struct ResourceMetadata {
+pub struct ResourceMetadata {
     #[serde(default)]
-    pub(crate) authorization_servers: Vec<String>,
+    pub authorization_servers: Vec<String>,
     gitfacet_cli_client_id: Option<String>,
     gitfacet_cli_client_secret: Option<String>,
     #[serde(default)]
@@ -241,7 +241,7 @@ pub fn decode_claims(jwt: &str) -> Result<IdClaims> {
     serde_json::from_slice(&bytes).context("malformed ID token")
 }
 
-pub(crate) fn aud_contains(aud: &Option<serde_json::Value>, client_id: &str) -> bool {
+pub fn aud_contains(aud: &Option<serde_json::Value>, client_id: &str) -> bool {
     match aud {
         Some(serde_json::Value::String(s)) => s == client_id,
         Some(serde_json::Value::Array(a)) => a.iter().any(|v| v.as_str() == Some(client_id)),
@@ -287,7 +287,7 @@ fn validate_claims(c: &IdClaims, issuer: &str, client_id: &str, nonce: Option<&s
     Ok(())
 }
 
-pub(crate) fn check_https(u: &str, what: &str) -> Result<()> {
+pub fn check_https(u: &str, what: &str) -> Result<()> {
     if !u.contains("://") {
         bail!("{what}: full URL expected: {}", sanitize(u));
     }
@@ -703,7 +703,7 @@ pub fn refresh(host: &Host, resource: Option<&str>) -> Result<TokenResponse> {
 /// D11 (SEC-08): first login to an unknown gateway must be confirmed.
 /// `--yes` accepts; an interactive terminal prompts; without a terminal or `--yes`,
 /// immediately fail (never block waiting for input that will never arrive).
-pub(crate) fn confirm_first_login(origin: &str, issuer: &str, yes: bool) -> Result<()> {
+pub fn confirm_first_login(origin: &str, issuer: &str, yes: bool) -> Result<()> {
     eprintln!("First login to this gateway:");
     eprintln!("  gateway : {}", sanitize(origin));
     eprintln!("  issuer  : {}", sanitize(issuer));
@@ -1089,7 +1089,7 @@ fn respond(stream: &mut TcpStream, status: u16, msg: &str) {
 }
 
 /// Global git config key scoping a managed gitconfig file to repositories under `origin`.
-pub(crate) fn include_if_key(origin: &str) -> String {
+pub fn include_if_key(origin: &str) -> String {
     format!("includeIf.hasconfig:remote.*.url:{origin}/**.path")
 }
 
@@ -1534,15 +1534,14 @@ mod tests {
 
     #[test]
     fn configure_git_scopes_pull_rebase_and_autostash_to_origin_and_is_idempotent() {
-        let _lock = crate::store::tests::env_lock();
-        let root = crate::store::tests::temp_config_dir("configure-git");
+        let _lock = crate::test_env::env_lock();
+        let root = crate::test_env::temp_config_dir("configure-git");
         std::fs::create_dir_all(&root).unwrap();
         let dir = root.join("config");
-        let _cfg = crate::store::tests::set_config_dir(&dir);
+        let _cfg = crate::test_env::set_config_dir(&dir);
         let global_gitconfig = root.join("global.gitconfig");
-        let _git_global =
-            crate::store::tests::EnvGuard::set("GIT_CONFIG_GLOBAL", &global_gitconfig);
-        let _git_nosys = crate::store::tests::EnvGuard::set("GIT_CONFIG_NOSYSTEM", "1");
+        let _git_global = crate::test_env::EnvGuard::set("GIT_CONFIG_GLOBAL", &global_gitconfig);
+        let _git_nosys = crate::test_env::EnvGuard::set("GIT_CONFIG_NOSYSTEM", "1");
 
         let origin = "https://git.acme.test";
         configure_git(origin).unwrap();

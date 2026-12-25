@@ -568,7 +568,7 @@ for member in $OSS_SERVER_MEMBERS; do
   fi
 done
 for forbidden in \
-  .github web infra docs openspec site dist \
+  .github web infra docs openspec site dist admin-cli \
   server/crates/saas server/modules/tenant-saas \
   server/target cli/target
 do

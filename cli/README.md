@@ -273,15 +273,6 @@ gfct workspace update acme --name "Acme Inc." --new-slug acme-inc
 gfct invitation list                                 # invitations sent to your email
 gfct invitation accept <id>
 gfct invitation reject <id>
-
-# Platform admins only; anyone else gets "not found"
-gfct admin pending                                   # accounts waiting for approval
-gfct admin enrollment create --email ada@acme.test   # approve one: it may create a workspace
-gfct admin enrollment list
-gfct admin enrollment create --email bob@acme.test --note "Pilot"   # --no-email: only print the link
-gfct admin enrollment resend <id>
-gfct admin enrollment revoke <id>
-gfct admin workspace list
 ```
 
 Someone who signed up by code and belongs to no workspace yet can only create

@@ -482,7 +482,7 @@ jobs:
           docker system df 2>/dev/null || true
           rm -rf "${RUNNER_TEMP:-/tmp}/public-verify-target" .ci-out
           sudo rm -rf tests/e2e/.work >/dev/null 2>&1 || rm -rf tests/e2e/.work || true
-          rm -rf server/target/debug/incremental cli/target/debug/incremental runner/target/debug/incremental
+          rm -rf server/target/debug/incremental cli/target/debug/incremental admin-cli/target/debug/incremental runner/target/debug/incremental
 
           available_kb=$(df -Pk . | awk 'NR == 2 {print $4}')
           case "$available_kb" in
@@ -498,7 +498,7 @@ jobs:
             esac
           fi
           if [ "$available_kb" -lt $((4 * 1024 * 1024)) ]; then
-            rm -rf server/target cli/target runner/target
+            rm -rf server/target cli/target admin-cli/target runner/target
           fi
 
       - name: Configure remote BuildKit

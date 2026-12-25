@@ -191,6 +191,43 @@
       ],
       "outputs": []
     },
+    "admin-cli-rust": {
+      "inputs": [
+        "admin-cli/**",
+        "cli/**",
+        "!cli/README.md",
+        "server/crates/acl/**",
+        "deny.toml",
+        "!**/target/**",
+        "!**/node_modules/**",
+        "!**/.work/**",
+        "!tests/e2e/.cache/**",
+        "!**/__pycache__/**",
+        "!**/*.pyc",
+        "!web/.next/**",
+        "!web/.next-*",
+        "!web/.next-*/**",
+        "!web/.vercel/**",
+        "!web/.clerk/**",
+        "!web/next-env.d.ts",
+        "!web/.dev-local",
+        "!web/.dev-local/**",
+        "!**/*.tsbuildinfo",
+        "!web/.env",
+        "!web/.env[!.]*",
+        "!web/.env.[!e]*",
+        "!**/.env.local",
+        "!**/*.local.env",
+        "!**/.terraform/**",
+        "!**/*.tfplan",
+        "!**/plan.bin",
+        "!**/*.tfstate",
+        "!**/*.tfstate.backup",
+        "!**/.ci-out/**",
+        "!**/.turbo/**"
+      ],
+      "outputs": []
+    },
     "runner-rust": {
       "inputs": [
         "runner/**",
@@ -231,6 +268,7 @@
       "inputs": [
         "server/**",
         "cli/**",
+        "admin-cli/**",
         "runner/**",
         "tests/e2e/**",
         "tests/phase0/**",

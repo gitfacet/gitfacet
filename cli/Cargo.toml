@@ -15,6 +15,10 @@ debug = 0
 [profile.test.package."*"]
 debug = 0
 
+[lib]
+name = "gitfacet_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "gfct"
 path = "src/main.rs"

@@ -1,6 +1,6 @@
 //! Control-plane commands against a mock gateway and a mock web app: sign-up and sign-in by emailed
-//! code, `gfct workspace`, `invitation` and `admin`, the token exchange, and the guardrails (https,
-//! no redirect, private store, no token printed or sent to another origin).
+//! code, `gfct workspace` and `invitation`, the token exchange, and the guardrails (https, no
+//! redirect, private store, no token printed or sent to another origin).
 
 #[path = "control/fixture.rs"]
 mod fixture;
@@ -120,7 +120,7 @@ impl Web {
                     let Some(&scope) = made.get(&r.authorization) else {
                         return answer(401, json!({ "error": "unauthorized" }));
                     };
-                    if scope == "onboarding" && (method == "PATCH" || path.starts_with("/admin")) {
+                    if scope == "onboarding" && method == "PATCH" {
                         return answer(403, json!({ "error": "insufficient_scope" }));
                     }
                     let mut a = control_plane(method, path);
@@ -145,10 +145,6 @@ fn web() -> Mock {
 
 fn control_plane(method: &str, path: &str) -> Answer {
     let workspace = json!({ "id": "org_1", "slug": "acme", "name": "Acme", "role": "org:admin", "owner": true });
-    let enrollment = json!({
-        "id": "-pabc", "email": NEWCOMER, "note": null, "status": "pending", "expires_at": "2027-01-08T00:00:00.000Z",
-    });
-    let link = "https://app.acme.test/sign-up?enrollment=-pabc";
     match (method, path) {
         ("GET", "/workspaces") => answer(
             200,
@@ -175,27 +171,6 @@ fn control_plane(method: &str, path: &str) -> Answer {
             answer(200, json!({ "workspace": workspace, "joined": true }))
         }
         ("POST", "/invitations/-inv1/reject") => answer(200, json!({ "rejected": true })),
-        ("GET", "/admin/pending-users") => answer(
-            200,
-            json!({ "users": [
-                { "id": "user_2", "email": NEWCOMER, "name": "New\u{1b}[31m Comer", "created_at": "2026-12-25T10:00:00.000Z" },
-                { "id": "user_3", "email": "quiet@acme.test", "name": "", "created_at": "2026-12-24T10:00:00.000Z" },
-            ] }),
-        ),
-        ("GET", "/admin/enrollments") => answer(200, json!({ "enrollments": [enrollment] })),
-        ("POST", "/admin/enrollments") => answer(
-            201,
-            json!({ "enrollment": enrollment, "link": link, "emailed": false }),
-        ),
-        ("POST", "/admin/enrollments/-pabc/resend") => answer(
-            200,
-            json!({ "enrollment": enrollment, "link": link, "emailed": true }),
-        ),
-        ("DELETE", "/admin/enrollments/-pabc") => answer(200, json!({ "revoked": true })),
-        ("GET", "/admin/workspaces") => answer(
-            200,
-            json!({ "workspaces": [{ "id": "org_1", "slug": "acme", "name": "Acme", "members": 3, "owners": [EMAIL] }] }),
-        ),
         _ => answer(404, json!({ "error": "not_found" })),
     }
 }
@@ -694,64 +669,25 @@ fn invitation_commands() {
     assert_eq!(body["error"], "not_found");
 }
 
+/// Running GitFacet itself is not a customer's business: `gfct` neither does it nor mentions it.
 #[test]
-fn admin_commands() {
-    let web = web();
-    let dir = signed_in("http://127.0.0.1:9", &web);
-    let out = ok(gfct(&dir, &["admin", "pending"]));
-    assert!(!out.contains('\u{1b}'), "{out}");
-    let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines.len(), 2, "{out}");
-    assert!(lines[0].starts_with(&format!("{NEWCOMER}  New")), "{out}");
-    assert!(lines[0].ends_with("  signed up 2026-12-25"), "{out}");
-    assert_eq!(lines[1], "quiet@acme.test  -  signed up 2026-12-24");
-    let out = ok(gfct(&dir, &["admin", "--json", "pending"]));
-    let body: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(body["users"][0]["email"], NEWCOMER);
-    assert_eq!(body["users"][0]["id"], "user_2");
-    let help = ok(gfct(&dir, &["admin", "pending", "--help"]));
-    assert!(
-        help.contains("gfct admin enrollment create --email <email>"),
-        "{help}"
-    );
-    web.take();
-    assert_eq!(
-        ok(gfct(&dir, &["admin", "enrollment", "list"])),
-        format!("-pabc  {NEWCOMER}  pending  expires 2027-01-08  -\n")
-    );
-    web.take();
-
-    let mut args = vec!["admin", "enrollment", "create", "--email", NEWCOMER];
-    ok(gfct(&dir, &args));
-    assert_eq!(
-        web.one().json(),
-        json!({ "email": NEWCOMER, "notify": true })
-    );
-    args.extend(["--note", "met at the fair", "--no-email"]);
-    let out = ok(gfct(&dir, &args));
-    assert!(
-        out.contains("https://app.acme.test/sign-up?enrollment=-pabc"),
-        "{out}"
-    );
-    assert!(out.contains("No email was sent"), "{out}");
-    assert_eq!(
-        web.one().json(),
-        json!({ "email": NEWCOMER, "note": "met at the fair", "notify": false })
-    );
-
-    let out = ok(gfct(&dir, &["admin", "enrollment", "resend", "-pabc"]));
-    assert!(!out.contains("No email was sent"), "{out}");
-    ok(gfct(&dir, &["admin", "enrollment", "revoke", "-pabc"]));
-    let calls = web.take();
-    assert_eq!(calls[1].method, "DELETE");
-
-    assert_eq!(
-        ok(gfct(&dir, &["admin", "workspace", "list"])),
-        format!("acme  Acme  members: 3  owners: {EMAIL}\n")
-    );
-    let out = ok(gfct(&dir, &["admin", "--json", "workspace", "list"]));
-    let body: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(body["workspaces"][0]["members"], 3);
+fn there_is_no_admin_command() {
+    let dir = temp_dir();
+    for args in [
+        vec!["admin"],
+        vec!["admin", "--help"],
+        vec!["admin", "workspace", "list"],
+    ] {
+        let err = refused(gfct(&dir, &args));
+        assert!(
+            err.contains("unrecognized subcommand 'admin'"),
+            "{args:?}: {err}"
+        );
+    }
+    // Only the "(workspace admins)" of a customer's own workspace may remain.
+    let help = ok(gfct(&dir, &["--help"])).replace("(workspace admins)", "");
+    assert!(help.contains("Commands:"), "{help}");
+    assert!(!help.to_lowercase().contains("admin"), "{help}");
 }
 
 #[test]
