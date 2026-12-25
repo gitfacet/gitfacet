@@ -25,6 +25,8 @@ export interface TeamClient {
   revoke(orgId: string, invitationId: string, requestingUserId: string): Promise<void>;
   /** Sets a member's workspace role. The member must belong to `orgId`. */
   setRole(orgId: string, userId: string, role: Role): Promise<void>;
+  /** Ends a person's membership of `orgId`. Their account and other workspaces stay. */
+  remove(orgId: string, userId: string): Promise<void>;
 }
 
 export type TeamCtx = { session: OrgSession | null; origin: string | null; appUrl: string | undefined };
@@ -127,4 +129,21 @@ export async function changeMemberRole(ctx: TeamCtx, userId: string, body: unkno
   if (target.owner) return err(403, "owner");
   if (target.role !== role) await client.setRole(orgId!, userId, role as Role);
   return { status: 200, body: { ok: true, role } };
+}
+
+/**
+ * Takes a member out of the workspace. Admins only; not yourself (so a workspace always keeps the
+ * admin doing it) and never the owner.
+ */
+export async function removeMember(ctx: TeamCtx, userId: string, client: TeamClient): Promise<ApiResult> {
+  const g = guard(ctx);
+  if (g) return g;
+  const { orgId, userId: me } = ctx.session!;
+  if (userId === me) return err(400, "own_membership");
+  // The member must belong to the active organization.
+  const target = (await client.listMembers(orgId!)).find((m) => m.userId === userId);
+  if (!target) return err(404, "not_found");
+  if (target.owner) return err(403, "owner");
+  await client.remove(orgId!, userId);
+  return { status: 200, body: { ok: true } };
 }

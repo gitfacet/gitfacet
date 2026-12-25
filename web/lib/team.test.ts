@@ -1,7 +1,7 @@
 // Team: invitations are reserved to admins of the active organization, Origin is checked.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { changeMemberRole, getTeam, inviteMembers, isEmail, revokeInvitation, splitEmails, type Invitation, type Member, type TeamClient } from "./team.ts";
+import { changeMemberRole, getTeam, inviteMembers, isEmail, removeMember, revokeInvitation, splitEmails, type Invitation, type Member, type TeamClient } from "./team.ts";
 
 const APP = "https://gitfacet.com";
 const admin = { userId: "user_ad", orgId: "org_a", orgRole: "org:admin" };
@@ -38,8 +38,11 @@ function fakeClient() {
       const m = members[org]?.find((x) => x.userId === userId);
       if (m) m.role = role;
     },
+    remove: async (org, userId) => {
+      members[org] = members[org].filter((m) => m.userId !== userId);
+    },
   };
-  return { client, sent, silent, reserved, revoked, roles };
+  return { client, sent, silent, reserved, revoked, roles, members };
 }
 
 test("splitting and validating addresses", () => {
@@ -158,4 +161,23 @@ test("notify: false makes the invitation and its account without an email; the d
   const asMember = { session: member, origin: APP, appUrl: APP };
   assert.equal((await inviteMembers(asMember, { emails: ["x@acme.io"], notify: false }, client)).status, 403);
   assert.equal(sent.length, 2);
+});
+
+test("an admin removes a member of their own workspace, never themselves nor the owner", async () => {
+  const { client, members } = fakeClient();
+  const ctx = { session: admin, origin: APP, appUrl: APP };
+  const refused = async (c: Parameters<typeof removeMember>[0], userId: string) => {
+    const { status, body } = await removeMember(c, userId, client);
+    return [status, (body as { error: string }).error];
+  };
+  assert.deepEqual(await refused({ ...ctx, session: member }, "user_ad"), [403, "not_admin"]);
+  assert.deepEqual(await refused({ ...ctx, session: null }, "user_m"), [403, "forbidden"]);
+  assert.deepEqual(await refused({ ...ctx, origin: "https://evil.com" }, "user_m"), [403, "bad_origin"]);
+  assert.deepEqual(await refused(ctx, "user_ad"), [400, "own_membership"]);
+  assert.deepEqual(await refused(ctx, "user_own"), [403, "owner"]);
+  assert.deepEqual(await refused(ctx, "user_b"), [404, "not_found"]);
+  assert.deepEqual(members.org_a.map((m) => m.userId), ["user_ad", "user_m", "user_own"]);
+  assert.deepEqual(await removeMember(ctx, "user_m", client), { status: 200, body: { ok: true } });
+  assert.deepEqual(members.org_a.map((m) => m.userId), ["user_ad", "user_own"]);
+  assert.equal(members.org_b.length, 1);
 });

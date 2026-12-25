@@ -1479,6 +1479,76 @@
     "contentExposure": "metadata-only"
   },
   {
+    "file": "app/api/v1/workspaces/[workspace]/members/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-member",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Live membership of the workspace",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-read-only",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/v1/workspaces/[workspace]/members/[userId]/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Live admin membership of the workspace + target member of it",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-oauth-bearer",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/v1/workspaces/[workspace]/invitations/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Live admin membership of the workspace",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-oauth-bearer",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/v1/workspaces/[workspace]/invitations/[id]/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Live admin membership of the workspace + pending invitation of it",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-oauth-bearer",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/v1/workspaces/[workspace]/repos/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-member",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Live membership of the workspace to list, live admin membership to create",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-oauth-bearer",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/v1/workspaces/[workspace]/repos/[repoId]/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Live admin membership of the workspace + ownedRepo in it",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-oauth-bearer",
+    "contentExposure": "metadata-only"
+  },
+  {
+    "file": "app/api/v1/workspaces/[workspace]/repos/[repoId]/pull-protection/route.ts",
+    "kind": "api-route",
+    "surface": "workspace-admin",
+    "auth": "withApiCaller (bearer JWT)",
+    "tenantGuard": "Live admin membership of the workspace + ownsWorkspaceRepo",
+    "aclGuard": "n/a",
+    "originGuard": "exempt-oauth-bearer",
+    "contentExposure": "metadata-only"
+  },
+  {
     "file": "app/api/v1/invitations/route.ts",
     "kind": "api-route",
     "surface": "auth",
