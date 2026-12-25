@@ -353,6 +353,43 @@ test("an invited person signs up and joins without a browser, taking over the ac
   assert.equal((await signInByCode(email)).body.scope, "api");
 });
 
+test("a first workspace, created or joined, gives full access without a new sign-in", async () => {
+  const enroll = (email: string) =>
+    pg.query("INSERT INTO workspace_enrollments (id, email, note, invited_by, expires_at) VALUES ($1, $2, '', 'admin@example.com', now() + interval '1 day')", [unique("enr"), email]);
+  const [founder, guest] = [await addUser(unique("rosa")), await addUser(unique("saul"))];
+  await enroll(founder.email);
+  const create = (token: string) => {
+    const slug = unique("first");
+    return api("POST", "/workspaces", { token, body: { name: "First", slug } });
+  };
+  const accept = async (token: string, email: string) => {
+    const invitation = await addInvitation(email, await addWorkspace(unique("joined")), { role: "admin" });
+    return api("POST", `/invitations/${invitation}/accept`, { token });
+  };
+
+  const tokens = [await tokenFor(founder.id, "onboarding"), await tokenFor(guest.id, "onboarding")];
+  const answers = [await create(tokens[0]), await accept(tokens[1], guest.email)];
+  assert.deepEqual(answers.map((a) => a.status), [201, 200]);
+  for (const [i, { body, headers }] of answers.entries()) {
+    const claims = decodeJwt(body.auth.access_token);
+    assert.deepEqual(
+      { ...body.auth, access_token: "" },
+      { access_token: "", token_type: "Bearer", expires_in: 3600, expires_at: new Date(claims.exp! * 1000).toISOString(), scope: "api" },
+    );
+    assert.deepEqual([claims.sub, claims.aud, claims.scope], [[founder, guest][i].id, RESOURCE, "api"]);
+    assert.equal(headers.get("cache-control"), "no-store");
+    const rename = (token: string) => api("PATCH", `/workspaces/${body.workspace.slug}`, { token, body: { name: "Renamed" } });
+    assert.equal((await rename(tokens[i])).status, 403, "the first token stays limited");
+    assert.equal((await rename(body.auth.access_token)).status, 200);
+  }
+
+  // Someone with full access already gets no second token; nor does anyone from a refused call.
+  await enroll(founder.email);
+  for (const [answer, status] of [[await create(answers[0].body.auth.access_token), 201], [await accept(answers[1].body.auth.access_token, guest.email), 200], [await create(tokens[1]), 403]] as const) {
+    assert.deepEqual([answer.status, "auth" in answer.body], [status, false]);
+  }
+});
+
 test("a creation that loses the race for a handle gives the enrollment back", async () => {
   const { id, email } = await addUser(unique("gil"));
   await pg.query("INSERT INTO workspace_enrollments (id, email, note, invited_by, expires_at) VALUES ($1, $2, '', 'admin@example.com', now() + interval '1 day')", [unique("enr"), email]);
@@ -434,7 +471,8 @@ test("an invitation is listed, accepted and rejected only by the person it was s
   assert.deepEqual({ ...listed, expires_at: "" }, { id, organization_id: org, workspace_slug: slug, workspace_name: `${slug} Inc`, role: "org:admin", expires_at: "" });
 
   const accepted = await api("POST", `/invitations/${id}/accept`, { token });
-  assert.deepEqual([accepted.status, accepted.body], [200, { workspace: { id: org, slug, name: `${slug} Inc`, role: "org:admin", owner: false }, joined: true }]);
+  const { auth: _auth, ...body } = accepted.body;
+  assert.deepEqual([accepted.status, body], [200, { workspace: { id: org, slug, name: `${slug} Inc`, role: "org:admin", owner: false }, joined: true }]);
   assert.deepEqual(await rows(`SELECT status FROM "invitation" WHERE id = $1`, [id]), [{ status: "accepted" }]);
   assert.deepEqual(await rows("SELECT e.actor_id, e.action, e.resource_id, e.metadata FROM workspace_audit_events e JOIN workspaces w ON w.id = e.workspace_id WHERE w.org_id = $1", [org]), [
     { actor_id: guest.id, action: "member.joined", resource_id: guest.id, metadata: { role: "admin" } },

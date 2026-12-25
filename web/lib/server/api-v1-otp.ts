@@ -1,5 +1,5 @@
 import "server-only";
-import { API_TOKEN_SECONDS, apiError, apiJson, parseOtpStart, parseOtpVerify } from "@/lib/api-v1-auth";
+import { apiError, apiJson, parseOtpStart, parseOtpVerify } from "@/lib/api-v1-auth";
 import { AUTH_IP_HEADER, clientIP } from "@/lib/client-ip";
 import { INVITE_ONLY_CODE, INVITE_ONLY_MESSAGE, mayCreateAccount } from "@/lib/enrollment";
 import { tooMany } from "@/lib/rate-limit";
@@ -104,13 +104,5 @@ export async function verifyOtp(req: Request): Promise<Response> {
     await internalAdapter.updateUser(user.id, { name: input.name });
     user.name = input.name;
   }
-  const { token, scope, expiresAt } = await mintApiToken(user.id);
-  return apiJson({
-    access_token: token,
-    token_type: "Bearer",
-    expires_in: API_TOKEN_SECONDS,
-    expires_at: expiresAt.toISOString(),
-    scope,
-    user,
-  });
+  return apiJson({ ...(await mintApiToken(user.id)), user });
 }

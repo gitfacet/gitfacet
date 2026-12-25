@@ -279,7 +279,9 @@ gfct admin workspace list
 ```
 
 Someone who signed up by code and belongs to no workspace yet can only create
-one or answer invitations. After joining, sign in again to manage the workspace.
+one or answer invitations. `gfct workspace create` and `gfct invitation accept`
+then give full access at once, for a new hour, with no new sign-in. Someone who
+joins from the web app instead signs in again.
 
 All of these commands accept:
 

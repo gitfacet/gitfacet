@@ -2,7 +2,7 @@
 //! code, `gfct workspace`, `invitation` and `admin`, the token exchange, and the guardrails (https,
 //! no redirect, private store, no token printed or sent to another origin).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
@@ -204,22 +204,32 @@ fn read_request(stream: &mut impl Read) -> Option<Request> {
 }
 
 /// The web app. Refresh tokens work once (`rt-1`, then `rt-2`...). An API route only answers to a
-/// token this server made. `ttl` is the lifetime of its API tokens; `api_token_aud` replaces their
-/// audience.
+/// token this server made, and to an `onboarding` one like the real app: it can create or join a
+/// workspace, and gets an `api` one in exchange.
 struct Web {
+    /// Lifetime of the API tokens.
     ttl: i64,
+    /// Replaces their audience.
     aud: Option<&'static str>,
+    /// Whether a refresh also returns an ID token.
+    id_token: bool,
 }
+
+const WEB: Web = Web {
+    ttl: 3600,
+    aud: None,
+    id_token: true,
+};
 
 impl Web {
     fn start(self) -> Mock {
-        let mut made = HashSet::new();
+        let mut made = HashMap::new();
         let mut renewals = 1;
         Mock::start(move |origin, r| {
             let resource = format!("{origin}/api/v1");
-            let mut api_token = |tag: String| {
+            let mut api_token = |tag: String, scope: &'static str| {
                 let token = jwt(self.aud.unwrap_or(&resource), now() + self.ttl, &tag);
-                made.insert(format!("Bearer {token}"));
+                made.insert(format!("Bearer {token}"), scope);
                 token
             };
             match (r.method.as_str(), r.path.as_str()) {
@@ -231,14 +241,15 @@ impl Web {
                         return answer(400, json!({ "error": "invalid_target" }));
                     }
                     renewals += 1;
-                    answer(
-                        200,
-                        json!({
-                            "access_token": api_token(format!("secret-api-{renewals}")),
-                            "id_token": git_jwt(origin, &format!("secret-git-{renewals}")),
-                            "refresh_token": format!("rt-{renewals}"),
-                        }),
-                    )
+                    let mut body = json!({
+                        "access_token": api_token(format!("secret-api-{renewals}"), "api"),
+                        "refresh_token": format!("rt-{renewals}"),
+                    });
+                    if self.id_token {
+                        body["id_token"] =
+                            json!(git_jwt(origin, &format!("secret-git-{renewals}")));
+                    }
+                    answer(200, body)
                 }
                 ("POST", "/api/v1/auth/otp/start") => match r.json()["email"].as_str() {
                     Some(EMAIL | NEWCOMER) => {
@@ -261,15 +272,19 @@ impl Web {
                             json!({ "error": "invalid_code", "message": "The code is wrong or has expired." }),
                         );
                     }
-                    let newcomer = body["email"] == NEWCOMER;
+                    let scope = if body["email"] == NEWCOMER {
+                        "onboarding"
+                    } else {
+                        "api"
+                    };
                     answer(
                         200,
                         json!({
-                            "access_token": api_token("secret-otp".into()),
+                            "access_token": api_token("secret-otp".into(), scope),
                             "token_type": "Bearer",
                             "expires_in": 3600,
                             "expires_at": "2027-01-01T01:00:00.000Z",
-                            "scope": if newcomer { "onboarding" } else { "api" },
+                            "scope": scope,
                             "user": { "id": "user_1", "email": body["email"], "name": "Ada" },
                         }),
                     )
@@ -277,21 +292,32 @@ impl Web {
                 (_, path) if !path.starts_with("/api/v1/") => {
                     answer(404, json!({ "error": "not_found" }))
                 }
-                _ if !made.contains(&r.authorization) => {
-                    answer(401, json!({ "error": "unauthorized" }))
+                (method, path) => {
+                    let path = &path["/api/v1".len()..];
+                    let Some(&scope) = made.get(&r.authorization) else {
+                        return answer(401, json!({ "error": "unauthorized" }));
+                    };
+                    if scope == "onboarding" && (method == "PATCH" || path.starts_with("/admin")) {
+                        return answer(403, json!({ "error": "insufficient_scope" }));
+                    }
+                    let mut a = control_plane(method, path);
+                    if scope == "onboarding" && !a.body["workspace"].is_null() {
+                        let token = jwt(&resource, now() + 3600, "secret-upgraded");
+                        made.insert(format!("Bearer {token}"), "api");
+                        a.body["auth"] = json!({
+                            "access_token": token, "token_type": "Bearer", "expires_in": 3600,
+                            "expires_at": "2027-01-01T02:00:00.000Z", "scope": "api",
+                        });
+                    }
+                    a
                 }
-                (method, path) => control_plane(method, &path["/api/v1".len()..]),
             }
         })
     }
 }
 
 fn web() -> Mock {
-    Web {
-        ttl: 3600,
-        aud: None,
-    }
-    .start()
+    WEB.start()
 }
 
 fn control_plane(method: &str, path: &str) -> Answer {
@@ -658,7 +684,7 @@ fn a_refresh_token_is_exchanged_once_and_its_replacement_is_saved() {
 
 #[test]
 fn a_token_about_to_expire_is_renewed() {
-    let web = Web { ttl: 60, aud: None }.start();
+    let web = Web { ttl: 60, ..WEB }.start();
     let dir = signed_in("http://127.0.0.1:9", &web);
     for _ in 0..2 {
         ok(gfct(&dir, &["workspace", "list"]));
@@ -669,8 +695,8 @@ fn a_token_about_to_expire_is_renewed() {
 #[test]
 fn a_token_for_another_audience_is_not_used_but_the_refresh_token_is_kept() {
     let web = Web {
-        ttl: 3600,
         aud: Some("https://git.acme.test"),
+        ..WEB
     }
     .start();
     let dir = signed_in("http://127.0.0.1:9", &web);
@@ -680,6 +706,129 @@ fn a_token_for_another_audience_is_not_used_but_the_refresh_token_is_kept() {
     let profile = &hosts(&dir)["hosts"]["http://127.0.0.1:9"]["profiles"]["work"];
     assert_eq!(profile["refresh_token"], "rt-2");
     assert!(profile.get("api_token").is_none_or(Value::is_null));
+}
+
+#[test]
+fn a_renewal_without_an_identity_token_keeps_the_git_one() {
+    let web = Web {
+        id_token: false,
+        ..WEB
+    }
+    .start();
+    let gw = "http://127.0.0.1:9";
+    let dir = signed_in(gw, &web);
+    ok(gfct(&dir, &["workspace", "list"]));
+    let profile = &hosts(&dir)["hosts"][gw]["profiles"]["work"];
+    assert_eq!(profile["refresh_token"], "rt-2");
+    assert!(profile["api_token"]
+        .as_str()
+        .unwrap()
+        .ends_with("secret-api-2"));
+    assert!(profile["id_token"]
+        .as_str()
+        .unwrap()
+        .ends_with("secret-git-1"));
+    assert!(git_password(&dir, gw).unwrap().ends_with("secret-git-1"));
+}
+
+#[test]
+fn a_first_workspace_upgrades_the_sign_in_without_printing_the_token() {
+    for (args, status) in [
+        (
+            &["workspace", "create", "--name", "Acme", "--slug", "acme"][..],
+            "Created",
+        ),
+        (&["invitation", "accept", "-inv1"][..], "Joined"),
+    ] {
+        for json in [true, false] {
+            let web = web();
+            let dir = temp_dir();
+            let login = [
+                "auth",
+                "signup",
+                "--url",
+                &web.origin,
+                "--email",
+                NEWCOMER,
+                "--code-stdin",
+            ];
+            ok(gfct_env(&dir, &login, &[], "123456\n"));
+            // Git credentials of the same profile must survive.
+            let mut stored = hosts(&dir)["hosts"].take();
+            stored[&web.origin]["profiles"][NEWCOMER]["id_token"] =
+                json!(git_jwt(&web.origin, "secret-git-1"));
+            stored[&web.origin]["profiles"][NEWCOMER]["refresh_token"] = json!("rt-1");
+            write_hosts(&dir, stored);
+            let update = ["workspace", "update", "acme", "--name", "Acme"];
+            refused(gfct(&dir, &update));
+
+            // `gfct_env` checks that neither output holds a token.
+            let extra: &[&str] = if json { &["--json"] } else { &[] };
+            let run = gfct(&dir, &[args, extra].concat());
+            assert_eq!(stderr(&run), "");
+            let out = ok(run);
+            if json {
+                let body: Value = serde_json::from_str(&out).unwrap();
+                assert_eq!(body["workspace"]["slug"], "acme");
+                assert!(body.get("auth").is_none(), "{body}");
+            } else {
+                assert!(out.starts_with(status), "{out}");
+            }
+
+            let path = dir.join("hosts.json");
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            let profile = &hosts(&dir)["hosts"][&web.origin]["profiles"][NEWCOMER];
+            let token = profile["api_token"].as_str().unwrap();
+            assert!(token.ends_with("secret-upgraded"));
+            assert!(profile["api_token_exp"].as_i64().unwrap() > now() + 3000);
+            assert_eq!(profile["refresh_token"], "rt-1");
+            assert!(profile["id_token"]
+                .as_str()
+                .unwrap()
+                .ends_with("secret-git-1"));
+
+            web.take();
+            ok(gfct(&dir, &update));
+            assert_eq!(web.one().authorization, format!("Bearer {token}"));
+        }
+    }
+}
+
+#[test]
+fn an_upgrade_for_another_audience_is_dropped_and_the_result_still_shown() {
+    let web = Mock::start(|_, _| {
+        let token = jwt("https://git.acme.test", now() + 3600, "secret-foreign");
+        answer(
+            201,
+            json!({ "workspace": { "slug": "acme" }, "auth": { "access_token": token } }),
+        )
+    });
+    let dir = temp_dir();
+    let resource = format!("{}/api/v1", web.origin);
+    let mut profile = browser_profile(&web);
+    profile["api_url"] = json!(web.origin);
+    profile["api_token"] = json!(jwt(&resource, now() + 900, "secret-otp"));
+    profile["api_token_exp"] = json!(now() + 900);
+    write_hosts(
+        &dir,
+        json!({ &web.origin: { "active": "a", "profiles": { "a": profile } } }),
+    );
+    let args = [
+        "workspace",
+        "create",
+        "--name",
+        "Acme",
+        "--slug",
+        "acme",
+        "--json",
+    ];
+    let out = gfct(&dir, &args);
+    assert!(stderr(&out).contains("sign in again"), "{}", stderr(&out));
+    let body: Value = serde_json::from_str(&ok(out)).unwrap();
+    assert_eq!(body, json!({ "workspace": { "slug": "acme" } }));
+    let stored = &hosts(&dir)["hosts"][&web.origin]["profiles"]["a"]["api_token"];
+    assert!(stored.as_str().unwrap().ends_with("secret-otp"));
 }
 
 #[test]

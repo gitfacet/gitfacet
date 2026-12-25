@@ -659,7 +659,7 @@ fn run_device_flow(
 }
 
 /// Fresh ID token obtained using the refresh token. With `resource` (RFC 8707), the access token of
-/// the response is made for that API. The refresh token may have been replaced: always save it.
+/// the response is made for that API, and the ID token may be missing. The refresh token may have been replaced: always save it.
 pub fn refresh(host: &Host, resource: Option<&str>) -> Result<TokenResponse> {
     let refresh_token = host
         .refresh_token
@@ -691,12 +691,12 @@ pub fn refresh(host: &Host, resource: Option<&str>) -> Result<TokenResponse> {
         form.push(("resource", resource));
     }
     let t = token_request(&client, &host.token_endpoint, &form)?;
-    let id = t
-        .id_token
-        .as_deref()
-        .context("issuer did not return an ID token")?;
-    let c = decode_claims(id)?;
-    validate_claims(&c, &host.issuer, &host.client_id, None)?;
+    match t.id_token.as_deref() {
+        Some(id) => validate_claims(&decode_claims(id)?, &host.issuer, &host.client_id, None)?,
+        // Optional on a refresh (OIDC Core 12.2): only Git needs one, not an API.
+        None if resource.is_some() => {}
+        None => bail!("issuer did not return an ID token"),
+    }
     Ok(t)
 }
 

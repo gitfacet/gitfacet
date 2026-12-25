@@ -62,13 +62,31 @@ export async function readApiBody(req: Request): Promise<Record<string, unknown>
 
 export const invalidBody = () => apiError(400, "invalid_request", "The body must be a JSON object of at most 16 KiB.");
 
-/** A control-plane token for someone who just proved their email. */
-export async function mintApiToken(userId: string): Promise<{ token: string; scope: ApiScope; expiresAt: Date }> {
+export type ApiTokenJson = { access_token: string; token_type: "Bearer"; expires_in: number; expires_at: string; scope: ApiScope };
+
+/** A control-plane token for someone who just proved their email, or just got their first workspace. */
+export async function mintApiToken(userId: string): Promise<ApiTokenJson> {
   const scope = (await hasActiveWorkspaceMembership(userId)) ? "api" : "onboarding";
   const iat = Math.floor(Date.now() / 1000);
   const exp = iat + API_TOKEN_SECONDS;
   const { token } = await auth().api.signJWT({
     body: { payload: { iss: issuerUrl(), aud: apiV1Resource(), sub: userId, scope, iat, exp } },
   });
-  return { token, scope, expiresAt: new Date(exp * 1000) };
+  return { access_token: token, token_type: "Bearer", expires_in: API_TOKEN_SECONDS, expires_at: new Date(exp * 1000).toISOString(), scope };
+}
+
+/**
+ * What to add to the answer that puts `caller` in a workspace: a token with full access when theirs
+ * was an onboarding one, so that they need no new sign-in; nothing for anyone else.
+ */
+export async function upgradedAuth(caller: ApiCaller): Promise<{ auth?: ApiTokenJson }> {
+  if (caller.scope !== "onboarding") return {};
+  try {
+    const auth = await mintApiToken(caller.id);
+    return auth.scope === "api" ? { auth } : {};
+  } catch (err) {
+    // The workspace is theirs already: failing now would read as a refusal. They can sign in again.
+    console.error("api/v1: token upgrade failed", (err as Error).message);
+    return {};
+  }
 }

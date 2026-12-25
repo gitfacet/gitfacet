@@ -1,7 +1,7 @@
 // POST /api/v1/invitations/<id>/accept: joins the workspace. Someone else's invitation answers 404.
 import { apiError, apiJson } from "@/lib/api-v1-auth";
 import { clientIP } from "@/lib/client-ip";
-import { withApiCaller } from "@/lib/server/api-v1-auth";
+import { upgradedAuth, withApiCaller } from "@/lib/server/api-v1-auth";
 import { auditOrgAction } from "@/lib/server/audit-request";
 import { acceptReceivedInvitation } from "@/lib/server/received-invitations";
 import { userWorkspace } from "@/lib/server/user-workspaces";
@@ -17,6 +17,6 @@ export function POST(req: Request, { params }: { params: Promise<{ id: string }>
     if (joined) {
       await auditOrgAction(organizationId, caller.id, clientIP(req.headers), { action: "member.joined", resourceType: "member", resourceId: caller.id, metadata: { role } });
     }
-    return apiJson({ workspace: await userWorkspace(caller.id, { id: organizationId }), joined });
+    return apiJson({ workspace: await userWorkspace(caller.id, { id: organizationId }), joined, ...(await upgradedAuth(caller)) });
   });
 }

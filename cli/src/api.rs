@@ -161,7 +161,10 @@ fn access_token(st: &mut Store, origin: &str, profile: &str, api: &str) -> Resul
     if tokens.refresh_token.is_some() {
         host.refresh_token = tokens.refresh_token;
     }
-    host.id_token = tokens.id_token;
+    // Missing: the stored one still opens Git.
+    if tokens.id_token.is_some() {
+        host.id_token = tokens.id_token;
+    }
     let renewed = tokens
         .access_token
         .context("the issuer returned no access token")
@@ -180,6 +183,9 @@ pub struct Session {
     client: Client,
     api: String,
     token: String,
+    /// Where `token` is stored.
+    origin: String,
+    profile: String,
 }
 
 impl Session {
@@ -198,19 +204,44 @@ impl Session {
             client: http()?,
             api,
             token,
+            origin,
+            profile,
         })
     }
 
     /// Calls `/api/v1<path>`. The caller encodes what it puts in `path`.
     pub fn call(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value> {
-        send(
-            &self.client,
-            &self.api,
-            method,
-            path,
-            Some(&self.token),
-            body,
-        )
+        let token = Some(self.token.as_str());
+        let mut answer = send(&self.client, &self.api, method, path, token, body)?;
+        // Someone who just got their first workspace receives a token with full access. Taken out
+        // here, whatever the command, so that it can never be printed.
+        if let Some(auth) = answer.as_object_mut().and_then(|a| a.remove("auth")) {
+            // The workspace is theirs already: failing now would read as a refusal.
+            if let Err(e) = self.upgrade(&auth) {
+                eprintln!("gfct: done, but sign in again to manage the workspace: {e:#}");
+            }
+        }
+        Ok(answer)
+    }
+
+    /// Stores the token of an `auth` object in place of the one this session used.
+    fn upgrade(&self, auth: &Value) -> Result<()> {
+        let token = auth["access_token"]
+            .as_str()
+            .context("the server returned no token")?;
+        let exp = token_expiry(token, &self.api)?;
+        let _lock = Store::lock()?;
+        let mut st = Store::load()?;
+        let host = st
+            .hosts
+            .get_mut(&self.origin)
+            .and_then(|entry| entry.profiles.get_mut(&self.profile))
+            // Another command may have signed this profile out, or in as someone else.
+            .filter(|host| host.api_token.as_deref() == Some(self.token.as_str()))
+            .context("this profile has changed in the meantime")?;
+        host.api_token = Some(token.to_string());
+        host.api_token_exp = Some(exp);
+        st.save()
     }
 }
 

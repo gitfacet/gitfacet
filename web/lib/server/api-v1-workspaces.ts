@@ -4,7 +4,7 @@ import { clientIP } from "@/lib/client-ip";
 import { INVITE_ONLY_CODE, INVITE_ONLY_MESSAGE } from "@/lib/enrollment";
 import { isUniqueConstraintError } from "@/lib/org-handle";
 import { cleanName, NAME_MAX, updateWorkspaceSettings, type OrgNamer } from "@/lib/workspace-settings";
-import { invalidBody, readApiBody } from "./api-v1-auth";
+import { invalidBody, readApiBody, upgradedAuth } from "./api-v1-auth";
 import { auditOrgAction } from "./audit-request";
 import { appUrl, auth, runAuthPostWithEnrollmentRollback } from "./auth";
 import { query } from "./db";
@@ -35,7 +35,7 @@ export async function createWorkspace(req: Request, caller: ApiCaller): Promise<
     throw err;
   }
   const result = (await created.json().catch(() => null)) as { id?: string; code?: string; message?: string } | null;
-  if (created.ok && result?.id) return apiJson({ workspace: await userWorkspace(caller.id, { id: result.id }) }, 201);
+  if (created.ok && result?.id) return apiJson({ workspace: await userWorkspace(caller.id, { id: result.id }), ...(await upgradedAuth(caller)) }, 201);
   if (created.status === 403) return apiError(403, INVITE_ONLY_CODE, INVITE_ONLY_MESSAGE);
   if (result?.code === "slug_taken" || result?.code === "ORGANIZATION_ALREADY_EXISTS") return slugTaken();
   if (result?.code === "invalid_slug") return apiError(400, "invalid_slug", result.message);
