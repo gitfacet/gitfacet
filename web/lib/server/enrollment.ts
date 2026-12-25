@@ -1,6 +1,6 @@
 import "server-only";
 import { randomBytes } from "node:crypto";
-import { query } from "@/lib/server/db";
+import { query, withTransaction, type Queryable } from "@/lib/server/db";
 import { ENROLLMENT_DAYS, isPlatformAdmin, type Enrollment } from "@/lib/enrollment";
 
 // Postgres side of the beta's workspace approval (migration 0006): anyone may create an account, an
@@ -137,14 +137,30 @@ export async function getEnrollment(id: string): Promise<Enrollment | null> {
   return rows[0] ? toEnrollment(rows[0]) : null;
 }
 
-export async function createEnrollment(input: { email: string; note: string; invitedBy: string }): Promise<Enrollment> {
+type EnrollmentInput = { email: string; note: string; invitedBy: string };
+
+async function insertEnrollment(db: Queryable, input: EnrollmentInput): Promise<Enrollment> {
   const id = randomBytes(24).toString("base64url");
-  const { rows } = await query<Row>(
+  const { rows } = await db.query<Row>(
     `INSERT INTO workspace_enrollments (id, email, note, invited_by, expires_at)
      VALUES ($1, $2, $3, $4, now() + make_interval(days => $5)) RETURNING *`,
     [id, input.email, input.note, input.invitedBy, ENROLLMENT_DAYS],
   );
   return toEnrollment(rows[0]);
+}
+
+export const createEnrollment = (input: EnrollmentInput): Promise<Enrollment> => insertEnrollment({ query }, input);
+
+/**
+ * Enrolls `email` unless it already has a pending enrollment (then null). The lock is per email and
+ * held until the transaction ends: of two calls at the same time, the second sees the first's row.
+ */
+export async function createEnrollmentIfNonePending(input: EnrollmentInput): Promise<Enrollment | null> {
+  return withTransaction(async (tx) => {
+    await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`workspace-enrollment:${input.email.toLowerCase()}`]);
+    const { rows } = await tx.query(`SELECT 1 FROM workspace_enrollments WHERE lower(email) = lower($1) AND ${PENDING} LIMIT 1`, [input.email]);
+    return rows.length ? null : insertEnrollment(tx, input);
+  });
 }
 
 /** Revokes an enrollment that has no workspace yet; false if it has one, was revoked or is unknown. */

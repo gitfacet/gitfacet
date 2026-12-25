@@ -3,7 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { parseEnrollmentInput } from "@/lib/enrollment";
 import { currentPlatformAdmin } from "@/lib/server/admin";
-import { createEnrollment, hasPendingEnrollment, renewEnrollment, revokeEnrollment } from "@/lib/server/enrollment";
+import { createEnrollment, createEnrollmentIfNonePending, renewEnrollment, revokeEnrollment } from "@/lib/server/enrollment";
 import { emailEnrollment, enrollmentLink } from "@/lib/server/enrollment-email";
 
 // GitFacet admin console actions. Each one checks the caller again: a server action is a public
@@ -35,12 +35,12 @@ export async function approvePendingAccount(email: string): Promise<RowResult> {
   if (!admin) return { ok: false, error: FORBIDDEN };
   const input = parseEnrollmentInput({ email });
   if (!input.ok) return { ok: false, error: input.error };
+  const enrollment = await createEnrollmentIfNonePending({ email: input.email, note: "Approved self-signup", invitedBy: admin.email });
   // A second click, or another admin's: one approval gives one workspace.
-  if (await hasPendingEnrollment(input.email)) {
+  if (!enrollment) {
     revalidatePath("/admin");
     return { ok: true, message: `${input.email} is already approved.` };
   }
-  const enrollment = await createEnrollment({ email: input.email, note: "Approved self-signup", invitedBy: admin.email });
   const emailed = await emailEnrollment(enrollment, admin);
   console.info(`admin: ${admin.email} approved ${input.email}`);
   revalidatePath("/admin");

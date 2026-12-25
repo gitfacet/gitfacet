@@ -3,11 +3,11 @@
 // before the email was proved, and the Slack message about a new account.
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
-import test, { after, afterEach, beforeEach } from "node:test";
+import test, { after, afterEach, beforeEach, type TestContext } from "node:test";
 import { addMember, addUser, addWorkspace, ADMIN_ORG, answer, api, authCall, count, emails, ORIGIN, pg, rows, server, sessionCookie, unique } from "./testing/api-v1.ts";
 
 // After the test harness, which is what makes "server-only" and the database resolve.
-const { createEnrollment, listPendingAccounts } = await import("./server/enrollment.ts");
+const { claimEnrollment, createEnrollment, createEnrollmentIfNonePending, listPendingAccounts, revokeEnrollment } = await import("./server/enrollment.ts");
 // Read when Better Auth is created, on its first use below.
 Object.assign(process.env, { SLACK_BOT_TOKEN: "xoxb-test", GITHUB_OAUTH_CLIENT_ID: "github-client", GITHUB_OAUTH_CLIENT_SECRET: "github-secret" });
 delete process.env.REQUEST_ACCESS_SLACK_CHANNEL;
@@ -445,4 +445,63 @@ test("only a GitFacet admin approves an account, once", async () => {
   assert.deepEqual(await approvePendingAccount(user.email.toUpperCase()), { ok: true, message: `${user.email} is already approved.` });
   assert.equal(emails.has(user.email), false, "no second email");
   assert.deepEqual(await enrollments(), [{ note: "Approved self-signup", invited_by: "admin@example.com" }]);
+});
+
+/**
+ * The in-process Postgres has a single session, where an advisory lock never blocks. Makes it block
+ * as it does between two connections: until the transaction that holds it ends.
+ */
+function blockOnAdvisoryLocks(t: TestContext) {
+  const { apiPool } = globalThis as unknown as { apiPool: { query: (sql: unknown, params?: unknown[]) => Promise<unknown> } };
+  const { query } = apiPool;
+  let last = Promise.resolve();
+  let release = () => {};
+  apiPool.query = async (sql, params) => {
+    if (String(sql).includes("pg_advisory_xact_lock")) {
+      const previous = last;
+      const { promise, resolve } = Promise.withResolvers<void>();
+      last = promise;
+      await previous;
+      release = resolve;
+    }
+    const result = await query(sql, params);
+    if (sql === "COMMIT" || sql === "ROLLBACK") release();
+    return result;
+  };
+  t.after(() => { apiPool.query = query; });
+}
+
+const approval = (email: string) => createEnrollmentIfNonePending({ email, note: "", invitedBy: "admin@example.com" });
+const enrollmentsOf = (email: string) => count("workspace_enrollments WHERE lower(email) = lower($1)", [email]);
+
+test("an email has one pending enrollment at a time, and gets another once it is revoked or used", async () => {
+  const email = newEmail();
+  const first = await approval(email);
+  assert.equal(first?.email, email);
+  assert.equal(await approval(email), null);
+  assert.equal(await approval(email.toUpperCase()), null);
+  assert.equal(await enrollmentsOf(email), 1);
+  assert.ok(await approval(newEmail()), "another email is not held back");
+
+  assert.equal(await revokeEnrollment(first.id), true);
+  const second = await approval(email.toUpperCase());
+  assert.ok(second);
+  assert.equal(await approval(email), null);
+  assert.equal(await claimEnrollment(email), second.id);
+  assert.ok(await approval(email));
+  assert.equal(await enrollmentsOf(email), 3);
+});
+
+test("approvals at the same time give one enrollment", async (t) => {
+  blockOnAdvisoryLocks(t);
+  const email = newEmail();
+  const made = await Promise.all([email, email.toUpperCase(), email, email.toUpperCase()].map(approval));
+  assert.equal(made.filter(Boolean).length, 1);
+  assert.equal(await enrollmentsOf(email), 1);
+
+  const user = await addUser(unique("twoadmins"));
+  browserHeaders = new Headers({ cookie: await sessionCookie("admin@example.com") });
+  const results = await Promise.all([approvePendingAccount(user.email), approvePendingAccount(user.email)]);
+  assert.deepEqual(results.map((r) => r.ok && r.message).sort(), [`${user.email} is already approved.`, `${user.email} is approved, and we emailed them.`]);
+  assert.equal(await enrollmentsOf(user.email), 1);
 });
