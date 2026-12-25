@@ -1,4 +1,5 @@
 import "server-only";
+import type { OrgSession } from "@/lib/org";
 import type { WebhookSettingsDeps } from "@/lib/webhook-settings";
 import { auditRequest } from "./audit-request";
 import { pgPool } from "./db";
@@ -8,8 +9,13 @@ import { store } from "./store";
 import { webhookDeps } from "./webhook-events";
 import { createWebhook, deleteWebhook, getWebhook, listDeliveries, listWebhooks, redeliver, sendTestDelivery, updateWebhook } from "./webhooks";
 
+/** For the browser routes: the caller is the session cookie's. */
 export async function webhookSettingsDeps(req: Request): Promise<WebhookSettingsDeps> {
-  const session = await currentSession();
+  return webhookSettingsDepsFor(req, await currentSession());
+}
+
+/** Same, for a caller the route has already identified. */
+export function webhookSettingsDepsFor(req: Request, session: OrgSession | null): WebhookSettingsDeps {
   // Only called once the handler has checked the session's organization.
   const deps = (workspaceId: string) => webhookDeps({ id: workspaceId, orgId: session?.orgId ?? "" });
   return {

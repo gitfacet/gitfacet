@@ -28,8 +28,14 @@ export const API_TOKEN_SECONDS = 3600;
 export const apiV1ResourceOf = (origin: string) => `${origin}/api/v1`;
 
 /** Every answer of the API: private to the caller, never stored. */
+export function apiAnswer(res: Response): Response {
+  res.headers.set("Cache-Control", "no-store");
+  res.headers.set("Vary", "Authorization");
+  return res;
+}
+
 export function apiJson(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
-  return Response.json(body, { status, headers: { ...headers, "Cache-Control": "no-store", Vary: "Authorization" } });
+  return apiAnswer(Response.json(body, { status, headers }));
 }
 
 export function apiError(status: number, error: string, message?: string, headers?: Record<string, string>): Response {
