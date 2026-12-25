@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { registerHooks } from "node:module";
-import test, { after, before } from "node:test";
+import test, { after, afterEach, before } from "node:test";
 import { hashAuditIp } from "./audit-log.ts";
 import { hashSecret, MAX_SECRETS } from "./client-credentials.ts";
 import { ORIGIN, addMember, addUser, addWorkspace, api, count, pg, rows, sessionCookie, sign, tokenFor, unique } from "./testing/api-v1.ts";
@@ -78,8 +78,18 @@ after(() => {
   for (const key of ["GITHUB_API_URL", "GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY"]) delete process.env[key];
 });
 
+// A test that fails halfway leaves no webhook to the next one.
+afterEach(async () => {
+  await pg.exec("DELETE FROM workspace_webhooks");
+});
+
 const as = (name: string) => tokenFor(`user_${name}`);
-const lastAudit = async () => (await rows<Record<string, unknown>>("SELECT actor_id, action, resource_type, resource_id, metadata FROM workspace_audit_events ORDER BY created_at DESC, id DESC LIMIT 1"))[0];
+/** The only audit event of `action` on a resource. Found by name, not by date: two events can share a timestamp. */
+async function audited(action: string, resourceId: string) {
+  const found = await rows<{ actor_id: string; resource_type: string; metadata: Record<string, unknown> }>("SELECT actor_id, resource_type, metadata FROM workspace_audit_events WHERE action = $1 AND resource_id = $2", [action, resourceId]);
+  assert.equal(found.length, 1, `${action} logged once`);
+  return found[0];
+}
 
 const ADMIN_ROUTES: [method: string, path: string, body?: unknown][] = [
   ["GET", "/webhooks"], ["POST", "/webhooks", HOOK],
@@ -185,8 +195,8 @@ test("webhooks: create, read, change and delete, each change logged without the 
     [webhook.url, webhook.as_identity, webhook.events, webhook.repo_id, webhook.enabled, webhook.created_by],
     [HOOK.url, "agent-ci", ["push"], repoId, true, "user_boss"],
   );
-  const logged = await lastAudit();
-  assert.deepEqual([logged.actor_id, logged.action, logged.resource_type, logged.resource_id], ["user_boss", "webhook.created", "webhook", webhook.id]);
+  const logged = await audited("webhook.created", webhook.id);
+  assert.deepEqual([logged.actor_id, logged.resource_type], ["user_boss", "webhook"]);
   assert.doesNotMatch(JSON.stringify(logged), /whsec_|s3cr3t/);
 
   const path = `${WS}/webhooks/${webhook.id}`;
@@ -197,10 +207,11 @@ test("webhooks: create, read, change and delete, each change logged without the 
   const updated = await api("PATCH", path, { token, body: { events: ["ci_run", "push"], enabled: false, repo_id: null } });
   assert.equal(updated.status, 200, updated.text);
   assert.deepEqual([updated.body.webhook.events, updated.body.webhook.enabled, updated.body.webhook.repo_id], [["push", "ci_run"], false, null]);
-  const change = await lastAudit();
-  assert.deepEqual([change.action, (change.metadata as { changed: string[] }).changed.sort()], ["webhook.updated", ["enabled", "events", "repo_id"]]);
+  const { changed } = (await audited("webhook.updated", webhook.id)).metadata as { changed: string[] };
+  assert.deepEqual(changed.sort(), ["enabled", "events", "repo_id"]);
 
-  assert.deepEqual([(await api("DELETE", path, { token })).status, (await lastAudit()).action], [200, "webhook.deleted"]);
+  assert.equal((await api("DELETE", path, { token })).status, 200);
+  await audited("webhook.deleted", webhook.id);
   for (const method of ["GET", "DELETE"]) assert.equal((await api(method, path, { token })).status, 404);
   assert.deepEqual((await api("GET", `${WS}/webhooks`, { token })).body, { webhooks: [] });
 });
@@ -244,14 +255,15 @@ test("webhooks: test and redelivery go through the address check and appear in t
   assert.equal(sent.status, 200, sent.text);
   const { delivery } = sent.body;
   assert.deepEqual([delivery.event, delivery.status, delivery.error, delivery.http_status], ["ping", "failed", "address_blocked", null]);
-  assert.equal((await lastAudit()).action, "webhook.tested");
+  await audited("webhook.tested", id);
 
   const again = await api("POST", path, { token, body: { action: "redeliver", id: delivery.id } });
   assert.equal(again.status, 200, again.text);
   assert.notEqual(again.body.delivery.id, delivery.id);
   assert.equal(again.body.delivery.delivery_id, delivery.delivery_id);
-  assert.equal((await lastAudit()).action, "webhook.redelivered");
-  assert.deepEqual((await api("GET", path, { token })).body, { deliveries: [again.body.delivery, delivery] });
+  await audited("webhook.redelivered", id);
+  const byId = (a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id);
+  assert.deepEqual((await api("GET", path, { token })).body.deliveries.sort(byId), [again.body.delivery, delivery].sort(byId));
 
   assert.equal((await api("POST", path, { token, body: { action: "redeliver", id: randomUUID() } })).status, 404);
   for (const body of [{}, { action: "redeliver" }, { action: "resend" }]) assert.equal((await api("POST", path, { token, body })).status, 400);

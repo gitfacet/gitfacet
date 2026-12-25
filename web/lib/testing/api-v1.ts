@@ -138,6 +138,10 @@ for (const key of UNSET) delete process.env[key];
 Object.assign(process.env, env);
 const migrations = new URL("../../db/migrations/", import.meta.url);
 for (const name of readdirSync(migrations).filter((f) => f.endsWith(".sql")).sort()) await pg.exec(readFileSync(new URL(name, migrations), "utf8"));
+// The clock of PGlite counts whole milliseconds, so two audit events often share one. A tick keeps
+// them in the order they happened.
+await pg.exec(`CREATE SEQUENCE audit_tick;
+  ALTER TABLE workspace_audit_events ALTER COLUMN created_at SET DEFAULT now() + nextval('audit_tick') * interval '1 microsecond'`);
 console.info = (line: string) => {
   const [, to, content] = /^\[dev email\] .+ to (\S+): (.+)$/.exec(line) ?? [];
   if (to) emails.set(to, content);
