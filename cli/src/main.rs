@@ -21,6 +21,7 @@ mod secret;
 mod store;
 mod sync;
 mod tags;
+mod team_repo;
 mod validate;
 
 use std::process::ExitCode;
@@ -48,6 +49,10 @@ enum Command {
     Workspace(control::WorkspaceArgs),
     /// List, accept and reject the invitations you received.
     Invitation(control::InvitationArgs),
+    /// List, invite and remove the members of a workspace, and change their role.
+    Member(team_repo::MemberArgs),
+    /// List, create, open and close the repositories of a workspace, and protect their merges.
+    Repo(team_repo::RepoArgs),
     /// Enroll clients and list workspaces (GitFacet admins only).
     Admin(control::AdminArgs),
     /// Manage the runner pools of a workspace, their tokens and their runners (workspace admins).
@@ -142,6 +147,8 @@ fn main() -> ExitCode {
         } => return guard::run(upstream.as_deref(), branch.as_deref()),
         Command::Workspace(args) => control::workspace(args),
         Command::Invitation(args) => control::invitation(args),
+        Command::Member(args) => team_repo::member(args),
+        Command::Repo(args) => team_repo::repo(args),
         Command::Admin(args) => control::admin(args),
         Command::Runner(args) => runner_cmd::run(args),
         Command::Webhook(args) => ops::webhook(args),

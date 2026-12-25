@@ -91,8 +91,9 @@ A merge can also be refused with 409 for these reasons:
 ## Merge rules
 
 A workspace admin sets the rules of each repository in the workspace settings,
-under **Merge rules**. They apply to merges in the Web application, the CLI and
-MCP. Nothing is enforced until the policy is enabled.
+under **Merge rules**, or with `gfct repo protection`. They apply to merges in
+the Web application, the CLI and MCP. Nothing is enforced until the policy is
+enabled.
 
 These two rules apply only to requests that change a protected path:
 

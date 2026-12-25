@@ -1,6 +1,6 @@
 //! Client of the web app's control-plane API (`<web origin>/api/v1`), used by `gfct workspace`,
-//! `gfct invitation`, `gfct admin`, `gfct runner`, `gfct webhook`, `gfct audit-log` and
-//! `gfct service-account`.
+//! `gfct invitation`, `gfct admin`, `gfct member`, `gfct repo`, `gfct runner`, `gfct webhook`,
+//! `gfct audit-log` and `gfct service-account`.
 //!
 //! The API takes its own token (`aud` = `<web origin>/api/v1`), never the Git one. A profile signed
 //! in with a browser gets it from its refresh token (RFC 8707 `resource`); one signed in with an
@@ -304,6 +304,20 @@ impl Refusal {
                 "too many attempts; retry in {} s",
                 sanitize(retry_after.unwrap_or("60"))
             ),
+            "own_role" => "you cannot change your own role; ask another admin".into(),
+            "own_membership" => "you cannot remove yourself; ask another admin".into(),
+            "owner" => "the owner of the workspace can be neither removed nor demoted".into(),
+            "no_email" => "give at least one email address".into(),
+            "invalid_email" => format!(
+                "invalid email address: {}",
+                texts(body, "invalid").join(", ")
+            ),
+            "too_many" => format!("too many addresses at once (at most {})", body["max"]),
+            "not_ready" => "this repository is not ready yet".into(),
+            "unavailable" => match retry_after {
+                Some(delay) => format!("unavailable for now; retry in {} s", sanitize(delay)),
+                None => "unavailable for now; retry later".into(),
+            },
             other => format!("the server answered {} ({other})", status.as_u16()),
         });
         Self { error, message }
@@ -386,4 +400,12 @@ pub fn text(value: &Value, key: &str) -> String {
         .as_str()
         .map(sanitize)
         .unwrap_or_else(|| "-".into())
+}
+
+/// A list of texts of an answer, each safe for a terminal.
+pub fn texts(value: &Value, key: &str) -> Vec<String> {
+    let items = value[key].as_array().into_iter().flatten();
+    items
+        .filter_map(|item| item.as_str().map(sanitize))
+        .collect()
 }

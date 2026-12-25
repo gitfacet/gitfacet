@@ -283,7 +283,7 @@ one or answer invitations. `gfct workspace create` and `gfct invitation accept`
 then give full access at once, for a new hour, with no new sign-in. Someone who
 joins from the web app instead signs in again.
 
-These commands, and those of the next two sections, accept:
+These commands, and those of the next three sections, accept:
 
 - `--json`: the API's answer, or an object with `error` and `message` and a nonzero exit status.
 - `--url`: which sign-in to use, when you have several.
@@ -293,6 +293,60 @@ These commands, and those of the next two sections, accept:
 Tokens are kept in `hosts.json` (0600), never printed, and only sent to the web
 address they were made for, over HTTPS (plain HTTP on loopback only). Redirects
 are refused. Service accounts cannot use these commands.
+
+## Members and repositories of a workspace
+
+These commands use the same sign-in and the same options as the ones above.
+Name the workspace with `--workspace` (`-w`), or once with `GF_WORKSPACE`.
+
+```bash
+export GF_WORKSPACE=acme
+
+gfct member list                                     # members, then pending invitations
+gfct member invite bob@acme.test tim@acme.test       # --role admin, --no-notify: send no email
+gfct member revoke-invite <invitation-id>
+gfct member set-role <user-id> --role admin          # or member
+gfct member remove <user-id>
+
+gfct repo list
+gfct repo create handbook                            # hosted by GitFacet
+gfct repo update <repo-id> --disable                 # closed to Git and the reader; --enable opens it
+```
+
+Any member can list. Everything else takes a workspace admin. Nobody can change
+their own role or remove themselves, and the owner can be neither demoted nor
+removed. `gfct repo create` can be repeated: it answers the existing repository,
+and finishes a creation that failed halfway. `--default-branch <branch>` asks for
+a branch name, but the storage may impose its own; the command then says which
+branch it got.
+
+`gfct repo protection` sets the [merge rules](../docs/pull-requests.md#merge-rules)
+of one repository. `set` changes the settings you give and keeps the others.
+
+```bash
+gfct repo protection get <repo-id>
+gfct repo protection set <repo-id> --enabled --required-approvals 2 --required-checks test,lint
+gfct repo protection set <repo-id> --protected-paths 'infra/**,.org/**' --require-green-ci=false
+gfct repo protection set <repo-id> --required-checks ''                # an empty list clears it
+gfct repo protection reset <repo-id>                                   # forget every setting
+
+# Copy the rules of one repository to another
+gfct repo protection get <repo-id> --json | gfct repo protection set <other-repo-id> --from-json -
+```
+
+| Option of `set` | Setting |
+| --- | --- |
+| `--enabled` | Turns the rules on. Nothing is enforced without it. |
+| `--required-approvals <0-5>` | Approvals every pull request needs. |
+| `--require-resolved-threads` | Every inline discussion must be resolved. |
+| `--required-checks <names>` | Checks that must pass on every pull request. |
+| `--protected-paths <patterns>` | Paths covered by the next two rules. |
+| `--require-third-party-approval` | A change to them needs the approval of someone else. |
+| `--require-green-ci` | A change to them needs every check to pass. |
+| `--require-pr` | Refuses direct pushes to the default branch. Saved, but not enforced yet. |
+| `--from-json <file>` | Reads settings from a file, or from standard input with `-`. The other options win over it. |
+
+The options without a value also take `=false`.
 
 ## `gfct runner`: self-hosted runner pools
 
