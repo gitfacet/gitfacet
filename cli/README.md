@@ -326,7 +326,7 @@ of one repository. `set` changes the settings you give and keeps the others.
 ```bash
 gfct repo protection get <repo-id>
 gfct repo protection set <repo-id> --enabled --required-approvals 2 --required-checks test,lint
-gfct repo protection set <repo-id> --protected-paths 'infra/**,.org/**' --require-green-ci=false
+gfct repo protection set <repo-id> --protected-paths 'deploy/**,.org/**' --require-green-ci=false
 gfct repo protection set <repo-id> --required-checks ''                # an empty list clears it
 gfct repo protection reset <repo-id>                                   # forget every setting
 

@@ -19,7 +19,7 @@ const BARE_REPO: &str = "9a4e7d30-1b2c-4d5e-8f90-a1b2c3d4e5f6";
 
 fn policy() -> Value {
     json!({
-        "enabled": true, "protectedPaths": ["infra/**", ".org/**"], "requireThirdPartyApproval": true,
+        "enabled": true, "protectedPaths": ["deploy/**", ".org/**"], "requireThirdPartyApproval": true,
         "requireGreenCi": false, "requiredApprovals": 2, "requireResolvedThreads": true,
         "requiredChecks": ["test", "lint"], "requirePullRequestOnDefaultBranch": true,
     })
@@ -292,7 +292,7 @@ fn repo_protection_is_shown_and_reset() {
         "  passing checks: test, lint",
         "  resolved discussions: required",
         "  no direct push to the default branch: saved, not enforced yet",
-        "Protected paths: infra/**, .org/**",
+        "Protected paths: deploy/**, .org/**",
         "  approval of someone else: required",
         "  every check passing: not required",
     ] {
@@ -328,14 +328,14 @@ fn repo_protection_set_sends_only_the_settings_given() {
             "--required-checks",
             "test, lint",
             "--protected-paths",
-            "infra/**,.org/**",
+            "deploy/**,.org/**",
             "--require-third-party-approval=false",
             "--require-green-ci",
         ])
         .1,
         json!({
             "requirePullRequestOnDefaultBranch": true, "requiredApprovals": 2, "requireResolvedThreads": true,
-            "requiredChecks": ["test", "lint"], "protectedPaths": ["infra/**", ".org/**"],
+            "requiredChecks": ["test", "lint"], "protectedPaths": ["deploy/**", ".org/**"],
             "requireThirdPartyApproval": false, "requireGreenCi": true,
         })
     );

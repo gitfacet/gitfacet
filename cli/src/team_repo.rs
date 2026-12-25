@@ -155,7 +155,7 @@ struct PolicyArgs {
     /// Checks that must pass on every pull request, separated by commas. Empty for none.
     #[arg(long, value_name = "NAMES", value_delimiter = ',')]
     required_checks: Option<Vec<String>>,
-    /// Paths with stricter rules, separated by commas, such as `infra/**`. Empty for none.
+    /// Paths with stricter rules, separated by commas, such as `deploy/**`. Empty for none.
     #[arg(long, value_name = "PATTERNS", value_delimiter = ',')]
     protected_paths: Option<Vec<String>>,
     /// A change to a protected path needs the approval of someone else.
