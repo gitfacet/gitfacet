@@ -157,7 +157,7 @@ export default function DevelopersPage() {
               <Link href="/manifesto">Read the manifesto →</Link>
             </p>
             <div className="gf-actions">
-              <Link className="gf-button gf-button-primary" href="/request-access">
+              <Link className="gf-button gf-button-primary" href="/sign-up">
                 Create a workspace
               </Link>
             </div>

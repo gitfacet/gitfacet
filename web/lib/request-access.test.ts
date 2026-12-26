@@ -1,7 +1,7 @@
-// Invite-only beta: request-access validation, the Slack message, and who may still create an account.
+// Request-access form: validation and the Slack message.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { REASON_MAX, escapeSlack, isInvitationRedirect, parseAccessRequest, slackMessage } from "./request-access.ts";
+import { REASON_MAX, escapeSlack, parseAccessRequest, slackMessage } from "./request-access.ts";
 
 test("accepts an email alone, trimmed", () => {
   assert.deepEqual(parseAccessRequest({ email: "  ada@example.com " }), { ok: true, request: { email: "ada@example.com", reason: "" } });
@@ -33,13 +33,4 @@ test("Slack text cannot ping the channel or hide a link", () => {
 
 test("Slack text omits the reason section when empty", () => {
   assert.ok(!slackMessage({ email: "ada@example.com", reason: "" }).includes("interested"));
-});
-
-test("only invitation links may still open account creation", () => {
-  assert.equal(isInvitationRedirect("/accept-invitation/inv_123"), true);
-  assert.equal(isInvitationRedirect("https://gitfacet.com/accept-invitation/inv_123"), true);
-  assert.equal(isInvitationRedirect("/enroll/abc123"), true);
-  for (const raw of [null, undefined, "", "/", "/onboarding", "/accept-invitation/", "/accept-invitation/a/b", "//evil.com/accept-invitation/x", "/oauth/consent", "/enroll/", "/enroll/a/b"]) {
-    assert.equal(isInvitationRedirect(raw), false, String(raw));
-  }
 });

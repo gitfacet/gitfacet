@@ -11,8 +11,7 @@ use clap::{Args, Subcommand};
 use reqwest::Method;
 use serde_json::{json, Value};
 
-use crate::api::{env_value, finish, text, ApiArgs};
-use crate::control::{call, day, each};
+use crate::api::{call, day, each, env_value, finish, text, ApiArgs};
 use crate::login::sanitize;
 
 const WORKSPACE_VAR: &str = "GF_WORKSPACE";

@@ -49,11 +49,15 @@ GitFacet enforces a one-workspace-per-GitHub-installation binding (otherwise red
 
 **Goal**: Verify Better Auth sign-up, workspace creation, GitHub App installation, and initialization of a brand-new empty repository created from onboarding.
 
-### 1.1 Invite-Only Gate
-- [ ] Signed out, open `https://staging.gitfacet.com/sign-up`.
-- [ ] **Expected**: Redirect to `/request-access`. Submitting an email (and optionally a reason) shows **You're on the list** and posts the request to the form-submissions Slack channel.
-- [ ] On `/sign-in`, choose **Email me a sign-in code instead** with an address that has no invitation, then enter the code.
-- [ ] **Expected**: "GitFacet is invite-only during the beta…" and no account is created.
+### 1.1 Open Sign-Up and Approval
+- [ ] Signed out, open `https://staging.gitfacet.com/sign-up` and create an account with an address that has no invitation or enrollment, then enter the emailed code.
+- [ ] **Expected**: `/onboarding` shows **Your account is waiting for approval** with that address, and no way to create a workspace. When Slack is configured, the form-submissions channel gets one message about the new account.
+- [ ] As a GitFacet admin, open `/admin`.
+- [ ] **Expected**: The account is listed under **Waiting for approval**, and in `gfct-admin pending`.
+- [ ] Click **Approve**.
+- [ ] **Expected**: The account leaves the list, a **Pending** enrollment appears, and the email arrives. Back on `/onboarding`, the person can create a workspace.
+- [ ] Signed out, open `/request-access` and submit an email (and optionally a reason).
+- [ ] **Expected**: **You're on the list**, and the request is posted to the form-submissions Slack channel.
 
 ### 1.2 Enrollment and Sign-Up (`/admin` → `/enroll/<id>`)
 - [ ] As a GitFacet admin (owner or admin of the workspace pinned by `GITFACET_ADMIN_ORG_ID`), open `https://staging.gitfacet.com/admin` and enroll a test email address (e.g. `qa+1@example.com`).
@@ -258,7 +262,7 @@ GIT_TERMINAL_PROMPT=0 git -c credential.helper= -C /tmp/gfct-manual-admin ls-rem
 
 1. **Production Better Auth account**:
    - Use a verified maintainer email listed in `gitfacet/e2e-tenant-a`'s `.org/users.yaml` whose name has `admin` in the root `.permissions` (so the tester is a repository admin and can create and delete temporary test branches).
-   - [ ] Ensure that maintainer email is signed up and verified on `https://gitfacet.com` (invite-only: through a workspace invitation or an enrollment from `/admin`).
+   - [ ] Ensure that maintainer email is signed up and verified on `https://gitfacet.com` (to create its workspace, approve or enroll it from `/admin`).
 2. **CLI sign-in, filtered clone, and non-destructive multi-branch check**:
    ```bash
    gfct auth login --url https://demo.gitfacet.com

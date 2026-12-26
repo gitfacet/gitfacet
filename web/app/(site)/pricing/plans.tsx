@@ -94,7 +94,7 @@ export function PlanCards({ currency }: { currency: Currency }) {
               {p.id === "business" ? (
                 <TalkToUs />
               ) : (
-                <Link className={`gf-button${p.id === "plus" ? " gf-button-primary" : ""}`} href="/request-access">
+                <Link className={`gf-button${p.id === "plus" ? " gf-button-primary" : ""}`} href="/sign-up">
                   Create your workspace
                 </Link>
               )}

@@ -5,28 +5,26 @@
 //! and configures `gfct` as git's credential helper for that host (similar to `gh auth login`).
 //! `gfct auth git-credential` is invoked by git, not manually.
 
-mod api;
 mod auth_status;
-mod client_credentials;
 mod clone;
 mod control;
-mod credential;
 mod gitcmd;
-mod login;
 mod ops;
 mod otp;
 mod pr;
 mod runner_cmd;
 mod secret;
-mod store;
 mod sync;
 mod tags;
 mod team_repo;
+#[cfg(test)]
+mod test_env;
 mod validate;
 
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use gitfacet_cli::{api, credential, login, store};
 use sync::{guard, quarantine, setup, status};
 
 #[derive(Parser)]
@@ -53,8 +51,6 @@ enum Command {
     Member(team_repo::MemberArgs),
     /// List, create, open and close the repositories of a workspace, and protect their merges.
     Repo(team_repo::RepoArgs),
-    /// Enroll clients and list workspaces (GitFacet admins only).
-    Admin(control::AdminArgs),
     /// Manage the runner pools of a workspace, their tokens and their runners (workspace admins).
     Runner(runner_cmd::RunnerArgs),
     /// Manage a workspace's outbound webhooks (workspace admins).
@@ -149,7 +145,6 @@ fn main() -> ExitCode {
         Command::Invitation(args) => control::invitation(args),
         Command::Member(args) => team_repo::member(args),
         Command::Repo(args) => team_repo::repo(args),
-        Command::Admin(args) => control::admin(args),
         Command::Runner(args) => runner_cmd::run(args),
         Command::Webhook(args) => ops::webhook(args),
         Command::AuditLog(args) => ops::audit_log(args),

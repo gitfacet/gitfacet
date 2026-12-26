@@ -37,7 +37,7 @@ pub struct Host {
     /// Origin of the web API (`https://app.example`) that `api_token` is for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_url: Option<String>,
-    /// Token for the web API (`gfct workspace`, `gfct admin`…): never valid for Git.
+    /// Token for the web API (`gfct workspace`, `gfct invitation`…): never valid for Git.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_token: Option<String>,
     /// Expiry of `api_token`, in seconds since the epoch.
@@ -99,7 +99,7 @@ fn path() -> Result<PathBuf> {
 }
 
 /// Creates the directory with mode 0700, or tightens it to 0700 if more permissive.
-pub(crate) fn ensure_dir(dir: &Path) -> Result<()> {
+pub fn ensure_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -211,7 +211,7 @@ pub fn origin_gitconfig_path(origin: &str) -> Result<PathBuf> {
 }
 
 /// Atomic owner-only file write (mode 0600, parent directory 0700, never through a symlink).
-pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     let dir = path.parent().context("target directory not found")?;
     ensure_dir(dir)?;
     write_atomic_file(path, contents, false)
@@ -219,7 +219,7 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
 
 /// Hooks live in user-managed directories. Preserve their directory permissions
 /// and publish the executable mode together with the new contents.
-pub(crate) fn write_hook(path: &Path, contents: &[u8]) -> Result<()> {
+pub fn write_hook(path: &Path, contents: &[u8]) -> Result<()> {
     fs::create_dir_all(path.parent().context("missing hooks directory")?)?;
     write_atomic_file(path, contents, true)
 }
@@ -377,48 +377,9 @@ pub fn origin(raw: &str) -> Result<String> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-
-    pub(crate) struct EnvGuard {
-        key: &'static str,
-        previous: Option<std::ffi::OsString>,
-    }
-
-    impl EnvGuard {
-        pub(crate) fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
-            let previous = std::env::var_os(key);
-            std::env::set_var(key, value);
-            Self { key, previous }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match self.previous.take() {
-                Some(value) => std::env::set_var(self.key, value),
-                None => std::env::remove_var(self.key),
-            }
-        }
-    }
-
-    pub(crate) fn set_config_dir(dir: &Path) -> EnvGuard {
-        EnvGuard::set("GF_CONFIG_DIR", dir)
-    }
-
-    /// Tests share the process environment (`GF_CONFIG_DIR`, `GIT_CONFIG_GLOBAL`): serialize them.
-    pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    pub(crate) fn temp_config_dir(tag: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "gfct-test-{tag}-{}-{}",
-            std::process::id(),
-            random_hex(4).unwrap()
-        ))
-    }
+    use crate::test_env::{env_lock, set_config_dir, temp_config_dir};
 
     fn sample() -> Store {
         let mut st = Store::default();

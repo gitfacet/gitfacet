@@ -52,7 +52,7 @@ fails=0
 probes=$(cd "$scratch" && python3 - <<'PY'
 import pathlib, subprocess
 files = subprocess.check_output(["git", "ls-files", "*.gitignore", ".gitignore"], text=True).split()
-roots = ["formal", "server", "cli", "runner", "deploy/runner", "web", "dist", "infra", "tests/e2e", "tests/phase0", "tests/idp", "scripts"]
+roots = ["formal", "server", "cli", "admin-cli", "runner", "deploy/runner", "web", "dist", "infra", "tests/e2e", "tests/phase0", "tests/idp", "scripts"]
 out = set()
 for f in files:
     base = str(pathlib.Path(f).parent)
@@ -118,37 +118,45 @@ check "tests/phase0/upstream/" tests/phase0/upstream/Dockerfile "e2e-phase0 e2e-
 check "Lean model" formal/lean/GitFacet/Model.lean "formal" "$RUST_TASKS web idp e2e-phase0"
 check "Kani scripts (their shell tests)" formal/scripts/verify-kani.sh "formal workflow-lint" "$RUST_TASKS web idp e2e-phase0"
 check "ACL conformance vectors" formal/vectors/acl_conformance.json "formal web" "$RUST_TASKS idp e2e-phase0"
-check "ACL resolver" server/crates/acl/src/resolve.rs "formal $RUST_TASKS" "web idp e2e-phase0"
+check "ACL resolver" server/crates/acl/src/resolve.rs "formal $RUST_TASKS admin-cli-rust" "web idp e2e-phase0"
 check "server source" server/crates/gateway/src/lib.rs "formal $RUST_TASKS image-scan sbom public-export public-sync" \
-  "web idp e2e-phase0 workflow-lint runner-rust"
+  "web idp e2e-phase0 workflow-lint admin-cli-rust runner-rust"
 check "server crate outside the export" server/Cargo.lock "$RUST_TASKS image-scan sbom public-export" "web idp"
-check "cli source" cli/src/main.rs "server-rust cli-rust e2e-core e2e-oidc e2e-security-1 e2e-security-2 $LOAD_TASKS public-export" "web idp runner-rust"
+check "cli source" cli/src/main.rs "server-rust cli-rust admin-cli-rust e2e-core e2e-oidc e2e-security-1 e2e-security-2 $LOAD_TASKS public-export" "web idp runner-rust"
 # Only the two top-level Rust READMEs are omitted. Packaging still ships the server README.
-check "server README" server/README.md "dist-checks public-export public-sync" "server-rust cli-rust"
-check "CLI README" cli/README.md "" "server-rust cli-rust"
+check "server README" server/README.md "dist-checks public-export public-sync" "server-rust cli-rust admin-cli-rust"
+check "CLI README" cli/README.md "" "server-rust cli-rust admin-cli-rust"
 # Keep the cross-suite checks and the helpers used by cli/tests/login_mock_idp.rs.
-for f in cli/Cargo.lock tests/e2e/oidc/mock-idp.py tests/e2e/live/fake-browser.sh; do
-  check "$f" "$f" "server-rust cli-rust"
+for f in tests/e2e/oidc/mock-idp.py tests/e2e/live/fake-browser.sh; do
+  check "$f" "$f" "server-rust cli-rust" "admin-cli-rust"
 done
-# The runner is a standalone crate: its own task and the dependency audit, nothing else.
-not_runner() {
+# gfct-admin is built on the library of cli/, and its tests share the mock of cli/tests.
+for f in cli/Cargo.lock cli/src/lib.rs cli/tests/control/mock.rs; do
+  check "$f" "$f" "server-rust cli-rust admin-cli-rust"
+done
+all_but() {
   local t
   for t in $ALL; do case " $1 " in *" $t "*) ;; *) printf '%s ' "$t" ;; esac; done
 }
-for f in runner/src/main.rs runner/tests/job.rs runner/Cargo.toml runner/Cargo.lock; do
-  check "$f" "$f" "runner-rust rust-deps" "$(not_runner "runner-rust rust-deps")"
+# gfct-admin and the runner are standalone crates that nothing else uses: their own task and the
+# dependency audit, nothing else.
+for f in admin-cli/src/main.rs admin-cli/tests/admin_cli.rs admin-cli/Cargo.toml admin-cli/Cargo.lock; do
+  check "$f" "$f" "admin-cli-rust rust-deps" "$(all_but "admin-cli-rust rust-deps")"
 done
-check "runner image" deploy/runner/Dockerfile "runner-rust workflow-lint" "$(not_runner "runner-rust workflow-lint")"
+for f in runner/src/main.rs runner/tests/job.rs runner/Cargo.toml runner/Cargo.lock; do
+  check "$f" "$f" "runner-rust rust-deps" "$(all_but "runner-rust rust-deps")"
+done
+check "runner image" deploy/runner/Dockerfile "runner-rust workflow-lint" "$(all_but "runner-rust workflow-lint")"
 # runner/tests/job.rs reads the signature example of the protocol page.
-check "runner protocol page" docs/self-hosted-runners.md "runner-rust" "$(not_runner runner-rust)"
+check "runner protocol page" docs/self-hosted-runners.md "runner-rust" "$(all_but runner-rust)"
 check "dist/Dockerfile" dist/Dockerfile "dist-checks e2e-security-1 e2e-security-2 $LOAD_TASKS image-scan sbom public-export workflow-lint" \
   "web idp e2e-phase0"
 check "SaaS image" dist/Dockerfile.saas "e2e-multitenant dist-checks workflow-lint" "web idp"
 check "load suite" tests/e2e/load/cases.sh "$LOAD_TASKS server-rust workflow-lint" "web idp e2e-phase0 image-scan"
-check "web" web/package.json "formal web sbom" "$RUST_TASKS runner-rust e2e-phase0 idp workflow-lint"
+check "web" web/package.json "formal web sbom" "$RUST_TASKS admin-cli-rust runner-rust e2e-phase0 idp workflow-lint"
 # The web tests run the managed runner's entrypoint (web/lib/ci-fly-e2e.test.ts).
 for f in ci-runner/entrypoint.sh ci-runner/Dockerfile; do
-  check "$f" "$f" "web" "$RUST_TASKS runner-rust e2e-phase0 idp workflow-lint"
+  check "$f" "$f" "web" "$RUST_TASKS admin-cli-rust runner-rust e2e-phase0 idp workflow-lint"
 done
 # Name rule shared by the gateway and the web app (issue #187): the web tests read these vectors.
 check "shared person-id vectors" server/crates/core/src/person_id_vectors.json "formal server-rust web" "idp e2e-phase0 workflow-lint"
@@ -162,7 +170,7 @@ check "AI reviewer (its unit tests)" scripts/ai-review/review.py "workflow-lint"
 check "load campaign tooling (its unit tests)" tests/facet-engine/bench.py "workflow-lint" "$RUST_TASKS web idp"
 check "engine maintenance thresholds read by the load tooling" server/crates/facet-engine/src/lib.rs \
   "formal $RUST_TASKS workflow-lint" "web idp e2e-phase0"
-check "runner release workflow" .github/workflows/release-runner.yml "workflow-lint" "$RUST_TASKS runner-rust web idp"
+check "runner release workflow" .github/workflows/release-runner.yml "workflow-lint" "$RUST_TASKS admin-cli-rust runner-rust web idp"
 check "docs only" docs/README.md "" "$ALL"
 for f in .github/workflows/ci.yml turbo.json package.json package-lock.json tests/ci/tasks.sh deny.toml .trivyignore; do
   check "$f" "$f" all

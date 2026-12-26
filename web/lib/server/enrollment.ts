@@ -1,9 +1,10 @@
 import "server-only";
 import { randomBytes } from "node:crypto";
-import { query } from "@/lib/server/db";
+import { query, withTransaction, type Queryable } from "@/lib/server/db";
 import { ENROLLMENT_DAYS, isPlatformAdmin, type Enrollment } from "@/lib/enrollment";
 
-// Postgres side of the invite-only beta (migration 0006). Used by the Better Auth hooks in
+// Postgres side of the beta's workspace approval (migration 0006): anyone may create an account, an
+// enrollment lets its email create one workspace. Used by the Better Auth hooks in
 // lib/server/auth.ts and by the GitFacet admin console (/admin).
 
 /** Organization id of GitFacet's own workspace: its owners and admins are the GitFacet admins. */
@@ -19,16 +20,31 @@ export async function isPlatformAdminUser(userId: string, emailVerified: boolean
 
 const PENDING = "revoked_at IS NULL AND used_at IS NULL AND organization_id IS NULL AND expires_at > now()";
 
-/** A pending invitation to join an existing workspace. */
-export async function hasPendingOrgInvitation(email: string): Promise<boolean> {
-  const { rows } = await query(`SELECT 1 FROM "invitation" WHERE lower(email) = lower($1) AND status = 'pending' AND "expiresAt" > now() LIMIT 1`, [email]);
-  return rows.length > 0;
-}
-
 /** A pending GitFacet enrollment (lets this email create one workspace). */
 export async function hasPendingEnrollment(email: string): Promise<boolean> {
   const { rows } = await query(`SELECT 1 FROM workspace_enrollments WHERE lower(email) = lower($1) AND ${PENDING} LIMIT 1`, [email]);
   return rows.length > 0;
+}
+
+/** An account that waits for a GitFacet admin: verified, with no workspace and no way to get one yet. */
+export type PendingAccount = { id: string; email: string; name: string; createdAt: Date };
+
+const PENDING_ACCOUNTS = `SELECT u.id, u.email, u.name, u."createdAt" FROM "user" u
+    WHERE u."emailVerified" = true
+      AND NOT EXISTS (SELECT 1 FROM "member" m WHERE m."userId" = u.id)
+      AND NOT EXISTS (SELECT 1 FROM workspace_enrollments e WHERE lower(e.email) = lower(u.email) AND ${PENDING})
+      AND NOT EXISTS (SELECT 1 FROM "invitation" i WHERE lower(i.email) = lower(u.email) AND i.status = 'pending' AND i."expiresAt" > now())`;
+
+/** The accounts waiting for approval, newest first. */
+export async function listPendingAccounts(limit = 200): Promise<PendingAccount[]> {
+  const { rows } = await query<PendingAccount>(`${PENDING_ACCOUNTS} ORDER BY u."createdAt" DESC LIMIT $1`, [limit]);
+  return rows;
+}
+
+/** The account `userId` when it waits for approval, else null. */
+export async function getPendingAccount(userId: string): Promise<PendingAccount | null> {
+  const { rows } = await query<PendingAccount>(`${PENDING_ACCOUNTS} AND u.id = $1`, [userId]);
+  return rows[0] ?? null;
 }
 
 /**
@@ -121,14 +137,30 @@ export async function getEnrollment(id: string): Promise<Enrollment | null> {
   return rows[0] ? toEnrollment(rows[0]) : null;
 }
 
-export async function createEnrollment(input: { email: string; note: string; invitedBy: string }): Promise<Enrollment> {
+type EnrollmentInput = { email: string; note: string; invitedBy: string };
+
+async function insertEnrollment(db: Queryable, input: EnrollmentInput): Promise<Enrollment> {
   const id = randomBytes(24).toString("base64url");
-  const { rows } = await query<Row>(
+  const { rows } = await db.query<Row>(
     `INSERT INTO workspace_enrollments (id, email, note, invited_by, expires_at)
      VALUES ($1, $2, $3, $4, now() + make_interval(days => $5)) RETURNING *`,
     [id, input.email, input.note, input.invitedBy, ENROLLMENT_DAYS],
   );
   return toEnrollment(rows[0]);
+}
+
+export const createEnrollment = (input: EnrollmentInput): Promise<Enrollment> => insertEnrollment({ query }, input);
+
+/**
+ * Enrolls `email` unless it already has a pending enrollment (then null). The lock is per email and
+ * held until the transaction ends: of two calls at the same time, the second sees the first's row.
+ */
+export async function createEnrollmentIfNonePending(input: EnrollmentInput): Promise<Enrollment | null> {
+  return withTransaction(async (tx) => {
+    await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`workspace-enrollment:${input.email.toLowerCase()}`]);
+    const { rows } = await tx.query(`SELECT 1 FROM workspace_enrollments WHERE lower(email) = lower($1) AND ${PENDING} LIMIT 1`, [input.email]);
+    return rows.length ? null : insertEnrollment(tx, input);
+  });
 }
 
 /** Revokes an enrollment that has no workspace yet; false if it has one, was revoked or is unknown. */

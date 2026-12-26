@@ -10,8 +10,6 @@ import { SignedInNotice } from "@/components/auth/signed-in-notice";
 import { authClient } from "@/lib/auth-client";
 import type { SocialProviders } from "@/lib/social-providers";
 import { authMessage, safeRedirect } from "@/lib/auth-redirect";
-import { isInvitationRedirect } from "@/lib/request-access";
-import { INVITE_ONLY_CODE, INVITE_ONLY_MESSAGE } from "@/lib/enrollment";
 
 type Step = "password" | "code-email" | "code";
 
@@ -38,12 +36,8 @@ export function SignInForm({ providers }: { providers: SocialProviders }) {
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState<null | "password" | "google" | "github" | "send" | "code">(null);
   // A Google or GitHub sign-in refused by the server comes back here with ?error=<code>.
-  const [error, setError] = useState<string | null>(() => {
-    const code = params.get("error");
-    if (!code) return null;
-    // Never echo error_description: anyone can put text in a link.
-    return code === INVITE_ONLY_CODE ? INVITE_ONLY_MESSAGE : "Sign-in failed. Please try again.";
-  });
+  // Never echo it or error_description: anyone can put text in a link.
+  const [error, setError] = useState<string | null>(() => (params.get("error") ? "Sign-in failed. Please try again." : null));
   const [notice, setNotice] = useState<string | null>(null);
   const [finishing, setFinishing] = useState(false);
 
@@ -65,9 +59,7 @@ export function SignInForm({ providers }: { providers: SocialProviders }) {
     follow(data, target);
   };
 
-  // Invite-only beta: account creation is offered only to people following an invitation link.
-  const invited = isInvitationRedirect(params.get("redirect_url"));
-  const signUpHref = invited ? `/sign-up?redirect_url=${encodeURIComponent(params.get("redirect_url")!)}` : "/request-access";
+  const signUpHref = params.get("redirect_url") ? `/sign-up?redirect_url=${encodeURIComponent(params.get("redirect_url")!)}` : "/sign-up";
 
   if (session && !finishing && !oauth) return <SignedInNotice target={target} />;
 
@@ -115,9 +107,9 @@ export function SignInForm({ providers }: { providers: SocialProviders }) {
       subtitle="Welcome back. Sign in to reach your team's repository."
       footer={
         <>
-          {invited ? "New to GitFacet?" : "No access yet?"}{" "}
+          New to GitFacet?{" "}
           <Link href={signUpHref} className="font-medium text-foreground underline-offset-4 hover:underline">
-            {invited ? "Create an account" : "Request access"}
+            Create an account
           </Link>
         </>
       }

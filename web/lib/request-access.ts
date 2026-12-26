@@ -1,5 +1,6 @@
-// "Request access": GitFacet is invite-only during the beta. Visitors leave an email (and,
-// optionally, why they are interested); each request is posted to the team's Slack channel.
+// "Request access": anyone may create an account, but GitFacet approves new workspaces during the
+// beta. Visitors leave an email (and, optionally, why they are interested); each request is posted
+// to the team's Slack channel.
 
 /** Slack channel that receives the requests (form submissions). */
 export const DEFAULT_REQUEST_ACCESS_CHANNEL = "C0CU24RH2P2";
@@ -46,22 +47,4 @@ export function slackMessage(req: AccessRequest): string {
     lines.push("*Why they are interested:*", quoted);
   }
   return lines.join("\n");
-}
-
-/**
- * Account creation is offered only to people holding an invitation: a link to join a workspace
- * (`/accept-invitation/<id>`) or a GitFacet enrollment to create one (`/enroll/<id>`) sends them to
- * sign-in or sign-up with that `redirect_url`. The server enforces the rule on its own
- * (lib/server/auth.ts); this only decides what the screens offer.
- */
-export function isInvitationRedirect(raw: string | null | undefined): boolean {
-  if (!raw) return false;
-  try {
-    const url = new URL(raw, "http://gitfacet.invalid");
-    // A relative path, or an absolute URL whose path is the invitation page (the form's
-    // safeRedirect still drops any other origin).
-    return /^\/(accept-invitation|enroll)\/[^/]+\/?$/.test(url.pathname) && !raw.startsWith("//");
-  } catch {
-    return false;
-  }
 }

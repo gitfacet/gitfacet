@@ -1,5 +1,5 @@
-//! `gfct workspace`, `gfct invitation` and `gfct admin`: thin commands over the control-plane API
-//! (see `api`). The server decides what the caller may do; nothing is checked twice here.
+//! `gfct workspace` and `gfct invitation`: thin commands over the control-plane API (see `api`).
+//! The server decides what the caller may do; nothing is checked twice here.
 
 use std::process::ExitCode;
 
@@ -8,7 +8,7 @@ use clap::{Args, Subcommand};
 use reqwest::Method;
 use serde_json::{json, Value};
 
-use crate::api::{finish, text, texts, ApiArgs, Session};
+use crate::api::{call, day, each, finish, role, text, ApiArgs};
 
 #[derive(Args)]
 pub struct WorkspaceArgs {
@@ -67,88 +67,6 @@ enum InvitationCommand {
         #[arg(allow_hyphen_values = true)]
         id: String,
     },
-}
-
-#[derive(Args)]
-pub struct AdminArgs {
-    #[command(flatten)]
-    api: ApiArgs,
-    #[command(subcommand)]
-    command: AdminCommand,
-}
-
-#[derive(Subcommand)]
-enum AdminCommand {
-    /// Manage enrollments: each lets one person sign up and create one workspace.
-    Enrollment {
-        #[command(subcommand)]
-        command: EnrollmentCommand,
-    },
-    /// Inspect every workspace.
-    Workspace {
-        #[command(subcommand)]
-        command: AdminWorkspaceCommand,
-    },
-}
-
-#[derive(Subcommand)]
-enum EnrollmentCommand {
-    /// List enrollments, newest first.
-    List,
-    /// Enroll someone and email them the link.
-    Create {
-        #[arg(long)]
-        email: String,
-        /// Note for other admins.
-        #[arg(long)]
-        note: Option<String>,
-        /// Only print the link.
-        #[arg(long)]
-        no_email: bool,
-    },
-    /// Email the link again, with a fresh validity period.
-    Resend {
-        #[arg(allow_hyphen_values = true)]
-        id: String,
-    },
-    /// Cancel an enrollment that has no workspace yet.
-    Revoke {
-        #[arg(allow_hyphen_values = true)]
-        id: String,
-    },
-}
-
-#[derive(Subcommand)]
-enum AdminWorkspaceCommand {
-    /// List every workspace, newest first.
-    List,
-}
-
-pub fn call(api: &ApiArgs, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
-    Session::open(api)?.call(method, path, body.as_ref())
-}
-
-/// `org:admin` -> `admin`; the owner is an admin who cannot be demoted.
-pub fn role(item: &Value) -> String {
-    if item["owner"] == true {
-        return "owner".into();
-    }
-    text(item, "role").trim_start_matches("org:").to_string()
-}
-
-/// Day of an ISO date.
-pub fn day(item: &Value, key: &str) -> String {
-    text(item, key).chars().take(10).collect()
-}
-
-pub fn each(value: &Value, key: &str, empty: &str, line: impl Fn(&Value) -> String) {
-    let items = value[key].as_array().map(Vec::as_slice).unwrap_or_default();
-    if items.is_empty() {
-        println!("{empty}");
-    }
-    for item in items {
-        println!("{}", line(item));
-    }
 }
 
 pub fn workspace(args: WorkspaceArgs) -> Result<ExitCode> {
@@ -251,83 +169,5 @@ pub fn invitation(args: InvitationArgs) -> Result<ExitCode> {
             call(api, Method::POST, &path(&id, "reject"), None),
             |_| println!("Invitation declined."),
         ),
-    }
-}
-
-pub fn admin(args: AdminArgs) -> Result<ExitCode> {
-    let api = &args.api;
-    let print_link = |value: &Value| {
-        let e = &value["enrollment"];
-        println!(
-            "Enrolled {} until {}",
-            text(e, "email"),
-            day(e, "expires_at")
-        );
-        println!("Link: {}", text(value, "link"));
-        if value["emailed"] != true {
-            println!("No email was sent: share the link yourself.");
-        }
-    };
-    match args.command {
-        AdminCommand::Workspace {
-            command: AdminWorkspaceCommand::List,
-        } => finish(
-            api.json,
-            call(api, Method::GET, "/admin/workspaces", None),
-            |value| {
-                each(value, "workspaces", "No workspace yet.", |w| {
-                    format!(
-                        "{}  {}  members: {}  owners: {}",
-                        text(w, "slug"),
-                        text(w, "name"),
-                        w["members"],
-                        texts(w, "owners").join(", ")
-                    )
-                })
-            },
-        ),
-        AdminCommand::Enrollment { command } => match command {
-            EnrollmentCommand::List => finish(
-                api.json,
-                call(api, Method::GET, "/admin/enrollments", None),
-                |value| {
-                    each(value, "enrollments", "No enrollment yet.", |e| {
-                        format!(
-                            "{}  {}  {}  expires {}  {}",
-                            text(e, "id"),
-                            text(e, "email"),
-                            text(e, "status"),
-                            day(e, "expires_at"),
-                            text(e, "note")
-                        )
-                    })
-                },
-            ),
-            EnrollmentCommand::Create {
-                email,
-                note,
-                no_email,
-            } => {
-                let mut body = json!({ "email": email, "notify": !no_email });
-                if let Some(note) = note {
-                    body["note"] = json!(note);
-                }
-                finish(
-                    api.json,
-                    call(api, Method::POST, "/admin/enrollments", Some(body)),
-                    print_link,
-                )
-            }
-            EnrollmentCommand::Resend { id } => {
-                let path = format!("/admin/enrollments/{}/resend", urlencoding::encode(&id));
-                finish(api.json, call(api, Method::POST, &path, None), print_link)
-            }
-            EnrollmentCommand::Revoke { id } => {
-                let path = format!("/admin/enrollments/{}", urlencoding::encode(&id));
-                finish(api.json, call(api, Method::DELETE, &path, None), |_| {
-                    println!("Enrollment revoked.")
-                })
-            }
-        },
     }
 }

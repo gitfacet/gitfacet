@@ -7,6 +7,7 @@ import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle }
 import { flashFrom } from "@/components/dashboard/dashboard-view";
 import { ConnectRepo } from "@/components/onboarding/connect-repo";
 import { Stepper } from "@/components/onboarding/stepper";
+import { WaitingForApproval } from "@/components/onboarding/waiting-for-approval";
 import { CreateWorkspace } from "@/components/workspace/create-workspace";
 import { InviteForm } from "@/components/team/invite-form";
 import { TeamList } from "@/components/team/team-list";
@@ -17,10 +18,11 @@ import { DEFAULT_MANAGED_REPO_SLUG } from "@/lib/managed-provisioning";
 import { onboarding } from "@/lib/onboarding";
 import { loadOrgView, type OrgView } from "@/lib/org";
 import type { Team } from "@/lib/team";
-import { getOrg, listUserOrgIds, teamClient } from "@/lib/server/session";
+import { currentUser, getOrg, listUserOrgIds, teamClient } from "@/lib/server/session";
 import { canCreateWorkspace } from "@/lib/server/admin";
 import { appUrl } from "@/lib/server/auth";
 import { gatewayUrl } from "@/lib/server/env";
+import { listReceivedInvitations } from "@/lib/server/received-invitations";
 import { store } from "@/lib/server/store";
 
 export const dynamic = "force-dynamic";
@@ -46,6 +48,7 @@ export default async function OnboardingPage({ searchParams }: { searchParams: P
     orgName = org.name;
   } else {
     hasOtherOrgs = (await listUserOrgIds(userId)).length > 0;
+    if (!hasOtherOrgs && !(await canCreateWorkspace())) return <Waiting />;
   }
 
   const repos = view.installations.flatMap((i) => i.repos);
@@ -95,6 +98,19 @@ export default async function OnboardingPage({ searchParams }: { searchParams: P
           invited={team.invitations.length}
         />
       )}
+    </main>
+  );
+}
+
+/** No workspace, and none to create yet: there is no step to show. */
+async function Waiting() {
+  const user = await currentUser();
+  if (!user) redirect("/sign-in");
+  const invitations = user.emailVerified ? await listReceivedInvitations(user.email) : [];
+  return (
+    <main className="mx-auto w-full max-w-xl space-y-8 px-4 py-8 sm:px-6 sm:py-12">
+      <h1 className="text-2xl font-semibold tracking-tight">Welcome to GitFacet</h1>
+      <WaitingForApproval email={user.email} emailVerified={user.emailVerified} invitations={invitations.map((i) => ({ id: i.id, workspaceName: i.workspaceName }))} />
     </main>
   );
 }

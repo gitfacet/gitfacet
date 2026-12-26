@@ -1,6 +1,6 @@
 //! Client of the web app's control-plane API (`<web origin>/api/v1`), used by `gfct workspace`,
-//! `gfct invitation`, `gfct admin`, `gfct member`, `gfct repo`, `gfct runner`, `gfct webhook`,
-//! `gfct audit-log` and `gfct service-account`.
+//! `gfct invitation`, `gfct member`, `gfct repo`, `gfct runner`, `gfct webhook`, `gfct audit-log`
+//! and `gfct service-account`.
 //!
 //! The API takes its own token (`aud` = `<web origin>/api/v1`), never the Git one. A profile signed
 //! in with a browser gets it from its refresh token (RFC 8707 `resource`); one signed in with an
@@ -408,4 +408,32 @@ pub fn texts(value: &Value, key: &str) -> Vec<String> {
     items
         .filter_map(|item| item.as_str().map(sanitize))
         .collect()
+}
+
+/// One call as the person `api` selects.
+pub fn call(api: &ApiArgs, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
+    Session::open(api)?.call(method, path, body.as_ref())
+}
+
+/// `org:admin` -> `admin`; the owner is an admin who cannot be demoted.
+pub fn role(item: &Value) -> String {
+    if item["owner"] == true {
+        return "owner".into();
+    }
+    text(item, "role").trim_start_matches("org:").to_string()
+}
+
+/// Day of an ISO date.
+pub fn day(item: &Value, key: &str) -> String {
+    text(item, key).chars().take(10).collect()
+}
+
+pub fn each(value: &Value, key: &str, empty: &str, line: impl Fn(&Value) -> String) {
+    let items = value[key].as_array().map(Vec::as_slice).unwrap_or_default();
+    if items.is_empty() {
+        println!("{empty}");
+    }
+    for item in items {
+        println!("{}", line(item));
+    }
 }
